@@ -342,11 +342,7 @@ impl LuaCallTargetIndex {
     /// that signature carries `@[call_arg]` metadata.
     pub fn role_target(&self, file_id: FileId, range: TextRange) -> Option<LuaSignatureId> {
         derivation::note_read(|| FactKey::CallTargetRole(InFiled::new(file_id, range)));
-        self.files
-            .get(&file_id)?
-            .role_targets
-            .get(&range)
-            .copied()
+        self.files.get(&file_id)?.role_targets.get(&range).copied()
     }
 
     /// Drops what the call at `range` of `file_id` targets, before the

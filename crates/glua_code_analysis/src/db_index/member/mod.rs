@@ -429,16 +429,18 @@ impl LuaMemberIndex {
                     ABSENT
                 }
             }
-            FactKey::MemberOwnerFields(owner) => {
-                self.owner_members.get(owner.as_ref()).map_or(ABSENT, |members| {
+            FactKey::MemberOwnerFields(owner) => self
+                .owner_members
+                .get(owner.as_ref())
+                .map_or(ABSENT, |members| {
                     fingerprint_of(&self.field_member_ids(members).collect::<Vec<_>>())
-                })
-            }
-            FactKey::MemberOwnerExprKeys(owner) => {
-                self.owner_members.get(owner.as_ref()).map_or(ABSENT, |members| {
+                }),
+            FactKey::MemberOwnerExprKeys(owner) => self
+                .owner_members
+                .get(owner.as_ref())
+                .map_or(ABSENT, |members| {
                     fingerprint_of(&members.sorted_expr_key_member_ids())
-                })
-            }
+                }),
             FactKey::MemberOwnerMap(owner) => {
                 let owner = owner.as_ref();
                 let items = self.owner_members.get(owner).map_or(ABSENT, |members| {

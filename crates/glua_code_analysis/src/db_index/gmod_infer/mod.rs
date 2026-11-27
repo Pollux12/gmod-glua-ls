@@ -676,10 +676,11 @@ impl GmodInferIndex {
                 else {
                     continue;
                 };
-                by_name
-                    .entry(SmolStr::new(name))
-                    .or_default()
-                    .push((*file_id, site.syntax_id, callback_idx));
+                by_name.entry(SmolStr::new(name)).or_default().push((
+                    *file_id,
+                    site.syntax_id,
+                    callback_idx,
+                ));
             }
         }
         for sites in by_name.values_mut() {

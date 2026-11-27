@@ -1078,7 +1078,11 @@ fn infer_param_inner(
             idx,
             signature_id,
             owner_member_id: closure_owner_syntax_id,
-        } => (*idx, *signature_id, closure_owner_syntax_id.as_deref().copied()),
+        } => (
+            *idx,
+            *signature_id,
+            closure_owner_syntax_id.as_deref().copied(),
+        ),
         _ => unreachable!(),
     };
 

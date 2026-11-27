@@ -78,11 +78,8 @@ pub(crate) fn resolve_call_target(
     } else {
         None
     };
-    LuaCallTarget::new(declared, prefix_type.as_ref()).with_hook_callbacks(hook_callbacks_of(
-        db,
-        file_id,
-        call_expr,
-    ))
+    LuaCallTarget::new(declared, prefix_type.as_ref())
+        .with_hook_callbacks(hook_callbacks_of(db, file_id, call_expr))
 }
 
 /// The closures `hook.Add` registers under the literal name `call_expr` emits.

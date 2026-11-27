@@ -1569,18 +1569,17 @@ impl DynamicFieldIndex {
             FactKey::DynamicFieldWildcards(owner) => {
                 derivation::fingerprint_opt(self.wildcard_definitions.get(owner.as_ref()))
             }
-            FactKey::DynamicFieldFinite(owner) => {
-                self.finite_named_members
-                    .get(owner.as_ref())
-                    .map_or(derivation::ABSENT, |members| {
-                        derivation::fingerprint_of(
-                            &members
-                                .iter()
-                                .map(derivation::fingerprint_of)
-                                .fold(0u64, u64::wrapping_add),
-                        )
-                    })
-            }
+            FactKey::DynamicFieldFinite(owner) => self
+                .finite_named_members
+                .get(owner.as_ref())
+                .map_or(derivation::ABSENT, |members| {
+                    derivation::fingerprint_of(
+                        &members
+                            .iter()
+                            .map(derivation::fingerprint_of)
+                            .fold(0u64, u64::wrapping_add),
+                    )
+                }),
             FactKey::DynamicFieldName(field_name) => self
                 .declaring_types
                 .get(field_name.as_str())

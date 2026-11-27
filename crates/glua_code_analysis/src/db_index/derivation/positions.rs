@@ -17,8 +17,8 @@ use rustc_hash::FxHashMap;
 use super::{FactKey, Fingerprint};
 use crate::{
     DynamicFieldOwner, FileId, InFiled, LuaDeclId, LuaDeclOrMemberId, LuaDefinitionId, LuaMemberId,
-    LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSignatureId,
-    PositionMap, SelfRefId, VarRefId, VarRefRootId,
+    LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSignatureId, PositionMap, SelfRefId,
+    VarRefId, VarRefRootId,
 };
 use glua_parser::LuaSyntaxId;
 
@@ -210,9 +210,9 @@ impl EditMaps {
         use FactKey as K;
         Some(match key {
             K::TypeCacheDecl(id) => K::TypeCacheDecl(self.decl_id(*id)?),
-            K::TypeCacheMember(id) => K::TypeCacheMember(super::CompactMemberId::from_id(
-                self.member_id(id.to_id())?,
-            )),
+            K::TypeCacheMember(id) => {
+                K::TypeCacheMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
+            }
             K::TypeCacheSyntax(id) => {
                 let id = id.to_in_filed();
                 K::TypeCacheSyntax(super::CompactSyntaxId::from_in_filed(InFiled::new(
@@ -309,9 +309,9 @@ impl EditMaps {
                 }
                 _ => key.clone(),
             },
-            K::PropertyMember(id) => K::PropertyMember(super::CompactMemberId::from_id(
-                self.member_id(id.to_id())?,
-            )),
+            K::PropertyMember(id) => {
+                K::PropertyMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
+            }
             K::PropertyDecl(id) => K::PropertyDecl(self.decl_id(*id)?),
             K::PropertySignature(id) => K::PropertySignature(self.signature_id(*id)?),
             K::PropertyTypeDecl(_) => key.clone(),

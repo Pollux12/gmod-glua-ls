@@ -305,14 +305,16 @@ impl CompactMemberId {
         let end = TextSize::new(u32::from_ne_bytes([
             self.0[8], self.0[9], self.0[10], self.0[11],
         ]));
-        let packed = u32::from(self.0[12])
-            | (u32::from(self.0[13]) << 8)
-            | (u32::from(self.0[14]) << 16);
+        let packed =
+            u32::from(self.0[12]) | (u32::from(self.0[13]) << 8) | (u32::from(self.0[14]) << 16);
         let k9 = (packed & 0x1FF) as u16;
         let raw = ((k9 & 0x100) << 7) | (k9 & 0xFF);
         let slot = packed >> 9;
         LuaMemberId::new_in_slot(
-            LuaSyntaxId::new(glua_parser::LuaKind::from_raw(raw), TextRange::new(start, end)),
+            LuaSyntaxId::new(
+                glua_parser::LuaKind::from_raw(raw),
+                TextRange::new(start, end),
+            ),
             file_id,
             slot,
         )
@@ -372,7 +374,10 @@ impl CompactSyntaxId {
         let raw = u16::from_ne_bytes([self.0[12], self.0[13]]);
         InFiled::new(
             file_id,
-            LuaSyntaxId::new(glua_parser::LuaKind::from_raw(raw), TextRange::new(start, end)),
+            LuaSyntaxId::new(
+                glua_parser::LuaKind::from_raw(raw),
+                TextRange::new(start, end),
+            ),
         )
     }
 }
@@ -398,7 +403,9 @@ impl CompactDerivationId {
         buf[0..4].copy_from_slice(&id.file_id.id.to_ne_bytes());
         buf[4..8].copy_from_slice(&id.start.to_ne_bytes());
         buf[8..12].copy_from_slice(&id.end.to_ne_bytes());
-        buf[12..14].copy_from_slice(&(glua_parser::LuaKind::Syntax(id.syntax_kind).get_raw()).to_ne_bytes());
+        buf[12..14].copy_from_slice(
+            &(glua_parser::LuaKind::Syntax(id.syntax_kind).get_raw()).to_ne_bytes(),
+        );
         buf[14] = id.kind as u8;
         Self(buf)
     }
@@ -1487,10 +1494,12 @@ impl FactKey {
                 DynamicFieldOwner::Table(site) => Some(site.file_id),
                 _ => None,
             },
-            K::DynamicFieldWildcards(owner) | K::DynamicFieldFinite(owner) => match owner.as_ref() {
-                DynamicFieldOwner::Table(site) => Some(site.file_id),
-                _ => None,
-            },
+            K::DynamicFieldWildcards(owner) | K::DynamicFieldFinite(owner) => {
+                match owner.as_ref() {
+                    DynamicFieldOwner::Table(site) => Some(site.file_id),
+                    _ => None,
+                }
+            }
             K::OperatorOwner(owner) => match owner.as_ref() {
                 LuaOperatorOwner::Table(site) => Some(site.file_id),
                 _ => None,

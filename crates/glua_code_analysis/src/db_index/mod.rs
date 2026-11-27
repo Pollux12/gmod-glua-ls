@@ -395,11 +395,13 @@ impl DbIndex {
                 .get_signature_index_mut()
                 .reset_inferred_guard(signature_id),
             K::Member(member_id) => self.get_member_index_mut().reset_member(member_id.to_id()),
-            K::MemberTransfer(member_id) => {
-                self.get_member_index_mut().reset_transfer(member_id.to_id())
-            }
+            K::MemberTransfer(member_id) => self
+                .get_member_index_mut()
+                .reset_transfer(member_id.to_id()),
             K::TypeContrib(id) => self.get_type_index_mut().retract_contributions(&id.to_id()),
-            K::PathClassContrib(id) => self.get_member_index_mut().retract_path_classes(&id.to_id()),
+            K::PathClassContrib(id) => self
+                .get_member_index_mut()
+                .retract_path_classes(&id.to_id()),
             K::OperatorContrib(id) => self
                 .get_operator_index_mut()
                 .retract_contributions(&id.to_id()),
@@ -659,9 +661,7 @@ impl DbIndex {
             | K::SpecialCallFile(_)
             | K::SpecialCallForDecl(..)
             | K::SpecialCallFor(..)
-            | K::FlowTree(_) => {
-                self.flow_index.fact_fingerprint(key)
-            }
+            | K::FlowTree(_) => self.flow_index.fact_fingerprint(key),
             K::CallTarget(_) | K::CallTargetRole(_) => self.call_target_index.fact_fingerprint(key),
             K::DynamicField(..)
             | K::DynamicFieldWildcards(_)
