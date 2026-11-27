@@ -628,16 +628,16 @@ impl LuaPropertyIndex {
     }
 
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
+        if let Some(owner_id) = key.as_property_owner() {
+            let Some(property_id) = self.property_owners_map.get(&owner_id) else {
+                return derivation::ABSENT;
+            };
+            return derivation::fingerprint_of(&(
+                self.properties.get(property_id),
+                self.signature_owner_by_property.get(property_id),
+            ));
+        }
         match key {
-            FactKey::Property(owner_id) => {
-                let Some(property_id) = self.property_owners_map.get(owner_id.as_ref()) else {
-                    return derivation::ABSENT;
-                };
-                derivation::fingerprint_of(&(
-                    self.properties.get(property_id),
-                    self.signature_owner_by_property.get(property_id),
-                ))
-            }
             FactKey::DeclDefault(decl_id) => {
                 derivation::fingerprint_opt(self.inferred_string_defaults.get(decl_id))
             }

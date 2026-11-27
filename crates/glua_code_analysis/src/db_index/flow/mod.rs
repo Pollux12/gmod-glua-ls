@@ -343,6 +343,22 @@ impl LuaFlowIndex {
                             .max(1)
                     })
             }
+            FactKey::SpecialCallForDecl(file_id, decl_id) => {
+                let var_ref_id = VarRefId::VarRef(*decl_id);
+                let mut effects = self
+                    .effects_in(file_id)
+                    .filter(|(_, effect)| effect.may_narrow(&var_ref_id))
+                    .peekable();
+                if effects.peek().is_none() {
+                    return derivation::ABSENT;
+                }
+                effects
+                    .map(|(position, effect)| {
+                        derivation::fingerprint_of(&(derivation::Local(position), &effect.target))
+                    })
+                    .fold(0, Fingerprint::wrapping_add)
+                    .max(1)
+            }
             FactKey::SpecialCallFor(file_id, var_ref_id) => {
                 let mut effects = self
                     .effects_in(file_id)

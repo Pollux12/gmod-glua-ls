@@ -58,7 +58,7 @@ impl LuaOperatorIndex {
             derivation::current()
         };
         if let Some(derivation_id) = holder {
-            derivation::note_write(|| FactKey::OperatorContrib(derivation_id));
+            derivation::note_write(|| FactKey::operator_contrib(derivation_id));
             self.derived.entry(derivation_id).or_default().push(id);
         }
         self.holders.entry(id).or_default().push(holder);
@@ -85,7 +85,7 @@ impl LuaOperatorIndex {
         if let Err(at) = ids.binary_search_by_key(&id.position, |existing| existing.position) {
             ids.insert(at, id);
         }
-        derivation::note_write(|| FactKey::OperatorOwner(owner.clone()));
+        derivation::note_write(|| FactKey::operator_owner(owner.clone()));
         derivation::note_write(|| FactKey::OperatorFile(id.file_id));
         true
     }
@@ -127,7 +127,7 @@ impl LuaOperatorIndex {
             }
         }
         let owner = operator.get_owner();
-        derivation::note_write(|| FactKey::OperatorOwner(owner.clone()));
+        derivation::note_write(|| FactKey::operator_owner(owner.clone()));
         let Some(operators_map) = self.type_operators_map.get_mut(owner) else {
             return;
         };
@@ -179,7 +179,7 @@ impl LuaOperatorIndex {
                 ids.sort_by(|left, right| {
                     operator_sort_key(file_order, left).cmp(&operator_sort_key(file_order, right))
                 });
-                derivation::note_write(|| FactKey::OperatorOwner(owner.clone()));
+                derivation::note_write(|| FactKey::operator_owner(owner.clone()));
             }
         }
     }
@@ -189,7 +189,7 @@ impl LuaOperatorIndex {
         owner: &LuaOperatorOwner,
         meta_method: LuaOperatorMetaMethod,
     ) -> Option<&Vec<LuaOperatorId>> {
-        derivation::note_read(|| FactKey::OperatorOwner(owner.clone()));
+        derivation::note_read(|| FactKey::operator_owner(owner.clone()));
         self.type_operators_map
             .get(owner)
             .and_then(|map| map.get(&meta_method))
@@ -213,7 +213,7 @@ impl LuaOperatorIndex {
         match key {
             FactKey::OperatorOwner(owner) => {
                 self.type_operators_map
-                    .get(owner)
+                    .get(owner.as_ref())
                     .map_or(derivation::ABSENT, |table| {
                         derivation::fingerprint_of(
                             &table
@@ -223,7 +223,9 @@ impl LuaOperatorIndex {
                         )
                     })
             }
-            FactKey::OperatorContrib(id) => derivation::fingerprint_opt(self.derived.get(id)),
+            FactKey::OperatorContrib(id) => {
+                derivation::fingerprint_opt(self.derived.get(&id.to_id()))
+            }
             FactKey::OperatorFile(file_id) => {
                 self.in_filed_operator_map
                     .get(file_id)
@@ -279,7 +281,7 @@ impl LuaIndex for LuaOperatorIndex {
             derivation::note_write(|| FactKey::OperatorFile(*file_id));
         }
         for owner in self.type_operators_map.keys() {
-            derivation::note_write(|| FactKey::OperatorOwner(owner.clone()));
+            derivation::note_write(|| FactKey::operator_owner(owner.clone()));
         }
         self.operators.clear();
         self.type_operators_map.clear();

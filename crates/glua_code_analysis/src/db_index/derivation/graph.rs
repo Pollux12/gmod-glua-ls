@@ -597,7 +597,7 @@ struct KeySlot {
     readers: Readers,
 }
 
-const _: () = assert!(std::mem::size_of::<KeySlot>() == 40);
+const _: () = assert!(std::mem::size_of::<KeySlot>() == 32);
 
 impl KeySlot {
     /// Whether the key is a query's output.
@@ -626,7 +626,7 @@ mod query_presence_tests {
 
     #[test]
     fn parallel_transport_query_slot_width_clone_and_recycle() {
-        assert_eq!(std::mem::size_of::<KeySlot>(), 40);
+        assert_eq!(std::mem::size_of::<KeySlot>(), 32);
         let mut graph = ReaderGraph::default();
         let query = HashedKey::new(FactKey::CallbackParams(LuaSignatureId::new(
             FileId::new(1),

@@ -1659,7 +1659,7 @@ impl LuaTypeIndex {
         let Some(id) = derivation::current() else {
             return;
         };
-        derivation::note_write(|| FactKey::TypeContrib(id));
+        derivation::note_write(|| FactKey::type_contrib(id));
         self.derived_contributions
             .entry(id)
             .or_default()
@@ -2737,7 +2737,7 @@ impl LuaTypeIndex {
     }
 
     pub fn get_definition_fact(&self, definition: &LuaDefinitionId) -> Option<&LuaTypeFact> {
-        derivation::note_read(|| FactKey::DefinitionFact(*definition));
+        derivation::note_read(|| FactKey::definition_fact(*definition));
         self.definition_facts.get(definition)
     }
 
@@ -2811,7 +2811,7 @@ impl LuaTypeIndex {
         if let Some(stored) = stored {
             if !stored.read.note(
                 || FactKey::type_cache(owner),
-                |key| matches!(key, FactKey::TypeCache(stored) if stored == owner),
+                |key| key.matches_type_owner(owner),
             ) {
                 derivation::note_type_cache_read(owner);
             }
@@ -3106,7 +3106,7 @@ impl LuaTypeIndex {
     pub(crate) fn reset_definition_fact(&mut self, definition: &LuaDefinitionId) {
         if self.definition_facts.remove(definition).is_some() {
             self.drop_definition_fact_refs(definition);
-            derivation::note_write(|| FactKey::DefinitionFact(*definition));
+            derivation::note_write(|| FactKey::definition_fact(*definition));
         }
     }
 
@@ -3119,7 +3119,7 @@ impl LuaTypeIndex {
         if self.definition_facts.get(&definition) != Some(&fact) {
             self.definition_facts.insert(definition, fact);
             self.refresh_definition_fact_refs(&definition);
-            derivation::note_write(|| FactKey::DefinitionFact(definition));
+            derivation::note_write(|| FactKey::definition_fact(definition));
         }
         file_id
     }
@@ -3581,14 +3581,14 @@ impl LuaTypeIndex {
             if lost {
                 lost_facts.push(crate::LostFact::new(
                     definition.file_id(),
-                    FactKey::DefinitionFact(definition),
+                    FactKey::definition_fact(definition),
                 ));
             }
         }
         fact_updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (definition, fact) in fact_updates {
             self.definition_facts.insert(definition, fact);
-            derivation::note_write(|| FactKey::DefinitionFact(definition));
+            derivation::note_write(|| FactKey::definition_fact(definition));
         }
         lost_facts
     }
@@ -3718,7 +3718,7 @@ impl LuaTypeIndex {
             );
         }
         if let FactKey::TypeContrib(id) = key {
-            return derivation::fingerprint_opt(self.derived_contributions.get(id));
+            return derivation::fingerprint_opt(self.derived_contributions.get(&id.to_id()));
         }
         if let FactKey::SourceTypeDecl(id) = key {
             if self
@@ -3733,23 +3733,22 @@ impl LuaTypeIndex {
                 &decl.map(|decl| (decl.kind(), decl.get_attribute_type())),
             );
         }
+        if let Some(owner) = key.as_type_owner() {
+            let Some(cache) = self.types.get(&owner) else {
+                return derivation::ABSENT;
+            };
+            let metadata = self.fact_metadata.get(&owner);
+            // What the statements left under a fallback moves the key
+            // too: the fallback was guessed from it.
+            return match self.statement_type(&owner).filter(|statement| {
+                statement.cache.as_ref() != Some(&cache.cache)
+                    || statement.metadata.as_ref() != metadata
+            }) {
+                Some(statement) => derivation::fingerprint_of(&(cache, metadata, statement)),
+                None => derivation::fingerprint_of(&(cache, metadata)),
+            };
+        }
         match key {
-            FactKey::TypeCache(owner) => {
-                let owner = owner.to_owner();
-                let Some(cache) = self.types.get(&owner) else {
-                    return derivation::ABSENT;
-                };
-                let metadata = self.fact_metadata.get(&owner);
-                // What the statements left under a fallback moves the key
-                // too: the fallback was guessed from it.
-                match self.statement_type(&owner).filter(|statement| {
-                    statement.cache.as_ref() != Some(&cache.cache)
-                        || statement.metadata.as_ref() != metadata
-                }) {
-                    Some(statement) => derivation::fingerprint_of(&(cache, metadata, statement)),
-                    None => derivation::fingerprint_of(&(cache, metadata)),
-                }
-            }
             FactKey::TypeFallbacks(file_id) => {
                 self.fallbacks
                     .get(file_id)
@@ -3767,7 +3766,7 @@ impl LuaTypeIndex {
                     })
             }
             FactKey::DefinitionFact(definition) => {
-                derivation::fingerprint_opt(self.definition_facts.get(definition))
+                derivation::fingerprint_opt(self.definition_facts.get(definition.as_ref()))
             }
             FactKey::TypeDecl(decl_id) => self
                 .full_name_type_map
@@ -4161,7 +4160,7 @@ impl LuaIndex for LuaTypeIndex {
         });
         for definition in dropped_definitions {
             self.drop_definition_fact_refs(&definition);
-            derivation::note_write(|| FactKey::DefinitionFact(definition));
+            derivation::note_write(|| FactKey::definition_fact(definition));
         }
 
         if !changed_files.is_empty() {
@@ -4394,7 +4393,7 @@ impl LuaTypeIndex {
             derivation::note_write(|| FactKey::MemberCollection(*member_id));
         }
         for definition in self.definition_facts.keys() {
-            derivation::note_write(|| FactKey::DefinitionFact(*definition));
+            derivation::note_write(|| FactKey::definition_fact(*definition));
         }
     }
 }
@@ -5643,7 +5642,7 @@ mod remap_walker_tests {
             index.remap_file_identities(&deletion, &HashSet::default()),
             [crate::LostFact::new(
                 consumer,
-                FactKey::DefinitionFact(definition)
+                FactKey::definition_fact(definition)
             )],
         );
     }

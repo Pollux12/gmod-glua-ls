@@ -197,7 +197,7 @@ impl Vfs {
     pub fn file_at(&self, uri: &Uri) -> Option<FileId> {
         let path = uri_to_file_path(uri)?;
         crate::db_index::derivation::note_read(|| {
-            crate::db_index::derivation::FactKey::PathFile(Arc::from(path.as_path()))
+            crate::db_index::derivation::FactKey::path_file(path.clone())
         });
         self.occupant(&path)
     }

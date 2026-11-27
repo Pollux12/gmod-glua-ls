@@ -46,7 +46,7 @@ pub fn remap_into_file(db: &mut DbIndex, remap: &FileRemap) -> Vec<LostFact> {
         lost.extend(
             forgotten
                 .iter()
-                .map(|member_id| LostFact::new(member_id.file_id, FactKey::Member(*member_id))),
+                .map(|member_id| LostFact::new(member_id.file_id, FactKey::member(*member_id))),
         );
         lost.extend(
             typed
@@ -62,10 +62,7 @@ pub fn remap_into_file(db: &mut DbIndex, remap: &FileRemap) -> Vec<LostFact> {
         .reader_graph()
         .derivations_of_file(remap.file_id)
         .flat_map(|id| db.reader_graph().outputs_of(id))
-        .filter_map(|key| match key {
-            FactKey::TypeCache(owner) => Some(owner.to_owner()),
-            _ => None,
-        })
+        .filter_map(FactKey::as_type_owner)
         .collect::<rustc_hash::FxHashSet<_>>();
     lost.extend(
         db.get_type_index_mut()

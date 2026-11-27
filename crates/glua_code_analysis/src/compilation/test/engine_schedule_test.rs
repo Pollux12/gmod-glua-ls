@@ -201,8 +201,8 @@ end
                 .count()
         };
 
-        assert!(user_readers(FactKey::MemberOwnerFields(widget.clone())) > 0);
-        assert_eq!(user_readers(FactKey::MemberOwnerMap(widget)), 0);
+        assert!(user_readers(FactKey::member_owner_fields(widget.clone())) > 0);
+        assert_eq!(user_readers(FactKey::member_owner_map(widget)), 0);
     }
 
     #[test]

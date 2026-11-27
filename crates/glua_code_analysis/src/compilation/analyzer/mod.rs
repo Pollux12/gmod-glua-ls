@@ -821,8 +821,8 @@ fn touch_paths(db: &mut DbIndex, file_id: FileId, touched: &mut HashSet<derivati
         .into_iter()
         .chain(vfs.get_file_path(&file_id).cloned())
     {
-        touched.insert(derivation::HashedKey::new(derivation::FactKey::PathFile(
-            Arc::from(path),
+        touched.insert(derivation::HashedKey::new(derivation::FactKey::path_file(
+            path,
         )));
     }
 }
@@ -1180,7 +1180,7 @@ fn follow_edits(
         // A key naming a position the edit destroyed is taken again by the
         // derivation that wrote the member.
         for member_id in db.get_member_index_mut().remap_expr_keys(&remap) {
-            let key = derivation::HashedKey::new(derivation::FactKey::Member(member_id));
+            let key = derivation::HashedKey::new(derivation::FactKey::member(member_id));
             for producer in db.reader_graph().producers(&key).collect::<Vec<_>>() {
                 rerun(engine, producer);
             }

@@ -70,7 +70,7 @@ impl LuaDeclIndex {
         };
         let decl_id = decl.get_id();
         derivation::note_write(|| FactKey::Decl(decl_id));
-        derivation::note_write(|| FactKey::DeclContrib(holder));
+        derivation::note_write(|| FactKey::decl_contrib(holder));
         self.derived_decl_ids
             .entry(holder)
             .or_default()
@@ -151,7 +151,9 @@ impl LuaDeclIndex {
                     .and_then(|tree| tree.get_decl(decl_id))
                     .or_else(|| self.derived_decls.get(decl_id).map(|(decl, _)| decl)),
             ),
-            FactKey::DeclContrib(id) => derivation::fingerprint_opt(self.derived_decl_ids.get(id)),
+            FactKey::DeclContrib(id) => {
+                derivation::fingerprint_opt(self.derived_decl_ids.get(&id.to_id()))
+            }
             FactKey::DeclTree(file_id) => self
                 .decl_trees
                 .get(file_id)

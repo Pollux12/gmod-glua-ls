@@ -79,8 +79,8 @@ mod test {
             .collect::<Vec<_>>();
         assert_eq!(
             (
-                outputs.contains(&FactKey::MemberOwnerMap(owner.clone())),
-                outputs.contains(&FactKey::MemberOwnerPresence(owner)),
+                outputs.contains(&FactKey::member_owner_map(owner.clone())),
+                outputs.contains(&FactKey::member_owner_presence(owner)),
             ),
             (true, false)
         );

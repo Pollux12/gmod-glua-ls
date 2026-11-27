@@ -373,7 +373,7 @@ impl LuaReferenceIndex {
                 .copied()
                 .unwrap_or(derivation::ABSENT),
             FactKey::ReferenceContrib(id) => {
-                derivation::fingerprint_opt(self.derived_index_reference_holders.get(id))
+                derivation::fingerprint_opt(self.derived_index_reference_holders.get(&id.to_id()))
             }
             _ => {
                 debug_assert!(false, "{key:?} is not a reference fact");
@@ -582,7 +582,7 @@ impl LuaReferenceIndex {
         if !derivation::writes_source()
             && let Some(holder) = derivation::current()
         {
-            derivation::note_write(|| FactKey::ReferenceContrib(holder));
+            derivation::note_write(|| FactKey::reference_contrib(holder));
             self.derived_index_reference_holders
                 .entry(holder)
                 .or_default()

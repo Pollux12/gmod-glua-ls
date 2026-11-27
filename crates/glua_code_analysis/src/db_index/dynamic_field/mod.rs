@@ -664,7 +664,7 @@ impl DynamicFieldIndex {
         let definition = InFiled::new(site.file_id, range);
         let is_new_definition = insert_definition(definitions, definition);
         if is_new_definition {
-            derivation::note_write(|| FactKey::DynamicFieldWildcards(owner.clone()));
+            derivation::note_write(|| FactKey::dynamic_field_wildcards(owner.clone()));
             self.site_record(site).push_wildcard(owner, range);
         }
         is_new_definition
@@ -728,10 +728,10 @@ impl DynamicFieldIndex {
                             self.wildcard_definitions.remove(&owner);
                         }
                     }
-                    derivation::note_write(|| FactKey::DynamicFieldWildcards(owner.clone()));
+                    derivation::note_write(|| FactKey::dynamic_field_wildcards(owner.clone()));
                 }
                 for (owner, member_id) in data.finite {
-                    derivation::note_write(|| FactKey::DynamicFieldFinite(owner.clone()));
+                    derivation::note_write(|| FactKey::dynamic_field_finite(owner.clone()));
                     if let Some(members) = self.finite_named_members.get_mut(&owner) {
                         members.remove(&member_id);
                         if members.is_empty() {
@@ -871,7 +871,7 @@ impl DynamicFieldIndex {
                     self.note_dynamic_write(owner.clone(), Some(field_name));
                 }
                 if has_wildcards {
-                    derivation::note_write(|| FactKey::DynamicFieldWildcards(owner.clone()));
+                    derivation::note_write(|| FactKey::dynamic_field_wildcards(owner.clone()));
                 }
                 self.field_definitions.remove(owner);
                 self.direct_field_definitions.remove(owner);
@@ -1158,7 +1158,7 @@ impl DynamicFieldIndex {
             .or_default()
             .insert(member_id);
         if is_new {
-            derivation::note_write(|| FactKey::DynamicFieldFinite(owner.clone()));
+            derivation::note_write(|| FactKey::dynamic_field_finite(owner.clone()));
             self.site_record(site).push_finite(owner, member_id);
         }
         is_new
@@ -1175,7 +1175,7 @@ impl DynamicFieldIndex {
         let Some(members) = self.finite_named_members.get_mut(owner) else {
             return;
         };
-        derivation::note_write(|| FactKey::DynamicFieldFinite(owner.clone()));
+        derivation::note_write(|| FactKey::dynamic_field_finite(owner.clone()));
         members.remove(&member_id);
         if members.is_empty() {
             self.finite_named_members.remove(owner);
@@ -1193,14 +1193,14 @@ impl DynamicFieldIndex {
         owner: &DynamicFieldOwner,
         member_id: LuaMemberId,
     ) -> bool {
-        derivation::note_read(|| FactKey::DynamicFieldFinite(owner.clone()));
+        derivation::note_read(|| FactKey::dynamic_field_finite(owner.clone()));
         self.finite_named_members
             .get(owner)
             .is_some_and(|members| members.contains(&member_id))
     }
 
     pub fn owner_has_finite_named_members(&self, owner: &DynamicFieldOwner) -> bool {
-        derivation::note_read(|| FactKey::DynamicFieldFinite(owner.clone()));
+        derivation::note_read(|| FactKey::dynamic_field_finite(owner.clone()));
         self.finite_named_members
             .get(owner)
             .is_some_and(|members| !members.is_empty())
@@ -1251,7 +1251,7 @@ impl DynamicFieldIndex {
     }
 
     pub fn get_wildcard_definitions(&self, owner: &DynamicFieldOwner) -> Vec<InFiled<TextRange>> {
-        derivation::note_read(|| FactKey::DynamicFieldWildcards(owner.clone()));
+        derivation::note_read(|| FactKey::dynamic_field_wildcards(owner.clone()));
         self.wildcard_definitions
             .get(owner)
             .cloned()
@@ -1259,7 +1259,7 @@ impl DynamicFieldIndex {
     }
 
     pub fn has_wildcard_definitions(&self, owner: &DynamicFieldOwner) -> bool {
-        derivation::note_read(|| FactKey::DynamicFieldWildcards(owner.clone()));
+        derivation::note_read(|| FactKey::dynamic_field_wildcards(owner.clone()));
         self.wildcard_definitions
             .get(owner)
             .is_some_and(|definitions| !definitions.is_empty())
@@ -1362,8 +1362,8 @@ impl DynamicFieldIndex {
             return;
         }
         derivation::note_write(|| FactKey::dynamic_field(owner.clone(), None));
-        derivation::note_write(|| FactKey::DynamicFieldWildcards(owner.clone()));
-        derivation::note_write(|| FactKey::DynamicFieldFinite(owner.clone()));
+        derivation::note_write(|| FactKey::dynamic_field_wildcards(owner.clone()));
+        derivation::note_write(|| FactKey::dynamic_field_finite(owner.clone()));
         for field_name in self.owner_field_names(owner) {
             derivation::note_write(|| {
                 FactKey::dynamic_field(owner.clone(), Some(field_name.into()))
@@ -1567,11 +1567,11 @@ impl DynamicFieldIndex {
                 }
             },
             FactKey::DynamicFieldWildcards(owner) => {
-                derivation::fingerprint_opt(self.wildcard_definitions.get(owner))
+                derivation::fingerprint_opt(self.wildcard_definitions.get(owner.as_ref()))
             }
             FactKey::DynamicFieldFinite(owner) => {
                 self.finite_named_members
-                    .get(owner)
+                    .get(owner.as_ref())
                     .map_or(derivation::ABSENT, |members| {
                         derivation::fingerprint_of(
                             &members

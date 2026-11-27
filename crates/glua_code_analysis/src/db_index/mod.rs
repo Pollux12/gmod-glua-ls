@@ -364,10 +364,11 @@ impl DbIndex {
     /// order.
     pub(crate) fn reset_fact(&mut self, key: &derivation::FactKey) {
         use derivation::FactKey as K;
+        if let Some(owner) = key.as_type_owner() {
+            self.get_type_index_mut().reset_type_cache(&owner);
+            return;
+        }
         match key {
-            K::TypeCache(owner) => self
-                .get_type_index_mut()
-                .reset_type_cache(&owner.to_owner()),
             K::TypeFallbacks(file_id) => self.get_type_index_mut().retract_fallbacks(*file_id),
             K::HelperScan(file_id) => self.remove_helper_scan(*file_id),
             K::RoleMentions(file_id) => self.remove_role_mentions(*file_id),
@@ -393,14 +394,20 @@ impl DbIndex {
             K::InferredGuard(signature_id) => self
                 .get_signature_index_mut()
                 .reset_inferred_guard(signature_id),
-            K::Member(member_id) => self.get_member_index_mut().reset_member(*member_id),
-            K::MemberTransfer(member_id) => self.get_member_index_mut().reset_transfer(*member_id),
-            K::TypeContrib(id) => self.get_type_index_mut().retract_contributions(id),
-            K::PathClassContrib(id) => self.get_member_index_mut().retract_path_classes(id),
-            K::OperatorContrib(id) => self.get_operator_index_mut().retract_contributions(id),
-            K::ReferenceContrib(id) => self.get_reference_index_mut().retract_index_references(id),
+            K::Member(member_id) => self.get_member_index_mut().reset_member(member_id.to_id()),
+            K::MemberTransfer(member_id) => {
+                self.get_member_index_mut().reset_transfer(member_id.to_id())
+            }
+            K::TypeContrib(id) => self.get_type_index_mut().retract_contributions(&id.to_id()),
+            K::PathClassContrib(id) => self.get_member_index_mut().retract_path_classes(&id.to_id()),
+            K::OperatorContrib(id) => self
+                .get_operator_index_mut()
+                .retract_contributions(&id.to_id()),
+            K::ReferenceContrib(id) => self
+                .get_reference_index_mut()
+                .retract_index_references(&id.to_id()),
             K::DeclContrib(id) => {
-                for decl in self.get_decl_index_mut().retract_derived_decls(id) {
+                for decl in self.get_decl_index_mut().retract_derived_decls(&id.to_id()) {
                     if decl.is_global() {
                         self.get_global_index_mut()
                             .remove_global_decl(decl.get_name(), decl.get_id());
@@ -572,7 +579,9 @@ impl DbIndex {
     fn fact_fingerprint_in_file(&self, key: &derivation::FactKey) -> derivation::Fingerprint {
         use derivation::FactKey as K;
         match key {
-            K::TypeCache(_)
+            K::TypeCacheDecl(_)
+            | K::TypeCacheMember(_)
+            | K::TypeCacheSyntax(_)
             | K::TypeFallbacks(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)
@@ -646,7 +655,11 @@ impl DbIndex {
             | K::ModulePath(_)
             | K::ModuleNamespace(_)
             | K::ModuleFiles => self.modules_index.fact_fingerprint(key),
-            K::SpecialCall(..) | K::SpecialCallFile(_) | K::SpecialCallFor(..) | K::FlowTree(_) => {
+            K::SpecialCall(..)
+            | K::SpecialCallFile(_)
+            | K::SpecialCallForDecl(..)
+            | K::SpecialCallFor(..)
+            | K::FlowTree(_) => {
                 self.flow_index.fact_fingerprint(key)
             }
             K::CallTarget(_) | K::CallTargetRole(_) => self.call_target_index.fact_fingerprint(key),
@@ -722,7 +735,11 @@ impl DbIndex {
                 .function_summaries
                 .get(file_id)
                 .map_or(derivation::ABSENT, stored_fact_fingerprint),
-            K::Property(_) | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
+            K::PropertyTypeDecl(_)
+            | K::PropertyMember(_)
+            | K::PropertyDecl(_)
+            | K::PropertySignature(_)
+            | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
             K::Global(_) | K::GlobalScan => self.global_index.fact_fingerprint(key),
             K::References(_)
             | K::DeclReferences(_)

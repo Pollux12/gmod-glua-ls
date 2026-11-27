@@ -183,7 +183,7 @@ vgui.Register("cityrp_Character_Money", PANEL, "DPanel")
         let producers = db
             .reader_graph()
             .producers(&crate::db_index::derivation::HashedKey::new(
-                FactKey::Member(field),
+                FactKey::member(field),
             ))
             .map(|producer| producer.kind)
             .filter(|kind| *kind != DerivationKind::Source)
@@ -191,7 +191,7 @@ vgui.Register("cityrp_Character_Money", PANEL, "DPanel")
         let transfers = db
             .reader_graph()
             .producers(&crate::db_index::derivation::HashedKey::new(
-                FactKey::MemberTransfer(field),
+                FactKey::member_transfer(field),
             ))
             .map(|producer| producer.kind)
             .collect::<Vec<_>>();

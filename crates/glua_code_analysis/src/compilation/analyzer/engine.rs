@@ -6814,7 +6814,7 @@ function holder.receiver:Use() end
             .rekey_member(member, crate::LuaMemberKey::name("renamed"))
             .unwrap();
         let slot = HashedKey::new(FactKey::member_slot(owner.clone(), key));
-        let map = HashedKey::new(FactKey::MemberOwnerMap(owner));
+        let map = HashedKey::new(FactKey::member_owner_map(owner));
         db.reader_graph().forget_fingerprint(&slot);
         db.reader_graph().forget_fingerprint(&map);
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
