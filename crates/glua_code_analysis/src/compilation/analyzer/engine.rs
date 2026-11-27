@@ -716,6 +716,10 @@ pub(crate) struct Engine {
     serial_stage: bool,
     /// What superstep tasks took, to start the costliest first.
     task_costs: TaskCosts,
+    /// Keys whose readers were checked during this run, up to a small cap so
+    /// incremental consumers (e.g. `SharedDiagnosticComponentCache`) can skip
+    /// re-fingerprinting untouched files; `None` once the cap is exceeded.
+    touched_keys: Option<FxHashSet<HashedKey>>,
     /// The groups a worker superstep that stopped left unrun, by file: the
     /// next superstep runs them as they were decided before it takes another
     /// entry.
@@ -858,9 +862,14 @@ impl Engine {
             next_round: Queue::new(schedule),
             to_follow: edits.clone(),
             edits,
+            touched_keys: Some(FxHashSet::default()),
             unsettled_panics: cfg!(debug_assertions) || check_convergence(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn take_touched_keys(&mut self) -> Option<FxHashSet<HashedKey>> {
+        self.touched_keys.take()
     }
 
     /// Stops a yielding slice between two evaluations while `interrupt` is set.
@@ -1168,6 +1177,7 @@ impl Engine {
         db: &DbIndex,
         keys: impl IntoIterator<Item = &'a HashedKey>,
     ) {
+        const MAX_TRACKED_TOUCHED_KEYS: usize = 32_768;
         let keys = keys.into_iter().collect::<Vec<_>>();
         if db.reader_graph().has_diagnostics() {
             self.diagnostic_writes.extend(keys.iter().filter_map(|key| {
@@ -1178,6 +1188,16 @@ impl Engine {
         }
         let found = self.stale_readers_of(db, &keys);
         let derived = self.derived_keys_to_check(db, &keys);
+        if let Some(tracked) = &mut self.touched_keys {
+            if tracked.len().saturating_add(keys.len()).saturating_add(derived.len())
+                > MAX_TRACKED_TOUCHED_KEYS
+            {
+                self.touched_keys = None;
+            } else {
+                tracked.extend(keys.iter().map(|key| (*key).clone()));
+                tracked.extend(derived.iter().cloned());
+            }
+        }
         for (key, readers) in keys.into_iter().zip(found) {
             self.queue_readers(db, key, readers);
         }

@@ -2723,9 +2723,7 @@ impl ReaderGraph {
     /// stamp arrays after a bulk build settles.
     pub fn shrink_reader_sets(&mut self) {
         use rayon::prelude::*;
-        if self.table.windows.is_empty() && self.table.held.is_empty() {
-            self.table.stamps.clear_and_free();
-        }
+        self.clear_stamps_if_settled();
         for derivs in self.by_file.values_mut() {
             derivs.shrink_to_fit();
         }
@@ -2737,6 +2735,13 @@ impl ReaderGraph {
                 slot.readers.shrink_to_fit();
             }
         });
+    }
+
+    /// Frees ephemeral per-reanalysis stamp arrays when no windows are open.
+    pub fn clear_stamps_if_settled(&mut self) {
+        if self.table.windows.is_empty() && self.table.held.is_empty() {
+            self.table.stamps.clear_and_free();
+        }
     }
 
     /// Frees the ephemeral fingerprint cache (and stamps if no windows are open)

@@ -46,11 +46,73 @@ pub struct LuaCompilation {
     interrupt: Arc<AtomicBool>,
     /// Drawn afresh whenever the index may change; see [`Self::index_revision`].
     index_revision: u64,
+    /// Small-edit delta from an earlier `index_revision` to the current one,
+    /// letting downstream caches skip re-fingerprinting untouched keys.
+    delta: Option<IndexDelta>,
+    /// Revision and edited files for the re-analysis currently in progress.
+    update_start_revision: Option<u64>,
+    update_files: rustc_hash::FxHashSet<FileId>,
     /// The scripted scopes, lent to each re-analysis.
     scopes: analyzer::ScopesCache,
     /// Whether re-analyses leave worker supersteps' tasks to
     /// [`Self::run_detached_tasks`]; see [`Self::set_detached_tasks`].
     detach_tasks: bool,
+}
+
+/// Keys and files touched between `from_revision` and `to_revision`.
+#[derive(Debug)]
+pub(crate) struct IndexDelta {
+    pub(crate) from_revision: u64,
+    pub(crate) to_revision: u64,
+    pub(crate) touched_keys: rustc_hash::FxHashSet<derivation::HashedKey>,
+    pub(crate) edited_files: rustc_hash::FxHashSet<FileId>,
+}
+
+impl IndexDelta {
+    pub(crate) fn may_have_moved(&self, key: &derivation::HashedKey) -> bool {
+        if self.touched_keys.contains(key) {
+            return true;
+        }
+        if let Some(base) = key.base()
+            && self.touched_keys.contains(&derivation::HashedKey::new(base))
+        {
+            return true;
+        }
+        match key.key() {
+            derivation::FactKey::Member(id) => {
+                if self
+                    .touched_keys
+                    .contains(&derivation::HashedKey::new(derivation::FactKey::MemberHome(
+                        *id,
+                    )))
+                    || self.touched_keys.contains(&derivation::HashedKey::new(
+                        derivation::FactKey::MemberObject(*id),
+                    ))
+                    || self.touched_keys.contains(&derivation::HashedKey::new(
+                        derivation::FactKey::MemberMarks(*id),
+                    ))
+                {
+                    return true;
+                }
+            }
+            derivation::FactKey::GmodInferFile(file_id) => {
+                if self
+                    .touched_keys
+                    .contains(&derivation::HashedKey::new(derivation::FactKey::GmodRealm(
+                        *file_id,
+                    )))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        key.positional_file()
+            .is_some_and(|file_id| self.edited_files.contains(&file_id))
+            || key
+                .owning_file()
+                .is_some_and(|file_id| self.edited_files.contains(&file_id))
+    }
 }
 
 /// Where the re-analysis in progress stands after
@@ -82,6 +144,9 @@ impl LuaCompilation {
             reanalysis: Mutex::default(),
             interrupt: Arc::default(),
             index_revision: next_index_revision(),
+            delta: None,
+            update_start_revision: None,
+            update_files: Default::default(),
             scopes: analyzer::ScopesCache::default(),
             detach_tasks: false,
         };
@@ -128,7 +193,9 @@ impl LuaCompilation {
         if file_ids.is_empty() {
             return;
         }
+        let previous_revision = self.index_revision;
         self.index_revision = next_index_revision();
+        self.update_files.extend(file_ids.iter().copied());
         if let Some(log) = &mut self.batch_log {
             log.push(file_ids.clone());
         }
@@ -140,6 +207,7 @@ impl LuaCompilation {
         match reanalysis {
             Some(reanalysis) => reanalysis.take(&mut self.db, file_ids, edits),
             None => {
+                self.update_start_revision = Some(previous_revision);
                 let mut begun = analyzer::Reanalysis::begin(
                     &mut self.db,
                     file_ids,
@@ -185,6 +253,34 @@ impl LuaCompilation {
         let reanalysis = session.take().expect("a re-analysis in progress");
         let reanalysed = reanalysis.finish(&mut self.db);
         self.scopes = reanalysed.scopes;
+        let mut edited_files = std::mem::take(&mut self.update_files);
+        edited_files.extend(reanalysed.evaluated_files.iter().copied());
+        let start_revision = self.update_start_revision.take();
+        const MAX_DELTA_KEYS: usize = 32_768;
+        match (start_revision, reanalysed.touched_keys) {
+            (Some(start_rev), Some(touched_keys)) => match &mut self.delta {
+                Some(existing)
+                    if existing.to_revision == start_rev
+                        && existing.touched_keys.len().saturating_add(touched_keys.len())
+                            <= MAX_DELTA_KEYS =>
+                {
+                    existing.to_revision = self.index_revision;
+                    existing.touched_keys.extend(touched_keys);
+                    existing.edited_files.extend(edited_files);
+                }
+                _ => {
+                    self.delta = Some(IndexDelta {
+                        from_revision: start_rev,
+                        to_revision: self.index_revision,
+                        touched_keys,
+                        edited_files,
+                    });
+                }
+            },
+            _ => {
+                self.delta = None;
+            }
+        }
         self.last_evaluated_files = reanalysed.evaluated_files;
         self.last_stats = reanalysed.stats;
         crate::release_analysis_caches_with(|| {});
@@ -466,6 +562,9 @@ impl LuaCompilation {
             reanalysis: Mutex::default(),
             interrupt: Arc::default(),
             index_revision: self.index_revision,
+            delta: None,
+            update_start_revision: None,
+            update_files: Default::default(),
             scopes: self.scopes.clone(),
             detach_tasks: self.detach_tasks,
         }
@@ -577,6 +676,7 @@ impl LuaCompilation {
         self.file_diagnostic_reads();
         self.install_detached();
         self.index_revision = next_index_revision();
+        self.delta = None;
         &mut self.db
     }
 
@@ -586,6 +686,12 @@ impl LuaCompilation {
     /// the other that neither has written since.
     pub fn index_revision(&self) -> u64 {
         self.index_revision
+    }
+
+    pub(crate) fn delta_since(&self, revision: u64) -> Option<&IndexDelta> {
+        self.delta.as_ref().filter(|delta| {
+            delta.from_revision == revision && delta.to_revision == self.index_revision
+        })
     }
 
     /// Drops the scripted-class scopes held, for the next re-analysis to scan
@@ -601,6 +707,7 @@ impl LuaCompilation {
         self.install_detached();
         if affects_index {
             self.index_revision = next_index_revision();
+            self.delta = None;
             self.scopes = analyzer::ScopesCache::default();
         }
         self.emmyrc = config.clone();

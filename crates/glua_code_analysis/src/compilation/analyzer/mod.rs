@@ -248,7 +248,7 @@ fn live_paths(db: &DbIndex) -> HashMap<FileId, Option<PathBuf>> {
     let vfs = db.get_vfs();
     vfs.get_all_local_file_ids()
         .into_iter()
-        .filter(|file_id| vfs.get_syntax_tree(file_id).is_some())
+        .filter(|file_id| vfs.has_file(file_id))
         .map(|file_id| (file_id, vfs.get_file_path(&file_id).cloned()))
         .collect()
 }
@@ -284,7 +284,7 @@ impl HeldScopes {
         let mut live = HashSet::default();
         let mut changed = Vec::new();
         for file_id in vfs.get_all_local_file_ids() {
-            if vfs.get_syntax_tree(&file_id).is_none() {
+            if !vfs.has_file(&file_id) {
                 continue;
             }
             live.insert(file_id);
@@ -396,6 +396,8 @@ pub(crate) struct Reanalysed {
     pub(crate) stats: engine::EngineStats,
     /// The scripted scopes, to lend the next re-analysis.
     pub(crate) scopes: ScopesCache,
+    /// Keys touched during this re-analysis, when small enough to track.
+    pub(crate) touched_keys: Option<HashSet<derivation::HashedKey>>,
 }
 
 /// A re-analysis in progress. It re-analyses files from their current text:
@@ -682,12 +684,19 @@ impl Reanalysis {
     pub(crate) fn finish(mut self, db: &mut DbIndex) -> Reanalysed {
         self.wrap_up(db);
         self.check_stale(db);
-        db.reader_graph_mut().shrink_reader_sets();
+        let evaluated_files = self.engine.evaluated_files();
+        if evaluated_files.len() >= 64 {
+            db.reader_graph_mut().shrink_reader_sets();
+        } else {
+            db.reader_graph_mut().clear_stamps_if_settled();
+        }
+        let touched_keys = self.engine.take_touched_keys();
         Reanalysed {
             stale_diagnostics: self.stale.take().unwrap_or_default(),
-            evaluated_files: self.engine.evaluated_files(),
+            evaluated_files,
             stats: self.engine.stats().clone(),
             scopes: self.scopes,
+            touched_keys,
         }
     }
 }
@@ -919,7 +928,7 @@ fn replace_files(
     let live_files = file_ids
         .iter()
         .copied()
-        .filter(|file_id| db.get_vfs().get_syntax_tree(file_id).is_some())
+        .filter(|file_id| db.get_vfs().has_file(file_id))
         .collect::<HashSet<_>>();
     let foreign = file_ids
         .iter()
@@ -1060,7 +1069,7 @@ fn replace_files(
     let live = file_ids
         .iter()
         .copied()
-        .filter(|file_id| db.get_vfs().get_syntax_tree(file_id).is_some())
+        .filter(|file_id| db.get_vfs().has_file(file_id))
         .collect::<Vec<_>>();
     for file_id in &live {
         let dependencies = db.get_file_dependencies_index_mut();
