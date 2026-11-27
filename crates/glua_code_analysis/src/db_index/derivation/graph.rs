@@ -358,37 +358,50 @@ fn positional_files(key: &FactKey) -> impl Iterator<Item = FileId> {
 /// sorted and deduplicated per file.
 fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, Vec<KeyIdx>> {
     use rayon::prelude::*;
-    let mut pairs = keys
+    let shards: Vec<FxHashMap<FileId, Vec<KeyIdx>>> = keys
         .pages()
         .par_iter()
         .enumerate()
-        .flat_map_iter(|(page, slots)| {
-            slots.iter().enumerate().flat_map(move |(offset, entry)| {
-                let slot =
-                    KeyIdx::try_from(page * PAGE + offset).expect("fewer than 2^32 fact keys");
-                entry
-                    .key
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(positional_files)
-                    .map(move |file_id| (file_id, slot))
-            })
-        })
-        .collect::<Vec<_>>();
-    pairs.par_sort_unstable();
-    pairs
-        .par_chunk_by(|left, right| left.0 == right.0)
-        .map(|group| {
-            let mut slots = Vec::with_capacity(group.len());
-            for &(_, slot) in group {
-                if slots.last().copied() != Some(slot) {
-                    slots.push(slot);
+        .fold(
+            FxHashMap::<FileId, Vec<KeyIdx>>::default,
+            |mut acc, (page, slots)| {
+                let base = page * PAGE;
+                for (offset, entry) in slots.iter().enumerate() {
+                    let Some(key) = entry.key.as_ref() else {
+                        continue;
+                    };
+                    let slot = KeyIdx::try_from(base + offset).expect("fewer than 2^32 fact keys");
+                    for file_id in positional_files(key) {
+                        let list = acc.entry(file_id).or_default();
+                        if list.last().copied() != Some(slot) {
+                            list.push(slot);
+                        }
+                    }
+                }
+                acc
+            },
+        )
+        .collect();
+    let mut merged: FxHashMap<FileId, Vec<KeyIdx>> = FxHashMap::default();
+    for shard in shards {
+        for (file_id, mut slots) in shard {
+            match merged.entry(file_id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(slots);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().append(&mut slots);
                 }
             }
-            slots.shrink_to_fit();
-            (group[0].0, slots)
-        })
-        .collect()
+        }
+    }
+    let mut entries: Vec<(FileId, Vec<KeyIdx>)> = merged.into_iter().collect();
+    entries.par_iter_mut().for_each(|(_, slots)| {
+        slots.sort_unstable();
+        slots.dedup();
+        slots.shrink_to_fit();
+    });
+    entries.into_iter().collect()
 }
 
 /// Inline storage for up to 3 `u32` slot indices without a heap allocation
@@ -674,10 +687,25 @@ mod query_presence_tests {
     }
 }
 
-/// Single-allocation delta-varint reader group: header followed inline by
-/// `cap` bytes of delta-varint encoded sorted `DerivIdx`s.
+/// Compact 16-byte header for small delta-varint reader groups (`count <= u16::MAX`,
+/// `cap <= 255`), which covers the vast majority of groups. Tagged via bit 0 of
+/// [`CompactGroup`]'s 8-byte-aligned pointer.
 #[repr(C)]
-struct GroupHeader {
+struct SmallGroupHeader {
+    seen: Fingerprint,
+    last: DerivIdx,
+    count: u16,
+    len: u8,
+    cap: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<SmallGroupHeader>() == 16);
+const _: () = assert!(std::mem::align_of::<SmallGroupHeader>() == 8);
+
+/// Full 24-byte header for large delta-varint reader groups (`count > u16::MAX` or
+/// `cap > 255`). Untagged (bit 0 = 0) in [`CompactGroup`].
+#[repr(C)]
+struct LargeGroupHeader {
     seen: Fingerprint,
     last: DerivIdx,
     count: u32,
@@ -685,7 +713,16 @@ struct GroupHeader {
     cap: u32,
 }
 
-struct CompactGroup(std::ptr::NonNull<GroupHeader>);
+const _: () = assert!(std::mem::size_of::<LargeGroupHeader>() == 24);
+const _: () = assert!(std::mem::align_of::<LargeGroupHeader>() == 8);
+
+/// Single-allocation delta-varint reader group: either a 16-byte
+/// [`SmallGroupHeader`] (pointer bit 0 = 1) or a 24-byte [`LargeGroupHeader`]
+/// (pointer bit 0 = 0), followed inline by `cap` bytes of delta-varint encoded
+/// sorted `DerivIdx`s.
+struct CompactGroup(std::ptr::NonNull<u8>);
+
+const _: () = assert!(std::mem::size_of::<CompactGroup>() == 8);
 
 // SAFETY: `CompactGroup` exclusively owns its heap allocation with no interior
 // mutability, identical to `Box<T>`.
@@ -693,60 +730,180 @@ unsafe impl Send for CompactGroup {}
 unsafe impl Sync for CompactGroup {}
 
 impl CompactGroup {
+    const SMALL_TAG: usize = 1;
+
     #[inline]
-    fn layout(cap: u32) -> std::alloc::Layout {
+    fn is_small(&self) -> bool {
+        (self.0.as_ptr().addr() & Self::SMALL_TAG) != 0
+    }
+
+    #[inline]
+    fn untagged(&self) -> *mut u8 {
+        self.0.as_ptr().map_addr(|addr| addr & !Self::SMALL_TAG)
+    }
+
+    #[inline]
+    fn small_layout(cap: u8) -> std::alloc::Layout {
         std::alloc::Layout::from_size_align(
-            std::mem::size_of::<GroupHeader>() + cap as usize,
-            std::mem::align_of::<GroupHeader>(),
+            std::mem::size_of::<SmallGroupHeader>() + cap as usize,
+            std::mem::align_of::<SmallGroupHeader>(),
         )
-        .expect("valid CompactGroup layout")
+        .expect("valid SmallGroupHeader layout")
     }
 
     #[inline]
-    fn header(&self) -> &GroupHeader {
-        // SAFETY: `self.0` always points to an initialized `GroupHeader`.
-        unsafe { self.0.as_ref() }
+    fn large_layout(cap: u32) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(
+            std::mem::size_of::<LargeGroupHeader>() + cap as usize,
+            std::mem::align_of::<LargeGroupHeader>(),
+        )
+        .expect("valid LargeGroupHeader layout")
     }
 
     #[inline]
-    fn header_mut(&mut self) -> &mut GroupHeader {
-        // SAFETY: `&mut self` grants exclusive access to the allocation.
-        unsafe { self.0.as_mut() }
+    fn small_header(&self) -> &SmallGroupHeader {
+        debug_assert!(self.is_small());
+        // SAFETY: tagged `self.0` always points to an initialized `SmallGroupHeader`.
+        unsafe { &*(self.untagged() as *const SmallGroupHeader) }
+    }
+
+    #[inline]
+    fn small_header_mut(&mut self) -> &mut SmallGroupHeader {
+        debug_assert!(self.is_small());
+        // SAFETY: `&mut self` grants exclusive access to the `SmallGroupHeader`.
+        unsafe { &mut *(self.untagged() as *mut SmallGroupHeader) }
+    }
+
+    #[inline]
+    fn large_header(&self) -> &LargeGroupHeader {
+        debug_assert!(!self.is_small());
+        // SAFETY: untagged `self.0` always points to an initialized `LargeGroupHeader`.
+        unsafe { &*(self.untagged() as *const LargeGroupHeader) }
+    }
+
+    #[inline]
+    fn large_header_mut(&mut self) -> &mut LargeGroupHeader {
+        debug_assert!(!self.is_small());
+        // SAFETY: `&mut self` grants exclusive access to the `LargeGroupHeader`.
+        unsafe { &mut *(self.untagged() as *mut LargeGroupHeader) }
+    }
+
+    #[inline]
+    fn header_size(&self) -> usize {
+        if self.is_small() {
+            std::mem::size_of::<SmallGroupHeader>()
+        } else {
+            std::mem::size_of::<LargeGroupHeader>()
+        }
+    }
+
+    #[inline]
+    fn count(&self) -> u32 {
+        if self.is_small() {
+            u32::from(self.small_header().count)
+        } else {
+            self.large_header().count
+        }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> u32 {
+        if self.is_small() {
+            u32::from(self.small_header().len)
+        } else {
+            self.large_header().len
+        }
+    }
+
+    #[inline]
+    fn cap(&self) -> u32 {
+        if self.is_small() {
+            u32::from(self.small_header().cap)
+        } else {
+            self.large_header().cap
+        }
+    }
+
+    #[inline]
+    fn data_ptr(&self) -> *mut u8 {
+        // SAFETY: data bytes immediately follow the header in the same allocation.
+        unsafe { self.untagged().add(self.header_size()) }
     }
 
     #[inline]
     fn data(&self) -> &[u8] {
-        let len = self.header().len as usize;
-        // SAFETY: `len <= cap` bytes follow `GroupHeader` in the same allocation.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().add(1) as *const u8, len) }
+        let len = self.byte_len() as usize;
+        // SAFETY: `len <= cap` bytes follow the header in the same allocation.
+        unsafe { std::slice::from_raw_parts(self.data_ptr(), len) }
     }
 
-    fn alloc_raw(seen: Fingerprint, last: DerivIdx, count: u32, bytes: &[u8]) -> Self {
-        let len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
-        let layout = Self::layout(len);
-        // SAFETY: `layout.size() >= size_of::<GroupHeader>() > 0`.
-        let raw = unsafe { std::alloc::alloc(layout) } as *mut GroupHeader;
+    fn alloc_small(seen: Fingerprint, last: DerivIdx, count: u16, bytes: &[u8], cap: u8) -> Self {
+        debug_assert!(bytes.len() <= cap as usize);
+        let layout = Self::small_layout(cap);
+        // SAFETY: `layout.size() >= size_of::<SmallGroupHeader>() > 0`.
+        let raw = unsafe { std::alloc::alloc(layout) };
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
             std::alloc::handle_alloc_error(layout);
         };
-        // SAFETY: `ptr` is valid for `GroupHeader` + `len` bytes.
+        debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+        // SAFETY: `ptr` is aligned for `SmallGroupHeader` and valid for `16 + cap` bytes.
         unsafe {
-            ptr.as_ptr().write(GroupHeader {
+            (ptr.as_ptr() as *mut SmallGroupHeader).write(SmallGroupHeader {
                 seen,
                 last,
                 count,
-                len,
-                cap: len,
+                len: bytes.len() as u8,
+                cap,
             });
             if !bytes.is_empty() {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
-                    ptr.as_ptr().add(1) as *mut u8,
+                    ptr.as_ptr().add(std::mem::size_of::<SmallGroupHeader>()),
+                    bytes.len(),
+                );
+            }
+        }
+        let tagged = ptr.map_addr(|addr| addr | Self::SMALL_TAG);
+        Self(tagged)
+    }
+
+    fn alloc_large(seen: Fingerprint, last: DerivIdx, count: u32, bytes: &[u8], cap: u32) -> Self {
+        debug_assert!(bytes.len() <= cap as usize);
+        let len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
+        let layout = Self::large_layout(cap);
+        // SAFETY: `layout.size() >= size_of::<LargeGroupHeader>() > 0`.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+        // SAFETY: `ptr` is aligned for `LargeGroupHeader` and valid for `24 + cap` bytes.
+        unsafe {
+            (ptr.as_ptr() as *mut LargeGroupHeader).write(LargeGroupHeader {
+                seen,
+                last,
+                count,
+                len,
+                cap,
+            });
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    ptr.as_ptr().add(std::mem::size_of::<LargeGroupHeader>()),
                     bytes.len(),
                 );
             }
         }
         Self(ptr)
+    }
+
+    fn alloc_raw(seen: Fingerprint, last: DerivIdx, count: u32, bytes: &[u8]) -> Self {
+        if count <= u32::from(u16::MAX) && bytes.len() <= usize::from(u8::MAX) {
+            Self::alloc_small(seen, last, count as u16, bytes, bytes.len() as u8)
+        } else {
+            let cap = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
+            Self::alloc_large(seen, last, count, bytes, cap)
+        }
     }
 
     fn from_sorted(seen: Fingerprint, derivs: &[DerivIdx]) -> Self {
@@ -757,76 +914,140 @@ impl CompactGroup {
         })
     }
 
-    fn ensure_cap(&mut self, needed: u32) {
-        let cap = self.header().cap;
+    fn ensure_cap(&mut self, needed: u32, next_count: u32) {
+        if self.is_small() {
+            let h = self.small_header();
+            let cap = u32::from(h.cap);
+            if needed <= cap && next_count <= u32::from(u16::MAX) {
+                return;
+            }
+            if needed <= u32::from(u8::MAX) && next_count <= u32::from(u16::MAX) {
+                let new_cap = cap
+                    .saturating_add(cap / 2)
+                    .max(needed)
+                    .max(8)
+                    .min(u32::from(u8::MAX)) as u8;
+                let old_layout = Self::small_layout(h.cap);
+                let new_size = std::mem::size_of::<SmallGroupHeader>() + new_cap as usize;
+                // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size > 0`.
+                let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
+                let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                    std::alloc::handle_alloc_error(Self::small_layout(new_cap));
+                };
+                debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+                self.0 = ptr.map_addr(|addr| addr | Self::SMALL_TAG);
+                self.small_header_mut().cap = new_cap;
+                return;
+            }
+            let new_cap = cap.saturating_add(cap / 2).max(needed).max(256);
+            let promoted =
+                Self::alloc_large(h.seen, h.last, u32::from(h.count), self.data(), new_cap);
+            *self = promoted;
+            return;
+        }
+        let cap = self.large_header().cap;
         if needed <= cap {
             return;
         }
         let new_cap = cap.saturating_add(cap / 2).max(needed).max(8);
-        let old_layout = Self::layout(cap);
-        let new_size = std::mem::size_of::<GroupHeader>() + new_cap as usize;
-        // SAFETY: `self.0` was allocated with `old_layout`, `new_size > 0`.
-        let raw = unsafe { std::alloc::realloc(self.0.as_ptr() as *mut u8, old_layout, new_size) }
-            as *mut GroupHeader;
+        let old_layout = Self::large_layout(cap);
+        let new_size = std::mem::size_of::<LargeGroupHeader>() + new_cap as usize;
+        // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size > 0`.
+        let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
-            std::alloc::handle_alloc_error(Self::layout(new_cap));
+            std::alloc::handle_alloc_error(Self::large_layout(new_cap));
         };
         self.0 = ptr;
-        self.header_mut().cap = new_cap;
+        self.large_header_mut().cap = new_cap;
     }
 
+    #[inline]
     fn seen(&self) -> Fingerprint {
-        self.header().seen
+        if self.is_small() {
+            self.small_header().seen
+        } else {
+            self.large_header().seen
+        }
     }
 
+    #[inline]
     fn set_seen(&mut self, seen: Fingerprint) {
-        self.header_mut().seen = seen;
+        if self.is_small() {
+            self.small_header_mut().seen = seen;
+        } else {
+            self.large_header_mut().seen = seen;
+        }
     }
 
+    #[inline]
     fn len(&self) -> usize {
-        self.header().count as usize
+        self.count() as usize
     }
 
+    #[inline]
     fn last(&self) -> DerivIdx {
-        self.header().last
+        if self.is_small() {
+            self.small_header().last
+        } else {
+            self.large_header().last
+        }
+    }
+
+    #[inline]
+    fn set_meta(&mut self, len: u32, count: u32, last: Option<DerivIdx>) {
+        if self.is_small() {
+            let h = self.small_header_mut();
+            h.len = len as u8;
+            h.count = count as u16;
+            if let Some(last) = last {
+                h.last = last;
+            }
+        } else {
+            let h = self.large_header_mut();
+            h.len = len;
+            h.count = count;
+            if let Some(last) = last {
+                h.last = last;
+            }
+        }
     }
 
     fn iter(&self) -> DeltaVarintIter<'_> {
-        DeltaVarintIter::new(self.data(), self.header().count)
+        DeltaVarintIter::new(self.data(), self.count())
     }
 
     fn contains(&self, deriv: DerivIdx) -> bool {
-        let h = self.header();
-        if h.count == 0 || deriv > h.last {
+        let count = self.count();
+        let last = self.last();
+        if count == 0 || deriv > last {
             return false;
         }
-        if deriv == h.last {
+        if deriv == last {
             return true;
         }
         self.iter().contains(deriv)
     }
 
     fn insert(&mut self, deriv: DerivIdx) {
-        let h = self.header();
-        if h.count == 0 || deriv > h.last {
-            let delta = if h.count == 0 { deriv } else { deriv - h.last };
+        let count = self.count();
+        let last = self.last();
+        if count == 0 || deriv > last {
+            let delta = if count == 0 { deriv } else { deriv - last };
             let mut buf = [0u8; 5];
             let n = encode_varint_buf(delta, &mut buf);
-            let old_len = h.len;
+            let old_len = self.byte_len();
             let new_len = old_len + n as u32;
-            self.ensure_cap(new_len);
-            // SAFETY: `new_len <= cap` bytes follow `GroupHeader`.
+            let new_count = count + 1;
+            self.ensure_cap(new_len, new_count);
+            // SAFETY: `new_len <= cap` bytes follow the header.
             unsafe {
-                let dst = (self.0.as_ptr().add(1) as *mut u8).add(old_len as usize);
+                let dst = self.data_ptr().add(old_len as usize);
                 std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
             }
-            let h = self.header_mut();
-            h.len = new_len;
-            h.last = deriv;
-            h.count += 1;
+            self.set_meta(new_len, new_count, Some(deriv));
             return;
         }
-        if deriv == h.last {
+        if deriv == last {
             return;
         }
         let data = self.data();
@@ -860,26 +1081,26 @@ impl CompactGroup {
         debug_assert!(new_w >= old_w);
         let grow = new_w - old_w;
         let new_len = old_len + grow;
-        if grow > 0 {
-            self.ensure_cap(u32::try_from(new_len).expect("CompactGroup len fits in u32"));
-        }
-        // SAFETY: `new_len <= cap` bytes follow `GroupHeader`; `ptr::copy` handles overlap.
+        let new_count = count + 1;
+        self.ensure_cap(
+            u32::try_from(new_len).expect("CompactGroup len fits in u32"),
+            new_count,
+        );
+        // SAFETY: `new_len <= cap` bytes follow the header; `ptr::copy` handles overlap.
         unsafe {
-            let base = self.0.as_ptr().add(1) as *mut u8;
+            let base = self.data_ptr();
             let tail_len = old_len - next_pos;
             if grow > 0 && tail_len > 0 {
                 std::ptr::copy(base.add(next_pos), base.add(pos + new_w), tail_len);
             }
             std::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(pos), new_w);
         }
-        let h = self.header_mut();
-        h.len = new_len as u32;
-        h.count += 1;
+        self.set_meta(new_len as u32, new_count, None);
     }
 
     fn remove(&mut self, deriv: DerivIdx) -> bool {
-        let h = self.header();
-        if h.count == 0 || deriv > h.last {
+        let count = self.count();
+        if count == 0 || deriv > self.last() {
             return false;
         }
         let data = self.data();
@@ -903,10 +1124,7 @@ impl CompactGroup {
             prev_val = cur_val;
         };
         if next_pos == old_len {
-            let h = self.header_mut();
-            h.len = pos as u32;
-            h.count -= 1;
-            h.last = prev_val;
+            self.set_meta(pos as u32, count - 1, Some(prev_val));
             return true;
         }
         let next_delta = decode_varint(&mut cursor);
@@ -918,35 +1136,54 @@ impl CompactGroup {
         let shrink = old_w - new_w;
         // SAFETY: `pos + new_w <= after_pos <= old_len <= cap`; `ptr::copy` handles overlap.
         unsafe {
-            let base = self.0.as_ptr().add(1) as *mut u8;
+            let base = self.data_ptr();
             std::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(pos), new_w);
             let tail_len = old_len - after_pos;
             if shrink > 0 && tail_len > 0 {
                 std::ptr::copy(base.add(after_pos), base.add(pos + new_w), tail_len);
             }
         }
-        let h = self.header_mut();
-        h.len = (old_len - shrink) as u32;
-        h.count -= 1;
+        self.set_meta((old_len - shrink) as u32, count - 1, None);
         true
     }
 
     fn shrink_to_fit(&mut self) {
-        let h = self.header();
+        if self.is_small() {
+            let h = self.small_header();
+            if h.len >= h.cap {
+                return;
+            }
+            let old_layout = Self::small_layout(h.cap);
+            let new_len = h.len;
+            let new_size = std::mem::size_of::<SmallGroupHeader>() + new_len as usize;
+            // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size >= 16`.
+            let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
+            let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(Self::small_layout(new_len));
+            };
+            debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+            self.0 = ptr.map_addr(|addr| addr | Self::SMALL_TAG);
+            self.small_header_mut().cap = new_len;
+            return;
+        }
+        let h = self.large_header();
+        if h.count <= u32::from(u16::MAX) && h.len <= u32::from(u8::MAX) {
+            *self = Self::alloc_small(h.seen, h.last, h.count as u16, self.data(), h.len as u8);
+            return;
+        }
         if h.len >= h.cap {
             return;
         }
-        let old_layout = Self::layout(h.cap);
+        let old_layout = Self::large_layout(h.cap);
         let new_len = h.len;
-        let new_size = std::mem::size_of::<GroupHeader>() + new_len as usize;
-        // SAFETY: `self.0` was allocated with `old_layout`, `new_size >= size_of::<GroupHeader>() > 0`.
-        let raw = unsafe { std::alloc::realloc(self.0.as_ptr() as *mut u8, old_layout, new_size) }
-            as *mut GroupHeader;
+        let new_size = std::mem::size_of::<LargeGroupHeader>() + new_len as usize;
+        // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size >= 24`.
+        let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
-            std::alloc::handle_alloc_error(Self::layout(new_len));
+            std::alloc::handle_alloc_error(Self::large_layout(new_len));
         };
         self.0 = ptr;
-        self.header_mut().cap = new_len;
+        self.large_header_mut().cap = new_len;
     }
 
     fn to_vec(&self) -> Vec<DerivIdx> {
@@ -956,22 +1193,25 @@ impl CompactGroup {
     }
 
     fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<GroupHeader>() + self.header().cap as usize
+        self.header_size() + self.cap() as usize
     }
 }
 
 impl Clone for CompactGroup {
     fn clone(&self) -> Self {
-        let h = self.header();
-        Self::alloc_raw(h.seen, h.last, h.count, self.data())
+        Self::alloc_raw(self.seen(), self.last(), self.count(), self.data())
     }
 }
 
 impl Drop for CompactGroup {
     fn drop(&mut self) {
-        let layout = Self::layout(self.header().cap);
-        // SAFETY: `self.0` was allocated with `layout`.
-        unsafe { std::alloc::dealloc(self.0.as_ptr() as *mut u8, layout) };
+        let layout = if self.is_small() {
+            Self::small_layout(self.small_header().cap)
+        } else {
+            Self::large_layout(self.large_header().cap)
+        };
+        // SAFETY: `self.untagged()` was allocated with `layout`.
+        unsafe { std::alloc::dealloc(self.untagged(), layout) };
     }
 }
 
@@ -5769,7 +6009,7 @@ mod tests {
             let want: Vec<DerivIdx> = exp.iter().copied().collect();
             assert_eq!(actual, want);
             assert_eq!(g.len(), want.len());
-            assert_eq!(g.header().last, want.last().copied().unwrap_or(0));
+            assert_eq!(g.last(), want.last().copied().unwrap_or(0));
             for &v in &want {
                 assert!(g.contains(v));
             }
@@ -5819,6 +6059,24 @@ mod tests {
                 assert_eq!(group.remove(v), expected.remove(&v));
             }
         }
+        assert_matches(&group, &expected);
+        assert!(
+            !group.is_small(),
+            "large group should have promoted out of SmallGroupHeader"
+        );
+        let cloned = group.clone();
+        assert_matches(&cloned, &expected);
+
+        // Drain back down to a few entries and verify shrink_to_fit demotes to SmallGroupHeader.
+        while expected.len() > 3 {
+            let v = expected.pop_last().unwrap();
+            assert!(group.remove(v));
+        }
+        group.shrink_to_fit();
+        assert!(
+            group.is_small(),
+            "shrunk small group should demote to SmallGroupHeader"
+        );
         assert_matches(&group, &expected);
     }
 
