@@ -3,12 +3,11 @@ mod decl_id;
 mod decl_tree;
 mod scope;
 
-use crate::db_index::cow_shards::{CowCell, CowShards};
+use crate::db_index::cow_shards::{CowFileMap, CowShards};
 pub use decl::LuaDeclExtra;
 pub use decl::{LocalAttribute, LuaDecl, LuaDeclInitializer};
 pub use decl_id::LuaDeclId;
 pub use decl_tree::{LuaDeclOrMemberId, LuaDeclarationTree};
-use rustc_hash::FxHashMap;
 pub use scope::{LuaScope, LuaScopeId, LuaScopeKind, ScopeOrDeclId};
 
 use crate::FileId;
@@ -18,7 +17,7 @@ use super::traits::LuaIndex;
 
 #[derive(Debug, Clone)]
 pub struct LuaDeclIndex {
-    decl_trees: CowCell<FxHashMap<FileId, LuaDeclarationTree>>,
+    decl_trees: CowFileMap<LuaDeclarationTree>,
     /// Declarations derivations synthesize (the implicit `PANEL` of a vgui
     /// file, a registered panel's global), outside the trees the source
     /// layer builds, with the derivations holding each. A synthesized
@@ -184,8 +183,8 @@ impl LuaIndex for LuaDeclIndex {
     }
 
     fn clear(&mut self) {
-        for (file_id, tree) in &self.decl_trees {
-            note_tree_write(*file_id, tree);
+        for (file_id, tree) in self.decl_trees.iter() {
+            note_tree_write(file_id, tree);
         }
         self.decl_trees.clear();
         self.derived_decls.clear();

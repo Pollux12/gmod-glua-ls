@@ -1594,6 +1594,19 @@ impl Engine {
     /// over. Returns whether it settled; one that did not stopped between two
     /// evaluations and goes on from there.
     pub(crate) fn run(&mut self, db: &mut DbIndex, recipe: &dyn Recipe, slice: Slice) -> bool {
+        self.run_tracking_diagnostic_writes(db, recipe, slice, None)
+    }
+
+    /// [`Self::run`], finalizing `before`'s diagnostic-write comparison before
+    /// any detached superstep snapshots the reader graph so `bump_file_fact_revision`
+    /// mutates the graph in place instead of cloning it via CoW.
+    pub(crate) fn run_tracking_diagnostic_writes(
+        &mut self,
+        db: &mut DbIndex,
+        recipe: &dyn Recipe,
+        slice: Slice,
+        mut before_diagnostic_writes: Option<DbIndex>,
+    ) -> bool {
         let started = self.stats.total_evaluations();
         if let Some(mut superstep) = self.detached.take() {
             self.detached_files.clear();
@@ -1614,13 +1627,14 @@ impl Engine {
                         .first_rank()
                         .is_some_and(|rank| self.worklist.spans_files(rank)));
             if interrupted || slice.over(self.stats.total_evaluations() - started) {
+                self.flush_slot_notifications(db);
+                self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                 // The superstep due next runs while readers share the index,
                 // and the next slice installs it.
                 if superstep_due && !interrupted && self.detach && matches!(slice, Slice::Until(_))
                 {
                     self.detach_superstep(db, slice);
                 }
-                self.flush_slot_notifications(db);
                 self.cursor = None;
                 return false;
             }
@@ -1662,6 +1676,7 @@ impl Engine {
                         self.focus.clear();
                         self.handed_back = true;
                         crate::profile::phase_report("focus");
+                        self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                         self.cursor = None;
                         return false;
                     }
@@ -1670,6 +1685,7 @@ impl Engine {
                         // for it; loops cleared ahead of it settle first.
                         if slice.yields() && !self.released_unrun && self.loop_focus.is_empty() {
                             self.released_unrun = true;
+                            self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                             self.cursor = None;
                             return false;
                         }
@@ -1709,6 +1725,7 @@ impl Engine {
         if check_settled() {
             self.report_unsettled(db);
         }
+        self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
         true
     }
 

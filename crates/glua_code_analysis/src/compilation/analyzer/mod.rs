@@ -494,9 +494,9 @@ impl Reanalysis {
             let slice = slice.remaining(self.engine.stats().total_evaluations() - evaluated);
             let before = engine::Engine::index_before_diagnostic_writes(db);
             let settled = crate::profile::phase("reanalyze: engine run", || {
-                self.engine.run(db, &**recipes, slice)
+                self.engine
+                    .run_tracking_diagnostic_writes(db, &**recipes, slice, before)
             });
-            self.engine.finish_diagnostic_writes(db, before);
             if !settled {
                 break false;
             }

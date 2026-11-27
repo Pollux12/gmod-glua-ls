@@ -49,7 +49,7 @@ use crate::{Emmyrc, FileId, Vfs, profile::Profile};
 pub use accessor_func::*;
 pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex};
 pub use call_target::{LuaCallTarget, LuaCallTargetIndex};
-use cow_shards::{CowCell, CowShards};
+use cow_shards::CowShards;
 pub use declaration::*;
 pub use dependency::{
     LoadPathEdit, LuaDependencyIndex, LuaDependencyKind, LuaDependencySite, load_path_rename_edits,
@@ -123,7 +123,7 @@ pub struct DbIndex {
     /// The workspace gmod call roles with their fingerprint when stored.
     gmod_call_roles: Option<(Arc<dyn derivation::CallRoles>, derivation::Fingerprint)>,
     /// Each call-role entry's fingerprint when the call roles were stored.
-    call_role_fingerprints: CowCell<FxHashMap<derivation::CallRoleKey, derivation::Fingerprint>>,
+    call_role_fingerprints: CowShards<derivation::CallRoleKey, derivation::Fingerprint>,
     /// The global paths each file's syntax names.
     role_mentions: CowShards<FileId, Arc<[smol_str::SmolStr]>>,
     emmyrc: Arc<Emmyrc>,

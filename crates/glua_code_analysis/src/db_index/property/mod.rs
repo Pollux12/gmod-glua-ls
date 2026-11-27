@@ -2,7 +2,7 @@ mod decl_feature;
 #[allow(clippy::module_inception)]
 mod property;
 
-use crate::db_index::cow_shards::{CowCell, CowShards};
+use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards};
 use std::collections::{BTreeMap, hash_map::Entry};
 use std::sync::Arc;
 
@@ -59,7 +59,7 @@ pub struct LuaPropertyContribution<'a> {
     pub property: &'a LuaCommonProperty,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PropertyOwners {
     One(LuaSemanticDeclId),
     Many(Box<[LuaSemanticDeclId]>),
@@ -90,21 +90,21 @@ impl PropertyOwners {
 pub struct LuaPropertyIndex {
     /// Merged view, read by `get_property`. For the common single-contributor property this is
     /// the contribution itself and nothing else is stored.
-    properties: CowCell<HashMap<LuaPropertyId, LuaCommonProperty>>,
-    property_owners_map: CowCell<HashMap<LuaSemanticDeclId, LuaPropertyId>>,
+    properties: CowShards<LuaPropertyId, LuaCommonProperty>,
+    property_owners_map: CowShards<LuaSemanticDeclId, LuaPropertyId>,
     /// `property_owners_map` inverted: the owners sharing each property.
-    owners_by_property: CowCell<HashMap<LuaPropertyId, PropertyOwners>>,
-    signature_owner_by_property: CowCell<HashMap<LuaPropertyId, LuaSignatureId>>,
+    owners_by_property: CowShards<LuaPropertyId, PropertyOwners>,
+    signature_owner_by_property: CowShards<LuaPropertyId, LuaSignatureId>,
 
     /// `TypeDecl` properties are keyed by class name alone, so several files can document one
     /// class. Only those properties get per-file contributions; everything else stays sole.
-    sole_contributor: CowCell<HashMap<LuaPropertyId, FileId>>,
+    sole_contributor: CowShards<LuaPropertyId, FileId>,
     contributions:
         CowCell<HashMap<LuaPropertyId, BTreeMap<PropertyContributorKey, LuaCommonProperty>>>,
     file_merge_order: CowCell<HashMap<FileId, (u8, Arc<str>)>>,
 
     id_count: u32,
-    in_filed_owner: CowCell<HashMap<FileId, HashSet<LuaSemanticDeclId>>>,
+    in_filed_owner: CowFileMap<HashSet<LuaSemanticDeclId>>,
 
     /// Inferred string defaults from `x = x or "literal"` patterns.
     /// Keyed by `LuaDeclId`; one decl can have multiple candidates (e.g.
@@ -222,8 +222,7 @@ impl LuaPropertyIndex {
         self.note_property_write(property_id);
 
         self.in_filed_owner
-            .entry(file_id)
-            .or_default()
+            .get_or_insert_default(file_id)
             .insert(owner_id);
 
         if !self.contributions.contains_key(&property_id) {
@@ -299,7 +298,7 @@ impl LuaPropertyIndex {
                 .insert(property_id, *signature_id);
         }
 
-        let file_owners = self.in_filed_owner.entry(file_id).or_default();
+        let file_owners = self.in_filed_owner.get_or_insert_default(file_id);
         file_owners.insert(source_owner_id);
         // Also track the alias so it is removed from property_owners_map when the
         // file is invalidated/reparsed.  Without this, the alias key accumulates as
@@ -700,8 +699,8 @@ impl LuaPropertyIndex {
 impl LuaIndex for LuaPropertyIndex {
     fn remove(&mut self, file_id: FileId) {
         if let Some(property_owner_ids) = self.in_filed_owner.remove(&file_id) {
-            for property_owner_id in property_owner_ids {
-                self.drop_contribution(file_id, &property_owner_id);
+            for property_owner_id in property_owner_ids.iter() {
+                self.drop_contribution(file_id, property_owner_id);
             }
         }
         self.file_merge_order.remove(&file_id);
