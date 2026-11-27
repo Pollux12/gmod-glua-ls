@@ -1447,7 +1447,7 @@ pub fn get_call_source_type(
                 let cur_node = semantic_model
                     .get_db()
                     .get_vfs()
-                    .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())?;
+                    .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?;
                 let index_expr = LuaIndexExpr::cast(cur_node)?;
 
                 return index_expr.get_prefix_expr().map(|prefix_expr| {
@@ -1483,7 +1483,7 @@ pub fn get_call_source_type(
                 let cur_node = semantic_model
                     .get_db()
                     .get_vfs()
-                    .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())?;
+                    .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?;
                 let index_expr = LuaIndexExpr::cast(cur_node)?;
 
                 return index_expr.get_prefix_expr().map(|prefix_expr| {

@@ -131,7 +131,7 @@ fn create_deferred_index_expr_member(
 ) -> Option<()> {
     let index_expr = LuaIndexExpr::cast(
         db.get_vfs()
-            .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())?,
+            .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?,
     )?;
     let index_key = index_expr.get_index_key()?;
     let member_key = LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key).ok()?;
@@ -2728,7 +2728,7 @@ fn set_signature_to_default_call(
     // We still need another check to confirm the origin is a `Def` type
     let index_expr = LuaIndexExpr::cast(
         db.get_vfs()
-            .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())?,
+            .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?,
     )?;
     let prefix_expr = index_expr.get_prefix_expr()?;
     let prefix_type = infer_expr(db, cache, prefix_expr.clone()).ok()?;

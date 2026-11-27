@@ -3638,7 +3638,7 @@ end
         let direct = direct_table_field_from_member_id(&root, member_id);
         let scan = root
             .descendants::<LuaTableField>()
-            .find(|field| field.get_syntax_id() == *member_id.get_syntax_id());
+            .find(|field| field.get_syntax_id() == member_id.get_syntax_id());
 
         assert!(direct.is_none());
         assert!(scan.is_none());

@@ -1527,7 +1527,7 @@ fn receiver_table_literal(
     }
     let field = db
         .get_vfs()
-        .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())
+        .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())
         .and_then(LuaTableField::cast)?;
     let LuaExpr::ClosureExpr(closure) = field.get_value_expr()? else {
         return None;

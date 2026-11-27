@@ -69,7 +69,7 @@ impl LuaTypeOwner {
                 (LuaTypeOwner::Member(left), LuaTypeOwner::Member(right)) => left
                     .file_id
                     .cmp(&right.file_id)
-                    .then_with(|| syntax_id_cmp(left.get_syntax_id(), right.get_syntax_id()))
+                    .then_with(|| syntax_id_cmp(&left.get_syntax_id(), &right.get_syntax_id()))
                     .then_with(|| left.get_slot().cmp(&right.get_slot())),
                 (LuaTypeOwner::SyntaxId(left), LuaTypeOwner::SyntaxId(right)) => left
                     .file_id

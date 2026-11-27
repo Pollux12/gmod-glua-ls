@@ -1853,7 +1853,7 @@ fn member_has_narrower_enclosing_realm(db: &DbIndex, member_id: LuaMemberId) -> 
     }
     let Some(node) = db
         .get_vfs()
-        .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())
+        .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())
     else {
         return false;
     };

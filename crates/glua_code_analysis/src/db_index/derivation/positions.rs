@@ -104,7 +104,7 @@ impl EditMaps {
 
     fn member_id(&self, id: LuaMemberId) -> Option<LuaMemberId> {
         Some(LuaMemberId::new_in_slot(
-            self.syntax_id(id.file_id, *id.get_syntax_id())?,
+            self.syntax_id(id.file_id, id.get_syntax_id())?,
             id.file_id,
             id.get_slot(),
         ))
@@ -539,7 +539,7 @@ impl Hash for LuaDeclId {
 impl Hash for LuaMemberId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.file_id.hash(state);
-        let id = *self.get_syntax_id();
+        let id = self.get_syntax_id();
         hash_mapped(
             self.file_id,
             &id,

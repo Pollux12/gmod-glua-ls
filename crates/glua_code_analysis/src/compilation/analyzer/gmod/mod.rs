@@ -5848,7 +5848,7 @@ fn is_define_baseclass_parent_alias(db: &DbIndex, member_id: &LuaMemberId) -> bo
         .get_file_metadata(&member_id.file_id)
         .is_some_and(|metadata| {
             metadata.define_baseclass_calls.iter().any(|call| {
-                define_baseclass_parent_alias_syntax_id(call) == *member_id.get_syntax_id()
+                define_baseclass_parent_alias_syntax_id(call) == member_id.get_syntax_id()
             })
         })
 }

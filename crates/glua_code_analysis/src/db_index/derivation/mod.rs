@@ -271,7 +271,7 @@ const _: () = assert!(std::mem::align_of::<CompactMemberId>() == 1);
 impl CompactMemberId {
     #[inline]
     pub fn from_id(id: LuaMemberId) -> Self {
-        let syntax = *id.get_syntax_id();
+        let syntax = id.get_syntax_id();
         let range = syntax.get_range();
         let raw = syntax.raw_kind().get_raw();
         debug_assert!((raw & 0x7FFF) < 256, "LuaKind discriminant fits in u8");

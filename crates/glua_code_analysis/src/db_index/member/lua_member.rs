@@ -55,12 +55,12 @@ impl LuaMember {
 
     pub fn get_sort_key(&self) -> u64 {
         let file_id = self.member_id.file_id.id;
-        let pos = u32::from(self.member_id.id.get_range().start());
+        let pos = u32::from(self.member_id.get_position());
         (file_id as u64) << 32 | pos as u64
     }
 
     pub fn get_syntax_id(&self) -> LuaSyntaxId {
-        *self.member_id.get_syntax_id()
+        self.member_id.get_syntax_id()
     }
 
     pub fn get_id(&self) -> LuaMemberId {
@@ -94,11 +94,15 @@ impl LuaMember {
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct LuaMemberId {
     pub file_id: FileId,
-    id: LuaSyntaxId,
+    start: u32,
+    end: u32,
+    kind_raw: u16,
     /// Tells apart the members one node makes, such as the accessors of one generator
     /// call; 0 for the member a node declares.
-    slot: u32,
+    slot: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<LuaMemberId>() == 16);
 
 impl LuaMemberId {
     pub fn new(id: LuaSyntaxId, file_id: FileId) -> Self {
@@ -106,19 +110,32 @@ impl LuaMemberId {
     }
 
     pub fn new_in_slot(id: LuaSyntaxId, file_id: FileId, slot: u32) -> Self {
-        Self { id, file_id, slot }
+        let range = id.get_range();
+        Self {
+            file_id,
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+            kind_raw: id.raw_kind().get_raw(),
+            slot: u16::try_from(slot).expect("member slot fits in u16"),
+        }
     }
 
+    #[inline]
     pub fn get_slot(&self) -> u32 {
-        self.slot
+        u32::from(self.slot)
     }
 
-    pub fn get_syntax_id(&self) -> &LuaSyntaxId {
-        &self.id
+    #[inline]
+    pub fn get_syntax_id(&self) -> LuaSyntaxId {
+        LuaSyntaxId::new(
+            glua_parser::LuaKind::from_raw(self.kind_raw),
+            TextRange::new(TextSize::new(self.start), TextSize::new(self.end)),
+        )
     }
 
+    #[inline]
     pub fn get_position(&self) -> TextSize {
-        self.id.get_range().start()
+        TextSize::new(self.start)
     }
 }
 
