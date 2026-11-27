@@ -4420,6 +4420,12 @@ impl ReaderGraph {
             .map(|key| self.key(key))
     }
 
+    pub(crate) fn output_slots_of(&self, id: DerivationId) -> impl Iterator<Item = KeyIdx> + '_ {
+        self.record(id)
+            .into_iter()
+            .flat_map(|(_, record)| record.outputs())
+    }
+
     pub fn producers(&self, key: &HashedKey) -> impl Iterator<Item = DerivationId> + '_ {
         self.producers_at(self.table.find(key))
     }
@@ -4477,7 +4483,7 @@ impl ReaderGraph {
     }
 
     /// The slot `key` is interned to.
-    pub(super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
+    pub(crate) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
         self.table.find(key)
     }
 
@@ -4970,16 +4976,26 @@ impl KeyTable {
         evaluation: super::Evaluation,
         seen: Vec<Fingerprint>,
     ) -> (KeptRecord, Vec<HashedKey>) {
-        let (id, slots, written) = evaluation.into_recorded_seen(seen);
-        let (reads, dropped_reads) = kept_reads(
-            id,
-            slots,
-            |slot| self.key(slot),
-            |key| {
-                !written.is_empty()
-                    && super::contains_fact(&written, key, HashedKey::hash_fact(key))
-            },
-        );
+        let (id, raw_reads, written) = evaluation.into_recorded_raw();
+        debug_assert_eq!(raw_reads.len(), seen.len());
+        let is_output = |key: &FactKey| {
+            !written.is_empty() && super::contains_fact(&written, key, HashedKey::hash_fact(key))
+        };
+        let mut reads = Vec::with_capacity(raw_reads.len());
+        let mut dropped_reads = Vec::new();
+        for (slot, fp) in raw_reads.into_iter().zip(seen) {
+            if super::records_read(id, self.key(slot), &is_output) {
+                reads.push((slot, fp));
+            } else {
+                dropped_reads.push(slot);
+            }
+        }
+        reads.sort_unstable_by_key(|(slot, _)| *slot);
+        reads.dedup_by_key(|(slot, _)| *slot);
+        if dropped_reads.len() > 1 {
+            dropped_reads.sort_unstable();
+            dropped_reads.dedup();
+        }
         let mut outputs = Vec::with_capacity(written.len());
         let mut new_outputs = Vec::new();
         for key in &written {

@@ -454,42 +454,66 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             }
             let was = was.map(|was| &**was);
             let mut forked = forked.map(Arc::unwrap_or_clone).unwrap_or_default();
-            let changed = forked
-                .iter()
-                .filter(|(key, value)| was.and_then(|was| was.get(*key)) != Some(*value))
-                .map(|(key, _)| key.clone())
-                .chain(
-                    was.into_iter()
-                        .flat_map(|was| was.keys())
-                        .filter(|key| !forked.contains_key(*key))
-                        .cloned(),
-                )
+            let removed = was
+                .into_iter()
+                .flat_map(|was| was.keys())
+                .filter(|key| !forked.contains_key(*key))
+                .cloned()
                 .collect::<Vec<_>>();
             let target = self.install_shard_mut(at);
-            for key in changed {
+            for (key, value) in forked.drain() {
                 let before = was.and_then(|was| was.get(&key));
-                let value = forked.remove(&key);
+                if before == Some(&value) {
+                    continue;
+                }
                 let now = target.get(&key);
-                let identical = now == value.as_ref();
+                let identical = now == Some(&value);
                 let value = if now == before {
-                    value
+                    Some(value)
                 } else if let Some(merge) = merge {
                     // Merged even when both wrote the same value: two tasks'
                     // equal sums are two changes.
                     let mut merged = target.remove(&key);
-                    match merge(&mut merged, before, value.as_ref()) {
+                    match merge(&mut merged, before, Some(&value)) {
                         Ok(()) => merged,
                         Err(Conflict) => {
                             conflicted |= !identical;
                             replaced.values.extend(merged);
-                            value
+                            Some(value)
                         }
                     }
                 } else if identical {
                     continue;
                 } else {
                     conflicted = true;
-                    value
+                    Some(value)
+                };
+                replaced.values.extend(match value {
+                    Some(value) => target.insert(key, value),
+                    None => target.remove(&key),
+                });
+            }
+            for key in removed {
+                let before = was.and_then(|was| was.get(&key));
+                let now = target.get(&key);
+                let identical = now.is_none();
+                let value = if now == before {
+                    None
+                } else if let Some(merge) = merge {
+                    let mut merged = target.remove(&key);
+                    match merge(&mut merged, before, None) {
+                        Ok(()) => merged,
+                        Err(Conflict) => {
+                            conflicted |= !identical;
+                            replaced.values.extend(merged);
+                            None
+                        }
+                    }
+                } else if identical {
+                    continue;
+                } else {
+                    conflicted = true;
+                    None
                 };
                 replaced.values.extend(match value {
                     Some(value) => target.insert(key, value),
@@ -522,21 +546,23 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
                 .filter_map(|(place, fork)| self.install_with(frozen, fork, merge).then_some(place))
                 .collect();
         }
-        let mut by_shard = FxHashMap::<usize, Vec<_>>::default();
+        let mut entries = Vec::new();
         for (place, mut fork) in forks {
             for at in Self::forked_slots(frozen, &fork) {
                 if !same_shard(frozen.held_shard(at), fork.held_shard(at)) {
-                    by_shard
-                        .entry(at)
-                        .or_default()
-                        .push((place, fork.take_held_shard(at)));
+                    entries.push((at, place, fork.take_held_shard(at)));
                 }
             }
         }
-        let shards = by_shard
-            .into_iter()
-            .map(|(at, forked)| (at, self.take_held_shard(at), forked))
-            .collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(at, place, _)| (*at, *place));
+        let mut shards: Vec<(usize, Option<Arc<Shard<K, V>>>, Vec<(usize, Option<Arc<Shard<K, V>>>)>)> =
+            Vec::new();
+        for (at, place, shard) in entries {
+            match shards.last_mut() {
+                Some((last_at, _, group)) if *last_at == at => group.push((place, shard)),
+                _ => shards.push((at, self.take_held_shard(at), vec![(place, shard)])),
+            }
+        }
         let installed = shards
             .into_par_iter()
             .map(|(at, held, forked)| {
@@ -586,43 +612,67 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             }
             let was = was.map(|was| &**was);
             let mut forked = forked.map(Arc::unwrap_or_clone).unwrap_or_default();
-            let changed = forked
-                .iter()
-                .filter(|(key, value)| was.and_then(|was| was.get(*key)) != Some(*value))
-                .map(|(key, _)| key.clone())
-                .chain(
-                    was.into_iter()
-                        .flat_map(|was| was.keys())
-                        .filter(|key| !forked.contains_key(*key))
-                        .cloned(),
-                )
+            let removed = was
+                .into_iter()
+                .flat_map(|was| was.keys())
+                .filter(|key| !forked.contains_key(*key))
+                .cloned()
                 .collect::<Vec<_>>();
             let target = Arc::make_mut(held.get_or_insert_with(Default::default));
             let mut fork_conflicted = false;
-            for key in changed {
+            for (key, value) in forked.drain() {
                 let before = was.and_then(|was| was.get(&key));
-                let value = forked.remove(&key);
+                if before == Some(&value) {
+                    continue;
+                }
                 let now = target.get(&key);
-                let identical = now == value.as_ref();
+                let identical = now == Some(&value);
                 let value = if now == before {
-                    value
+                    Some(value)
                 } else if let Some(merge) = merge {
                     // Merged even when both wrote the same value: two tasks'
                     // equal sums are two changes.
                     let mut merged = target.remove(&key);
-                    match merge(&mut merged, before, value.as_ref()) {
+                    match merge(&mut merged, before, Some(&value)) {
                         Ok(()) => merged,
                         Err(Conflict) => {
                             fork_conflicted |= !identical;
                             replaced.values.extend(merged);
-                            value
+                            Some(value)
                         }
                     }
                 } else if identical {
                     continue;
                 } else {
                     fork_conflicted = true;
-                    value
+                    Some(value)
+                };
+                replaced.values.extend(match value {
+                    Some(value) => target.insert(key, value),
+                    None => target.remove(&key),
+                });
+            }
+            for key in removed {
+                let before = was.and_then(|was| was.get(&key));
+                let now = target.get(&key);
+                let identical = now.is_none();
+                let value = if now == before {
+                    None
+                } else if let Some(merge) = merge {
+                    let mut merged = target.remove(&key);
+                    match merge(&mut merged, before, None) {
+                        Ok(()) => merged,
+                        Err(Conflict) => {
+                            fork_conflicted |= !identical;
+                            replaced.values.extend(merged);
+                            None
+                        }
+                    }
+                } else if identical {
+                    continue;
+                } else {
+                    fork_conflicted = true;
+                    None
                 };
                 replaced.values.extend(match value {
                     Some(value) => target.insert(key, value),

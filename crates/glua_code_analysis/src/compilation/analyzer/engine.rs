@@ -2406,13 +2406,10 @@ impl Engine {
         // replaced: a fact one stops producing still came from it.
         let produced_before = {
             let graph = db.reader_graph();
-            let mut produced = FxHashMap::<HashedKey, Vec<DerivationId>>::default();
+            let mut produced = FxHashMap::<derivation::KeyIdx, Vec<DerivationId>>::default();
             for member in &ran {
-                for key in graph.outputs_of(*member) {
-                    produced
-                        .entry(HashedKey::new(key.clone()))
-                        .or_default()
-                        .push(*member);
+                for slot in graph.output_slots_of(*member) {
+                    produced.entry(slot).or_default().push(*member);
                 }
             }
             produced
@@ -2624,7 +2621,7 @@ impl Engine {
         &mut self,
         db: &DbIndex,
         ran: &FxHashSet<DerivationId>,
-        produced_before: &FxHashMap<HashedKey, Vec<DerivationId>>,
+        produced_before: &FxHashMap<derivation::KeyIdx, Vec<DerivationId>>,
         queued: Vec<(DerivationId, HashedKey)>,
     ) {
         let graph = db.reader_graph();
@@ -2633,7 +2630,12 @@ impl Engine {
             if !ran.contains(&reader) {
                 continue;
             }
-            let before = produced_before.get(&key).into_iter().flatten().copied();
+            let before = graph
+                .find_slot(&key)
+                .and_then(|slot| produced_before.get(&slot))
+                .into_iter()
+                .flatten()
+                .copied();
             for producer in graph.producers(&key).chain(before) {
                 if producer != reader && ran.contains(&producer) {
                     reaches.entry(reader).or_default().push(producer);

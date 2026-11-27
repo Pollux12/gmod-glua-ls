@@ -282,6 +282,25 @@ pub fn union_all(db: &DbIndex, types: Vec<LuaType>) -> LuaType {
         return LuaType::from_vec_structural(types);
     }
 
+    // `union_type` differs from `union_type_shallow` only by dereferencing a
+    // top-level alias `Ref` accumulator via `get_real_type`. When no input arm
+    // is a top-level alias `Ref`, the accumulator can never be one either, so
+    // `fold_union_shallow` matches the ordered pairwise fold bit-for-bit
+    // without O(n^2) rebuilds on callable/order-sensitive unions.
+    let has_alias = types.iter().any(|typ| {
+        matches!(
+            typ,
+            LuaType::Ref(id)
+                if db
+                    .get_type_index()
+                    .get_type_decl(id)
+                    .is_some_and(|decl| decl.is_alias())
+        )
+    });
+    if !has_alias {
+        return fold_union_shallow(types);
+    }
+
     types
         .into_iter()
         .fold(LuaType::Never, |acc, ty| union_type(db, acc, ty))

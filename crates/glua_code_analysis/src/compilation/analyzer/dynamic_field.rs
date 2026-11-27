@@ -2196,6 +2196,17 @@ fn propagate_dynamic_fields_to_super_types(
         Vec::new();
     let mut propagated = Vec::new();
     for (owner, field_name, file_id, range) in collected {
+        if let DynamicFieldOwner::Table(table) = owner {
+            if let Some(prototype) = metatable_index_owner(db, table)
+                && !owner_has_member(db, &prototype, field_name)
+            {
+                propagated.push((prototype, field_name.clone(), *file_id, *range));
+            }
+            continue;
+        }
+        let DynamicFieldOwner::Type(type_id) = owner else {
+            continue;
+        };
         let config = db.get_file_emmyrc(*file_id);
         let position = match scoped_globals_by_config
             .iter()
@@ -2218,17 +2229,6 @@ fn propagate_dynamic_fields_to_super_types(
             }
         };
         let scoped_globals = &scoped_globals_by_config[position].1;
-        if let DynamicFieldOwner::Table(table) = owner {
-            if let Some(prototype) = metatable_index_owner(db, table)
-                && !owner_has_member(db, &prototype, field_name)
-            {
-                propagated.push((prototype, field_name.clone(), *file_id, *range));
-            }
-            continue;
-        }
-        let DynamicFieldOwner::Type(type_id) = owner else {
-            continue;
-        };
         let mut super_types = Vec::new();
         type_id.collect_super_types(db, &mut super_types);
         for super_type in super_types {

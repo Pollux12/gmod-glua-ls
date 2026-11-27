@@ -2075,6 +2075,19 @@ impl Evaluation {
         (id, reads, outputs)
     }
 
+    /// The evaluation's raw interned reads (in the order `seen` parallels) and
+    /// its sorted, deduplicated outputs, parking the evaluation's spare buffers.
+    pub fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
+        debug_assert!(self.reads.is_empty(), "a task reads through its entries");
+        let read = std::mem::take(&mut self.read);
+        self.outputs.sort_unstable_by_key(|key| key.hash);
+        self.outputs.dedup();
+        let id = self.id;
+        let outputs = std::mem::take(&mut self.outputs);
+        Spare::park(&mut self);
+        (id, read, outputs)
+    }
+
     /// The evaluation's interned reads, each with the fingerprint in `seen`
     /// at its position among them, and its outputs: a task's evaluation,
     /// whose reads were fingerprinted where it ran.
