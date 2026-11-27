@@ -2817,7 +2817,7 @@ impl LuaTypeIndex {
     }
 
     pub fn get_type_fact(&self, owner: &LuaTypeOwner) -> Option<LuaTypeFact> {
-        let (cache, metadata) = self.read_type(owner);
+        let (cache, metadata) = self.read_type::<true>(owner);
         let cache = cache?;
         let fact = match metadata {
             Some(metadata) => LuaTypeFact::from_normalized_parts(
@@ -2892,7 +2892,7 @@ impl LuaTypeIndex {
     }
 
     fn read_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
-        self.read_type(owner).0
+        self.read_type::<false>(owner).0
     }
 
     /// The one way an inference reads a stored type and its metadata, so every
@@ -2903,7 +2903,7 @@ impl LuaTypeIndex {
     /// An evaluation computing `owner`'s type again reads what the statements
     /// left under a fallback covering it: a statement reads the type the
     /// others write, never the guess made from it.
-    fn read_type(
+    fn read_type<const WITH_METADATA: bool>(
         &self,
         owner: &LuaTypeOwner,
     ) -> (Option<&LuaTypeCache>, Option<&LuaTypeFactMetadata>) {
@@ -2928,7 +2928,11 @@ impl LuaTypeIndex {
             Some(statement) => (statement.cache.as_ref(), statement.metadata.as_ref()),
             None => (
                 stored.map(|stored| &stored.cache),
-                self.fact_metadata.get(&key),
+                if WITH_METADATA {
+                    self.fact_metadata.get(&key)
+                } else {
+                    None
+                },
             ),
         }
     }

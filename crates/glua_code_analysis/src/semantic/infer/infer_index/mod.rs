@@ -632,8 +632,8 @@ pub fn infer_member_by_member_key(
     prefix_type: &LuaType,
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
-    let key = (index_expr.get_syntax_id(), prefix_type.clone());
-    let local_key = cache.member_query_local_key(index_expr.get_syntax_id(), prefix_type);
+    let syntax_id = index_expr.get_syntax_id();
+    let local_key = cache.member_query_local_key(syntax_id, prefix_type);
     if let Some(value) = local_key
         .as_ref()
         .and_then(|key| cache.member_query_local_cache.get(key))
@@ -642,9 +642,14 @@ pub fn infer_member_by_member_key(
         crate::db_index::derivation::taint();
         return value;
     }
-    if cache.member_query_in_progress.contains(&key) {
+    if cache
+        .member_query_in_progress
+        .iter()
+        .any(|(id, ty)| *id == syntax_id && ty == prefix_type)
+    {
         return infer_member_query_uncached(db, cache, prefix_type, index_expr);
     }
+    let key = (syntax_id, prefix_type.clone());
     cache.watch_reuse();
     if let Some(value) = cache.tracked_get(|cache| &mut cache.member_query_cache, &key) {
         cache.check_reuse(&key, &value, |fresh| {
@@ -657,10 +662,10 @@ pub fn infer_member_by_member_key(
         });
         return value;
     }
-    cache.member_query_in_progress.insert(key.clone());
+    cache.member_query_in_progress.push(key.clone());
     let frame = crate::db_index::derivation::open_frame_viewed();
     let result = infer_member_query_uncached(db, cache, prefix_type, index_expr);
-    cache.member_query_in_progress.remove(&key);
+    cache.member_query_in_progress.pop();
     let provenance = cache.close_frame(frame);
     if !matches!(result, Err(InferFailReason::RecursiveInfer))
         && let Some(key) = local_key
