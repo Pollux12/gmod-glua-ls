@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::paged::{PAGE, Paged, SparsePaged};
+use super::paged::{AtomicSparsePaged, PAGE, Paged, SparsePaged};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
@@ -264,8 +264,9 @@ fn positional_files(key: &FactKey) -> impl Iterator<Item = FileId> {
     key.positional_file().into_iter().chain(referenced)
 }
 
-/// The live slots of `keys` by each file whose positions their key names.
-fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, FxHashSet<KeyIdx>> {
+/// The live slots of `keys` by each file whose positions their key names,
+/// sorted and deduplicated per file.
+fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, Vec<KeyIdx>> {
     use rayon::prelude::*;
     let mut pairs = keys
         .pages()
@@ -287,8 +288,178 @@ fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, FxHashSet<KeyIdx
     pairs.par_sort_unstable();
     pairs
         .par_chunk_by(|left, right| left.0 == right.0)
-        .map(|group| (group[0].0, group.iter().map(|(_, slot)| *slot).collect()))
+        .map(|group| {
+            let mut slots = Vec::with_capacity(group.len());
+            for &(_, slot) in group {
+                if slots.last().copied() != Some(slot) {
+                    slots.push(slot);
+                }
+            }
+            slots.shrink_to_fit();
+            (group[0].0, slots)
+        })
         .collect()
+}
+
+/// Inline storage for up to 3 `u32` slot indices without a heap allocation
+/// (16 bytes total), spilling to a boxed `Vec<u32>` only for 4+ slots.
+#[derive(Debug, Clone, Default)]
+enum SmallSlots {
+    #[default]
+    Empty,
+    One([u32; 1]),
+    Two([u32; 2]),
+    Three([u32; 3]),
+    Many(Box<Vec<u32>>),
+}
+
+const _: () = assert!(std::mem::size_of::<SmallSlots>() == 16);
+
+impl SmallSlots {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::One(s) => s,
+            Self::Two(s) => s,
+            Self::Three(s) => s,
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn push(&mut self, value: u32) {
+        *self = match std::mem::take(self) {
+            Self::Empty => Self::One([value]),
+            Self::One([a]) => Self::Two([a, value]),
+            Self::Two([a, b]) => Self::Three([a, b, value]),
+            Self::Three([a, b, c]) => Self::Many(Box::new(vec![a, b, c, value])),
+            Self::Many(mut v) => {
+                v.push(value);
+                Self::Many(v)
+            }
+        };
+    }
+
+    fn pop(&mut self) -> Option<u32> {
+        let (next, popped) = match std::mem::take(self) {
+            Self::Empty => (Self::Empty, None),
+            Self::One([a]) => (Self::Empty, Some(a)),
+            Self::Two([a, b]) => (Self::One([a]), Some(b)),
+            Self::Three([a, b, c]) => (Self::Two([a, b]), Some(c)),
+            Self::Many(mut v) => {
+                let popped = v.pop();
+                let next = match v.as_slice() {
+                    [] => Self::Empty,
+                    [a] => Self::One([*a]),
+                    [a, b] => Self::Two([*a, *b]),
+                    [a, b, c] => Self::Three([*a, *b, *c]),
+                    _ => Self::Many(v),
+                };
+                (next, popped)
+            }
+        };
+        *self = next;
+        popped
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One([a]) => {
+                if !keep(*a) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Two([a, b]) => match (keep(*a), keep(*b)) {
+                (true, true) => {}
+                (true, false) => *self = Self::One([*a]),
+                (false, true) => *self = Self::One([*b]),
+                (false, false) => *self = Self::Empty,
+            },
+            Self::Three([a, b, c]) => {
+                let mut kept = [0u32; 3];
+                let mut n = 0usize;
+                for v in [*a, *b, *c] {
+                    if keep(v) {
+                        kept[n] = v;
+                        n += 1;
+                    }
+                }
+                *self = match n {
+                    0 => Self::Empty,
+                    1 => Self::One([kept[0]]),
+                    2 => Self::Two([kept[0], kept[1]]),
+                    _ => Self::Three(kept),
+                };
+            }
+            Self::Many(v) => {
+                v.retain(|&x| keep(x));
+                match v.as_slice() {
+                    [] => *self = Self::Empty,
+                    [a] => *self = Self::One([*a]),
+                    [a, b] => *self = Self::Two([*a, *b]),
+                    [a, b, c] => *self = Self::Three([*a, *b, *c]),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn remove_value(&mut self, value: u32) {
+        match self {
+            Self::Empty => {}
+            Self::One([a]) => {
+                if *a == value {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Two([a, b]) => {
+                if *a == value {
+                    *self = Self::One([*b]);
+                } else if *b == value {
+                    *self = Self::One([*a]);
+                }
+            }
+            Self::Three([a, b, c]) => {
+                if *a == value {
+                    *self = Self::Two([*c, *b]);
+                } else if *b == value {
+                    *self = Self::Two([*a, *c]);
+                } else if *c == value {
+                    *self = Self::Two([*a, *b]);
+                }
+            }
+            Self::Many(v) => {
+                if let Some(at) = v.iter().position(|&x| x == value) {
+                    v.swap_remove(at);
+                    match v.as_slice() {
+                        [a, b, c] => *self = Self::Three([*a, *b, *c]),
+                        [a, b] => *self = Self::Two([*a, *b]),
+                        [a] => *self = Self::One([*a]),
+                        [] => *self = Self::Empty,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Many(v) => std::mem::size_of::<Vec<u32>>() + v.capacity() * std::mem::size_of::<u32>(),
+            _ => 0,
+        }
+    }
 }
 
 /// Ephemeral per-slot log/write stamps kept only while a reanalysis is active
@@ -327,53 +498,21 @@ impl Clone for FpSlot {
     }
 }
 
-/// A fact key and the derivations that read or produced it. `key` is `None`
-/// while the slot is free.
-#[derive(Debug, Clone)]
+/// A fact key and the derivations that read it. `key` is `None` while the slot
+/// is free. Producer/window marks live in the parallel [`KeyTable::marks`] array
+/// so `KeySlot` avoids 4 bytes of trailing padding per slot.
+#[derive(Debug, Clone, Default)]
 struct KeySlot {
     key: Option<FactKey>,
     readers: Readers,
-    /// The key's first producer ([`NO_PRODUCER`]: none) in the bits under
-    /// [`MORE_PRODUCERS`], [`WINDOWED`] and [`HELD`].
-    marks: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<KeySlot>() == 48);
+const _: () = assert!(std::mem::size_of::<KeySlot>() == 40);
 
 impl KeySlot {
-    fn producer(&self) -> DerivIdx {
-        self.marks & NO_PRODUCER
-    }
-
-    fn set_producer(&mut self, deriv: DerivIdx) {
-        self.marks = (self.marks & !NO_PRODUCER) | deriv;
-    }
-
-    fn marked(&self, mark: u32) -> bool {
-        (self.marks & mark) != 0
-    }
-
-    fn set_mark(&mut self, mark: u32, on: bool) {
-        if on {
-            self.marks |= mark;
-        } else {
-            self.marks &= !mark;
-        }
-    }
-
     /// Whether the key is a query's output.
     fn is_query(&self) -> bool {
         self.key.as_ref().is_some_and(FactKey::is_query_output)
-    }
-}
-
-impl Default for KeySlot {
-    fn default() -> Self {
-        Self {
-            key: None,
-            readers: Readers::default(),
-            marks: NO_PRODUCER,
-        }
     }
 }
 
@@ -397,7 +536,7 @@ mod query_presence_tests {
 
     #[test]
     fn parallel_transport_query_slot_width_clone_and_recycle() {
-        assert_eq!(std::mem::size_of::<KeySlot>(), 48);
+        assert_eq!(std::mem::size_of::<KeySlot>(), 40);
         let mut graph = ReaderGraph::default();
         let query = HashedKey::new(FactKey::CallbackParams(LuaSignatureId::new(
             FileId::new(1),
@@ -1347,11 +1486,15 @@ pub struct KeyTable {
     /// in its slot.
     key_slots: HashTable<FiledKey>,
     keys: Paged<KeySlot>,
+    /// Per-slot first producer ([`NO_PRODUCER`]: none) in the low 29 bits
+    /// under [`MORE_PRODUCERS`], [`WINDOWED`] and [`HELD`].
+    marks: Paged<u32>,
     /// Ephemeral log/write stamps for `keys`, allocated lazily per page and
     /// freed once reanalysis settles.
     stamps: SparsePaged<SlotStamps>,
-    /// Ephemeral cached fingerprints for `keys`, freed once diagnostics go idle.
-    fp_cache: Paged<FpSlot>,
+    /// Ephemeral cached fingerprints for `keys`, allocated lazily per 1024-slot
+    /// page and freed once diagnostics go idle.
+    fp_cache: AtomicSparsePaged<FpSlot>,
     fp_cache_enabled: bool,
     free_keys: Vec<KeyIdx>,
     retirement: Option<Arc<AtomicBool>>,
@@ -1361,7 +1504,7 @@ pub struct KeyTable {
     derived: FxHashMap<KeyIdx, DerivedKeys>,
     /// The producers of a key past the one its slot keeps: few keys have more
     /// than one.
-    more_producers: FxHashMap<KeyIdx, Vec<DerivIdx>>,
+    more_producers: FxHashMap<KeyIdx, SmallSlots>,
     /// The stamp of the latest write or release of a live slot.
     last_written: u64,
     /// The keys an evaluation took away to compute again, each with the stamp
@@ -1370,9 +1513,9 @@ pub struct KeyTable {
     /// The keys a cleared loop took away until it settles again, each with the
     /// stamp it was written at before; see [`Self::hold_window`].
     held: FxHashMap<KeyIdx, u64>,
-    /// The live slots of the keys naming each file's positions, built by the
-    /// first edit that renames keys and kept from then on.
-    positional: Option<FxHashMap<FileId, FxHashSet<KeyIdx>>>,
+    /// The live slots of the keys naming each file's positions, sorted per
+    /// file, built by the first edit that renames keys and kept from then on.
+    positional: Option<FxHashMap<FileId, Vec<KeyIdx>>>,
 }
 
 impl Default for KeyTable {
@@ -1380,8 +1523,9 @@ impl Default for KeyTable {
         Self {
             key_slots: HashTable::new(),
             keys: Paged::default(),
+            marks: Paged::default(),
             stamps: SparsePaged::default(),
-            fp_cache: Paged::default(),
+            fp_cache: AtomicSparsePaged::default(),
             fp_cache_enabled: true,
             free_keys: Vec::new(),
             retirement: None,
@@ -1443,7 +1587,7 @@ impl Freshness {
 /// readers were last checked ([`UNCHECKED`]: never).
 #[derive(Debug)]
 struct DerivedKeys {
-    slots: Vec<KeyIdx>,
+    slots: SmallSlots,
     checked_at: AtomicU64,
 }
 
@@ -1452,7 +1596,7 @@ const UNCHECKED: Fingerprint = Fingerprint::MAX;
 impl Default for DerivedKeys {
     fn default() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: SmallSlots::Empty,
             checked_at: AtomicU64::new(UNCHECKED),
         }
     }
@@ -1561,7 +1705,9 @@ impl KeyTable {
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(key) {
                 if let Some(slots) = positional.get_mut(&file_id) {
-                    slots.remove(&slot);
+                    if let Ok(at) = slots.binary_search(&slot) {
+                        slots.remove(at);
+                    }
                     if slots.is_empty() {
                         positional.remove(&file_id);
                     }
@@ -1578,6 +1724,10 @@ impl KeyTable {
         let positional = self.positional.get_or_insert_with(|| {
             crate::profile::phase("reader graph: positional index", || build_positional(keys))
         });
+        if files.len() == 1 {
+            let file_id = files.iter().next().expect("single file");
+            return positional.get(file_id).cloned().unwrap_or_default();
+        }
         let mut slots = files
             .iter()
             .filter_map(|file_id| positional.get(file_id))
@@ -1587,6 +1737,32 @@ impl KeyTable {
         slots.par_sort_unstable();
         slots.dedup();
         slots
+    }
+
+    #[inline]
+    fn slot_producer(&self, slot: KeyIdx) -> DerivIdx {
+        self.marks[slot as usize] & NO_PRODUCER
+    }
+
+    #[inline]
+    fn set_slot_producer(&mut self, slot: KeyIdx, deriv: DerivIdx) {
+        let m = &mut self.marks[slot as usize];
+        *m = (*m & !NO_PRODUCER) | deriv;
+    }
+
+    #[inline]
+    fn slot_marked(&self, slot: KeyIdx, mark: u32) -> bool {
+        (self.marks[slot as usize] & mark) != 0
+    }
+
+    #[inline]
+    fn set_slot_mark(&mut self, slot: KeyIdx, mark: u32, on: bool) {
+        let m = &mut self.marks[slot as usize];
+        if on {
+            *m |= mark;
+        } else {
+            *m &= !mark;
+        }
     }
 
     /// Interns `key`. A new slot counts as written at stamp `now`: older
@@ -1603,16 +1779,28 @@ impl KeyTable {
             return (slot, None);
         }
         let slot = match self.free_keys.pop() {
-            Some(slot) => slot,
-            None => KeyIdx::try_from(self.keys.push(KeySlot::default()))
-                .expect("fewer than 2^32 fact keys"),
+            Some(slot) => {
+                self.marks[slot as usize] = NO_PRODUCER;
+                slot
+            }
+            None => {
+                let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
+                    .expect("fewer than 2^32 fact keys");
+                self.marks.push(NO_PRODUCER);
+                idx
+            }
         };
         let base = key.base();
         let half = FiledKey::half(&key);
         let entry = &mut self.keys[slot as usize];
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
-                positional.entry(file_id).or_default().insert(slot);
+                let slots = positional.entry(file_id).or_default();
+                if slots.last().copied() < Some(slot) {
+                    slots.push(slot);
+                } else if let Err(at) = slots.binary_search(&slot) {
+                    slots.insert(at, slot);
+                }
             }
         }
         entry.key = Some(key.key);
@@ -1625,10 +1813,10 @@ impl KeyTable {
             stamps.written = 0;
         }
         if self.fp_cache_enabled {
-            self.fp_cache.resize_with(self.keys.len(), FpSlot::default);
-            self.fp_cache[slot as usize]
-                .generation
-                .store(NO_GENERATION, Ordering::Relaxed);
+            self.fp_cache.ensure_len(self.keys.len());
+            if let Some(fp) = self.fp_cache.get_existing(slot as usize) {
+                fp.generation.store(NO_GENERATION, Ordering::Relaxed);
+            }
         }
         self.key_slots.insert_unique(
             FiledKey::index_hash(half),
@@ -1683,14 +1871,13 @@ impl KeyTable {
             let windowed = self.windowed(base_slot);
             let held = self.held(base_slot);
             let written = self.written_of(slot);
-            let entry = &mut self.keys[slot as usize];
             if windowed {
                 self.windows.entry(slot).or_insert(written);
-                entry.set_mark(WINDOWED, true);
+                self.set_slot_mark(slot, WINDOWED, true);
             }
             if held {
                 self.held.entry(slot).or_insert(written);
-                entry.set_mark(HELD, true);
+                self.set_slot_mark(slot, HELD, true);
             }
             let Some(base) = self.key(base_slot).base() else {
                 return slot;
@@ -1714,9 +1901,7 @@ impl KeyTable {
     #[inline]
     fn ensure_fp_cache(&mut self) {
         self.fp_cache_enabled = true;
-        if self.fp_cache.len() < self.keys.len() {
-            self.fp_cache.resize_with(self.keys.len(), FpSlot::default);
-        }
+        self.fp_cache.ensure_len(self.keys.len());
     }
 
     /// Marks `key` written at stamp `now`, if anything ever read it, and every
@@ -1725,7 +1910,12 @@ impl KeyTable {
         if let Some(slot) = self.find(key) {
             self.last_written = self.last_written.max(now);
             self.stamps.slot_mut(slot as usize).written = now;
-            for derived in self.derived.get(&slot).into_iter().flat_map(|d| &d.slots) {
+            for derived in self
+                .derived
+                .get(&slot)
+                .into_iter()
+                .flat_map(|d| d.slots.as_slice())
+            {
                 self.stamps.slot_mut(*derived as usize).written = now;
             }
         }
@@ -1740,7 +1930,12 @@ impl KeyTable {
         let logged = self.stamp_of(slot) >= since;
         self.last_written = self.last_written.max(now);
         self.stamps.slot_mut(slot as usize).written = now;
-        for derived in self.derived.get(&slot).into_iter().flat_map(|d| &d.slots) {
+        for derived in self
+            .derived
+            .get(&slot)
+            .into_iter()
+            .flat_map(|d| d.slots.as_slice())
+        {
             self.stamps.slot_mut(*derived as usize).written = now;
         }
         logged
@@ -1768,12 +1963,16 @@ impl KeyTable {
             return;
         };
         self.last_written = self.last_written.max(now);
-        let derived = self.derived.get(&slot).into_iter().flat_map(|d| &d.slots);
+        let derived = self
+            .derived
+            .get(&slot)
+            .into_iter()
+            .flat_map(|d| d.slots.as_slice());
         for slot in std::iter::once(&slot).chain(derived) {
             let stamps = self.stamps.slot_mut(*slot as usize);
             self.windows.entry(*slot).or_insert(stamps.written);
             stamps.written = now;
-            self.keys[*slot as usize].set_mark(WINDOWED, true);
+            self.marks[*slot as usize] |= WINDOWED;
         }
     }
 
@@ -1782,16 +1981,19 @@ impl KeyTable {
     pub(super) fn close_windows(&mut self, unchanged: impl Fn(&HashedKey) -> bool) {
         let windows = std::mem::take(&mut self.windows);
         for (slot, before) in &windows {
-            let entry = &mut self.keys[*slot as usize];
-            entry.set_mark(WINDOWED, false);
-            let Some(key) = entry.key.as_ref() else {
+            self.marks[*slot as usize] &= !WINDOWED;
+            let Some(key) = self.keys[*slot as usize].key.as_ref() else {
                 continue;
             };
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
             self.stamps.slot_mut(*slot as usize).written = *before;
-            let derived = self.derived.get(slot).into_iter().flat_map(|d| &d.slots);
+            let derived = self
+                .derived
+                .get(slot)
+                .into_iter()
+                .flat_map(|d| d.slots.as_slice());
             for derived in derived {
                 if let Some(before) = windows.get(derived) {
                     self.stamps.slot_mut(*derived as usize).written = *before;
@@ -1808,12 +2010,16 @@ impl KeyTable {
             return;
         };
         self.last_written = self.last_written.max(now);
-        let derived = self.derived.get(&slot).into_iter().flat_map(|d| &d.slots);
+        let derived = self
+            .derived
+            .get(&slot)
+            .into_iter()
+            .flat_map(|d| d.slots.as_slice());
         for slot in std::iter::once(&slot).chain(derived) {
             let stamps = self.stamps.slot_mut(*slot as usize);
             self.held.entry(*slot).or_insert(stamps.written);
             stamps.written = now;
-            self.keys[*slot as usize].set_mark(HELD, true);
+            self.marks[*slot as usize] |= HELD;
         }
     }
 
@@ -1822,16 +2028,19 @@ impl KeyTable {
     pub(super) fn release_held(&mut self, unchanged: impl Fn(&HashedKey) -> bool) {
         let held = std::mem::take(&mut self.held);
         for (slot, before) in &held {
-            let entry = &mut self.keys[*slot as usize];
-            entry.set_mark(HELD, false);
-            let Some(key) = entry.key.as_ref() else {
+            self.marks[*slot as usize] &= !HELD;
+            let Some(key) = self.keys[*slot as usize].key.as_ref() else {
                 continue;
             };
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
             self.stamps.slot_mut(*slot as usize).written = *before;
-            let derived = self.derived.get(slot).into_iter().flat_map(|d| &d.slots);
+            let derived = self
+                .derived
+                .get(slot)
+                .into_iter()
+                .flat_map(|d| d.slots.as_slice());
             for derived in derived {
                 if let Some(before) = held.get(derived) {
                     self.stamps.slot_mut(*derived as usize).written = *before;
@@ -1851,7 +2060,7 @@ impl KeyTable {
     fn unreferenced_after(&self, slot: KeyIdx, freed_from: &FxHashMap<KeyIdx, usize>) -> bool {
         let entry = &self.keys[slot as usize];
         entry.readers.is_empty()
-            && entry.producer() == NO_PRODUCER
+            && self.slot_producer(slot) == NO_PRODUCER
             && self
                 .derived
                 .get(&slot)
@@ -1867,7 +2076,7 @@ impl KeyTable {
             };
             derived
                 .slots
-                .retain(|slot| self.keys[*slot as usize].key.is_some());
+                .retain(|slot| self.keys[slot as usize].key.is_some());
             if derived.slots.is_empty() {
                 self.derived.remove(&base);
             }
@@ -1875,72 +2084,76 @@ impl KeyTable {
     }
 
     fn add_producer(&mut self, slot: KeyIdx, deriv: DerivIdx) {
-        let entry = &mut self.keys[slot as usize];
-        if entry.producer() == NO_PRODUCER {
-            entry.set_producer(deriv);
+        if self.slot_producer(slot) == NO_PRODUCER {
+            self.set_slot_producer(slot, deriv);
         } else {
-            entry.set_mark(MORE_PRODUCERS, true);
+            self.set_slot_mark(slot, MORE_PRODUCERS, true);
             self.more_producers.entry(slot).or_default().push(deriv);
         }
     }
 
     fn remove_producer(&mut self, slot: KeyIdx, deriv: DerivIdx) {
-        let entry = &mut self.keys[slot as usize];
-        if !entry.marked(MORE_PRODUCERS) {
-            if entry.producer() == deriv {
-                entry.set_producer(NO_PRODUCER);
+        if !self.slot_marked(slot, MORE_PRODUCERS) {
+            if self.slot_producer(slot) == deriv {
+                self.set_slot_producer(slot, NO_PRODUCER);
             }
             return;
         }
+        let is_primary = self.slot_producer(slot) == deriv;
         let more = self
             .more_producers
             .get_mut(&slot)
             .expect("a slot marked with more producers has them");
-        if entry.producer() == deriv {
-            entry.set_producer(more.pop().expect("more producers are never empty"));
-        } else if let Some(at) = more.iter().position(|producer| *producer == deriv) {
-            more.swap_remove(at);
+        let replacement = if is_primary {
+            Some(more.pop().expect("more producers are never empty"))
+        } else {
+            more.remove_value(deriv);
+            None
+        };
+        let empty = more.is_empty();
+        if let Some(replacement) = replacement {
+            self.set_slot_producer(slot, replacement);
         }
-        if more.is_empty() {
-            entry.set_mark(MORE_PRODUCERS, false);
+        if empty {
+            self.set_slot_mark(slot, MORE_PRODUCERS, false);
             self.more_producers.remove(&slot);
         }
     }
 
     fn producers(&self, slot: KeyIdx) -> impl Iterator<Item = DerivIdx> + '_ {
-        let entry = &self.keys[slot as usize];
-        let more = entry
-            .marked(MORE_PRODUCERS)
+        let producer = self.slot_producer(slot);
+        let more = self
+            .slot_marked(slot, MORE_PRODUCERS)
             .then(|| self.more_producers.get(&slot))
-            .flatten();
-        (entry.producer() != NO_PRODUCER)
-            .then_some(entry.producer())
+            .flatten()
+            .map_or(&[][..], SmallSlots::as_slice);
+        (producer != NO_PRODUCER)
+            .then_some(producer)
             .into_iter()
-            .chain(more.into_iter().flatten().copied())
+            .chain(more.iter().copied())
     }
 
     /// The slots of the keys read out of `slot`'s key.
     pub(super) fn derived_slots(&self, slot: KeyIdx) -> &[KeyIdx] {
         self.derived
             .get(&slot)
-            .map_or(&[], |derived| &derived.slots)
+            .map_or(&[], |derived| derived.slots.as_slice())
     }
 
     /// Whether `slot`'s value is being computed again.
     pub(super) fn windowed(&self, slot: KeyIdx) -> bool {
-        self.keys[slot as usize].marked(WINDOWED)
+        self.slot_marked(slot, WINDOWED)
     }
 
     pub(super) fn held(&self, slot: KeyIdx) -> bool {
-        self.keys[slot as usize].marked(HELD)
+        self.slot_marked(slot, HELD)
     }
 
     /// Whether a read of `slot` sees a value only the evaluation reading it
     /// can rely on: one being computed again, or one a cleared loop holds
     /// until it settles.
     pub(super) fn taints(&self, slot: KeyIdx) -> bool {
-        let entry = &self.keys[slot as usize];
-        entry.marked(WINDOWED | HELD)
+        self.slot_marked(slot, WINDOWED | HELD)
     }
 
     /// Whether a slot was written or released after stamp `stamp`.
@@ -2030,7 +2243,7 @@ pub struct ReaderGraph {
     deriv_slots: HashTable<DerivIdx>,
     derivations: Paged<DerivSlot>,
     free_derivations: Vec<DerivIdx>,
-    by_file: FxHashMap<FileId, FxHashSet<DerivIdx>>,
+    by_file: FxHashMap<FileId, Vec<DerivIdx>>,
     /// Derivations that produce keys owned by another file, by that file,
     /// with how many such keys each produces. Removing the file's facts
     /// removes their outputs too, so they must run again when it is
@@ -2075,6 +2288,9 @@ impl ReaderGraph {
         use rayon::prelude::*;
         if self.table.windows.is_empty() && self.table.held.is_empty() {
             self.table.stamps.clear_and_free();
+        }
+        for derivs in self.by_file.values_mut() {
+            derivs.shrink_to_fit();
         }
         if self.table.keys.len() < 10_000 {
             return;
@@ -2128,11 +2344,11 @@ impl ReaderGraph {
             });
         let producer_bytes = hash_table_bytes(
             table.more_producers.capacity(),
-            size_of::<(KeyIdx, Vec<DerivIdx>)>(),
+            size_of::<(KeyIdx, SmallSlots)>(),
         ) + table
             .more_producers
             .values()
-            .map(|more| more.capacity() * size_of::<DerivIdx>())
+            .map(SmallSlots::heap_bytes)
             .sum::<usize>();
         let (reads, outputs, records) = self
             .derivations
@@ -2147,8 +2363,9 @@ impl ReaderGraph {
             });
         let key_map = hash_table_bytes(table.key_slots.capacity(), size_of::<FiledKey>());
         let key_slots = table.keys.capacity() * size_of::<KeySlot>()
+            + table.marks.capacity() * size_of::<u32>()
             + table.stamps.heap_bytes()
-            + table.fp_cache.capacity() * size_of::<FpSlot>();
+            + table.fp_cache.heap_bytes();
         let derivation_maps = hash_table_bytes(self.deriv_slots.capacity(), size_of::<DerivIdx>())
             + self.derivations.capacity() * size_of::<DerivSlot>();
         let total = key_map
@@ -2260,7 +2477,7 @@ impl ReaderGraph {
         slot: KeyIdx,
         fingerprint: impl FnOnce(&FactKey) -> Fingerprint,
     ) -> Fingerprint {
-        let Some(fp) = self.table.fp_cache.get(slot as usize) else {
+        let Some(fp) = self.table.fp_cache.get_or_init(slot as usize) else {
             return fingerprint(self.key(slot));
         };
         if fp.generation.load(Ordering::Acquire) == self.generation {
@@ -2284,9 +2501,9 @@ impl ReaderGraph {
                     .derived
                     .get(&slot)
                     .into_iter()
-                    .flat_map(|derived| &derived.slots),
+                    .flat_map(|derived| derived.slots.as_slice()),
             ) {
-                if let Some(fp) = self.table.fp_cache.get(*slot as usize) {
+                if let Some(fp) = self.table.fp_cache.get_existing(*slot as usize) {
                     fp.generation.store(NO_GENERATION, Ordering::Relaxed);
                 }
             }
@@ -2299,7 +2516,7 @@ impl ReaderGraph {
             .find(key)
             .and_then(|slot| self.table.derived.get(&slot))
             .into_iter()
-            .flat_map(|derived| &derived.slots)
+            .flat_map(|derived| derived.slots.as_slice())
             .map(|slot| HashedKey::new(self.key(*slot).clone()))
             .collect()
     }
@@ -2327,6 +2544,7 @@ impl ReaderGraph {
         }
         derived
             .slots
+            .as_slice()
             .iter()
             .map(|slot| HashedKey::new(self.key(*slot).clone()))
             .collect()
@@ -2371,12 +2589,15 @@ impl ReaderGraph {
     /// Every key whose fingerprint is cached, with it.
     pub fn cached_fingerprints(&self) -> impl Iterator<Item = (&FactKey, Fingerprint)> {
         self.table
-            .keys
-            .iter()
-            .zip(self.table.fp_cache.iter())
-            .filter_map(|(slot, fp)| {
-                (fp.generation.load(Ordering::Acquire) == self.generation)
-                    .then(|| Some((slot.key.as_ref()?, fp.current.load(Ordering::Relaxed))))?
+            .fp_cache
+            .iter_existing()
+            .filter_map(|(idx, fp)| {
+                (fp.generation.load(Ordering::Acquire) == self.generation).then(|| {
+                    Some((
+                        self.table.keys.get(idx)?.key.as_ref()?,
+                        fp.current.load(Ordering::Relaxed),
+                    ))
+                })?
             })
     }
 
@@ -2673,7 +2894,12 @@ impl ReaderGraph {
                 .replace(record)
                 .is_none()
         {
-            self.by_file.entry(id.file_id).or_default().insert(deriv);
+            let derivs = self.by_file.entry(id.file_id).or_default();
+            if derivs.last().copied() < Some(deriv) {
+                derivs.push(deriv);
+            } else if let Err(at) = derivs.binary_search(&deriv) {
+                derivs.insert(at, deriv);
+            }
         }
         (dropped, ops)
     }
@@ -2906,14 +3132,14 @@ impl ReaderGraph {
         });
         let mapped = crate::profile::phase("rename reads: map keys", || {
             let keys = &self.table.keys;
+            let marks = &self.table.marks;
             positional
                 .par_iter()
                 .filter_map(|slot| {
                     let entry = &keys[*slot as usize];
-                    let key = entry
-                        .key
-                        .as_ref()
-                        .filter(|_| !entry.readers.is_empty() || entry.producer() != NO_PRODUCER)?;
+                    let key = entry.key.as_ref().filter(|_| {
+                        !entry.readers.is_empty() || (marks[*slot as usize] & NO_PRODUCER) != NO_PRODUCER
+                    })?;
                     match edits.map_key(key) {
                         Some(moved) if moved == *key => None,
                         moved => Some((*slot, moved.map(HashedKey::new))),
@@ -3707,8 +3933,7 @@ impl ReaderGraph {
         let Some(key) = entry.key.take() else {
             return;
         };
-        entry.set_mark(HELD, false);
-        entry.set_mark(WINDOWED, false);
+        self.table.set_slot_mark(slot, HELD | WINDOWED, false);
         if !self.table.stamps.is_empty() {
             self.table.stamps.slot_mut(slot as usize).written = u64::MAX;
         }
@@ -3837,7 +4062,9 @@ impl ReaderGraph {
             })
             .collect();
         if let Some(derivs) = self.by_file.get_mut(&id.file_id) {
-            derivs.remove(&deriv);
+            if let Ok(at) = derivs.binary_search(&deriv) {
+                derivs.remove(at);
+            }
             if derivs.is_empty() {
                 self.by_file.remove(&id.file_id);
             }
@@ -4868,7 +5095,7 @@ mod tests {
             .table
             .derived
             .iter()
-            .map(|(base, derived)| (*base, derived.slots.clone()))
+            .map(|(base, derived)| (*base, derived.slots.as_slice().to_vec()))
             .collect::<Vec<_>>();
         derived.sort();
         format!(
