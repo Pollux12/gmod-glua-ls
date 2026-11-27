@@ -5,16 +5,23 @@
 //! thread checks for that file every 100 ms, reads its contents as `<label>`,
 //! removes it, and writes `<GLUALS_SAMPLE_OUT>.<label>.folded` plus live/peak
 //! stats to stderr.
+//!
+//! Set `GLUALS_SAMPLE_CUMULATIVE=1` to attribute cumulative allocation churn
+//! (ignoring frees) instead of live heap. Optional `GLUALS_SAMPLE_INTERVAL_KB`
+//! adjusts the sampling stride (default 128 KiB, odd stride), and
+//! `GLUALS_SAMPLE_RESET_ON_DUMP=1` (or trigger label `"reset"`) resets
+//! cumulative counters between phases.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use mimalloc::MiMalloc;
 
-const INTERVAL: usize = 128 << 10;
+const DEFAULT_INTERVAL: usize = 128 << 10;
+const DEFAULT_CUMULATIVE_STRIDE: usize = (128 << 10) - 1;
 const FRAMES: usize = 64;
 const FILTER_BITS: usize = 1 << 26;
 
@@ -25,7 +32,8 @@ pub static PEAK: AtomicUsize = AtomicUsize::new(0);
 pub static PEAK_SINCE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static UNTIL_SAMPLE: Cell<isize> = const { Cell::new(INTERVAL as isize) };
+    static UNTIL_SAMPLE: Cell<isize> = const { Cell::new(DEFAULT_INTERVAL as isize) };
+    static CUMULATIVE_ACCUM: Cell<usize> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -35,11 +43,23 @@ struct Sample {
 }
 
 static SAMPLES: Mutex<Option<HashMap<usize, Sample>>> = Mutex::new(None);
+static CUMULATIVE: Mutex<Option<HashMap<[usize; FRAMES], u64>>> = Mutex::new(None);
 static FILTER: [AtomicU64; FILTER_BITS / 64] = [const { AtomicU64::new(0) }; FILTER_BITS / 64];
+static CUMULATIVE_MODE: AtomicBool = AtomicBool::new(false);
+static RESET_ON_DUMP: AtomicBool = AtomicBool::new(false);
+static CUMULATIVE_STRIDE: AtomicUsize = AtomicUsize::new(DEFAULT_CUMULATIVE_STRIDE);
+static BASE_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static BASE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn filter_bit(ptr: usize) -> (usize, u64) {
     let hash = (ptr >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 26);
     (hash / 64, 1 << (hash % 64))
+}
+
+fn env_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|raw| !raw.is_empty() && raw != "0")
 }
 
 pub struct SamplingAlloc(pub MiMalloc);
@@ -77,13 +97,46 @@ unsafe impl GlobalAlloc for SamplingAlloc {
 }
 
 fn allocated(ptr: *mut u8, size: usize) {
+    if CUMULATIVE_MODE.load(Relaxed) {
+        let stride = CUMULATIVE_STRIDE.load(Relaxed);
+        let weight = CUMULATIVE_ACCUM.with(|accum| {
+            let total = accum.get().saturating_add(size);
+            if total < stride {
+                accum.set(total);
+                0
+            } else {
+                let rem = total % stride;
+                accum.set(rem);
+                total - rem
+            }
+        });
+        if weight == 0 || ptr.is_null() || BUSY.with(|busy| busy.replace(true)) {
+            return;
+        }
+        let mut frames = [0usize; FRAMES];
+        let mut depth = 0;
+        backtrace::trace(|frame| {
+            frames[depth] = frame.ip() as usize;
+            depth += 1;
+            depth < FRAMES
+        });
+        *CUMULATIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry(frames)
+            .or_default() += weight as u64;
+        BUSY.with(|busy| busy.set(false));
+        return;
+    }
+
     let due = UNTIL_SAMPLE.with(|until| {
         let left = until.get() - size as isize;
         if left > 0 {
             until.set(left);
             false
         } else {
-            until.set(INTERVAL as isize);
+            until.set(DEFAULT_INTERVAL as isize);
             true
         }
     });
@@ -106,7 +159,7 @@ fn allocated(ptr: *mut u8, size: usize) {
         .insert(
             ptr as usize,
             Sample {
-                bytes: size.max(INTERVAL),
+                bytes: size.max(DEFAULT_INTERVAL),
                 frames,
             },
         );
@@ -114,6 +167,9 @@ fn allocated(ptr: *mut u8, size: usize) {
 }
 
 fn freed(ptr: *mut u8) {
+    if CUMULATIVE_MODE.load(Relaxed) {
+        return;
+    }
     let (word, bit) = filter_bit(ptr as usize);
     if FILTER[word].load(Relaxed) & bit == 0 || BUSY.with(|busy| busy.replace(true)) {
         return;
@@ -128,6 +184,20 @@ fn freed(ptr: *mut u8) {
     BUSY.with(|busy| busy.set(false));
 }
 
+pub fn reset() {
+    let was_busy = BUSY.with(|busy| busy.replace(true));
+    if let Some(map) = CUMULATIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_mut()
+    {
+        map.clear();
+    }
+    BASE_ALLOCS.store(ALLOCS.load(Relaxed), Relaxed);
+    BASE_BYTES.store(BYTES.load(Relaxed), Relaxed);
+    BUSY.with(|busy| busy.set(was_busy));
+}
+
 pub fn init() {
     glua_code_analysis::profile::memory::set_alloc_counters(
         glua_code_analysis::profile::memory::AllocCounters {
@@ -136,6 +206,24 @@ pub fn init() {
             allocated: || (ALLOCS.load(Relaxed), BYTES.load(Relaxed)),
         },
     );
+    if env_enabled("GLUALS_SAMPLE_CUMULATIVE") {
+        if let Some(kb) = std::env::var("GLUALS_SAMPLE_INTERVAL_KB")
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|kb| *kb > 0)
+        {
+            CUMULATIVE_STRIDE.store((kb << 10).saturating_sub(1).max(1), Relaxed);
+        }
+        RESET_ON_DUMP.store(env_enabled("GLUALS_SAMPLE_RESET_ON_DUMP"), Relaxed);
+        CUMULATIVE_MODE.store(true, Relaxed);
+        let was_busy = BUSY.with(|busy| busy.replace(true));
+        SAMPLES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        BUSY.with(|busy| busy.set(was_busy));
+        reset();
+    }
     let Ok(trigger_path) = std::env::var("GLUALS_SAMPLE_TRIGGER_FILE") else {
         return;
     };
@@ -149,7 +237,10 @@ pub fn init() {
                 };
                 let label = raw.trim().to_string();
                 let _ = std::fs::remove_file(&trigger_path);
-                if !label.is_empty() {
+                if label == "reset" {
+                    reset();
+                    eprintln!("[ls-sample] reset cumulative counters");
+                } else if !label.is_empty() {
                     dump(&label);
                 }
             }
@@ -158,16 +249,38 @@ pub fn init() {
 
 pub fn dump(label: &str) {
     let was_busy = BUSY.with(|busy| busy.replace(true));
+    let cumulative = CUMULATIVE_MODE.load(Relaxed);
+    let reset_after = cumulative && RESET_ON_DUMP.load(Relaxed);
     let live_mb = LIVE.load(Relaxed) as f64 / 1_048_576.0;
     let peak_mb = PEAK.load(Relaxed) as f64 / 1_048_576.0;
-    let mut by_stack = HashMap::<[usize; FRAMES], usize>::new();
-    if let Some(samples) = SAMPLES
+    let exact_bytes = BYTES.load(Relaxed).saturating_sub(BASE_BYTES.load(Relaxed));
+    let exact_allocs = ALLOCS
+        .load(Relaxed)
+        .saturating_sub(BASE_ALLOCS.load(Relaxed));
+    let mut by_stack = HashMap::<[usize; FRAMES], u64>::new();
+    if cumulative {
+        let mut guard = CUMULATIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(samples) = guard.as_mut() {
+            for (&frames, &bytes) in samples.iter() {
+                *by_stack.entry(frames).or_default() += bytes;
+            }
+            if reset_after {
+                samples.clear();
+            }
+        }
+        if reset_after {
+            BASE_ALLOCS.store(ALLOCS.load(Relaxed), Relaxed);
+            BASE_BYTES.store(BYTES.load(Relaxed), Relaxed);
+        }
+    } else if let Some(samples) = SAMPLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
     {
         for sample in samples.values() {
-            *by_stack.entry(sample.frames).or_default() += sample.bytes;
+            *by_stack.entry(sample.frames).or_default() += sample.bytes as u64;
         }
     }
     let mut names = HashMap::<usize, String>::new();
@@ -188,7 +301,7 @@ pub fn dump(label: &str) {
         });
     }
     let mut out = String::new();
-    let total: usize = by_stack.values().sum();
+    let total: u64 = by_stack.values().sum();
     for (frames, bytes) in &by_stack {
         let line = frames
             .iter()
@@ -203,10 +316,19 @@ pub fn dump(label: &str) {
     let prefix = std::env::var("GLUALS_SAMPLE_OUT").unwrap_or_else(|_| "glua_ls_heap".to_string());
     let path = format!("{prefix}.{label}.folded");
     let _ = std::fs::write(&path, out);
-    eprintln!(
-        "[ls-sample] {label}: exact_live={live_mb:.1} MiB peak_live={peak_mb:.1} MiB sampled={} MiB ({} stacks) -> {path}",
-        total >> 20,
-        by_stack.len()
-    );
+    if cumulative {
+        eprintln!(
+            "[ls-sample] {label} (cumulative): exact_alloc={:.1} MiB ({exact_allocs} allocs) sampled={:.1} MiB ({} stacks) live={live_mb:.1} MiB peak={peak_mb:.1} MiB -> {path}",
+            exact_bytes as f64 / 1_048_576.0,
+            total as f64 / 1_048_576.0,
+            by_stack.len()
+        );
+    } else {
+        eprintln!(
+            "[ls-sample] {label}: exact_live={live_mb:.1} MiB peak_live={peak_mb:.1} MiB sampled={} MiB ({} stacks) -> {path}",
+            total >> 20,
+            by_stack.len()
+        );
+    }
     BUSY.with(|busy| busy.set(was_busy));
 }
