@@ -506,7 +506,7 @@ pub enum FactKey {
     DeclClaim(LuaDeclId),
     /// The raw inferred collection element base assigned directly to a member,
     /// before sibling-collection widening or element appends.
-    MemberCollection(LuaMemberId),
+    MemberCollection(CompactMemberId),
     /// Every type declaration (whole-map enumeration).
     TypeDeclScan,
     /// A file's namespace, `using` list and declared types.
@@ -857,6 +857,11 @@ impl FactKey {
     #[inline]
     pub fn member_marks(id: LuaMemberId) -> Self {
         Self::MemberMarks(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_collection(id: LuaMemberId) -> Self {
+        Self::MemberCollection(CompactMemberId::from_id(id))
     }
 
     #[inline]

@@ -474,7 +474,7 @@ impl DbIndex {
             K::DeclClaim(decl_id) => self.get_type_index_mut().reset_decl_claim(decl_id),
             K::MemberCollection(member_id) => self
                 .get_type_index_mut()
-                .reset_member_collection_base(member_id),
+                .reset_member_collection_base(&member_id.to_id()),
             K::DefinitionFact(definition) => {
                 self.get_type_index_mut().reset_definition_fact(definition)
             }

@@ -2686,7 +2686,7 @@ impl LuaTypeIndex {
     }
 
     pub fn member_collection_base(&self, member_id: &LuaMemberId) -> Option<&LuaType> {
-        derivation::note_read(|| FactKey::MemberCollection(*member_id));
+        derivation::note_read(|| FactKey::member_collection(*member_id));
         self.member_collection_bases.get(member_id)
     }
 
@@ -2694,7 +2694,9 @@ impl LuaTypeIndex {
         let base = base.filter(|_| {
             !self
                 .types
-                .get(&member_id.into())
+                .get(&CompactTypeOwner::from_owner(&LuaTypeOwner::Member(
+                    member_id,
+                )))
                 .is_some_and(|fact| fact.cache.is_doc())
         });
         match base {
@@ -2709,7 +2711,7 @@ impl LuaTypeIndex {
                     self.cache_refs.remove(member_id.file_id, &old);
                 }
                 self.cache_refs.add(member_id.file_id, &new_base);
-                derivation::note_write(|| FactKey::MemberCollection(member_id));
+                derivation::note_write(|| FactKey::member_collection(member_id));
             }
             None => {
                 self.reset_member_collection_base(&member_id);
@@ -3215,7 +3217,7 @@ impl LuaTypeIndex {
     pub(crate) fn reset_member_collection_base(&mut self, member_id: &LuaMemberId) {
         if let Some(old) = self.member_collection_bases.remove(member_id) {
             self.cache_refs.remove(member_id.file_id, &old);
-            derivation::note_write(|| FactKey::MemberCollection(*member_id));
+            derivation::note_write(|| FactKey::member_collection(*member_id));
         }
     }
 
@@ -3586,7 +3588,7 @@ impl LuaTypeIndex {
             if result.lost {
                 lost.push(crate::LostFact::new(
                     member_id.file_id,
-                    FactKey::MemberCollection(member_id),
+                    FactKey::member_collection(member_id),
                 ));
             } else if let Some(new_base) = result.typ {
                 collection_updates.push((member_id, new_base));
@@ -3603,7 +3605,7 @@ impl LuaTypeIndex {
                 self.cache_refs.remove(member_id.file_id, &old);
             }
             self.cache_refs.add(member_id.file_id, &new_base);
-            derivation::note_write(|| FactKey::MemberCollection(member_id));
+            derivation::note_write(|| FactKey::member_collection(member_id));
         }
         lost.extend(self.remap_inference_facts(remap));
         lost
@@ -3970,7 +3972,7 @@ impl LuaTypeIndex {
                 },
             ),
             FactKey::MemberCollection(member_id) => {
-                derivation::fingerprint_opt(self.member_collection_bases.get(member_id))
+                derivation::fingerprint_opt(self.member_collection_bases.get(&member_id.to_id()))
             }
             FactKey::TypeDeclScan => self.decl_scan_fingerprint,
             FactKey::TypeFile(file_id) => {
@@ -4467,7 +4469,7 @@ impl LuaTypeIndex {
             .collect();
         for member_id in collection_members {
             if self.member_collection_bases.remove(&member_id).is_some() {
-                derivation::note_write(|| FactKey::MemberCollection(member_id));
+                derivation::note_write(|| FactKey::member_collection(member_id));
             }
         }
         self.cache_refs.remove_file(file_id);
@@ -4517,7 +4519,7 @@ impl LuaTypeIndex {
             derivation::note_write(|| FactKey::DeclClaim(*decl_id));
         }
         for member_id in self.member_collection_bases.keys() {
-            derivation::note_write(|| FactKey::MemberCollection(*member_id));
+            derivation::note_write(|| FactKey::member_collection(*member_id));
         }
         for definition in self.definition_facts.keys() {
             derivation::note_write(|| FactKey::definition_fact(*definition));
