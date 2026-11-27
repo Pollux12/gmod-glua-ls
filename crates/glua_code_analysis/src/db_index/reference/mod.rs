@@ -1001,7 +1001,8 @@ impl LuaIndex for LuaReferenceIndex {
         let index_keys: Vec<LuaMemberKey> = self
             .index_reference
             .iter()
-            .filter_map(|(key, references)| references.contains_key(&file_id).then(|| key.clone()))
+            .filter(|&(_, references)| references.contains_key(&file_id))
+            .map(|(key, _)| key.clone())
             .collect();
         for key in index_keys {
             let empty = if let Some(references) = self.index_reference.get_mut(&key) {
@@ -1027,7 +1028,8 @@ impl LuaIndex for LuaReferenceIndex {
         let global_keys: Vec<InternedName> = self
             .global_references
             .iter()
-            .filter_map(|(key, references)| references.contains_key(&file_id).then(|| key.clone()))
+            .filter(|&(_, references)| references.contains_key(&file_id))
+            .map(|(key, _)| key.clone())
             .collect();
         for key in global_keys {
             let empty = if let Some(references) = self.global_references.get_mut(&key) {
@@ -1071,12 +1073,12 @@ impl LuaIndex for LuaReferenceIndex {
         let index_keys: Vec<LuaMemberKey> = self
             .index_reference
             .iter()
-            .filter_map(|(key, references)| {
+            .filter(|&(_, references)| {
                 references
                     .keys()
                     .any(|file_id| removed_file_ids.contains(file_id))
-                    .then(|| key.clone())
             })
+            .map(|(key, _)| key.clone())
             .collect();
         for key in index_keys {
             let empty = if let Some(references) = self.index_reference.get_mut(&key) {
@@ -1106,12 +1108,12 @@ impl LuaIndex for LuaReferenceIndex {
         let global_keys: Vec<InternedName> = self
             .global_references
             .iter()
-            .filter_map(|(name, references)| {
+            .filter(|&(_, references)| {
                 references
                     .keys()
                     .any(|file_id| removed_file_ids.contains(file_id))
-                    .then(|| name.clone())
             })
+            .map(|(name, _)| name.clone())
             .collect();
         for name in global_keys {
             let empty = if let Some(references) = self.global_references.get_mut(&name) {

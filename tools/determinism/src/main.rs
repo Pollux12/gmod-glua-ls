@@ -811,7 +811,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     // differs between two builds of the same text.
     for (file_id, tree) in flow.flow_trees() {
         flow_trees.insert(
-            file_label(analysis, *file_id),
+            file_label(analysis, file_id),
             format!("{:016x}", tree.content_fingerprint()),
         );
     }
@@ -934,14 +934,14 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     }
     let mut string_references = HashDump::new("string_references");
     for (file_id, string_reference) in reference_index.iter_string_references() {
-        let file = file_label(analysis, *file_id);
+        let file = file_label(analysis, file_id);
         for (string, ranges) in string_reference.iter_string_references() {
             string_references.insert(format!("{file}|{string}"), format!("{ranges:?}"));
         }
     }
     let mut type_references = HashDump::new("type_references");
     for (file_id, by_decl) in reference_index.iter_type_references() {
-        let file = file_label(analysis, *file_id);
+        let file = file_label(analysis, file_id);
         for (type_decl_id, ranges) in by_decl {
             let mut sites = ranges
                 .iter()
@@ -953,7 +953,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     }
     let mut local_reassignments = HashDump::new("local_reassignments");
     for (file_id, positions) in reference_index.iter_local_reassignments() {
-        let file = file_label(analysis, *file_id);
+        let file = file_label(analysis, file_id);
         for (decl_id, position) in positions {
             local_reassignments.insert(
                 format!("{file}|{decl_id:?}"),

@@ -1593,6 +1593,7 @@ impl Engine {
     /// Evaluates the worklist stage by stage until it settles or `slice` is
     /// over. Returns whether it settled; one that did not stopped between two
     /// evaluations and goes on from there.
+    #[cfg(test)]
     pub(crate) fn run(&mut self, db: &mut DbIndex, recipe: &dyn Recipe, slice: Slice) -> bool {
         self.run_tracking_diagnostic_writes(db, recipe, slice, None)
     }
