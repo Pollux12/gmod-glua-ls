@@ -655,7 +655,7 @@ local directional = state.directional
     const FOO: &str = "lua/autorun/sh_foo.lua";
     const FOO_USER: &str = "lua/autorun/server/sv_foo_user.lua";
     const FOO_CLASS: &str = "lua/autorun/sh_foo_class.lua";
-    const FOO_CALL: &str = "Foo:Bar(1)\n";
+    const FOO_CALL: &str = "Foo.Bar(Foo, 1)\n";
 
     /// `Foo:Bar` declared after `padding` lines of fields.
     fn foo_text(padding: usize) -> String {

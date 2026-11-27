@@ -46,6 +46,10 @@ pub struct LuaSignature {
     /// returns may be refreshed when the inherited contract settles; explicit
     /// doc-tag returns may not.
     pub return_filled_from_slot: bool,
+    /// Whether the closure body contains any direct call `param(...)` to one of
+    /// its own parameter names; used to skip `CallbackParamsQuery` on functions
+    /// that never invoke a callback parameter (e.g. annotation stubs).
+    pub calls_param: bool,
     /// Doc-annotation fields few signatures carry (`@generic`, `@overload`,
     /// `@out`, `@nodiscard`); `None` exactly when all are empty.
     doc_extras: Option<Box<SignatureDocExtras>>,
@@ -231,6 +235,7 @@ impl Hash for LuaSignature {
         self.params_filled_from_slot.hash(state);
         self.receiver_filled_from_slot.hash(state);
         self.return_filled_from_slot.hash(state);
+        self.calls_param.hash(state);
         self.require_guard_param().hash(state);
         self.nil_return_guard_params().hash(state);
         self.return_correlations().hash(state);
@@ -263,6 +268,7 @@ impl LuaSignature {
             params_filled_from_slot: false,
             receiver_filled_from_slot: false,
             return_filled_from_slot: false,
+            calls_param: false,
             doc_extras: None,
             facts: None,
             return_cast: None,
