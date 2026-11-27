@@ -50,7 +50,11 @@ impl<T> Recorded<T> {
         Self { value, reads }
     }
 
-    fn holds_with_delta(&self, db: &DbIndex, delta: Option<&crate::compilation::IndexDelta>) -> bool {
+    fn holds_with_delta(
+        &self,
+        db: &DbIndex,
+        delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
+    ) -> bool {
         let mut cache = FxHashMap::default();
         self.holds_cached_with_delta(db, &mut cache, delta)
     }
@@ -59,7 +63,7 @@ impl<T> Recorded<T> {
         &self,
         db: &DbIndex,
         cache: &mut FxHashMap<HashedKey, Fingerprint>,
-        delta: Option<&crate::compilation::IndexDelta>,
+        delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
     ) -> bool {
         let mut check = || {
             let graph = db.reader_graph();
@@ -244,7 +248,7 @@ impl SharedDiagnosticComponentCache {
 fn refresh(
     db: &DbIndex,
     state: &mut CacheState,
-    delta: Option<&crate::compilation::IndexDelta>,
+    delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
 ) -> Arc<SharedDiagnosticData> {
     let module_index = db.get_module_index();
     // Callee resolution for a main workspace can select declarations from
@@ -364,7 +368,7 @@ fn refresh_realms(
     local_file_ids: &[FileId],
     main_workspace_ids: &[WorkspaceId],
     mut held: RealmState,
-    delta: Option<&crate::compilation::IndexDelta>,
+    delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
 ) -> (RealmState, Vec<FileId>) {
     let module_index = db.get_module_index();
     let includes = |workspace_id: WorkspaceId, file_id: FileId| {
@@ -507,7 +511,7 @@ fn same_parts<T>(
 fn refresh_required_fields(
     db: &DbIndex,
     mut held: RequiredFieldsState,
-    delta: Option<&crate::compilation::IndexDelta>,
+    delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
 ) -> (RequiredFieldsState, usize, Vec<LuaTypeDeclId>) {
     let type_ids = db
         .get_type_index()

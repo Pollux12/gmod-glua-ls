@@ -46,9 +46,10 @@ pub struct LuaCompilation {
     interrupt: Arc<AtomicBool>,
     /// Drawn afresh whenever the index may change; see [`Self::index_revision`].
     index_revision: u64,
-    /// Small-edit delta from an earlier `index_revision` to the current one,
-    /// letting downstream caches skip re-fingerprinting untouched keys.
-    delta: Option<IndexDelta>,
+    /// Small-edit deltas linking recent `index_revision`s to the current one,
+    /// letting downstream caches skip re-fingerprinting untouched keys even
+    /// across multiple sequential edits or edit+revert pairs.
+    deltas: Vec<IndexDelta>,
     /// Revision and edited files for the re-analysis currently in progress.
     update_start_revision: Option<u64>,
     update_files: rustc_hash::FxHashSet<FileId>,
@@ -115,6 +116,17 @@ impl IndexDelta {
     }
 }
 
+/// A contiguous chain of [`IndexDelta`] steps from some earlier revision to the
+/// compilation's current `index_revision`.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexDeltaSlice<'a>(&'a [IndexDelta]);
+
+impl IndexDeltaSlice<'_> {
+    pub(crate) fn may_have_moved(&self, key: &derivation::HashedKey) -> bool {
+        self.0.iter().any(|delta| delta.may_have_moved(key))
+    }
+}
+
 /// Where the re-analysis in progress stands after
 /// [`LuaCompilation::advance_update`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +156,7 @@ impl LuaCompilation {
             reanalysis: Mutex::default(),
             interrupt: Arc::default(),
             index_revision: next_index_revision(),
-            delta: None,
+            deltas: Vec::new(),
             update_start_revision: None,
             update_files: Default::default(),
             scopes: analyzer::ScopesCache::default(),
@@ -256,29 +268,37 @@ impl LuaCompilation {
         let mut edited_files = std::mem::take(&mut self.update_files);
         edited_files.extend(reanalysed.evaluated_files.iter().copied());
         let start_revision = self.update_start_revision.take();
+        const MAX_DELTA_STEPS: usize = 8;
         const MAX_DELTA_KEYS: usize = 32_768;
         match (start_revision, reanalysed.touched_keys) {
-            (Some(start_rev), Some(touched_keys)) => match &mut self.delta {
-                Some(existing)
-                    if existing.to_revision == start_rev
-                        && existing.touched_keys.len().saturating_add(touched_keys.len())
-                            <= MAX_DELTA_KEYS =>
-                {
-                    existing.to_revision = self.index_revision;
-                    existing.touched_keys.extend(touched_keys);
-                    existing.edited_files.extend(edited_files);
+            (Some(start_rev), Some(touched_keys)) => {
+                let chains = self
+                    .deltas
+                    .last()
+                    .is_some_and(|last| last.to_revision == start_rev);
+                if !chains {
+                    self.deltas.clear();
                 }
-                _ => {
-                    self.delta = Some(IndexDelta {
-                        from_revision: start_rev,
-                        to_revision: self.index_revision,
-                        touched_keys,
-                        edited_files,
-                    });
+                let total_keys: usize = self
+                    .deltas
+                    .iter()
+                    .map(|delta| delta.touched_keys.len())
+                    .sum();
+                if total_keys.saturating_add(touched_keys.len()) > MAX_DELTA_KEYS {
+                    self.deltas.clear();
                 }
-            },
+                if self.deltas.len() >= MAX_DELTA_STEPS {
+                    self.deltas.remove(0);
+                }
+                self.deltas.push(IndexDelta {
+                    from_revision: start_rev,
+                    to_revision: self.index_revision,
+                    touched_keys,
+                    edited_files,
+                });
+            }
             _ => {
-                self.delta = None;
+                self.deltas.clear();
             }
         }
         self.last_evaluated_files = reanalysed.evaluated_files;
@@ -562,7 +582,7 @@ impl LuaCompilation {
             reanalysis: Mutex::default(),
             interrupt: Arc::default(),
             index_revision: self.index_revision,
-            delta: None,
+            deltas: Vec::new(),
             update_start_revision: None,
             update_files: Default::default(),
             scopes: self.scopes.clone(),
@@ -656,6 +676,47 @@ impl LuaCompilation {
         self.vfs_metadata_mut().forget_file_version(file_id);
     }
 
+    /// Drops taken-deletion tombstones from the VFS without bumping
+    /// `index_revision` or discarding `delta`.
+    pub(crate) fn forget_taken_deletions(&mut self) {
+        self.vfs_metadata_mut().forget_taken_deletions();
+    }
+
+    /// Runs a VFS edit for a single existing file, advancing `index_revision`
+    /// while chaining `delta` so downstream diagnostic caches keep their
+    /// incremental fast path across text staging + reindex.
+    pub(crate) fn stage_existing_file_edit<T>(
+        &mut self,
+        file_id: FileId,
+        f: impl FnOnce(&mut crate::Vfs) -> T,
+    ) -> T {
+        self.file_diagnostic_reads();
+        self.install_detached();
+        let prev_revision = self.index_revision;
+        self.index_revision = next_index_revision();
+        let result = f(self.db.get_vfs_mut());
+        const MAX_DELTA_STEPS: usize = 8;
+        let chains = self
+            .deltas
+            .last()
+            .is_some_and(|last| last.to_revision == prev_revision);
+        if !chains {
+            self.deltas.clear();
+        }
+        if self.deltas.len() >= MAX_DELTA_STEPS {
+            self.deltas.remove(0);
+        }
+        let mut edited_files = rustc_hash::FxHashSet::default();
+        edited_files.insert(file_id);
+        self.deltas.push(IndexDelta {
+            from_revision: prev_revision,
+            to_revision: self.index_revision,
+            touched_keys: Default::default(),
+            edited_files,
+        });
+        result
+    }
+
     /// The VFS, for writing what no fact reads. Tasks left to run outside a
     /// slice share it, so they are installed first, which writes the index.
     fn vfs_metadata_mut(&mut self) -> &mut crate::Vfs {
@@ -676,7 +737,7 @@ impl LuaCompilation {
         self.file_diagnostic_reads();
         self.install_detached();
         self.index_revision = next_index_revision();
-        self.delta = None;
+        self.deltas.clear();
         &mut self.db
     }
 
@@ -688,10 +749,15 @@ impl LuaCompilation {
         self.index_revision
     }
 
-    pub(crate) fn delta_since(&self, revision: u64) -> Option<&IndexDelta> {
-        self.delta.as_ref().filter(|delta| {
-            delta.from_revision == revision && delta.to_revision == self.index_revision
-        })
+    pub(crate) fn delta_since(&self, revision: u64) -> Option<IndexDeltaSlice<'_>> {
+        if self.deltas.last()?.to_revision != self.index_revision {
+            return None;
+        }
+        let start = self
+            .deltas
+            .iter()
+            .position(|delta| delta.from_revision == revision)?;
+        Some(IndexDeltaSlice(&self.deltas[start..]))
     }
 
     /// Drops the scripted-class scopes held, for the next re-analysis to scan
@@ -707,7 +773,7 @@ impl LuaCompilation {
         self.install_detached();
         if affects_index {
             self.index_revision = next_index_revision();
-            self.delta = None;
+            self.deltas.clear();
             self.scopes = analyzer::ScopesCache::default();
         }
         self.emmyrc = config.clone();

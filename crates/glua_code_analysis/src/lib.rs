@@ -448,11 +448,15 @@ impl EmmyLuaAnalysis {
         {
             return Some((file_id, Vec::new()));
         }
-        let file_id = self
-            .compilation
-            .get_db_mut()
-            .get_vfs_mut()
-            .set_file_content(uri, Some(text));
+        let file_id = if let Some(existing_id) = existing {
+            self.compilation
+                .stage_existing_file_edit(existing_id, |vfs| vfs.set_file_content(uri, Some(text)))
+        } else {
+            self.compilation
+                .get_db_mut()
+                .get_vfs_mut()
+                .set_file_content(uri, Some(text))
+        };
         let affected = self.reindex_files(vec![file_id]);
         Some((file_id, affected))
     }
@@ -481,11 +485,17 @@ impl EmmyLuaAnalysis {
         } else if text.is_none() {
             return None;
         }
-        let file_id = self
-            .compilation
-            .get_db_mut()
-            .get_vfs_mut()
-            .set_file_content_preparsed(&uri, text, tree, line_index, version)?;
+        let file_id = if let (Some(existing_id), true) = (existing, text.is_some()) {
+            self.compilation
+                .stage_existing_file_edit(existing_id, |vfs| {
+                    vfs.set_file_content_preparsed(&uri, text, tree, line_index, version)
+                })?
+        } else {
+            self.compilation
+                .get_db_mut()
+                .get_vfs_mut()
+                .set_file_content_preparsed(&uri, text, tree, line_index, version)?
+        };
         if !trigger_reindex {
             return Some((file_id, Vec::new()));
         }
@@ -515,10 +525,17 @@ impl EmmyLuaAnalysis {
         } else if text.is_none() {
             return None;
         }
-        self.compilation
-            .get_db_mut()
-            .get_vfs_mut()
-            .set_file_content_preparsed_deferred(&uri, text, tree, line_index, version)
+        if let (Some(existing_id), true) = (existing, text.is_some()) {
+            self.compilation
+                .stage_existing_file_edit(existing_id, |vfs| {
+                    vfs.set_file_content_preparsed_deferred(&uri, text, tree, line_index, version)
+                })
+        } else {
+            self.compilation
+                .get_db_mut()
+                .get_vfs_mut()
+                .set_file_content_preparsed_deferred(&uri, text, tree, line_index, version)
+        }
     }
 
     /// Forgets `uri`'s editor version, which orders the edits of one
@@ -532,17 +549,21 @@ impl EmmyLuaAnalysis {
     /// Stores `text` without re-analysing; [`reindex_files`](Self::reindex_files)
     /// brings the index up to date.
     pub fn update_file_text_only(&mut self, uri: &Uri, text: String) -> Option<FileId> {
-        if let Some(file_id) = self.compilation.get_db().get_vfs().get_file_id(uri)
+        let existing = self.compilation.get_db().get_vfs().get_file_id(uri);
+        if let Some(file_id) = existing
             && self.vfs_text_equals(file_id, Some(&text))
         {
             return Some(file_id);
         }
-        Some(
+        Some(if let Some(existing_id) = existing {
+            self.compilation
+                .stage_existing_file_edit(existing_id, |vfs| vfs.set_file_content(uri, Some(text)))
+        } else {
             self.compilation
                 .get_db_mut()
                 .get_vfs_mut()
-                .set_file_content(uri, Some(text)),
-        )
+                .set_file_content(uri, Some(text))
+        })
     }
 
     /// Whether `file_id` holds text no re-analysis has taken yet.
@@ -567,8 +588,8 @@ impl EmmyLuaAnalysis {
     pub fn advance_reindex(&mut self, slice: Slice) -> UpdateProgress {
         match self.compilation.advance_update(slice) {
             UpdateProgress::Settled(mut affected) => {
-                let vfs = self.compilation.get_db_mut().get_vfs_mut();
-                vfs.forget_taken_deletions();
+                self.compilation.forget_taken_deletions();
+                let vfs = self.compilation.get_db().get_vfs();
                 affected.retain(|file_id| vfs.has_file(file_id));
                 UpdateProgress::Settled(affected)
             }
@@ -630,10 +651,7 @@ impl EmmyLuaAnalysis {
             return Vec::new();
         }
         let affected = self.reindex_files(changed);
-        self.compilation
-            .get_db_mut()
-            .get_vfs_mut()
-            .forget_taken_deletions();
+        self.compilation.forget_taken_deletions();
         affected
     }
 
