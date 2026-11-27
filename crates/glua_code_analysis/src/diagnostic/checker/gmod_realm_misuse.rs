@@ -1598,9 +1598,20 @@ pub fn resolve_file_callee_realms(
     db: &crate::DbIndex,
     file_id: FileId,
 ) -> (FileCalleeRealms, FileRealmAccessPaths) {
-    let mut callee_realms = FileCalleeRealms::default();
+    let decl_tree = db.get_decl_index().get_decl_tree(&file_id);
+    let mut members = db.get_member_index().get_file_members(file_id);
+    let signature_ids = db
+        .get_signature_index()
+        .get_file_signature_ids(file_id)
+        .map(IntoIterator::into_iter);
+    let decl_count = decl_tree.map_or(0, |tree| tree.get_decls().len());
+    let sig_count = signature_ids.as_ref().map_or(0, |ids| ids.size_hint().0);
+    let mut callee_realms = FileCalleeRealms::with_capacity_and_hasher(
+        decl_count + members.len() + sig_count,
+        Default::default(),
+    );
     let mut access_paths = FileRealmAccessPaths::new();
-    if let Some(decl_tree) = db.get_decl_index().get_decl_tree(&file_id) {
+    if let Some(decl_tree) = decl_tree {
         let mut decls: Vec<_> = decl_tree.get_decls().values().collect();
         decls.sort_unstable_by_key(|decl| decl.get_id().position);
         for decl in decls {
@@ -1614,7 +1625,6 @@ pub fn resolve_file_callee_realms(
         }
     }
 
-    let mut members = db.get_member_index().get_file_members(file_id);
     members.sort_unstable_by_key(|member| member.get_id().get_position());
     for member in members {
         let semantic_decl = LuaSemanticDeclId::Member(member.get_id());
@@ -1626,7 +1636,7 @@ pub fn resolve_file_callee_realms(
         }
     }
 
-    if let Some(signature_ids) = db.get_signature_index().get_file_signature_ids(file_id) {
+    if let Some(signature_ids) = signature_ids {
         for signature_id in signature_ids {
             let semantic_decl = LuaSemanticDeclId::Signature(*signature_id);
             if let Some(realm) = resolve_precomputed_decl_realm(db, &semantic_decl) {

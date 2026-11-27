@@ -1056,6 +1056,30 @@ impl FactKey {
         )
     }
 
+    /// Whether this key is read out of another key ([`Self::base`] returns `Some`).
+    #[inline]
+    pub fn has_base(&self) -> bool {
+        matches!(
+            self,
+            FactKey::GmodRealmAt(_, _)
+                | FactKey::GmodMemberRealmAt(_, _)
+                | FactKey::GmodRealmInputs(_)
+                | FactKey::SignatureDecl(_)
+                | FactKey::SignatureReturnsNever(_)
+                | FactKey::SpecialCallSignature(_)
+                | FactKey::MemberObject(_)
+                | FactKey::MemberMarks(_)
+                | FactKey::IndexReferenceFiles(_)
+                | FactKey::DeclReferences(_)
+                | FactKey::SpecialCallFor(_, _)
+                | FactKey::GmodVguiRegistrations(_)
+                | FactKey::TypeDeclFiles(_)
+                | FactKey::TypeSuperTypes(_)
+                | FactKey::TypeSuperEdges(_)
+                | FactKey::TypeSuperRealms(_, _)
+        )
+    }
+
     /// The key this one is read out of: writing the base moves every key read
     /// out of it, so each reader re-checks its own part and re-runs only when
     /// that part changed.
@@ -1787,12 +1811,12 @@ impl Evaluation {
                 None => {}
             }
         }
-        let mut slots = self
-            .viewed
-            .drain()
-            .filter(|slot| records_read(id, graph.key(*slot), |_| false))
-            .map(|slot| (slot, graph.slot_fingerprint(slot, &fingerprint)))
-            .collect::<Vec<_>>();
+        let mut slots = Vec::with_capacity(self.viewed.len());
+        for slot in self.viewed.drain() {
+            if records_read(id, graph.key(slot), |_| false) {
+                slots.push((slot, graph.slot_fingerprint(slot, &fingerprint)));
+            }
+        }
         slots.sort_unstable_by_key(|(slot, _)| *slot);
         let seen = slots.iter().map(|(_, seen)| *seen).collect();
         let slots = slots.iter().map(|(slot, _)| *slot).collect();
@@ -1819,22 +1843,44 @@ impl Evaluation {
         self.outputs.sort_unstable_by_key(|key| key.hash);
         self.outputs.dedup();
         let id = self.id;
-        let reads = self
-            .reads
-            .drain()
-            .filter(|key| records_read(id, key, |_| contains_hashed(&self.outputs, key)))
-            .map(|key| {
+        let mut reads = Vec::with_capacity(self.reads.len());
+        for key in self.reads.drain() {
+            if records_read(id, &key, |_| contains_hashed(&self.outputs, &key)) {
                 let seen = self
                     .staged
                     .get(&key)
                     .filter(|_| !contains_hashed(&self.outputs, &key))
                     .copied();
-                (key, seen)
-            })
-            .collect();
+                reads.push((key, seen));
+            }
+        }
         let outputs = std::mem::take(&mut self.outputs);
         Spare::park(&mut self);
         (id, reads, outputs)
+    }
+
+    /// The kept read keys of an evaluation whose outputs and staged
+    /// fingerprints are not needed by the caller.
+    fn into_read_keys(mut self) -> Vec<HashedKey> {
+        debug_assert!(self.log.is_empty(), "interned reads need the key table");
+        if !self.outputs.is_empty() {
+            self.outputs.sort_unstable_by_key(|key| key.hash);
+            self.outputs.dedup();
+        }
+        let id = self.id;
+        let mut reads = Vec::with_capacity(self.reads.len());
+        for key in self.reads.drain() {
+            let kept = if self.outputs.is_empty() {
+                records_read(id, &key, |_| false)
+            } else {
+                records_read(id, &key, |_| contains_hashed(&self.outputs, &key))
+            };
+            if kept {
+                reads.push(key);
+            }
+        }
+        Spare::park(&mut self);
+        reads
     }
 }
 
@@ -2286,8 +2332,7 @@ pub fn detached<T>(id: DerivationId, f: impl FnOnce() -> T) -> (T, Vec<HashedKey
     let result = f();
     let evaluation = end();
     drop(saved);
-    let (_, reads, _) = evaluation.into_unfingerprinted_parts();
-    (result, reads.into_iter().map(|(key, _)| key).collect())
+    (result, evaluation.into_read_keys())
 }
 
 /// Continues recording an evaluation that [`end`] handed back, for a

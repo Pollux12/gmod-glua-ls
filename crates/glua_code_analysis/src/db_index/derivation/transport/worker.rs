@@ -382,7 +382,7 @@ impl ComputeInputs {
                     inputs.complete = false;
                 }
             } else {
-                let seen = derivation::untracked(|| match worker.keys.entries[local] {
+                let seen = derivation::untracked(|| match worker.keys.entries[local].key() {
                     super::WorkerKey::Known(slot) => {
                         worker.graph().slot_fingerprint(slot, &fingerprint)
                     }
@@ -390,7 +390,7 @@ impl ComputeInputs {
                 });
                 inputs.reads.push((local as u32, seen));
             }
-            match worker.keys.entries[local] {
+            match worker.keys.entries[local].key() {
                 super::WorkerKey::Known(slot) => flag_slots.push(slot),
                 super::WorkerKey::New(_) => inputs.new_flags.push(local as u32),
             }
@@ -432,7 +432,7 @@ impl ComputeInputs {
                     && table.held(input.slot) == input.held
             })
             && self.new_flags.iter().all(|local| {
-                let super::WorkerKey::New(index) = keys.entries[*local as usize] else {
+                let super::WorkerKey::New(index) = keys.entries[*local as usize].key() else {
                     unreachable!()
                 };
                 table
@@ -444,7 +444,7 @@ impl ComputeInputs {
                 .iter()
                 .all(|key| table.find(key).is_none_or(|slot| !table.taints(slot)))
             && self.reads.iter().all(|(local, seen)| {
-                let (key, slot) = match keys.entries[*local as usize] {
+                let (key, slot) = match keys.entries[*local as usize].key() {
                     super::WorkerKey::Known(slot) => (table.live_key(slot), Some(slot)),
                     super::WorkerKey::New(index) => {
                         (Some(keys.new_keys[index as usize].key()), None)
@@ -480,7 +480,7 @@ impl WorkerEvaluation {
         self.keys
             .entries
             .iter()
-            .filter_map(move |entry| match *entry {
+            .filter_map(move |entry| match entry.key() {
                 super::WorkerKey::Known(slot) => graph.keys().live_key(slot),
                 super::WorkerKey::New(index) => Some(self.keys.new_keys[index as usize].key()),
             })

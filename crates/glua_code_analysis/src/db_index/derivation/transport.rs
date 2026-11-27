@@ -47,21 +47,64 @@ pub(crate) enum WorkerKey {
     New(u32),
 }
 
+const FLAG_TAINTS: u8 = 1 << 0;
+const FLAG_QUERY: u8 = 1 << 1;
+const FLAG_WINDOWED: u8 = 1 << 2;
+const FLAG_NEW: u8 = 1 << 3;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkerEntry {
+    hash: u64,
+    visitation: u64,
+    written: u64,
+    index: u32,
+    flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<WorkerEntry>() == 32);
+
+impl WorkerEntry {
+    #[inline]
+    pub(crate) fn key(self) -> WorkerKey {
+        if self.flags & FLAG_NEW != 0 {
+            WorkerKey::New(self.index)
+        } else {
+            WorkerKey::Known(self.index)
+        }
+    }
+
+    #[inline]
+    fn is_tainted(self) -> bool {
+        self.flags & FLAG_TAINTS != 0
+    }
+
+    #[inline]
+    fn is_query(self) -> bool {
+        self.flags & FLAG_QUERY != 0
+    }
+
+    #[inline]
+    fn is_windowed(self) -> bool {
+        self.flags & FLAG_WINDOWED != 0
+    }
+
+    #[inline]
+    fn set_windowed(&mut self, windowed: bool) {
+        if windowed {
+            self.flags |= FLAG_WINDOWED;
+        } else {
+            self.flags &= !FLAG_WINDOWED;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct WorkerKeys {
-    entries: Vec<WorkerKey>,
+    entries: Vec<WorkerEntry>,
     new_keys: Vec<HashedKey>,
     known: FxHashMap<KeyIdx, u32>,
-    /// Every entry by its key's hash, as `hashes` holds them.
+    /// Every entry by its key's hash, as `entries[i].hash` holds them.
     lookup: HashTable<u32>,
-    hashes: Vec<u64>,
-    visitation: Vec<u64>,
-    flags: Vec<u8>,
-    /// The stamp each entry was last written at here (0: not written here,
-    /// as the snapshot holds it), as [`KeyTable`] keeps them for its slots.
-    written: Vec<u64>,
-    /// Whether each entry is being computed again here.
-    windowed: Vec<bool>,
     /// The entries an evaluation here computes again, each with the stamp it
     /// was written at before; see [`KeyTable::open_window`].
     windows: FxHashMap<u32, u64>,
@@ -79,21 +122,25 @@ pub(crate) struct WorkerKeys {
 impl WorkerKeys {
     fn push(&mut self, key: WorkerKey, hash: u64, snapshot: &ReaderGraph) -> u32 {
         let local = u32::try_from(self.entries.len()).expect("fewer than 2^32 fact keys");
-        self.entries.push(key);
-        self.visitation.push(0);
-        self.written.push(0);
-        self.windowed.push(false);
-        let stored = match key {
-            WorkerKey::Known(slot) => snapshot.key(slot),
-            WorkerKey::New(index) => self.new_keys[index as usize].key(),
+        let (index, is_new, stored) = match key {
+            WorkerKey::Known(slot) => (slot, false, snapshot.key(slot)),
+            WorkerKey::New(index) => (index, true, self.new_keys[index as usize].key()),
         };
         let query = stored.is_query_output();
-        let flags = u8::from(self.snapshot_taints(local, snapshot)) | (u8::from(query) << 1);
-        self.flags.push(flags);
-        self.hashes.push(hash);
-        let hashes = &self.hashes;
+        let taints = self.snapshot_taints(key, stored, snapshot);
+        let flags = (u8::from(taints) * FLAG_TAINTS)
+            | (u8::from(query) * FLAG_QUERY)
+            | (u8::from(is_new) * FLAG_NEW);
+        self.entries.push(WorkerEntry {
+            hash,
+            visitation: 0,
+            written: 0,
+            index,
+            flags,
+        });
+        let entries = &self.entries;
         self.lookup
-            .insert_unique(hash, local, |local| hashes[*local as usize]);
+            .insert_unique(hash, local, |local| entries[*local as usize].hash);
         if !self.awaiting_base.is_empty()
             && let Some(children) = self.awaiting_base.remove(&HashedKey {
                 hash,
@@ -107,8 +154,8 @@ impl WorkerKeys {
             match self.find(&base, snapshot) {
                 Some(base) => {
                     self.derived.entry(base).or_default().push(local);
-                    if self.windowed[base as usize] {
-                        self.windowed[local as usize] = true;
+                    if self.entries[base as usize].is_windowed() {
+                        self.entries[local as usize].set_windowed(true);
                         self.windows.entry(local).or_insert(0);
                     }
                 }
@@ -153,7 +200,7 @@ impl WorkerKeys {
     /// are marked with it.
     fn written_entry(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
         let slot = match self.find(key, snapshot) {
-            Some(local) => match self.entries[local as usize] {
+            Some(local) => match self.entries[local as usize].key() {
                 WorkerKey::Known(slot) => Some(slot),
                 WorkerKey::New(_) => return Some(local),
             },
@@ -171,17 +218,13 @@ impl WorkerKeys {
         Some(local)
     }
 
-    /// The entry `local` and the entries of the keys read out of it.
-    fn with_derived(&self, local: u32) -> Vec<u32> {
-        std::iter::once(local)
-            .chain(self.derived.get(&local).into_iter().flatten().copied())
-            .collect()
-    }
-
     fn stamp(&mut self, local: u32, now: u64) {
         self.last_written = self.last_written.max(now);
-        for local in self.with_derived(local) {
-            self.written[local as usize] = now;
+        self.entries[local as usize].written = now;
+        if let Some(derived) = self.derived.get(&local) {
+            for &d in derived {
+                self.entries[d as usize].written = now;
+            }
         }
     }
 
@@ -199,7 +242,7 @@ impl WorkerKeys {
             return false;
         };
         self.stamp(local, now);
-        self.visitation[local as usize] >= since
+        self.entries[local as usize].visitation >= since
     }
 
     /// Marks `key` written at stamp `now`, as [`KeyTable::mark_written`].
@@ -220,11 +263,17 @@ impl WorkerKeys {
             return;
         };
         self.last_written = self.last_written.max(now);
-        for local in self.with_derived(local) {
-            let written = &mut self.written[local as usize];
-            self.windows.entry(local).or_insert(*written);
-            *written = now;
-            self.windowed[local as usize] = true;
+        let entry = &mut self.entries[local as usize];
+        self.windows.entry(local).or_insert(entry.written);
+        entry.written = now;
+        entry.set_windowed(true);
+        if let Some(derived) = self.derived.get(&local) {
+            for &d in derived {
+                let entry = &mut self.entries[d as usize];
+                self.windows.entry(d).or_insert(entry.written);
+                entry.written = now;
+                entry.set_windowed(true);
+            }
         }
     }
 
@@ -238,15 +287,15 @@ impl WorkerKeys {
     ) {
         let windows = std::mem::take(&mut self.windows);
         for (local, before) in &windows {
-            self.windowed[*local as usize] = false;
+            self.entries[*local as usize].set_windowed(false);
             let key = self.key(*local, snapshot);
-            if key.base().is_some() || !unchanged(&self.hashed_key(*local, snapshot)) {
+            if key.has_base() || !unchanged(&self.hashed_key(*local, snapshot)) {
                 continue;
             }
-            self.written[*local as usize] = *before;
+            self.entries[*local as usize].written = *before;
             for derived in self.derived.get(local).into_iter().flatten() {
                 if let Some(before) = windows.get(derived) {
-                    self.written[*derived as usize] = *before;
+                    self.entries[*derived as usize].written = *before;
                 }
             }
         }
@@ -257,13 +306,13 @@ impl WorkerKeys {
         !self.windows.is_empty()
             && self
                 .find(key, snapshot)
-                .is_some_and(|local| self.windowed[local as usize])
+                .is_some_and(|local| self.entries[local as usize].is_windowed())
     }
 
     /// How the entry `local` was written here after stamp `since`, as
     /// [`KeyTable::written_since`] answers for a slot.
     fn entry_freshness(&self, local: u32, since: u64) -> Freshness {
-        if self.written[local as usize] <= since {
+        if self.entries[local as usize].written <= since {
             return Freshness::Unwritten;
         }
         match self.windows.get(&local) {
@@ -302,12 +351,12 @@ impl WorkerKeys {
         self.last_written != 0
             && self
                 .find(key, snapshot)
-                .is_some_and(|local| self.written[local as usize] != 0)
+                .is_some_and(|local| self.entries[local as usize].written != 0)
     }
 
     /// The snapshot slot of the entry `local`, unless its key is new here.
     pub(crate) fn snapshot_slot(&self, local: u32) -> Option<KeyIdx> {
-        match self.entries[local as usize] {
+        match self.entries[local as usize].key() {
             WorkerKey::Known(slot) => Some(slot),
             WorkerKey::New(_) => None,
         }
@@ -315,12 +364,12 @@ impl WorkerKeys {
 
     /// Whether the entry `local` was written here.
     pub(crate) fn written_here_local(&self, local: u32) -> bool {
-        self.written[local as usize] != 0
+        self.entries[local as usize].written != 0
     }
 
     /// Whether the entry `local` was written here after stamp `stamp`.
     pub(crate) fn written_after(&self, local: u32, stamp: u64) -> bool {
-        self.written[local as usize] > stamp
+        self.entries[local as usize].written > stamp
     }
 
     /// Every key written here.
@@ -328,14 +377,19 @@ impl WorkerKeys {
         &'a self,
         snapshot: &'a ReaderGraph,
     ) -> impl Iterator<Item = HashedKey> + 'a {
-        (0..self.entries.len() as u32)
-            .filter(|local| self.written[*local as usize] != 0)
+        let len = if self.last_written == 0 {
+            0
+        } else {
+            self.entries.len() as u32
+        };
+        (0..len)
+            .filter(|local| self.entries[*local as usize].written != 0)
             .map(|local| self.hashed_key(local, snapshot))
             .chain(self.unread_writes.iter().cloned())
     }
 
     pub(crate) fn key<'a>(&'a self, local: u32, snapshot: &'a ReaderGraph) -> &'a super::FactKey {
-        match self.entries[local as usize] {
+        match self.entries[local as usize].key() {
             WorkerKey::Known(slot) => snapshot.key(slot),
             WorkerKey::New(index) => self.new_keys[index as usize].key(),
         }
@@ -343,19 +397,23 @@ impl WorkerKeys {
 
     fn hashed_key(&self, local: u32, snapshot: &ReaderGraph) -> HashedKey {
         HashedKey {
-            hash: self.hashes[local as usize],
+            hash: self.entries[local as usize].hash,
             key: self.key(local, snapshot).clone(),
         }
     }
 
-    fn snapshot_taints(&self, local: u32, snapshot: &ReaderGraph) -> bool {
-        let key = self.key(local, snapshot);
-        if let WorkerKey::Known(slot) = self.entries[local as usize]
+    fn snapshot_taints(
+        &self,
+        key: WorkerKey,
+        stored: &super::FactKey,
+        snapshot: &ReaderGraph,
+    ) -> bool {
+        if let WorkerKey::Known(slot) = key
             && snapshot.keys().taints(slot)
         {
             return true;
         }
-        let mut base = key.base();
+        let mut base = stored.base();
         while let Some(key) = base {
             let key = HashedKey::new(key);
             if snapshot
@@ -370,27 +428,27 @@ impl WorkerKeys {
     }
 
     fn log(&mut self, evaluation: &mut Evaluation, local: u32, _snapshot: &ReaderGraph) {
-        if self.is_query(local)
+        let entry = &mut self.entries[local as usize];
+        if entry.is_query()
             && let Some(frame) = evaluation.frames.last_mut()
         {
             frame.has_query = true;
         }
-        let stamp = &mut self.visitation[local as usize];
-        if *stamp < evaluation.frame_stamp() {
-            let first = *stamp < evaluation.stamp;
-            *stamp = evaluation.frame_stamp();
+        if entry.visitation < evaluation.frame_stamp() {
+            let first = entry.visitation < evaluation.stamp;
+            entry.visitation = evaluation.frame_stamp();
             evaluation.log.push(local);
             if first {
                 evaluation.read.push(local);
             }
         }
-        if self.flags[local as usize] & 1 != 0 || self.windowed[local as usize] {
+        if entry.is_tainted() || entry.is_windowed() {
             frames::taint_evaluation(evaluation);
         }
     }
 
     fn is_query(&self, local: u32) -> bool {
-        self.flags[local as usize] & 2 != 0
+        self.entries[local as usize].is_query()
     }
 
     pub(crate) fn record(
@@ -432,7 +490,7 @@ impl WorkerKeys {
     pub(crate) fn known_live(&self, table: &KeyTable) -> bool {
         self.entries
             .iter()
-            .all(|key| !matches!(key, WorkerKey::Known(slot) if table.live_key(*slot).is_none()))
+            .all(|entry| !matches!(entry.key(), WorkerKey::Known(slot) if table.live_key(slot).is_none()))
     }
 
     /// Interns the keys new here in `table`, in the order they were first
@@ -452,9 +510,9 @@ impl WorkerKeys {
     pub(crate) fn slots(&self, new_slots: &[KeyIdx]) -> Vec<KeyIdx> {
         self.entries
             .iter()
-            .map(|key| match key {
-                WorkerKey::Known(slot) => *slot,
-                WorkerKey::New(index) => new_slots[*index as usize],
+            .map(|entry| match entry.key() {
+                WorkerKey::Known(slot) => slot,
+                WorkerKey::New(index) => new_slots[index as usize],
             })
             .collect()
     }
@@ -625,8 +683,7 @@ mod tests {
         assert_eq!(keys.record(&mut evaluation, key(9), &graph), new);
         assert_eq!(keys.entries.len(), 2);
         assert_eq!(keys.new_keys.len(), 1);
-        assert_eq!(keys.visitation.len(), 2);
-        assert_eq!(keys.entries[known as usize], WorkerKey::Known(global));
+        assert_eq!(keys.entries[known as usize].key(), WorkerKey::Known(global));
         assert_eq!(evaluation.log, vec![known, new]);
         graph.release_keys(vec![global]);
         assert_ne!(graph.intern_read(key(2)), global);
@@ -699,7 +756,7 @@ mod tests {
                             &graph,
                         )
                     });
-                    assert_eq!(keys.flags, vec![1]);
+                    assert!(keys.entries[local as usize].is_tainted());
                     assert!(derivation::close_frame(frame, 0).is_none());
                     let frame = derivation::open_frame().unwrap();
                     derivation::CURRENT.with(|current| {
@@ -710,7 +767,7 @@ mod tests {
                     });
                     assert!(derivation::close_frame(frame, 0).is_none());
                     assert_eq!(keys.entries.len(), 1);
-                    assert_eq!(keys.flags, vec![1]);
+                    assert!(keys.entries[local as usize].is_tainted());
                     let evaluation = derivation::suspend();
                     assert_eq!(evaluation.log, vec![local, local]);
                     derivation::take_keys();
@@ -725,7 +782,7 @@ mod tests {
         let mut keys = WorkerKeys::default();
         let local = keys.record(&mut evaluation, key(1), &graph);
         keys.log(&mut evaluation, local, &graph);
-        assert_eq!(keys.flags, vec![0]);
+        assert!(!keys.entries[local as usize].is_tainted());
         assert_eq!(evaluation.log, vec![local]);
     }
 

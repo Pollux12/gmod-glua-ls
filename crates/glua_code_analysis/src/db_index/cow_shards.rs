@@ -321,13 +321,12 @@ impl<K, V> CowShards<K, V> {
     }
 
     /// The entries held in `file_id`'s shard: every file-owned key of the file.
-    pub(crate) fn file_entries(&self, file_id: FileId) -> impl Iterator<Item = (&K, &V)>
+    pub(crate) fn file_entries(&self, file_id: FileId) -> std::collections::hash_map::Iter<'_, K, V>
     where
         K: ShardKey,
     {
         self.shard(file_slot::<K>(file_id))
-            .into_iter()
-            .flat_map(|shard| shard.iter())
+            .map_or_else(Default::default, |shard| shard.iter())
     }
 
     pub(crate) fn clear(&mut self) {
