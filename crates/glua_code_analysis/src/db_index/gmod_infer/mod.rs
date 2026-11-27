@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use glua_parser::LuaSyntaxId;
 use rowan::TextRange;
+use smol_str::SmolStr;
 
 use super::{GmodLoadIndex, GmodLoadStatus, GmodStateMask, LuaIndex};
 use crate::{
@@ -272,6 +273,18 @@ fn note_system_read(kind: GmodSystemRegistrationKind, name: &str) {
     derivation::note_read(|| FactKey::GmodSystem(kind, name.into()));
 }
 
+/// Records writes of the `hook.Add` registrations `sites` make.
+fn note_hook_add_writes(sites: &[GmodHookSiteMetadata]) {
+    for site in sites {
+        if site.kind == GmodHookKind::Add
+            && site.callback_arg_idx.is_some()
+            && let Some(name) = site.hook_name.as_deref()
+        {
+            derivation::note_write(|| FactKey::GmodHookAdds(name.into()));
+        }
+    }
+}
+
 /// Records writes of the registrations `metadata` makes.
 fn note_system_writes(metadata: &GmodSystemFileMetadata) {
     let names = metadata
@@ -470,9 +483,16 @@ pub struct GmodScopedClassInfo {
 ///
 /// Locals are intentionally excluded — they can only be referenced from
 /// within their defining file, so the same-file lookup already covers them.
+type HookAddsByName = HashMap<SmolStr, Vec<(FileId, LuaSyntaxId, usize)>>;
+
 #[derive(Debug, Default, Clone)]
 pub struct GmodInferIndex {
     hook_file_metadata: CowShards<FileId, GmodHookFileMetadata>,
+    /// Fast per-file lookup for `GmodHookKind::Emit` sites that carry a
+    /// literal hook name, populated only for files that have emit sites.
+    hook_emit_sites: CowShards<FileId, HashMap<LuaSyntaxId, SmolStr>>,
+    /// Reverse index from hook name -> sorted `hook.Add` callback sites.
+    hook_adds_cache: OnceLock<Arc<HookAddsByName>>,
     system_file_metadata: CowShards<FileId, GmodSystemFileMetadata>,
     system_aggregate_cache: OnceLock<Arc<GmodSystemAggregate>>,
     realm_file_metadata: CowShards<FileId, GmodRealmFileMetadata>,
@@ -496,6 +516,8 @@ impl GmodInferIndex {
     pub fn new() -> Self {
         Self {
             hook_file_metadata: Default::default(),
+            hook_emit_sites: Default::default(),
+            hook_adds_cache: Default::default(),
             system_file_metadata: Default::default(),
             system_aggregate_cache: Default::default(),
             realm_file_metadata: Default::default(),
@@ -538,6 +560,45 @@ impl GmodInferIndex {
             }
             FactKey::GmodRealmInputs(file_id) => {
                 derivation::fingerprint_opt(self.realm_inputs.get(file_id))
+            }
+            FactKey::GmodHookEmits(file_id) => {
+                let Some(emits) = self.hook_emit_sites.get(file_id) else {
+                    return derivation::ABSENT;
+                };
+                if emits.is_empty() {
+                    return derivation::ABSENT;
+                }
+                derivation::in_file(Some(*file_id), || {
+                    emits
+                        .iter()
+                        .fold(0u64, |sum, (syntax_id, name)| {
+                            sum.wrapping_add(derivation::fingerprint_of(&(
+                                derivation::Local(syntax_id),
+                                name.as_str(),
+                            )))
+                        })
+                        .max(1)
+                })
+            }
+            FactKey::GmodHookAdds(name) => {
+                let Some(adds) = self.get_hook_adds().get(name.as_str()) else {
+                    return derivation::ABSENT;
+                };
+                if adds.is_empty() {
+                    return derivation::ABSENT;
+                }
+                adds.iter()
+                    .fold(0u64, |sum, (file_id, syntax_id, callback_idx)| {
+                        let element = derivation::in_file(Some(*file_id), || {
+                            derivation::fingerprint_of(&(
+                                *file_id,
+                                derivation::Local(syntax_id),
+                                *callback_idx,
+                            ))
+                        });
+                        sum.wrapping_add(element)
+                    })
+                    .max(1)
             }
             FactKey::GmodMemberRealmAt(file_id, offset) => derivation::fingerprint_of(
                 &member_realm_at(self.member_realm_ranges.get(file_id), *offset),
@@ -595,6 +656,48 @@ impl GmodInferIndex {
 
     fn invalidate_system_aggregate_cache(&mut self) {
         let _ = self.system_aggregate_cache.take();
+    }
+
+    fn invalidate_hook_adds_cache(&mut self) {
+        let _ = self.hook_adds_cache.take();
+    }
+
+    fn invalidate_caches(&mut self) {
+        self.invalidate_system_aggregate_cache();
+        self.invalidate_hook_adds_cache();
+    }
+
+    fn build_hook_adds(&self) -> HookAddsByName {
+        let mut by_name: HookAddsByName = HashMap::default();
+        for (file_id, metadata) in &self.hook_file_metadata {
+            for site in &metadata.sites {
+                let (GmodHookKind::Add, Some(name), Some(callback_idx)) =
+                    (site.kind, site.hook_name.as_deref(), site.callback_arg_idx)
+                else {
+                    continue;
+                };
+                by_name
+                    .entry(SmolStr::new(name))
+                    .or_default()
+                    .push((*file_id, site.syntax_id, callback_idx));
+            }
+        }
+        for sites in by_name.values_mut() {
+            sites.sort_unstable_by_key(|(file_id, syntax_id, callback_idx)| {
+                (
+                    *file_id,
+                    syntax_id.get_range().start(),
+                    syntax_id.get_range().end(),
+                    *callback_idx,
+                )
+            });
+        }
+        by_name
+    }
+
+    fn get_hook_adds(&self) -> &HookAddsByName {
+        self.hook_adds_cache
+            .get_or_init(|| Arc::new(self.build_hook_adds()))
     }
 
     fn build_system_aggregate(&self) -> GmodSystemAggregate {
@@ -662,6 +765,20 @@ impl GmodInferIndex {
 
     pub fn add_hook_site(&mut self, file_id: FileId, site: GmodHookSiteMetadata) {
         self.note_scan_write(file_id, scan_element(HOOK_SITE, file_id, &site), 0);
+        if site.kind == GmodHookKind::Emit
+            && let Some(name) = site.hook_name.as_deref()
+        {
+            self.hook_emit_sites
+                .entry(file_id)
+                .or_default()
+                .insert(site.syntax_id, SmolStr::new(name));
+        } else if site.kind == GmodHookKind::Add
+            && site.callback_arg_idx.is_some()
+            && let Some(name) = site.hook_name.as_deref()
+        {
+            derivation::note_write(|| FactKey::GmodHookAdds(name.into()));
+            self.invalidate_hook_adds_cache();
+        }
         self.hook_file_metadata
             .entry(file_id)
             .or_default()
@@ -680,6 +797,26 @@ impl GmodInferIndex {
             sum.wrapping_add(scan_element(HOOK_SITE, file_id, site))
         });
         self.note_scan_write(file_id, added, 0);
+        let mut has_add = false;
+        for site in &sites {
+            if site.kind == GmodHookKind::Emit
+                && let Some(name) = site.hook_name.as_deref()
+            {
+                self.hook_emit_sites
+                    .entry(file_id)
+                    .or_default()
+                    .insert(site.syntax_id, SmolStr::new(name));
+            } else if site.kind == GmodHookKind::Add
+                && site.callback_arg_idx.is_some()
+                && let Some(name) = site.hook_name.as_deref()
+            {
+                derivation::note_write(|| FactKey::GmodHookAdds(name.into()));
+                has_add = true;
+            }
+        }
+        if has_add {
+            self.invalidate_hook_adds_cache();
+        }
         self.hook_file_metadata
             .entry(file_id)
             .or_default()
@@ -717,6 +854,24 @@ impl GmodInferIndex {
     pub fn get_hook_file_metadata(&self, file_id: &FileId) -> Option<&GmodHookFileMetadata> {
         derivation::note_file_fact_read(derivation::FileFact::GmodInferFile, *file_id);
         self.hook_file_metadata.get(file_id)
+    }
+
+    /// The literal hook name emitted by `syntax_id` in `file_id`, if any.
+    pub fn hook_emit_name(&self, file_id: &FileId, syntax_id: LuaSyntaxId) -> Option<&str> {
+        derivation::note_file_fact_read(derivation::FileFact::GmodHookEmits, *file_id);
+        self.hook_emit_sites
+            .get(file_id)?
+            .get(&syntax_id)
+            .map(SmolStr::as_str)
+    }
+
+    /// Every `hook.Add` callback site registered under `hook_name`, across files.
+    pub fn hook_add_sites(&self, hook_name: &str) -> &[(FileId, LuaSyntaxId, usize)] {
+        derivation::note_read(|| FactKey::GmodHookAdds(hook_name.into()));
+        self.get_hook_adds()
+            .get(hook_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn iter_hook_file_metadata(
@@ -1026,9 +1181,12 @@ impl GmodInferIndex {
         if let Some(previous) = self.system_file_metadata.get(&file_id) {
             note_system_writes(previous);
         }
-        let removed = self
-            .hook_file_metadata
-            .remove(&file_id)
+        let previous_hooks = self.hook_file_metadata.remove(&file_id);
+        if let Some(previous) = &previous_hooks {
+            note_hook_add_writes(&previous.sites);
+        }
+        self.hook_emit_sites.remove(&file_id);
+        let removed = previous_hooks
             .map_or(0, |metadata| hook_scan_fingerprint(file_id, &metadata))
             .wrapping_add(
                 self.system_file_metadata
@@ -1043,7 +1201,7 @@ impl GmodInferIndex {
                     }),
             );
         self.note_scan_write(file_id, 0, removed);
-        self.invalidate_system_aggregate_cache();
+        self.invalidate_caches();
         derivation::note_write(|| FactKey::GmodInferFile(file_id));
         self.realm_inputs.remove(&file_id);
         self.gm_method_realm_annotations.remove(&file_id);
@@ -1077,13 +1235,17 @@ impl LuaIndex for GmodInferIndex {
             }
         }
         derivation::note_write(|| FactKey::GmodInferScan);
+        for metadata in self.hook_file_metadata.values() {
+            note_hook_add_writes(&metadata.sites);
+        }
         for metadata in self.system_file_metadata.values() {
             note_system_writes(metadata);
         }
         self.scan_fingerprint = 0;
         self.hook_file_metadata.clear();
+        self.hook_emit_sites.clear();
         self.system_file_metadata.clear();
-        self.invalidate_system_aggregate_cache();
+        self.invalidate_caches();
         self.realm_file_metadata.clear();
         self.realm_inputs.clear();
         self.gm_method_realm_annotations.clear();
@@ -1239,6 +1401,8 @@ fn normalize_system_name(name: Option<&str>) -> Option<&str> {
 
 crate::db_index::cow_shards::task_fork_fields!(GmodInferIndex {
     hook_file_metadata,
+    hook_emit_sites,
+    hook_adds_cache,
     system_file_metadata,
     system_aggregate_cache,
     realm_file_metadata,
@@ -1250,4 +1414,4 @@ crate::db_index::cow_shards::task_fork_fields!(GmodInferIndex {
     },
     scoped_class_info,
     scan_fingerprint => crate::db_index::cow_shards::merge_sum,
-} then invalidate_system_aggregate_cache);
+} then invalidate_caches);

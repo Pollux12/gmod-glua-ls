@@ -1443,22 +1443,27 @@ pub(crate) fn evaluate_net_flows(
 /// the sends of the helper it calls.
 fn collect_call_flows(ctx: &mut NetCollectCtx<'_>, call_expr: &LuaCallExpr) -> CallFlows {
     let mut flows = CallFlows::default();
-    let candidate = matches!(
-        ctx.site.call(call_expr),
-        Some(crate::db_index::NetCallLookup::Full(fact)) if fact.candidate
-    );
+    let has_literal = call_has_literal_string_arg(call_expr);
+    let may_be_candidate =
+        is_net_helper_call(ctx.site.db, ctx.site.file_id, call_expr, ctx.site.syntax);
+    if !has_literal && !may_be_candidate {
+        return flows;
+    }
+    let candidate = may_be_candidate
+        && matches!(
+            ctx.site.call(call_expr),
+            Some(crate::db_index::NetCallLookup::Full(fact)) if fact.candidate
+        );
     if candidate {
         let receive_flows = collect_net_receive_flows(ctx, call_expr);
         if !receive_flows.is_empty() {
             flows.receive_flows.extend(receive_flows);
-        } else if call_has_literal_string_arg(call_expr) {
+        } else if has_literal {
             collect_receive_flows_from_helper_call(ctx, call_expr, &mut flows.receive_flows);
         }
     }
     let mut send_flows = Vec::new();
-    if call_has_literal_string_arg(call_expr)
-        && let Some((block, stat)) = call_stat_in_block(call_expr)
-    {
+    if has_literal && let Some((block, stat)) = call_stat_in_block(call_expr) {
         send_flows.extend(collect_net_send_flows(ctx, &block, &stat, call_expr));
         send_flows.extend(collect_wrapped_net_send_flows(
             ctx, &block, &stat, call_expr,

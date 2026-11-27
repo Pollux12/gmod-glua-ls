@@ -5,8 +5,7 @@ use glua_parser::{LuaAstNode, LuaCallExpr, LuaExpr, LuaSyntaxId};
 
 use crate::semantic::{get_prefix_expr_signature_id, infer_expr};
 use crate::{
-    CacheOptions, DbIndex, FileId, GmodHookKind, LuaAnalysisPhase, LuaCallTarget, LuaInferCache,
-    LuaSignatureId,
+    CacheOptions, DbIndex, FileId, LuaAnalysisPhase, LuaCallTarget, LuaInferCache, LuaSignatureId,
 };
 
 /// The view the per-file passes infer callees under: after the statements,
@@ -42,8 +41,17 @@ pub(super) fn derive_call_target(
         return;
     };
     let target = resolve_call_target(db, cache, &call_expr);
-    db.get_call_target_index_mut()
-        .set_target(file_id, call_expr.get_range(), target);
+    let role_signature = target.declared.filter(|signature_id| {
+        db.get_signature_index()
+            .get_declared(signature_id)
+            .is_some_and(|signature| signature.has_call_arg_roles())
+    });
+    db.get_call_target_index_mut().set_target(
+        file_id,
+        call_expr.get_range(),
+        target,
+        role_signature,
+    );
 }
 
 /// What `call_expr` targets, inferred with `cache`.
@@ -52,13 +60,27 @@ pub(crate) fn resolve_call_target(
     cache: &mut LuaInferCache,
     call_expr: &LuaCallExpr,
 ) -> LuaCallTarget {
+    let file_id = cache.get_file_id();
     let declared = get_prefix_expr_signature_id(db, cache, call_expr);
-    let prefix_type = call_expr
-        .get_prefix_expr()
-        .and_then(|prefix| infer_expr(db, cache, prefix).ok());
+    let prefix = call_expr.get_prefix_expr();
+    let need_prefix_type = declared.is_none()
+        || matches!(
+            &prefix,
+            Some(LuaExpr::NameExpr(name_expr))
+                if db
+                    .get_reference_index()
+                    .get_local_reference(&file_id)
+                    .and_then(|refs| refs.get_decl_id(&name_expr.get_range()))
+                    .is_some()
+        );
+    let prefix_type = if need_prefix_type {
+        prefix.and_then(|prefix| infer_expr(db, cache, prefix).ok())
+    } else {
+        None
+    };
     LuaCallTarget::new(declared, prefix_type.as_ref()).with_hook_callbacks(hook_callbacks_of(
         db,
-        cache.get_file_id(),
+        file_id,
         call_expr,
     ))
 }
@@ -70,38 +92,20 @@ fn hook_callbacks_of(
     call_expr: &LuaCallExpr,
 ) -> Vec<LuaSignatureId> {
     let gmod_infer = db.get_gmod_infer_index();
-    let Some(hook_name) = gmod_infer
-        .get_hook_file_metadata(&file_id)
-        .and_then(|metadata| {
-            metadata.sites.iter().find(|site| {
-                site.kind == GmodHookKind::Emit && site.syntax_id == call_expr.get_syntax_id()
-            })
-        })
-        .and_then(|site| site.hook_name.as_ref())
-    else {
+    let Some(hook_name) = gmod_infer.hook_emit_name(&file_id, call_expr.get_syntax_id()) else {
         return Vec::new();
     };
 
     let mut callbacks = Vec::new();
-    for (add_file_id, metadata) in gmod_infer.iter_hook_file_metadata() {
-        for site in &metadata.sites {
-            let (GmodHookKind::Add, Some(name), Some(callback_idx)) =
-                (site.kind, site.hook_name.as_ref(), site.callback_arg_idx)
-            else {
-                continue;
-            };
-            if name != hook_name {
-                continue;
-            }
-            let Some(add_call) = call_at(db, *add_file_id, site.syntax_id) else {
-                continue;
-            };
-            if let Some(LuaExpr::ClosureExpr(closure)) = add_call
-                .get_args_list()
-                .and_then(|args| args.get_args().nth(callback_idx))
-            {
-                callbacks.push(LuaSignatureId::from_closure(*add_file_id, &closure));
-            }
+    for &(add_file_id, syntax_id, callback_idx) in gmod_infer.hook_add_sites(hook_name) {
+        let Some(add_call) = call_at(db, add_file_id, syntax_id) else {
+            continue;
+        };
+        if let Some(LuaExpr::ClosureExpr(closure)) = add_call
+            .get_args_list()
+            .and_then(|args| args.get_args().nth(callback_idx))
+        {
+            callbacks.push(LuaSignatureId::from_closure(add_file_id, &closure));
         }
     }
     callbacks

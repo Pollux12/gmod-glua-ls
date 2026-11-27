@@ -235,6 +235,11 @@ impl std::hash::Hash for StoredCallTarget {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct FileCallTargets {
     targets: FxHashMap<TextRange, StoredCallTarget>,
+    /// Subset of `targets` whose `declared` signature carries `@[call_arg]`
+    /// metadata. Read by `GmodPre` and `GmodClassCallSites` via
+    /// [`FactKey::CallTargetRole`] so ordinary method calls resolving at
+    /// `AnalysisStage::Closed` do not wake those whole-file passes.
+    role_targets: FxHashMap<TextRange, LuaSignatureId>,
     named: FxHashMap<FileId, usize>,
 }
 
@@ -281,7 +286,13 @@ impl LuaCallTargetIndex {
     }
 
     /// Stores what the call at `range` of `file_id` targets.
-    pub fn set_target(&mut self, file_id: FileId, range: TextRange, target: LuaCallTarget) {
+    pub fn set_target(
+        &mut self,
+        file_id: FileId,
+        range: TextRange,
+        target: LuaCallTarget,
+        role_signature: Option<LuaSignatureId>,
+    ) {
         derivation::note_write(|| FactKey::CallTarget(InFiled::new(file_id, range)));
         let stored = StoredCallTarget::from_target(target);
         let held = Arc::make_mut(self.files.entry(file_id).or_default());
@@ -289,6 +300,14 @@ impl LuaCallTargetIndex {
         held.name(&stored, &mut linked);
         if let Some(previous) = held.targets.insert(range, stored) {
             held.unname(&previous, &mut unlinked);
+        }
+        match role_signature {
+            Some(signature_id) => {
+                held.role_targets.insert(range, signature_id);
+            }
+            None => {
+                held.role_targets.remove(&range);
+            }
         }
         self.relink(file_id, linked, unlinked);
     }
@@ -319,6 +338,17 @@ impl LuaCallTargetIndex {
             .map(StoredCallTarget::to_target)
     }
 
+    /// The declared signature of the call at `range` of `file_id`, only when
+    /// that signature carries `@[call_arg]` metadata.
+    pub fn role_target(&self, file_id: FileId, range: TextRange) -> Option<LuaSignatureId> {
+        derivation::note_read(|| FactKey::CallTargetRole(InFiled::new(file_id, range)));
+        self.files
+            .get(&file_id)?
+            .role_targets
+            .get(&range)
+            .copied()
+    }
+
     /// Drops what the call at `range` of `file_id` targets, before the
     /// derivation that resolved it runs again.
     pub(crate) fn reset_target(&mut self, file_id: FileId, range: TextRange) {
@@ -326,7 +356,7 @@ impl LuaCallTargetIndex {
         let Some(held) = self.files.get_mut(&file_id) else {
             return;
         };
-        if !held.targets.contains_key(&range) {
+        if !held.targets.contains_key(&range) && !held.role_targets.contains_key(&range) {
             return;
         }
         let held = Arc::make_mut(held);
@@ -334,6 +364,7 @@ impl LuaCallTargetIndex {
         if let Some(previous) = held.targets.remove(&range) {
             held.unname(&previous, &mut unlinked);
         }
+        held.role_targets.remove(&range);
         if held.targets.is_empty() {
             self.files.remove(&file_id);
         }
@@ -380,12 +411,17 @@ impl LuaCallTargetIndex {
                     ));
                 }
                 if changed {
-                    moved.push((*range, remapped));
+                    let role = held
+                        .role_targets
+                        .contains_key(range)
+                        .then_some(remapped.declared)
+                        .flatten();
+                    moved.push((*range, remapped, role));
                 }
             }
-            moved.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
-            for (range, remapped) in moved {
-                self.set_target(holder, range, remapped);
+            moved.sort_unstable_by_key(|(range, _, _)| (range.start(), range.end()));
+            for (range, remapped, role) in moved {
+                self.set_target(holder, range, remapped, role);
             }
         }
         lost
@@ -399,6 +435,15 @@ impl LuaCallTargetIndex {
                 .and_then(|held| held.targets.get(&site.value))
                 .map_or(derivation::ABSENT, |target| {
                     derivation::in_file(Some(site.file_id), || derivation::fingerprint_of(target))
+                }),
+            FactKey::CallTargetRole(site) => self
+                .files
+                .get(&site.file_id)
+                .and_then(|held| held.role_targets.get(&site.value))
+                .map_or(derivation::ABSENT, |signature_id| {
+                    derivation::in_file(Some(site.file_id), || {
+                        derivation::fingerprint_of(signature_id)
+                    })
                 }),
             _ => {
                 debug_assert!(false, "{key:?} is not a call target fact");
@@ -494,12 +539,12 @@ mod tests {
         let call = TextRange::new(TextSize::new(0), TextSize::new(4));
         let local_call = TextRange::new(TextSize::new(8), TextSize::new(12));
         let mut index = LuaCallTargetIndex::new();
-        index.set_target(holder, call, declared(callee, 10));
-        index.set_target(holder, local_call, declared(holder, 5));
-        index.set_target(other, call, declared(callee, 20));
+        index.set_target(holder, call, declared(callee, 10), None);
+        index.set_target(holder, local_call, declared(holder, 5), None);
+        index.set_target(other, call, declared(callee, 20), None);
         assert_referencing_matches_a_scan(&index);
 
-        index.set_target(holder, call, declared(other, 3));
+        index.set_target(holder, call, declared(other, 3), None);
         assert_referencing_matches_a_scan(&index);
 
         let dirty = index.remap_file_identities(&FileRemap::unvalidated(

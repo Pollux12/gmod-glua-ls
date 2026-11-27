@@ -649,7 +649,7 @@ impl DbIndex {
             K::SpecialCall(..) | K::SpecialCallFile(_) | K::SpecialCallFor(..) | K::FlowTree(_) => {
                 self.flow_index.fact_fingerprint(key)
             }
-            K::CallTarget(_) => self.call_target_index.fact_fingerprint(key),
+            K::CallTarget(_) | K::CallTargetRole(_) => self.call_target_index.fact_fingerprint(key),
             K::DynamicField(..)
             | K::DynamicFieldWildcards(_)
             | K::DynamicFieldFinite(_)
@@ -671,6 +671,8 @@ impl DbIndex {
             | K::GmodRealmAt(..)
             | K::GmodMemberRealmAt(..)
             | K::GmodRealmInputs(_)
+            | K::GmodHookEmits(_)
+            | K::GmodHookAdds(_)
             | K::GmodInferScan
             | K::GmodSystem(..) => self.gmod_infer_index.fact_fingerprint(key),
             K::GmodLoadFile(_) => self.gmod_load_index.fact_fingerprint(key),

@@ -209,7 +209,10 @@ pub fn infer_index_expr(
 
     // Narrowing from a nil origin assumes no writer declares the field, which
     // only holds once none can add it any more.
-    if pass_flow && db.stage_rule_holds(crate::db_index::derivation::StageRule::FloorUnsettled) {
+    if pass_flow
+        && index_expr_has_flow_node(db, cache, &index_expr)
+        && db.stage_rule_holds(crate::db_index::derivation::StageRule::FloorUnsettled)
+    {
         match infer_member_type_fallback_pass_flow(db, cache, index_expr) {
             // A guard on the path leaves the missing member unknown rather than nil, and a
             // floor must not read it as the nil it proved absent.

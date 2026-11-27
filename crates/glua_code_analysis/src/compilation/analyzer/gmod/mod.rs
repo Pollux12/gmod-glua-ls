@@ -9105,8 +9105,7 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
         }
         let signature_id = db
             .get_call_target_index()
-            .target(self.file_id, call_expr.get_range())?
-            .declared?;
+            .role_target(self.file_id, call_expr.get_range())?;
         roles_from_signature(db, signature_id)?.select_for_call(call_expr)
     }
 }

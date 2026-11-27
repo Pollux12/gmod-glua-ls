@@ -497,6 +497,9 @@ pub enum FactKey {
     SpecialCallFor(FileId, Box<crate::VarRefId>),
     /// What the callee of one call resolves to.
     CallTarget(InFiled<TextRange>),
+    /// The declared signature of one call when it carries `@[call_arg]`
+    /// metadata, read out of its [`FactKey::CallTarget`].
+    CallTargetRole(InFiled<TextRange>),
     /// A file's flow tree and casts.
     FlowTree(FileId),
     /// One dynamic field (`None`: the owner's named fields as a whole).
@@ -557,6 +560,11 @@ pub enum FactKey {
     /// A file's own realm evidence (its realm branches and `---@realm`
     /// annotation), read out of its [`FactKey::GmodInferFile`].
     GmodRealmInputs(FileId),
+    /// A file's `hook.Run` / `hook.Call` emit sites, read out of its
+    /// [`FactKey::GmodInferFile`].
+    GmodHookEmits(FileId),
+    /// The `hook.Add` callback sites registered under one hook name, across files.
+    GmodHookAdds(FactName),
     /// The gmod realm and hook aggregates across files.
     GmodInferScan,
     /// The gmod system registrations of one kind under one name, across files.
@@ -952,6 +960,7 @@ impl FactKey {
                 | K::GmodRealm(_)
                 | K::GmodLoadFile(_)
                 | K::CallTarget(_)
+                | K::CallTargetRole(_)
                 | K::ReceiverAuthority(_)
                 | K::CallbackParams(_)
         )
@@ -968,7 +977,9 @@ impl FactKey {
             K::TypeDecl(_) | K::TypeDeclLocations(_) | K::TypeSupers(_) => {
                 Some(K::TypeContrib(writer))
             }
-            K::GmodInferScan | K::GmodSystem(..) => Some(K::GmodInferFile(writer.file_id)),
+            K::GmodInferScan | K::GmodSystem(..) | K::GmodHookAdds(_) => {
+                Some(K::GmodInferFile(writer.file_id))
+            }
             _ => None,
         }
     }
@@ -1050,6 +1061,7 @@ impl FactKey {
                 | FactKey::ReferencesByName(_)
                 | FactKey::References(_)
                 | FactKey::SpecialCallFile(_)
+                | FactKey::CallTarget(_)
                 | FactKey::GmodClassFile(_)
                 | FactKey::TypeDeclLocations(_)
                 | FactKey::TypeSupers(_)
@@ -1064,6 +1076,7 @@ impl FactKey {
             FactKey::GmodRealmAt(_, _)
                 | FactKey::GmodMemberRealmAt(_, _)
                 | FactKey::GmodRealmInputs(_)
+                | FactKey::GmodHookEmits(_)
                 | FactKey::SignatureDecl(_)
                 | FactKey::SignatureReturnsNever(_)
                 | FactKey::SpecialCallSignature(_)
@@ -1072,6 +1085,7 @@ impl FactKey {
                 | FactKey::IndexReferenceFiles(_)
                 | FactKey::DeclReferences(_)
                 | FactKey::SpecialCallFor(_, _)
+                | FactKey::CallTargetRole(_)
                 | FactKey::GmodVguiRegistrations(_)
                 | FactKey::TypeDeclFiles(_)
                 | FactKey::TypeSuperTypes(_)
@@ -1086,9 +1100,9 @@ impl FactKey {
     pub fn base(&self) -> Option<FactKey> {
         match self {
             FactKey::GmodRealmAt(file_id, _) => Some(FactKey::GmodRealm(*file_id)),
-            FactKey::GmodMemberRealmAt(file_id, _) | FactKey::GmodRealmInputs(file_id) => {
-                Some(FactKey::GmodInferFile(*file_id))
-            }
+            FactKey::GmodMemberRealmAt(file_id, _)
+            | FactKey::GmodRealmInputs(file_id)
+            | FactKey::GmodHookEmits(file_id) => Some(FactKey::GmodInferFile(*file_id)),
             FactKey::SignatureDecl(signature_id)
             | FactKey::SignatureReturnsNever(signature_id)
             | FactKey::SpecialCallSignature(signature_id) => {
@@ -1100,6 +1114,7 @@ impl FactKey {
             FactKey::IndexReferenceFiles(name) => Some(FactKey::ReferencesByName(name.clone())),
             FactKey::DeclReferences(decl_id) => Some(FactKey::References(decl_id.file_id)),
             FactKey::SpecialCallFor(file_id, _) => Some(FactKey::SpecialCallFile(*file_id)),
+            FactKey::CallTargetRole(site) => Some(FactKey::CallTarget(site.clone())),
             FactKey::GmodVguiRegistrations(file_id) => Some(FactKey::GmodClassFile(*file_id)),
             FactKey::TypeDeclFiles(decl_id) => Some(FactKey::TypeDeclLocations(decl_id.clone())),
             FactKey::TypeSuperTypes(decl_id) | FactKey::TypeSuperEdges(decl_id) => {
@@ -1131,7 +1146,8 @@ impl FactKey {
             K::NetCall(site) | K::NetHelper(site) | K::NetFlows(site) => Some(site.file_id),
             K::GmodRealmAt(file_id, _)
             | K::GmodMemberRealmAt(file_id, _)
-            | K::GmodRealmInputs(file_id) => Some(*file_id),
+            | K::GmodRealmInputs(file_id)
+            | K::GmodHookEmits(file_id) => Some(*file_id),
             K::MemberSlot(boxed) => match &boxed.0 {
                 LuaMemberOwner::Element(site) => Some(site.file_id),
                 _ => None,
@@ -1145,6 +1161,7 @@ impl FactKey {
             },
             K::DefinitionSite(site)
             | K::CallTarget(site)
+            | K::CallTargetRole(site)
             | K::CallSiteParam(site)
             | K::Metatable(site)
             | K::TableClass(site)
@@ -1238,6 +1255,7 @@ impl FactKey {
             | K::VguiChain(_)
             | K::GmodInferScan
             | K::GmodSystem(..)
+            | K::GmodHookAdds(_)
             | K::NetworkScan
             | K::NetSends(_)
             | K::NetReceives(_)
@@ -1337,14 +1355,16 @@ pub enum DerivationKind {
     /// A file's callback receiver contributions: what its named vgui
     /// callbacks receive.
     CallSiteParams,
-    /// A file's local types guessed from their uses.
-    LocalFallbacks,
     /// What one call is in the net subsystem.
     NetCall,
     /// One function body's net summary.
     NetHelper,
     /// The net flows one call starts, receives or materializes.
     NetFlows,
+    /// A file's local types guessed from their uses. Runs after the other
+    /// closed-stage passes so dynamic fields, call-site params, and net flows
+    /// have settled first.
+    LocalFallbacks,
     /// A file's diagnostics: reads only, never evaluated by the engine.
     Diagnostics,
 }
@@ -1361,7 +1381,6 @@ impl DerivationKind {
             | Self::Closure
             | Self::Call
             | Self::Setmetatable => Self::LocalStat as u8,
-            Self::LocalFallbacks => Self::AccessorFunc as u8,
             kind => kind as u8,
         }
     }
@@ -2668,6 +2687,7 @@ pub fn note_dynamic_field_read(owner: &DynamicFieldOwner, name: Option<&str>) {
 pub enum FileFact {
     GmodRealm,
     GmodInferFile,
+    GmodHookEmits,
     ModuleMeta,
     References,
     FlowTree,
@@ -2681,6 +2701,7 @@ pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
     note_read_by((fact as u8, u128::from(file_id.id)), || match fact {
         FileFact::GmodRealm => FactKey::GmodRealm(file_id),
         FileFact::GmodInferFile => FactKey::GmodInferFile(file_id),
+        FileFact::GmodHookEmits => FactKey::GmodHookEmits(file_id),
         FileFact::ModuleMeta => FactKey::ModuleMeta(file_id),
         FileFact::References => FactKey::References(file_id),
         FileFact::FlowTree => FactKey::FlowTree(file_id),

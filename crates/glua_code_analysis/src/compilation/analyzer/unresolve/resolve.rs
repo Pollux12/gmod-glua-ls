@@ -2293,6 +2293,9 @@ fn materialize_str_tpl_class_from_call(
         _ => return Ok(()),
     };
     arg_names.retain(|arg_name| crate::semantic::str_tpl_value_names_type(arg_name));
+    if arg_names.is_empty() {
+        return Ok(());
+    }
     arg_names.sort_unstable();
     arg_names.dedup();
 
