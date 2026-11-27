@@ -13,8 +13,8 @@ use glua_parser::{
     LuaDocTag, LuaDocTagFileparam, LuaDocTagRealm, LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr,
     LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken,
     LuaLocalFuncStat, LuaLocalName, LuaLocalStat, LuaNameExpr, LuaParamName, LuaRepeatStat,
-    LuaStat, LuaSyntaxId, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr, LuaWhileStat,
-    NumberResult, PathTrait,
+    LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr,
+    LuaWhileStat, NumberResult, PathTrait,
 };
 
 use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id};
@@ -2671,10 +2671,24 @@ fn collect_vgui_forwarding_parent_calls(
         .collect::<HashSet<_>>();
     let mut file_ids = HashSet::default();
     for method_name in &forwarding_method_names {
-        file_ids.extend(
-            db.get_reference_index()
-                .files_with_index_references(&SmolStr::new(method_name)),
+        // Coupled to the scan's own condition below: an edge needs a colon
+        // call, whose IndexExpr site text contains the colon, so this drops
+        // only files the scan would discard anyway.
+        let candidates = db.get_reference_index().files_with_index_references(
+            &SmolStr::new(method_name),
+            |file_id, sites| {
+                let Some(text) = db.get_vfs().get_file_content(&file_id) else {
+                    return true;
+                };
+                sites.iter().any(|site| {
+                    site.get_kind() == LuaSyntaxKind::IndexExpr
+                        && text
+                            .get(std::ops::Range::<usize>::from(site.get_range()))
+                            .is_none_or(|source| source.contains(':'))
+                })
+            },
         );
+        file_ids.extend(candidates);
     }
     let mut file_ids = file_ids.into_iter().collect::<Vec<_>>();
     file_ids.sort_unstable();

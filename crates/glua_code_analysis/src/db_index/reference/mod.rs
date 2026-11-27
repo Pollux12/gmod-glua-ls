@@ -361,9 +361,9 @@ impl LuaReferenceIndex {
                 .get(name.as_str())
                 .copied()
                 .unwrap_or(derivation::ABSENT),
-            FactKey::IndexReferenceFiles(name) => {
-                derivation::fingerprint_of(&self.collect_index_reference_files(name.as_smol_str()))
-            }
+            FactKey::IndexReferenceFiles(name) => derivation::fingerprint_of(
+                &self.collect_index_reference_files(name.as_smol_str(), |_, _| true),
+            ),
             FactKey::DerivedReferences(file_id) if derivation::mapping_back() => {
                 self.recomputed_derived_file_fingerprint(*file_id)
             }
@@ -382,12 +382,20 @@ impl LuaReferenceIndex {
         }
     }
 
-    pub(crate) fn files_with_index_references(&self, name: &SmolStr) -> Vec<FileId> {
+    pub(crate) fn files_with_index_references(
+        &self,
+        name: &SmolStr,
+        includes: impl Fn(FileId, &[LuaSyntaxId]) -> bool,
+    ) -> Vec<FileId> {
         derivation::note_read(|| FactKey::IndexReferenceFiles(name.as_str().into()));
-        self.collect_index_reference_files(name)
+        self.collect_index_reference_files(name, includes)
     }
 
-    fn collect_index_reference_files(&self, name: &SmolStr) -> Vec<FileId> {
+    fn collect_index_reference_files(
+        &self,
+        name: &SmolStr,
+        includes: impl Fn(FileId, &[LuaSyntaxId]) -> bool,
+    ) -> Vec<FileId> {
         let member_key = LuaMemberKey::name(name.as_str());
         let mut files = self
             .index_reference
@@ -400,13 +408,15 @@ impl LuaReferenceIndex {
                     .into_iter()
                     .flatten(),
             )
-            .map(|(file_id, _)| *file_id)
+            .filter_map(|(&file_id, sites)| includes(file_id, sites).then_some(file_id))
             .chain(
                 self.derived_index_reference
                     .get(&member_key)
                     .into_iter()
                     .flat_map(|sites| sites.keys())
-                    .map(|(file_id, _)| *file_id),
+                    .filter_map(|(file_id, site)| {
+                        includes(*file_id, std::slice::from_ref(site)).then_some(*file_id)
+                    }),
             )
             .collect::<Vec<_>>();
         files.sort_unstable();
@@ -1194,7 +1204,12 @@ mod tests {
         index.add_string_reference(file, "Relay", range);
         index.add_type_reference(file, LuaTypeDeclId::global("Relay"), range);
         assert_eq!(index.fact_fingerprint(&key), empty);
-        assert!(index.files_with_index_references(&name).is_empty());
+        let includes = |_: FileId, _: &[LuaSyntaxId]| true;
+        assert!(
+            index
+                .files_with_index_references(&name, includes)
+                .is_empty()
+        );
         index.add_index_reference(LuaMemberKey::name(name.as_str()), file, site);
         let present = index.fact_fingerprint(&key);
         assert_ne!(present, empty);
@@ -1205,11 +1220,20 @@ mod tests {
             LuaSyntaxId::new(LuaSyntaxKind::IndexExpr.into(), later),
         );
         assert_eq!(index.fact_fingerprint(&key), present);
-        assert_eq!(index.files_with_index_references(&name), vec![file]);
+        assert_eq!(
+            index.files_with_index_references(&name, includes),
+            vec![file]
+        );
         index.add_global_reference(&name, other, site);
-        assert_eq!(index.files_with_index_references(&name), vec![file, other]);
+        assert_eq!(
+            index.files_with_index_references(&name, includes),
+            vec![file, other]
+        );
         index.remove(file);
-        assert_eq!(index.files_with_index_references(&name), vec![other]);
+        assert_eq!(
+            index.files_with_index_references(&name, includes),
+            vec![other]
+        );
         index.remove(other);
         assert_eq!(index.fact_fingerprint(&key), empty);
     }
