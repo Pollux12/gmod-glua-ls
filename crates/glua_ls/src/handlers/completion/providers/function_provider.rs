@@ -475,7 +475,7 @@ fn push_function_overloads_param(
         match function {
             LuaType::Signature(signature_id) => {
                 if let Some(signature) = signature_index.get(&signature_id) {
-                    overloads.extend(signature.overloads.iter().cloned());
+                    overloads.extend(signature.overloads().iter().cloned());
                 }
             }
             LuaType::DocFunction(doc_function) => {
@@ -917,7 +917,7 @@ fn get_tpl_ref_extend_type(builder: &CompletionBuilder, tpl_id: &GenericTplId) -
                     .get_db()
                     .get_signature_index()
                     .get(&signature_id)?;
-                let generic_param = signature.generic_params.get(tpl_id.get_idx());
+                let generic_param = signature.generic_params().get(tpl_id.get_idx());
                 if let Some(generic_param) = generic_param {
                     return Some(generic_param.constraint.clone().unwrap_or(LuaType::Any));
                 }

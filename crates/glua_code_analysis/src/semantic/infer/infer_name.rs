@@ -2429,7 +2429,7 @@ fn find_signature_overload_param_type(
     is_dots: bool,
 ) -> Option<LuaType> {
     let mut final_type = None;
-    for overload in &signature.overloads {
+    for overload in signature.overloads() {
         let adjusted_idx =
             adjust_param_idx(param_idx, current_colon_define, overload.is_colon_define());
 
@@ -2491,7 +2491,7 @@ fn find_param_type_from_type(
                     }
 
                     let mut final_type = None;
-                    for overload in &signature.overloads {
+                    for overload in signature.overloads() {
                         let adjusted_idx = adjust_param_idx(
                             param_idx,
                             current_colon_define,
@@ -2582,7 +2582,7 @@ fn find_param_type_from_union(
                 };
             }
             let mut final_type = None;
-            for overload in &signature.overloads {
+            for overload in signature.overloads() {
                 let adjusted_idx =
                     adjust_param_idx(param_idx, origin_colon_define, overload.is_colon_define());
 

@@ -427,7 +427,7 @@ mod tests {
         let mut dangling = Vec::new();
         for file_id in db.get_vfs().get_all_file_ids() {
             for owner in db.get_type_index().file_type_owners(file_id) {
-                let Some(cache) = db.get_type_index().get_type_cache(owner) else {
+                let Some(cache) = db.get_type_index().get_type_cache(&owner) else {
                     continue;
                 };
                 crate::db_index::TypeVisitTrait::visit_type(cache.as_type(), &mut |inner| {

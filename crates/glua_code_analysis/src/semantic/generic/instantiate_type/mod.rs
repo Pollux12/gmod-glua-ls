@@ -496,11 +496,11 @@ fn instantiate_signature(
             let fake_doc_function = signature.to_doc_func_type();
             instantiate_doc_function(db, &fake_doc_function, substitutor)
         };
-        if signature.overloads.is_empty() {
+        if signature.overloads().is_empty() {
             return origin_type;
         } else {
             let mut result = Vec::new();
-            for overload in signature.overloads.iter() {
+            for overload in signature.overloads().iter() {
                 result.push(instantiate_doc_function(
                     db,
                     &(*overload).clone(),

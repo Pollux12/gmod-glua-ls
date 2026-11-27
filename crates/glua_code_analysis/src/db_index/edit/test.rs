@@ -413,7 +413,7 @@ fn a_setmetatable_instance_keeps_inherited_members_after_edit_and_reopen() {
     let before = inherited_member(&ws, consumer_id).unwrap();
     let db = ws.analysis.compilation.get_db();
     assert!(db.get_type_index().file_type_owners(consumer_id).any(|owner| {
-        matches!(db.get_type_index().get_type_cache(owner).map(|cache| cache.as_type()),
+        matches!(db.get_type_index().get_type_cache(&owner).map(|cache| cache.as_type()),
             Some(LuaType::Instance(instance)) if matches!(instance.get_base(), LuaType::TableConst(range) if range.file_id == provider_id))
     }));
 
@@ -842,7 +842,7 @@ fn edit_and_reevaluated(
 fn cached_identities(db: &DbIndex, file_id: FileId) -> Vec<String> {
     let mut found = Vec::new();
     for owner in db.get_type_index().file_type_owners(file_id) {
-        let Some(cache) = db.get_type_index().get_type_cache(owner) else {
+        let Some(cache) = db.get_type_index().get_type_cache(&owner) else {
             continue;
         };
         TypeVisitTrait::visit_type(cache.as_type(), &mut |inner| match inner {
@@ -1090,7 +1090,7 @@ fn live_table_ranges(db: &DbIndex, file_id: FileId) -> Vec<String> {
 fn cached_signature_ids(db: &DbIndex, file_id: FileId) -> Vec<LuaSignatureId> {
     let mut found = Vec::new();
     for owner in db.get_type_index().file_type_owners(file_id) {
-        let Some(cache) = db.get_type_index().get_type_cache(owner) else {
+        let Some(cache) = db.get_type_index().get_type_cache(&owner) else {
             continue;
         };
         TypeVisitTrait::visit_type(cache.as_type(), &mut |inner| {
@@ -1476,11 +1476,7 @@ fn an_identity_remap_leaves_every_owner_alone() {
     let uri = ws.virtual_url_generator.new_uri("lua/subject.lua");
     let file_id = write(&mut ws, &uri, "registry = { first = 1 }\n");
     let db = ws.analysis.compilation.get_db();
-    let owners: Vec<LuaTypeOwner> = db
-        .get_type_index()
-        .file_type_owners(file_id)
-        .cloned()
-        .collect();
+    let owners: Vec<LuaTypeOwner> = db.get_type_index().file_type_owners(file_id).collect();
     let remap = FileRemap::identity(file_id);
     for owner in owners {
         expect_that!(

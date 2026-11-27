@@ -279,7 +279,7 @@ fn check_params_count_is_match(
 fn get_signature_functions(signature: &LuaSignature) -> Vec<Arc<LuaFunctionType>> {
     let mut functions = Vec::new();
     functions.push(signature.to_doc_func_type());
-    functions.extend(signature.overloads.iter().map(Arc::clone));
+    functions.extend(signature.overloads().iter().map(Arc::clone));
     functions
 }
 

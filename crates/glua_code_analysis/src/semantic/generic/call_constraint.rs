@@ -208,7 +208,7 @@ fn infer_call_doc_function(
                 .get_db()
                 .get_signature_index()
                 .get(&signature_id)?;
-            for overload in &signature.overloads {
+            for overload in signature.overloads() {
                 if overload_matches_call(semantic_model, call_expr, overload) {
                     return Some(overload.clone());
                 }

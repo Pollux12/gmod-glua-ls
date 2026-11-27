@@ -749,8 +749,8 @@ fn should_prefer_signature_for_call(
 
                 missing_optional_default
                     || richer_return
-                    || !signature.overloads.is_empty()
-                    || !signature.out_params.is_empty()
+                    || !signature.overloads().is_empty()
+                    || !signature.out_params().is_empty()
                     || !signature.nil_return_guard_params().is_empty()
                     || (signature.direct_param_return_alias().is_some()
                         || signature.class_name_param_return_alias().is_some())
@@ -1092,7 +1092,7 @@ fn infer_signature_doc_function(
         return Err(InferFailReason::UnResolveSignatureReturn(signature_id));
     }
     let is_generic = signature_is_generic(db, cache, &signature, &call_expr).unwrap_or(false);
-    let overloads = &signature.overloads;
+    let overloads = signature.overloads();
     if overloads.is_empty() {
         let mut fake_doc_function = LuaFunctionType::new(
             signature.async_state,
@@ -1152,7 +1152,7 @@ fn infer_signature_doc_function(
             &call_expr,
         ))
     } else {
-        let mut new_overloads = signature.overloads.clone();
+        let mut new_overloads = signature.overloads().to_vec();
         let fake_doc_function = LuaFunctionType::new(
             signature.async_state,
             signature.is_colon_define,
@@ -1219,12 +1219,12 @@ pub(crate) fn signature_call_selects_declared_overload(
     let Some(signature) = db.get_signature_index().get(&signature_id) else {
         return false;
     };
-    if signature.overloads.is_empty() || !signature.is_resolve_return() {
+    if signature.overloads().is_empty() || !signature.is_resolve_return() {
         return false;
     }
     let is_generic = signature_is_generic(db, cache, signature, &call_expr).unwrap_or(false);
-    let declared_overload_count = signature.overloads.len();
-    let mut candidates = signature.overloads.clone();
+    let declared_overload_count = signature.overloads().len();
+    let mut candidates = signature.overloads().to_vec();
     candidates.push(Arc::new(
         LuaFunctionType::new(
             signature.async_state,
@@ -2061,7 +2061,7 @@ fn infer_union(
                     // Handle overloads
                     let overloads = if signature.is_generic() {
                         signature
-                            .overloads
+                            .overloads()
                             .iter()
                             .map(|func| {
                                 Ok(Arc::new(instantiate_func_generic(
@@ -2073,7 +2073,7 @@ fn infer_union(
                             })
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
-                        signature.overloads.clone()
+                        signature.overloads().to_vec()
                     };
                     all_overloads.extend(overloads);
 

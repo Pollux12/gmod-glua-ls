@@ -1130,7 +1130,7 @@ pub(crate) fn get_setmetatable_call_target_expr(call_expr: &LuaCallExpr) -> Opti
 
 fn signature_has_overload_special_call_params(signature: &LuaSignature) -> bool {
     signature
-        .overloads
+        .overloads()
         .iter()
         .any(|overload| overload_has_special_call_params(overload))
 }
@@ -1148,7 +1148,7 @@ fn collect_signature_overload_special_call_params(
     signature: &LuaSignature,
 ) -> Vec<SpecialCallParamInfo> {
     signature
-        .overloads
+        .overloads()
         .iter()
         .flat_map(|overload| collect_doc_function_special_call_params(overload))
         .collect()
@@ -1800,7 +1800,7 @@ fn collect_signature_special_call_out_params(
     signature: &LuaSignature,
 ) -> Vec<SpecialCallOutParamInfo> {
     let mut out_params = signature
-        .out_params
+        .out_params()
         .iter()
         .map(|out_param| SpecialCallOutParamInfo {
             root: out_param.root.clone(),

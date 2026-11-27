@@ -308,7 +308,7 @@ fn export_signature(
         property,
         loc,
         generics: signature
-            .generic_params
+            .generic_params()
             .iter()
             .map(|generic_param| TypeVar {
                 name: generic_param.name.to_string(),
@@ -344,7 +344,7 @@ fn export_signature(
             })
             .collect(),
         overloads: signature
-            .overloads
+            .overloads()
             .iter()
             .map(|overload| {
                 render_typ(
@@ -356,8 +356,8 @@ fn export_signature(
             .collect(),
         is_async: signature.async_state == AsyncState::Async,
         is_meth: signature.is_colon_define,
-        is_nodiscard: signature.nodiscard.is_some(),
-        nodiscard_message: match &signature.nodiscard {
+        is_nodiscard: signature.nodiscard().is_some(),
+        nodiscard_message: match signature.nodiscard() {
             Some(LuaNoDiscard::NoDiscardWithMessage(msg)) => Some(msg.to_string()),
             _ => None,
         },

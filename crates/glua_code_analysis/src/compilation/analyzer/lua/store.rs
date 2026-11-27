@@ -163,7 +163,7 @@ impl SignatureChange {
             SignatureChange::ClassNameParamReturnAlias(alias) => {
                 if signature.direct_param_return_alias().is_none()
                     && signature.class_name_param_return_alias().is_none()
-                    && signature.overloads.is_empty()
+                    && signature.overloads().is_empty()
                 {
                     signature.set_class_name_param_return_alias(alias.clone());
                 }

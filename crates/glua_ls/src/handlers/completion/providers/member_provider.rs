@@ -403,7 +403,7 @@ fn add_resolve_member_infos(
                     .get_signature_index()
                     .get(id)
                 {
-                    let count = signature.overloads.len();
+                    let count = signature.overloads().len();
                     if count == 0 { None } else { Some(count) }
                 } else {
                     None
@@ -575,7 +575,7 @@ fn filter_member_infos<'a>(
                 all_doc_function = false;
                 overload_count += 1;
                 if let Some(signature) = semantic_model.get_db().get_signature_index().get(id) {
-                    overload_count += signature.overloads.len();
+                    overload_count += signature.overloads().len();
                 }
             }
             _ => {

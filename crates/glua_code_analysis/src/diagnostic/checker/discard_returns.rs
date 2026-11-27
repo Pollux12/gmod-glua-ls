@@ -74,7 +74,7 @@ fn check_call_expr(
         .get_db()
         .get_signature_index()
         .get(&signature_id)?;
-    if let Some(nodiscard) = &signature.nodiscard {
+    if let Some(nodiscard) = signature.nodiscard() {
         let nodiscard_message = match nodiscard {
             LuaNoDiscard::NoDiscard => "no discard".to_string(),
             LuaNoDiscard::NoDiscardWithMessage(message) => message.to_string(),

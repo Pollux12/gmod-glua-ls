@@ -322,19 +322,11 @@ pub fn analyze_outparam(analyzer: &mut DocAnalyzer, tag: LuaDocTagOutparam) -> O
         LuaOutParamRoot::Param(param_idx)
     };
 
-    if let Some(existing) = signature
-        .out_params
-        .iter_mut()
-        .find(|p| p.root == root && p.field_path == field_path)
-    {
-        existing.type_ref = type_ref;
-    } else {
-        signature.out_params.push(LuaOutParamInfo {
-            root: root.clone(),
-            field_path,
-            type_ref,
-        });
-    }
+    signature.upsert_out_param(LuaOutParamInfo {
+        root: root.clone(),
+        field_path,
+        type_ref,
+    });
     if matches!(root, LuaOutParamRoot::SelfReceiver)
         && let Some(member_name) = receiver_member_name_for_closure(&closure)
     {
@@ -513,7 +505,7 @@ pub fn analyze_overload(analyzer: &mut DocAnalyzer, tag: LuaDocTagOverload) -> O
             };
             let id = LuaSignatureId::from_closure(analyzer.file_id, &closure);
             let signature = analyzer.db.get_signature_index_mut().get_or_create(id);
-            signature.overloads.push(func);
+            signature.push_overload(func);
         }
     }
     Some(())

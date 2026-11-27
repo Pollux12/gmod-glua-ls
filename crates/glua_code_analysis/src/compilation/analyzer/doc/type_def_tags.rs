@@ -544,7 +544,7 @@ pub fn analyze_func_generic(analyzer: &mut DocAnalyzer, tag: LuaDocTagGeneric) -
         .db
         .get_signature_index_mut()
         .get_or_create(signature_id);
-    signature.generic_params = param_info;
+    signature.set_generic_params(param_info);
 
     Some(())
 }

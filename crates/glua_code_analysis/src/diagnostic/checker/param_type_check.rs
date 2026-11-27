@@ -701,7 +701,7 @@ fn correlated_param_states_from_signature(
     db: &DbIndex,
     signature: &LuaSignature,
 ) -> Vec<CorrelatedParamState> {
-    correlated_param_states_from_implementation_and_overloads(db, signature, &signature.overloads)
+    correlated_param_states_from_implementation_and_overloads(db, signature, signature.overloads())
 }
 
 fn correlated_param_states_for_implementation_signature(
@@ -710,7 +710,7 @@ fn correlated_param_states_for_implementation_signature(
     owner_member_id: Option<LuaMemberId>,
 ) -> Vec<CorrelatedParamState> {
     let db = semantic_model.get_db();
-    if !signature.overloads.is_empty() {
+    if !signature.overloads().is_empty() {
         return correlated_param_states_from_signature(db, signature);
     }
 
@@ -757,7 +757,7 @@ fn correlated_param_states_from_property_type(
                 correlated_param_states_from_implementation_and_overloads(
                     db,
                     implementation_signature,
-                    &signature.overloads,
+                    signature.overloads(),
                 )
             })
             .unwrap_or_default(),
@@ -1357,7 +1357,7 @@ fn signature_param_candidates(
     if let Some(param_info) = signature.get_param_info_by_id(signature_idx) {
         candidates.push(param_info.type_ref.clone());
     }
-    for overload in &signature.overloads {
+    for overload in signature.overloads() {
         let overload_idx =
             adjust_call_arg_to_overload_param_idx(signature, overload, param_idx, colon_call);
         if let Some(candidate) = overload

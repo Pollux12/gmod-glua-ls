@@ -75,6 +75,14 @@ impl ShardKey for LuaTypeOwner {
     }
 }
 
+impl ShardKey for crate::db_index::r#type::CompactTypeOwner {
+    const PAGED: bool = false;
+
+    fn shard_owner(&self) -> ShardOwner {
+        ShardOwner::File(self.get_file_id())
+    }
+}
+
 impl ShardKey for LuaMemberId {
     const PAGED: bool = false;
 
