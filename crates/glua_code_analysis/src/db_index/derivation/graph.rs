@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -1955,13 +1956,21 @@ pub(super) enum Freshness {
 }
 
 impl Freshness {
-    /// What two sets of reads say together.
     pub(super) fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Written, _) | (_, Self::Written) => Self::Written,
-            (Self::Recomputing, _) | (_, Self::Recomputing) => Self::Recomputing,
-            _ => Self::Unwritten,
+        Self::combine([self, other])
+    }
+
+    /// What a set of reads says together.
+    pub(super) fn combine(reads: impl IntoIterator<Item = Self>) -> Self {
+        let mut combined = Self::Unwritten;
+        for read in reads {
+            match read {
+                Self::Written => return Self::Written,
+                Self::Recomputing => combined = Self::Recomputing,
+                Self::Unwritten => {}
+            }
         }
+        combined
     }
 }
 
@@ -2865,8 +2874,9 @@ impl ReaderGraph {
         self.table = table;
     }
 
-    /// Marks `keys` written now: memos that read them no longer hold, and a
-    /// window opened on one later restores to this stamp, not an older one.
+    /// Marks `keys` written now and forgets their cached fingerprints.
+    /// Memos that read them no longer hold, and a window opened on one
+    /// later restores to this stamp.
     pub(crate) fn mark_written<'a>(
         &mut self,
         keys: impl rayon::iter::IntoParallelIterator<Item = &'a HashedKey>,
@@ -2880,6 +2890,7 @@ impl ReaderGraph {
             .flat_map_iter(|slot| {
                 std::iter::once(slot).chain(table.derived_slots(slot).iter().copied())
             })
+            .inspect(|&slot| self.forget_slot_fingerprint(slot))
             .collect::<Vec<_>>();
         self.table.mark_slots_written(&mut slots, now);
     }
@@ -2938,17 +2949,16 @@ impl ReaderGraph {
             return;
         }
         if let Some(slot) = self.table.find(key) {
-            for slot in std::iter::once(&slot).chain(
-                self.table
-                    .derived
-                    .get(&slot)
-                    .into_iter()
-                    .flat_map(|derived| derived.slots.as_slice()),
-            ) {
-                if let Some(fp) = self.table.fp_cache.get_existing(*slot as usize) {
-                    fp.generation.store(NO_GENERATION, Ordering::Relaxed);
-                }
+            for slot in std::iter::once(slot).chain(self.table.derived_slots(slot).iter().copied())
+            {
+                self.forget_slot_fingerprint(slot);
             }
+        }
+    }
+
+    fn forget_slot_fingerprint(&self, slot: KeyIdx) {
+        if let Some(fp) = self.table.fp_cache.get_existing(slot as usize) {
+            fp.generation.store(NO_GENERATION, Ordering::Relaxed);
         }
     }
 
@@ -3820,35 +3830,69 @@ impl ReaderGraph {
         loops: Vec<Vec<DerivationId>>,
         follows: impl Fn(DerivationKind) -> bool,
     ) -> Vec<Vec<DerivationId>> {
+        let mut loops_of = FxHashMap::<DerivIdx, SmallSlots>::default();
+        let mut pending_loops = Vec::with_capacity(loops.len());
+        let mut remaining = 0usize;
+        for lp in &loops {
+            let idx = u32::try_from(pending_loops.len()).expect("fewer than 2^32 loops");
+            let mut has_slot = false;
+            for slot in lp.iter().filter_map(|member| self.deriv_slot(member)) {
+                loops_of.entry(slot).or_default().push(idx);
+                has_slot = true;
+            }
+            pending_loops.push(has_slot);
+            remaining += usize::from(has_slot);
+        }
+        if remaining == 0 {
+            return loops;
+        }
         let mut marked = vec![false; self.derivations.len()];
         let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut pending = Vec::new();
-        let mut visited = Vec::new();
-        for id in upstream {
-            let Some(deriv) = self.deriv_slot(&id) else {
-                continue;
-            };
-            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
-                continue;
-            };
-            for output in record.outputs() {
-                self.mark_readers(
-                    output,
-                    &mut seen_slots,
-                    &mut marked,
-                    &mut pending,
-                    &mut visited,
-                    &follows,
-                );
+        let mut on_mark = |deriv: DerivIdx| -> ControlFlow<()> {
+            if let Some(loop_idxs) = loops_of.get(&deriv) {
+                for &idx in loop_idxs.as_slice() {
+                    remaining -= usize::from(std::mem::take(&mut pending_loops[idx as usize]));
+                }
             }
+            if remaining == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        'walk: {
+            for id in upstream {
+                let Some(deriv) = self.deriv_slot(&id) else {
+                    continue;
+                };
+                let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                    continue;
+                };
+                for output in record.outputs() {
+                    if self
+                        .mark_readers(
+                            output,
+                            &mut seen_slots,
+                            &mut marked,
+                            &mut pending,
+                            &follows,
+                            &mut on_mark,
+                        )
+                        .is_break()
+                    {
+                        break 'walk;
+                    }
+                }
+            }
+            let _ = self.mark_downstream(
+                &mut seen_slots,
+                &mut marked,
+                pending,
+                &follows,
+                &mut on_mark,
+            );
         }
-        self.mark_downstream(
-            &mut seen_slots,
-            &mut marked,
-            pending,
-            &mut visited,
-            &follows,
-        );
         loops
             .into_iter()
             .filter(|lp| {
@@ -3869,23 +3913,29 @@ impl ReaderGraph {
         let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut pending = Vec::new();
         let mut visited = Vec::new();
-        for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
-            self.mark_readers(
-                slot,
+        {
+            let mut on_mark = |deriv: DerivIdx| -> ControlFlow<()> {
+                visited.push(deriv);
+                ControlFlow::Continue(())
+            };
+            for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
+                let _ = self.mark_readers(
+                    slot,
+                    &mut seen_slots,
+                    &mut marked,
+                    &mut pending,
+                    &follows,
+                    &mut on_mark,
+                );
+            }
+            let _ = self.mark_downstream(
                 &mut seen_slots,
                 &mut marked,
-                &mut pending,
-                &mut visited,
+                pending,
                 &follows,
+                &mut on_mark,
             );
         }
-        self.mark_downstream(
-            &mut seen_slots,
-            &mut marked,
-            pending,
-            &mut visited,
-            &follows,
-        );
         let mut out = FxHashSet::with_capacity_and_hasher(visited.len(), Default::default());
         for deriv in visited {
             out.insert(self.derivations[deriv as usize].id);
@@ -3894,36 +3944,39 @@ impl ReaderGraph {
     }
 
     /// Marks, from the marked derivations in `pending`, every derivation of
-    /// the kinds `follows` accepts that reads what a marked one writes.
+    /// the kinds `follows` accepts that reads what a marked one writes, calling
+    /// `on_mark` on each as it is marked; stops as soon as `on_mark` breaks.
     fn mark_downstream(
         &self,
         seen_slots: &mut [u64],
         marked: &mut [bool],
         mut pending: Vec<DerivIdx>,
-        visited: &mut Vec<DerivIdx>,
         follows: &impl Fn(DerivationKind) -> bool,
-    ) {
+        on_mark: &mut impl FnMut(DerivIdx) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         while let Some(deriv) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
-                self.mark_readers(output, seen_slots, marked, &mut pending, visited, follows);
+                self.mark_readers(output, seen_slots, marked, &mut pending, follows, on_mark)?;
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// Marks the unmarked readers of `slot`, and of the keys read out of it,
-    /// of the kinds `follows` accepts, and adds them to `pending`.
+    /// of the kinds `follows` accepts, adds them to `pending`, and calls
+    /// `on_mark` on each as it is marked; stops as soon as `on_mark` breaks.
     fn mark_readers(
         &self,
         slot: KeyIdx,
         seen_slots: &mut [u64],
         marked: &mut [bool],
         pending: &mut Vec<DerivIdx>,
-        visited: &mut Vec<DerivIdx>,
         follows: &impl Fn(DerivationKind) -> bool,
-    ) {
+        on_mark: &mut impl FnMut(DerivIdx) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let derived = self
             .table
             .derived
@@ -3943,11 +3996,12 @@ impl ReaderGraph {
                     {
                         marked[reader as usize] = true;
                         pending.push(reader);
-                        visited.push(reader);
+                        on_mark(reader)?;
                     }
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// The loops through `roots` among the derivations of the kinds `follows`
@@ -3966,7 +4020,7 @@ impl ReaderGraph {
         // the whole workspace.
         struct Visit {
             local: u32,
-            producers: Vec<u32>,
+            start: usize,
             next: usize,
         }
         let roots = roots
@@ -4052,11 +4106,11 @@ impl ReaderGraph {
         if count < 2 {
             return Vec::new();
         }
-        let producers_read_by = |deriv_local: u32| {
+        let producers_read_by = |deriv_local: u32, producers: &mut Vec<u32>| {
             let deriv = local_to_deriv[deriv_local as usize];
-            let mut producers = Vec::new();
+            producers.clear();
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
-                return producers;
+                return;
             };
             for slot in record.reads() {
                 if interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
@@ -4085,7 +4139,6 @@ impl ReaderGraph {
             }
             producers.sort_unstable();
             producers.dedup();
-            producers
         };
         const UNVISITED: u32 = u32::MAX;
         // Each visited derivation's index and lowest reachable index.
@@ -4102,34 +4155,43 @@ impl ReaderGraph {
         let mut component_of = vec![usize::MAX; count];
         let mut downstream = Vec::<bool>::new();
         let mut reads_selected = vec![false; count];
+        let mut calls = Vec::new();
+        let mut members = Vec::new();
+        let mut producers = Vec::new();
+        let mut producer_stack = Vec::new();
+        let mut visit = |local: u32,
+                         order: &mut [(u32, u32)],
+                         next_index: &mut u32,
+                         stack: &mut Vec<u32>,
+                         on_stack: &mut [bool],
+                         producer_stack: &mut Vec<u32>| {
+            order[local as usize] = (*next_index, *next_index);
+            *next_index += 1;
+            stack.push(local);
+            on_stack[local as usize] = true;
+            producers_read_by(local, &mut producers);
+            let start = producer_stack.len();
+            producer_stack.extend_from_slice(&producers);
+            Visit {
+                local,
+                start,
+                next: start,
+            }
+        };
         for root in root_locals {
             if order[root as usize].0 != UNVISITED {
                 continue;
             }
-            let visit = |local: u32,
-                         order: &mut [(u32, u32)],
-                         next_index: &mut u32,
-                         stack: &mut Vec<u32>,
-                         on_stack: &mut [bool]| {
-                order[local as usize] = (*next_index, *next_index);
-                *next_index += 1;
-                stack.push(local);
-                on_stack[local as usize] = true;
-                Visit {
-                    local,
-                    producers: producers_read_by(local),
-                    next: 0,
-                }
-            };
-            let mut calls = vec![visit(
+            calls.push(visit(
                 root,
                 &mut order,
                 &mut next_index,
                 &mut stack,
                 &mut on_stack,
-            )];
+                &mut producer_stack,
+            ));
             while let Some(top) = calls.last_mut() {
-                if let Some(producer) = top.producers.get(top.next).copied() {
+                if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
                     let reader = top.local as usize;
                     let producer_index = producer as usize;
@@ -4140,6 +4202,7 @@ impl ReaderGraph {
                             &mut next_index,
                             &mut stack,
                             &mut on_stack,
+                            &mut producer_stack,
                         );
                         calls.push(call);
                     } else if on_stack[producer_index] {
@@ -4150,6 +4213,7 @@ impl ReaderGraph {
                     continue;
                 }
                 let finished = calls.pop().expect("a call");
+                producer_stack.truncate(finished.start);
                 let (index, low) = order[finished.local as usize];
                 if let Some(parent) = calls.last() {
                     let parent_low = &mut order[parent.local as usize].1;
@@ -4158,7 +4222,7 @@ impl ReaderGraph {
                 if index != low {
                     continue;
                 }
-                let mut members = Vec::new();
+                members.clear();
                 loop {
                     let member = stack.pop().expect("on the stack");
                     on_stack[member as usize] = false;
@@ -4174,12 +4238,19 @@ impl ReaderGraph {
                 let upstream_selected = members
                     .iter()
                     .any(|member| reads_selected[*member as usize]);
-                let mut component = members
-                    .iter()
-                    .map(|member| self.derivations[local_to_deriv[*member as usize] as usize].id)
-                    .collect::<Vec<_>>();
-                component.sort_unstable();
-                let selected = component.len() > 1 && selects(&component);
+                let mut component = Vec::new();
+                let selected = if members.len() > 1 {
+                    component = members
+                        .iter()
+                        .map(|member| {
+                            self.derivations[local_to_deriv[*member as usize] as usize].id
+                        })
+                        .collect();
+                    component.sort_unstable();
+                    selects(&component)
+                } else {
+                    false
+                };
                 downstream.push(upstream_selected || selected);
                 if selected && !upstream_selected {
                     loops.push(component);
@@ -4984,7 +5055,7 @@ impl KeyTable {
         let mut reads = Vec::with_capacity(raw_reads.len());
         let mut dropped_reads = Vec::new();
         for (slot, fp) in raw_reads.into_iter().zip(seen) {
-            if super::records_read(id, self.key(slot), &is_output) {
+            if super::records_read(id, self.key(slot), is_output) {
                 reads.push((slot, fp));
             } else {
                 dropped_reads.push(slot);

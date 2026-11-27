@@ -75,34 +75,28 @@ impl IndexDelta {
             return true;
         }
         if let Some(base) = key.base()
-            && self.touched_keys.contains(&derivation::HashedKey::new(base))
+            && self
+                .touched_keys
+                .contains(&derivation::HashedKey::new(base))
         {
             return true;
         }
         match key.key() {
             derivation::FactKey::Member(id) => {
-                if self
-                    .touched_keys
-                    .contains(&derivation::HashedKey::new(derivation::FactKey::MemberHome(
-                        *id,
-                    )))
-                    || self.touched_keys.contains(&derivation::HashedKey::new(
-                        derivation::FactKey::MemberObject(*id),
-                    ))
-                    || self.touched_keys.contains(&derivation::HashedKey::new(
-                        derivation::FactKey::MemberMarks(*id),
-                    ))
-                {
+                if self.touched_keys.contains(&derivation::HashedKey::new(
+                    derivation::FactKey::MemberHome(*id),
+                )) || self.touched_keys.contains(&derivation::HashedKey::new(
+                    derivation::FactKey::MemberObject(*id),
+                )) || self.touched_keys.contains(&derivation::HashedKey::new(
+                    derivation::FactKey::MemberMarks(*id),
+                )) {
                     return true;
                 }
             }
             derivation::FactKey::GmodInferFile(file_id) => {
-                if self
-                    .touched_keys
-                    .contains(&derivation::HashedKey::new(derivation::FactKey::GmodRealm(
-                        *file_id,
-                    )))
-                {
+                if self.touched_keys.contains(&derivation::HashedKey::new(
+                    derivation::FactKey::GmodRealm(*file_id),
+                )) {
                     return true;
                 }
             }

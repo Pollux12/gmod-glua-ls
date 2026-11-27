@@ -555,8 +555,11 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             }
         }
         entries.sort_unstable_by_key(|(at, place, _)| (*at, *place));
-        let mut shards: Vec<(usize, Option<Arc<Shard<K, V>>>, Vec<(usize, Option<Arc<Shard<K, V>>>)>)> =
-            Vec::new();
+        let mut shards: Vec<(
+            usize,
+            Option<Arc<Shard<K, V>>>,
+            Vec<(usize, Option<Arc<Shard<K, V>>>)>,
+        )> = Vec::new();
         for (at, place, shard) in entries {
             match shards.last_mut() {
                 Some((last_at, _, group)) if *last_at == at => group.push((place, shard)),

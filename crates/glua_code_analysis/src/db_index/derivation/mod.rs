@@ -2088,29 +2088,6 @@ impl Evaluation {
         (id, read, outputs)
     }
 
-    /// The evaluation's interned reads, each with the fingerprint in `seen`
-    /// at its position among them, and its outputs: a task's evaluation,
-    /// whose reads were fingerprinted where it ran.
-    pub fn into_recorded_seen(
-        mut self,
-        seen: Vec<Fingerprint>,
-    ) -> (DerivationId, Vec<(KeyIdx, Fingerprint)>, Vec<HashedKey>) {
-        debug_assert_eq!(self.read.len(), seen.len());
-        debug_assert!(self.reads.is_empty(), "a task reads through its entries");
-        let mut slots = std::mem::take(&mut self.read)
-            .into_iter()
-            .zip(seen)
-            .collect::<Vec<_>>();
-        slots.sort_unstable_by_key(|(slot, _)| *slot);
-        slots.dedup_by_key(|(slot, _)| *slot);
-        self.outputs.sort_unstable_by_key(|key| key.hash);
-        self.outputs.dedup();
-        let id = self.id;
-        let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
-        (id, slots, outputs)
-    }
-
     /// The evaluation's interned reads, its reads made while no key table
     /// was lent, and its outputs.
     #[allow(clippy::type_complexity)]

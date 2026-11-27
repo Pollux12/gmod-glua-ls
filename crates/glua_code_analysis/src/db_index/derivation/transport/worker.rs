@@ -162,16 +162,20 @@ impl WorkerContext {
             }
         }
         if performs {
-            let graph = &self.snapshot.graph;
-            for &local in reads {
-                self.keys.log(evaluation, local, graph);
-                if has_query && self.keys.is_query(local) {
-                    let key = self.keys.hashed_key(local, graph);
-                    let seen = self.snapshot.queries[&key];
-                    self.queries
-                        .entry(local)
-                        .and_modify(|witness| witness.mixed |= witness.seen != seen)
-                        .or_insert(QueryWitness { seen, mixed: false });
+            if !has_query {
+                self.keys.replay_reads_no_query(evaluation, reads);
+            } else {
+                let graph = &self.snapshot.graph;
+                for &local in reads {
+                    self.keys.log(evaluation, local, graph);
+                    if self.keys.is_query(local) {
+                        let key = self.keys.hashed_key(local, graph);
+                        let seen = self.snapshot.queries[&key];
+                        self.queries
+                            .entry(local)
+                            .and_modify(|witness| witness.mixed |= witness.seen != seen)
+                            .or_insert(QueryWitness { seen, mixed: false });
+                    }
                 }
             }
         }

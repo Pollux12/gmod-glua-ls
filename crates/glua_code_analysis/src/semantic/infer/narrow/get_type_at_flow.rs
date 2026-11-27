@@ -1628,11 +1628,7 @@ fn merge_flow_branch_types(
         }
     }
 
-    let mut result_type = LuaType::Never;
-    for branch_type in branch_types {
-        result_type = TypeOps::Union.apply(db, &result_type, &branch_type);
-    }
-    result_type
+    TypeOps::union_all(db, branch_types)
 }
 
 fn var_ref_has_explicit_any(db: &DbIndex, var_ref_id: &VarRefId) -> bool {

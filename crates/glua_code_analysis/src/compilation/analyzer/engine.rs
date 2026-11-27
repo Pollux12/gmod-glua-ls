@@ -1189,7 +1189,10 @@ impl Engine {
         let found = self.stale_readers_of(db, &keys);
         let derived = self.derived_keys_to_check(db, &keys);
         if let Some(tracked) = &mut self.touched_keys {
-            if tracked.len().saturating_add(keys.len()).saturating_add(derived.len())
+            if tracked
+                .len()
+                .saturating_add(keys.len())
+                .saturating_add(derived.len())
                 > MAX_TRACKED_TOUCHED_KEYS
             {
                 self.touched_keys = None;
@@ -2512,6 +2515,12 @@ impl Engine {
             })
             .into_iter()
             .collect::<Vec<_>>();
+            // `reset_fact` moves values without marking them written, so their
+            // cached fingerprints are forgotten here; a superstep's written
+            // keys were forgotten when it marked them.
+            for key in &reset {
+                db.reader_graph().forget_fingerprint(key);
+            }
             self.forget_installed(db, &unowned, &reset);
             self.readers_of(db, unowned.iter().chain(reset.iter()));
             for producer in producers {
@@ -2674,14 +2683,14 @@ impl Engine {
         alternates
     }
 
-    /// Forgets what was taken of the index before the tasks' forks were
-    /// installed: inference, and the cached fingerprints of the keys the
-    /// tasks `touched` and `written`, the only ones whose values they moved.
+    /// Forgets inference and pre-edit fingerprints of facts moved by the
+    /// installed tasks. A written key's current fingerprint was forgotten
+    /// when it was marked, or, when it was written without a mark, by the
+    /// caller before it queues the key's readers.
     fn forget_installed(&mut self, db: &DbIndex, touched: &[HashedKey], written: &[HashedKey]) {
         let graph = db.reader_graph();
         touched
             .par_iter()
-            .chain(written.par_iter())
             .for_each(|key| graph.forget_fingerprint(key));
         derivation::advance_write_generation();
         let before_edits = self.before_edits_mut();
@@ -3098,46 +3107,54 @@ impl Engine {
         // `parked_roots` finds no qualifying loop at all, the full workspace
         // search from `self.settled_on` cannot find one containing a parked
         // member either.
-        let has_candidate = !db
-            .reader_graph()
-            .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
-                lp.iter().any(|member| {
-                    !self.cleared.contains(member)
-                        && !self.cleared_parked.contains(member)
-                        && !pending.contains(member)
-                }) && self.loop_moved_from_outside(db, lp, &parked)
-            })
-            .is_empty();
+        let has_candidate = {
+            let _pre = crate::profile::PhaseGuard::new("release: loops precheck");
+            !db.reader_graph()
+                .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
+                    lp.iter().any(|member| {
+                        !self.cleared.contains(member)
+                            && !self.cleared_parked.contains(member)
+                            && !pending.contains(member)
+                    }) && self.loop_moved_from_outside(db, lp, &parked)
+                })
+                .is_empty()
+        };
         if !has_candidate {
             return false;
         }
         // Statements that settled on a moved fact root loops too, so a loop
         // downstream of one of theirs waits for it.
-        let roots = released
-            .iter()
-            .filter_map(|reader| self.moved_from.get_key_value(reader))
-            .chain(&self.settled_on)
-            .filter(|(member, moved)| {
-                moved
-                    .iter()
-                    .any(|moved| self.net_moved(db, **member, moved))
-            })
-            .map(|(member, _)| *member)
-            .collect::<BTreeSet<_>>();
+        let roots = {
+            let _roots = crate::profile::PhaseGuard::new("release: loops roots");
+            released
+                .iter()
+                .filter_map(|reader| self.moved_from.get_key_value(reader))
+                .chain(&self.settled_on)
+                .filter(|(member, moved)| {
+                    moved
+                        .iter()
+                        .any(|moved| self.net_moved(db, **member, moved))
+                })
+                .map(|(member, _)| *member)
+                .collect::<BTreeSet<_>>()
+        };
         if roots.is_empty() {
             return false;
         }
-        let loops = db.reader_graph().read_loops(
-            with_co_producers(db, roots),
-            DerivationKind::closes_loops,
-            |lp| {
-                lp.iter().any(|member| {
-                    !self.cleared.contains(member)
-                        && !self.cleared_parked.contains(member)
-                        && !pending.contains(member)
-                }) && self.loop_moved_from_outside(db, lp, &parked)
-            },
-        );
+        let loops = {
+            let _search = crate::profile::PhaseGuard::new("release: loops search");
+            db.reader_graph().read_loops(
+                with_co_producers(db, roots),
+                DerivationKind::closes_loops,
+                |lp| {
+                    lp.iter().any(|member| {
+                        !self.cleared.contains(member)
+                            && !self.cleared_parked.contains(member)
+                            && !pending.contains(member)
+                    }) && self.loop_moved_from_outside(db, lp, &parked)
+                },
+            )
+        };
         let loops = loops
             .into_iter()
             .filter(|lp| lp.iter().any(|member| parked.contains(member)))
@@ -3148,6 +3165,7 @@ impl Engine {
         // Waiting work outside the loops moves what they read when it runs,
         // through derivations of any kind.
         let loops = {
+            let _filter = crate::profile::PhaseGuard::new("release: loops filter");
             let graph = db.reader_graph();
             let members = graph
                 .co_producers_of(loops.iter().flatten().copied())

@@ -328,11 +328,11 @@ impl WorkerKeys {
         if self.last_written <= since {
             return Freshness::Unwritten;
         }
-        locals
-            .iter()
-            .fold(Freshness::Unwritten, |freshness, local| {
-                freshness.and(self.entry_freshness(*local, since))
-            })
+        Freshness::combine(
+            locals
+                .iter()
+                .map(|&local| self.entry_freshness(local, since)),
+        )
     }
 
     /// Whether any of the snapshot's `slots` was written here after `since`.
@@ -340,12 +340,12 @@ impl WorkerKeys {
         if self.last_written <= since {
             return Freshness::Unwritten;
         }
-        slots.iter().fold(Freshness::Unwritten, |freshness, slot| {
-            match self.known.get(slot) {
-                Some(local) => freshness.and(self.entry_freshness(*local, since)),
-                None => freshness,
-            }
-        })
+        Freshness::combine(
+            slots
+                .iter()
+                .filter_map(|slot| self.known.get(slot))
+                .map(|&local| self.entry_freshness(local, since)),
+        )
     }
 
     /// Whether `key` was written here.
@@ -445,6 +445,33 @@ impl WorkerKeys {
             }
         }
         if entry.is_tainted() || entry.is_windowed() {
+            frames::taint_evaluation(evaluation);
+        }
+    }
+
+    /// Replays a slice of non-query reads into `evaluation`, hoisting stamps
+    /// and batching taint propagation out of the per-read loop.
+    fn replay_reads_no_query(&mut self, evaluation: &mut Evaluation, reads: &[u32]) {
+        let frame_stamp = evaluation.frame_stamp();
+        let eval_stamp = evaluation.stamp;
+        let entries = self.entries.as_mut_slice();
+        let mut tainted = false;
+        for &local in reads {
+            let entry = &mut entries[local as usize];
+            debug_assert!(!entry.is_query());
+            if entry.visitation < frame_stamp {
+                let first = entry.visitation < eval_stamp;
+                entry.visitation = frame_stamp;
+                evaluation.log.push(local);
+                if first {
+                    evaluation.read.push(local);
+                }
+            }
+            if !tainted && (entry.is_tainted() || entry.is_windowed()) {
+                tainted = true;
+            }
+        }
+        if tainted {
             frames::taint_evaluation(evaluation);
         }
     }

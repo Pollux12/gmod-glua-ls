@@ -355,7 +355,10 @@ fn refresh(
     state.realms = realms;
     state.required_fields = required_fields;
     state.sorted_send_flows = Some(sorted_send_flows);
-    state.property_candidates = Some((property_candidate_rev, shared.property_name_candidates.clone()));
+    state.property_candidates = Some((
+        property_candidate_rev,
+        shared.property_name_candidates.clone(),
+    ));
     shared
 }
 
