@@ -3101,12 +3101,11 @@ impl Engine {
         }
         // Waiting work outside the loops moves what they read when it runs,
         // through derivations of any kind.
-        let downstream = {
+        let loops = {
             let graph = db.reader_graph();
-            let members = loops
-                .iter()
-                .flatten()
-                .flat_map(|statement| co_producers(db, *statement))
+            let members = graph
+                .co_producers_of(loops.iter().flatten().copied())
+                .into_iter()
                 .collect::<FxHashSet<_>>();
             let sources = self.stale_sources.iter().flat_map(|file_id| {
                 graph
@@ -3117,18 +3116,9 @@ impl Engine {
                 .iter()
                 .copied()
                 .filter(|reader| !members.contains(reader))
-                .chain(sources)
-                .collect::<Vec<_>>();
-            let outputs = upstream
-                .iter()
-                .flat_map(|id| graph.outputs_of(*id).cloned().map(HashedKey::new))
-                .collect::<Vec<_>>();
-            graph.readers_downstream(outputs.iter(), |_| true)
+                .chain(sources);
+            graph.filter_loops_not_downstream_of_derivs(upstream, loops, |_| true)
         };
-        let loops = loops
-            .into_iter()
-            .filter(|lp| !lp.iter().any(|member| downstream.contains(member)))
-            .collect::<Vec<_>>();
         if loops.is_empty() {
             return false;
         }
@@ -5561,31 +5551,13 @@ fn with_co_producers(
     db: &DbIndex,
     ids: impl IntoIterator<Item = DerivationId>,
 ) -> BTreeSet<DerivationId> {
-    ids.into_iter()
-        .flat_map(|id| co_producers(db, id))
-        .collect()
+    db.reader_graph().co_producers_of(ids).into_iter().collect()
 }
 
 /// `id` and every derivation that shares a primary output key with it,
 /// transitively, in canonical order.
 fn co_producers(db: &DbIndex, id: DerivationId) -> Vec<DerivationId> {
-    let graph = db.reader_graph();
-    let mut group = BTreeSet::from([id]);
-    let mut pending = vec![id];
-    while let Some(member) = pending.pop() {
-        for key in graph.outputs_of(member).filter(|key| key.is_primary()) {
-            // The source layer is what a reset restores, not a co-producer.
-            for producer in graph
-                .producers_of_fact(key)
-                .filter(|producer| producer.kind != DerivationKind::Source)
-            {
-                if group.insert(producer) {
-                    pending.push(producer);
-                }
-            }
-        }
-    }
-    group.into_iter().collect()
+    db.reader_graph().co_producers_of([id])
 }
 
 /// Forgets the lent key table if evaluating a group unwinds.

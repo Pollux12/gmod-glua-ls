@@ -159,15 +159,100 @@ impl Iterator for DeltaVarintIter<'_> {
 }
 
 /// What one derivation's last evaluation read and wrote, as sorted key slots
-/// stored delta-varint encoded in one compact byte slice.
+/// stored delta-varint encoded in one compact byte buffer. Up to 14 bytes live
+/// inline with zero heap allocation; larger records spill to an exact-sized
+/// heap allocation. Both variants share one 16-byte layout with niche space for
+/// `Option<Record>`.
 /// The fingerprint a read saw is the reader group the derivation sits in on
 /// the key ([`Readers`]).
-#[derive(Debug, Clone, Default)]
-struct Record(Box<[u8]>);
+enum Record {
+    Inline {
+        len: u8,
+        bytes: [u8; 14],
+    },
+    Heap {
+        len: u32,
+        ptr: std::ptr::NonNull<u8>,
+    },
+}
+
+// SAFETY: `Record::Heap` exclusively owns its allocation with no interior
+// mutability, identical to `Box<[u8]>`.
+unsafe impl Send for Record {}
+unsafe impl Sync for Record {}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            bytes: [0; 14],
+        }
+    }
+}
+
+impl Clone for Record {
+    fn clone(&self) -> Self {
+        Self::from_bytes(self.as_bytes())
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if let Self::Heap { len, ptr } = *self {
+            let layout =
+                std::alloc::Layout::array::<u8>(len as usize).expect("valid record layout");
+            // SAFETY: `ptr` was allocated in `Record::from_bytes` with `layout`.
+            unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_bytes()).finish()
+    }
+}
 
 const _: () = assert!(std::mem::size_of::<Record>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<Record>>() == 16);
 
 impl Record {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() <= 14 {
+            let mut inline = [0u8; 14];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                bytes: inline,
+            }
+        } else {
+            let len = u32::try_from(bytes.len()).expect("record fits in u32");
+            let layout =
+                std::alloc::Layout::array::<u8>(len as usize).expect("valid record layout");
+            // SAFETY: `len > 14 > 0`, so layout size is non-zero.
+            let raw = unsafe { std::alloc::alloc(layout) };
+            let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            // SAFETY: `ptr` is valid for `bytes.len()` bytes and does not overlap `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len());
+            }
+            Self::Heap { len, ptr }
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..*len as usize],
+            Self::Heap { len, ptr } => {
+                // SAFETY: `ptr` points to `len` initialized bytes owned by `self`.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len as usize) }
+            }
+        }
+    }
+
     fn new(reads: impl ExactSizeIterator<Item = KeyIdx>, outputs: &[KeyIdx]) -> Self {
         Self::encode(reads, outputs, &[])
     }
@@ -200,15 +285,15 @@ impl Record {
             }
             bytes[..length_len].copy_from_slice(&length[..length_len]);
             bytes[length_len..header_len].copy_from_slice(&count[..count_len]);
-            Self(Box::from(bytes.as_slice()))
+            Self::from_bytes(bytes.as_slice())
         })
     }
 
     fn parts(&self) -> (u32, &[u8], &[u8]) {
-        if self.0.is_empty() {
+        let mut bytes = self.as_bytes();
+        if bytes.is_empty() {
             return (0, &[], &[]);
         }
-        let mut bytes = self.0.as_ref();
         let reads_bytes = decode_varint(&mut bytes);
         let read_count = decode_varint(&mut bytes);
         let (reads, outputs) = bytes.split_at(reads_bytes as usize);
@@ -229,12 +314,15 @@ impl Record {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.0.len()
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap { len, .. } => *len as usize,
+        }
     }
 
     #[cfg(test)]
     fn bytes_ptr(&self) -> *const u8 {
-        self.0.as_ptr()
+        self.as_bytes().as_ptr()
     }
 
     fn with_reads(&self, reads: &[KeyIdx]) -> Self {
@@ -246,11 +334,13 @@ impl Record {
         if reads.is_empty() {
             return Self::new(std::iter::empty(), outputs);
         }
-        let retained = self.0.len() - old_outputs.len();
-        let mut bytes = Vec::with_capacity(retained + outputs.len() * 2);
-        bytes.extend_from_slice(&self.0[..retained]);
-        encode_sorted(outputs.iter().copied(), &mut bytes);
-        Self(bytes.into_boxed_slice())
+        let raw = self.as_bytes();
+        let retained = raw.len() - old_outputs.len();
+        with_encode_buf(|bytes| {
+            bytes.extend_from_slice(&raw[..retained]);
+            encode_sorted(outputs.iter().copied(), bytes);
+            Self::from_bytes(bytes.as_slice())
+        })
     }
 }
 
@@ -1215,6 +1305,31 @@ impl Readers {
             ops.len(),
             Default::default(),
         );
+        if let Self::Group(group) = self
+            && ops.len() > 2
+        {
+            let seen = group.seen();
+            with_reader_scratch(|buf| {
+                buf.extend(ops.iter().map(|(_, op)| match *op {
+                    ReaderOp::Seen(deriv, _)
+                    | ReaderOp::Insert(deriv, _)
+                    | ReaderOp::Remove(deriv) => deriv,
+                }));
+                buf.sort_unstable();
+                buf.dedup();
+                let mut iter = group.iter();
+                let mut cur = iter.next();
+                for &deriv in buf.iter() {
+                    while let Some(v) = cur
+                        && v < deriv
+                    {
+                        cur = iter.next();
+                    }
+                    let before = (cur == Some(deriv)).then_some(seen);
+                    touched.insert(deriv, (before, before));
+                }
+            });
+        }
         for (_, op) in ops {
             let (deriv, to) = match *op {
                 ReaderOp::Seen(deriv, seen) | ReaderOp::Insert(deriv, seen) => (deriv, Some(seen)),
@@ -1261,7 +1376,7 @@ impl Readers {
             && order.len() == 1
             && order[0].0 == group.seen()
             && order[0].1 >= 2
-            && (leaving.len() + joining.len()) * 8 <= group.len()
+            && leaving.len() + joining.len() <= 4
         {
             for &(_, deriv) in &leaving {
                 group.remove(deriv);
@@ -3341,6 +3456,84 @@ impl ReaderGraph {
             .map(|slot| slot.id)
     }
 
+    /// `ids` and every derivation that shares a primary output key with one of
+    /// them, transitively, in canonical order, walking slots directly without
+    /// cloning or hashing fact keys.
+    pub fn co_producers_of(
+        &self,
+        ids: impl IntoIterator<Item = DerivationId>,
+    ) -> Vec<DerivationId> {
+        let mut group = std::collections::BTreeSet::new();
+        let mut seen = FxHashSet::<DerivIdx>::default();
+        let mut pending = Vec::new();
+        for id in ids {
+            group.insert(id);
+            if let Some(slot) = self.deriv_slot(&id)
+                && seen.insert(slot)
+            {
+                pending.push(slot);
+            }
+        }
+        while let Some(deriv) = pending.pop() {
+            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                continue;
+            };
+            for key_slot in record.outputs() {
+                if !self.key(key_slot).is_primary() {
+                    continue;
+                }
+                for producer in self.table.producers(key_slot) {
+                    let prod_id = self.derivations[producer as usize].id;
+                    if prod_id.kind != DerivationKind::Source && seen.insert(producer) {
+                        group.insert(prod_id);
+                        pending.push(producer);
+                    }
+                }
+            }
+        }
+        group.into_iter().collect()
+    }
+
+    /// Keeps only the loops in `loops` none of whose members is downstream of
+    /// any output of `upstream` through derivations accepted by `follows`.
+    pub fn filter_loops_not_downstream_of_derivs(
+        &self,
+        upstream: impl IntoIterator<Item = DerivationId>,
+        loops: Vec<Vec<DerivationId>>,
+        follows: impl Fn(DerivationKind) -> bool,
+    ) -> Vec<Vec<DerivationId>> {
+        let mut marked = vec![false; self.derivations.len()];
+        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
+        let mut pending = Vec::new();
+        let mut visited = Vec::new();
+        for id in upstream {
+            let Some(deriv) = self.deriv_slot(&id) else {
+                continue;
+            };
+            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                continue;
+            };
+            for output in record.outputs() {
+                self.mark_readers(
+                    output,
+                    &mut seen_slots,
+                    &mut marked,
+                    &mut pending,
+                    &mut visited,
+                    &follows,
+                );
+            }
+        }
+        self.mark_downstream(&mut seen_slots, &mut marked, pending, &mut visited, &follows);
+        loops
+            .into_iter()
+            .filter(|lp| {
+                !lp.iter()
+                    .any(|member| self.deriv_slot(member).is_some_and(|d| marked[d as usize]))
+            })
+            .collect()
+    }
+
     /// The derivations of the kinds `follows` accepts that read one of `keys`,
     /// or read, through what such derivations write, what one of them writes.
     pub fn readers_downstream<'a>(
@@ -3583,7 +3776,7 @@ impl ReaderGraph {
             if order[root as usize].0 != UNVISITED {
                 continue;
             }
-            let mut visit = |local: u32,
+            let visit = |local: u32,
                              order: &mut [(u32, u32)],
                              next_index: &mut u32,
                              stack: &mut Vec<u32>,
@@ -4353,45 +4546,48 @@ impl KeyTable {
             }
             return;
         }
-        let chunks = self.keys.len().div_ceil(READER_CHUNK);
+        let num_pages = self.keys.pages().len();
+        let pages_per_bucket = num_pages
+            .div_ceil(rayon::current_num_threads() * 4)
+            .max(1);
+        let bucket_stride = pages_per_bucket * PAGE;
+        let buckets = num_pages.div_ceil(pages_per_bucket);
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
         let runs = ops
             .par_chunks(records_per_run)
             .map(|records| {
-                let mut counts = vec![0usize; chunks];
+                let mut counts = vec![0usize; buckets];
                 for &(slot, _) in records.iter().flatten() {
-                    counts[slot as usize / READER_CHUNK] += 1;
+                    counts[slot as usize / bucket_stride] += 1;
                 }
-                let mut by_chunk = counts
+                let mut by_bucket = counts
                     .into_iter()
                     .map(Vec::with_capacity)
                     .collect::<Vec<_>>();
                 for &(slot, op) in records.iter().flatten() {
-                    by_chunk[slot as usize / READER_CHUNK].push((slot, op));
+                    by_bucket[slot as usize / bucket_stride].push((slot, op));
                 }
-                by_chunk
+                by_bucket
             })
             .collect::<Vec<_>>();
         let reached = self
             .keys
             .pages_mut()
-            .iter_mut()
-            .flat_map(|page| page.chunks_mut(READER_CHUNK))
+            .chunks_mut(pages_per_bucket)
             .enumerate()
             .filter(|(index, _)| runs.iter().any(|run| !run[*index].is_empty()))
             .collect::<Vec<_>>();
-        reached.into_par_iter().for_each(|(index, chunk)| {
+        reached.into_par_iter().for_each(|(index, pages)| {
             let cap: usize = runs.iter().map(|run| run[index].len()).sum();
             let mut ops = Vec::with_capacity(cap);
             for run in &runs {
                 ops.extend_from_slice(&run[index]);
             }
             ops.sort_by_key(|(slot, _)| *slot);
-            let first = index * READER_CHUNK;
+            let first = index * bucket_stride;
             for same_slot in ops.chunk_by(|(left, _), (right, _)| left == right) {
-                chunk[same_slot[0].0 as usize - first]
-                    .readers
-                    .apply_all(same_slot);
+                let rel = same_slot[0].0 as usize - first;
+                pages[rel / PAGE][rel % PAGE].readers.apply_all(same_slot);
             }
         });
     }
