@@ -344,6 +344,18 @@ fn classify_arg_match(db: &DbIndex, param_type: &LuaType, expr_type: &LuaType) -
         ParamMatchResult::Type
     } else if is_exact_param_match(param_type, expr_type) {
         ParamMatchResult::Exact
+    } else if let (
+        LuaType::DocStringConst(param),
+        LuaType::StringConst(arg) | LuaType::DocStringConst(arg),
+    ) = (param_type, expr_type)
+    {
+        // The answer `check_simple_type_compact` gives these pairs without
+        // building a `TypeCheckContext`; the two arms must stay in sync.
+        if param == arg {
+            ParamMatchResult::Type
+        } else {
+            ParamMatchResult::Not
+        }
     } else if check_type_compact(db, param_type, expr_type).is_ok() {
         ParamMatchResult::Type
     } else if has_union_component_param_match(db, param_type, expr_type) {
