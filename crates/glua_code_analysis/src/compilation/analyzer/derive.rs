@@ -158,7 +158,7 @@ pub(crate) struct Recipes {
     /// file, so concurrent tasks on different files rarely share a lock.
     caches: Box<[std::sync::Mutex<FxHashMap<FileId, crate::LuaInferCache>>]>,
     /// Memos of applied results, committed and stored by [`Self::settle_caches`].
-    unsettled: std::sync::Mutex<Vec<(FileId, crate::LuaInferCache)>>,
+    unsettled: std::sync::Mutex<Vec<(FileId, Box<crate::LuaInferCache>)>>,
     /// Each file's dynamic-field write targets, read off its syntax when its
     /// first write site is evaluated.
     write_sites: std::sync::Mutex<FxHashMap<FileId, std::sync::Arc<dynamic_field::FileWriteSites>>>,
@@ -267,7 +267,7 @@ impl Recipes {
         self.unsettled
             .lock()
             .expect("unsettled memos")
-            .push((file_id, cache));
+            .push((file_id, Box::new(cache)));
     }
 
     /// Commits the transaction and parks every memo held
@@ -275,22 +275,30 @@ impl Recipes {
     /// Inside a superstep task it settles the memos of the task's files
     /// alone, in place.
     fn settle_caches(&self) {
-        let settle = |(file_id, mut cache): (FileId, crate::LuaInferCache)| {
+        let settle = |(file_id, mut cache): (FileId, Box<crate::LuaInferCache>)| {
             cache.commit_transaction();
             cache.park();
-            self.store_cache(file_id, cache);
+            self.store_cache(file_id, *cache);
         };
         let mut held = self.unsettled.lock().expect("unsettled memos");
+        if held.is_empty() {
+            return;
+        }
         if !super::parallel::task_running() {
             let unsettled = std::mem::take(&mut *held);
             drop(held);
             unsettled.into_par_iter().for_each(settle);
             return;
         }
-        let (own, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *held)
-            .into_iter()
-            .partition(|(file_id, _)| super::parallel::task_covers(*file_id));
-        *held = others;
+        let mut own = Vec::new();
+        let mut i = 0;
+        while i < held.len() {
+            if super::parallel::task_covers(held[i].0) {
+                own.push(held.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         drop(held);
         own.into_iter().for_each(settle);
     }

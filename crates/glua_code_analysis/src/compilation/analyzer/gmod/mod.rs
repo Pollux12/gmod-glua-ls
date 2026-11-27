@@ -997,25 +997,37 @@ pub(super) fn net_producing_function_names(
         pending_names.sort_unstable();
         pending_decls
             .sort_unstable_by_key(|decl_id| (decl_id.file_id.id, u32::from(decl_id.position)));
-        let mut sites: Vec<(FileId, Vec<LuaSyntaxId>)> = Vec::new();
+        // Group all sites for this BFS level by file so each file's syntax
+        // tree is resolved once per level instead of once per pending name.
+        let mut by_file: std::collections::BTreeMap<FileId, Vec<LuaSyntaxId>> =
+            std::collections::BTreeMap::new();
         for name in pending_names.drain(..) {
             let mut files = reference_index
                 .files_referencing_name(&name)
                 .into_iter()
                 .collect::<Vec<_>>();
             files.sort_unstable();
-            sites.extend(files.into_iter().map(|file_id| {
-                (
-                    file_id,
-                    reference_index.name_references_in_file(&name, file_id),
-                )
-            }));
+            for file_id in files {
+                by_file
+                    .entry(file_id)
+                    .or_default()
+                    .extend(reference_index.name_references_in_file(&name, file_id));
+            }
         }
-        sites.extend(
-            pending_decls
-                .drain(..)
-                .map(|decl_id| (decl_id.file_id, decl_read_sites(db, decl_id))),
-        );
+        for decl_id in pending_decls.drain(..) {
+            by_file
+                .entry(decl_id.file_id)
+                .or_default()
+                .extend(decl_read_sites(db, decl_id));
+        }
+        let sites: Vec<(FileId, Vec<LuaSyntaxId>)> = by_file
+            .into_iter()
+            .map(|(file_id, mut file_sites)| {
+                file_sites.sort_unstable();
+                file_sites.dedup();
+                (file_id, file_sites)
+            })
+            .collect();
         let expansions = super::parallel::map_items_recorded(&sites, |(file_id, sites)| {
             expand_sites(db, *file_id, sites)
         });
@@ -1049,19 +1061,40 @@ pub(super) fn net_producing_function_names(
 ///
 fn expand_sites(db: &DbIndex, file_id: FileId, sites: &[LuaSyntaxId]) -> NetNameExpansion {
     let mut expansion = NetNameExpansion::default();
+    let vfs = db.get_vfs();
+    let mut root: Option<LuaSyntaxNode> = None;
+    let mut last_top_range: Option<TextRange> = None;
     for syntax_id in sites {
+        let range = syntax_id.get_range();
         // The site's closure and the statement naming it lie within the
-        // top-level statement around the site.
-        let Some(root) = db
-            .get_vfs()
-            .syntax_tree_around(&file_id, syntax_id.get_range())
-            .map(|tree| tree.get_red_root())
-        else {
+        // top-level statement around the site. Reuse the recorded top-level
+        // statement and red root when consecutive sites share the same one.
+        if last_top_range.is_none_or(|top| !top.contains_range(range)) {
+            let Some(tree) = vfs.syntax_tree_around(&file_id, range) else {
+                continue;
+            };
+            if root.is_none() {
+                root = Some(tree.get_red_root());
+            }
+            last_top_range = None;
+        }
+        let Some(root_ref) = root.as_ref() else {
             continue;
         };
-        let Some(node) = syntax_id.to_node_from_root(&root) else {
+        let Some(node) = syntax_id.to_node_from_root(root_ref) else {
             continue;
         };
+        if last_top_range.is_none() {
+            last_top_range = node
+                .ancestors()
+                .find(|ancestor| {
+                    ancestor
+                        .parent()
+                        .and_then(|block| block.parent())
+                        .is_some_and(|chunk| chunk == *root_ref)
+                })
+                .map(|stmt| stmt.text_range());
+        }
         let Some((closure, name)) = node
             .ancestors()
             .filter_map(LuaClosureExpr::cast)
