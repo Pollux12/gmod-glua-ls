@@ -546,7 +546,9 @@ impl SmallSlots {
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Many(v) => std::mem::size_of::<Vec<u32>>() + v.capacity() * std::mem::size_of::<u32>(),
+            Self::Many(v) => {
+                std::mem::size_of::<Vec<u32>>() + v.capacity() * std::mem::size_of::<u32>()
+            }
             _ => 0,
         }
     }
@@ -1833,8 +1835,9 @@ impl KeyTable {
             .map(|filed| filed.slot)
     }
 
-    /// Unfiles the live `slot`, whose key is `key`.
-    fn unfile(&mut self, key: &FactKey, slot: KeyIdx) {
+    /// Unfiles the live `slot`, whose key is `key`, deferring positional list
+    /// pruning to [`Self::flush_removed_positional`].
+    fn unfile(&mut self, key: &FactKey, slot: KeyIdx, dirty_positional: &mut FxHashSet<FileId>) {
         let index_hash = FiledKey::index_hash(HashedKey::hash_fact(key) as u32);
         if let Ok(entry) = self
             .key_slots
@@ -1842,16 +1845,44 @@ impl KeyTable {
         {
             entry.remove();
         }
-        if let Some(positional) = &mut self.positional {
-            for file_id in positional_files(key) {
-                if let Some(slots) = positional.get_mut(&file_id) {
-                    if let Ok(at) = slots.binary_search(&slot) {
-                        slots.remove(at);
-                    }
-                    if slots.is_empty() {
-                        positional.remove(&file_id);
-                    }
-                }
+        if self.positional.is_some() {
+            dirty_positional.extend(positional_files(key));
+        }
+    }
+
+    /// Prunes every retired slot from the positional lists of `dirty` in one
+    /// linear pass per file.
+    fn flush_removed_positional(&mut self, dirty: FxHashSet<FileId>) {
+        if dirty.is_empty() {
+            return;
+        }
+        let Some(positional) = &mut self.positional else {
+            return;
+        };
+        for file_id in dirty {
+            let Some(slots) = positional.get_mut(&file_id) else {
+                continue;
+            };
+            slots.retain(|&slot| self.keys[slot as usize].key.is_some());
+            if slots.is_empty() {
+                positional.remove(&file_id);
+            }
+        }
+    }
+
+    /// Re-sorts and deduplicates the positional lists appended to by
+    /// [`Self::intern_defer_positional`].
+    fn flush_added_positional(&mut self, dirty: FxHashSet<FileId>) {
+        if dirty.is_empty() {
+            return;
+        }
+        let Some(positional) = &mut self.positional else {
+            return;
+        };
+        for file_id in dirty {
+            if let Some(slots) = positional.get_mut(&file_id) {
+                slots.sort_unstable();
+                slots.dedup();
             }
         }
     }
@@ -1908,12 +1939,33 @@ impl KeyTable {
     /// Interns `key`. A new slot counts as written at stamp `now`: older
     /// memos cannot have read the key it now names.
     fn intern(&mut self, key: HashedKey, now: u64) -> KeyIdx {
-        self.intern_created(key, now).0
+        self.intern_created_inner(key, now, None).0
+    }
+
+    /// Interns `key`, appending any positional entries unsorted and recording
+    /// their files in `dirty_positional` for [`Self::flush_added_positional`].
+    fn intern_defer_positional(
+        &mut self,
+        key: HashedKey,
+        now: u64,
+        dirty_positional: &mut FxHashSet<FileId>,
+    ) -> KeyIdx {
+        self.intern_created_inner(key, now, Some(dirty_positional))
+            .0
     }
 
     /// [`Self::intern`], and for a slot it created, the slot of the key's
     /// base.
     fn intern_created(&mut self, key: HashedKey, now: u64) -> (KeyIdx, Option<Option<KeyIdx>>) {
+        self.intern_created_inner(key, now, None)
+    }
+
+    fn intern_created_inner(
+        &mut self,
+        key: HashedKey,
+        now: u64,
+        mut dirty_positional: Option<&mut FxHashSet<FileId>>,
+    ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
         if let Some(slot) = self.find(&key) {
             return (slot, None);
@@ -1936,7 +1988,10 @@ impl KeyTable {
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
                 let slots = positional.entry(file_id).or_default();
-                if slots.last().copied() < Some(slot) {
+                if let Some(dirty) = dirty_positional.as_deref_mut() {
+                    slots.push(slot);
+                    dirty.insert(file_id);
+                } else if slots.last().copied() < Some(slot) {
                     slots.push(slot);
                 } else if let Err(at) = slots.binary_search(&slot) {
                     slots.insert(at, slot);
@@ -1964,7 +2019,9 @@ impl KeyTable {
             |filed| FiledKey::index_hash(filed.hash),
         );
         let base = base.map(|base| {
-            let base = self.intern(HashedKey::new(base), now);
+            let base = self
+                .intern_created_inner(HashedKey::new(base), now, dirty_positional)
+                .0;
             self.derived.entry(base).or_default().slots.push(slot);
             base
         });
@@ -2728,17 +2785,14 @@ impl ReaderGraph {
 
     /// Every key whose fingerprint is cached, with it.
     pub fn cached_fingerprints(&self) -> impl Iterator<Item = (&FactKey, Fingerprint)> {
-        self.table
-            .fp_cache
-            .iter_existing()
-            .filter_map(|(idx, fp)| {
-                (fp.generation.load(Ordering::Acquire) == self.generation).then(|| {
-                    Some((
-                        self.table.keys.get(idx)?.key.as_ref()?,
-                        fp.current.load(Ordering::Relaxed),
-                    ))
-                })?
-            })
+        self.table.fp_cache.iter_existing().filter_map(|(idx, fp)| {
+            (fp.generation.load(Ordering::Acquire) == self.generation).then(|| {
+                Some((
+                    self.table.keys.get(idx)?.key.as_ref()?,
+                    fp.current.load(Ordering::Relaxed),
+                ))
+            })?
+        })
     }
 
     /// Replaces `id`'s record with the reads and outputs of its latest
@@ -3080,13 +3134,25 @@ impl ReaderGraph {
             .map(|(slot, deriv)| (slot, ReaderOp::Remove(deriv)))
             .collect();
         self.table.apply_reader_ops(vec![ops]);
+        let mut freed_from = FxHashMap::default();
+        let mut dirty_positional = FxHashSet::default();
         let mut removed: Vec<_> = derivs
             .into_iter()
             .map(|deriv| {
                 let id = self.derivations[deriv as usize].id;
-                (id, self.detach(deriv, &mut still_read))
+                (
+                    id,
+                    self.detach(
+                        deriv,
+                        &mut still_read,
+                        &mut freed_from,
+                        &mut dirty_positional,
+                    ),
+                )
             })
             .collect();
+        self.table.drop_freed_derived(freed_from.into_keys());
+        self.table.flush_removed_positional(dirty_positional);
         removed.sort_by_key(|entry| entry.0);
         removed
     }
@@ -3278,7 +3344,8 @@ impl ReaderGraph {
                 .filter_map(|slot| {
                     let entry = &keys[*slot as usize];
                     let key = entry.key.as_ref().filter(|_| {
-                        !entry.readers.is_empty() || (marks[*slot as usize] & NO_PRODUCER) != NO_PRODUCER
+                        !entry.readers.is_empty()
+                            || (marks[*slot as usize] & NO_PRODUCER) != NO_PRODUCER
                     })?;
                     match edits.map_key(key) {
                         Some(moved) if moved == *key => None,
@@ -3332,10 +3399,16 @@ impl ReaderGraph {
             .collect::<Vec<_>>();
         let now = super::new_stamp();
         let targets = crate::profile::phase("rename reads: intern moved keys", || {
-            new_keys
+            let mut dirty_positional = FxHashSet::default();
+            let targets = new_keys
                 .into_iter()
-                .map(|key| self.intern_key(key, now))
-                .collect::<Vec<_>>()
+                .map(|key| {
+                    self.table
+                        .intern_defer_positional(key, now, &mut dirty_positional)
+                })
+                .collect::<Vec<_>>();
+            self.table.flush_added_positional(dirty_positional);
+            targets
         });
         let (edges, rewritten) = crate::profile::phase("rename reads: rewrite records", || {
             let mut moves = sources
@@ -3524,7 +3597,13 @@ impl ReaderGraph {
                 );
             }
         }
-        self.mark_downstream(&mut seen_slots, &mut marked, pending, &mut visited, &follows);
+        self.mark_downstream(
+            &mut seen_slots,
+            &mut marked,
+            pending,
+            &mut visited,
+            &follows,
+        );
         loops
             .into_iter()
             .filter(|lp| {
@@ -3555,7 +3634,13 @@ impl ReaderGraph {
                 &follows,
             );
         }
-        self.mark_downstream(&mut seen_slots, &mut marked, pending, &mut visited, &follows);
+        self.mark_downstream(
+            &mut seen_slots,
+            &mut marked,
+            pending,
+            &mut visited,
+            &follows,
+        );
         let mut out = FxHashSet::with_capacity_and_hasher(visited.len(), Default::default());
         for deriv in visited {
             out.insert(self.derivations[deriv as usize].id);
@@ -3777,10 +3862,10 @@ impl ReaderGraph {
                 continue;
             }
             let visit = |local: u32,
-                             order: &mut [(u32, u32)],
-                             next_index: &mut u32,
-                             stack: &mut Vec<u32>,
-                             on_stack: &mut [bool]| {
+                         order: &mut [(u32, u32)],
+                         next_index: &mut u32,
+                         stack: &mut Vec<u32>,
+                         on_stack: &mut [bool]| {
                 order[local as usize] = (*next_index, *next_index);
                 *next_index += 1;
                 stack.push(local);
@@ -4216,10 +4301,12 @@ impl ReaderGraph {
         still_read: &FxHashMap<KeyIdx, usize>,
     ) {
         let mut freed_from = FxHashMap::default();
+        let mut dirty_positional = FxHashSet::default();
         for slot in slots {
-            self.release_one(slot, still_read, &mut freed_from);
+            self.release_one(slot, still_read, &mut freed_from, &mut dirty_positional);
         }
         self.table.drop_freed_derived(freed_from.into_keys());
+        self.table.flush_removed_positional(dirty_positional);
     }
 
     /// [`Self::release_slots`] for one slot, counting in `freed_from` the
@@ -4229,6 +4316,7 @@ impl ReaderGraph {
         slot: KeyIdx,
         still_read: &FxHashMap<KeyIdx, usize>,
         freed_from: &mut FxHashMap<KeyIdx, usize>,
+        dirty_positional: &mut FxHashSet<FileId>,
     ) {
         if still_read.get(&slot).is_some_and(|readers| *readers > 0) {
             return;
@@ -4247,7 +4335,7 @@ impl ReaderGraph {
         self.table.held.remove(&slot);
         self.table.windows.remove(&slot);
         self.table.last_written = super::new_stamp();
-        self.table.unfile(&key, slot);
+        self.table.unfile(&key, slot, dirty_positional);
         self.table.retire(slot);
         let Some(base) = key
             .base()
@@ -4262,7 +4350,7 @@ impl ReaderGraph {
         let freed = freed_from.entry(base).or_default();
         *freed += 1;
         if *freed == derived_keys {
-            self.release_one(base, still_read, freed_from);
+            self.release_one(base, still_read, freed_from, dirty_positional);
         }
     }
 
@@ -4347,6 +4435,8 @@ impl ReaderGraph {
         &mut self,
         deriv: DerivIdx,
         still_read: &mut FxHashMap<KeyIdx, usize>,
+        freed_from: &mut FxHashMap<KeyIdx, usize>,
+        dirty_positional: &mut FxHashSet<FileId>,
     ) -> Box<[HashedKey]> {
         let id = self.derivations[deriv as usize].id;
         let record = self.derivations[deriv as usize]
@@ -4357,14 +4447,14 @@ impl ReaderGraph {
             if let Some(readers) = still_read.get_mut(&key) {
                 *readers -= 1;
             }
-            self.release_slots([key], still_read);
+            self.release_one(key, still_read, freed_from, dirty_positional);
         }
         let outputs = record
             .outputs()
             .map(|key| {
                 let fact = HashedKey::new(self.key(key).clone());
                 self.unproduce(key, deriv, id.file_id);
-                self.release_slots([key], still_read);
+                self.release_one(key, still_read, freed_from, dirty_positional);
                 fact
             })
             .collect();
@@ -4547,9 +4637,7 @@ impl KeyTable {
             return;
         }
         let num_pages = self.keys.pages().len();
-        let pages_per_bucket = num_pages
-            .div_ceil(rayon::current_num_threads() * 4)
-            .max(1);
+        let pages_per_bucket = num_pages.div_ceil(rayon::current_num_threads() * 4).max(1);
         let bucket_stride = pages_per_bucket * PAGE;
         let buckets = num_pages.div_ceil(pages_per_bucket);
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);

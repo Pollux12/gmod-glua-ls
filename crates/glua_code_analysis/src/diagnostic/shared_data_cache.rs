@@ -51,12 +51,24 @@ impl<T> Recorded<T> {
     }
 
     fn holds(&self, db: &DbIndex) -> bool {
-        derivation::detached(unit_id(), || {
-            self.reads
-                .iter()
-                .all(|(key, seen)| db.fact_fingerprint(key) == *seen)
-        })
-        .0
+        let mut cache = FxHashMap::default();
+        self.holds_cached(db, &mut cache)
+    }
+
+    fn holds_cached(&self, db: &DbIndex, cache: &mut FxHashMap<HashedKey, Fingerprint>) -> bool {
+        let mut check = || {
+            self.reads.iter().all(|(key, seen)| {
+                let current = *cache
+                    .entry(key.clone())
+                    .or_insert_with(|| db.fact_fingerprint(key));
+                current == *seen
+            })
+        };
+        if derivation::recording() {
+            derivation::detached(unit_id(), check).0
+        } else {
+            check()
+        }
     }
 }
 
@@ -353,8 +365,8 @@ fn refresh_realms(
         .map(|file_id| (*file_id, held.file_realms.remove(file_id)))
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(file_id, held)| match held {
-            Some(held) if held.holds(db) => (file_id, held, false),
+        .map_init(FxHashMap::default, |fp_cache, (file_id, held)| match held {
+            Some(held) if held.holds_cached(db, fp_cache) => (file_id, held, false),
             held => (
                 file_id,
                 compute_file_realms(db, file_id, held.as_ref()),
@@ -482,8 +494,8 @@ fn refresh_required_fields(
         .map(|type_id| (type_id.clone(), held.chains.remove(type_id)))
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(type_id, held)| match held {
-            Some(held) if held.holds(db) => (type_id, held, false),
+        .map_init(FxHashMap::default, |fp_cache, (type_id, held)| match held {
+            Some(held) if held.holds_cached(db, fp_cache) => (type_id, held, false),
             held => {
                 let Recorded { value, reads } = Recorded::compute(db, || {
                     type_id.collect_super_types_with_self(db, LuaType::Ref(type_id.clone()))
@@ -507,16 +519,20 @@ fn refresh_required_fields(
         })
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(owner_id, held)| match held {
-            Some(held) if held.holds(db) => (owner_id, held, false),
-            held => {
-                let Recorded { value, reads } =
-                    Recorded::compute(db, || own_field_requirements(db, &owner_id, &mut || false));
-                let held = held.and_then(|held| held.value);
-                let value = value.map(|own| keep_equal(held.as_ref(), own));
-                (owner_id, Recorded { value, reads }, true)
-            }
-        })
+        .map_init(
+            FxHashMap::default,
+            |fp_cache, (owner_id, held)| match held {
+                Some(held) if held.holds_cached(db, fp_cache) => (owner_id, held, false),
+                held => {
+                    let Recorded { value, reads } = Recorded::compute(db, || {
+                        own_field_requirements(db, &owner_id, &mut || false)
+                    });
+                    let held = held.and_then(|held| held.value);
+                    let value = value.map(|own| keep_equal(held.as_ref(), own));
+                    (owner_id, Recorded { value, reads }, true)
+                }
+            },
+        )
         .collect::<Vec<_>>();
     let mut rebuilt_own_fields = own_fields
         .iter()
