@@ -766,9 +766,17 @@ impl TaskCosts {
     }
 
     /// The estimated cost of each of `plans` at `rank`, a file with no task
-    /// there yet taken at the average; `None` before any task ran at `rank`.
+    /// there yet taken at the average; before any task ran at `rank`, group
+    /// count orders the heaviest files first.
     fn estimates(&self, rank: u8, plans: &[TaskPlan]) -> Option<Vec<f64>> {
-        let (sum, count) = self.by_rank.get(&rank)?;
+        let Some((sum, count)) = self.by_rank.get(&rank) else {
+            return Some(
+                plans
+                    .iter()
+                    .map(|plan| plan.groups.len().max(1) as f64)
+                    .collect(),
+            );
+        };
         let average = sum / *count as f64;
         Some(
             plans
@@ -5588,7 +5596,7 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// The queued entries one worker superstep takes at most, short of a file's:
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
-const SUPERSTEP_ENTRIES: usize = 8_192;
+const SUPERSTEP_ENTRIES: usize = 65_536;
 
 /// How often a worker superstep runs one derivation within a stage before the
 /// stage settles on the serial loop.

@@ -1345,6 +1345,7 @@ struct SourceTail {
     )>,
     role_mentions: Option<Arc<[smol_str::SmolStr]>>,
     syntax_derivations: Vec<derivation::DerivationId>,
+    static_table_fields: Vec<derive::SourceTableField>,
 }
 
 /// `file_id`'s source tail, once every file has declared. Reads only facts of
@@ -1356,12 +1357,14 @@ fn source_tail(db: &DbIndex, file_id: FileId) -> SourceTail {
         .expect("a live file has a syntax tree")
         .get_chunk_node();
     let (flow_tree, errors) = flow::bind_flow_tree_for_file(db, file_id, root.clone());
+    let (syntax_derivations, static_table_fields) = derive::syntax_derivations(file_id, &root);
     SourceTail {
         flow_tree,
         errors,
         summaries: function_summary::collect_function_summaries(db, file_id, &root),
         role_mentions: gmod::collect_role_mentions(db, file_id, &root),
-        syntax_derivations: derive::syntax_derivations(file_id, &root),
+        syntax_derivations,
+        static_table_fields,
     }
 }
 
@@ -1373,7 +1376,7 @@ fn document_source(
     file_id: FileId,
     evaluation: derivation::Evaluation,
     mut context: AnalyzeContext,
-    tail: SourceTail,
+    mut tail: SourceTail,
 ) -> (Vec<derivation::HashedKey>, Vec<derivation::DerivationId>) {
     let _recording = derivation::resume(evaluation);
     run_analysis::<doc::DocAnalysisPipeline>(db, &mut context);
@@ -1385,6 +1388,54 @@ fn document_source(
     doc::register_inferred_accessor_generators(db, file_id, &source_root);
     publish_callable_signatures(db, &context);
     resolve_early_member_owners(db, &mut context);
+    for entry in tail.static_table_fields {
+        let member_id = LuaMemberId::new(entry.syntax_id, file_id);
+        let (needs_derivation, already_bound) = derivation::untracked(|| {
+            let type_index = db.get_type_index();
+            let has_as = type_index
+                .get_type_cache(&InFiled::new(file_id, entry.expr_id).into())
+                .is_some()
+                || entry.inner_expr_id.is_some_and(|inner| {
+                    type_index
+                        .get_type_cache(&InFiled::new(file_id, inner).into())
+                        .is_some()
+                });
+            if has_as {
+                return (true, false);
+            }
+            let existing = type_index.get_type_cache(&member_id.into());
+            let already_same_signature = matches!(
+                (&entry.ty, existing),
+                (LuaType::Signature(a), Some(LuaTypeCache::InferType(LuaType::Signature(b))))
+                    if a == b
+            );
+            if already_same_signature {
+                return (false, true);
+            }
+            if existing.is_some() {
+                return (true, false);
+            }
+            let table_has_class_owner = match &entry.ty {
+                LuaType::TableConst(range) => db
+                    .get_member_index()
+                    .canonical_owner(LuaMemberOwner::Element(range.clone()))
+                    .get_type_id()
+                    .is_some(),
+                _ => false,
+            };
+            (table_has_class_owner, false)
+        });
+        if needs_derivation {
+            tail.syntax_derivations.push(derivation::DerivationId::new(
+                derivation::DerivationKind::TableField,
+                file_id,
+                entry.syntax_id,
+            ));
+        } else if !already_bound {
+            db.get_type_index_mut()
+                .force_bind_type(member_id.into(), LuaTypeCache::InferType(entry.ty));
+        }
+    }
     local_inference::prepare_inferred_positive_guards(db, &context);
     db.get_flow_index_mut()
         .add_flow_tree(file_id, tail.flow_tree);
