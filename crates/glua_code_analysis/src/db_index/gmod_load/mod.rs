@@ -501,6 +501,83 @@ impl GmodLoadIndex {
         roots
     }
 
+    /// Computes a deterministic GMod execution-order rank per file without
+    /// recording derivation reads. Stdlib and library files come first,
+    /// followed by a pre-order DFS from engine roots along `include()` edges.
+    pub fn canonical_file_order(&self, std_and_lib_files: &[FileId]) -> HashMap<FileId, u64> {
+        let mut order: HashMap<FileId, u64> = HashMap::with_capacity_and_hasher(
+            self.file_infos.len() + std_and_lib_files.len(),
+            Default::default(),
+        );
+        let mut next_rank = 0u64;
+        for &file_id in std_and_lib_files {
+            if order.entry(file_id).or_insert(next_rank) == &mut next_rank {
+                next_rank += 1;
+            }
+        }
+
+        let mut roots = Vec::new();
+        for state in [
+            GmodStateMask::SERVER,
+            GmodStateMask::CLIENT,
+            GmodStateMask::MENU,
+        ] {
+            for (file_id, info) in self.file_infos.iter() {
+                for root in &info.roots {
+                    if !root.states.intersects(state) {
+                        continue;
+                    }
+                    let Some(phase) = root.kind.load_order_phase(state, &root.path_sort_key) else {
+                        continue;
+                    };
+                    roots.push((
+                        *file_id,
+                        root.kind,
+                        GmodLoadOrderKey {
+                            phase,
+                            path_sort_key: root.path_sort_key.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        roots.sort_by(
+            |(left_file_id, left_kind, left_key), (right_file_id, right_kind, right_key)| {
+                left_key
+                    .cmp(right_key)
+                    .then_with(|| {
+                        left_kind
+                            .load_order_tie_breaker()
+                            .cmp(&right_kind.load_order_tie_breaker())
+                    })
+                    .then_with(|| left_file_id.cmp(right_file_id))
+            },
+        );
+
+        let mut stack = Vec::new();
+        for (root_file, _, _) in roots {
+            if order.contains_key(&root_file) {
+                continue;
+            }
+            stack.push(root_file);
+            while let Some(file_id) = stack.pop() {
+                if order.contains_key(&file_id) {
+                    continue;
+                }
+                order.insert(file_id, next_rank);
+                next_rank += 1;
+                if let Some(targets) = self.edge_targets_by_source.get(&file_id) {
+                    for &target in targets.iter().rev() {
+                        if !order.contains_key(&target) {
+                            stack.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        order
+    }
+
     pub fn set_all_file_infos(
         &mut self,
         file_infos: HashMap<FileId, GmodFileLoadInfo>,

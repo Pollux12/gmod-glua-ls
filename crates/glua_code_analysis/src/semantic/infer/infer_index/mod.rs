@@ -74,6 +74,14 @@ struct TableMemberLookupGuard {
     tables: FxHashSet<InFiled<TextRange>>,
     instance: Option<Arc<LuaInstanceType>>,
     inherited: bool,
+    /// Per-union memo of `infer_inherited_member` results by supertype id,
+    /// active while walking a large union of sibling subclasses (e.g. PAC3
+    /// part types sharing `pac_part_base`).
+    inherited_cache: Option<rustc_hash::FxHashMap<LuaTypeDeclId, InferResult>>,
+    /// Set if an inheritance cycle (`RecursiveInfer`) was hit during the
+    /// current `infer_inherited_member` call so cycle-dependent results are
+    /// never cached across sibling arms.
+    saw_cycle: bool,
 }
 
 impl TableMemberLookupGuard {
@@ -2660,9 +2668,10 @@ fn infer_custom_type_member(
 
                         return Ok(dynamic_field.typ);
                     }
-                    Err(InferFailReason::FieldNotFound)
-                    | Err(InferFailReason::None)
-                    | Err(InferFailReason::RecursiveInfer) => {}
+                    Err(InferFailReason::FieldNotFound) | Err(InferFailReason::None) => {}
+                    Err(InferFailReason::RecursiveInfer) => {
+                        table_member_lookup_guard.saw_cycle = true;
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -2718,9 +2727,10 @@ fn infer_custom_type_member(
                 Ok(member_type) => {
                     return Ok(member_type);
                 }
-                Err(InferFailReason::FieldNotFound)
-                | Err(InferFailReason::None)
-                | Err(InferFailReason::RecursiveInfer) => {}
+                Err(InferFailReason::FieldNotFound) | Err(InferFailReason::None) => {}
+                Err(InferFailReason::RecursiveInfer) => {
+                    table_member_lookup_guard.saw_cycle = true;
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -2739,7 +2749,27 @@ fn infer_inherited_member(
     infer_guard: &InferGuardRef,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
+    let cache_key = if table_member_lookup_guard.inherited_cache.is_some()
+        && table_member_lookup_guard.instance.is_none()
+        && table_member_lookup_guard.tables.is_empty()
+    {
+        match super_type {
+            LuaType::Ref(id) | LuaType::Def(id) => Some(id.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key
+        && let Some(cached) = table_member_lookup_guard
+            .inherited_cache
+            .as_ref()
+            .and_then(|map| map.get(key))
+    {
+        return cached.clone();
+    }
     let reached_from_subclass = std::mem::replace(&mut table_member_lookup_guard.inherited, true);
+    let prev_saw_cycle = std::mem::replace(&mut table_member_lookup_guard.saw_cycle, false);
     let result = infer_member_by_member_key_with_table_guard(
         db,
         cache,
@@ -2748,7 +2778,16 @@ fn infer_inherited_member(
         &infer_guard.fork(),
         table_member_lookup_guard,
     );
+    let hit_cycle = table_member_lookup_guard.saw_cycle
+        || matches!(result, Err(InferFailReason::RecursiveInfer));
+    table_member_lookup_guard.saw_cycle = prev_saw_cycle || hit_cycle;
     table_member_lookup_guard.inherited = reached_from_subclass;
+    if !hit_cycle
+        && let Some(key) = cache_key
+        && let Some(map) = table_member_lookup_guard.inherited_cache.as_mut()
+    {
+        map.insert(key, result.clone());
+    }
     result
 }
 
@@ -3046,6 +3085,13 @@ fn infer_union_member(
     infer_guard: &InferGuardRef,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
+    let installed_inherited_cache =
+        if union_type.len() >= 4 && table_member_lookup_guard.inherited_cache.is_none() {
+            table_member_lookup_guard.inherited_cache = Some(rustc_hash::FxHashMap::default());
+            true
+        } else {
+            false
+        };
     let mut member_types = Vec::new();
     let mut meet_string = false;
     let mut missing_arm = false;
@@ -3076,8 +3122,16 @@ fn infer_union_member(
             Ok(_) => {}
             Err(InferFailReason::FieldNotFound | InferFailReason::None) => missing_arm = true,
             Err(reason) if reason.is_need_resolve() => last_resolve_reason = Some(reason),
-            Err(reason) => return Err(reason),
+            Err(reason) => {
+                if installed_inherited_cache {
+                    table_member_lookup_guard.inherited_cache = None;
+                }
+                return Err(reason);
+            }
         }
+    }
+    if installed_inherited_cache {
+        table_member_lookup_guard.inherited_cache = None;
     }
 
     finish_union_member_inference(member_types, missing_arm, last_resolve_reason)

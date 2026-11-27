@@ -236,6 +236,7 @@ impl Parked {
 #[derive(Default)]
 struct Queue {
     schedule: Schedule,
+    canonical_order: Option<std::sync::Arc<FxHashMap<crate::FileId, u64>>>,
     order: BTreeSet<(u8, Reason, u64, DerivationId)>,
     reasons: FxHashMap<DerivationId, Reason>,
     files: FileCounts,
@@ -249,13 +250,46 @@ impl Queue {
         }
     }
 
+    fn new_with_order(
+        schedule: Schedule,
+        canonical_order: Option<std::sync::Arc<FxHashMap<crate::FileId, u64>>>,
+    ) -> Self {
+        Self {
+            schedule,
+            canonical_order,
+            ..Self::default()
+        }
+    }
+
+    fn file_key(&self, file_id: crate::FileId) -> u64 {
+        if self.schedule == Schedule::Canonical
+            && let Some(order) = &self.canonical_order
+        {
+            return order
+                .get(&file_id)
+                .copied()
+                .unwrap_or_else(|| (1u64 << 32) | u64::from(file_id.id));
+        }
+        self.schedule.file_key(file_id)
+    }
+
+    fn set_canonical_order(
+        &mut self,
+        canonical_order: Option<std::sync::Arc<FxHashMap<crate::FileId, u64>>>,
+    ) {
+        self.canonical_order = canonical_order;
+        if self.schedule != Schedule::Canonical || self.order.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.order);
+        self.order = old
+            .into_iter()
+            .map(|(rank, reason, _, id)| (rank, reason, self.file_key(id.file_id), id))
+            .collect();
+    }
+
     fn entry(&self, id: DerivationId, reason: Reason) -> (u8, Reason, u64, DerivationId) {
-        (
-            id.kind.rank(),
-            reason,
-            self.schedule.file_key(id.file_id),
-            id,
-        )
+        (id.kind.rank(), reason, self.file_key(id.file_id), id)
     }
 
     /// Queues `id`; a changed entry stays changed.
@@ -324,7 +358,7 @@ impl Queue {
 
     /// Whether `file_id` has any queued entry at `rank`.
     fn has_file_at(&self, rank: u8, file_id: crate::FileId) -> bool {
-        let file_key = self.schedule.file_key(file_id);
+        let file_key = self.file_key(file_id);
         [Reason::Changed, Reason::Read].into_iter().any(|reason| {
             self.order
                 .range((rank, reason, file_key, DerivationId::floor())..)
@@ -482,7 +516,7 @@ impl Queue {
 
     /// Takes out every entry of `file_id` at `rank`.
     fn take_file_at(&mut self, rank: u8, file_id: crate::FileId) -> Vec<(DerivationId, Reason)> {
-        let file_key = self.schedule.file_key(file_id);
+        let file_key = self.file_key(file_id);
         let mut taken = Vec::new();
         for reason in [Reason::Changed, Reason::Read] {
             let ids = self
@@ -734,6 +768,10 @@ pub(crate) struct Engine {
     /// and detached installs, and resets at round, stage, focus and loop
     /// boundaries.
     superstep_sweep: Option<(u8, Option<u64>)>,
+    /// GMod execution-order file ranks computed after `GmodLoad` settles, used
+    /// by `Schedule::Canonical` outside loop focus so included libraries and
+    /// cores evaluate before the plugins and entities that depend on them.
+    canonical_order: Option<std::sync::Arc<FxHashMap<crate::FileId, u64>>>,
 }
 
 /// The seconds a group of each file's superstep task took at each rank, by
@@ -861,6 +899,29 @@ impl Engine {
             unsettled_panics: cfg!(debug_assertions) || check_convergence(),
             ..Self::default()
         }
+    }
+
+    /// Refreshes the GMod load-order file ranking used by `Schedule::Canonical`
+    /// once `GmodLoad` has computed the workspace load graph.
+    fn refresh_canonical_order(&mut self, db: &DbIndex) {
+        debug_assert!(!derivation::recording());
+        let module_index = db.get_module_index();
+        let mut std_and_lib = db
+            .get_vfs()
+            .get_all_file_ids()
+            .into_iter()
+            .filter(|file_id| {
+                module_index
+                    .get_workspace_id(*file_id)
+                    .is_some_and(|ws| ws.is_std() || ws.is_library())
+            })
+            .collect::<Vec<_>>();
+        std_and_lib.sort_unstable();
+        let order = db.get_gmod_load_index().canonical_file_order(&std_and_lib);
+        let order = (!order.is_empty()).then(|| std::sync::Arc::new(order));
+        self.canonical_order = order.clone();
+        self.worklist.set_canonical_order(order.clone());
+        self.next_round.set_canonical_order(order);
     }
 
     /// Stops a yielding slice between two evaluations while `interrupt` is set.
@@ -1054,7 +1115,7 @@ impl Engine {
             && self.superstep_sweep.is_some_and(|(rank, cut)| {
                 id.kind.rank() < rank
                     || (id.kind.rank() == rank
-                        && cut.is_none_or(|cut| self.worklist.schedule.file_key(id.file_id) < cut))
+                        && cut.is_none_or(|cut| self.worklist.file_key(id.file_id) < cut))
             })
         {
             self.next_round.insert(id, reason);
@@ -1709,7 +1770,9 @@ impl Engine {
                     break;
                 }
                 let schedule = self.next_round.schedule;
-                self.worklist = std::mem::replace(&mut self.next_round, Queue::new(schedule));
+                let order = self.next_round.canonical_order.clone();
+                self.worklist =
+                    std::mem::replace(&mut self.next_round, Queue::new_with_order(schedule, order));
                 self.cursor = None;
                 self.superstep_sweep = None;
                 self.stats.rounds += 1;
@@ -1727,6 +1790,12 @@ impl Engine {
             };
             let _serial = crate::profile::PhaseGuard::new(name);
             self.step(db, recipe, id, reason);
+            if self.schedule == Schedule::Canonical
+                && self.loop_focus.is_empty()
+                && id.kind == DerivationKind::GmodLoad
+            {
+                self.refresh_canonical_order(db);
+            }
         }
         self.cursor = None;
         self.superstep_sweep = None;
@@ -3049,14 +3118,46 @@ impl Engine {
     /// more at quiescence, so what it holds never rests on how far that work
     /// had settled. Returns whether it cleared any.
     fn clear_parked_loops(&mut self, db: &mut DbIndex, released: &[DerivationId]) -> bool {
-        if released.is_empty()
-            || !released.iter().any(|reader| {
+        if released.is_empty() {
+            return false;
+        }
+        let parked_roots = released
+            .iter()
+            .copied()
+            .filter(|reader| {
                 reader.kind.closes_loops() && db.reader_graph().outputs_of(*reader).next().is_some()
             })
-        {
+            .collect::<Vec<_>>();
+        if parked_roots.is_empty() {
             return false;
         }
         let parked = released.iter().copied().collect::<FxHashSet<_>>();
+        // A loop cleared since the last check that cleared none settles at
+        // quiescence.
+        let pending = self
+            .pending_loops
+            .iter()
+            .flat_map(|lp| &lp.members)
+            .copied()
+            .collect::<FxHashSet<_>>();
+        // Fast pre-check: any qualifying loop containing a parked member is an
+        // SCC reachable from `parked_roots` itself. If searching from
+        // `parked_roots` finds no qualifying loop at all, the full workspace
+        // search from `self.settled_on` cannot find one containing a parked
+        // member either.
+        let has_candidate = !db
+            .reader_graph()
+            .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
+                lp.iter().any(|member| {
+                    !self.cleared.contains(member)
+                        && !self.cleared_parked.contains(member)
+                        && !pending.contains(member)
+                }) && self.loop_moved_from_outside(db, lp, &parked)
+            })
+            .is_empty();
+        if !has_candidate {
+            return false;
+        }
         // Statements that settled on a moved fact root loops too, so a loop
         // downstream of one of theirs waits for it.
         let roots = released
@@ -3073,14 +3174,6 @@ impl Engine {
         if roots.is_empty() {
             return false;
         }
-        // A loop cleared since the last check that cleared none settles at
-        // quiescence.
-        let pending = self
-            .pending_loops
-            .iter()
-            .flat_map(|lp| &lp.members)
-            .copied()
-            .collect::<FxHashSet<_>>();
         let loops = db.reader_graph().read_loops(
             with_co_producers(db, roots),
             DerivationKind::closes_loops,
@@ -3476,8 +3569,8 @@ impl Engine {
             db.reader_graph_mut()
                 .release_held(|key| unchanged.contains(key));
             debug_assert!(self.worklist.is_empty() && self.next_round.is_empty());
-            self.worklist = Queue::new(self.schedule);
-            self.next_round = Queue::new(self.schedule);
+            self.worklist = Queue::new_with_order(self.schedule, self.canonical_order.clone());
+            self.next_round = Queue::new_with_order(self.schedule, self.canonical_order.clone());
         }
         let mut queued = 0;
         let _warm = crate::profile::PhaseGuard::new("release: warm");
@@ -7407,7 +7500,9 @@ function holder.receiver:Use() end
         let runners = (0..12).map(|index| {
             (
                 format!("lua/autorun/sh_runner_{index}.lua"),
-                format!("function RunWith{index}(cb)\n    cb({{ ready = {ready} }})\nend\n"),
+                format!(
+                    "local v = {ready}\nfunction RunWith{index}(cb)\n    cb({{ ready = v }})\nend\n"
+                ),
             )
         });
         let callers = (0..12).map(|index| {
