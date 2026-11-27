@@ -136,13 +136,13 @@ pub fn get_tpl_ref_extend_type(
                 GenericTplId::Type(tpl_id) => {
                     if let LuaSemanticDeclId::LuaDecl(decl_id) = semantic_decl {
                         let decl = db.get_decl_index().get_decl(&decl_id)?;
-                        match decl.extra {
+                        match &decl.extra {
                             LuaDeclExtra::Param {
                                 owner_member_id, ..
                             } => {
-                                let owner_member_id = owner_member_id?;
+                                let owner_member_id = owner_member_id.as_deref()?;
                                 let parent_owner =
-                                    db.get_member_index().get_current_owner(&owner_member_id)?;
+                                    db.get_member_index().get_current_owner(owner_member_id)?;
                                 match parent_owner {
                                     LuaMemberOwner::Type(type_id) => {
                                         let generic_params =

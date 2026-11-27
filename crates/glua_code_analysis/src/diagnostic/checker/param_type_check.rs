@@ -657,10 +657,13 @@ fn correlated_overload_param_type_at_call(
         signature_id,
         owner_member_id,
         ..
-    } = decl.extra
+    } = &decl.extra
     else {
         return None;
     };
+    let param_idx = *param_idx;
+    let signature_id = *signature_id;
+    let owner_member_id = owner_member_id.as_deref().copied();
     let signature = db.get_signature_index().get(&signature_id)?;
     if param_idx >= signature.params.len() {
         return None;

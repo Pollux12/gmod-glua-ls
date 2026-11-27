@@ -128,7 +128,7 @@ pub fn analyze_closure_expr(analyzer: &mut DeclAnalyzer, expr: LuaClosureExpr) -
             LuaDeclExtra::Param {
                 idx,
                 signature_id,
-                owner_member_id: member_id,
+                owner_member_id: member_id.map(Box::new),
             },
             None,
         );
