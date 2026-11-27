@@ -634,11 +634,11 @@ impl HelperRegistryBuilder {
         let Some(block) = closure.get_block() else {
             return;
         };
-        // Annotation libraries contain thousands of empty function stubs.
-        // They can carry net metadata, but they cannot be wrapper bodies.
-        // Checking for a first statement is constant-time and avoids walking
-        // every empty stub's red subtree during the signature scan.
-        if block.get_stats().next().is_none() {
+        // Annotation libraries contain thousands of empty function stubs, and
+        // pure getters/constructors contain no calls at all. Neither can be a
+        // wrapper body or net helper.
+        if block.get_stats().next().is_none() || block.descendants::<LuaCallExpr>().next().is_none()
+        {
             return;
         }
         let global_path = global_call_path_for_signature_closure(db, signature_id, &closure)
@@ -1268,6 +1268,10 @@ impl FileTreeScan {
         for name in self.duplicate_bare {
             self.bare.remove(&name);
         }
+        self.bare
+            .retain(|_, block| block.descendants::<LuaCallExpr>().next().is_some());
+        self.all_blocks
+            .retain(|block| block.descendants::<LuaCallExpr>().next().is_some());
         FileFunctionMap {
             bare: self.bare,
             all_blocks: self.all_blocks,
@@ -9137,7 +9141,7 @@ fn roles_from_signature(
         roles.add_call_arg_role(&role);
     }
 
-    for overload in &signature.overloads {
+    for overload in signature.overloads() {
         if overload.get_call_arg_roles().is_empty() {
             continue;
         }

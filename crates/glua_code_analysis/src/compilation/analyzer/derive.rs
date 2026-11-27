@@ -145,7 +145,22 @@ pub(super) fn syntax_derivations(
     let mut ids = Vec::new();
     let mut static_fields = Vec::new();
     let mut shaped_tables = FxHashMap::default();
+    // Active closure blocks `(block_end, net_helper_idx, saw_call)`. A closure
+    // whose block contains no `LuaCallExpr` descendant can never produce a net
+    // operation or call a net helper, so its `NetHelper` derivation is omitted.
+    let mut closure_stack: Vec<(rowan::TextSize, usize, bool)> = Vec::new();
+    let mut drop_net_helpers: Vec<usize> = Vec::new();
     for node in root.descendants::<LuaAst>() {
+        let node_start = node.syntax().text_range().start();
+        while let Some(&(block_end, idx, saw_call)) = closure_stack.last() {
+            if node_start < block_end {
+                break;
+            }
+            closure_stack.pop();
+            if !saw_call {
+                drop_net_helpers.push(idx);
+            }
+        }
         let kind = match &node {
             LuaAst::LuaLocalStat(_) => DerivationKind::LocalStat,
             LuaAst::LuaAssignStat(_) => DerivationKind::AssignStat,
@@ -171,6 +186,9 @@ pub(super) fn syntax_derivations(
         let syntax_id = LuaSyntaxId::from_node(node.syntax());
         ids.push(DerivationId::new(kind, file_id, syntax_id));
         if matches!(node, LuaAst::LuaCallExpr(_)) {
+            for entry in &mut closure_stack {
+                entry.2 = true;
+            }
             for kind in [
                 DerivationKind::CallTarget,
                 DerivationKind::CallSiteParam,
@@ -181,15 +199,16 @@ pub(super) fn syntax_derivations(
             }
         }
         if let LuaAst::LuaClosureExpr(closure) = &node
-            && closure
-                .get_block()
-                .is_some_and(|block| block.get_stats().next().is_some())
+            && let Some(block) = closure.get_block()
+            && block.get_stats().next().is_some()
         {
+            let idx = ids.len();
             ids.push(DerivationId::new(
                 DerivationKind::NetHelper,
                 file_id,
                 syntax_id,
             ));
+            closure_stack.push((block.syntax().text_range().end(), idx, false));
         }
         if matches!(
             kind,
@@ -205,6 +224,26 @@ pub(super) fn syntax_derivations(
                 syntax_id,
             ));
         }
+    }
+    for (_, idx, saw_call) in closure_stack {
+        if !saw_call {
+            drop_net_helpers.push(idx);
+        }
+    }
+    if !drop_net_helpers.is_empty() {
+        drop_net_helpers.sort_unstable();
+        let mut drop_iter = drop_net_helpers.into_iter().peekable();
+        let mut cur = 0usize;
+        ids.retain(|_| {
+            let keep = if drop_iter.peek() == Some(&cur) {
+                drop_iter.next();
+                false
+            } else {
+                true
+            };
+            cur += 1;
+            keep
+        });
     }
     (ids, static_fields)
 }
