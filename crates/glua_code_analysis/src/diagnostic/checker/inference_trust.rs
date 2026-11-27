@@ -424,7 +424,7 @@ fn local_flow_evidence_reaches(
         if !visited.insert(current) {
             continue;
         }
-        let Some(node) = flow_tree.get_flow_node(current) else {
+        let Some(ref node) = flow_tree.get_flow_node(current) else {
             continue;
         };
         match &node.kind {

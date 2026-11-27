@@ -442,54 +442,63 @@ impl AssignmentFlowInfo {
 
 #[derive(Debug, Clone)]
 pub struct FlowTree {
-    decl_bind_expr_ref: HashMap<LuaDeclId, LuaAstPtr<LuaExpr>>,
-    flow_nodes: Box<[FlowNode]>,
-    multiple_antecedents: Vec<Box<[FlowId]>>,
+    decl_bind_expr_ref: Box<[(LuaDeclId, LuaAstPtr<LuaExpr>)]>,
+    flow_nodes: Box<[super::flow_node::PackedFlowNode]>,
+    multiple_antecedents: Box<[Box<[FlowId]>]>,
     // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
-    bindings: HashMap<LuaSyntaxId, FlowId>,
+    bindings: Box<[(LuaSyntaxId, FlowId)]>,
     /// Per-BranchLabel metadata used to skip redundant merges.
-    branch_label_info: HashMap<FlowId, BranchLabelInfo>,
+    branch_label_info: Box<[(FlowId, BranchLabelInfo)]>,
     /// Branch labels reached only by one condition's outcomes, mapped to the
     /// node the condition is evaluated from.
-    condition_label_entries: HashMap<FlowId, FlowId>,
+    condition_label_entries: Box<[(FlowId, FlowId)]>,
     /// Sparse sorted `(FlowId, AssignmentFlowInfo)` entries (non-empty only).
     assignment_flow_info: Box<[(FlowId, AssignmentFlowInfo)]>,
     narrowing_capability: FileNarrowingCapability,
 }
 
-struct IndexedFlowNodes<'a>(&'a [FlowNode]);
+struct IndexedFlowNodes<'a>(&'a [super::flow_node::PackedFlowNode]);
 
 impl Hash for IndexedFlowNodes<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.len().hash(state);
-        for (index, node) in self.0.iter().enumerate() {
+        for (index, packed) in self.0.iter().enumerate() {
             FlowId(index as u32).hash(state);
-            node.hash(state);
+            packed.unpack().hash(state);
         }
     }
 }
 
 impl FlowTree {
     pub fn new(
-        mut decl_bind_expr_ref: HashMap<LuaDeclId, LuaAstPtr<LuaExpr>>,
+        decl_bind_expr_ref: HashMap<LuaDeclId, LuaAstPtr<LuaExpr>>,
         flow_nodes: Vec<FlowNode>,
         multiple_antecedents: Vec<Vec<FlowId>>,
         // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
-        mut bindings: HashMap<LuaSyntaxId, FlowId>,
-        mut branch_label_info: HashMap<FlowId, BranchLabelInfo>,
-        mut condition_label_entries: HashMap<FlowId, FlowId>,
+        bindings: HashMap<LuaSyntaxId, FlowId>,
+        branch_label_info: HashMap<FlowId, BranchLabelInfo>,
+        condition_label_entries: HashMap<FlowId, FlowId>,
         assignment_flow_info: Vec<AssignmentFlowInfo>,
         narrowing_capability: FileNarrowingCapability,
     ) -> Self {
-        decl_bind_expr_ref.shrink_to_fit();
-        bindings.shrink_to_fit();
-        branch_label_info.shrink_to_fit();
-        condition_label_entries.shrink_to_fit();
-        let mut multiple_antecedents = multiple_antecedents
+        let mut decl_bind_expr_ref = decl_bind_expr_ref.into_iter().collect::<Vec<_>>();
+        decl_bind_expr_ref.sort_unstable_by_key(|(id, _)| (id.file_id, id.position));
+        let mut bindings = bindings.into_iter().collect::<Vec<_>>();
+        bindings.sort_unstable_by_key(|(sid, _)| *sid);
+        let mut branch_label_info = branch_label_info.into_iter().collect::<Vec<_>>();
+        branch_label_info.sort_unstable_by_key(|(id, _)| id.0);
+        let mut condition_label_entries = condition_label_entries.into_iter().collect::<Vec<_>>();
+        condition_label_entries.sort_unstable_by_key(|(id, _)| id.0);
+        let multiple_antecedents = multiple_antecedents
             .into_iter()
             .map(Vec::into_boxed_slice)
-            .collect::<Vec<_>>();
-        multiple_antecedents.shrink_to_fit();
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let flow_nodes = flow_nodes
+            .into_iter()
+            .map(super::flow_node::PackedFlowNode::pack)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let assignment_flow_info = assignment_flow_info
             .into_iter()
             .enumerate()
@@ -497,12 +506,12 @@ impl FlowTree {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            decl_bind_expr_ref,
-            flow_nodes: flow_nodes.into_boxed_slice(),
+            decl_bind_expr_ref: decl_bind_expr_ref.into_boxed_slice(),
+            flow_nodes,
             multiple_antecedents,
-            bindings,
-            branch_label_info,
-            condition_label_entries,
+            bindings: bindings.into_boxed_slice(),
+            branch_label_info: branch_label_info.into_boxed_slice(),
+            condition_label_entries: condition_label_entries.into_boxed_slice(),
             assignment_flow_info,
             narrowing_capability,
         }
@@ -524,8 +533,8 @@ impl FlowTree {
                     .iter()
                     .map(|(syntax_id, flow_id)| (Local(syntax_id), flow_id)),
             ),
-            unordered_fingerprint(&self.branch_label_info),
-            unordered_fingerprint(&self.condition_label_entries),
+            unordered_fingerprint(self.branch_label_info.iter().map(|(k, v)| (k, v))),
+            unordered_fingerprint(self.condition_label_entries.iter().map(|(k, v)| (k, v))),
             &self.assignment_flow_info,
             &self.narrowing_capability,
         ))
@@ -541,11 +550,17 @@ impl FlowTree {
     }
 
     pub fn get_flow_id(&self, syntax_id: LuaSyntaxId) -> Option<FlowId> {
-        self.bindings.get(&syntax_id).cloned()
+        let idx = self
+            .bindings
+            .binary_search_by_key(&syntax_id, |(sid, _)| *sid)
+            .ok()?;
+        Some(self.bindings[idx].1)
     }
 
-    pub fn get_flow_node(&self, flow_id: FlowId) -> Option<&FlowNode> {
-        self.flow_nodes.get(flow_id.0 as usize)
+    pub fn get_flow_node(&self, flow_id: FlowId) -> Option<FlowNode> {
+        self.flow_nodes
+            .get(flow_id.0 as usize)
+            .map(|packed| packed.unpack())
     }
 
     pub fn get_multi_antecedents(&self, id: u32) -> Option<&[FlowId]> {
@@ -555,15 +570,28 @@ impl FlowTree {
     }
 
     pub fn get_decl_ref_expr(&self, decl_id: &LuaDeclId) -> Option<LuaAstPtr<LuaExpr>> {
-        self.decl_bind_expr_ref.get(decl_id).cloned()
+        let key = (decl_id.file_id, decl_id.position);
+        let idx = self
+            .decl_bind_expr_ref
+            .binary_search_by_key(&key, |(id, _)| (id.file_id, id.position))
+            .ok()?;
+        Some(self.decl_bind_expr_ref[idx].1.clone())
     }
 
     pub fn get_branch_label_info(&self, flow_id: FlowId) -> Option<&BranchLabelInfo> {
-        self.branch_label_info.get(&flow_id)
+        let idx = self
+            .branch_label_info
+            .binary_search_by_key(&flow_id.0, |(id, _)| id.0)
+            .ok()?;
+        Some(&self.branch_label_info[idx].1)
     }
 
     pub fn get_condition_label_entry(&self, flow_id: FlowId) -> Option<FlowId> {
-        self.condition_label_entries.get(&flow_id).copied()
+        let idx = self
+            .condition_label_entries
+            .binary_search_by_key(&flow_id.0, |(id, _)| id.0)
+            .ok()?;
+        Some(self.condition_label_entries[idx].1)
     }
 
     pub fn get_assignment_flow_info(&self, flow_id: FlowId) -> Option<&AssignmentFlowInfo> {
@@ -592,7 +620,7 @@ impl FlowTree {
             let Some(node) = self.get_flow_node(current) else {
                 return false;
             };
-            if let Some(settled) = settle(node) {
+            if let Some(settled) = settle(&node) {
                 if settled {
                     continue;
                 }

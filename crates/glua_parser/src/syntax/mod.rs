@@ -574,6 +574,13 @@ impl<T: LuaAstNode> LuaAstPtr<T> {
         }
     }
 
+    pub fn from_syntax_id(syntax_id: LuaSyntaxId) -> Self {
+        LuaAstPtr {
+            syntax_id,
+            _phantom: PhantomData,
+        }
+    }
+
     pub fn get_syntax_id(&self) -> LuaSyntaxId {
         self.syntax_id
     }

@@ -842,7 +842,7 @@ impl LuaReferenceIndex {
                 derivation::note_file_fact_read(derivation::FileFact::References, file_id);
                 reference
                     .iter_references_to_decl()
-                    .map(move |(range, decl_id)| (file_id, *range, *decl_id))
+                    .map(move |(range, decl_id)| (file_id, range, decl_id))
             })
     }
 
