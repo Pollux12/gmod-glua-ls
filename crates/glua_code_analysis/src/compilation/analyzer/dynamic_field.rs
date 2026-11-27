@@ -255,6 +255,8 @@ pub(crate) struct FileWriteSites {
     /// Every indexed target of an assignment or function statement, in the
     /// order a walk of the file meets them.
     targets: Vec<WriteTarget>,
+    /// Target indices grouped by prefix class, each bucket sorted in tree order.
+    by_prefix: Vec<Vec<usize>>,
     /// The setmetatable calls of each binding scope, in tree order.
     setmetatables: FxHashMap<LuaSyntaxId, Vec<LuaSyntaxId>>,
     /// The positions each local of the file is reassigned at, sorted.
@@ -275,6 +277,7 @@ impl FileWriteSites {
     pub(crate) fn new(root: &glua_parser::LuaChunk) -> Self {
         let mut classes = FxHashMap::<String, u32>::default();
         let mut targets = Vec::new();
+        let mut by_prefix: Vec<Vec<usize>> = Vec::new();
         for node in root.syntax().descendants_matching(defines_fields) {
             let statement = LuaSyntaxId::from_node(&node);
             for (var, index_expr) in indexed_targets(&node) {
@@ -284,8 +287,16 @@ impl FileWriteSites {
                     .and_then(prefix_class)
                     .map(|class| {
                         let next = classes.len() as u32;
-                        *classes.entry(class).or_insert(next)
+                        let id = *classes.entry(class).or_insert(next);
+                        if id as usize == by_prefix.len() {
+                            by_prefix.push(Vec::new());
+                        }
+                        id
                     });
+                let idx = targets.len();
+                if let Some(id) = prefix {
+                    by_prefix[id as usize].push(idx);
+                }
                 targets.push(WriteTarget {
                     statement,
                     var,
@@ -307,6 +318,7 @@ impl FileWriteSites {
         }
         Self {
             targets,
+            by_prefix,
             setmetatables,
             reassignments: std::sync::OnceLock::new(),
         }
@@ -417,6 +429,29 @@ fn reach_target(
 /// prefix names that reference, the target at `at` included, unless that type
 /// says nothing about the value, when this write's own prefix type is used. A
 /// prefix that names no variable is a reference of its own.
+/// The earliest byte offset in `file_id` that can possibly refer to `var_ref`,
+/// when `var_ref` is anchored to a local or parameter binding in `file_id`.
+fn local_binding_start(db: &DbIndex, file_id: crate::FileId, var_ref: &VarRefId) -> Option<TextSize> {
+    let decl_id = match var_ref {
+        VarRefId::VarRef(decl_id) => *decl_id,
+        VarRefId::SelfRef(self_ref) => return (self_ref.self_decl_id.file_id == file_id).then_some(self_ref.self_decl_id.position),
+        VarRefId::IndexRef(root, _) => match root {
+            crate::VarRefRootId::SelfRef(self_ref) => {
+                return (self_ref.self_decl_id.file_id == file_id)
+                    .then_some(self_ref.self_decl_id.position);
+            }
+            crate::VarRefRootId::Decl(decl_id) => *decl_id,
+            crate::VarRefRootId::Member(_) => return None,
+        },
+        VarRefId::GlobalName(_, _) => return None,
+    };
+    if decl_id.file_id != file_id {
+        return None;
+    }
+    let decl = db.get_decl_index().get_decl(&decl_id)?;
+    (decl.is_local() || decl.is_param()).then_some(decl_id.position)
+}
+
 fn shared_prefix_type(
     db: &DbIndex,
     cache: &mut crate::LuaInferCache,
@@ -428,13 +463,20 @@ fn shared_prefix_type(
     prefix_expr: &LuaExpr,
 ) -> Option<LuaType> {
     let file_id = cache.get_file_id();
-    if let (PrefixKey::Var(_), Some(at)) = (key, at)
+    if let (PrefixKey::Var(var_ref), Some(at)) = (key, at)
         && let Some(class) = sites.targets[at].prefix
     {
-        for earlier in sites.targets[..at]
-            .iter()
-            .filter(|target| target.prefix == Some(class))
-        {
+        let bucket = &sites.by_prefix[class as usize];
+        let start = if let Some(min_pos) = local_binding_start(db, file_id, var_ref) {
+            bucket.partition_point(|&idx| sites.targets[idx].statement.get_range().start() < min_pos)
+        } else {
+            0
+        };
+        for &idx in &bucket[start..] {
+            if idx >= at {
+                break;
+            }
+            let earlier = &sites.targets[idx];
             let Some(node) = earlier.statement.to_node_from_root(root.syntax()) else {
                 continue;
             };
@@ -444,6 +486,12 @@ fn shared_prefix_type(
             else {
                 continue;
             };
+            let Some(earlier_prefix) = index_expr.get_prefix_expr() else {
+                continue;
+            };
+            if PrefixKey::from_expr(db, cache, &earlier_prefix) != *key {
+                continue;
+            }
             let Some(reached) = reach_target(
                 db,
                 cache,
@@ -455,12 +503,10 @@ fn shared_prefix_type(
             ) else {
                 continue;
             };
-            if PrefixKey::from_expr(db, cache, &reached.prefix_expr) == *key {
-                return infer_expr(db, cache, reached.prefix_expr)
-                    .ok()
-                    .filter(crate::db_index::is_informative_type)
-                    .or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
-            }
+            return infer_expr(db, cache, reached.prefix_expr)
+                .ok()
+                .filter(crate::db_index::is_informative_type)
+                .or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
         }
     }
     infer_expr(db, cache, prefix_expr.clone()).ok()

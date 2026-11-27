@@ -13,7 +13,9 @@ pub(crate) use worker::{
     note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
-pub(super) use worker::{SavedRecording, WorkerContext, active, report_worker_replays, with_keys};
+pub(super) use worker::{
+    SavedRecording, TaskLogReuse, WorkerContext, active, report_worker_replays, with_keys,
+};
 
 #[must_use]
 pub(crate) struct ReleaseQuarantine {

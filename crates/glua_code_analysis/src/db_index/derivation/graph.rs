@@ -695,6 +695,10 @@ impl CompactGroup {
         self.header().count as usize
     }
 
+    fn last(&self) -> DerivIdx {
+        self.header().last
+    }
+
     fn iter(&self) -> DeltaVarintIter<'_> {
         DeltaVarintIter::new(self.data(), self.header().count)
     }
@@ -1154,7 +1158,28 @@ impl Readers {
                     return;
                 }
                 Self::Group(group) if group.seen() == target_seen => {
-                    if ops.len() * 8 <= group.len() {
+                    let last = group.last();
+                    let mut non_append = 0usize;
+                    for &(_, op) in ops {
+                        if let ReaderOp::Insert(deriv, _) = op
+                            && deriv <= last
+                        {
+                            non_append += 1;
+                        }
+                    }
+                    if non_append == 0 {
+                        with_reader_scratch(|buf| {
+                            buf.extend(ops.iter().map(|(_, op)| match *op {
+                                ReaderOp::Insert(deriv, _) => deriv,
+                                _ => unreachable!(),
+                            }));
+                            buf.sort_unstable();
+                            buf.dedup();
+                            for &deriv in buf.iter() {
+                                group.insert(deriv);
+                            }
+                        });
+                    } else if non_append <= 2 && ops.len() <= 8 {
                         for &(_, op) in ops {
                             if let ReaderOp::Insert(deriv, _) = op {
                                 group.insert(deriv);
@@ -3324,12 +3349,20 @@ impl ReaderGraph {
         follows: impl Fn(DerivationKind) -> bool,
     ) -> FxHashSet<DerivationId> {
         let mut marked = vec![false; self.derivations.len()];
+        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut pending = Vec::new();
         let mut visited = Vec::new();
         for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
-            self.mark_readers(slot, &mut marked, &mut pending, &mut visited, &follows);
+            self.mark_readers(
+                slot,
+                &mut seen_slots,
+                &mut marked,
+                &mut pending,
+                &mut visited,
+                &follows,
+            );
         }
-        self.mark_downstream(&mut marked, pending, &mut visited, &follows);
+        self.mark_downstream(&mut seen_slots, &mut marked, pending, &mut visited, &follows);
         let mut out = FxHashSet::with_capacity_and_hasher(visited.len(), Default::default());
         for deriv in visited {
             out.insert(self.derivations[deriv as usize].id);
@@ -3341,6 +3374,7 @@ impl ReaderGraph {
     /// the kinds `follows` accepts that reads what a marked one writes.
     fn mark_downstream(
         &self,
+        seen_slots: &mut [u64],
         marked: &mut [bool],
         mut pending: Vec<DerivIdx>,
         visited: &mut Vec<DerivIdx>,
@@ -3351,7 +3385,7 @@ impl ReaderGraph {
                 continue;
             };
             for output in record.outputs() {
-                self.mark_readers(output, marked, &mut pending, visited, follows);
+                self.mark_readers(output, seen_slots, marked, &mut pending, visited, follows);
             }
         }
     }
@@ -3361,6 +3395,7 @@ impl ReaderGraph {
     fn mark_readers(
         &self,
         slot: KeyIdx,
+        seen_slots: &mut [u64],
         marked: &mut [bool],
         pending: &mut Vec<DerivIdx>,
         visited: &mut Vec<DerivIdx>,
@@ -3371,8 +3406,14 @@ impl ReaderGraph {
             .derived
             .get(&slot)
             .map_or(&[][..], |derived| derived.slots.as_slice());
-        for slot in std::iter::once(&slot).chain(derived) {
-            for (_, readers) in self.table.keys[*slot as usize].readers.groups() {
+        for &slot in std::iter::once(&slot).chain(derived) {
+            let word = &mut seen_slots[slot as usize >> 6];
+            let mask = 1u64 << (slot & 63);
+            if *word & mask != 0 {
+                continue;
+            }
+            *word |= mask;
+            for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                 for reader in readers.iter() {
                     if !marked[reader as usize]
                         && follows(self.derivations[reader as usize].id.kind)
@@ -3414,75 +3455,109 @@ impl ReaderGraph {
         }
         // A loop through a root, and whatever lies between two such loops,
         // is downstream of a root: the search keeps to what is.
-        let mut local_of =
-            FxHashMap::<DerivIdx, u32>::with_capacity_and_hasher(roots.len(), Default::default());
+        const UNSEEN: u32 = u32::MAX;
+        let mut local_of = vec![UNSEEN; self.derivations.len()];
         let mut local_to_deriv = Vec::<DerivIdx>::with_capacity(roots.len());
         let mut root_locals = Vec::<u32>::with_capacity(roots.len());
-        let mut pending = Vec::<DerivIdx>::with_capacity(roots.len());
+        let mut pending = Vec::<(DerivIdx, u32)>::with_capacity(roots.len());
         for root in roots {
-            let local = *local_of.entry(root).or_insert_with(|| {
+            let slot = &mut local_of[root as usize];
+            let local = if *slot == UNSEEN {
                 let idx = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
+                *slot = idx;
                 local_to_deriv.push(root);
-                pending.push(root);
+                pending.push((root, idx));
                 idx
-            });
+            } else {
+                *slot
+            };
             root_locals.push(local);
         }
-        while let Some(deriv) = pending.pop() {
+        // Output slot -> local indices of derivations in `local_to_deriv` that
+        // produce it, built during the BFS so each slot's readers are scanned
+        // once and Tarjan never probes `local_of` or `table.find(base)`.
+        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
+        while let Some((deriv, deriv_local)) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
+                let first_time = match slot_producers.entry(output) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(deriv_local);
+                        false
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(SmallSlots::One([deriv_local]));
+                        true
+                    }
+                };
+                if !first_time {
+                    continue;
+                }
+                interesting[output as usize >> 6] |= 1u64 << (output & 63);
                 let derived = self
                     .table
                     .derived
                     .get(&output)
                     .map_or(&[][..], |derived| derived.slots.as_slice());
-                for slot in std::iter::once(&output).chain(derived) {
-                    for (_, readers) in self.table.keys[*slot as usize].readers.groups() {
+                for &d in derived {
+                    interesting[d as usize >> 6] |= 1u64 << (d & 63);
+                    derived_to_base.insert(d, output);
+                }
+                for &slot in std::iter::once(&output).chain(derived) {
+                    for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                         for reader in readers.iter() {
-                            if follows(self.derivations[reader as usize].id.kind)
-                                && !local_of.contains_key(&reader)
+                            if local_of[reader as usize] == UNSEEN
+                                && follows(self.derivations[reader as usize].id.kind)
                             {
                                 let idx = u32::try_from(local_to_deriv.len())
                                     .expect("fewer than 2^32 derivations");
-                                local_of.insert(reader, idx);
+                                local_of[reader as usize] = idx;
                                 local_to_deriv.push(reader);
-                                pending.push(reader);
+                                pending.push((reader, idx));
                             }
                         }
                     }
                 }
             }
         }
+        drop(local_of);
         let count = local_to_deriv.len();
         if count < 2 {
             return Vec::new();
         }
-        // Derived key slot -> its base slot, resolved once per search.
-        let mut base_slots = FxHashMap::<KeyIdx, Option<KeyIdx>>::default();
-        let mut producers_read_by = |deriv_local: u32| {
+        let producers_read_by = |deriv_local: u32| {
             let deriv = local_to_deriv[deriv_local as usize];
             let mut producers = Vec::new();
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 return producers;
             };
             for slot in record.reads() {
-                let key = self.table.key(slot);
-                let base = if key.has_base() {
-                    *base_slots.entry(slot).or_insert_with(|| {
-                        key.base()
-                            .and_then(|base| self.table.find(&HashedKey::new(base)))
-                    })
-                } else {
-                    None
-                };
-                for slot in std::iter::once(slot).chain(base) {
-                    producers.extend(self.table.producers(slot).filter_map(|producer| {
-                        (producer != deriv)
-                            .then(|| local_of.get(&producer).copied())
-                            .flatten()
-                    }));
+                if interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
+                    continue;
+                }
+                if let Some(prods) = slot_producers.get(&slot) {
+                    producers.extend(
+                        prods
+                            .as_slice()
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != deriv_local),
+                    );
+                }
+                if let Some(&base) = derived_to_base.get(&slot)
+                    && let Some(prods) = slot_producers.get(&base)
+                {
+                    producers.extend(
+                        prods
+                            .as_slice()
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != deriv_local),
+                    );
                 }
             }
             producers.sort_unstable();
@@ -3616,7 +3691,8 @@ impl ReaderGraph {
             .collect::<FxHashSet<_>>();
         // Each loop is one node, numbered by its position; each derivation
         // its moved outputs reach is another, numbered after them.
-        let mut node_of = FxHashMap::<DerivIdx, u32>::default();
+        const UNSEEN: u32 = u32::MAX;
+        let mut node_of = vec![UNSEEN; self.derivations.len()];
         let mut derivs_of = Vec::<Vec<DerivIdx>>::with_capacity(loops.len());
         for (lp, _) in loops {
             let node = u32::try_from(derivs_of.len()).expect("fewer than 2^32 loops");
@@ -3625,50 +3701,88 @@ impl ReaderGraph {
                 .filter_map(|id| self.deriv_slot(id))
                 .collect::<Vec<_>>();
             for member in &members {
-                node_of.insert(*member, node);
+                node_of[*member as usize] = node;
             }
             derivs_of.push(members);
         }
-        let mut pending = derivs_of.iter().flatten().copied().collect::<Vec<_>>();
-        while let Some(deriv) = pending.pop() {
+        let mut pending = derivs_of
+            .iter()
+            .enumerate()
+            .flat_map(|(node, members)| members.iter().map(move |&deriv| (deriv, node as u32)))
+            .collect::<Vec<_>>();
+        let mut seen_bfs_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
+        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
+        while let Some((deriv, node)) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
-            for output in record.outputs().filter(|slot| moved.contains(slot)) {
-                for slot in std::iter::once(&output).chain(self.table.derived_slots(output)) {
-                    for (_, reader) in self.table.keys[*slot as usize].readers.iter() {
-                        if node_of.contains_key(&reader)
-                            || !follows(self.derivations[reader as usize].id.kind)
-                        {
-                            continue;
+            for output in record.outputs() {
+                let first_produced = match slot_producers.entry(output) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(node);
+                        false
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(SmallSlots::One([node]));
+                        true
+                    }
+                };
+                if first_produced {
+                    interesting[output as usize >> 6] |= 1u64 << (output & 63);
+                    for &d in self.table.derived_slots(output) {
+                        interesting[d as usize >> 6] |= 1u64 << (d & 63);
+                        derived_to_base.insert(d, output);
+                    }
+                }
+                if !moved.contains(&output) {
+                    continue;
+                }
+                let word = &mut seen_bfs_slots[output as usize >> 6];
+                let mask = 1u64 << (output & 63);
+                if *word & mask != 0 {
+                    continue;
+                }
+                *word |= mask;
+                for &slot in std::iter::once(&output).chain(self.table.derived_slots(output)) {
+                    for (_, readers) in self.table.keys[slot as usize].readers.groups() {
+                        for reader in readers.iter() {
+                            if node_of[reader as usize] != UNSEEN
+                                || !follows(self.derivations[reader as usize].id.kind)
+                            {
+                                continue;
+                            }
+                            let next_node =
+                                u32::try_from(derivs_of.len()).expect("fewer than 2^32 nodes");
+                            node_of[reader as usize] = next_node;
+                            derivs_of.push(vec![reader]);
+                            pending.push((reader, next_node));
                         }
-                        let node = u32::try_from(derivs_of.len()).expect("fewer than 2^32 nodes");
-                        node_of.insert(reader, node);
-                        derivs_of.push(vec![reader]);
-                        pending.push(reader);
                     }
                 }
             }
         }
+        drop(node_of);
         let producers_read_by = |node: u32| {
             let mut producers = Vec::new();
             for deriv in &derivs_of[node as usize] {
                 let Some(record) = self.derivations[*deriv as usize].record.as_ref() else {
                     continue;
                 };
-                for slot in record.reads().filter(|slot| moved.contains(slot)) {
-                    let base = self
-                        .table
-                        .key(slot)
-                        .base()
-                        .and_then(|base| self.table.find(&HashedKey::new(base)));
-                    for slot in std::iter::once(slot).chain(base) {
-                        producers.extend(
-                            self.table
-                                .producers(slot)
-                                .filter_map(|producer| node_of.get(&producer).copied())
-                                .filter(|producer| *producer != node),
-                        );
+                for slot in record.reads() {
+                    if !moved.contains(&slot)
+                        || interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0
+                    {
+                        continue;
+                    }
+                    if let Some(prods) = slot_producers.get(&slot) {
+                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
+                    }
+                    if let Some(&base) = derived_to_base.get(&slot)
+                        && let Some(prods) = slot_producers.get(&base)
+                    {
+                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
                     }
                 }
             }

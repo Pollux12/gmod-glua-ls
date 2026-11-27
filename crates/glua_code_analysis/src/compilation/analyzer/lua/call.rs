@@ -318,7 +318,7 @@ fn name_expr_special_call_followup(
     analyzer: &mut LuaAnalyzer,
     name_expr: &LuaNameExpr,
 ) -> Option<()> {
-    match resolve_cached_name_expr_type(analyzer, name_expr) {
+    match resolve_cached_name_expr_type(analyzer, name_expr, true) {
         Ok(Some(typ)) if type_has_special_call_signature(&analyzer.db, &typ) => Some(()),
         Ok(Some(typ))
             if type_has_special_call_operator_signature(
@@ -885,6 +885,7 @@ fn call_expr_matches_direct_special_call(
 fn resolve_cached_name_expr_type(
     analyzer: &mut LuaAnalyzer,
     name_expr: &LuaNameExpr,
+    prefer_special: bool,
 ) -> Result<Option<LuaType>, InferFailReason> {
     if let Some(decl_id) = analyzer
         .db
@@ -915,16 +916,18 @@ fn resolve_cached_name_expr_type(
     for (_, candidate_decl_ids) in candidate_decl_tiers {
         let mut first_cached_type = None;
         let mut first_unresolved_decl = None;
+        let check_special = prefer_special && candidate_decl_ids.len() > 1;
         for decl_id in candidate_decl_ids {
             match resolve_cached_decl_type(analyzer, decl_id, name_expr.get_position()) {
                 Ok(Some(typ)) => {
-                    if type_has_special_call_signature(&analyzer.db, &typ)
-                        || type_has_special_call_operator_signature(
-                            &analyzer.db,
-                            analyzer.file_id,
-                            name_expr.get_position(),
-                            &typ,
-                        )
+                    if check_special
+                        && (type_has_special_call_signature(&analyzer.db, &typ)
+                            || type_has_special_call_operator_signature(
+                                &analyzer.db,
+                                analyzer.file_id,
+                                name_expr.get_position(),
+                                &typ,
+                            ))
                     {
                         return Ok(Some(typ));
                     }
@@ -1037,7 +1040,7 @@ fn resolve_cached_expr_type(
     expr: &LuaExpr,
 ) -> Result<Option<LuaType>, InferFailReason> {
     match expr {
-        LuaExpr::NameExpr(name_expr) => resolve_cached_name_expr_type(analyzer, name_expr),
+        LuaExpr::NameExpr(name_expr) => resolve_cached_name_expr_type(analyzer, name_expr, false),
         LuaExpr::IndexExpr(index_expr) => resolve_cached_index_expr_type(analyzer, index_expr),
         _ => Ok(None),
     }
@@ -1232,13 +1235,13 @@ fn collect_accessorfunc_annotated_call(
     let (func_name, receiver_is_first_arg) = match &prefix_expr {
         LuaExpr::IndexExpr(index_expr) => {
             let name = match index_expr.get_index_key()? {
-                LuaIndexKey::Name(name_token) => name_token.get_name_text().to_string(),
-                LuaIndexKey::String(string_token) => string_token.get_value().to_string(),
+                LuaIndexKey::Name(name_token) => SmolStr::new(name_token.get_name_text()),
+                LuaIndexKey::String(string_token) => SmolStr::new(string_token.get_value()),
                 _ => return None,
             };
             (name, false)
         }
-        LuaExpr::NameExpr(name_expr) => (name_expr.get_name_text()?.to_string(), true),
+        LuaExpr::NameExpr(name_expr) => (SmolStr::new(name_expr.get_name_text()?), true),
         _ => return None,
     };
 

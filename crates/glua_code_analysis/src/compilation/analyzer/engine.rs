@@ -2892,7 +2892,7 @@ impl Engine {
                     && (self.removed_outputs.contains_key(&moved.key) || {
                         let mut producers = graph.producers(&moved.key).peekable();
                         producers.peek().is_none()
-                            || producers.any(|producer| !lp.contains(&producer))
+                            || producers.any(|producer| lp.binary_search(&producer).is_err())
                     })
             })
     }
@@ -3049,7 +3049,11 @@ impl Engine {
     /// more at quiescence, so what it holds never rests on how far that work
     /// had settled. Returns whether it cleared any.
     fn clear_parked_loops(&mut self, db: &mut DbIndex, released: &[DerivationId]) -> bool {
-        if released.is_empty() {
+        if released.is_empty()
+            || !released.iter().any(|reader| {
+                reader.kind.closes_loops() && db.reader_graph().outputs_of(*reader).next().is_some()
+            })
+        {
             return false;
         }
         let parked = released.iter().copied().collect::<FxHashSet<_>>();
