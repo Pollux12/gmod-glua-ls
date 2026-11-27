@@ -85,6 +85,7 @@ pub(crate) fn analysis_stack_exhausted() -> bool {
 pub fn release_thread_caches() {
     glua_parser::clear_syntax_resolver_memo();
     db_index::clear_thread_caches();
+    rowan::clear_node_pool();
 }
 
 /// Drops thread-local analysis caches on every worker in the global Rayon

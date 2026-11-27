@@ -186,18 +186,110 @@ impl Drop for SyntaxToken {
     }
 }
 
+const MAX_POOLED_NODES: usize = 4096;
+
+const _: () = assert!(!mem::needs_drop::<Green>());
+
+struct NodePool {
+    head: Cell<*mut NodeData>,
+    len: Cell<usize>,
+}
+
+impl NodePool {
+    const fn new() -> Self {
+        Self {
+            head: Cell::new(ptr::null_mut()),
+            len: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    unsafe fn pop(&self) -> Option<*mut NodeData> {
+        let head = self.head.get();
+        if head.is_null() {
+            return None;
+        }
+        let next = (*head).next.get() as *mut NodeData;
+        self.head.set(next);
+        self.len.set(self.len.get() - 1);
+        Some(head)
+    }
+
+    #[inline]
+    unsafe fn push(&self, ptr: *mut NodeData) -> bool {
+        let len = self.len.get();
+        if len >= MAX_POOLED_NODES {
+            return false;
+        }
+        (*ptr).next.set(self.head.get());
+        self.head.set(ptr);
+        self.len.set(len + 1);
+        true
+    }
+
+    fn clear(&self) {
+        let mut cur = self.head.replace(ptr::null_mut());
+        self.len.set(0);
+        unsafe {
+            while !cur.is_null() {
+                let next = (*cur).next.get() as *mut NodeData;
+                drop(Box::from_raw(cur.cast::<mem::MaybeUninit<NodeData>>()));
+                cur = next;
+            }
+        }
+    }
+}
+
+impl Drop for NodePool {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+thread_local! {
+    static NODE_POOL: NodePool = const { NodePool::new() };
+}
+
+/// Releases any pooled transient cursor `NodeData` allocations held by the
+/// calling thread.
+pub fn clear_node_pool() {
+    let _ = NODE_POOL.try_with(NodePool::clear);
+}
+
+#[inline]
+unsafe fn alloc_node_data(res: NodeData) -> *mut NodeData {
+    let pooled = NODE_POOL.try_with(|pool| pool.pop()).ok().flatten();
+    match pooled {
+        Some(ptr) => {
+            ptr::write(ptr, res);
+            ptr
+        }
+        None => Box::into_raw(Box::new(res)),
+    }
+}
+
+#[inline]
+unsafe fn recycle_node_data(ptr: *mut NodeData) {
+    ptr::drop_in_place(&mut (*ptr)._c);
+    let pushed = NODE_POOL.try_with(|pool| pool.push(ptr)).unwrap_or(false);
+    if !pushed {
+        drop(Box::from_raw(ptr.cast::<mem::MaybeUninit<NodeData>>()));
+    }
+}
+
 #[inline(never)]
 unsafe fn free(mut data: ptr::NonNull<NodeData>) {
     loop {
-        debug_assert_eq!(data.as_ref().rc.get(), 0);
-        debug_assert!(data.as_ref().first.get().is_null());
-        let node = Box::from_raw(data.as_ptr());
-        match node.parent.take() {
+        let node_ref = data.as_ref();
+        debug_assert_eq!(node_ref.rc.get(), 0);
+        debug_assert!(node_ref.first.get().is_null());
+        match node_ref.parent.take() {
             Some(parent) => {
                 debug_assert!(parent.as_ref().rc.get() > 0);
-                if node.mutable {
-                    sll::unlink(&parent.as_ref().first, &*node)
+                if node_ref.mutable {
+                    sll::unlink(&parent.as_ref().first, node_ref)
                 }
+                recycle_node_data(data.as_ptr());
                 if parent.as_ref().dec_rc() {
                     data = parent;
                 } else {
@@ -205,7 +297,7 @@ unsafe fn free(mut data: ptr::NonNull<NodeData>) {
                 }
             }
             None => {
-                match &node.green {
+                match &node_ref.green {
                     Green::Node { ptr } => {
                         let _ = GreenNode::from_raw(ptr.get());
                     }
@@ -213,6 +305,7 @@ unsafe fn free(mut data: ptr::NonNull<NodeData>) {
                         let _ = GreenToken::from_raw(*ptr);
                     }
                 }
+                recycle_node_data(data.as_ptr());
                 break;
             }
         }
@@ -269,13 +362,13 @@ impl NodeData {
                         return ptr::NonNull::new_unchecked(res);
                     }
                     it => {
-                        let res = Box::into_raw(Box::new(res));
+                        let res = alloc_node_data(res);
                         it.add_to_sll(res);
                         return ptr::NonNull::new_unchecked(res);
                     }
                 }
             }
-            ptr::NonNull::new_unchecked(Box::into_raw(Box::new(res)))
+            ptr::NonNull::new_unchecked(alloc_node_data(res))
         }
     }
 
@@ -1703,3 +1796,58 @@ impl Iterator for PreorderWithTokens {
     }
 }
 // endregion
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::GreenNodeBuilder;
+
+    fn sample_green(children: usize) -> GreenNode {
+        let mut builder = GreenNodeBuilder::new();
+        builder.start_node(SyntaxKind(1));
+        for i in 0..children {
+            builder.start_node(SyntaxKind(2));
+            builder.token(SyntaxKind(3), if i % 2 == 0 { "a" } else { "bb" });
+            builder.finish_node();
+        }
+        builder.finish_node();
+        builder.finish()
+    }
+
+    #[test]
+    fn node_pool_reuses_slots_caps_size_and_clears() {
+        clear_node_pool();
+        let green = sample_green(8);
+        let root = SyntaxNode::new_root(green.clone());
+        let first_ptr = root.first_child().unwrap().ptr;
+        // Dropping the child pushes its NodeData onto NODE_POOL.
+        let second_ptr = root.first_child().unwrap().ptr;
+        assert_eq!(first_ptr, second_ptr);
+
+        // Mutable tree traversal and drop must also work cleanly with the pool.
+        let mut_root = SyntaxNode::new_root_mut(green.clone());
+        let mut_children: Vec<_> = mut_root.children().collect();
+        assert_eq!(mut_children.len(), 8);
+        drop(mut_children);
+        drop(mut_root);
+
+        // Overflow past MAX_POOLED_NODES exercises the eviction drop path.
+        let big = sample_green(MAX_POOLED_NODES + 64);
+        let big_root = SyntaxNode::new_root(big);
+        let held: Vec<_> = big_root.children().collect();
+        drop(held);
+        drop(big_root);
+        NODE_POOL.with(|pool| assert!(pool.len.get() <= MAX_POOLED_NODES));
+
+        clear_node_pool();
+        NODE_POOL.with(|pool| assert_eq!(pool.len.get(), 0));
+
+        // Thread exit runs Drop for NodePool without panicking.
+        std::thread::spawn(move || {
+            let root = SyntaxNode::new_root(green);
+            let _count = root.descendants().count();
+        })
+        .join()
+        .unwrap();
+    }
+}
