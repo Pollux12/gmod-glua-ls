@@ -235,14 +235,121 @@ fn prefix_holds_call_result(
     })
 }
 
+/// Whether `expr` can evaluate to a table/class owner for a field-setter helper.
+fn can_be_table_arg(expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::LiteralExpr(lit) => matches!(
+            lit.get_literal(),
+            Some(glua_parser::LuaLiteralToken::Dots(_))
+        ),
+        LuaExpr::ClosureExpr(_) => false,
+        LuaExpr::UnaryExpr(u) => !matches!(
+            u.get_op_token().map(|t| t.get_op()),
+            Some(glua_parser::UnaryOperator::OpNot | glua_parser::UnaryOperator::OpLen)
+        ),
+        LuaExpr::BinaryExpr(b) => !matches!(
+            b.get_op_token().map(|t| t.get_op()),
+            Some(
+                glua_parser::BinaryOperator::OpEq
+                    | glua_parser::BinaryOperator::OpNe
+                    | glua_parser::BinaryOperator::OpLt
+                    | glua_parser::BinaryOperator::OpLe
+                    | glua_parser::BinaryOperator::OpGt
+                    | glua_parser::BinaryOperator::OpGe
+                    | glua_parser::BinaryOperator::OpConcat
+            )
+        ),
+        LuaExpr::ParenExpr(p) => p.get_expr().is_none_or(|e| can_be_table_arg(&e)),
+        _ => true,
+    }
+}
+
+/// Whether `expr` can evaluate to a string constant key for a field-setter helper.
+fn can_be_key_arg(expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::LiteralExpr(lit) => matches!(
+            lit.get_literal(),
+            Some(glua_parser::LuaLiteralToken::String(_) | glua_parser::LuaLiteralToken::Dots(_))
+        ),
+        LuaExpr::ClosureExpr(_) | LuaExpr::TableExpr(_) => false,
+        LuaExpr::UnaryExpr(u) => !matches!(
+            u.get_op_token().map(|t| t.get_op()),
+            Some(
+                glua_parser::UnaryOperator::OpNot
+                    | glua_parser::UnaryOperator::OpLen
+                    | glua_parser::UnaryOperator::OpUnm
+                    | glua_parser::UnaryOperator::OpBNot
+            )
+        ),
+        LuaExpr::BinaryExpr(b) => !matches!(
+            b.get_op_token().map(|t| t.get_op()),
+            Some(
+                glua_parser::BinaryOperator::OpEq
+                    | glua_parser::BinaryOperator::OpNe
+                    | glua_parser::BinaryOperator::OpLt
+                    | glua_parser::BinaryOperator::OpLe
+                    | glua_parser::BinaryOperator::OpGt
+                    | glua_parser::BinaryOperator::OpGe
+                    | glua_parser::BinaryOperator::OpAdd
+                    | glua_parser::BinaryOperator::OpSub
+                    | glua_parser::BinaryOperator::OpMul
+                    | glua_parser::BinaryOperator::OpDiv
+                    | glua_parser::BinaryOperator::OpMod
+                    | glua_parser::BinaryOperator::OpPow
+                    | glua_parser::BinaryOperator::OpIDiv
+                    | glua_parser::BinaryOperator::OpBAnd
+                    | glua_parser::BinaryOperator::OpBOr
+                    | glua_parser::BinaryOperator::OpBXor
+                    | glua_parser::BinaryOperator::OpShl
+                    | glua_parser::BinaryOperator::OpShr
+            )
+        ),
+        LuaExpr::ParenExpr(p) => p.get_expr().is_none_or(|e| can_be_key_arg(&e)),
+        _ => true,
+    }
+}
+
 /// Whether a node is a write site of its own: a statement with an indexed
-/// target, or a call with two or more arguments, which can set fields
-/// through `setmetatable` or a setter helper.
+/// target, or a call with two or more arguments that can set fields through
+/// `setmetatable({...}, mt)` or a field-setter helper.
 pub(super) fn is_write_site(node: &LuaSyntaxNode) -> bool {
     if let Some(call) = LuaCallExpr::cast(node.clone()) {
-        return call
-            .get_args_list()
-            .is_some_and(|args| args.get_args().nth(1).is_some());
+        let Some(args_list) = call.get_args_list() else {
+            return false;
+        };
+        let mut args = args_list.get_args();
+        let Some(first) = args.next() else {
+            return false;
+        };
+        let Some(second) = args.next() else {
+            return false;
+        };
+        if call.is_setmetatable()
+            && matches!(first, LuaExpr::TableExpr(_))
+            && args.clone().next().is_none()
+        {
+            return true;
+        }
+        let mut table_count = 0usize;
+        let mut key_count = 0usize;
+        let mut same_count = 0usize;
+        for arg in [first, second].into_iter().chain(args) {
+            let t = can_be_table_arg(&arg);
+            let k = can_be_key_arg(&arg);
+            if t {
+                table_count += 1;
+            }
+            if k {
+                key_count += 1;
+            }
+            if t && k {
+                same_count += 1;
+            }
+            if table_count > 0 && key_count > 0 && (table_count + key_count - same_count) >= 2 {
+                return true;
+            }
+        }
+        return false;
     }
     defines_fields(node.kind()) && !indexed_targets(node).is_empty()
 }
@@ -431,10 +538,17 @@ fn reach_target(
 /// prefix that names no variable is a reference of its own.
 /// The earliest byte offset in `file_id` that can possibly refer to `var_ref`,
 /// when `var_ref` is anchored to a local or parameter binding in `file_id`.
-fn local_binding_start(db: &DbIndex, file_id: crate::FileId, var_ref: &VarRefId) -> Option<TextSize> {
+fn local_binding_start(
+    db: &DbIndex,
+    file_id: crate::FileId,
+    var_ref: &VarRefId,
+) -> Option<TextSize> {
     let decl_id = match var_ref {
         VarRefId::VarRef(decl_id) => *decl_id,
-        VarRefId::SelfRef(self_ref) => return (self_ref.self_decl_id.file_id == file_id).then_some(self_ref.self_decl_id.position),
+        VarRefId::SelfRef(self_ref) => {
+            return (self_ref.self_decl_id.file_id == file_id)
+                .then_some(self_ref.self_decl_id.position);
+        }
         VarRefId::IndexRef(root, _) => match root {
             crate::VarRefRootId::SelfRef(self_ref) => {
                 return (self_ref.self_decl_id.file_id == file_id)
@@ -468,7 +582,8 @@ fn shared_prefix_type(
     {
         let bucket = &sites.by_prefix[class as usize];
         let start = if let Some(min_pos) = local_binding_start(db, file_id, var_ref) {
-            bucket.partition_point(|&idx| sites.targets[idx].statement.get_range().start() < min_pos)
+            bucket
+                .partition_point(|&idx| sites.targets[idx].statement.get_range().start() < min_pos)
         } else {
             0
         };
