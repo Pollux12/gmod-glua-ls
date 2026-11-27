@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::paged::{PAGE, Paged};
+use super::paged::{PAGE, Paged, SparsePaged};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
@@ -559,11 +559,52 @@ impl CompactGroup {
         if deriv == h.last {
             return;
         }
-        let mut derivs = self.to_vec();
-        if let Err(at) = derivs.binary_search(&deriv) {
-            derivs.insert(at, deriv);
-            self.replace_sorted(&derivs);
+        let data = self.data();
+        let old_len = data.len();
+        let mut cursor = data;
+        let mut prev_val = 0u32;
+        let (pos, next_pos, cur_val) = loop {
+            let pos = old_len - cursor.len();
+            if cursor.is_empty() {
+                return;
+            }
+            let delta = decode_varint(&mut cursor);
+            let cur_val = prev_val + delta;
+            if cur_val == deriv {
+                return;
+            }
+            if cur_val > deriv {
+                let next_pos = old_len - cursor.len();
+                break (pos, next_pos, cur_val);
+            }
+            prev_val = cur_val;
+        };
+        let mut buf = [0u8; 10];
+        let mut tmp = [0u8; 5];
+        let n1 = encode_varint_buf(deriv - prev_val, &mut tmp);
+        buf[..n1].copy_from_slice(&tmp[..n1]);
+        let n2 = encode_varint_buf(cur_val - deriv, &mut tmp);
+        buf[n1..n1 + n2].copy_from_slice(&tmp[..n2]);
+        let new_w = n1 + n2;
+        let old_w = next_pos - pos;
+        debug_assert!(new_w >= old_w);
+        let grow = new_w - old_w;
+        let new_len = old_len + grow;
+        if grow > 0 {
+            self.ensure_cap(u32::try_from(new_len).expect("CompactGroup len fits in u32"));
         }
+        // SAFETY: `new_len <= cap` bytes follow `GroupHeader`; `ptr::copy` handles overlap.
+        unsafe {
+            let base = self.0.as_ptr().add(1) as *mut u8;
+            let tail_len = old_len - next_pos;
+            if grow > 0 && tail_len > 0 {
+                std::ptr::copy(base.add(next_pos), base.add(pos + new_w), tail_len);
+            }
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(pos), new_w);
+        }
+        let h = self.header_mut();
+        h.len = new_len as u32;
+        h.count += 1;
     }
 
     fn remove(&mut self, deriv: DerivIdx) -> bool {
@@ -571,35 +612,53 @@ impl CompactGroup {
         if h.count == 0 || deriv > h.last {
             return false;
         }
-        let mut derivs = self.to_vec();
-        if let Ok(at) = derivs.binary_search(&deriv) {
-            derivs.remove(at);
-            self.replace_sorted(&derivs);
-            true
-        } else {
-            false
+        let data = self.data();
+        let old_len = data.len();
+        let mut cursor = data;
+        let mut prev_val = 0u32;
+        let (pos, next_pos, delta) = loop {
+            let pos = old_len - cursor.len();
+            if cursor.is_empty() {
+                return false;
+            }
+            let delta = decode_varint(&mut cursor);
+            let cur_val = prev_val + delta;
+            if cur_val == deriv {
+                let next_pos = old_len - cursor.len();
+                break (pos, next_pos, delta);
+            }
+            if cur_val > deriv {
+                return false;
+            }
+            prev_val = cur_val;
+        };
+        if next_pos == old_len {
+            let h = self.header_mut();
+            h.len = pos as u32;
+            h.count -= 1;
+            h.last = prev_val;
+            return true;
         }
-    }
-
-    fn replace_sorted(&mut self, derivs: &[DerivIdx]) {
-        let mut bytes = Vec::with_capacity(derivs.len() * 2);
-        let count = encode_sorted(derivs.iter().copied(), &mut bytes);
-        let len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
-        self.ensure_cap(len);
-        // SAFETY: `len <= cap` bytes follow `GroupHeader`.
+        let next_delta = decode_varint(&mut cursor);
+        let after_pos = old_len - cursor.len();
+        let mut buf = [0u8; 5];
+        let new_w = encode_varint_buf(delta + next_delta, &mut buf);
+        let old_w = after_pos - pos;
+        debug_assert!(new_w <= old_w);
+        let shrink = old_w - new_w;
+        // SAFETY: `pos + new_w <= after_pos <= old_len <= cap`; `ptr::copy` handles overlap.
         unsafe {
-            if !bytes.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.0.as_ptr().add(1) as *mut u8,
-                    bytes.len(),
-                );
+            let base = self.0.as_ptr().add(1) as *mut u8;
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(pos), new_w);
+            let tail_len = old_len - after_pos;
+            if shrink > 0 && tail_len > 0 {
+                std::ptr::copy(base.add(after_pos), base.add(pos + new_w), tail_len);
             }
         }
         let h = self.header_mut();
-        h.last = derivs.last().copied().unwrap_or(0);
-        h.count = count;
-        h.len = len;
+        h.len = (old_len - shrink) as u32;
+        h.count -= 1;
+        true
     }
 
     fn shrink_to_fit(&mut self) {
@@ -762,11 +821,14 @@ impl Readers {
                 *self = Self::Groups(Box::new(vec![(*group, vec![*reader]), (seen, vec![deriv])]));
             }
             Self::Group(group) => {
-                group.remove(deriv);
                 let prev_seen = group.seen();
-                let derivs = group.to_vec();
-                *self = Self::Groups(Box::new(vec![(prev_seen, derivs), (seen, vec![deriv])]));
-                self.collapse();
+                let mut derivs = Vec::with_capacity(group.len());
+                derivs.extend(group.iter().filter(|&d| d != deriv));
+                if derivs.is_empty() {
+                    *self = Self::One(seen, deriv);
+                } else {
+                    *self = Self::Groups(Box::new(vec![(prev_seen, derivs), (seen, vec![deriv])]));
+                }
             }
         }
     }
@@ -925,6 +987,21 @@ impl Readers {
             joining.extend(after.map(|seen| (seen, deriv)));
         }
         if leaving.is_empty() && joining.is_empty() {
+            return;
+        }
+        if let Self::Group(group) = self
+            && order.len() == 1
+            && order[0].0 == group.seen()
+            && order[0].1 >= 2
+            && (leaving.len() + joining.len()) * 8 <= group.len()
+        {
+            for &(_, deriv) in &leaving {
+                group.remove(deriv);
+            }
+            for &(_, deriv) in &joining {
+                group.insert(deriv);
+            }
+            debug_assert_eq!(group.len(), order[0].1);
             return;
         }
         leaving.sort_unstable();
@@ -1152,8 +1229,9 @@ pub struct KeyTable {
     /// in its slot.
     key_slots: HashTable<FiledKey>,
     keys: Paged<KeySlot>,
-    /// Ephemeral log/write stamps for `keys`, freed once reanalysis settles.
-    stamps: Paged<SlotStamps>,
+    /// Ephemeral log/write stamps for `keys`, allocated lazily per page and
+    /// freed once reanalysis settles.
+    stamps: SparsePaged<SlotStamps>,
     /// Ephemeral cached fingerprints for `keys`, freed once diagnostics go idle.
     fp_cache: Paged<FpSlot>,
     fp_cache_enabled: bool,
@@ -1184,7 +1262,7 @@ impl Default for KeyTable {
         Self {
             key_slots: HashTable::new(),
             keys: Paged::default(),
-            stamps: Paged::default(),
+            stamps: SparsePaged::default(),
             fp_cache: Paged::default(),
             fp_cache_enabled: true,
             free_keys: Vec::new(),
@@ -1420,12 +1498,13 @@ impl KeyTable {
             }
         }
         entry.key = Some(key.key);
-        if !self.stamps.is_empty() || now != 0 {
-            self.stamps
-                .resize_with(self.keys.len(), SlotStamps::default);
-            let stamps = &mut self.stamps[slot as usize];
+        if now != 0 {
+            let stamps = self.stamps.slot_mut(slot as usize);
             stamps.stamp = 0;
             stamps.written = now;
+        } else if let Some(stamps) = self.stamps.get_mut(slot as usize) {
+            stamps.stamp = 0;
+            stamps.written = 0;
         }
         if self.fp_cache_enabled {
             self.fp_cache.resize_with(self.keys.len(), FpSlot::default);
@@ -1515,14 +1594,6 @@ impl KeyTable {
     }
 
     #[inline]
-    fn ensure_stamps(&mut self) {
-        if self.stamps.len() < self.keys.len() {
-            self.stamps
-                .resize_with(self.keys.len(), SlotStamps::default);
-        }
-    }
-
-    #[inline]
     fn ensure_fp_cache(&mut self) {
         self.fp_cache_enabled = true;
         if self.fp_cache.len() < self.keys.len() {
@@ -1535,10 +1606,9 @@ impl KeyTable {
     pub(super) fn mark_written(&mut self, key: &HashedKey, now: u64) {
         if let Some(slot) = self.find(key) {
             self.last_written = self.last_written.max(now);
-            self.ensure_stamps();
-            self.stamps[slot as usize].written = now;
+            self.stamps.slot_mut(slot as usize).written = now;
             for derived in self.derived.get(&slot).into_iter().flat_map(|d| &d.slots) {
-                self.stamps[*derived as usize].written = now;
+                self.stamps.slot_mut(*derived as usize).written = now;
             }
         }
     }
@@ -1551,15 +1621,14 @@ impl KeyTable {
         };
         let logged = self.stamp_of(slot) >= since;
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
-        self.stamps[slot as usize].written = now;
+        self.stamps.slot_mut(slot as usize).written = now;
         for derived in self.derived.get(&slot).into_iter().flat_map(|d| &d.slots) {
-            self.stamps[*derived as usize].written = now;
+            self.stamps.slot_mut(*derived as usize).written = now;
         }
         logged
     }
 
-    /// Marks each of `slots` written at stamp `now`, a chunk of slots at a
+    /// Marks each of `slots` written at stamp `now`, a page of slots at a
     /// time on worker threads.
     fn mark_slots_written(&mut self, slots: &mut [KeyIdx], now: u64) {
         use rayon::prelude::*;
@@ -1567,19 +1636,9 @@ impl KeyTable {
             return;
         }
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
         slots.par_sort_unstable();
-        let slots: &[KeyIdx] = slots;
-        par_reached_chunks_in(
-            &mut self.stamps,
-            slots,
-            |slot| *slot,
-            |first, chunk, range| {
-                for slot in &slots[range] {
-                    chunk[*slot as usize - first].written = now;
-                }
-            },
-        );
+        self.stamps
+            .par_update_sorted(slots, |slot| *slot as usize, |s| s.written = now);
     }
 
     /// Marks `key`, and every key read out of it, written at stamp `now` by an
@@ -1591,10 +1650,9 @@ impl KeyTable {
             return;
         };
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
         let derived = self.derived.get(&slot).into_iter().flat_map(|d| &d.slots);
         for slot in std::iter::once(&slot).chain(derived) {
-            let stamps = &mut self.stamps[*slot as usize];
+            let stamps = self.stamps.slot_mut(*slot as usize);
             self.windows.entry(*slot).or_insert(stamps.written);
             stamps.written = now;
             self.keys[*slot as usize].set_mark(WINDOWED, true);
@@ -1605,9 +1663,6 @@ impl KeyTable {
     /// of it, is written as it was before its window opened.
     pub(super) fn close_windows(&mut self, unchanged: impl Fn(&HashedKey) -> bool) {
         let windows = std::mem::take(&mut self.windows);
-        if !windows.is_empty() {
-            self.ensure_stamps();
-        }
         for (slot, before) in &windows {
             let entry = &mut self.keys[*slot as usize];
             entry.set_mark(WINDOWED, false);
@@ -1617,11 +1672,11 @@ impl KeyTable {
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
-            self.stamps[*slot as usize].written = *before;
+            self.stamps.slot_mut(*slot as usize).written = *before;
             let derived = self.derived.get(slot).into_iter().flat_map(|d| &d.slots);
             for derived in derived {
                 if let Some(before) = windows.get(derived) {
-                    self.stamps[*derived as usize].written = *before;
+                    self.stamps.slot_mut(*derived as usize).written = *before;
                 }
             }
         }
@@ -1635,10 +1690,9 @@ impl KeyTable {
             return;
         };
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
         let derived = self.derived.get(&slot).into_iter().flat_map(|d| &d.slots);
         for slot in std::iter::once(&slot).chain(derived) {
-            let stamps = &mut self.stamps[*slot as usize];
+            let stamps = self.stamps.slot_mut(*slot as usize);
             self.held.entry(*slot).or_insert(stamps.written);
             stamps.written = now;
             self.keys[*slot as usize].set_mark(HELD, true);
@@ -1649,9 +1703,6 @@ impl KeyTable {
     /// out of it, is written as it was before its window opened.
     pub(super) fn release_held(&mut self, unchanged: impl Fn(&HashedKey) -> bool) {
         let held = std::mem::take(&mut self.held);
-        if !held.is_empty() {
-            self.ensure_stamps();
-        }
         for (slot, before) in &held {
             let entry = &mut self.keys[*slot as usize];
             entry.set_mark(HELD, false);
@@ -1661,11 +1712,11 @@ impl KeyTable {
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
-            self.stamps[*slot as usize].written = *before;
+            self.stamps.slot_mut(*slot as usize).written = *before;
             let derived = self.derived.get(slot).into_iter().flat_map(|d| &d.slots);
             for derived in derived {
                 if let Some(before) = held.get(derived) {
-                    self.stamps[*derived as usize].written = *before;
+                    self.stamps.slot_mut(*derived as usize).written = *before;
                 }
             }
         }
@@ -1809,8 +1860,11 @@ impl KeyTable {
 
     /// Puts back the log stamp a nested evaluation overwrote.
     pub(super) fn restore_log_stamp(&mut self, slot: KeyIdx, stamp: u64) {
-        self.ensure_stamps();
-        self.stamps[slot as usize].stamp = stamp;
+        if stamp != 0 {
+            self.stamps.slot_mut(slot as usize).stamp = stamp;
+        } else if let Some(stamps) = self.stamps.get_mut(slot as usize) {
+            stamps.stamp = 0;
+        }
     }
 
     /// Whether a read of `slot` goes into a log whose innermost open frame
@@ -1825,8 +1879,7 @@ impl KeyTable {
         evaluation: u64,
     ) -> (Option<bool>, bool) {
         let is_query = self.keys[slot as usize].is_query();
-        self.ensure_stamps();
-        let stamps = &mut self.stamps[slot as usize];
+        let stamps = self.stamps.slot_mut(slot as usize);
         if stamps.stamp >= frame {
             return (None, is_query);
         }
@@ -1976,7 +2029,7 @@ impl ReaderGraph {
             });
         let key_map = hash_table_bytes(table.key_slots.capacity(), size_of::<FiledKey>());
         let key_slots = table.keys.capacity() * size_of::<KeySlot>()
-            + table.stamps.capacity() * size_of::<SlotStamps>()
+            + table.stamps.heap_bytes()
             + table.fp_cache.capacity() * size_of::<FpSlot>();
         let derivation_maps = hash_table_bytes(self.deriv_slots.capacity(), size_of::<DerivIdx>())
             + self.derivations.capacity() * size_of::<DerivSlot>();
@@ -3497,8 +3550,7 @@ impl ReaderGraph {
         entry.set_mark(HELD, false);
         entry.set_mark(WINDOWED, false);
         if !self.table.stamps.is_empty() {
-            self.table.ensure_stamps();
-            self.table.stamps[slot as usize].written = u64::MAX;
+            self.table.stamps.slot_mut(slot as usize).written = u64::MAX;
         }
         self.table.held.remove(&slot);
         self.table.windows.remove(&slot);
@@ -3804,39 +3856,6 @@ impl KeyTable {
             }
         });
     }
-}
-
-fn par_reached_chunks_in<S: Send, T>(
-    paged: &mut Paged<S>,
-    items: &[T],
-    slot_of: impl Fn(&T) -> KeyIdx,
-    apply: impl Fn(usize, &mut [S], std::ops::Range<usize>) + Sync,
-) {
-    use rayon::prelude::*;
-    let chunk_of = |item: &T| slot_of(item) as usize / READER_CHUNK;
-    let mut reached = Vec::new();
-    let mut start = 0;
-    while let Some(item) = items.get(start) {
-        let chunk = chunk_of(item);
-        let end = start + items[start..].partition_point(|item| chunk_of(item) == chunk);
-        reached.push((chunk, start..end));
-        start = end;
-    }
-    let mut reached = reached.into_iter().peekable();
-    let chunks = paged
-        .pages_mut()
-        .iter_mut()
-        .flat_map(|page| page.chunks_mut(READER_CHUNK))
-        .enumerate()
-        .filter_map(|(index, chunk)| {
-            reached
-                .next_if(|(reached, _)| *reached == index)
-                .map(|(_, range)| (index * READER_CHUNK, chunk, range))
-        })
-        .collect::<Vec<_>>();
-    chunks
-        .into_par_iter()
-        .for_each(|(first, chunk, range)| apply(first, chunk, range));
 }
 
 /// A task evaluation's record with the reads it keeps sorted and those it
@@ -4852,5 +4871,97 @@ mod tests {
 
         assert_eq!(filed_graph(&batched), filed_graph(&singly));
         assert!(batched.find_slot(&base).is_none());
+    }
+
+    #[test]
+    fn compact_group_in_place_insert_and_remove_across_varint_boundaries() {
+        use std::collections::BTreeSet;
+
+        // Exercise 1-, 2-, 3-, and 4-byte LEB128 boundaries (127/128, 16383/16384, 2^21)
+        // plus front (0), middle, duplicate, and back mutations.
+        let mut group = CompactGroup::from_sorted(42, &[10, 200]);
+        let mut expected: BTreeSet<DerivIdx> = [10, 200].into_iter().collect();
+
+        let assert_matches = |g: &CompactGroup, exp: &BTreeSet<DerivIdx>| {
+            let actual = g.to_vec();
+            let want: Vec<DerivIdx> = exp.iter().copied().collect();
+            assert_eq!(actual, want);
+            assert_eq!(g.len(), want.len());
+            assert_eq!(g.header().last, want.last().copied().unwrap_or(0));
+            for &v in &want {
+                assert!(g.contains(v));
+            }
+        };
+
+        let inserts = [
+            0, 10, 200, 5, 137, 138, 64, 128, 16_383, 16_384, 32_768, 1, 2, 2_100_000, 2_097_152,
+            16_383, 199, 201,
+        ];
+        for v in inserts {
+            group.insert(v);
+            expected.insert(v);
+            assert_matches(&group, &expected);
+        }
+
+        // Remove front, varint-boundary middle, missing, back, and drain to empty.
+        let removals = [
+            999_999, 0, 64, 137, 16_384, 2_100_000, 2_097_152, 10, 200, 32_768,
+        ];
+        for v in removals {
+            let removed = group.remove(v);
+            assert_eq!(removed, expected.remove(&v));
+            assert_matches(&group, &expected);
+        }
+
+        while let Some(v) = expected.pop_first() {
+            assert!(group.remove(v));
+            assert_matches(&group, &expected);
+        }
+        assert!(!group.remove(0));
+
+        // Re-populate from empty in reverse order to stress front-insert growth.
+        for v in (0..500u32).rev().map(|i| i * 131) {
+            group.insert(v);
+            expected.insert(v);
+        }
+        assert_matches(&group, &expected);
+        // Deterministic pseudo-random interleaved insert/remove stress.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..1_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = ((seed >> 32) as u32) % 40_000;
+            if (seed & 1) == 0 {
+                group.insert(v);
+                expected.insert(v);
+            } else {
+                assert_eq!(group.remove(v), expected.remove(&v));
+            }
+        }
+        assert_matches(&group, &expected);
+    }
+
+    #[test]
+    fn sparse_paged_stamps_only_materializes_touched_pages() {
+        let mut stamps = SparsePaged::<SlotStamps>::default();
+        assert!(stamps.is_empty());
+        assert!(stamps.get(5_000_000).is_none());
+
+        stamps.slot_mut(5_000_000).written = 99;
+        assert_eq!(stamps.get(5_000_000).map(|s| s.written), Some(99));
+        assert!(stamps.get(0).is_none());
+        // One 1024-slot page (~16 KiB) + outer page pointers (~80 KiB), nowhere near 80 MiB.
+        assert!(stamps.heap_bytes() < 256 * 1024);
+
+        let mut slots = vec![10, 5_000_001, 2_048, 12];
+        slots.sort_unstable();
+        stamps.par_update_sorted(&slots, |s| *s as usize, |st| st.written = 123);
+        for slot in slots {
+            assert_eq!(stamps.get(slot as usize).map(|s| s.written), Some(123));
+        }
+        assert!(stamps.get(1_024).is_none());
+
+        stamps.clear_and_free();
+        assert!(stamps.is_empty());
+        assert_eq!(stamps.heap_bytes(), 0);
     }
 }
