@@ -1693,6 +1693,7 @@ impl DerivationKind {
 
     pub fn rank(self) -> u8 {
         match self {
+            Self::GmodClassCallSites => Self::GmodLoadCallSites as u8,
             Self::LocalStat
             | Self::AssignStat
             | Self::ForRangeStat
