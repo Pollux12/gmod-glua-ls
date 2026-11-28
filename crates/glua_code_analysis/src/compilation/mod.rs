@@ -599,6 +599,11 @@ impl LuaCompilation {
         self.file_diagnostic_reads();
         self.install_detached();
         self.index_revision = next_index_revision();
+        // The removal is not one the re-analysis in progress tracks, so
+        // neither its saved deltas nor the delta it would file at its end may
+        // claim to cover the transition.
+        self.deltas.clear();
+        self.update_start_revision = None;
         self.db.remove_index(file_ids);
     }
 
@@ -678,17 +683,29 @@ impl LuaCompilation {
 
     /// Runs a VFS edit for a single existing file, advancing `index_revision`
     /// while chaining `delta` so downstream diagnostic caches keep their
-    /// incremental fast path across text staging + reindex.
+    /// incremental fast path across text staging + reindex. Installing the
+    /// work a re-analysis left detached writes the index for other files too,
+    /// so a staging that did that publishes no file-only delta: the
+    /// transition it spans is not the file's alone.
     pub(crate) fn stage_existing_file_edit<T>(
         &mut self,
         file_id: FileId,
         f: impl FnOnce(&mut crate::Vfs) -> T,
     ) -> T {
         self.file_diagnostic_reads();
+        let installed_detached = self
+            .reanalysis
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|reanalysis| reanalysis.has_detached());
         self.install_detached();
         let prev_revision = self.index_revision;
         self.index_revision = next_index_revision();
         let result = f(self.db.get_vfs_mut());
+        if installed_detached {
+            return result;
+        }
         const MAX_DELTA_STEPS: usize = 8;
         let chains = self
             .deltas
@@ -731,7 +748,11 @@ impl LuaCompilation {
         self.file_diagnostic_reads();
         self.install_detached();
         self.index_revision = next_index_revision();
+        // The write is not one the re-analysis in progress tracks, so neither
+        // its saved deltas nor the delta it would file at its end may claim
+        // to cover the transition.
         self.deltas.clear();
+        self.update_start_revision = None;
         &mut self.db
     }
 
@@ -768,6 +789,10 @@ impl LuaCompilation {
         if affects_index {
             self.index_revision = next_index_revision();
             self.deltas.clear();
+            // The config change is not one the re-analysis in progress
+            // tracks, so the delta it would file at its end may not claim to
+            // cover the transition either.
+            self.update_start_revision = None;
             self.scopes = analyzer::ScopesCache::default();
         }
         self.emmyrc = config.clone();
