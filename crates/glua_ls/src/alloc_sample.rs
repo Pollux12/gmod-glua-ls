@@ -253,10 +253,10 @@ pub fn dump(label: &str) {
     let reset_after = cumulative && RESET_ON_DUMP.load(Relaxed);
     let live_mb = LIVE.load(Relaxed) as f64 / 1_048_576.0;
     let peak_mb = PEAK.load(Relaxed) as f64 / 1_048_576.0;
-    let exact_bytes = BYTES.load(Relaxed).saturating_sub(BASE_BYTES.load(Relaxed));
-    let exact_allocs = ALLOCS
-        .load(Relaxed)
-        .saturating_sub(BASE_ALLOCS.load(Relaxed));
+    let total_allocs = ALLOCS.load(Relaxed);
+    let total_bytes = BYTES.load(Relaxed);
+    let exact_bytes = total_bytes.saturating_sub(BASE_BYTES.load(Relaxed));
+    let exact_allocs = total_allocs.saturating_sub(BASE_ALLOCS.load(Relaxed));
     let mut by_stack = HashMap::<[usize; FRAMES], u64>::new();
     if cumulative {
         let mut guard = CUMULATIVE
@@ -269,10 +269,6 @@ pub fn dump(label: &str) {
             if reset_after {
                 samples.clear();
             }
-        }
-        if reset_after {
-            BASE_ALLOCS.store(ALLOCS.load(Relaxed), Relaxed);
-            BASE_BYTES.store(BYTES.load(Relaxed), Relaxed);
         }
     } else if let Some(samples) = SAMPLES
         .lock()
@@ -315,7 +311,28 @@ pub fn dump(label: &str) {
     }
     let prefix = std::env::var("GLUALS_SAMPLE_OUT").unwrap_or_else(|_| "glua_ls_heap".to_string());
     let path = format!("{prefix}.{label}.folded");
-    let _ = std::fs::write(&path, out);
+    match std::fs::write(&path, &out) {
+        Ok(()) => {
+            if reset_after {
+                BASE_ALLOCS.store(total_allocs, Relaxed);
+                BASE_BYTES.store(total_bytes, Relaxed);
+            }
+        }
+        Err(err) => {
+            eprintln!("[ls-sample] failed to write {path}: {err}");
+            if reset_after {
+                let mut guard = CUMULATIVE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let samples = guard.get_or_insert_with(HashMap::new);
+                for (frames, &bytes) in &by_stack {
+                    *samples.entry(*frames).or_default() += bytes;
+                }
+            }
+            BUSY.with(|busy| busy.set(was_busy));
+            return;
+        }
+    }
     if cumulative {
         eprintln!(
             "[ls-sample] {label} (cumulative): exact_alloc={:.1} MiB ({exact_allocs} allocs) sampled={:.1} MiB ({} stacks) live={live_mb:.1} MiB peak={peak_mb:.1} MiB -> {path}",

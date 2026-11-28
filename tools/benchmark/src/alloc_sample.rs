@@ -199,6 +199,8 @@ pub fn freed(ptr: *mut u8) {
 pub fn dump(label: &str) {
     let was_busy = BUSY.with(|busy| busy.replace(true));
     let cumulative = CUMULATIVE_MODE.load(Relaxed);
+    let total_allocs = crate::alloc_stats::ALLOCS.load(Relaxed);
+    let total_bytes = crate::alloc_stats::BYTES.load(Relaxed);
     let mut by_stack = HashMap::<[usize; FRAMES], u64>::new();
     if cumulative {
         if let Some(samples) = CUMULATIVE
@@ -256,12 +258,8 @@ pub fn dump(label: &str) {
     );
     let _ = std::fs::write(&path, out);
     if cumulative {
-        let exact_bytes = crate::alloc_stats::BYTES
-            .load(Relaxed)
-            .saturating_sub(BASE_BYTES.load(Relaxed));
-        let exact_allocs = crate::alloc_stats::ALLOCS
-            .load(Relaxed)
-            .saturating_sub(BASE_ALLOCS.load(Relaxed));
+        let exact_bytes = total_bytes.saturating_sub(BASE_BYTES.load(Relaxed));
+        let exact_allocs = total_allocs.saturating_sub(BASE_ALLOCS.load(Relaxed));
         eprintln!(
             "[sample] {label} (cumulative): exact={:.1} MiB ({exact_allocs} allocs) sampled={:.1} MiB ({} stacks) -> {path}",
             exact_bytes as f64 / 1_048_576.0,
