@@ -3208,7 +3208,7 @@ impl ReaderGraph {
             self.derivations[deriv as usize].record.as_ref(),
             Some(&self.table),
         );
-        let (dropped, ops) = self.finish_kept(diffed, released);
+        let (dropped, ops) = self.finish_kept(diffed, released, None);
         for (slot, op) in ops {
             op.apply(&mut self.table.keys[slot as usize].readers);
         }
@@ -3231,6 +3231,7 @@ impl ReaderGraph {
         let distinct = records.iter().all(|record| ids.insert(record.id));
         drop(ids);
         let mut ops = Vec::with_capacity(records.len());
+        let mut unsorted_files = FxHashSet::default();
         if distinct {
             let known = crate::profile::phase("records: kept known", || {
                 records
@@ -3261,7 +3262,10 @@ impl ReaderGraph {
             });
             crate::profile::phase("records: kept finish", || {
                 for diffed in diffed {
-                    ops.push(self.finish_kept(diffed, released).1);
+                    ops.push(
+                        self.finish_kept(diffed, released, Some(&mut unsorted_files))
+                            .1,
+                    );
                 }
             });
         } else {
@@ -3272,8 +3276,17 @@ impl ReaderGraph {
                 let deriv = self.intern_derivation(record.id);
                 let prepared = self.prepare_kept(record, deriv, now);
                 let diffed = prepared.diff(self.derivations[deriv as usize].record.as_ref(), None);
-                ops.push(self.finish_kept(diffed, released).1);
+                ops.push(
+                    self.finish_kept(diffed, released, Some(&mut unsorted_files))
+                        .1,
+                );
             }
+        }
+        for file in unsorted_files {
+            self.by_file
+                .get_mut(&file)
+                .expect("a filed record")
+                .sort_unstable();
         }
         crate::profile::phase("records: apply reader ops", || {
             self.table.apply_reader_ops(ops)
@@ -3310,6 +3323,7 @@ impl ReaderGraph {
         &mut self,
         diffed: DiffedRecord,
         released: &mut Vec<KeyIdx>,
+        unsorted_files: Option<&mut FxHashSet<FileId>>,
     ) -> (Vec<HashedKey>, Vec<(KeyIdx, ReaderOp)>) {
         let DiffedRecord {
             id,
@@ -3346,6 +3360,9 @@ impl ReaderGraph {
             let derivs = self.by_file.entry(id.file_id).or_default();
             if derivs.last().copied() < Some(deriv) {
                 derivs.push(deriv);
+            } else if let Some(unsorted_files) = unsorted_files {
+                derivs.push(deriv);
+                unsorted_files.insert(id.file_id);
             } else if let Err(at) = derivs.binary_search(&deriv) {
                 derivs.insert(at, deriv);
             }
@@ -4927,8 +4944,6 @@ impl ReaderOp {
     }
 }
 
-/// The slots one worker updates at a time: coarse enough to keep per-thread
-/// bucketing overhead small while still spreading large supersteps over cores.
 const READER_CHUNK: usize = 1 << 13;
 
 const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
@@ -4938,7 +4953,8 @@ impl KeyTable {
     /// small batches sort and apply directly; large batches split runs of
     /// records by chunk with exact pre-sized buckets, then each chunk gathers
     /// its ops from the runs in order, sorts them by slot, a slot's keeping
-    /// record order, and applies them in parallel.
+    /// record order, and applies them in parallel, the pages its ops
+    /// concentrate on with their slots split into disjoint chunks.
     fn apply_reader_ops(&mut self, ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
         use rayon::prelude::*;
         let total_ops: usize = ops.iter().map(Vec::len).sum();
@@ -4993,13 +5009,54 @@ impl KeyTable {
             for run in &runs {
                 ops.extend_from_slice(&run[index]);
             }
-            ops.sort_by_key(|(slot, _)| *slot);
-            let first = index * bucket_stride;
-            for same_slot in ops.chunk_by(|(left, _), (right, _)| left == right) {
-                let rel = same_slot[0].0 as usize - first;
-                pages[rel / PAGE][rel % PAGE].readers.apply_all(same_slot);
+            if cap > READER_CHUNK {
+                ops.par_sort_by_key(|(slot, _)| *slot);
+            } else {
+                ops.sort_by_key(|(slot, _)| *slot);
             }
+            apply_bucket_ops(&ops, index * bucket_stride, pages);
         });
+    }
+}
+
+/// Splits a hot page across workers while keeping all operations for each
+/// slot on one worker, in record order.
+fn apply_bucket_ops(ops: &[(KeyIdx, ReaderOp)], first: usize, pages: &mut [Vec<KeySlot>]) {
+    use rayon::prelude::*;
+    for (page, page_slots) in pages.iter_mut().enumerate() {
+        let page_at = first + page * PAGE;
+        let start = ops.partition_point(|(slot, _)| (*slot as usize) < page_at);
+        let end = ops.partition_point(|(slot, _)| (*slot as usize) < page_at + PAGE);
+        let page_ops = &ops[start..end];
+        if page_ops.is_empty() {
+            continue;
+        }
+        let lo = page_ops[0].0 as usize - page_at;
+        let hi = page_ops[page_ops.len() - 1].0 as usize - page_at + 1;
+        let slots = &mut page_slots[lo..hi];
+        if page_ops.len() <= READER_CHUNK {
+            apply_slot_ops(page_ops, page_at + lo, slots);
+            continue;
+        }
+        let chunks = page_ops.len().div_ceil(READER_CHUNK);
+        let stride = slots.len().div_ceil(chunks).max(1);
+        slots
+            .par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(chunk, slots)| {
+                let at = page_at + lo + chunk * stride;
+                let start = page_ops.partition_point(|(slot, _)| (*slot as usize) < at);
+                let end = page_ops.partition_point(|(slot, _)| (*slot as usize) < at + slots.len());
+                apply_slot_ops(&page_ops[start..end], at, slots);
+            });
+    }
+}
+
+fn apply_slot_ops(ops: &[(KeyIdx, ReaderOp)], at: usize, slots: &mut [KeySlot]) {
+    for same_slot in ops.chunk_by(|(left, _), (right, _)| left == right) {
+        slots[same_slot[0].0 as usize - at]
+            .readers
+            .apply_all(same_slot);
     }
 }
 
@@ -5619,18 +5676,22 @@ mod tests {
 
     #[test]
     fn filing_an_unchanged_record_again_leaves_the_graph_as_filing_it_once_does() {
-        let keys = [key(100), key(101), key(102)];
+        // Enough reads to spill the record past its inline bytes onto the heap.
+        let keys: Vec<_> = (0..21).map(|file| key(100 + file)).collect();
         let fresh = || {
             let mut graph = ReaderGraph::default();
-            let slots = keys.each_ref().map(|key| graph.intern_read(key.clone()));
+            let slots = keys
+                .iter()
+                .map(|key| graph.intern_read(key.clone()))
+                .collect::<Vec<_>>();
             (graph, slots)
         };
-        let file = |graph: &mut ReaderGraph, slots: &[KeyIdx; 3], seen: Fingerprint| {
+        let file = |graph: &mut ReaderGraph, slots: &[KeyIdx], seen: Fingerprint| {
             let record = KeptRecord {
                 id: id(1, 0),
-                reads: vec![(slots[0], seen), (slots[1], seen)],
+                reads: slots[..20].iter().map(|&slot| (slot, seen)).collect(),
                 dropped_reads: Vec::new(),
-                outputs: vec![slots[2]],
+                outputs: vec![slots[20]],
                 new_outputs: Vec::new(),
             };
             let mut released = Vec::new();
@@ -5639,28 +5700,32 @@ mod tests {
         };
         let (mut once, slots) = fresh();
         file(&mut once, &slots, 5);
-        let (mut twice, _) = fresh();
+        let (mut twice, slots) = fresh();
         file(&mut twice, &slots, 5);
         let reads_filed = |graph: &ReaderGraph| {
-            graph.derivations[0]
+            let record = graph.derivations[0]
                 .record
                 .as_ref()
-                .expect("the record is filed")
-                .bytes_ptr()
+                .expect("the record is filed");
+            assert!(
+                matches!(record, Record::Heap { .. }),
+                "the filed record spills to the heap"
+            );
+            record.bytes_ptr()
         };
         let filed = reads_filed(&twice);
 
         let released = file(&mut twice, &slots, 5);
 
         assert!(released.is_empty());
-        assert_eq!(reads_filed(&twice), filed, "the record was replaced");
+        assert_eq!(reads_filed(&twice), filed, "the heap record was reused");
         assert_eq!(
             filed_state(&twice, id(1, 0), &keys),
             filed_state(&once, id(1, 0), &keys)
         );
 
         file(&mut twice, &slots, 6);
-        let (mut other, _) = fresh();
+        let (mut other, slots) = fresh();
         file(&mut other, &slots, 6);
 
         assert_eq!(
@@ -5669,6 +5734,61 @@ mod tests {
         );
         assert_eq!(twice.stale_readers(&keys[0], |seen| seen == 6).count(), 0);
         assert_eq!(twice.stale_readers(&keys[0], |seen| seen == 5).count(), 1);
+    }
+
+    #[test]
+    fn a_rebuilt_file_can_refile_its_derivation_slots_in_reverse_order() {
+        let mut graph = ReaderGraph::default();
+        let file_id = FileId::new(1);
+        let records = || {
+            (0..128)
+                .map(|at| KeptRecord {
+                    id: id(file_id.id, at),
+                    reads: vec![],
+                    dropped_reads: vec![],
+                    outputs: vec![],
+                    new_outputs: vec![],
+                })
+                .collect()
+        };
+        graph.replace_all_kept(records(), &mut Vec::new(), super::super::new_stamp);
+        assert_eq!(graph.remove_files(&[file_id]).len(), 128);
+
+        graph.replace_all_kept(records(), &mut Vec::new(), super::super::new_stamp);
+
+        assert_eq!(graph.deriv_slot(&id(file_id.id, 0)), Some(127));
+        assert!(graph.by_file[&file_id].iter().copied().eq(0..128));
+        assert_eq!(graph.remove_files(&[file_id]).len(), 128);
+    }
+
+    #[test]
+    fn a_large_batch_of_reader_ops_in_one_page_preserves_the_last_fingerprint() {
+        let mut graph = ReaderGraph::default();
+        let id = id(1, 0);
+        let keys = (0..READER_CHUNK as u32 + 64).map(key).collect::<Vec<_>>();
+        let slots = keys
+            .iter()
+            .map(|key| graph.intern_read(key.clone()))
+            .collect::<Vec<_>>();
+        let record = |seen| KeptRecord {
+            id,
+            reads: slots.iter().map(|&slot| (slot, seen)).collect(),
+            dropped_reads: vec![],
+            outputs: vec![],
+            new_outputs: vec![],
+        };
+        assert_eq!(graph.table.keys.pages().len(), 1);
+        graph.replace_all_kept(
+            vec![record(1), record(2)],
+            &mut Vec::new(),
+            super::super::new_stamp,
+        );
+        assert!(keys.iter().all(|key| {
+            graph.stale_readers(key, |seen| seen == 2).count() == 0
+                && graph.stale_readers(key, |seen| seen == 1).count() == 1
+        }));
+        graph.remove_files(&[id.file_id]);
+        assert_eq!(graph.read_keys().count(), 0);
     }
 
     /// A large batch frees the slots one at a time would, in the same order,
