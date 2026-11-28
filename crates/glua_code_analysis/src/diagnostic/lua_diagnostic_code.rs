@@ -195,7 +195,7 @@ pub fn get_default_severity(code: DiagnosticCode) -> DiagnosticSeverity {
         DiagnosticCode::GenericConstraintMismatch => DiagnosticSeverity::INFORMATION,
         DiagnosticCode::GmodInvalidHookName => DiagnosticSeverity::WARNING,
         DiagnosticCode::GmodRealmMismatch => DiagnosticSeverity::ERROR,
-        DiagnosticCode::GmodRealmMismatchHeuristic => DiagnosticSeverity::ERROR,
+        DiagnosticCode::GmodRealmMismatchHeuristic => DiagnosticSeverity::WARNING,
         DiagnosticCode::GmodUnknownRealm => DiagnosticSeverity::HINT,
         DiagnosticCode::GmodUnknownNetMessage => DiagnosticSeverity::WARNING,
         DiagnosticCode::GmodNetReadWriteTypeMismatch => DiagnosticSeverity::WARNING,
@@ -342,7 +342,7 @@ mod tests {
         );
         assert_that!(
             get_default_severity(DiagnosticCode::GmodRealmMismatchHeuristic),
-            eq(DiagnosticSeverity::ERROR)
+            eq(DiagnosticSeverity::WARNING)
         );
         assert_that!(
             get_default_severity(DiagnosticCode::GmodNullCheck),
