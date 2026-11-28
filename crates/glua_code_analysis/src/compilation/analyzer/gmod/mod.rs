@@ -5973,6 +5973,23 @@ fn synthesize_accessor_func(
 
     // Synthesize the setter: SetName(self: Class, value: valueType)
     let setter_syntax_id = call.syntax_id;
+    // The accessor-generator pass synthesizes the same setter at this exact
+    // member id. Two InsertOnly writers on one slot leave its value to the
+    // settle order, so the generator pass owns the slot whenever it collected
+    // a setter for the call, and this pass writes only the calls it does not.
+    if db
+        .get_accessor_func_call_index()
+        .calls_in(file_id)
+        .iter()
+        .any(|c| {
+            c.syntax_id == setter_syntax_id
+                && c.members
+                    .iter()
+                    .any(|m| m.syntax_id == setter_syntax_id && m.slot == 0)
+        })
+    {
+        return;
+    }
     let setter_name = format!("Set{accessor_name}");
     let setter_func = LuaFunctionType::new(
         AsyncState::None,
