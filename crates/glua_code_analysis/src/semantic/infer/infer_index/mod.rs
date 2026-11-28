@@ -3262,15 +3262,21 @@ fn infer_generic_members_from_super_generics(
     {
         super_types.iter().find_map(|super_type| {
             let super_type = instantiate_type_generic(db, super_type, substitutor);
-            infer_member_by_member_key_with_table_guard(
+            match infer_member_by_member_key_with_table_guard(
                 db,
                 cache,
                 &super_type,
                 index_expr.clone(),
                 &infer_guard.fork(),
                 table_member_lookup_guard,
-            )
-            .ok()
+            ) {
+                Ok(member_type) => Some(member_type),
+                Err(InferFailReason::RecursiveInfer) => {
+                    table_member_lookup_guard.saw_cycle = true;
+                    None
+                }
+                Err(_) => None,
+            }
         })
     } else {
         None
