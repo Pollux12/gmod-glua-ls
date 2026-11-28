@@ -236,6 +236,9 @@ fn prefix_holds_call_result(
 }
 
 /// Whether `expr` can evaluate to a table/class owner for a field-setter helper.
+///
+/// Only operators GMod fixes to a boolean (`not`, comparisons) are excluded:
+/// every other operator is overloadable, so its metamethod can return a table.
 fn can_be_table_arg(expr: &LuaExpr) -> bool {
     match expr {
         LuaExpr::LiteralExpr(lit) => matches!(
@@ -245,26 +248,18 @@ fn can_be_table_arg(expr: &LuaExpr) -> bool {
         LuaExpr::ClosureExpr(_) => false,
         LuaExpr::UnaryExpr(u) => !matches!(
             u.get_op_token().map(|t| t.get_op()),
-            Some(glua_parser::UnaryOperator::OpNot | glua_parser::UnaryOperator::OpLen)
+            Some(glua_parser::UnaryOperator::OpNot)
         ),
-        LuaExpr::BinaryExpr(b) => !matches!(
-            b.get_op_token().map(|t| t.get_op()),
-            Some(
-                glua_parser::BinaryOperator::OpEq
-                    | glua_parser::BinaryOperator::OpNe
-                    | glua_parser::BinaryOperator::OpLt
-                    | glua_parser::BinaryOperator::OpLe
-                    | glua_parser::BinaryOperator::OpGt
-                    | glua_parser::BinaryOperator::OpGe
-                    | glua_parser::BinaryOperator::OpConcat
-            )
-        ),
+        LuaExpr::BinaryExpr(b) => !is_comparison(b),
         LuaExpr::ParenExpr(p) => p.get_expr().is_none_or(|e| can_be_table_arg(&e)),
         _ => true,
     }
 }
 
 /// Whether `expr` can evaluate to a string constant key for a field-setter helper.
+///
+/// Only operators GMod fixes to a boolean (`not`, comparisons) are excluded:
+/// every other operator is overloadable, so its metamethod can return a string.
 fn can_be_key_arg(expr: &LuaExpr) -> bool {
     match expr {
         LuaExpr::LiteralExpr(lit) => matches!(
@@ -274,39 +269,26 @@ fn can_be_key_arg(expr: &LuaExpr) -> bool {
         LuaExpr::ClosureExpr(_) | LuaExpr::TableExpr(_) => false,
         LuaExpr::UnaryExpr(u) => !matches!(
             u.get_op_token().map(|t| t.get_op()),
-            Some(
-                glua_parser::UnaryOperator::OpNot
-                    | glua_parser::UnaryOperator::OpLen
-                    | glua_parser::UnaryOperator::OpUnm
-                    | glua_parser::UnaryOperator::OpBNot
-            )
+            Some(glua_parser::UnaryOperator::OpNot)
         ),
-        LuaExpr::BinaryExpr(b) => !matches!(
-            b.get_op_token().map(|t| t.get_op()),
-            Some(
-                glua_parser::BinaryOperator::OpEq
-                    | glua_parser::BinaryOperator::OpNe
-                    | glua_parser::BinaryOperator::OpLt
-                    | glua_parser::BinaryOperator::OpLe
-                    | glua_parser::BinaryOperator::OpGt
-                    | glua_parser::BinaryOperator::OpGe
-                    | glua_parser::BinaryOperator::OpAdd
-                    | glua_parser::BinaryOperator::OpSub
-                    | glua_parser::BinaryOperator::OpMul
-                    | glua_parser::BinaryOperator::OpDiv
-                    | glua_parser::BinaryOperator::OpMod
-                    | glua_parser::BinaryOperator::OpPow
-                    | glua_parser::BinaryOperator::OpIDiv
-                    | glua_parser::BinaryOperator::OpBAnd
-                    | glua_parser::BinaryOperator::OpBOr
-                    | glua_parser::BinaryOperator::OpBXor
-                    | glua_parser::BinaryOperator::OpShl
-                    | glua_parser::BinaryOperator::OpShr
-            )
-        ),
+        LuaExpr::BinaryExpr(b) => !is_comparison(b),
         LuaExpr::ParenExpr(p) => p.get_expr().is_none_or(|e| can_be_key_arg(&e)),
         _ => true,
     }
+}
+
+fn is_comparison(b: &glua_parser::LuaBinaryExpr) -> bool {
+    matches!(
+        b.get_op_token().map(|t| t.get_op()),
+        Some(
+            glua_parser::BinaryOperator::OpEq
+                | glua_parser::BinaryOperator::OpNe
+                | glua_parser::BinaryOperator::OpLt
+                | glua_parser::BinaryOperator::OpLe
+                | glua_parser::BinaryOperator::OpGt
+                | glua_parser::BinaryOperator::OpGe
+        )
+    )
 }
 
 /// Whether a node is a write site of its own: a statement with an indexed
