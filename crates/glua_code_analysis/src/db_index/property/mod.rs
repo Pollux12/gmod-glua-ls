@@ -104,9 +104,6 @@ pub struct LuaPropertyIndex {
     file_merge_order: CowCell<HashMap<FileId, (u8, Arc<str>)>>,
 
     id_count: u32,
-    /// Bumped whenever a property carrying deprecated/readonly/visibility
-    /// metadata is added, updated, or removed.
-    candidate_revision: u32,
     in_filed_owner: CowFileMap<HashSet<LuaSemanticDeclId>>,
 
     /// Inferred string defaults from `x = x or "literal"` patterns.
@@ -126,7 +123,6 @@ impl LuaPropertyIndex {
     pub fn new() -> Self {
         Self {
             id_count: 0,
-            candidate_revision: 1,
             in_filed_owner: Default::default(),
             properties: Default::default(),
             property_owners_map: Default::default(),
@@ -197,13 +193,6 @@ impl LuaPropertyIndex {
                 };
                 contributions.insert(after.clone(), contribution);
                 self.rebuild_merged(property_id);
-                if self
-                    .properties
-                    .get(&property_id)
-                    .is_some_and(Self::property_affects_candidates)
-                {
-                    self.bump_candidate_revision();
-                }
                 self.note_property_write(property_id);
             }
         }
@@ -287,20 +276,6 @@ impl LuaPropertyIndex {
         self.properties.insert(property_id, merged);
     }
 
-    pub(crate) fn candidate_revision(&self) -> u32 {
-        self.candidate_revision
-    }
-
-    fn bump_candidate_revision(&mut self) {
-        self.candidate_revision = self.candidate_revision.wrapping_add(1);
-    }
-
-    fn property_affects_candidates(property: &LuaCommonProperty) -> bool {
-        property.visibility != VisibilityKind::Public
-            || property.deprecated().is_some()
-            || property.decl_features != DeclFeatureFlag::new()
-    }
-
     pub fn add_owner_map(
         &mut self,
         source_owner_id: LuaSemanticDeclId,
@@ -308,13 +283,6 @@ impl LuaPropertyIndex {
         file_id: FileId,
     ) -> Option<()> {
         let (_, property_id) = self.get_or_create_property(source_owner_id.clone())?;
-        if self
-            .properties
-            .get(&property_id)
-            .is_some_and(Self::property_affects_candidates)
-        {
-            self.bump_candidate_revision();
-        }
         derivation::note_write(|| FactKey::property(same_property_owner_id.clone()));
         self.note_property_write(property_id);
         // Owner aliases are always within one file, so this file owns the property outright
@@ -357,9 +325,6 @@ impl LuaPropertyIndex {
         owner_id: LuaSemanticDeclId,
         visibility: VisibilityKind,
     ) -> Option<()> {
-        if visibility != VisibilityKind::Public {
-            self.bump_candidate_revision();
-        }
         self.contribute(file_id, owner_id, |property| {
             property.set_visibility(visibility)
         })
@@ -393,7 +358,6 @@ impl LuaPropertyIndex {
         owner_id: LuaSemanticDeclId,
         message: Option<String>,
     ) -> Option<()> {
-        self.bump_candidate_revision();
         self.contribute(file_id, owner_id, |property| {
             property.add_extra_deprecated(message)
         })
@@ -456,7 +420,6 @@ impl LuaPropertyIndex {
         owner_id: LuaSemanticDeclId,
         feature: PropertyDeclFeature,
     ) -> Option<()> {
-        self.bump_candidate_revision();
         self.contribute(file_id, owner_id, |property| {
             property.add_decl_feature(feature)
         })
@@ -693,13 +656,6 @@ impl LuaPropertyIndex {
         let Some(property_id) = self.property_owners_map.get(owner_id).copied() else {
             return;
         };
-        if self
-            .properties
-            .get(&property_id)
-            .is_some_and(Self::property_affects_candidates)
-        {
-            self.bump_candidate_revision();
-        }
         self.note_property_write(property_id);
 
         if let Some(contributions) = self.contributions.get_mut(&property_id) {
@@ -777,7 +733,6 @@ impl LuaIndex for LuaPropertyIndex {
         self.in_filed_owner.clear();
         self.inferred_string_defaults.clear();
         self.id_count = 0;
-        self.bump_candidate_revision();
     }
 }
 
@@ -878,7 +833,6 @@ crate::db_index::cow_shards::task_fork_fields!(LuaPropertyIndex {
     contributions,
     file_merge_order,
     id_count,
-    candidate_revision,
     in_filed_owner,
     inferred_string_defaults,
 });

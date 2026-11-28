@@ -164,7 +164,6 @@ struct CacheState {
     realms: RealmState,
     required_fields: RequiredFieldsState,
     sorted_send_flows: Option<Recorded<Arc<SortedSendFlowCache>>>,
-    property_candidates: Option<(u32, Arc<super::checker::PrecomputedPropertyNameCandidates>)>,
     rebuilt: Rebuilt,
 }
 
@@ -262,8 +261,6 @@ fn refresh(
     let held_realms = std::mem::take(&mut state.realms);
     let held_required_fields = std::mem::take(&mut state.required_fields);
     let held_send_flows = state.sorted_send_flows.take();
-    let held_property_candidates = state.property_candidates.take();
-    let property_candidate_rev = db.get_property_index().candidate_revision();
     let mut realms = None;
     let mut required_fields = None;
     let mut sorted_send_flows = None;
@@ -300,10 +297,7 @@ fn refresh(
         s.spawn(|_| {
             property_name_candidates = Some(crate::profile::phase(
                 "shared diagnostics: property names",
-                || match held_property_candidates {
-                    Some((rev, cached)) if rev == property_candidate_rev => cached,
-                    _ => Arc::new(precompute_property_name_candidates(db)),
-                },
+                || Arc::new(precompute_property_name_candidates(db)),
             ));
         });
     });
@@ -355,10 +349,6 @@ fn refresh(
     state.realms = realms;
     state.required_fields = required_fields;
     state.sorted_send_flows = Some(sorted_send_flows);
-    state.property_candidates = Some((
-        property_candidate_rev,
-        shared.property_name_candidates.clone(),
-    ));
     shared
 }
 
