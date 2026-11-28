@@ -13893,7 +13893,28 @@ fn gmod_relative_path(db: &DbIndex, file_id: FileId) -> Option<String> {
         }
     }
 
-    None
+    // A workspace opened at a folder no anchor covers — the gamemode or addon
+    // folder itself — still places its files relative to the root it opened at.
+    let module_index = db.get_module_index();
+    if module_index.is_std(&file_id) {
+        return None;
+    }
+    let workspace_id = module_index.get_workspace_id(file_id)?;
+    let root = module_index
+        .workspaces()
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .map(|workspace| {
+            workspace
+                .root
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        })?;
+    let rest = path
+        .strip_prefix(root.trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))?;
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 fn rebuild_realm_metadata(
@@ -14115,9 +14136,11 @@ fn infer_realm_from_filename(db: &DbIndex, file_id: FileId) -> Option<GmodRealm>
 
     // Try to find /lua/ anchor first
     let search_str = if let Some(idx) = path_str.rfind("/lua/") {
-        &path_str[idx..]
+        path_str[idx..].to_string()
     } else {
-        // Fall back to full-path detection only for known GMod-like trees.
+        // Fall back to full-path detection only for known GMod-like trees,
+        // and otherwise to the file's place in its workspace, which keeps the
+        // hints clear of unrelated ancestor directory names the same way.
         let is_gmod_tree = components.iter().any(|segment| {
             matches!(
                 segment.as_str(),
@@ -14136,10 +14159,11 @@ fn infer_realm_from_filename(db: &DbIndex, file_id: FileId) -> Option<GmodRealm>
                     | "includes"
             )
         });
-        if !is_gmod_tree {
-            return None;
+        if is_gmod_tree {
+            path_str
+        } else {
+            format!("/{}", gmod_relative_path(db, file_id)?)
         }
-        &path_str
     };
 
     if search_str.contains("/client/") || search_str.contains("/cl/") {
