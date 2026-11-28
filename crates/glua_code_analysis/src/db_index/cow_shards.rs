@@ -1078,13 +1078,14 @@ impl<'a, K> IntoIterator for &'a CowShardSet<K> {
 }
 
 /// Copy-on-write per-file table: indexed directly by `FileId`, storing one
-/// `Arc<V>` per file without a per-file `FxHashMap` wrapper.
+/// `Arc<V>` per file without a per-file `FxHashMap` wrapper. The slot table
+/// is a `Vec` grown in amortized steps, its length the highest file id held.
 ///
 /// Cloning or forking bumps one `Arc` refcount on the slot table; updating or
 /// removing a file while a snapshot or fork shares the table records only that
 /// file's slot in `dirty` without copying any other file's value.
 pub(crate) struct CowFileMap<V> {
-    slots: Arc<[Option<Arc<V>>]>,
+    slots: Arc<Vec<Option<Arc<V>>>>,
     dirty: FxHashMap<u32, Option<Arc<V>>>,
     forked: bool,
 }
@@ -1092,7 +1093,7 @@ pub(crate) struct CowFileMap<V> {
 impl<V> Default for CowFileMap<V> {
     fn default() -> Self {
         Self {
-            slots: Arc::from(Vec::new()),
+            slots: Arc::new(Vec::new()),
             dirty: FxHashMap::default(),
             forked: false,
         }
@@ -1163,29 +1164,22 @@ impl<V> CowFileMap<V> {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.slots = Arc::from(Vec::new());
+        self.slots = Arc::new(Vec::new());
         self.dirty.clear();
     }
 
     pub(crate) fn insert(&mut self, file_id: FileId, value: V) -> Option<Arc<V>> {
         let id = file_id.id;
         let arc = Arc::new(value);
-        if !self.forked && self.dirty.is_empty() {
+        if !self.forked
+            && self.dirty.is_empty()
+            && let Some(slots) = Arc::get_mut(&mut self.slots)
+        {
             let idx = id as usize;
-            if idx < self.slots.len()
-                && let Some(slots) = Arc::get_mut(&mut self.slots)
-            {
-                return slots[idx].replace(arc);
+            if idx >= slots.len() {
+                slots.resize(idx + 1, None);
             }
-            if idx >= self.slots.len() && Arc::strong_count(&self.slots) == 1 {
-                let len = (idx + 1).next_multiple_of(SLOT_CHUNK);
-                let mut grown = Vec::with_capacity(len);
-                grown.extend(self.slots.iter().cloned());
-                grown.resize(len, None);
-                let prev = grown[idx].replace(arc);
-                self.slots = Arc::from(grown);
-                return prev;
-            }
+            return slots[idx].replace(arc);
         }
         let prev = self.held(id).cloned();
         self.dirty.insert(id, Some(arc));
@@ -1230,14 +1224,10 @@ impl<V> CowFileMap<V> {
         let id = file_id.id;
         if !self.forked && self.dirty.is_empty() && Arc::strong_count(&self.slots) == 1 {
             let idx = id as usize;
-            if idx >= self.slots.len() {
-                let len = (idx + 1).next_multiple_of(SLOT_CHUNK);
-                let mut grown = Vec::with_capacity(len);
-                grown.extend(self.slots.iter().cloned());
-                grown.resize(len, None);
-                self.slots = Arc::from(grown);
-            }
             let slots = Arc::get_mut(&mut self.slots).expect("unique slot table");
+            if idx >= slots.len() {
+                slots.resize(idx + 1, None);
+            }
             let slot = slots[idx].get_or_insert_with(|| Arc::new(f()));
             return Arc::make_mut(slot);
         }
@@ -1269,23 +1259,13 @@ impl<V> CowFileMap<V> {
         let max_id = self.dirty.keys().copied().max().unwrap_or(0) as usize;
         let dirty = std::mem::take(&mut self.dirty);
         let mut replaced = Vec::new();
-        if max_id >= self.slots.len() {
-            let len = (max_id + 1).next_multiple_of(SLOT_CHUNK);
-            let mut grown = Vec::with_capacity(len);
-            grown.extend(self.slots.iter().cloned());
-            grown.resize(len, None);
-            for (id, value) in dirty {
-                if let Some(old) = std::mem::replace(&mut grown[id as usize], value) {
-                    replaced.push(old);
-                }
-            }
-            self.slots = Arc::from(grown);
-        } else {
-            let slots = Arc::make_mut(&mut self.slots);
-            for (id, value) in dirty {
-                if let Some(old) = std::mem::replace(&mut slots[id as usize], value) {
-                    replaced.push(old);
-                }
+        let slots = Arc::make_mut(&mut self.slots);
+        if max_id >= slots.len() {
+            slots.resize(max_id + 1, None);
+        }
+        for (id, value) in dirty {
+            if let Some(old) = std::mem::replace(&mut slots[id as usize], value) {
+                replaced.push(old);
             }
         }
         replaced
