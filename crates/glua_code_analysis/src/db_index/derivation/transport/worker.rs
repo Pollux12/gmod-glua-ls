@@ -120,24 +120,8 @@ impl WorkerContext {
         let Some(reads) = log.get(range) else {
             return Some(TaskLogReuse::Elsewhere);
         };
-        if has_query {
-            let graph = &self.snapshot.graph;
-            let queries_hold = reads.iter().all(|local| {
-                let key = self.keys.key(*local, graph);
-                !key.is_query_output()
-                    || (!derivation::mapping_back()
-                        && self.queries.get(local).is_some_and(|witness| {
-                            !witness.mixed
-                                && self
-                                    .snapshot
-                                    .queries
-                                    .get(&self.keys.hashed_key(*local, graph))
-                                    == Some(&witness.seen)
-                        }))
-            });
-            if !queries_hold {
-                return Some(TaskLogReuse::Elsewhere);
-            }
+        if has_query && !self.local_queries_hold(reads) {
+            return Some(TaskLogReuse::Elsewhere);
         }
         match self.keys.freshness(reads, since) {
             Freshness::Unwritten => {}
