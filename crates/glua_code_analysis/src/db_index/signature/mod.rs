@@ -278,9 +278,10 @@ impl LuaSignatureIndex {
     }
 
     /// `signature_id`'s signature for a reader of what it declares only: its
-    /// params with their docs, overloads, generic params and colon and vararg
-    /// flags. Records a read of those alone, so what inference later resolves
-    /// for the signature leaves the reader standing.
+    /// params with their docs, overloads, generic params, colon and vararg
+    /// flags, and whether its body calls a parameter. Records a read of those
+    /// alone, so what inference later resolves for the signature leaves the
+    /// reader standing.
     pub fn get_declared(&self, signature_id: &LuaSignatureId) -> Option<&LuaSignature> {
         derivation::note_signature_decl_read(*signature_id);
         self.signatures.get(signature_id)

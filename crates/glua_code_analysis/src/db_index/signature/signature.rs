@@ -212,6 +212,7 @@ impl LuaSignature {
             self.is_vararg,
             self.params_filled_from_slot,
             self.receiver_filled_from_slot,
+            self.calls_param,
         )
     }
 }

@@ -2191,4 +2191,60 @@ mod test {
             .expect("diagnostics")
             .len()
     }
+
+    /// A callee whose body starts calling one of its parameters moves what
+    /// `get_declared` readers observe, so a caller file that read the callee's
+    /// declaration picks the callback parameter's type up without a reopen.
+    #[test]
+    fn a_callee_starting_to_call_its_callback_param_refreshes_its_callers() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "lua/autorun/review_api.lua",
+            r#"
+                ReviewApi = {}
+                local function alt(x) end
+                function ReviewApi.Read(cbk)
+                    alt({ ready = 1 })
+                end
+            "#,
+        );
+        let caller = ws.def_file(
+            "lua/autorun/review_caller.lua",
+            r#"
+                ReviewApi.Read(function(data)
+                    local probe = data
+                    print(probe)
+                end)
+            "#,
+        );
+        assert_eq!(ws.humanize_type(ws.local_ty(caller, "probe")), "unknown");
+
+        let uri = ws
+            .virtual_url_generator
+            .new_uri("lua/autorun/review_api.lua");
+        ws.analysis.update_file_by_uri(
+            &uri,
+            Some(
+                r#"
+                ReviewApi = {}
+                local function alt(x) end
+                function ReviewApi.Read(cbk)
+                    cbk({ ready = 1 })
+                end
+            "#
+                .to_string(),
+            ),
+        );
+
+        let inferred = ws.local_ty(caller, "probe");
+        let LuaType::Object(object) = &inferred else {
+            panic!(
+                "the callback parameter's table should reach the caller once the callee calls it, got {inferred:?}"
+            )
+        };
+        assert_eq!(
+            object.get_fields().get(&LuaMemberKey::name("ready")),
+            Some(&LuaType::IntegerConst(1))
+        );
+    }
 }
