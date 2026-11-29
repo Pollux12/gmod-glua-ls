@@ -851,20 +851,14 @@ local directional = state.directional
             // `Evaluations` slices make progress; an expired `Until` slice
             // ends with a worker superstep due, which detach leaves to run
             // outside the slices.
-            match ws.analysis.advance_reindex(Slice::Evaluations(1)) {
-                UpdateProgress::Settled(_) => {
-                    panic!("the run settled before it left a superstep detached")
-                }
-                _ => {}
+            if let UpdateProgress::Settled(_) = ws.analysis.advance_reindex(Slice::Evaluations(1)) {
+                panic!("the run settled before it left a superstep detached")
             }
-            match ws
+            if let UpdateProgress::Settled(_) = ws
                 .analysis
                 .advance_reindex(Slice::Until(std::time::Instant::now()))
             {
-                UpdateProgress::Settled(_) => {
-                    panic!("the run settled before it left a superstep detached")
-                }
-                _ => {}
+                panic!("the run settled before it left a superstep detached")
             }
         }
         let before = ws.analysis.compilation.index_revision();
