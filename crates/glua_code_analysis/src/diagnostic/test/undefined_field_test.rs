@@ -4662,6 +4662,87 @@ owner:CompletelyMadeUpMethod()
         ));
     }
 
+    /// A field-setter call whose owner and key arrive through overloadable
+    /// operators (`__unm`, `__add`) still writes the fields it writes: the
+    /// write-site filter may only exclude operators GMod fixes to a boolean.
+    #[test]
+    fn test_dynamic_field_setter_overload_operator_args_no_undefined_field() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = crate::Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        emmyrc.gmod.infer_dynamic_fields = true;
+        ws.update_emmyrc(emmyrc);
+        ws.enable_check(DiagnosticCode::UndefinedField);
+
+        ws.def_file(
+            "lua/autorun/sh_helpers.lua",
+            r#"
+                Glide = {}
+
+                function Glide.SetNumber(t, k, v)
+                    t[k] = v
+                end
+            "#,
+        );
+
+        let file_id = ws.def_file(
+            "lua/weapons/gmod_tool/stools/operator_probe.lua",
+            r#"
+                ---@class ReviewKey
+                ---@operator unm: "field"
+                ---@operator add(ReviewKey): "other"
+                ---@type ReviewKey
+                local key
+                ---@class ReviewOwner
+                ---@operator unm: ReviewTarget
+                ---@type ReviewOwner
+                local owner
+                ---@class ReviewTarget
+                ---@type ReviewTarget
+                local tbl
+                local SetNumber = Glide.SetNumber
+
+                SetNumber(tbl, "control", 1)
+                SetNumber(-owner, -key, 1)
+                SetNumber(-owner, key + key, 1)
+
+                local unary = tbl.field
+                local binary = tbl.other
+                local negativeControl = tbl.nonexistent
+                print(unary, binary, negativeControl)
+            "#,
+        );
+
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file_id, tokio_util::sync::CancellationToken::new())
+            .unwrap_or_default();
+        let undefined_fields: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                d.code
+                    == Some(lsp_types::NumberOrString::String(
+                        "undefined-field".to_string(),
+                    ))
+            })
+            .map(|d| d.message.clone())
+            .collect();
+        let reports = |name: &str| {
+            undefined_fields
+                .iter()
+                .any(|message| message.contains(&format!("`{name}`")))
+        };
+
+        assert!(
+            !reports("field") && !reports("other"),
+            "fields written through overloadable operator arguments should not produce undefined-field diagnostics: {undefined_fields:?}"
+        );
+        assert!(
+            reports("nonexistent"),
+            "the untouched field must stay reported: {undefined_fields:?}"
+        );
+    }
+
     #[test]
     fn test_nil_guard_in_condition_truthy_check() {
         let mut ws = VirtualWorkspace::new();

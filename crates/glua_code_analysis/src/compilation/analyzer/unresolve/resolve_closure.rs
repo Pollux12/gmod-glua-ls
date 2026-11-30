@@ -1041,7 +1041,7 @@ fn contract_outside_signature(db: &DbIndex, sig: &LuaSignature, ret: LuaType) ->
             .collect()
     };
     let overloads: Vec<_> = sig
-        .overloads
+        .overloads()
         .iter()
         .map(|overload| {
             Arc::new(LuaFunctionType::new(
@@ -1314,19 +1314,18 @@ fn find_best_function_type(
         }
     }
 
-    match origin_signature.overloads.len() {
+    match origin_signature.overloads().len() {
         0 => None,
         1 => origin_signature
-            .overloads
-            .clone()
-            .into_iter()
-            .next()
+            .overloads()
+            .first()
+            .cloned()
             .map(LuaType::DocFunction),
         _ => Some(LuaType::from_vec(
             origin_signature
-                .overloads
-                .clone()
-                .into_iter()
+                .overloads()
+                .iter()
+                .cloned()
                 .map(LuaType::DocFunction)
                 .collect(),
         )),

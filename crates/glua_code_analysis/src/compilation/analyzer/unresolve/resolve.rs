@@ -131,7 +131,7 @@ fn create_deferred_index_expr_member(
 ) -> Option<()> {
     let index_expr = LuaIndexExpr::cast(
         db.get_vfs()
-            .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())?,
+            .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?,
     )?;
     let index_key = index_expr.get_index_key()?;
     let member_key = LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key).ok()?;
@@ -1130,7 +1130,7 @@ pub(crate) fn get_setmetatable_call_target_expr(call_expr: &LuaCallExpr) -> Opti
 
 fn signature_has_overload_special_call_params(signature: &LuaSignature) -> bool {
     signature
-        .overloads
+        .overloads()
         .iter()
         .any(|overload| overload_has_special_call_params(overload))
 }
@@ -1148,7 +1148,7 @@ fn collect_signature_overload_special_call_params(
     signature: &LuaSignature,
 ) -> Vec<SpecialCallParamInfo> {
     signature
-        .overloads
+        .overloads()
         .iter()
         .flat_map(|overload| collect_doc_function_special_call_params(overload))
         .collect()
@@ -1800,7 +1800,7 @@ fn collect_signature_special_call_out_params(
     signature: &LuaSignature,
 ) -> Vec<SpecialCallOutParamInfo> {
     let mut out_params = signature
-        .out_params
+        .out_params()
         .iter()
         .map(|out_param| SpecialCallOutParamInfo {
             root: out_param.root.clone(),
@@ -2293,6 +2293,9 @@ fn materialize_str_tpl_class_from_call(
         _ => return Ok(()),
     };
     arg_names.retain(|arg_name| crate::semantic::str_tpl_value_names_type(arg_name));
+    if arg_names.is_empty() {
+        return Ok(());
+    }
     arg_names.sort_unstable();
     arg_names.dedup();
 
@@ -2725,7 +2728,7 @@ fn set_signature_to_default_call(
     // We still need another check to confirm the origin is a `Def` type
     let index_expr = LuaIndexExpr::cast(
         db.get_vfs()
-            .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())?,
+            .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?,
     )?;
     let prefix_expr = index_expr.get_prefix_expr()?;
     let prefix_type = infer_expr(db, cache, prefix_expr.clone()).ok()?;

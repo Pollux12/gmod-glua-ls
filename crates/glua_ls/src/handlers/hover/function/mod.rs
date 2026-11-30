@@ -443,7 +443,7 @@ fn process_function_type(
         }
         LuaType::Signature(signature_id) => {
             let signature = db.get_signature_index().get(&signature_id)?;
-            let mut new_overloads = signature.overloads.clone();
+            let mut new_overloads = signature.overloads().to_vec();
             let fake_doc_function = Arc::new(
                 LuaFunctionType::new(
                     signature.async_state,

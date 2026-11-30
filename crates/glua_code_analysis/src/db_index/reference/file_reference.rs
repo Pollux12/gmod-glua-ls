@@ -1,12 +1,15 @@
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashMap as HashMap;
 
+use crate::FileId;
 use crate::db_index::{LuaDeclId, SiteList};
 
 #[derive(Debug, Clone)]
 pub struct FileReference {
+    file_id: FileId,
     decl_references: HashMap<LuaDeclId, DeclReference>,
-    references_to_decl: HashMap<TextRange, LuaDeclId>,
+    /// Sorted by `(range.start(), range.end())`; every target decl belongs to `file_id`.
+    references_to_decl: Vec<(TextRange, TextSize)>,
 }
 
 impl Default for FileReference {
@@ -18,14 +21,16 @@ impl Default for FileReference {
 impl FileReference {
     pub fn new() -> Self {
         Self {
+            file_id: FileId::new(0),
             decl_references: HashMap::default(),
-            references_to_decl: HashMap::default(),
+            references_to_decl: Vec::new(),
         }
     }
 
     pub(super) fn from_parts(
+        file_id: FileId,
         decl_references: HashMap<LuaDeclId, (Vec<DeclReferenceCell>, bool)>,
-        mut references_to_decl: HashMap<TextRange, LuaDeclId>,
+        references_to_decl: HashMap<TextRange, LuaDeclId>,
     ) -> Self {
         let mut compacted =
             HashMap::with_capacity_and_hasher(decl_references.len(), Default::default());
@@ -39,19 +44,37 @@ impl FileReference {
             );
         }
         compacted.shrink_to_fit();
-        references_to_decl.shrink_to_fit();
+        let mut refs_to_decl = references_to_decl
+            .into_iter()
+            .map(|(range, decl_id)| {
+                debug_assert_eq!(decl_id.file_id, file_id);
+                (range, decl_id.position)
+            })
+            .collect::<Vec<_>>();
+        refs_to_decl.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
+        refs_to_decl.shrink_to_fit();
         Self {
+            file_id,
             decl_references: compacted,
-            references_to_decl,
+            references_to_decl: refs_to_decl,
         }
     }
 
     pub fn add_decl_reference(&mut self, decl_id: LuaDeclId, range: TextRange, is_write: bool) {
-        if self.references_to_decl.contains_key(&range) {
+        let key = (range.start(), range.end());
+        let Err(at) = self
+            .references_to_decl
+            .binary_search_by_key(&key, |(r, _)| (r.start(), r.end()))
+        else {
             return;
+        };
+        if self.references_to_decl.is_empty() {
+            self.file_id = decl_id.file_id;
+        } else {
+            debug_assert_eq!(self.file_id, decl_id.file_id);
         }
-
-        self.references_to_decl.insert(range, decl_id);
+        self.references_to_decl
+            .insert(at, (range, decl_id.position));
         let decl_ref = DeclReferenceCell { range, is_write };
 
         self.decl_references
@@ -69,12 +92,20 @@ impl FileReference {
     }
 
     pub fn get_decl_id(&self, range: &TextRange) -> Option<LuaDeclId> {
-        self.references_to_decl.get(range).copied()
+        let key = (range.start(), range.end());
+        let idx = self
+            .references_to_decl
+            .binary_search_by_key(&key, |(r, _)| (r.start(), r.end()))
+            .ok()?;
+        Some(LuaDeclId::new(self.file_id, self.references_to_decl[idx].1))
     }
 
-    /// Borrowed entries of the range → decl inverse map, in storage order.
-    pub fn iter_references_to_decl(&self) -> impl Iterator<Item = (&TextRange, &LuaDeclId)> + '_ {
-        self.references_to_decl.iter()
+    /// Entries of the range → decl inverse map, in range order.
+    pub fn iter_references_to_decl(&self) -> impl Iterator<Item = (TextRange, LuaDeclId)> + '_ {
+        let file_id = self.file_id;
+        self.references_to_decl
+            .iter()
+            .map(move |&(range, position)| (range, LuaDeclId::new(file_id, position)))
     }
 }
 

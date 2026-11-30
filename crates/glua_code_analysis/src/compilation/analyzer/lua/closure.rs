@@ -115,7 +115,7 @@ fn analyze_direct_param_return_alias(
     // the same distinction per call shape, so leave them to normal generic and
     // overload resolution as well.
     if let Some(signature) = analyzer.db.get_signature_index().get(signature_id)
-        && (!signature.overloads.is_empty()
+        && (!signature.overloads().is_empty()
             || match signature.return_docs.as_slice() {
                 [] => false,
                 [return_info] => {
@@ -149,7 +149,7 @@ fn analyze_class_name_param_return_alias(
         .is_some_and(|sig| {
             sig.direct_param_return_alias().is_some()
                 || sig.class_name_param_return_alias().is_some()
-                || !sig.overloads.is_empty()
+                || !sig.overloads().is_empty()
         })
     {
         return Some(());
@@ -222,7 +222,7 @@ fn analyze_returns_receiver(
 ) -> Option<()> {
     let signature = analyzer.db.get_signature_index().get(signature_id)?;
     if !signature.is_colon_define
-        || !signature.overloads.is_empty()
+        || !signature.overloads().is_empty()
         || (signature.resolve_return == SignatureReturnStatus::DocResolve
             && !signature.return_docs.is_empty())
     {

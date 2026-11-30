@@ -752,8 +752,6 @@ fn collect_call_site_param_types(
         let Some(signature) = db.get_signature_index().get_declared(&signature_id) else {
             continue;
         };
-        let has_authoritative_receiver =
-            signature.is_colon_define && db.receiver_authority(signature_id);
         let expected_args = if signature.is_colon_define {
             signature.params.len() + usize::from(!call_expr.is_colon_call())
         } else {
@@ -784,7 +782,7 @@ fn collect_call_site_param_types(
                 }
                 _ => {}
             }
-            if is_implicit_receiver && has_authoritative_receiver {
+            if is_implicit_receiver && db.receiver_authority(signature_id) {
                 continue;
             }
             let param_idx = if is_implicit_receiver {
@@ -970,6 +968,27 @@ fn collect_direct_callback_param_types(
     let Some(callee_signature) = db.get_signature_index().get_declared(&callee_signature_id) else {
         return;
     };
+    if !callee_signature.calls_param {
+        return;
+    }
+    let has_unannotated_callback_param = call_args.iter().enumerate().any(|(arg_idx, arg)| {
+        let LuaExpr::ClosureExpr(target_closure) = arg else {
+            return false;
+        };
+        if call_arg_to_param_index(callee_signature, call_expr.is_colon_call(), arg_idx).is_none() {
+            return false;
+        }
+        let target_signature_id = LuaSignatureId::from_closure(file_id, target_closure);
+        db.get_signature_index()
+            .get_declared(&target_signature_id)
+            .is_some_and(|sig| {
+                !sig.params.is_empty()
+                    && (0..sig.params.len()).any(|idx| !sig.param_docs.contains_key(&idx))
+            })
+    });
+    if !has_unannotated_callback_param {
+        return;
+    }
     let callback_args = db.callback_params(callee_signature_id);
     for (arg_idx, arg) in call_args.iter().enumerate() {
         let LuaExpr::ClosureExpr(target_closure) = arg else {
@@ -1853,7 +1872,7 @@ fn member_has_narrower_enclosing_realm(db: &DbIndex, member_id: LuaMemberId) -> 
     }
     let Some(node) = db
         .get_vfs()
-        .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())
+        .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())
     else {
         return false;
     };

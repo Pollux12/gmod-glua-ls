@@ -1302,23 +1302,20 @@ end
             container:Add(icon)
         "#,
         );
-        ws.def_file(
-            "gamemodes/sandbox/gamemode/spawnmenu/creationmenu/content/content_whitespace.lua",
-            r#"
+        let header_call_path =
+            "gamemodes/sandbox/gamemode/spawnmenu/creationmenu/content/content_whitespace.lua";
+        let header_call = r#"
             local container = vgui.Create("ContentContainer")
             local header = vgui.Create("ContentHeader")
-            container : Add(header)
-        "#,
-        );
+            container : /* forward this header */ Add(header)
+        "#;
+        ws.def_file(header_call_path, header_call);
         ws.def_file(
             "gamemodes/sandbox/gamemode/spawnmenu/creationmenu/content/content_decoy.lua",
             r#"
             local PANEL = {}
             local unrelated = {}
             local decoy = vgui.Create("ForwardingDecoy")
-            local marker = ":Add"
-            -- A matching comment may trigger the text prefilter but must not
-            -- create a forwarding relation for an unrelated receiver.
             unrelated:Add(decoy)
             vgui.Register("ForwardingDecoy", PANEL, "Panel")
         "#,
@@ -1365,6 +1362,20 @@ end
                 "Undefined method `Missing`. "
             ]
         );
+
+        ws.def_file(
+            header_call_path,
+            &header_call.replace("container :", "container ."),
+        );
+        assert!(
+            ws.analysis
+                .compilation
+                .get_db()
+                .get_gmod_class_metadata_index()
+                .get_vgui_panel_parent_chain(&crate::LuaTypeDeclId::global("ContentHeader"))
+                .is_none()
+        );
+        ws.def_file(header_call_path, header_call);
 
         ws.def_file(
             content_container_path,

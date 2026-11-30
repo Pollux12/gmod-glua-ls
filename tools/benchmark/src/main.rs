@@ -813,7 +813,12 @@ async fn run() {
     glua_code_analysis::release_analysis_caches_with(|| collect_thread_heap(true));
     glua_code_analysis::profile::memory::checkpoint("after collecting");
     #[cfg(all(feature = "alloc-sample", not(feature = "dhat-heap")))]
-    alloc_sample::dump("indexed");
+    {
+        alloc_sample::dump("indexed");
+        if alloc_sample::is_cumulative() {
+            alloc_sample::reset();
+        }
+    }
     alloc_report!("indexing", alloc_mark);
     // `BENCH_MEM_PARTS=1` (with `--features alloc-stats`) drops the indexed analysis
     // part by part and prints the live bytes each part held, then exits.
@@ -927,6 +932,11 @@ async fn run() {
         eprintln!("[mem] {}", analysis.compilation.memory_census());
     }
     alloc_report!("diagnostics", alloc_mark);
+    #[cfg(all(feature = "alloc-sample", not(feature = "dhat-heap")))]
+    if alloc_sample::is_cumulative() {
+        alloc_sample::dump("diagnostics");
+        alloc_sample::reset();
+    }
     {
         let db = analysis.compilation.get_db_mut();
         let evicted = db.get_vfs_mut().evict_cold_trees(|_| false);
@@ -995,7 +1005,15 @@ async fn run() {
                 .file_name("dhat-edit.json")
                 .trim_backtraces(Some(24))
                 .build();
+            #[cfg(all(feature = "alloc-sample", not(feature = "dhat-heap")))]
+            if alloc_sample::is_cumulative() {
+                alloc_sample::reset();
+            }
             incremental_worst = run_incremental_edits(&mut analysis, sample, parallelism);
+            #[cfg(all(feature = "alloc-sample", not(feature = "dhat-heap")))]
+            if alloc_sample::is_cumulative() {
+                alloc_sample::dump("incremental");
+            }
             alloc_report!("incremental edits", alloc_mark);
             #[cfg(feature = "dhat-heap")]
             drop(dhat_edit);
@@ -1067,7 +1085,15 @@ async fn run() {
                 }
             }
 
+            #[cfg(all(feature = "alloc-sample", not(feature = "dhat-heap")))]
+            if alloc_sample::is_cumulative() {
+                alloc_sample::reset();
+            }
             incremental_worst = run_incremental_edits(&mut analysis, sample, parallelism);
+            #[cfg(all(feature = "alloc-sample", not(feature = "dhat-heap")))]
+            if alloc_sample::is_cumulative() {
+                alloc_sample::dump("incremental");
+            }
         }
     }
 

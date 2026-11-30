@@ -1828,7 +1828,7 @@ fn inferred_positive_guard_for_closure(
 ) -> Option<(LuaInferredPositiveGuard, Vec<crate::LuaDocReturnInfo>)> {
     let signature_id = LuaSignatureId::from_closure(file_id, closure);
     let signature = db.get_signature_index().get(&signature_id)?;
-    if signature.is_generic() || signature.is_vararg || !signature.overloads.is_empty() {
+    if signature.is_generic() || signature.is_vararg || !signature.overloads().is_empty() {
         return None;
     }
 

@@ -104,6 +104,7 @@ impl FileReferenceBatch {
 
     pub(super) fn take_file_reference_and_strings(&mut self) -> (FileReference, StringReference) {
         let file_reference = FileReference::from_parts(
+            self.file_id,
             std::mem::take(&mut self.decl_references),
             std::mem::take(&mut self.references_to_decl),
         );

@@ -79,6 +79,16 @@ impl LuaSyntaxResolver {
         }
     }
 
+    /// Rebinds this resolver to `root`, clearing old entries while retaining
+    /// moderate table capacity so LRU eviction avoids repeated capacity-0 rehashes.
+    fn reset(&mut self, root: LuaSyntaxNode) {
+        self.root = root;
+        self.entries.clear();
+        if self.entries.capacity() > 2048 {
+            self.entries.shrink_to(2048);
+        }
+    }
+
     /// Resolves an id against this resolver's root, retaining the result.
     pub fn resolve(&mut self, id: LuaSyntaxId) -> Option<LuaSyntaxNode> {
         if let Some(hit) = self.entries.get(&id) {
@@ -135,7 +145,7 @@ impl LuaSyntaxResolver {
 mod node_memo {
     use super::{LuaSyntaxId, LuaSyntaxNode, LuaSyntaxResolver};
 
-    const MAX_ROOTS: usize = 8;
+    const MAX_ROOTS: usize = 16;
 
     #[derive(Default)]
     pub(super) struct NodeMemo {
@@ -158,12 +168,16 @@ mod node_memo {
             let found = self.roots.iter().position(|cached| cached.root == *root);
             match found {
                 Some(0) => {}
-                Some(index) => self.roots.swap(0, index),
+                Some(index) => self.roots[..=index].rotate_right(1),
                 None => {
-                    if self.roots.len() == MAX_ROOTS {
-                        self.roots.pop();
-                    }
-                    self.roots.insert(0, LuaSyntaxResolver::new(root.clone()));
+                    let resolver = if self.roots.len() == MAX_ROOTS {
+                        let mut recycled = self.roots.pop().expect("MAX_ROOTS > 0");
+                        recycled.reset(root.clone());
+                        recycled
+                    } else {
+                        LuaSyntaxResolver::new(root.clone())
+                    };
+                    self.roots.insert(0, resolver);
                 }
             }
         }
@@ -331,6 +345,25 @@ end
         clear_syntax_resolver_memo();
         assert_eq!(memo_roots_len(), 0);
         assert!(!memo_has_root(&root));
+    }
+
+    #[test]
+    fn resolver_memo_recycles_evicted_table_and_clears_old_entries() {
+        clear_syntax_resolver_memo();
+        let roots = (0..20)
+            .map(|index| parsed_root(&format!("local v{index} = {index} + 1\n")))
+            .collect::<Vec<_>>();
+        for root in &roots {
+            for node in root.descendants() {
+                let id = LuaSyntaxId::from_node(&node);
+                assert_eq!(id.to_node_from_root(root), Some(node));
+            }
+        }
+        assert_eq!(memo_roots_len(), 16);
+        assert!(!memo_has_root(&roots[0]));
+        assert!(memo_has_root(&roots[19]));
+        let cap = NODE_MEMO.with(|memo| memo.borrow().roots[0].entries.capacity());
+        assert!(cap > 0);
     }
 }
 
@@ -537,6 +570,13 @@ impl<T: LuaAstNode> LuaAstPtr<T> {
     pub fn new(node: &T) -> Self {
         LuaAstPtr {
             syntax_id: node.get_syntax_id(),
+            _phantom: PhantomData,
+        }
+    }
+
+    pub fn from_syntax_id(syntax_id: LuaSyntaxId) -> Self {
+        LuaAstPtr {
+            syntax_id,
             _phantom: PhantomData,
         }
     }

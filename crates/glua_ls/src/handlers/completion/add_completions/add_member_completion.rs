@@ -330,8 +330,8 @@ fn add_signature_overloads(
         .get_db()
         .get_signature_index()
         .get(signature_id)?
-        .overloads
-        .clone();
+        .overloads()
+        .to_vec();
 
     overloads
         .into_iter()

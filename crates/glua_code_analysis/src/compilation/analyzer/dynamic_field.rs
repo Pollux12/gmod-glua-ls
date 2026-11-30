@@ -235,14 +235,103 @@ fn prefix_holds_call_result(
     })
 }
 
+/// Whether `expr` can evaluate to a table/class owner for a field-setter helper.
+///
+/// Only operators GMod fixes to a boolean (`not`, comparisons) are excluded:
+/// every other operator is overloadable, so its metamethod can return a table.
+fn can_be_table_arg(expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::LiteralExpr(lit) => matches!(
+            lit.get_literal(),
+            Some(glua_parser::LuaLiteralToken::Dots(_))
+        ),
+        LuaExpr::ClosureExpr(_) => false,
+        LuaExpr::UnaryExpr(u) => !matches!(
+            u.get_op_token().map(|t| t.get_op()),
+            Some(glua_parser::UnaryOperator::OpNot)
+        ),
+        LuaExpr::BinaryExpr(b) => !is_comparison(b),
+        LuaExpr::ParenExpr(p) => p.get_expr().is_none_or(|e| can_be_table_arg(&e)),
+        _ => true,
+    }
+}
+
+/// Whether `expr` can evaluate to a string constant key for a field-setter helper.
+///
+/// Only operators GMod fixes to a boolean (`not`, comparisons) are excluded:
+/// every other operator is overloadable, so its metamethod can return a string.
+fn can_be_key_arg(expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::LiteralExpr(lit) => matches!(
+            lit.get_literal(),
+            Some(glua_parser::LuaLiteralToken::String(_) | glua_parser::LuaLiteralToken::Dots(_))
+        ),
+        LuaExpr::ClosureExpr(_) | LuaExpr::TableExpr(_) => false,
+        LuaExpr::UnaryExpr(u) => !matches!(
+            u.get_op_token().map(|t| t.get_op()),
+            Some(glua_parser::UnaryOperator::OpNot)
+        ),
+        LuaExpr::BinaryExpr(b) => !is_comparison(b),
+        LuaExpr::ParenExpr(p) => p.get_expr().is_none_or(|e| can_be_key_arg(&e)),
+        _ => true,
+    }
+}
+
+fn is_comparison(b: &glua_parser::LuaBinaryExpr) -> bool {
+    matches!(
+        b.get_op_token().map(|t| t.get_op()),
+        Some(
+            glua_parser::BinaryOperator::OpEq
+                | glua_parser::BinaryOperator::OpNe
+                | glua_parser::BinaryOperator::OpLt
+                | glua_parser::BinaryOperator::OpLe
+                | glua_parser::BinaryOperator::OpGt
+                | glua_parser::BinaryOperator::OpGe
+        )
+    )
+}
+
 /// Whether a node is a write site of its own: a statement with an indexed
-/// target, or a call with two or more arguments, which can set fields
-/// through `setmetatable` or a setter helper.
+/// target, or a call with two or more arguments that can set fields through
+/// `setmetatable({...}, mt)` or a field-setter helper.
 pub(super) fn is_write_site(node: &LuaSyntaxNode) -> bool {
     if let Some(call) = LuaCallExpr::cast(node.clone()) {
-        return call
-            .get_args_list()
-            .is_some_and(|args| args.get_args().nth(1).is_some());
+        let Some(args_list) = call.get_args_list() else {
+            return false;
+        };
+        let mut args = args_list.get_args();
+        let Some(first) = args.next() else {
+            return false;
+        };
+        let Some(second) = args.next() else {
+            return false;
+        };
+        if call.is_setmetatable()
+            && matches!(first, LuaExpr::TableExpr(_))
+            && args.clone().next().is_none()
+        {
+            return true;
+        }
+        let mut table_count = 0usize;
+        let mut key_count = 0usize;
+        let mut same_count = 0usize;
+        for arg in [first, second].into_iter().chain(args) {
+            let t = can_be_table_arg(&arg);
+            let k = can_be_key_arg(&arg);
+            if t {
+                table_count += 1;
+            }
+            if k {
+                key_count += 1;
+            }
+            if t && k {
+                same_count += 1;
+            }
+            if table_count > 0 && key_count > 0 && (table_count + key_count - same_count) >= 2 {
+                return true;
+            }
+        }
+        return false;
     }
     defines_fields(node.kind()) && !indexed_targets(node).is_empty()
 }
@@ -255,6 +344,8 @@ pub(crate) struct FileWriteSites {
     /// Every indexed target of an assignment or function statement, in the
     /// order a walk of the file meets them.
     targets: Vec<WriteTarget>,
+    /// Target indices grouped by prefix class, each bucket sorted in tree order.
+    by_prefix: Vec<Vec<usize>>,
     /// The setmetatable calls of each binding scope, in tree order.
     setmetatables: FxHashMap<LuaSyntaxId, Vec<LuaSyntaxId>>,
     /// The positions each local of the file is reassigned at, sorted.
@@ -275,6 +366,7 @@ impl FileWriteSites {
     pub(crate) fn new(root: &glua_parser::LuaChunk) -> Self {
         let mut classes = FxHashMap::<String, u32>::default();
         let mut targets = Vec::new();
+        let mut by_prefix: Vec<Vec<usize>> = Vec::new();
         for node in root.syntax().descendants_matching(defines_fields) {
             let statement = LuaSyntaxId::from_node(&node);
             for (var, index_expr) in indexed_targets(&node) {
@@ -284,8 +376,16 @@ impl FileWriteSites {
                     .and_then(prefix_class)
                     .map(|class| {
                         let next = classes.len() as u32;
-                        *classes.entry(class).or_insert(next)
+                        let id = *classes.entry(class).or_insert(next);
+                        if id as usize == by_prefix.len() {
+                            by_prefix.push(Vec::new());
+                        }
+                        id
                     });
+                let idx = targets.len();
+                if let Some(id) = prefix {
+                    by_prefix[id as usize].push(idx);
+                }
                 targets.push(WriteTarget {
                     statement,
                     var,
@@ -307,6 +407,7 @@ impl FileWriteSites {
         }
         Self {
             targets,
+            by_prefix,
             setmetatables,
             reassignments: std::sync::OnceLock::new(),
         }
@@ -417,6 +518,36 @@ fn reach_target(
 /// prefix names that reference, the target at `at` included, unless that type
 /// says nothing about the value, when this write's own prefix type is used. A
 /// prefix that names no variable is a reference of its own.
+/// The earliest byte offset in `file_id` that can possibly refer to `var_ref`,
+/// when `var_ref` is anchored to a local or parameter binding in `file_id`.
+fn local_binding_start(
+    db: &DbIndex,
+    file_id: crate::FileId,
+    var_ref: &VarRefId,
+) -> Option<TextSize> {
+    let decl_id = match var_ref {
+        VarRefId::VarRef(decl_id) => *decl_id,
+        VarRefId::SelfRef(self_ref) => {
+            return (self_ref.self_decl_id.file_id == file_id)
+                .then_some(self_ref.self_decl_id.position);
+        }
+        VarRefId::IndexRef(root, _) => match root {
+            crate::VarRefRootId::SelfRef(self_ref) => {
+                return (self_ref.self_decl_id.file_id == file_id)
+                    .then_some(self_ref.self_decl_id.position);
+            }
+            crate::VarRefRootId::Decl(decl_id) => *decl_id,
+            crate::VarRefRootId::Member(_) => return None,
+        },
+        VarRefId::GlobalName(_, _) => return None,
+    };
+    if decl_id.file_id != file_id {
+        return None;
+    }
+    let decl = db.get_decl_index().get_decl(&decl_id)?;
+    (decl.is_local() || decl.is_param()).then_some(decl_id.position)
+}
+
 fn shared_prefix_type(
     db: &DbIndex,
     cache: &mut crate::LuaInferCache,
@@ -428,13 +559,21 @@ fn shared_prefix_type(
     prefix_expr: &LuaExpr,
 ) -> Option<LuaType> {
     let file_id = cache.get_file_id();
-    if let (PrefixKey::Var(_), Some(at)) = (key, at)
+    if let (PrefixKey::Var(var_ref), Some(at)) = (key, at)
         && let Some(class) = sites.targets[at].prefix
     {
-        for earlier in sites.targets[..at]
-            .iter()
-            .filter(|target| target.prefix == Some(class))
-        {
+        let bucket = &sites.by_prefix[class as usize];
+        let start = if let Some(min_pos) = local_binding_start(db, file_id, var_ref) {
+            bucket
+                .partition_point(|&idx| sites.targets[idx].statement.get_range().start() < min_pos)
+        } else {
+            0
+        };
+        for &idx in &bucket[start..] {
+            if idx >= at {
+                break;
+            }
+            let earlier = &sites.targets[idx];
             let Some(node) = earlier.statement.to_node_from_root(root.syntax()) else {
                 continue;
             };
@@ -444,6 +583,12 @@ fn shared_prefix_type(
             else {
                 continue;
             };
+            let Some(earlier_prefix) = index_expr.get_prefix_expr() else {
+                continue;
+            };
+            if PrefixKey::from_expr(db, cache, &earlier_prefix) != *key {
+                continue;
+            }
             let Some(reached) = reach_target(
                 db,
                 cache,
@@ -455,12 +600,10 @@ fn shared_prefix_type(
             ) else {
                 continue;
             };
-            if PrefixKey::from_expr(db, cache, &reached.prefix_expr) == *key {
-                return infer_expr(db, cache, reached.prefix_expr)
-                    .ok()
-                    .filter(crate::db_index::is_informative_type)
-                    .or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
-            }
+            return infer_expr(db, cache, reached.prefix_expr)
+                .ok()
+                .filter(crate::db_index::is_informative_type)
+                .or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
         }
     }
     infer_expr(db, cache, prefix_expr.clone()).ok()
@@ -2035,6 +2178,17 @@ fn propagate_dynamic_fields_to_super_types(
         Vec::new();
     let mut propagated = Vec::new();
     for (owner, field_name, file_id, range) in collected {
+        if let DynamicFieldOwner::Table(table) = owner {
+            if let Some(prototype) = metatable_index_owner(db, table)
+                && !owner_has_member(db, &prototype, field_name)
+            {
+                propagated.push((prototype, field_name.clone(), *file_id, *range));
+            }
+            continue;
+        }
+        let DynamicFieldOwner::Type(type_id) = owner else {
+            continue;
+        };
         let config = db.get_file_emmyrc(*file_id);
         let position = match scoped_globals_by_config
             .iter()
@@ -2057,17 +2211,6 @@ fn propagate_dynamic_fields_to_super_types(
             }
         };
         let scoped_globals = &scoped_globals_by_config[position].1;
-        if let DynamicFieldOwner::Table(table) = owner {
-            if let Some(prototype) = metatable_index_owner(db, table)
-                && !owner_has_member(db, &prototype, field_name)
-            {
-                propagated.push((prototype, field_name.clone(), *file_id, *range));
-            }
-            continue;
-        }
-        let DynamicFieldOwner::Type(type_id) = owner else {
-            continue;
-        };
         let mut super_types = Vec::new();
         type_id.collect_super_types(db, &mut super_types);
         for super_type in super_types {

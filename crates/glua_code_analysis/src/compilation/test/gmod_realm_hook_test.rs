@@ -1703,21 +1703,33 @@ mod test {
         );
     }
 
+    /// Without a `/lua/` anchor the hints read the file's place in its
+    /// workspace: a `server/` directory the workspace itself holds follows
+    /// the same convention it would under `lua/`, while directory names
+    /// outside the workspace stay invisible to the hints.
     #[gtest]
-    fn test_no_lua_anchor_does_not_infer_from_unrelated_parent_directory_names() {
+    fn test_no_lua_anchor_honors_workspace_directory_names() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
 
-        // No /lua/ anchor and no known GMod content-tree hint (addons/gamemodes),
-        // so `/server/` in the path must NOT force Server realm.
         let file_id = ws.def_file("workspace/server/plain.lua", "local x = true");
+        let plain_id = ws.def_file("workspace/plain.lua", "local x = true");
 
-        assert_eq!(
-            ws.get_db_mut()
-                .get_gmod_infer_index()
+        let infer_index = ws.get_db_mut().get_gmod_infer_index();
+        let realm_of = |file_id| {
+            infer_index
                 .get_realm_file_metadata(&file_id)
-                .map(|metadata| metadata.inferred_realm),
-            Some(GmodRealm::Shared)
+                .map(|metadata| metadata.inferred_realm)
+        };
+        assert_eq!(
+            realm_of(file_id),
+            Some(GmodRealm::Server),
+            "a server directory inside the workspace should be detected as Server without a /lua/ anchor"
+        );
+        assert_eq!(
+            realm_of(plain_id),
+            Some(GmodRealm::Shared),
+            "a file no convention names should stay Shared"
         );
     }
 
@@ -3695,6 +3707,57 @@ end
             false,
             GmodRealm::Server,
         );
+    }
+
+    /// A workspace opened at a folder the GMod path anchors do not cover still
+    /// resolves its files relative to the workspace root: a dynamic loader
+    /// reaches the plugin files it scans there too.
+    #[gtest]
+    fn test_load_index_dynamic_loader_reaches_files_without_a_gmod_path_anchor() {
+        let mut ws = VirtualWorkspace::new();
+        set_gmod_enabled(&mut ws);
+
+        let plugin_id = ws.def_file("plugins/challenges/sh_plugin.lua", "return true");
+        ws.def_file(
+            "gamemode/sh_loader.lua",
+            r#"
+            local _, folders = file.Find("plugins/*", "LUA")
+            for _, dir in ipairs(folders) do
+                AddCSLuaFile("plugins/" .. dir .. "/sh_plugin.lua")
+                include("plugins/" .. dir .. "/sh_plugin.lua")
+            end
+            "#,
+        );
+        ws.def_file("gamemode/init.lua", r#"include("sh_loader.lua")"#);
+        ws.def_file("gamemode/cl_init.lua", r#"include("sh_loader.lua")"#);
+
+        expect_dynamic_load_info(
+            &mut ws,
+            plugin_id,
+            GmodStateMask::SHARED,
+            true,
+            GmodRealm::Shared,
+        );
+    }
+
+    /// A file named after a GMod realm convention (`shared.lua`) keeps its
+    /// filename hint when no GMod path anchor covers the workspace: the hint
+    /// reads the file's place in its workspace, not its place on disk.
+    #[gtest]
+    fn test_shared_filename_hint_holds_without_a_gmod_path_anchor() {
+        let mut ws = VirtualWorkspace::new();
+        set_gmod_enabled(&mut ws);
+
+        let shared_file_id = ws.def_file("plugins/myplugin/stuff/shared.lua", "return {}");
+
+        let metadata = ws
+            .get_db_mut()
+            .get_gmod_infer_index()
+            .get_realm_file_metadata(&shared_file_id)
+            .cloned()
+            .expect("expected realm metadata");
+        assert_eq!(metadata.filename_hint, Some(GmodRealm::Shared));
+        assert_eq!(metadata.inferred_realm, GmodRealm::Shared);
     }
 
     #[gtest]

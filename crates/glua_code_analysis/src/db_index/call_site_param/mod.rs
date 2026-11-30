@@ -365,7 +365,7 @@ impl CallSiteParamIndex {
     /// then source order.
     fn refold(&mut self, slots: HashSet<ParamSlot>) {
         for (signature_id, param_idx) in slots {
-            derivation::note_write(|| FactKey::Contrib(signature_id, param_idx));
+            derivation::note_write(|| FactKey::contrib(signature_id, param_idx));
             let mut accumulator: Option<CallSiteParamAccumulator> = None;
             let mut complete = true;
             for (file_id, source) in self
@@ -503,13 +503,13 @@ impl CallSiteParamIndex {
         signature_id: &LuaSignatureId,
         param_idx: usize,
     ) -> Option<&LuaTypeFact> {
-        derivation::note_read(|| FactKey::Contrib(*signature_id, param_idx));
+        derivation::note_read(|| FactKey::contrib(*signature_id, param_idx));
         self.inferred_param(signature_id, param_idx)
     }
 
     /// Whether any call or callback receiver contributed evidence for the parameter, typed or not.
     pub fn has_param_evidence(&self, signature_id: &LuaSignatureId, param_idx: usize) -> bool {
-        derivation::note_read(|| FactKey::Contrib(*signature_id, param_idx));
+        derivation::note_read(|| FactKey::contrib(*signature_id, param_idx));
         self.contributors.contains_key(&(*signature_id, param_idx))
     }
 
@@ -568,12 +568,13 @@ impl CallSiteParamIndex {
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
         match key {
             FactKey::Contrib(signature_id, param_idx) => {
-                if self.contributors.contains_key(&(*signature_id, *param_idx)) {
+                let param_idx = *param_idx as usize;
+                if self.contributors.contains_key(&(*signature_id, param_idx)) {
                     derivation::fingerprint_of(
                         &self
                             .inferred_params
                             .get(signature_id)
-                            .and_then(|params| params.get(param_idx)),
+                            .and_then(|params| params.get(&param_idx)),
                     )
                 } else {
                     derivation::ABSENT
@@ -634,7 +635,7 @@ impl LuaIndex for CallSiteParamIndex {
 
     fn clear(&mut self) {
         for (signature_id, param_idx) in self.contributors.keys() {
-            derivation::note_write(|| FactKey::Contrib(*signature_id, *param_idx));
+            derivation::note_write(|| FactKey::contrib(*signature_id, *param_idx));
         }
         for (file_id, held) in self.file_contributions.iter() {
             derivation::note_write(|| FactKey::CallSiteFile(*file_id));

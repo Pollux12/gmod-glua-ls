@@ -1178,7 +1178,7 @@ mod tests {
         let [read] = reads.as_slice() else {
             panic!("expected one read, got {reads:?}");
         };
-        let member = FactKey::Member(member_id);
+        let member = FactKey::member(member_id);
         assert!(member.is_base());
         assert_eq!(read.base(), Some(member.clone()));
         let fingerprint = |index: &LuaMemberIndex, key: &FactKey| {
@@ -1213,7 +1213,7 @@ mod tests {
         let [read] = reads.as_slice() else {
             panic!("expected one read, got {reads:?}");
         };
-        assert_eq!(read.key(), &FactKey::MemberHome(member_id));
+        assert_eq!(read.key(), &FactKey::member_home(member_id));
         let fingerprint = |index: &LuaMemberIndex, key: &FactKey| {
             derivation::in_file(Some(file_id), || index.fact_fingerprint(key))
         };
@@ -1685,8 +1685,8 @@ mod tests {
             assert_eq!(index.get_current_owner(&id), Some(&home), "{order:?}");
             assert!(owner_member_ids(&index, &home).contains(&id), "{order:?}");
             assert_eq!(
-                index.fact_fingerprint(&FactKey::Member(id)),
-                filed_only.fact_fingerprint(&FactKey::Member(id)),
+                index.fact_fingerprint(&FactKey::member(id)),
+                filed_only.fact_fingerprint(&FactKey::member(id)),
                 "{order:?}"
             );
         }

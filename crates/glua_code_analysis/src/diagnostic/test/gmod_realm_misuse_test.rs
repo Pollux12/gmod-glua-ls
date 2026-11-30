@@ -1660,4 +1660,75 @@ mod tests {
     fn a_member_declared_only_in_another_realm_may_come_from_a_function_index() {
         assert_eq!(realm_reports_in_tool(true), 0);
     }
+
+    /// A workspace opened at the gamemode folder itself has no `gamemodes/`
+    /// ancestor, so files outside `gamemode/` carry no GMod-relative path.
+    /// Such a file named like `shared.lua` then has no realm hint to fall
+    /// back on, its `include` edges carry no states, and the plugin's shared
+    /// files keep only `AddCSLuaFile`'s client availability: a server-only
+    /// call inside them reads as a cross-realm mismatch.
+    #[gtest]
+    fn no_realm_mismatch_for_files_a_dynamic_loader_loads_without_a_gmod_path_anchor() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatchHeuristic);
+
+        let callback_id = ws.def_file(
+            "plugins/challenges/challenges/sh_data.lua",
+            r#"
+                ServerOnlyApi()
+            "#,
+        );
+        ws.def_file(
+            "plugins/challenges/sv_api.lua",
+            r#"
+                function ServerOnlyApi()
+                end
+            "#,
+        );
+        ws.def_file(
+            "plugins/challenges/challenges/shared.lua",
+            r#"
+                AddCSLuaFile("sh_data.lua")
+                include("sh_data.lua")
+            "#,
+        );
+        ws.def_file(
+            "plugins/challenges/sh_plugin.lua",
+            r#"
+                cityrp.util.Include("challenges/shared.lua")
+            "#,
+        );
+        ws.def_file(
+            "gamemode/sh_loader.lua",
+            r#"
+                local _, folders = file.Find("plugins/*", "LUA")
+                for _, dir in ipairs(folders) do
+                    AddCSLuaFile("plugins/" .. dir .. "/sh_plugin.lua")
+                    include("plugins/" .. dir .. "/sh_plugin.lua")
+                end
+            "#,
+        );
+        ws.def_file("gamemode/init.lua", r#"include("sh_loader.lua")"#);
+        ws.def_file("gamemode/cl_init.lua", r#"include("sh_loader.lua")"#);
+
+        let code = Some(NumberOrString::String(
+            DiagnosticCode::GmodRealmMismatchHeuristic
+                .get_name()
+                .to_string(),
+        ));
+        let messages = ws
+            .analysis
+            .diagnose_file(callback_id, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == code)
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert_that!(messages, is_empty());
+    }
 }

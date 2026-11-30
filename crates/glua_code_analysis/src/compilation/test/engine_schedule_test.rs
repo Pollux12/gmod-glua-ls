@@ -52,7 +52,7 @@ mod test {
 
     /// The whole-file passes run once the statements have settled, so a read
     /// that settles only at the last stage runs none of them again, nor the
-    /// derivation of any of the file's five calls or one closure.
+    /// derivation of any of the file's six calls or one closure.
     #[test]
     fn whole_file_passes_run_once_when_a_read_settles_at_the_last_stage() {
         let mut ws = gmod_workspace();
@@ -63,7 +63,7 @@ mod test {
             "addons/probe/lua/autorun/server/sv_probe.lua",
             r#"Lib = {}
 Lib.Undeclared()
-local function greet(name) return name end
+local function greet(name) return tostring(name) end
 greet(Lib.Missing)
 local handler = Lib.Handler or greet
 handler("x")
@@ -86,10 +86,10 @@ net.Broadcast()
                 .count();
             assert_eq!(stats.evaluations(kind), sites, "{kind:?}");
         }
-        assert_eq!(stats.evaluations(DerivationKind::CallTarget), 5);
-        assert_eq!(stats.evaluations(DerivationKind::NetFlows), 5);
+        assert_eq!(stats.evaluations(DerivationKind::CallTarget), 6);
+        assert_eq!(stats.evaluations(DerivationKind::NetFlows), 6);
         assert_eq!(stats.evaluations(DerivationKind::NetHelper), 1);
-        assert_eq!(stats.evaluations(DerivationKind::CallSiteParam), 5);
+        assert_eq!(stats.evaluations(DerivationKind::CallSiteParam), 6);
     }
 
     /// The helper scan reads what a file's signatures declare, so a return
@@ -201,8 +201,8 @@ end
                 .count()
         };
 
-        assert!(user_readers(FactKey::MemberOwnerFields(widget.clone())) > 0);
-        assert_eq!(user_readers(FactKey::MemberOwnerMap(widget)), 0);
+        assert!(user_readers(FactKey::member_owner_fields(widget.clone())) > 0);
+        assert_eq!(user_readers(FactKey::member_owner_map(widget)), 0);
     }
 
     #[test]

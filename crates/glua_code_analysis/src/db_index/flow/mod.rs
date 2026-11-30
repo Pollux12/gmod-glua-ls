@@ -3,7 +3,7 @@ mod flow_node;
 use super::SiteList;
 mod flow_tree;
 
-use crate::db_index::cow_shards::{CowCell, CowShards};
+use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards};
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet};
 
@@ -26,7 +26,7 @@ use super::traits::LuaIndex;
 
 #[derive(Debug, Clone)]
 pub struct LuaFlowIndex {
-    file_flow_tree: CowCell<HashMap<FileId, FlowTree>>,
+    file_flow_tree: CowFileMap<FlowTree>,
     /// [`FlowTree::content_fingerprint`] of each stored tree.
     flow_tree_fingerprints: CowCell<HashMap<FileId, Fingerprint>>,
     special_call_effects: CowShards<FileId, HashMap<TextSize, SiteList<LuaSpecialCallEffect>>>,
@@ -71,7 +71,7 @@ impl LuaFlowIndex {
         self.file_flow_tree.get(file_id)
     }
 
-    pub fn flow_trees(&self) -> impl Iterator<Item = (&FileId, &FlowTree)> {
+    pub fn flow_trees(&self) -> impl Iterator<Item = (FileId, &FlowTree)> {
         self.file_flow_tree.iter()
     }
 
@@ -343,6 +343,22 @@ impl LuaFlowIndex {
                             .max(1)
                     })
             }
+            FactKey::SpecialCallForDecl(file_id, decl_id) => {
+                let var_ref_id = VarRefId::VarRef(*decl_id);
+                let mut effects = self
+                    .effects_in(file_id)
+                    .filter(|(_, effect)| effect.may_narrow(&var_ref_id))
+                    .peekable();
+                if effects.peek().is_none() {
+                    return derivation::ABSENT;
+                }
+                effects
+                    .map(|(position, effect)| {
+                        derivation::fingerprint_of(&(derivation::Local(position), &effect.target))
+                    })
+                    .fold(0, Fingerprint::wrapping_add)
+                    .max(1)
+            }
             FactKey::SpecialCallFor(file_id, var_ref_id) => {
                 let mut effects = self
                     .effects_in(file_id)
@@ -409,9 +425,9 @@ impl LuaIndex for LuaFlowIndex {
             for file_id in self
                 .file_flow_tree
                 .keys()
-                .chain(self.special_call_effects.keys())
+                .chain(self.special_call_effects.keys().copied())
             {
-                derivation::note_write(|| FactKey::FlowTree(*file_id));
+                derivation::note_write(|| FactKey::FlowTree(file_id));
             }
             for (file_id, effects) in &self.special_call_effects {
                 for position in effects.keys() {

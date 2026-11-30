@@ -298,7 +298,7 @@ fn build_sig_id_signature_help(
     };
 
     let mut signatures = vec![signature_info];
-    for overload in &signature.overloads {
+    for overload in signature.overloads() {
         let signature = build_doc_function_signature_help(
             builder,
             overload,

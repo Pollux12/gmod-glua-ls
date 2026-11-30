@@ -33,21 +33,6 @@ pub type MemberQueryLocalKey = (LuaSyntaxId, LuaType, Option<GmodRealm>, Gates);
 
 pub type FlowCacheInnerKey = (FlowId, GmodRealm, FlowOrigin);
 
-trait IsEmpty {
-    fn is_empty(&self) -> bool;
-}
-
-impl<K, V, S> IsEmpty for std::collections::HashMap<K, V, S> {
-    fn is_empty(&self) -> bool {
-        std::collections::HashMap::is_empty(self)
-    }
-}
-
-impl<K, S> IsEmpty for std::collections::HashSet<K, S> {
-    fn is_empty(&self) -> bool {
-        std::collections::HashSet::is_empty(self)
-    }
-}
 pub type FlowEntries = TrackedMap<FlowCacheInnerKey, CacheEntry<Arc<LuaType>>>;
 
 /// The classes the configured scripted-class scopes bind global singleton
@@ -187,7 +172,7 @@ pub struct LuaInferCache {
     transaction: Option<Box<transaction::CacheUndo>>,
     pub expr_cache: TrackedMap<LuaSyntaxId, CacheEntry<LuaType>>,
     pub member_query_cache: TrackedMap<(LuaSyntaxId, LuaType), Result<LuaType, InferFailReason>>,
-    pub member_query_in_progress: FxHashSet<(LuaSyntaxId, LuaType)>,
+    pub member_query_in_progress: Vec<(LuaSyntaxId, LuaType)>,
     pub member_query_local_cache: FxHashMap<MemberQueryLocalKey, Result<LuaType, InferFailReason>>,
     member_query_local_scope: derivation::ScopeMark,
     /// Expressions being inferred, and where each began: reaching one again
@@ -824,21 +809,17 @@ impl LuaInferCache {
         crate::semantic::member::record_member_slot_read(db, &owner, &key);
     }
 
-    /// Drops every memo a write may have made stale. Tracked entries stay:
-    /// each is checked against its reads when next used.
+    /// Drops every memo a write may have made stale while retaining table
+    /// capacity for the rest of the pass. Tracked entries stay: each is
+    /// checked against its reads when next used.
     pub fn clear(&mut self) {
-        fn empty<M: Default + IsEmpty>(map: &mut M) {
-            if !map.is_empty() {
-                *map = M::default();
-            }
-        }
         self.expr_cache.clear_local();
         self.condition_flow_cache.clear_local();
         self.member_query_cache.clear_local();
         self.member_query_in_progress.clear();
         self.normal_flow_in_progress.clear();
         self.member_query_local_cache.clear();
-        empty(&mut self.expr_in_progress);
+        self.expr_in_progress.clear();
         self.expr_var_ref_id_cache.clear_local();
         self.call_returns_never_cache.clear_local();
         self.local_class_table_member_ids_cache.clear_local();
@@ -854,40 +835,51 @@ impl LuaInferCache {
             }
         }
         self.clear_keyed_flow_locals();
-        empty(&mut self.call_cache_local);
+        self.call_cache_local.clear();
         self.call_arg_types_cache.clear_local();
-        empty(&mut self.generic_call_bindings.0);
+        self.generic_call_bindings.0.clear();
         self.flow_query_realm = None;
-        empty(&mut self.baseline_flow_memo);
+        self.baseline_flow_memo.clear();
         self.baseline_flow_depth = 0;
         self.baseline_root = None;
-        empty(&mut self.unambiguous_int_const_cache.0);
+        self.unambiguous_int_const_cache.0.clear();
         self.decl_name_index = None;
-        empty(&mut self.index_ref_origin_type_cache);
+        self.index_ref_origin_type_cache.clear();
         self.keyed.clear();
-        empty(&mut self.param_type_cache.0);
-        empty(&mut self.param_type_source_cache.0);
-        empty(&mut self.field_literal_narrowing);
+        self.param_type_cache.0.clear();
+        self.param_type_source_cache.0.clear();
+        self.field_literal_narrowing.clear();
         self.self_type_cache.clear_local();
         self.self_base_seed = None;
         self.gamemode_class_cache.clear_local();
 
-        empty(&mut self.decl_cache.0);
-        empty(&mut self.for_range_iter_var_type_cache.0);
-        empty(&mut self.in_place_ipairs_transform_cache.0);
+        self.decl_cache.0.clear();
+        self.for_range_iter_var_type_cache.0.clear();
+        self.in_place_ipairs_transform_cache.0.clear();
         self.owner_raw_member_type_cache.clear_local();
         self.dynamic_field_type_cache.clear_local();
         self.dynamic_field_definition_syntax_cache.clear_local();
-        empty(&mut self.dynamic_field_resolving);
-        empty(&mut self.vgui_parent_fallback_calls);
-        empty(&mut self.vgui_parent_chain_calls);
-        empty(&mut self.local_function_call_sites_cache);
-        empty(&mut self.signature_is_generic_cache.0);
+        self.dynamic_field_resolving.clear();
+        self.vgui_parent_fallback_calls.clear();
+        self.vgui_parent_chain_calls.clear();
+        self.local_function_call_sites_cache.clear();
+        self.signature_is_generic_cache.0.clear();
     }
 
     /// [`Self::clear`]s a memo stored between evaluations, and frees the room
-    /// its local values took.
+    /// its local values took. A memo is parked before it is stored; `clear` on
+    /// its own keeps table capacity for the rest of the pass.
     pub fn park(&mut self) {
+        fn release_map<K, V, S: Default>(map: &mut std::collections::HashMap<K, V, S>) {
+            if map.capacity() > 0 {
+                *map = std::collections::HashMap::default();
+            }
+        }
+        fn release_set<T, S: Default>(set: &mut std::collections::HashSet<T, S>) {
+            if set.capacity() > 0 {
+                *set = std::collections::HashSet::default();
+            }
+        }
         for key in std::mem::take(&mut self.flow_local_keys) {
             if let Some(entries) = self.flow_node_cache.get_mut(&key) {
                 entries.clear_local();
@@ -901,6 +893,28 @@ impl LuaInferCache {
             }
         }
         self.clear();
+        release_map(&mut self.expr_in_progress);
+        release_map(&mut self.call_cache_local);
+        release_map(&mut self.generic_call_bindings.0);
+        release_map(&mut self.baseline_flow_memo);
+        release_map(&mut self.unambiguous_int_const_cache.0);
+        release_map(&mut self.index_ref_origin_type_cache);
+        release_map(&mut self.param_type_cache.0);
+        release_map(&mut self.param_type_source_cache.0);
+        release_map(&mut self.field_literal_narrowing);
+        release_map(&mut self.decl_cache.0);
+        release_map(&mut self.for_range_iter_var_type_cache.0);
+        release_map(&mut self.in_place_ipairs_transform_cache.0);
+        release_map(&mut self.dynamic_field_resolving);
+        release_set(&mut self.vgui_parent_fallback_calls);
+        release_set(&mut self.vgui_parent_chain_calls);
+        release_map(&mut self.local_function_call_sites_cache);
+        release_map(&mut self.signature_is_generic_cache.0);
+        release_map(&mut self.member_query_local_cache);
+        release_set(&mut self.normal_flow_in_progress);
+        if self.member_query_in_progress.capacity() > 0 {
+            self.member_query_in_progress = Vec::new();
+        }
         macro_rules! release {
             ($($field:ident),+ $(,)?) => {
                 $(self.$field.release_local();)+
@@ -1018,6 +1032,7 @@ impl LuaInferCache {
         }
         self.capture_new_flow(cache_key);
         let by_flow = self.flow_node_cache.entry(cache_key.clone()).or_default();
+        by_flow.reserve_for(visited_flow_ids.len() + 1, provenance.is_some());
         for visited_flow_id in visited_flow_ids {
             by_flow.insert(
                 (*visited_flow_id, query_realm, origin),

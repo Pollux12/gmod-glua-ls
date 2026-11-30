@@ -39,7 +39,7 @@ pub struct Vfs {
     /// [`Vfs::order_key_for_path`].
     order_roots: Vec<(String, u8)>,
     remote_file_id_map: FxHashMap<Uri, FileId>,
-    file_data: Vec<Option<FileContent>>,
+    file_data: Vec<Option<Arc<FileContent>>>,
     line_index_map: FxHashMap<FileId, Arc<OnceLock<LineIndex>>>,
     tree_map: FxHashMap<FileId, Arc<OnceLock<LuaSyntaxTree>>>,
     emmyrc: Option<Arc<Emmyrc>>,
@@ -112,7 +112,7 @@ impl EvictedVfsData {
 #[derive(Debug, Clone)]
 struct Staged {
     /// `None` when the file is deleted.
-    content: Option<FileContent>,
+    content: Option<Arc<FileContent>>,
     parsed: Option<(LuaSyntaxTree, LineIndex)>,
 }
 
@@ -197,7 +197,7 @@ impl Vfs {
     pub fn file_at(&self, uri: &Uri) -> Option<FileId> {
         let path = uri_to_file_path(uri)?;
         crate::db_index::derivation::note_read(|| {
-            crate::db_index::derivation::FactKey::PathFile(Arc::from(path.as_path()))
+            crate::db_index::derivation::FactKey::path_file(path.clone())
         });
         self.occupant(&path)
     }
@@ -376,11 +376,13 @@ impl Vfs {
         if content.is_none() {
             self.deleted.insert(fid);
         }
-        let content = content.map(|content| FileContent {
-            content,
-            is_remote,
-            version,
-            revision,
+        let content = content.map(|content| {
+            Arc::new(FileContent {
+                content,
+                is_remote,
+                version,
+                revision,
+            })
         });
         let parsed = parsed.filter(|_| content.is_some());
         self.staged.insert(fid, Staged { content, parsed })
@@ -576,8 +578,8 @@ impl Vfs {
 
     fn latest(&self, file_id: &FileId) -> Option<&FileContent> {
         match self.staged.get(file_id) {
-            Some(staged) => staged.content.as_ref(),
-            None => self.file_data.get(file_id.id as usize)?.as_ref(),
+            Some(staged) => staged.content.as_deref(),
+            None => self.file_data.get(file_id.id as usize)?.as_deref(),
         }
     }
 
@@ -790,7 +792,7 @@ impl Vfs {
                 .and_then(Option::as_mut),
         };
         if let Some(content) = latest {
-            content.version = version;
+            Arc::make_mut(content).version = version;
         }
     }
 
@@ -805,7 +807,7 @@ impl Vfs {
             .get_mut(id.id as usize)
             .and_then(Option::as_mut);
         for content in staged.into_iter().chain(taken) {
-            content.version = None;
+            Arc::make_mut(content).version = None;
         }
     }
 

@@ -50,13 +50,38 @@ impl<T> Recorded<T> {
         Self { value, reads }
     }
 
-    fn holds(&self, db: &DbIndex) -> bool {
-        derivation::detached(unit_id(), || {
-            self.reads
-                .iter()
-                .all(|(key, seen)| db.fact_fingerprint(key) == *seen)
-        })
-        .0
+    fn holds_with_delta(
+        &self,
+        db: &DbIndex,
+        delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
+    ) -> bool {
+        let mut cache = FxHashMap::default();
+        self.holds_cached_with_delta(db, &mut cache, delta)
+    }
+
+    fn holds_cached_with_delta(
+        &self,
+        db: &DbIndex,
+        cache: &mut FxHashMap<HashedKey, Fingerprint>,
+        delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
+    ) -> bool {
+        let mut check = || {
+            let graph = db.reader_graph();
+            self.reads.iter().all(|(key, seen)| {
+                if delta.is_some_and(|delta| !delta.may_have_moved(key)) {
+                    return true;
+                }
+                let current = *cache
+                    .entry(key.clone())
+                    .or_insert_with(|| graph.current_fingerprint(key, |k| db.fact_fingerprint(k)));
+                current == *seen
+            })
+        };
+        if derivation::recording() {
+            derivation::detached(unit_id(), check).0
+        } else {
+            check()
+        }
     }
 }
 
@@ -202,7 +227,10 @@ impl SharedDiagnosticComponentCache {
             Some(shared) => shared,
             None => {
                 let _phase = crate::profile::PhaseGuard::new("shared diagnostics: refresh");
-                let shared = refresh(compilation.get_db(), &mut state);
+                let delta = state
+                    .checked
+                    .and_then(|checked| compilation.delta_since(checked));
+                let shared = refresh(compilation.get_db(), &mut state, delta);
                 state.shared = Some(shared.clone());
                 state.checked = Some(revision);
                 shared
@@ -216,7 +244,11 @@ impl SharedDiagnosticComponentCache {
 }
 
 /// Brings every unit of `state` up to `db` and assembles the shared data.
-fn refresh(db: &DbIndex, state: &mut CacheState) -> Arc<SharedDiagnosticData> {
+fn refresh(
+    db: &DbIndex,
+    state: &mut CacheState,
+    delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
+) -> Arc<SharedDiagnosticData> {
     let module_index = db.get_module_index();
     // Callee resolution for a main workspace can select declarations from
     // compatible library and std workspaces, so realms cover every local file.
@@ -236,20 +268,20 @@ fn refresh(db: &DbIndex, state: &mut CacheState) -> Arc<SharedDiagnosticData> {
     rayon::scope(|s| {
         s.spawn(|_| {
             realms = Some(crate::profile::phase("shared diagnostics: realms", || {
-                refresh_realms(db, &local_file_ids, &main_workspace_ids, held_realms)
+                refresh_realms(db, &local_file_ids, &main_workspace_ids, held_realms, delta)
             }));
         });
         s.spawn(|_| {
             required_fields = Some(crate::profile::phase(
                 "shared diagnostics: required fields",
-                || refresh_required_fields(db, held_required_fields),
+                || refresh_required_fields(db, held_required_fields, delta),
             ));
         });
         s.spawn(|_| {
             sorted_send_flows = Some(crate::profile::phase(
                 "shared diagnostics: send flows",
                 || match held_send_flows {
-                    Some(held) if held.holds(db) => (held, false),
+                    Some(held) if held.holds_with_delta(db, delta) => (held, false),
                     _ => (
                         Recorded::compute(db, || {
                             Arc::new(precompute_sorted_send_flows(
@@ -329,6 +361,7 @@ fn refresh_realms(
     local_file_ids: &[FileId],
     main_workspace_ids: &[WorkspaceId],
     mut held: RealmState,
+    delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
 ) -> (RealmState, Vec<FileId>) {
     let module_index = db.get_module_index();
     let includes = |workspace_id: WorkspaceId, file_id: FileId| {
@@ -353,8 +386,10 @@ fn refresh_realms(
         .map(|file_id| (*file_id, held.file_realms.remove(file_id)))
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(file_id, held)| match held {
-            Some(held) if held.holds(db) => (file_id, held, false),
+        .map_init(FxHashMap::default, |fp_cache, (file_id, held)| match held {
+            Some(held) if held.holds_cached_with_delta(db, fp_cache, delta) => {
+                (file_id, held, false)
+            }
             held => (
                 file_id,
                 compute_file_realms(db, file_id, held.as_ref()),
@@ -469,6 +504,7 @@ fn same_parts<T>(
 fn refresh_required_fields(
     db: &DbIndex,
     mut held: RequiredFieldsState,
+    delta: Option<crate::compilation::IndexDeltaSlice<'_>>,
 ) -> (RequiredFieldsState, usize, Vec<LuaTypeDeclId>) {
     let type_ids = db
         .get_type_index()
@@ -482,8 +518,10 @@ fn refresh_required_fields(
         .map(|type_id| (type_id.clone(), held.chains.remove(type_id)))
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(type_id, held)| match held {
-            Some(held) if held.holds(db) => (type_id, held, false),
+        .map_init(FxHashMap::default, |fp_cache, (type_id, held)| match held {
+            Some(held) if held.holds_cached_with_delta(db, fp_cache, delta) => {
+                (type_id, held, false)
+            }
             held => {
                 let Recorded { value, reads } = Recorded::compute(db, || {
                     type_id.collect_super_types_with_self(db, LuaType::Ref(type_id.clone()))
@@ -507,16 +545,22 @@ fn refresh_required_fields(
         })
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(owner_id, held)| match held {
-            Some(held) if held.holds(db) => (owner_id, held, false),
-            held => {
-                let Recorded { value, reads } =
-                    Recorded::compute(db, || own_field_requirements(db, &owner_id, &mut || false));
-                let held = held.and_then(|held| held.value);
-                let value = value.map(|own| keep_equal(held.as_ref(), own));
-                (owner_id, Recorded { value, reads }, true)
-            }
-        })
+        .map_init(
+            FxHashMap::default,
+            |fp_cache, (owner_id, held)| match held {
+                Some(held) if held.holds_cached_with_delta(db, fp_cache, delta) => {
+                    (owner_id, held, false)
+                }
+                held => {
+                    let Recorded { value, reads } = Recorded::compute(db, || {
+                        own_field_requirements(db, &owner_id, &mut || false)
+                    });
+                    let held = held.and_then(|held| held.value);
+                    let value = value.map(|own| keep_equal(held.as_ref(), own));
+                    (owner_id, Recorded { value, reads }, true)
+                }
+            },
+        )
         .collect::<Vec<_>>();
     let mut rebuilt_own_fields = own_fields
         .iter()

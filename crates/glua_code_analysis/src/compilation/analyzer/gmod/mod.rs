@@ -13,8 +13,8 @@ use glua_parser::{
     LuaDocTag, LuaDocTagFileparam, LuaDocTagRealm, LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr,
     LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken,
     LuaLocalFuncStat, LuaLocalName, LuaLocalStat, LuaNameExpr, LuaParamName, LuaRepeatStat,
-    LuaStat, LuaSyntaxId, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr, LuaWhileStat,
-    NumberResult, PathTrait,
+    LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr,
+    LuaWhileStat, NumberResult, PathTrait,
 };
 
 use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id};
@@ -634,11 +634,11 @@ impl HelperRegistryBuilder {
         let Some(block) = closure.get_block() else {
             return;
         };
-        // Annotation libraries contain thousands of empty function stubs.
-        // They can carry net metadata, but they cannot be wrapper bodies.
-        // Checking for a first statement is constant-time and avoids walking
-        // every empty stub's red subtree during the signature scan.
-        if block.get_stats().next().is_none() {
+        // Annotation libraries contain thousands of empty function stubs, and
+        // pure getters/constructors contain no calls at all. Neither can be a
+        // wrapper body or net helper.
+        if block.get_stats().next().is_none() || block.descendants::<LuaCallExpr>().next().is_none()
+        {
             return;
         }
         let global_path = global_call_path_for_signature_closure(db, signature_id, &closure)
@@ -997,25 +997,37 @@ pub(super) fn net_producing_function_names(
         pending_names.sort_unstable();
         pending_decls
             .sort_unstable_by_key(|decl_id| (decl_id.file_id.id, u32::from(decl_id.position)));
-        let mut sites: Vec<(FileId, Vec<LuaSyntaxId>)> = Vec::new();
+        // Group all sites for this BFS level by file so each file's syntax
+        // tree is resolved once per level instead of once per pending name.
+        let mut by_file: std::collections::BTreeMap<FileId, Vec<LuaSyntaxId>> =
+            std::collections::BTreeMap::new();
         for name in pending_names.drain(..) {
             let mut files = reference_index
                 .files_referencing_name(&name)
                 .into_iter()
                 .collect::<Vec<_>>();
             files.sort_unstable();
-            sites.extend(files.into_iter().map(|file_id| {
-                (
-                    file_id,
-                    reference_index.name_references_in_file(&name, file_id),
-                )
-            }));
+            for file_id in files {
+                by_file
+                    .entry(file_id)
+                    .or_default()
+                    .extend(reference_index.name_references_in_file(&name, file_id));
+            }
         }
-        sites.extend(
-            pending_decls
-                .drain(..)
-                .map(|decl_id| (decl_id.file_id, decl_read_sites(db, decl_id))),
-        );
+        for decl_id in pending_decls.drain(..) {
+            by_file
+                .entry(decl_id.file_id)
+                .or_default()
+                .extend(decl_read_sites(db, decl_id));
+        }
+        let sites: Vec<(FileId, Vec<LuaSyntaxId>)> = by_file
+            .into_iter()
+            .map(|(file_id, mut file_sites)| {
+                file_sites.sort_unstable();
+                file_sites.dedup();
+                (file_id, file_sites)
+            })
+            .collect();
         let expansions = super::parallel::map_items_recorded(&sites, |(file_id, sites)| {
             expand_sites(db, *file_id, sites)
         });
@@ -1049,19 +1061,40 @@ pub(super) fn net_producing_function_names(
 ///
 fn expand_sites(db: &DbIndex, file_id: FileId, sites: &[LuaSyntaxId]) -> NetNameExpansion {
     let mut expansion = NetNameExpansion::default();
+    let vfs = db.get_vfs();
+    let mut root: Option<LuaSyntaxNode> = None;
+    let mut last_top_range: Option<TextRange> = None;
     for syntax_id in sites {
+        let range = syntax_id.get_range();
         // The site's closure and the statement naming it lie within the
-        // top-level statement around the site.
-        let Some(root) = db
-            .get_vfs()
-            .syntax_tree_around(&file_id, syntax_id.get_range())
-            .map(|tree| tree.get_red_root())
-        else {
+        // top-level statement around the site. Reuse the recorded top-level
+        // statement and red root when consecutive sites share the same one.
+        if last_top_range.is_none_or(|top| !top.contains_range(range)) {
+            let Some(tree) = vfs.syntax_tree_around(&file_id, range) else {
+                continue;
+            };
+            if root.is_none() {
+                root = Some(tree.get_red_root());
+            }
+            last_top_range = None;
+        }
+        let Some(root_ref) = root.as_ref() else {
             continue;
         };
-        let Some(node) = syntax_id.to_node_from_root(&root) else {
+        let Some(node) = syntax_id.to_node_from_root(root_ref) else {
             continue;
         };
+        if last_top_range.is_none() {
+            last_top_range = node
+                .ancestors()
+                .find(|ancestor| {
+                    ancestor
+                        .parent()
+                        .and_then(|block| block.parent())
+                        .is_some_and(|chunk| chunk == *root_ref)
+                })
+                .map(|stmt| stmt.text_range());
+        }
         let Some((closure, name)) = node
             .ancestors()
             .filter_map(LuaClosureExpr::cast)
@@ -1235,6 +1268,10 @@ impl FileTreeScan {
         for name in self.duplicate_bare {
             self.bare.remove(&name);
         }
+        self.bare
+            .retain(|_, block| block.descendants::<LuaCallExpr>().next().is_some());
+        self.all_blocks
+            .retain(|block| block.descendants::<LuaCallExpr>().next().is_some());
         FileFunctionMap {
             bare: self.bare,
             all_blocks: self.all_blocks,
@@ -2634,10 +2671,24 @@ fn collect_vgui_forwarding_parent_calls(
         .collect::<HashSet<_>>();
     let mut file_ids = HashSet::default();
     for method_name in &forwarding_method_names {
-        file_ids.extend(
-            db.get_reference_index()
-                .files_with_index_references(&SmolStr::new(method_name)),
+        // Coupled to the scan's own condition below: an edge needs a colon
+        // call, whose IndexExpr site text contains the colon, so this drops
+        // only files the scan would discard anyway.
+        let candidates = db.get_reference_index().files_with_index_references(
+            &SmolStr::new(method_name),
+            |file_id, sites| {
+                let Some(text) = db.get_vfs().get_file_content(&file_id) else {
+                    return true;
+                };
+                sites.iter().any(|site| {
+                    site.get_kind() == LuaSyntaxKind::IndexExpr
+                        && text
+                            .get(std::ops::Range::<usize>::from(site.get_range()))
+                            .is_none_or(|source| source.contains(':'))
+                })
+            },
         );
+        file_ids.extend(candidates);
     }
     let mut file_ids = file_ids.into_iter().collect::<Vec<_>>();
     file_ids.sort_unstable();
@@ -5815,7 +5866,7 @@ fn is_define_baseclass_parent_alias(db: &DbIndex, member_id: &LuaMemberId) -> bo
         .get_file_metadata(&member_id.file_id)
         .is_some_and(|metadata| {
             metadata.define_baseclass_calls.iter().any(|call| {
-                define_baseclass_parent_alias_syntax_id(call) == *member_id.get_syntax_id()
+                define_baseclass_parent_alias_syntax_id(call) == member_id.get_syntax_id()
             })
         })
 }
@@ -5922,6 +5973,23 @@ fn synthesize_accessor_func(
 
     // Synthesize the setter: SetName(self: Class, value: valueType)
     let setter_syntax_id = call.syntax_id;
+    // The accessor-generator pass synthesizes the same setter at this exact
+    // member id. Two InsertOnly writers on one slot leave its value to the
+    // settle order, so the generator pass owns the slot whenever it collected
+    // a setter for the call, and this pass writes only the calls it does not.
+    if db
+        .get_accessor_func_call_index()
+        .calls_in(file_id)
+        .iter()
+        .any(|c| {
+            c.syntax_id == setter_syntax_id
+                && c.members
+                    .iter()
+                    .any(|m| m.syntax_id == setter_syntax_id && m.slot == 0)
+        })
+    {
+        return;
+    }
     let setter_name = format!("Set{accessor_name}");
     let setter_func = LuaFunctionType::new(
         AsyncState::None,
@@ -9072,8 +9140,7 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
         }
         let signature_id = db
             .get_call_target_index()
-            .target(self.file_id, call_expr.get_range())?
-            .declared?;
+            .role_target(self.file_id, call_expr.get_range())?;
         roles_from_signature(db, signature_id)?.select_for_call(call_expr)
     }
 }
@@ -9105,7 +9172,7 @@ fn roles_from_signature(
         roles.add_call_arg_role(&role);
     }
 
-    for overload in &signature.overloads {
+    for overload in signature.overloads() {
         if overload.get_call_arg_roles().is_empty() {
             continue;
         }
@@ -13826,7 +13893,28 @@ fn gmod_relative_path(db: &DbIndex, file_id: FileId) -> Option<String> {
         }
     }
 
-    None
+    // A workspace opened at a folder no anchor covers — the gamemode or addon
+    // folder itself — still places its files relative to the root it opened at.
+    let module_index = db.get_module_index();
+    if module_index.is_std(&file_id) {
+        return None;
+    }
+    let workspace_id = module_index.get_workspace_id(file_id)?;
+    let root = module_index
+        .workspaces()
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .map(|workspace| {
+            workspace
+                .root
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        })?;
+    let rest = path
+        .strip_prefix(root.trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))?;
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 fn rebuild_realm_metadata(
@@ -14048,9 +14136,11 @@ fn infer_realm_from_filename(db: &DbIndex, file_id: FileId) -> Option<GmodRealm>
 
     // Try to find /lua/ anchor first
     let search_str = if let Some(idx) = path_str.rfind("/lua/") {
-        &path_str[idx..]
+        path_str[idx..].to_string()
     } else {
-        // Fall back to full-path detection only for known GMod-like trees.
+        // Fall back to full-path detection only for known GMod-like trees,
+        // and otherwise to the file's place in its workspace, which keeps the
+        // hints clear of unrelated ancestor directory names the same way.
         let is_gmod_tree = components.iter().any(|segment| {
             matches!(
                 segment.as_str(),
@@ -14069,10 +14159,11 @@ fn infer_realm_from_filename(db: &DbIndex, file_id: FileId) -> Option<GmodRealm>
                     | "includes"
             )
         });
-        if !is_gmod_tree {
-            return None;
+        if is_gmod_tree {
+            path_str
+        } else {
+            format!("/{}", gmod_relative_path(db, file_id)?)
         }
-        &path_str
     };
 
     if search_str.contains("/client/") || search_str.contains("/cl/") {

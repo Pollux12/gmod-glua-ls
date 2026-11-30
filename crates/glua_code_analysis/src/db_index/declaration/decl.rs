@@ -15,18 +15,20 @@ pub struct LuaDecl {
     name: ArcIntern<SmolStr>,
     file_id: FileId,
     range: TextRange,
-    expr_id: Option<LuaSyntaxId>,
     initializer: Option<LuaDeclInitializer>,
     pub extra: LuaDeclExtra,
 }
+
+const _: () = assert!(std::mem::size_of::<LuaDecl>() <= 72);
 
 impl Hash for LuaDecl {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.as_str().hash(state);
         self.file_id.hash(state);
         self.range.hash_in_file(self.file_id, state);
-        self.expr_id.is_some().hash(state);
-        if let Some(expr_id) = &self.expr_id {
+        let value_syntax_id = self.get_value_syntax_id();
+        value_syntax_id.is_some().hash(state);
+        if let Some(expr_id) = &value_syntax_id {
             expr_id.hash_in_file(self.file_id, state);
         }
         self.initializer.is_some().hash(state);
@@ -70,7 +72,7 @@ pub enum LuaDeclExtra {
     Param {
         idx: usize,
         signature_id: LuaSignatureId,
-        owner_member_id: Option<LuaMemberId>,
+        owner_member_id: Option<Box<LuaMemberId>>,
     },
     ImplicitSelf {
         kind: LuaKind,
@@ -80,7 +82,7 @@ pub enum LuaDeclExtra {
     },
     Module {
         kind: LuaKind,
-        module_path: SmolStr,
+        module_path: ArcIntern<SmolStr>,
     },
 }
 
@@ -96,7 +98,6 @@ impl LuaDecl {
             name: crate::db_index::intern_smol_str(name),
             file_id,
             range,
-            expr_id,
             initializer: expr_id.map(|expr_id| LuaDeclInitializer::new(expr_id, 0)),
             extra,
         }
@@ -140,7 +141,9 @@ impl LuaDecl {
     }
 
     pub fn get_value_syntax_id(&self) -> Option<LuaSyntaxId> {
-        self.expr_id
+        self.initializer
+            .filter(|init| init.ret_idx == 0)
+            .map(|init| init.expr_id)
     }
 
     pub fn get_initializer(&self) -> Option<LuaDeclInitializer> {

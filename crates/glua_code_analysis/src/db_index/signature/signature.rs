@@ -26,16 +26,12 @@ pub const OVERLOAD_CALL_ARG_FIELD_ATTRIBUTE: &str = "overload_call_arg_field";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LuaSignature {
-    pub generic_params: Vec<Arc<LuaGenericParamInfo>>,
-    pub overloads: Vec<Arc<LuaFunctionType>>,
     pub param_docs: ParamDocs,
-    pub out_params: Vec<LuaOutParamInfo>,
     pub params: Vec<SmolStr>,
     pub return_docs: Vec<LuaDocReturnInfo>,
     pub resolve_return: SignatureReturnStatus,
     pub is_colon_define: bool,
     pub async_state: AsyncState,
-    pub nodiscard: Option<LuaNoDiscard>,
     pub is_vararg: bool,
     /// Whether `param_docs` was filled in from the slot this closure was assigned
     /// into rather than from its own `@param` tags.
@@ -50,9 +46,35 @@ pub struct LuaSignature {
     /// returns may be refreshed when the inherited contract settles; explicit
     /// doc-tag returns may not.
     pub return_filled_from_slot: bool,
+    /// Whether the closure body contains any direct call `param(...)` to one of
+    /// its own parameter names; used to skip `CallbackParamsQuery` on functions
+    /// that never invoke a callback parameter (e.g. annotation stubs).
+    pub calls_param: bool,
+    /// Doc-annotation fields few signatures carry (`@generic`, `@overload`,
+    /// `@out`, `@nodiscard`); `None` exactly when all are empty.
+    doc_extras: Option<Box<SignatureDocExtras>>,
     /// The facts few signatures carry; `None` exactly when all are empty.
     facts: Option<Box<SignatureFacts>>,
     pub return_cast: Option<Box<super::LuaSignatureCast>>,
+}
+
+const _: () = assert!(std::mem::size_of::<LuaSignature>() <= 96);
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct SignatureDocExtras {
+    generic_params: Vec<Arc<LuaGenericParamInfo>>,
+    overloads: Vec<Arc<LuaFunctionType>>,
+    out_params: Vec<LuaOutParamInfo>,
+    nodiscard: Option<LuaNoDiscard>,
+}
+
+impl SignatureDocExtras {
+    fn is_empty(&self) -> bool {
+        self.generic_params.is_empty()
+            && self.overloads.is_empty()
+            && self.out_params.is_empty()
+            && self.nodiscard.is_none()
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -181,15 +203,16 @@ impl LuaSignature {
         let mut param_docs: Vec<_> = self.param_docs.iter().collect();
         param_docs.sort_unstable_by_key(|(idx, _)| **idx);
         (
-            &self.generic_params,
-            &self.overloads,
+            self.generic_params(),
+            self.overloads(),
             param_docs,
-            &self.out_params,
+            self.out_params(),
             &self.params,
             self.is_colon_define,
             self.is_vararg,
             self.params_filled_from_slot,
             self.receiver_filled_from_slot,
+            self.calls_param,
         )
     }
 }
@@ -197,22 +220,23 @@ impl LuaSignature {
 /// Content hash; `param_docs` is hashed in param-index order.
 impl Hash for LuaSignature {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.generic_params.hash(state);
-        self.overloads.hash(state);
+        self.generic_params().hash(state);
+        self.overloads().hash(state);
         let mut param_docs: Vec<_> = self.param_docs.iter().collect();
         param_docs.sort_unstable_by_key(|(idx, _)| **idx);
         param_docs.hash(state);
-        self.out_params.hash(state);
+        self.out_params().hash(state);
         self.params.hash(state);
         self.return_docs.hash(state);
         self.resolve_return.hash(state);
         self.is_colon_define.hash(state);
         self.async_state.hash(state);
-        self.nodiscard.hash(state);
+        self.nodiscard().hash(state);
         self.is_vararg.hash(state);
         self.params_filled_from_slot.hash(state);
         self.receiver_filled_from_slot.hash(state);
         self.return_filled_from_slot.hash(state);
+        self.calls_param.hash(state);
         self.require_guard_param().hash(state);
         self.nil_return_guard_params().hash(state);
         self.return_correlations().hash(state);
@@ -235,22 +259,117 @@ impl Default for LuaSignature {
 impl LuaSignature {
     pub fn new() -> Self {
         Self {
-            generic_params: Vec::new(),
-            overloads: Vec::new(),
             param_docs: ParamDocs::default(),
-            out_params: Vec::new(),
             params: Vec::new(),
             return_docs: Vec::new(),
             resolve_return: SignatureReturnStatus::UnResolve,
             is_colon_define: false,
             async_state: AsyncState::None,
-            nodiscard: None,
             is_vararg: false,
             params_filled_from_slot: false,
             receiver_filled_from_slot: false,
             return_filled_from_slot: false,
+            calls_param: false,
+            doc_extras: None,
             facts: None,
             return_cast: None,
+        }
+    }
+
+    fn doc_extras_mut(&mut self) -> &mut SignatureDocExtras {
+        self.doc_extras.get_or_insert_default()
+    }
+
+    fn prune_doc_extras(&mut self) {
+        if self
+            .doc_extras
+            .as_deref()
+            .is_some_and(SignatureDocExtras::is_empty)
+        {
+            self.doc_extras = None;
+        }
+    }
+
+    #[inline]
+    pub fn generic_params(&self) -> &[Arc<LuaGenericParamInfo>] {
+        match &self.doc_extras {
+            Some(extras) => &extras.generic_params,
+            None => &[],
+        }
+    }
+
+    pub fn set_generic_params(&mut self, params: Vec<Arc<LuaGenericParamInfo>>) {
+        if params.is_empty() {
+            if let Some(extras) = &mut self.doc_extras {
+                extras.generic_params.clear();
+                self.prune_doc_extras();
+            }
+        } else {
+            self.doc_extras_mut().generic_params = params;
+        }
+    }
+
+    pub fn push_generic_param(&mut self, param: Arc<LuaGenericParamInfo>) {
+        self.doc_extras_mut().generic_params.push(param);
+    }
+
+    pub fn generic_params_mut(&mut self) -> &mut [Arc<LuaGenericParamInfo>] {
+        match &mut self.doc_extras {
+            Some(extras) => &mut extras.generic_params,
+            None => &mut [],
+        }
+    }
+
+    #[inline]
+    pub fn overloads(&self) -> &[Arc<LuaFunctionType>] {
+        match &self.doc_extras {
+            Some(extras) => &extras.overloads,
+            None => &[],
+        }
+    }
+
+    pub fn push_overload(&mut self, overload: Arc<LuaFunctionType>) {
+        self.doc_extras_mut().overloads.push(overload);
+    }
+
+    #[inline]
+    pub fn out_params(&self) -> &[LuaOutParamInfo] {
+        match &self.doc_extras {
+            Some(extras) => &extras.out_params,
+            None => &[],
+        }
+    }
+
+    pub fn push_out_param(&mut self, out_param: LuaOutParamInfo) {
+        self.doc_extras_mut().out_params.push(out_param);
+    }
+
+    pub fn upsert_out_param(&mut self, out_param: LuaOutParamInfo) {
+        let out_params = &mut self.doc_extras_mut().out_params;
+        if let Some(existing) = out_params
+            .iter_mut()
+            .find(|p| p.root == out_param.root && p.field_path == out_param.field_path)
+        {
+            existing.type_ref = out_param.type_ref;
+        } else {
+            out_params.push(out_param);
+        }
+    }
+
+    #[inline]
+    pub fn nodiscard(&self) -> Option<&LuaNoDiscard> {
+        self.doc_extras.as_deref()?.nodiscard.as_ref()
+    }
+
+    pub fn set_nodiscard(&mut self, nodiscard: Option<LuaNoDiscard>) {
+        match nodiscard {
+            Some(value) => self.doc_extras_mut().nodiscard = Some(value),
+            None => {
+                if let Some(extras) = &mut self.doc_extras {
+                    extras.nodiscard = None;
+                    self.prune_doc_extras();
+                }
+            }
         }
     }
 
@@ -390,7 +509,7 @@ impl LuaSignature {
     }
 
     pub fn is_generic(&self) -> bool {
-        !self.generic_params.is_empty()
+        !self.generic_params().is_empty()
     }
 
     pub fn is_resolve_return(&self) -> bool {
@@ -407,10 +526,10 @@ impl LuaSignature {
                 || param_info
                     .get_attribute_by_name(BASE_CLASS_ATTRIBUTE)
                     .is_some()
-        }) || !self.out_params.is_empty()
+        }) || !self.out_params().is_empty()
             || self.direct_param_return_alias().is_some()
             || self
-                .overloads
+                .overloads()
                 .iter()
                 .any(|overload| overload_has_special_call_params(overload.as_ref()))
     }
@@ -424,7 +543,7 @@ impl LuaSignature {
                     .get_attribute_by_name(CALL_ARG_FIELD_ATTRIBUTE)
                     .is_some()
         }) || self
-            .overloads
+            .overloads()
             .iter()
             .any(|overload| !overload.get_call_arg_roles().is_empty())
     }
@@ -442,7 +561,7 @@ impl LuaSignature {
         if let Some(param_info) = self.get_param_info_by_id(param_idx) {
             visit_call_arg_roles_from_param_attribute(param_idx, param_info, visitor);
         }
-        for overload in &self.overloads {
+        for overload in self.overloads() {
             for role in overload.get_call_arg_roles() {
                 if role.param_idx == param_idx {
                     visitor(role);
@@ -468,7 +587,7 @@ impl LuaSignature {
     }
 
     pub fn overload_call_arg_roles(&self) -> impl Iterator<Item = &LuaCallArgRole> {
-        self.overloads
+        self.overloads()
             .iter()
             .flat_map(|overload| overload.get_call_arg_roles().iter())
     }
@@ -636,12 +755,12 @@ impl LuaSignature {
     /// holding only indexes, names or correlations carry no `LuaType` and are
     /// intentionally absent.
     pub(crate) fn visit_payload_types(&self, visitor: &mut impl FnMut(&LuaType)) {
-        for generic in &self.generic_params {
+        for generic in self.generic_params() {
             if let Some(constraint) = &generic.constraint {
                 visitor(constraint);
             }
         }
-        for overload in &self.overloads {
+        for overload in self.overloads() {
             for (_, param_ty) in overload.get_params() {
                 if let Some(ty) = param_ty {
                     visitor(ty);
@@ -652,7 +771,7 @@ impl LuaSignature {
         for param in self.param_docs.values() {
             visitor(&param.type_ref);
         }
-        for out in &self.out_params {
+        for out in self.out_params() {
             visitor(&out.type_ref);
         }
         for ret in &self.return_docs {
@@ -673,8 +792,8 @@ impl LuaSignature {
         let mut changed = false;
 
         let mut new_constraints: Vec<Option<LuaType>> =
-            Vec::with_capacity(self.generic_params.len());
-        for generic in &self.generic_params {
+            Vec::with_capacity(self.generic_params().len());
+        for generic in self.generic_params() {
             match &generic.constraint {
                 Some(constraint) => {
                     let result = crate::db_index::remap_identities_in_type(constraint, remap);
@@ -691,8 +810,8 @@ impl LuaSignature {
         }
 
         let mut new_overloads: Vec<Option<Arc<LuaFunctionType>>> =
-            Vec::with_capacity(self.overloads.len());
-        for overload in &self.overloads {
+            Vec::with_capacity(self.overloads().len());
+        for overload in self.overloads() {
             let mut overload_changed = false;
             let mut new_params = Vec::with_capacity(overload.get_params().len());
             for (name, ty) in overload.get_params() {
@@ -754,8 +873,8 @@ impl LuaSignature {
             }
         }
 
-        let mut new_out_types: Vec<Option<LuaType>> = Vec::with_capacity(self.out_params.len());
-        for out in &self.out_params {
+        let mut new_out_types: Vec<Option<LuaType>> = Vec::with_capacity(self.out_params().len());
+        for out in self.out_params() {
             let result = crate::db_index::remap_identities_in_type(&out.type_ref, remap);
             if result.lost {
                 lost = true;
@@ -791,29 +910,31 @@ impl LuaSignature {
             };
         }
 
-        for (generic, new_constraint) in self.generic_params.iter_mut().zip(new_constraints) {
-            if let Some(new_ty) = new_constraint {
-                let rebuilt = LuaGenericParamInfo::new(
-                    generic.name.clone(),
-                    Some(new_ty),
-                    generic.attributes.clone(),
-                );
-                *generic = Arc::new(rebuilt);
+        if let Some(extras) = &mut self.doc_extras {
+            for (generic, new_constraint) in extras.generic_params.iter_mut().zip(new_constraints) {
+                if let Some(new_ty) = new_constraint {
+                    let rebuilt = LuaGenericParamInfo::new(
+                        generic.name.clone(),
+                        Some(new_ty),
+                        generic.attributes.clone(),
+                    );
+                    *generic = Arc::new(rebuilt);
+                }
             }
-        }
-        for (overload, new_overload) in self.overloads.iter_mut().zip(new_overloads) {
-            if let Some(new_ty) = new_overload {
-                *overload = new_ty;
+            for (overload, new_overload) in extras.overloads.iter_mut().zip(new_overloads) {
+                if let Some(new_ty) = new_overload {
+                    *overload = new_ty;
+                }
+            }
+            for (out, new_ty) in extras.out_params.iter_mut().zip(new_out_types) {
+                if let Some(new_ty) = new_ty {
+                    out.type_ref = new_ty;
+                }
             }
         }
         for (idx, new_ty) in new_param_types {
             if let Some(info) = self.param_docs.get_mut(&idx) {
                 info.type_ref = new_ty;
-            }
-        }
-        for (out, new_ty) in self.out_params.iter_mut().zip(new_out_types) {
-            if let Some(new_ty) = new_ty {
-                out.type_ref = new_ty;
             }
         }
         for (ret, new_ty) in self.return_docs.iter_mut().zip(new_return_types) {

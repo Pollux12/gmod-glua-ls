@@ -95,7 +95,7 @@ fn count_function_overloads(db: &DbIndex, typ: &LuaType) -> Option<usize> {
         LuaType::Signature(id) => {
             count += 1;
             if let Some(signature) = db.get_signature_index().get(id) {
-                count += signature.overloads.len();
+                count += signature.overloads().len();
             }
         }
         _ => {}

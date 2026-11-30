@@ -17,8 +17,8 @@ use rustc_hash::FxHashMap;
 use super::{FactKey, Fingerprint};
 use crate::{
     DynamicFieldOwner, FileId, InFiled, LuaDeclId, LuaDeclOrMemberId, LuaDefinitionId, LuaMemberId,
-    LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaTypeOwner, PositionMap, SelfRefId, VarRefId, VarRefRootId,
+    LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSignatureId, PositionMap, SelfRefId,
+    VarRefId, VarRefRootId,
 };
 use glua_parser::LuaSyntaxId;
 
@@ -104,7 +104,7 @@ impl EditMaps {
 
     fn member_id(&self, id: LuaMemberId) -> Option<LuaMemberId> {
         Some(LuaMemberId::new_in_slot(
-            self.syntax_id(id.file_id, *id.get_syntax_id())?,
+            self.syntax_id(id.file_id, id.get_syntax_id())?,
             id.file_id,
             id.get_slot(),
         ))
@@ -209,36 +209,40 @@ impl EditMaps {
     pub fn map_key(&self, key: &FactKey) -> Option<FactKey> {
         use FactKey as K;
         Some(match key {
-            K::TypeCache(owner) => K::type_cache(&match owner.to_owner() {
-                LuaTypeOwner::Decl(id) => LuaTypeOwner::Decl(self.decl_id(id)?),
-                LuaTypeOwner::Member(id) => LuaTypeOwner::Member(self.member_id(id)?),
-                LuaTypeOwner::SyntaxId(id) => LuaTypeOwner::SyntaxId(InFiled::new(
+            K::TypeCacheDecl(id) => K::TypeCacheDecl(self.decl_id(*id)?),
+            K::TypeCacheMember(id) => {
+                K::TypeCacheMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
+            }
+            K::TypeCacheSyntax(id) => {
+                let id = id.to_in_filed();
+                K::TypeCacheSyntax(super::CompactSyntaxId::from_in_filed(InFiled::new(
                     id.file_id,
                     self.syntax_id(id.file_id, id.value)?,
-                )),
-            }),
-            K::DefinitionFact(id) => K::DefinitionFact(self.definition_id(id)?),
+                )))
+            }
+            K::DefinitionFact(id) => K::definition_fact(self.definition_id(id)?),
             K::DeclClaim(id) => K::DeclClaim(self.decl_id(*id)?),
-            K::MemberCollection(id) => K::MemberCollection(self.member_id(*id)?),
+            K::MemberCollection(id) => K::member_collection(self.member_id(id.to_id())?),
             K::Decl(id) => K::Decl(self.decl_id(*id)?),
             K::DeclDefault(id) => K::DeclDefault(self.decl_id(*id)?),
             K::DeclReferences(id) => K::DeclReferences(self.decl_id(*id)?),
-            K::Member(id) => K::Member(self.member_id(*id)?),
-            K::MemberObject(id) => K::MemberObject(self.member_id(*id)?),
-            K::MemberHome(id) => K::MemberHome(self.member_id(*id)?),
-            K::MemberTransfer(id) => K::MemberTransfer(self.member_id(*id)?),
-            K::MemberMarks(id) => K::MemberMarks(self.member_id(*id)?),
+            K::Member(id) => K::member(self.member_id(id.to_id())?),
+            K::MemberObject(id) => K::member_object(self.member_id(id.to_id())?),
+            K::MemberHome(id) => K::member_home(self.member_id(id.to_id())?),
+            K::MemberTransfer(id) => K::member_transfer(self.member_id(id.to_id())?),
+            K::MemberMarks(id) => K::member_marks(self.member_id(id.to_id())?),
             K::MemberSlot(boxed) => {
                 K::member_slot(self.member_owner(&boxed.0)?, self.member_key(&boxed.1)?)
             }
             K::MemberKey(key) => K::member_key(self.member_key(key)?),
-            K::MemberOwnerMap(owner) => K::MemberOwnerMap(self.member_owner(owner)?),
-            K::MemberOwnerExprKeys(owner) => K::MemberOwnerExprKeys(self.member_owner(owner)?),
-            K::MemberOwnerFields(owner) => K::MemberOwnerFields(self.member_owner(owner)?),
-            K::MemberOwnerPresence(owner) => K::MemberOwnerPresence(self.member_owner(owner)?),
+            K::MemberOwnerMap(owner) => K::member_owner_map(self.member_owner(owner)?),
+            K::MemberOwnerExprKeys(owner) => K::member_owner_expr_keys(self.member_owner(owner)?),
+            K::MemberOwnerFields(owner) => K::member_owner_fields(self.member_owner(owner)?),
+            K::MemberOwnerPresence(owner) => K::member_owner_presence(self.member_owner(owner)?),
             K::DefinitionSite(site) => K::DefinitionSite(self.site(site)?),
             K::Metatable(site) => K::Metatable(self.site(site)?),
             K::CallTarget(site) => K::CallTarget(self.site(site)?),
+            K::CallTargetRole(site) => K::CallTargetRole(self.site(site)?),
             K::CallSiteParam(site) => K::CallSiteParam(self.site(site)?),
             K::TableClass(site) => K::TableClass(self.site(site)?),
             K::DynamicFieldSite(site) => K::DynamicFieldSite(self.site(site)?),
@@ -269,6 +273,9 @@ impl EditMaps {
             K::SpecialCall(file_id, position) => {
                 K::SpecialCall(*file_id, self.position(*file_id, *position)?)
             }
+            K::SpecialCallForDecl(file_id, decl_id) => {
+                K::SpecialCallForDecl(*file_id, self.decl_id(*decl_id)?)
+            }
             K::SpecialCallFor(file_id, var_ref_id) => {
                 K::special_call_for(*file_id, self.var_ref_id(var_ref_id)?)
             }
@@ -278,29 +285,36 @@ impl EditMaps {
             K::GmodMemberRealmAt(file_id, offset) => {
                 K::GmodMemberRealmAt(*file_id, self.position(*file_id, *offset)?)
             }
-            K::DynamicFieldWildcards(DynamicFieldOwner::Table(site)) => {
-                K::DynamicFieldWildcards(DynamicFieldOwner::Table(self.site(site)?))
-            }
-            K::DynamicFieldFinite(DynamicFieldOwner::Table(site)) => {
-                K::DynamicFieldFinite(DynamicFieldOwner::Table(self.site(site)?))
-            }
+            K::DynamicFieldWildcards(owner) => match owner.as_ref() {
+                DynamicFieldOwner::Table(site) => {
+                    K::dynamic_field_wildcards(DynamicFieldOwner::Table(self.site(site)?))
+                }
+                _ => key.clone(),
+            },
+            K::DynamicFieldFinite(owner) => match owner.as_ref() {
+                DynamicFieldOwner::Table(site) => {
+                    K::dynamic_field_finite(DynamicFieldOwner::Table(self.site(site)?))
+                }
+                _ => key.clone(),
+            },
             K::DynamicField(boxed) => match &boxed.0 {
                 DynamicFieldOwner::Table(site) => {
                     K::dynamic_field(DynamicFieldOwner::Table(self.site(site)?), boxed.1.clone())
                 }
                 _ => key.clone(),
             },
-            K::OperatorOwner(LuaOperatorOwner::Table(site)) => {
-                K::OperatorOwner(LuaOperatorOwner::Table(self.site(site)?))
-            }
-            K::Property(id) => K::property(match id.as_ref() {
-                LuaSemanticDeclId::Member(id) => LuaSemanticDeclId::Member(self.member_id(*id)?),
-                LuaSemanticDeclId::LuaDecl(id) => LuaSemanticDeclId::LuaDecl(self.decl_id(*id)?),
-                LuaSemanticDeclId::Signature(id) => {
-                    LuaSemanticDeclId::Signature(self.signature_id(*id)?)
+            K::OperatorOwner(owner) => match owner.as_ref() {
+                LuaOperatorOwner::Table(site) => {
+                    K::operator_owner(LuaOperatorOwner::Table(self.site(site)?))
                 }
-                other => other.clone(),
-            }),
+                _ => key.clone(),
+            },
+            K::PropertyMember(id) => {
+                K::PropertyMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
+            }
+            K::PropertyDecl(id) => K::PropertyDecl(self.decl_id(*id)?),
+            K::PropertySignature(id) => K::PropertySignature(self.signature_id(*id)?),
+            K::PropertyTypeDecl(_) => key.clone(),
             other => other.clone(),
         })
     }
@@ -525,7 +539,7 @@ impl Hash for LuaDeclId {
 impl Hash for LuaMemberId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.file_id.hash(state);
-        let id = *self.get_syntax_id();
+        let id = self.get_syntax_id();
         hash_mapped(
             self.file_id,
             &id,

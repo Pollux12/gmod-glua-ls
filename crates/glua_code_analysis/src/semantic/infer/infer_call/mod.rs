@@ -749,8 +749,8 @@ fn should_prefer_signature_for_call(
 
                 missing_optional_default
                     || richer_return
-                    || !signature.overloads.is_empty()
-                    || !signature.out_params.is_empty()
+                    || !signature.overloads().is_empty()
+                    || !signature.out_params().is_empty()
                     || !signature.nil_return_guard_params().is_empty()
                     || (signature.direct_param_return_alias().is_some()
                         || signature.class_name_param_return_alias().is_some())
@@ -1092,7 +1092,7 @@ fn infer_signature_doc_function(
         return Err(InferFailReason::UnResolveSignatureReturn(signature_id));
     }
     let is_generic = signature_is_generic(db, cache, &signature, &call_expr).unwrap_or(false);
-    let overloads = &signature.overloads;
+    let overloads = signature.overloads();
     if overloads.is_empty() {
         let mut fake_doc_function = LuaFunctionType::new(
             signature.async_state,
@@ -1152,7 +1152,7 @@ fn infer_signature_doc_function(
             &call_expr,
         ))
     } else {
-        let mut new_overloads = signature.overloads.clone();
+        let mut new_overloads = signature.overloads().to_vec();
         let fake_doc_function = LuaFunctionType::new(
             signature.async_state,
             signature.is_colon_define,
@@ -1219,12 +1219,12 @@ pub(crate) fn signature_call_selects_declared_overload(
     let Some(signature) = db.get_signature_index().get(&signature_id) else {
         return false;
     };
-    if signature.overloads.is_empty() || !signature.is_resolve_return() {
+    if signature.overloads().is_empty() || !signature.is_resolve_return() {
         return false;
     }
     let is_generic = signature_is_generic(db, cache, signature, &call_expr).unwrap_or(false);
-    let declared_overload_count = signature.overloads.len();
-    let mut candidates = signature.overloads.clone();
+    let declared_overload_count = signature.overloads().len();
+    let mut candidates = signature.overloads().to_vec();
     candidates.push(Arc::new(
         LuaFunctionType::new(
             signature.async_state,
@@ -2017,21 +2017,42 @@ pub(crate) fn normalize_call_operator_doc_function(func: &LuaFunctionType) -> Ar
 
 /// Orders a union callee's arms by what they are: a signature by its file's
 /// canonical order key and position, a function type by its rendering.
-fn callee_arm_order_key(db: &DbIndex, arm: &LuaType) -> (u8, String, u32) {
+fn callee_arm_order_key<'a>(
+    db: &'a DbIndex,
+    arm: &LuaType,
+    need_sig_key: bool,
+    need_doc_fn_key: bool,
+) -> (u8, std::borrow::Cow<'a, str>, u32) {
     match arm {
-        LuaType::Signature(signature_id) => (
-            0,
-            db.get_vfs()
-                .file_order_key(&signature_id.get_file_id())
-                .to_string(),
-            u32::from(signature_id.get_position()),
-        ),
-        LuaType::DocFunction(_) => (
-            1,
-            crate::humanize_type(db, arm, crate::RenderLevel::Detailed),
-            0,
-        ),
-        _ => (2, String::new(), 0),
+        LuaType::Signature(signature_id) => {
+            if !need_sig_key {
+                return (0, std::borrow::Cow::Borrowed(""), 0);
+            }
+            (
+                0,
+                std::borrow::Cow::Owned(
+                    db.get_vfs()
+                        .file_order_key(&signature_id.get_file_id())
+                        .to_string(),
+                ),
+                u32::from(signature_id.get_position()),
+            )
+        }
+        LuaType::DocFunction(_) => {
+            if !need_doc_fn_key {
+                return (1, std::borrow::Cow::Borrowed(""), 0);
+            }
+            (
+                1,
+                std::borrow::Cow::Owned(crate::humanize_type(
+                    db,
+                    arm,
+                    crate::RenderLevel::Detailed,
+                )),
+                0,
+            )
+        }
+        _ => (2, std::borrow::Cow::Borrowed(""), 0),
     }
 }
 
@@ -2049,7 +2070,18 @@ fn infer_union(
     // A union's arms are a set, but overload resolution prefers earlier
     // candidates on a tie: take them in an order the set alone decides.
     let mut arms = union.into_vec();
-    arms.sort_by_cached_key(|arm| callee_arm_order_key(db, arm));
+    let mut sig_count = 0usize;
+    let mut doc_fn_count = 0usize;
+    for arm in &arms {
+        match arm {
+            LuaType::Signature(_) => sig_count += 1,
+            LuaType::DocFunction(_) => doc_fn_count += 1,
+            _ => {}
+        }
+    }
+    let need_sig_key = sig_count > 1;
+    let need_doc_fn_key = doc_fn_count > 1;
+    arms.sort_by_cached_key(|arm| callee_arm_order_key(db, arm, need_sig_key, need_doc_fn_key));
     for ty in arms {
         match ty {
             LuaType::Signature(signature_id) => {
@@ -2061,7 +2093,7 @@ fn infer_union(
                     // Handle overloads
                     let overloads = if signature.is_generic() {
                         signature
-                            .overloads
+                            .overloads()
                             .iter()
                             .map(|func| {
                                 Ok(Arc::new(instantiate_func_generic(
@@ -2073,7 +2105,7 @@ fn infer_union(
                             })
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
-                        signature.overloads.clone()
+                        signature.overloads().to_vec()
                     };
                     all_overloads.extend(overloads);
 

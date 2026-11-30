@@ -579,7 +579,7 @@ mod tests {
             local_class_table_member_ids(cold.analysis.compilation.get_db(), &bound, &speed);
         assert_eq!(reopened.len(), 1, "reopened {reopened:?}, cold {built:?}");
         fn sites(ids: &[crate::LuaMemberId]) -> Vec<glua_parser::LuaSyntaxId> {
-            ids.iter().map(|id| *id.get_syntax_id()).collect()
+            ids.iter().map(|id| id.get_syntax_id()).collect()
         }
         assert_eq!(sites(&reopened), sites(&built));
         assert_eq!(ws.semantic_digest(), cold.semantic_digest());

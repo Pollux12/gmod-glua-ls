@@ -359,7 +359,7 @@ impl<'a> DeclAnalyzer<'a> {
         {
             decl.extra = LuaDeclExtra::Module {
                 kind,
-                module_path: SmolStr::new(module_env.module_path.as_str()),
+                module_path: crate::db_index::intern_smol_str(module_env.module_path.as_str()),
             };
         }
 

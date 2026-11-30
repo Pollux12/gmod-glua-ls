@@ -655,7 +655,7 @@ local directional = state.directional
     const FOO: &str = "lua/autorun/sh_foo.lua";
     const FOO_USER: &str = "lua/autorun/server/sv_foo_user.lua";
     const FOO_CLASS: &str = "lua/autorun/sh_foo_class.lua";
-    const FOO_CALL: &str = "Foo:Bar(1)\n";
+    const FOO_CALL: &str = "Foo.Bar(Foo, 1)\n";
 
     /// `Foo:Bar` declared after `padding` lines of fields.
     fn foo_text(padding: usize) -> String {
@@ -807,5 +807,77 @@ local directional = state.directional
                 .collect(),
         );
         assert_settled(&ws, &cold.settled_digest(), "recomputed, then shifted");
+    }
+
+    /// A write the re-analysis in progress does not track ends its delta
+    /// chain: the delta the run would file at its end must not claim to cover
+    /// the transition the write sits in.
+    #[test]
+    fn an_untracked_index_write_during_a_re_analysis_discards_the_delta_chain() {
+        let mut ws = workspace();
+        let config = stage_text(&mut ws, CONFIG, EDITED_CONFIG);
+        let before = ws.analysis.compilation.index_revision();
+        ws.analysis.begin_reindex(vec![config]);
+        let _ = ws.analysis.compilation.get_db_mut();
+        loop {
+            if let UpdateProgress::Settled(_) = ws.analysis.advance_reindex(Slice::Evaluations(1)) {
+                break;
+            }
+        }
+
+        assert!(
+            ws.analysis.compilation.delta_since(before).is_none(),
+            "a delta chain that spans an untracked write claims it moved nothing"
+        );
+    }
+
+    /// Staging text installs the work a re-analysis left to run outside its
+    /// slices first, and that work writes the index for other files too, so
+    /// the staging's transition is not the staged file's alone: no file-only
+    /// delta may span it. A staging with nothing to install keeps its delta.
+    #[test]
+    fn a_stage_that_installs_detached_work_publishes_no_file_only_delta() {
+        let mut ws = workspace();
+        ws.analysis.compilation.set_detached_tasks(true);
+        let config = stage_text(&mut ws, CONFIG, EDITED_CONFIG);
+        ws.analysis.begin_reindex(vec![config]);
+        loop {
+            if ws.analysis.compilation.has_detached_tasks() {
+                ws.analysis.compilation.run_detached_tasks();
+                if ws.analysis.compilation.has_detached_tasks() {
+                    break;
+                }
+            }
+            // `Evaluations` slices make progress; an expired `Until` slice
+            // ends with a worker superstep due, which detach leaves to run
+            // outside the slices.
+            if let UpdateProgress::Settled(_) = ws.analysis.advance_reindex(Slice::Evaluations(1)) {
+                panic!("the run settled before it left a superstep detached")
+            }
+            if let UpdateProgress::Settled(_) = ws
+                .analysis
+                .advance_reindex(Slice::Until(std::time::Instant::now()))
+            {
+                panic!("the run settled before it left a superstep detached")
+            }
+        }
+        let before = ws.analysis.compilation.index_revision();
+        let _label = stage_text(&mut ws, LABEL, EDITED_LABEL);
+
+        assert!(
+            ws.analysis.compilation.delta_since(before).is_none(),
+            "a file-only delta spanned the install of detached work"
+        );
+    }
+
+    /// Text staged with no re-analysis in progress keeps its file-only delta,
+    /// which is the incremental fast path downstream caches rely on.
+    #[test]
+    fn a_plain_text_stage_keeps_its_file_only_delta() {
+        let mut ws = workspace();
+        let before = ws.analysis.compilation.index_revision();
+        stage_text(&mut ws, LABEL, EDITED_LABEL);
+
+        assert!(ws.analysis.compilation.delta_since(before).is_some());
     }
 }

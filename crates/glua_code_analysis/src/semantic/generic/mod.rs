@@ -52,7 +52,7 @@ pub(crate) fn instantiate_outside_signature(
         return typ.clone();
     }
     let mut substitutor = TypeSubstitutor::new();
-    for (idx, generic_param) in signature.generic_params.iter().enumerate() {
+    for (idx, generic_param) in signature.generic_params().iter().enumerate() {
         substitutor.insert_type(
             GenericTplId::Func(idx as u32),
             generic_param.constraint.clone().unwrap_or(LuaType::Any),
@@ -60,7 +60,7 @@ pub(crate) fn instantiate_outside_signature(
         );
     }
     let instantiated = instantiate_type_generic(db, typ, &substitutor);
-    erase_str_tpl_refs(&instantiated, signature.generic_params.len())
+    erase_str_tpl_refs(&instantiated, signature.generic_params().len())
 }
 
 fn erase_str_tpl_refs(typ: &LuaType, generic_count: usize) -> LuaType {
@@ -123,7 +123,7 @@ pub fn get_tpl_ref_extend_type(
                             LuaDeclExtra::Param { signature_id, .. } => {
                                 let signature = db.get_signature_index().get(&signature_id)?;
                                 if let Some(generic_param) =
-                                    signature.generic_params.get(tpl_id as usize)
+                                    signature.generic_params().get(tpl_id as usize)
                                 {
                                     return generic_param.constraint.clone();
                                 }
@@ -136,13 +136,13 @@ pub fn get_tpl_ref_extend_type(
                 GenericTplId::Type(tpl_id) => {
                     if let LuaSemanticDeclId::LuaDecl(decl_id) = semantic_decl {
                         let decl = db.get_decl_index().get_decl(&decl_id)?;
-                        match decl.extra {
+                        match &decl.extra {
                             LuaDeclExtra::Param {
                                 owner_member_id, ..
                             } => {
-                                let owner_member_id = owner_member_id?;
+                                let owner_member_id = owner_member_id.as_deref()?;
                                 let parent_owner =
-                                    db.get_member_index().get_current_owner(&owner_member_id)?;
+                                    db.get_member_index().get_current_owner(owner_member_id)?;
                                 match parent_owner {
                                     LuaMemberOwner::Type(type_id) => {
                                         let generic_params =

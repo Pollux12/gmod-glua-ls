@@ -49,7 +49,7 @@ use crate::{Emmyrc, FileId, Vfs, profile::Profile};
 pub use accessor_func::*;
 pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex};
 pub use call_target::{LuaCallTarget, LuaCallTargetIndex};
-use cow_shards::{CowCell, CowShards};
+use cow_shards::CowShards;
 pub use declaration::*;
 pub use dependency::{
     LoadPathEdit, LuaDependencyIndex, LuaDependencyKind, LuaDependencySite, load_path_rename_edits,
@@ -123,7 +123,7 @@ pub struct DbIndex {
     /// The workspace gmod call roles with their fingerprint when stored.
     gmod_call_roles: Option<(Arc<dyn derivation::CallRoles>, derivation::Fingerprint)>,
     /// Each call-role entry's fingerprint when the call roles were stored.
-    call_role_fingerprints: CowCell<FxHashMap<derivation::CallRoleKey, derivation::Fingerprint>>,
+    call_role_fingerprints: CowShards<derivation::CallRoleKey, derivation::Fingerprint>,
     /// The global paths each file's syntax names.
     role_mentions: CowShards<FileId, Arc<[smol_str::SmolStr]>>,
     emmyrc: Arc<Emmyrc>,
@@ -160,6 +160,98 @@ pub struct DbIndex {
     /// The memos of the facts computed when first read; see [`query`]. A
     /// fork shares them: a task reads them as a worker does, never writing.
     queries: Arc<query::Queries>,
+    /// Bitmask of the 24 index domains that [`Self::task_fork`] left sharing
+    /// the base `Arc` until their first mutable access.
+    task_fork_pending: u32,
+}
+
+const DOMAIN_BIT_DECL: u32 = 1 << 0;
+const DOMAIN_BIT_REFERENCES: u32 = 1 << 1;
+const DOMAIN_BIT_TYPES: u32 = 1 << 2;
+const DOMAIN_BIT_MODULES: u32 = 1 << 3;
+const DOMAIN_BIT_MEMBERS: u32 = 1 << 4;
+const DOMAIN_BIT_PROPERTY: u32 = 1 << 5;
+const DOMAIN_BIT_SIGNATURE: u32 = 1 << 6;
+const DOMAIN_BIT_DIAGNOSTIC: u32 = 1 << 7;
+const DOMAIN_BIT_OPERATOR: u32 = 1 << 8;
+const DOMAIN_BIT_FLOW: u32 = 1 << 9;
+const DOMAIN_BIT_CALL_TARGET: u32 = 1 << 10;
+const DOMAIN_BIT_ACCESSOR_FUNC: u32 = 1 << 11;
+const DOMAIN_BIT_ACCESSOR_FUNC_CALL: u32 = 1 << 12;
+const DOMAIN_BIT_CALL_SITE_PARAM: u32 = 1 << 13;
+const DOMAIN_BIT_GMOD_CLASS: u32 = 1 << 14;
+const DOMAIN_BIT_GMOD_INFER: u32 = 1 << 15;
+const DOMAIN_BIT_GMOD_LOAD: u32 = 1 << 16;
+const DOMAIN_BIT_GMOD_NETWORK: u32 = 1 << 17;
+const DOMAIN_BIT_DYNAMIC_FIELD: u32 = 1 << 18;
+const DOMAIN_BIT_FILE_DEPENDENCIES: u32 = 1 << 19;
+const DOMAIN_BIT_NUMERIC_RANGE_POPULATION: u32 = 1 << 20;
+const DOMAIN_BIT_METATABLE: u32 = 1 << 21;
+const DOMAIN_BIT_GLOBAL: u32 = 1 << 22;
+const DOMAIN_BIT_JSON_SCHEMA: u32 = 1 << 23;
+const TASK_FORK_ALL_DOMAINS: u32 = (1 << 24) - 1;
+
+/// Every task-fork domain: its `Arc` field with its bit in
+/// [`DbIndex::task_fork_pending`]. [`domain_mut!`] and
+/// [`DbIndex::install_tasks`] both expand this one list, so each field→bit
+/// mapping is written in exactly one place. Leading tokens are passed
+/// through to the callback ahead of the list.
+macro_rules! task_fork_domains {
+    ($mac:ident $($args:tt)*) => {
+        $mac! { $($args)*
+            (decl_index, DOMAIN_BIT_DECL),
+            (references_index, DOMAIN_BIT_REFERENCES),
+            (types_index, DOMAIN_BIT_TYPES),
+            (modules_index, DOMAIN_BIT_MODULES),
+            (members_index, DOMAIN_BIT_MEMBERS),
+            (property_index, DOMAIN_BIT_PROPERTY),
+            (signature_index, DOMAIN_BIT_SIGNATURE),
+            (diagnostic_index, DOMAIN_BIT_DIAGNOSTIC),
+            (operator_index, DOMAIN_BIT_OPERATOR),
+            (flow_index, DOMAIN_BIT_FLOW),
+            (call_target_index, DOMAIN_BIT_CALL_TARGET),
+            (accessor_func_index, DOMAIN_BIT_ACCESSOR_FUNC),
+            (accessor_func_call_index, DOMAIN_BIT_ACCESSOR_FUNC_CALL),
+            (call_site_param_index, DOMAIN_BIT_CALL_SITE_PARAM),
+            (gmod_class_index, DOMAIN_BIT_GMOD_CLASS),
+            (gmod_infer_index, DOMAIN_BIT_GMOD_INFER),
+            (gmod_load_index, DOMAIN_BIT_GMOD_LOAD),
+            (gmod_network_index, DOMAIN_BIT_GMOD_NETWORK),
+            (dynamic_field_index, DOMAIN_BIT_DYNAMIC_FIELD),
+            (file_dependencies_index, DOMAIN_BIT_FILE_DEPENDENCIES),
+            (numeric_range_population_index, DOMAIN_BIT_NUMERIC_RANGE_POPULATION),
+            (metatable_index, DOMAIN_BIT_METATABLE),
+            (global_index, DOMAIN_BIT_GLOBAL),
+            (json_schema_index, DOMAIN_BIT_JSON_SCHEMA)
+        }
+    };
+}
+
+macro_rules! define_domain_mut {
+    ($(($field:ident, $bit:ident)),* $(,)?) => {
+        /// The mutable handle to the task-fork domain named by the second
+        /// token, forking it off the base first when a task fork of it is
+        /// still pending.
+        macro_rules! domain_mut {
+            $(($db:tt, $field) => {
+                ensure_domain_mut(&mut $db.$field, &mut $db.task_fork_pending, $bit)
+            };)*
+        }
+    };
+}
+task_fork_domains!(define_domain_mut);
+
+#[inline]
+fn ensure_domain_mut<'a, T: cow_shards::TaskFork + Clone>(
+    domain: &'a mut Arc<T>,
+    pending: &mut u32,
+    bit: u32,
+) -> &'a mut T {
+    if *pending & bit != 0 {
+        *pending &= !bit;
+        *domain = Arc::new(cow_shards::TaskFork::task_fork(&**domain));
+    }
+    Arc::make_mut(domain)
 }
 
 /// See [`DbIndex::type_structure_revision`] — process-global so revision values
@@ -329,6 +421,7 @@ impl DbIndex {
             function_summaries: Default::default(),
             analysis_stage: derivation::AnalysisStage::default(),
             queries: Arc::default(),
+            task_fork_pending: 0,
         }
     }
 
@@ -364,10 +457,11 @@ impl DbIndex {
     /// order.
     pub(crate) fn reset_fact(&mut self, key: &derivation::FactKey) {
         use derivation::FactKey as K;
+        if let Some(owner) = key.as_type_owner() {
+            self.get_type_index_mut().reset_type_cache(&owner);
+            return;
+        }
         match key {
-            K::TypeCache(owner) => self
-                .get_type_index_mut()
-                .reset_type_cache(&owner.to_owner()),
             K::TypeFallbacks(file_id) => self.get_type_index_mut().retract_fallbacks(*file_id),
             K::HelperScan(file_id) => self.remove_helper_scan(*file_id),
             K::RoleMentions(file_id) => self.remove_role_mentions(*file_id),
@@ -380,7 +474,7 @@ impl DbIndex {
             K::DeclClaim(decl_id) => self.get_type_index_mut().reset_decl_claim(decl_id),
             K::MemberCollection(member_id) => self
                 .get_type_index_mut()
-                .reset_member_collection_base(member_id),
+                .reset_member_collection_base(&member_id.to_id()),
             K::DefinitionFact(definition) => {
                 self.get_type_index_mut().reset_definition_fact(definition)
             }
@@ -393,14 +487,22 @@ impl DbIndex {
             K::InferredGuard(signature_id) => self
                 .get_signature_index_mut()
                 .reset_inferred_guard(signature_id),
-            K::Member(member_id) => self.get_member_index_mut().reset_member(*member_id),
-            K::MemberTransfer(member_id) => self.get_member_index_mut().reset_transfer(*member_id),
-            K::TypeContrib(id) => self.get_type_index_mut().retract_contributions(id),
-            K::PathClassContrib(id) => self.get_member_index_mut().retract_path_classes(id),
-            K::OperatorContrib(id) => self.get_operator_index_mut().retract_contributions(id),
-            K::ReferenceContrib(id) => self.get_reference_index_mut().retract_index_references(id),
+            K::Member(member_id) => self.get_member_index_mut().reset_member(member_id.to_id()),
+            K::MemberTransfer(member_id) => self
+                .get_member_index_mut()
+                .reset_transfer(member_id.to_id()),
+            K::TypeContrib(id) => self.get_type_index_mut().retract_contributions(&id.to_id()),
+            K::PathClassContrib(id) => self
+                .get_member_index_mut()
+                .retract_path_classes(&id.to_id()),
+            K::OperatorContrib(id) => self
+                .get_operator_index_mut()
+                .retract_contributions(&id.to_id()),
+            K::ReferenceContrib(id) => self
+                .get_reference_index_mut()
+                .retract_index_references(&id.to_id()),
             K::DeclContrib(id) => {
-                for decl in self.get_decl_index_mut().retract_derived_decls(id) {
+                for decl in self.get_decl_index_mut().retract_derived_decls(&id.to_id()) {
                     if decl.is_global() {
                         self.get_global_index_mut()
                             .remove_global_decl(decl.get_name(), decl.get_id());
@@ -572,7 +674,9 @@ impl DbIndex {
     fn fact_fingerprint_in_file(&self, key: &derivation::FactKey) -> derivation::Fingerprint {
         use derivation::FactKey as K;
         match key {
-            K::TypeCache(_)
+            K::TypeCacheDecl(_)
+            | K::TypeCacheMember(_)
+            | K::TypeCacheSyntax(_)
             | K::TypeFallbacks(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)
@@ -646,10 +750,12 @@ impl DbIndex {
             | K::ModulePath(_)
             | K::ModuleNamespace(_)
             | K::ModuleFiles => self.modules_index.fact_fingerprint(key),
-            K::SpecialCall(..) | K::SpecialCallFile(_) | K::SpecialCallFor(..) | K::FlowTree(_) => {
-                self.flow_index.fact_fingerprint(key)
-            }
-            K::CallTarget(_) => self.call_target_index.fact_fingerprint(key),
+            K::SpecialCall(..)
+            | K::SpecialCallFile(_)
+            | K::SpecialCallForDecl(..)
+            | K::SpecialCallFor(..)
+            | K::FlowTree(_) => self.flow_index.fact_fingerprint(key),
+            K::CallTarget(_) | K::CallTargetRole(_) => self.call_target_index.fact_fingerprint(key),
             K::DynamicField(..)
             | K::DynamicFieldWildcards(_)
             | K::DynamicFieldFinite(_)
@@ -671,6 +777,8 @@ impl DbIndex {
             | K::GmodRealmAt(..)
             | K::GmodMemberRealmAt(..)
             | K::GmodRealmInputs(_)
+            | K::GmodHookEmits(_)
+            | K::GmodHookAdds(_)
             | K::GmodInferScan
             | K::GmodSystem(..) => self.gmod_infer_index.fact_fingerprint(key),
             K::GmodLoadFile(_) => self.gmod_load_index.fact_fingerprint(key),
@@ -720,7 +828,11 @@ impl DbIndex {
                 .function_summaries
                 .get(file_id)
                 .map_or(derivation::ABSENT, stored_fact_fingerprint),
-            K::Property(_) | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
+            K::PropertyTypeDecl(_)
+            | K::PropertyMember(_)
+            | K::PropertyDecl(_)
+            | K::PropertySignature(_)
+            | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
             K::Global(_) | K::GlobalScan => self.global_index.fact_fingerprint(key),
             K::References(_)
             | K::DeclReferences(_)
@@ -1156,7 +1268,7 @@ impl DbIndex {
     }
 
     pub fn get_metatable_index_mut(&mut self) -> &mut LuaMetatableIndex {
-        Arc::make_mut(&mut self.metatable_index)
+        domain_mut!(self, metatable_index)
     }
 
     /// Reads record their own keys on `LuaMetatableIndex`'s methods — see
@@ -1166,24 +1278,24 @@ impl DbIndex {
     }
 
     pub fn get_decl_index_mut(&mut self) -> &mut LuaDeclIndex {
-        Arc::make_mut(&mut self.decl_index)
+        domain_mut!(self, decl_index)
     }
 
     pub fn get_reference_index_mut(&mut self) -> &mut LuaReferenceIndex {
-        Arc::make_mut(&mut self.references_index)
+        domain_mut!(self, references_index)
     }
 
     /// Rebuilds the inference-derived state left stale by a batch of fact
     /// bindings. See [`LuaTypeIndex::flush_inference_derived_state`].
     pub fn flush_inference_derived_state(&mut self) {
         if self.types_index.inference_derived_state_is_stale() {
-            Arc::make_mut(&mut self.types_index).flush_inference_derived_state();
+            domain_mut!(self, types_index).flush_inference_derived_state();
         }
     }
 
     pub fn get_type_index_mut(&mut self) -> &mut LuaTypeIndex {
         self.type_structure_revision = next_type_structure_revision();
-        Arc::make_mut(&mut self.types_index)
+        domain_mut!(self, types_index)
     }
 
     /// See [`Self::type_structure_revision`]. Memos over type/member-derived
@@ -1240,25 +1352,23 @@ impl DbIndex {
 
             match node {
                 LuaInferenceNodeId::TypeOwner(owner) => {
-                    let file_id = Arc::make_mut(&mut self.types_index)
-                        .force_bind_type_fact_unchecked(
-                            owner,
-                            LuaTypeCache::InferType(fact.typ().clone()),
-                            LuaTypeFactMetadata::from_fact(&fact),
-                        );
+                    let file_id = domain_mut!(self, types_index).force_bind_type_fact_unchecked(
+                        owner,
+                        LuaTypeCache::InferType(fact.typ().clone()),
+                        LuaTypeFactMetadata::from_fact(&fact),
+                    );
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::Definition(LuaDefinitionId::Declaration(decl_id)) => {
-                    let file_id = Arc::make_mut(&mut self.types_index)
-                        .force_bind_type_fact_unchecked(
-                            LuaTypeOwner::Decl(decl_id),
-                            LuaTypeCache::InferType(fact.typ().clone()),
-                            LuaTypeFactMetadata::from_fact(&fact),
-                        );
+                    let file_id = domain_mut!(self, types_index).force_bind_type_fact_unchecked(
+                        LuaTypeOwner::Decl(decl_id),
+                        LuaTypeCache::InferType(fact.typ().clone()),
+                        LuaTypeFactMetadata::from_fact(&fact),
+                    );
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::Definition(definition) => {
-                    let file_id = Arc::make_mut(&mut self.types_index)
+                    let file_id = domain_mut!(self, types_index)
                         .bind_definition_fact_unchecked(definition, fact);
                     changed_files.insert(file_id);
                 }
@@ -1269,38 +1379,38 @@ impl DbIndex {
         if !changed_files.is_empty() {
             // The writes above go direct rather than through `get_type_index_mut`.
             self.type_structure_revision = next_type_structure_revision();
-            Arc::make_mut(&mut self.types_index).mark_inference_derived_state_dirty();
+            domain_mut!(self, types_index).mark_inference_derived_state_dirty();
         }
         changed_files
     }
 
     pub fn get_module_index_mut(&mut self) -> &mut LuaModuleIndex {
         self.type_structure_revision = next_type_structure_revision();
-        Arc::make_mut(&mut self.modules_index)
+        domain_mut!(self, modules_index)
     }
 
     #[track_caller]
     pub fn get_member_index_mut(&mut self) -> &mut LuaMemberIndex {
         self.type_structure_revision = next_type_structure_revision();
-        Arc::make_mut(&mut self.members_index)
+        domain_mut!(self, members_index)
     }
 
     #[track_caller]
     pub fn get_property_index_mut(&mut self) -> &mut LuaPropertyIndex {
-        Arc::make_mut(&mut self.property_index)
+        domain_mut!(self, property_index)
     }
 
     pub fn get_signature_index_mut(&mut self) -> &mut LuaSignatureIndex {
         self.type_structure_revision = next_type_structure_revision();
-        Arc::make_mut(&mut self.signature_index)
+        domain_mut!(self, signature_index)
     }
 
     pub fn get_diagnostic_index_mut(&mut self) -> &mut DiagnosticIndex {
-        Arc::make_mut(&mut self.diagnostic_index)
+        domain_mut!(self, diagnostic_index)
     }
 
     pub fn get_operator_index_mut(&mut self) -> &mut LuaOperatorIndex {
-        Arc::make_mut(&mut self.operator_index)
+        domain_mut!(self, operator_index)
     }
 
     /// Installs `operator` where its file's path orders it, reporting whether
@@ -1312,7 +1422,7 @@ impl DbIndex {
     }
 
     pub fn get_flow_index_mut(&mut self) -> &mut LuaFlowIndex {
-        Arc::make_mut(&mut self.flow_index)
+        domain_mut!(self, flow_index)
     }
 
     pub fn get_decl_index(&self) -> &LuaDeclIndex {
@@ -1378,7 +1488,7 @@ impl DbIndex {
     }
 
     pub fn get_call_target_index_mut(&mut self) -> &mut LuaCallTargetIndex {
-        Arc::make_mut(&mut self.call_target_index)
+        domain_mut!(self, call_target_index)
     }
 
     pub fn get_accessor_func_index(&self) -> &AccessorFuncAnnotationIndex {
@@ -1386,7 +1496,7 @@ impl DbIndex {
     }
 
     pub fn get_accessor_func_index_mut(&mut self) -> &mut AccessorFuncAnnotationIndex {
-        Arc::make_mut(&mut self.accessor_func_index)
+        domain_mut!(self, accessor_func_index)
     }
 
     pub fn get_accessor_func_call_index(&self) -> &AccessorFuncCallIndex {
@@ -1394,7 +1504,7 @@ impl DbIndex {
     }
 
     pub fn get_accessor_func_call_index_mut(&mut self) -> &mut AccessorFuncCallIndex {
-        Arc::make_mut(&mut self.accessor_func_call_index)
+        domain_mut!(self, accessor_func_call_index)
     }
 
     pub fn get_call_site_param_index(&self) -> &CallSiteParamIndex {
@@ -1402,7 +1512,7 @@ impl DbIndex {
     }
 
     pub fn get_call_site_param_index_mut(&mut self) -> &mut CallSiteParamIndex {
-        Arc::make_mut(&mut self.call_site_param_index)
+        domain_mut!(self, call_site_param_index)
     }
 
     /// Reads record their own keys on `GmodClassMetadataIndex`'s methods —
@@ -1412,7 +1522,7 @@ impl DbIndex {
     }
 
     pub fn get_gmod_class_metadata_index_mut(&mut self) -> &mut GmodClassMetadataIndex {
-        Arc::make_mut(&mut self.gmod_class_index)
+        domain_mut!(self, gmod_class_index)
     }
 
     pub fn get_gmod_infer_index(&self) -> &GmodInferIndex {
@@ -1420,7 +1530,7 @@ impl DbIndex {
     }
 
     pub fn get_gmod_infer_index_mut(&mut self) -> &mut GmodInferIndex {
-        Arc::make_mut(&mut self.gmod_infer_index)
+        domain_mut!(self, gmod_infer_index)
     }
 
     pub fn get_gmod_load_index(&self) -> &GmodLoadIndex {
@@ -1428,7 +1538,7 @@ impl DbIndex {
     }
 
     pub fn get_gmod_load_index_mut(&mut self) -> &mut GmodLoadIndex {
-        Arc::make_mut(&mut self.gmod_load_index)
+        domain_mut!(self, gmod_load_index)
     }
 
     pub fn get_gmod_network_index(&self) -> &GmodNetworkIndex {
@@ -1436,7 +1546,7 @@ impl DbIndex {
     }
 
     pub fn get_gmod_network_index_mut(&mut self) -> &mut GmodNetworkIndex {
-        Arc::make_mut(&mut self.gmod_network_index)
+        domain_mut!(self, gmod_network_index)
     }
 
     /// The dynamic fields filed so far; none before their writers' stage of a
@@ -1453,7 +1563,7 @@ impl DbIndex {
     }
 
     pub fn get_dynamic_field_index_mut(&mut self) -> &mut DynamicFieldIndex {
-        Arc::make_mut(&mut self.dynamic_field_index)
+        domain_mut!(self, dynamic_field_index)
     }
 
     pub fn get_vfs(&self) -> &Vfs {
@@ -1469,7 +1579,7 @@ impl DbIndex {
     }
 
     pub fn get_file_dependencies_index_mut(&mut self) -> &mut LuaDependencyIndex {
-        Arc::make_mut(&mut self.file_dependencies_index)
+        domain_mut!(self, file_dependencies_index)
     }
 
     pub fn get_numeric_range_population_index(&self) -> &NumericRangePopulationIndex {
@@ -1477,7 +1587,7 @@ impl DbIndex {
     }
 
     pub fn get_numeric_range_population_index_mut(&mut self) -> &mut NumericRangePopulationIndex {
-        Arc::make_mut(&mut self.numeric_range_population_index)
+        domain_mut!(self, numeric_range_population_index)
     }
 
     pub fn get_global_index(&self) -> &LuaGlobalIndex {
@@ -1485,7 +1595,7 @@ impl DbIndex {
     }
 
     pub fn get_global_index_mut(&mut self) -> &mut LuaGlobalIndex {
-        Arc::make_mut(&mut self.global_index)
+        domain_mut!(self, global_index)
     }
 
     pub fn get_json_schema_index(&self) -> &JsonSchemaIndex {
@@ -1493,12 +1603,12 @@ impl DbIndex {
     }
 
     pub fn get_json_schema_index_mut(&mut self) -> &mut JsonSchemaIndex {
-        Arc::make_mut(&mut self.json_schema_index)
+        domain_mut!(self, json_schema_index)
     }
 
     pub fn update_config(&mut self, config: Arc<Emmyrc>) {
         Arc::make_mut(&mut self.vfs).update_config(config.clone());
-        Arc::make_mut(&mut self.modules_index).update_config(config.clone());
+        domain_mut!(self, modules_index).update_config(config.clone());
         self.emmyrc = config;
         self.root_emmyrcs = Arc::default();
     }
@@ -1604,6 +1714,7 @@ impl DbIndex {
             function_summaries: self.function_summaries.clone(),
             analysis_stage: self.analysis_stage,
             queries: Arc::clone(&self.queries),
+            task_fork_pending: self.task_fork_pending,
         }
     }
 
@@ -1618,13 +1729,14 @@ impl DbIndex {
         }
     }
 
-    /// A fork of the index for one task: it writes its own copies of the
-    /// shards and values it changes, for [`Self::install_tasks`].
+    /// A fork of the index for one task: each of the 24 domains stays shared
+    /// with the base until its first mutable access (`task_fork_pending`), so
+    /// untouched domains cost zero allocations and skip `install_tasks` in O(1).
     pub(crate) fn task_fork(&self) -> Self {
         macro_rules! fork {
             ($($domain:ident),*; $($field:ident),*) => {
                 Self {
-                    $($domain: Arc::new(cow_shards::TaskFork::task_fork(&*self.$domain)),)*
+                    $($domain: Arc::clone(&self.$domain),)*
                     $($field: cow_shards::TaskFork::task_fork(&self.$field),)*
                     vfs: Arc::clone(&self.vfs),
                     emmyrc: Arc::clone(&self.emmyrc),
@@ -1634,6 +1746,7 @@ impl DbIndex {
                     type_structure_revision: self.type_structure_revision,
                     analysis_stage: self.analysis_stage,
                     queries: Arc::clone(&self.queries),
+                    task_fork_pending: TASK_FORK_ALL_DOMAINS,
                 }
             };
         }
@@ -1684,66 +1797,44 @@ impl DbIndex {
         mut forks: Vec<Self>,
     ) -> Vec<Vec<&'static str>> {
         let mut conflicts = vec![Vec::new(); forks.len()];
+        let any_touched = forks
+            .iter()
+            .fold(0u32, |acc, fork| acc | !fork.task_fork_pending);
         macro_rules! domains {
-            ($forks:ident, $reports:ident; $($domain:ident),*) => {
-                let mut $reports = Vec::new();
-                $(
-                    let _ = stringify!($domain);
-                    $reports.push(vec![Vec::new(); $forks.len()]);
-                )*
+            ($forks:ident, $reports:ident; $(($domain:ident, $bit:ident)),*) => {
+                let mut $reports = [$($bit),*].map(|_| vec![Vec::new(); $forks.len()]);
                 rayon::scope(|scope| {
                     let mut out = $reports.iter_mut();
                     $({
-                        let target = &mut self.$domain;
-                        let base = &frozen.$domain;
-                        let installed = $forks
-                            .iter_mut()
-                            .map(|fork| std::mem::replace(&mut fork.$domain, Arc::clone(base)))
-                            .collect::<Vec<_>>();
                         let out = out.next().expect("a report per domain");
-                        scope.spawn(move |_| {
-                            let wrote = installed
-                                .into_iter()
+                        if any_touched & $bit != 0 {
+                            let target = &mut self.$domain;
+                            let base = &frozen.$domain;
+                            let installed = $forks
+                                .iter_mut()
                                 .enumerate()
-                                .filter(|(_, fork)| cow_shards::TaskFork::wrote(&**fork, base))
-                                .map(|(at, fork)| (at, Arc::unwrap_or_clone(fork)))
+                                .filter_map(|(at, fork)| {
+                                    (fork.task_fork_pending & $bit == 0).then(|| {
+                                        (at, std::mem::replace(&mut fork.$domain, Arc::clone(base)))
+                                    })
+                                })
                                 .collect::<Vec<_>>();
-                            if !wrote.is_empty() {
-                                Arc::make_mut(target).install_tasks_reporting(base, wrote, out);
-                            }
-                        });
+                            scope.spawn(move |_| {
+                                let wrote = installed
+                                    .into_iter()
+                                    .filter(|(_, fork)| cow_shards::TaskFork::wrote(&**fork, base))
+                                    .map(|(at, fork)| (at, Arc::unwrap_or_clone(fork)))
+                                    .collect::<Vec<_>>();
+                                if !wrote.is_empty() {
+                                    Arc::make_mut(target).install_tasks_reporting(base, wrote, out);
+                                }
+                            });
+                        }
                     })*
                 });
             };
         }
-        domains!(
-            forks,
-            reports;
-            decl_index,
-            references_index,
-            types_index,
-            modules_index,
-            members_index,
-            property_index,
-            signature_index,
-            diagnostic_index,
-            operator_index,
-            flow_index,
-            call_target_index,
-            accessor_func_index,
-            accessor_func_call_index,
-            call_site_param_index,
-            gmod_class_index,
-            gmod_infer_index,
-            gmod_load_index,
-            gmod_network_index,
-            dynamic_field_index,
-            file_dependencies_index,
-            numeric_range_population_index,
-            metatable_index,
-            global_index,
-            json_schema_index
-        );
+        task_fork_domains!(domains forks, reports;);
         for reported in reports {
             for (at, fields) in reported.into_iter().enumerate() {
                 conflicts[at].extend(fields);
@@ -1858,30 +1949,30 @@ impl DbIndex {
 impl LuaIndex for DbIndex {
     fn remove(&mut self, file_id: FileId) {
         self.type_structure_revision = next_type_structure_revision();
-        Arc::make_mut(&mut self.decl_index).remove(file_id);
-        Arc::make_mut(&mut self.references_index).remove(file_id);
-        Arc::make_mut(&mut self.types_index).remove(file_id);
-        Arc::make_mut(&mut self.modules_index).remove(file_id);
-        Arc::make_mut(&mut self.members_index).remove(file_id);
-        Arc::make_mut(&mut self.property_index).remove(file_id);
-        Arc::make_mut(&mut self.signature_index).remove(file_id);
-        Arc::make_mut(&mut self.diagnostic_index).remove(file_id);
-        Arc::make_mut(&mut self.operator_index).remove(file_id);
-        Arc::make_mut(&mut self.flow_index).remove(file_id);
-        Arc::make_mut(&mut self.call_target_index).remove(file_id);
-        Arc::make_mut(&mut self.accessor_func_index).remove(file_id);
-        Arc::make_mut(&mut self.accessor_func_call_index).remove(file_id);
-        Arc::make_mut(&mut self.call_site_param_index).remove(file_id);
-        Arc::make_mut(&mut self.gmod_class_index).remove(file_id);
-        Arc::make_mut(&mut self.gmod_infer_index).remove(file_id);
-        Arc::make_mut(&mut self.gmod_load_index).remove(file_id);
-        Arc::make_mut(&mut self.gmod_network_index).remove(file_id);
-        Arc::make_mut(&mut self.dynamic_field_index).remove(file_id);
-        Arc::make_mut(&mut self.file_dependencies_index).remove(file_id);
-        Arc::make_mut(&mut self.numeric_range_population_index).remove(file_id);
-        Arc::make_mut(&mut self.metatable_index).remove(file_id);
-        Arc::make_mut(&mut self.global_index).remove(file_id);
-        Arc::make_mut(&mut self.json_schema_index).remove(file_id);
+        domain_mut!(self, decl_index).remove(file_id);
+        domain_mut!(self, references_index).remove(file_id);
+        domain_mut!(self, types_index).remove(file_id);
+        domain_mut!(self, modules_index).remove(file_id);
+        domain_mut!(self, members_index).remove(file_id);
+        domain_mut!(self, property_index).remove(file_id);
+        domain_mut!(self, signature_index).remove(file_id);
+        domain_mut!(self, diagnostic_index).remove(file_id);
+        domain_mut!(self, operator_index).remove(file_id);
+        domain_mut!(self, flow_index).remove(file_id);
+        domain_mut!(self, call_target_index).remove(file_id);
+        domain_mut!(self, accessor_func_index).remove(file_id);
+        domain_mut!(self, accessor_func_call_index).remove(file_id);
+        domain_mut!(self, call_site_param_index).remove(file_id);
+        domain_mut!(self, gmod_class_index).remove(file_id);
+        domain_mut!(self, gmod_infer_index).remove(file_id);
+        domain_mut!(self, gmod_load_index).remove(file_id);
+        domain_mut!(self, gmod_network_index).remove(file_id);
+        domain_mut!(self, dynamic_field_index).remove(file_id);
+        domain_mut!(self, file_dependencies_index).remove(file_id);
+        domain_mut!(self, numeric_range_population_index).remove(file_id);
+        domain_mut!(self, metatable_index).remove(file_id);
+        domain_mut!(self, global_index).remove(file_id);
+        domain_mut!(self, json_schema_index).remove(file_id);
     }
 
     fn remove_files(&mut self, file_ids: &[FileId]) {
@@ -1893,83 +1984,85 @@ impl LuaIndex for DbIndex {
 
         use crate::profile::phase;
         phase("remove/decl", || {
-            Arc::make_mut(&mut self.decl_index).remove_files(file_ids)
+            domain_mut!(self, decl_index).remove_files(file_ids)
         });
         phase("remove/references", || {
-            Arc::make_mut(&mut self.references_index).remove_files(file_ids)
+            domain_mut!(self, references_index).remove_files(file_ids)
         });
         phase("remove/types", || {
-            Arc::make_mut(&mut self.types_index).remove_files(file_ids)
+            domain_mut!(self, types_index).remove_files(file_ids)
         });
         phase("remove/modules", || {
-            Arc::make_mut(&mut self.modules_index).remove_files(file_ids)
+            domain_mut!(self, modules_index).remove_files(file_ids)
         });
         phase("remove/members", || {
-            Arc::make_mut(&mut self.members_index).remove_files(file_ids)
+            domain_mut!(self, members_index).remove_files(file_ids)
         });
         phase("remove/property", || {
-            Arc::make_mut(&mut self.property_index).remove_files(file_ids)
+            domain_mut!(self, property_index).remove_files(file_ids)
         });
         phase("remove/signature", || {
-            Arc::make_mut(&mut self.signature_index).remove_files(file_ids)
+            domain_mut!(self, signature_index).remove_files(file_ids)
         });
         phase("remove/diagnostic", || {
-            Arc::make_mut(&mut self.diagnostic_index).remove_files(file_ids)
+            domain_mut!(self, diagnostic_index).remove_files(file_ids)
         });
         phase("remove/operator", || {
-            Arc::make_mut(&mut self.operator_index).remove_files(file_ids)
+            domain_mut!(self, operator_index).remove_files(file_ids)
         });
         phase("remove/flow", || {
-            Arc::make_mut(&mut self.flow_index).remove_files(file_ids)
+            domain_mut!(self, flow_index).remove_files(file_ids)
         });
         phase("remove/call_target", || {
-            Arc::make_mut(&mut self.call_target_index).remove_files(file_ids)
+            domain_mut!(self, call_target_index).remove_files(file_ids)
         });
         phase("remove/accessor_func", || {
-            Arc::make_mut(&mut self.accessor_func_index).remove_files(file_ids)
+            domain_mut!(self, accessor_func_index).remove_files(file_ids)
         });
         phase("remove/accessor_func_call", || {
-            Arc::make_mut(&mut self.accessor_func_call_index).remove_files(file_ids)
+            domain_mut!(self, accessor_func_call_index).remove_files(file_ids)
         });
         phase("remove/call_site_param", || {
-            Arc::make_mut(&mut self.call_site_param_index).remove_files(file_ids)
+            domain_mut!(self, call_site_param_index).remove_files(file_ids)
         });
         phase("remove/gmod_class", || {
-            Arc::make_mut(&mut self.gmod_class_index).remove_files(file_ids)
+            domain_mut!(self, gmod_class_index).remove_files(file_ids)
         });
         phase("remove/gmod_infer", || {
-            Arc::make_mut(&mut self.gmod_infer_index).remove_files(file_ids)
+            domain_mut!(self, gmod_infer_index).remove_files(file_ids)
         });
         phase("remove/gmod_load", || {
-            Arc::make_mut(&mut self.gmod_load_index).remove_files(file_ids)
+            domain_mut!(self, gmod_load_index).remove_files(file_ids)
         });
         phase("remove/gmod_network", || {
-            Arc::make_mut(&mut self.gmod_network_index).remove_files(file_ids)
+            domain_mut!(self, gmod_network_index).remove_files(file_ids)
         });
         phase("remove/dynamic_field", || {
-            Arc::make_mut(&mut self.dynamic_field_index).remove_files(file_ids)
+            domain_mut!(self, dynamic_field_index).remove_files(file_ids)
         });
         phase("remove/file_dependencies", || {
-            Arc::make_mut(&mut self.file_dependencies_index).remove_files(file_ids)
+            domain_mut!(self, file_dependencies_index).remove_files(file_ids)
         });
         phase("remove/numeric_range", || {
+            let numeric = domain_mut!(self, numeric_range_population_index);
             for &file_id in file_ids {
-                Arc::make_mut(&mut self.numeric_range_population_index).remove(file_id);
+                numeric.remove(file_id);
             }
         });
         phase("remove/metatable", || {
-            Arc::make_mut(&mut self.metatable_index).remove_files(file_ids)
+            domain_mut!(self, metatable_index).remove_files(file_ids)
         });
         phase("remove/global", || {
-            Arc::make_mut(&mut self.global_index).remove_files(file_ids)
+            domain_mut!(self, global_index).remove_files(file_ids)
         });
         phase("remove/json_schema", || {
-            Arc::make_mut(&mut self.json_schema_index).remove_files(file_ids)
+            domain_mut!(self, json_schema_index).remove_files(file_ids)
         });
     }
 
     fn clear(&mut self) {
         self.type_structure_revision = next_type_structure_revision();
+        self.task_fork_pending = 0;
         Arc::make_mut(&mut self.decl_index).clear();
         Arc::make_mut(&mut self.references_index).clear();
         Arc::make_mut(&mut self.types_index).clear();

@@ -1366,6 +1366,100 @@ fn collect_type_cache_refs(typ: &LuaType) -> HashSet<TypeCacheRef> {
     refs
 }
 
+/// 16-byte packed key for [`LuaTypeOwner`] inside [`LuaTypeIndex`]'s maps.
+/// Uses bits 13..14 of `kind_and_tag` to distinguish Decl (0), Member (1),
+/// and SyntaxId (2); `LuaKind::get_raw()` uses bit 15 for Syntax/Token and
+/// fewer than 10 low bits for the variant discriminant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CompactTypeOwner {
+    file_id: FileId,
+    start: u32,
+    end: u32,
+    kind_and_tag: u16,
+    slot: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<CompactTypeOwner>() == 16);
+
+impl CompactTypeOwner {
+    const TAG_SHIFT: u16 = 13;
+    const TAG_MASK: u16 = 0b11 << Self::TAG_SHIFT;
+    const TAG_DECL: u16 = 0;
+    const TAG_MEMBER: u16 = 1;
+    const TAG_SYNTAX: u16 = 2;
+
+    #[inline]
+    pub(crate) fn from_owner(owner: &LuaTypeOwner) -> Self {
+        match owner {
+            LuaTypeOwner::Decl(id) => Self {
+                file_id: id.file_id,
+                start: u32::from(id.position),
+                end: 0,
+                kind_and_tag: Self::TAG_DECL << Self::TAG_SHIFT,
+                slot: 0,
+            },
+            LuaTypeOwner::Member(id) => {
+                let syntax = id.get_syntax_id();
+                let range = syntax.get_range();
+                let raw = syntax.raw_kind().get_raw();
+                debug_assert_eq!(raw & Self::TAG_MASK, 0);
+                Self {
+                    file_id: id.file_id,
+                    start: u32::from(range.start()),
+                    end: u32::from(range.end()),
+                    kind_and_tag: (Self::TAG_MEMBER << Self::TAG_SHIFT) | raw,
+                    slot: id.get_slot() as u16,
+                }
+            }
+            LuaTypeOwner::SyntaxId(id) => {
+                let range = id.value.get_range();
+                let raw = id.value.raw_kind().get_raw();
+                debug_assert_eq!(raw & Self::TAG_MASK, 0);
+                Self {
+                    file_id: id.file_id,
+                    start: u32::from(range.start()),
+                    end: u32::from(range.end()),
+                    kind_and_tag: (Self::TAG_SYNTAX << Self::TAG_SHIFT) | raw,
+                    slot: 0,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_owner(self) -> LuaTypeOwner {
+        let tag = (self.kind_and_tag & Self::TAG_MASK) >> Self::TAG_SHIFT;
+        let raw = self.kind_and_tag & !Self::TAG_MASK;
+        match tag {
+            Self::TAG_DECL => LuaTypeOwner::Decl(LuaDeclId::new(self.file_id, self.start.into())),
+            Self::TAG_MEMBER => {
+                let syntax = glua_parser::LuaSyntaxId::new(
+                    glua_parser::LuaKind::from_raw(raw),
+                    TextRange::new(self.start.into(), self.end.into()),
+                );
+                LuaTypeOwner::Member(crate::LuaMemberId::new_in_slot(
+                    syntax,
+                    self.file_id,
+                    u32::from(self.slot),
+                ))
+            }
+            Self::TAG_SYNTAX => {
+                let syntax = glua_parser::LuaSyntaxId::new(
+                    glua_parser::LuaKind::from_raw(raw),
+                    TextRange::new(self.start.into(), self.end.into()),
+                );
+                LuaTypeOwner::SyntaxId(InFiled::new(self.file_id, syntax))
+            }
+            _ => unreachable!("invalid CompactTypeOwner tag {tag}"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_file_id(self) -> FileId {
+        self.file_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct TypeFact {
     cache: LuaTypeCache,
@@ -1460,9 +1554,9 @@ pub struct LuaTypeIndex {
     /// Each file's declarations initialised with a table literal, the only
     /// ones a class binding is kept for; a source fact of the file.
     table_literal_decls: CowCell<HashMap<FileId, HashSet<LuaDeclId>>>,
-    types: CowShards<LuaTypeOwner, TypeFact>,
+    types: CowShards<CompactTypeOwner, TypeFact>,
     cache_refs: TypeCacheRefIndex,
-    fact_metadata: CowShards<LuaTypeOwner, LuaTypeFactMetadata>,
+    fact_metadata: CowShards<CompactTypeOwner, LuaTypeFactMetadata>,
     /// The files one fact's provenance and step types name, per fact owner,
     /// with the reverse map beside it. [`Self::remap_inference_facts`] visits
     /// only the facts that name the edited file instead of every fact in the
@@ -1470,8 +1564,8 @@ pub struct LuaTypeIndex {
     /// and support files plus `TableConst`/`Instance`/`Signature` files in the
     /// step types), so a fact outside the edited file's bucket remaps to
     /// itself.
-    fact_ref_files: CowShards<LuaTypeOwner, FileIdSet>,
-    fact_refs_by_file: CowShards<FileId, HashSet<LuaTypeOwner>>,
+    fact_ref_files: CowShards<CompactTypeOwner, FileIdSet>,
+    fact_refs_by_file: CowShards<FileId, HashSet<CompactTypeOwner>>,
     /// The [`Self::fact_ref_files`] counterpart for definition facts, whose
     /// payload type can name another file's literal or signature on top of
     /// the provenance every fact carries.
@@ -1494,7 +1588,7 @@ pub struct LuaTypeIndex {
     decl_scan_fingerprint: Fingerprint,
     /// Each owner's cache and metadata as the source layer left them; a reset
     /// restores these. See [`derivation::writes_source`].
-    source_types: CowCell<HashMap<LuaTypeOwner, (LuaTypeCache, Option<LuaTypeFactMetadata>)>>,
+    source_types: CowCell<HashMap<CompactTypeOwner, (LuaTypeCache, Option<LuaTypeFactMetadata>)>>,
     /// The locations the source layer declared each type decl at. Doc-time
     /// name resolution only sees these, so a class a derivation registers
     /// never changes how a file's annotations resolve.
@@ -1519,7 +1613,7 @@ pub struct LuaTypeIndex {
     /// what the statements writing each left there: readers see the fallback,
     /// a statement's write lands underneath it, and a reset of the fallbacks
     /// restores it. See [`derivation::writes_fallback_of`].
-    fallbacks: CowShards<FileId, HashMap<LuaTypeOwner, StatementType>>,
+    fallbacks: CowShards<FileId, HashMap<CompactTypeOwner, StatementType>>,
 }
 
 /// What the statements writing an owner's type left there, under the type a
@@ -1659,7 +1753,7 @@ impl LuaTypeIndex {
         let Some(id) = derivation::current() else {
             return;
         };
-        derivation::note_write(|| FactKey::TypeContrib(id));
+        derivation::note_write(|| FactKey::type_contrib(id));
         self.derived_contributions
             .entry(id)
             .or_default()
@@ -2559,7 +2653,8 @@ impl LuaTypeIndex {
         }) {
             return;
         }
-        if let Some(existing) = self.types.get(&owner)
+        let key = CompactTypeOwner::from_owner(&owner);
+        if let Some(existing) = self.types.get(&key)
             && !cache.supersedes(existing)
         {
             return;
@@ -2591,7 +2686,7 @@ impl LuaTypeIndex {
     }
 
     pub fn member_collection_base(&self, member_id: &LuaMemberId) -> Option<&LuaType> {
-        derivation::note_read(|| FactKey::MemberCollection(*member_id));
+        derivation::note_read(|| FactKey::member_collection(*member_id));
         self.member_collection_bases.get(member_id)
     }
 
@@ -2599,7 +2694,9 @@ impl LuaTypeIndex {
         let base = base.filter(|_| {
             !self
                 .types
-                .get(&member_id.into())
+                .get(&CompactTypeOwner::from_owner(&LuaTypeOwner::Member(
+                    member_id,
+                )))
                 .is_some_and(|fact| fact.cache.is_doc())
         });
         match base {
@@ -2614,7 +2711,7 @@ impl LuaTypeIndex {
                     self.cache_refs.remove(member_id.file_id, &old);
                 }
                 self.cache_refs.add(member_id.file_id, &new_base);
-                derivation::note_write(|| FactKey::MemberCollection(member_id));
+                derivation::note_write(|| FactKey::member_collection(member_id));
             }
             None => {
                 self.reset_member_collection_base(&member_id);
@@ -2623,8 +2720,9 @@ impl LuaTypeIndex {
     }
 
     fn commit_type_cache(&mut self, owner: LuaTypeOwner, cache: LuaTypeCache) {
+        let key = CompactTypeOwner::from_owner(&owner);
         let replaced = self.insert_type_cache(owner.clone(), cache);
-        if replaced && self.fact_metadata.remove(&owner).is_some() {
+        if replaced && self.fact_metadata.remove(&key).is_some() {
             self.drop_fact_refs(&owner);
             self.mark_inference_derived_state_dirty();
         }
@@ -2633,8 +2731,10 @@ impl LuaTypeIndex {
     /// The type-cache owners recorded for a file, used to re-derive a file's
     /// decls after a late index (e.g. vgui parent chains) makes a broad fallback
     /// resolvable.
-    pub fn file_type_owners(&self, file_id: FileId) -> impl Iterator<Item = &LuaTypeOwner> + '_ {
-        self.types.file_entries(file_id).map(|(owner, _)| owner)
+    pub fn file_type_owners(&self, file_id: FileId) -> impl Iterator<Item = LuaTypeOwner> + '_ {
+        self.types
+            .file_entries(file_id)
+            .map(|(owner, _)| owner.to_owner())
     }
 
     pub fn get_file_type_decl_ids(&self, file_id: FileId) -> Option<&Vec<LuaTypeDeclId>> {
@@ -2651,8 +2751,9 @@ impl LuaTypeIndex {
         }) {
             return;
         }
+        let key = CompactTypeOwner::from_owner(&owner);
         self.insert_type_cache(owner.clone(), cache);
-        if self.fact_metadata.remove(&owner).is_some() {
+        if self.fact_metadata.remove(&key).is_some() {
             self.drop_fact_refs(&owner);
             self.mark_inference_derived_state_dirty();
         }
@@ -2683,14 +2784,15 @@ impl LuaTypeIndex {
         }) {
             return;
         }
-        if let Some(existing) = self.types.get(&owner)
+        let key = CompactTypeOwner::from_owner(&owner);
+        if let Some(existing) = self.types.get(&key)
             && !cache.supersedes(existing)
         {
             return;
         }
 
         self.insert_type_cache(owner.clone(), cache);
-        self.fact_metadata.insert(owner.clone(), metadata);
+        self.fact_metadata.insert(key, metadata);
         self.refresh_fact_refs(&owner);
         self.mark_inference_derived_state_dirty();
         self.record_source_write(&owner);
@@ -2717,7 +2819,7 @@ impl LuaTypeIndex {
     }
 
     pub fn get_type_fact(&self, owner: &LuaTypeOwner) -> Option<LuaTypeFact> {
-        let (cache, metadata) = self.read_type(owner);
+        let (cache, metadata) = self.read_type::<true>(owner);
         let cache = cache?;
         let fact = match metadata {
             Some(metadata) => LuaTypeFact::from_normalized_parts(
@@ -2737,7 +2839,7 @@ impl LuaTypeIndex {
     }
 
     pub fn get_definition_fact(&self, definition: &LuaDefinitionId) -> Option<&LuaTypeFact> {
-        derivation::note_read(|| FactKey::DefinitionFact(*definition));
+        derivation::note_read(|| FactKey::definition_fact(*definition));
         self.definition_facts.get(definition)
     }
 
@@ -2792,7 +2894,7 @@ impl LuaTypeIndex {
     }
 
     fn read_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
-        self.read_type(owner).0
+        self.read_type::<false>(owner).0
     }
 
     /// The one way an inference reads a stored type and its metadata, so every
@@ -2803,15 +2905,16 @@ impl LuaTypeIndex {
     /// An evaluation computing `owner`'s type again reads what the statements
     /// left under a fallback covering it: a statement reads the type the
     /// others write, never the guess made from it.
-    fn read_type(
+    fn read_type<const WITH_METADATA: bool>(
         &self,
         owner: &LuaTypeOwner,
     ) -> (Option<&LuaTypeCache>, Option<&LuaTypeFactMetadata>) {
-        let stored = self.types.get(owner);
+        let key = CompactTypeOwner::from_owner(owner);
+        let stored = self.types.get(&key);
         if let Some(stored) = stored {
             if !stored.read.note(
                 || FactKey::type_cache(owner),
-                |key| matches!(key, FactKey::TypeCache(stored) if stored == owner),
+                |key| key.matches_type_owner(owner),
             ) {
                 derivation::note_type_cache_read(owner);
             }
@@ -2827,7 +2930,11 @@ impl LuaTypeIndex {
             Some(statement) => (statement.cache.as_ref(), statement.metadata.as_ref()),
             None => (
                 stored.map(|stored| &stored.cache),
-                self.fact_metadata.get(owner),
+                if WITH_METADATA {
+                    self.fact_metadata.get(&key)
+                } else {
+                    None
+                },
             ),
         }
     }
@@ -2835,7 +2942,8 @@ impl LuaTypeIndex {
     /// What the statements left under the fallback covering `owner`, if one
     /// does.
     fn statement_type(&self, owner: &LuaTypeOwner) -> Option<&StatementType> {
-        self.fallbacks.get(&owner.get_file_id())?.get(owner)
+        let key = CompactTypeOwner::from_owner(owner);
+        self.fallbacks.get(&owner.get_file_id())?.get(&key)
     }
 
     /// Lands a write of `owner`'s type under the fallback covering it, unless
@@ -2873,16 +2981,17 @@ impl LuaTypeIndex {
     /// be written over it, the first time.
     fn cover_with_fallback(&mut self, owner: &LuaTypeOwner) {
         let file_id = owner.get_file_id();
+        let key = CompactTypeOwner::from_owner(owner);
         if self
             .fallbacks
             .get(&file_id)
-            .is_some_and(|covered| covered.contains_key(owner))
+            .is_some_and(|covered| covered.contains_key(&key))
         {
             return;
         }
         let statement = StatementType {
-            cache: self.types.get(owner).map(|stored| stored.cache.clone()),
-            metadata: self.fact_metadata.get(owner).cloned(),
+            cache: self.types.get(&key).map(|stored| stored.cache.clone()),
+            metadata: self.fact_metadata.get(&key).cloned(),
         };
         if let Some(cache) = &statement.cache {
             self.cache_refs.add(file_id, cache.as_type());
@@ -2890,17 +2999,18 @@ impl LuaTypeIndex {
         self.fallbacks
             .entry(file_id)
             .or_default()
-            .insert(owner.clone(), statement);
+            .insert(key, statement);
         derivation::note_write(|| FactKey::TypeFallbacks(file_id));
     }
 
     /// Replaces what the statements left under the fallback covering `owner`.
     fn set_statement_type(&mut self, owner: &LuaTypeOwner, written: StatementType) {
         let file_id = owner.get_file_id();
+        let key = CompactTypeOwner::from_owner(owner);
         let Some(statement) = self
             .fallbacks
             .get_mut(&file_id)
-            .and_then(|covered| covered.get_mut(owner))
+            .and_then(|covered| covered.get_mut(&key))
         else {
             return;
         };
@@ -2925,7 +3035,10 @@ impl LuaTypeIndex {
             return;
         };
         derivation::note_write(|| FactKey::TypeFallbacks(file_id));
-        let mut covered = covered.into_iter().collect::<Vec<_>>();
+        let mut covered = covered
+            .into_iter()
+            .map(|(key, statement)| (key.to_owner(), statement))
+            .collect::<Vec<_>>();
         covered.sort_by(|(left, _), (right, _)| left.stable_cmp(right));
         for (owner, statement) in covered {
             if let Some(cache) = &statement.cache {
@@ -2954,8 +3067,9 @@ impl LuaTypeIndex {
         }) {
             return file_id;
         }
+        let key = CompactTypeOwner::from_owner(&owner);
         self.insert_type_cache(owner.clone(), cache);
-        self.fact_metadata.insert(owner.clone(), metadata);
+        self.fact_metadata.insert(key, metadata);
         self.refresh_fact_refs(&owner);
         self.record_source_write(&owner);
         file_id
@@ -2978,8 +3092,9 @@ impl LuaTypeIndex {
             _ => {}
         }
         let file_id = owner.get_file_id();
+        let key = CompactTypeOwner::from_owner(&owner);
         self.cache_refs.add(file_id, cache.as_type());
-        let previous = match self.types.entry(owner) {
+        let previous = match self.types.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 std::mem::replace(&mut entry.get_mut().cache, cache)
             }
@@ -3027,14 +3142,15 @@ impl LuaTypeIndex {
         if !derivation::writes_source() {
             return;
         }
-        match self.types.get(owner) {
+        let key = CompactTypeOwner::from_owner(owner);
+        match self.types.get(&key) {
             Some(cache) => {
-                let metadata = self.fact_metadata.get(owner).cloned();
+                let metadata = self.fact_metadata.get(&key).cloned();
                 self.source_types
-                    .insert(owner.clone(), (cache.cache.clone(), metadata));
+                    .insert(key, (cache.cache.clone(), metadata));
             }
             None => {
-                self.source_types.remove(owner);
+                self.source_types.remove(&key);
             }
         }
     }
@@ -3042,7 +3158,8 @@ impl LuaTypeIndex {
     /// Restores `owner` to its source value, dropping whatever derivations
     /// wrote over it; under a fallback covering it, what the statements left.
     pub(crate) fn reset_type_cache(&mut self, owner: &LuaTypeOwner) {
-        let source = self.source_types.get(owner).cloned();
+        let key = CompactTypeOwner::from_owner(owner);
+        let source = self.source_types.get(&key).cloned();
         if self.statement_type(owner).is_some() {
             let (cache, metadata) =
                 source.map_or((None, None), |(cache, metadata)| (Some(cache), metadata));
@@ -3059,16 +3176,17 @@ impl LuaTypeIndex {
         value: Option<(LuaTypeCache, Option<LuaTypeFactMetadata>)>,
     ) {
         derivation::note_write(|| FactKey::type_cache(owner));
+        let key = CompactTypeOwner::from_owner(owner);
         match value {
             Some((cache, metadata)) => {
                 self.insert_type_cache(owner.clone(), cache);
                 match metadata {
                     Some(metadata) => {
-                        self.fact_metadata.insert(owner.clone(), metadata);
+                        self.fact_metadata.insert(key, metadata);
                         self.refresh_fact_refs(owner);
                     }
                     None => {
-                        if self.fact_metadata.remove(owner).is_some() {
+                        if self.fact_metadata.remove(&key).is_some() {
                             self.drop_fact_refs(owner);
                         }
                     }
@@ -3078,11 +3196,11 @@ impl LuaTypeIndex {
                 if let LuaTypeOwner::Decl(decl_id) = owner {
                     self.unbind_decl(decl_id);
                 }
-                if let Some(previous) = self.types.remove(owner) {
+                if let Some(previous) = self.types.remove(&key) {
                     self.cache_refs
                         .remove(owner.get_file_id(), previous.as_type());
                 }
-                if self.fact_metadata.remove(owner).is_some() {
+                if self.fact_metadata.remove(&key).is_some() {
                     self.drop_fact_refs(owner);
                 }
             }
@@ -3099,14 +3217,14 @@ impl LuaTypeIndex {
     pub(crate) fn reset_member_collection_base(&mut self, member_id: &LuaMemberId) {
         if let Some(old) = self.member_collection_bases.remove(member_id) {
             self.cache_refs.remove(member_id.file_id, &old);
-            derivation::note_write(|| FactKey::MemberCollection(*member_id));
+            derivation::note_write(|| FactKey::member_collection(*member_id));
         }
     }
 
     pub(crate) fn reset_definition_fact(&mut self, definition: &LuaDefinitionId) {
         if self.definition_facts.remove(definition).is_some() {
             self.drop_definition_fact_refs(definition);
-            derivation::note_write(|| FactKey::DefinitionFact(*definition));
+            derivation::note_write(|| FactKey::definition_fact(*definition));
         }
     }
 
@@ -3119,7 +3237,7 @@ impl LuaTypeIndex {
         if self.definition_facts.get(&definition) != Some(&fact) {
             self.definition_facts.insert(definition, fact);
             self.refresh_definition_fact_refs(&definition);
-            derivation::note_write(|| FactKey::DefinitionFact(definition));
+            derivation::note_write(|| FactKey::definition_fact(definition));
         }
         file_id
     }
@@ -3139,9 +3257,10 @@ impl LuaTypeIndex {
     /// identities within one file, so it never changes the file set and skips
     /// this.
     fn refresh_fact_refs(&mut self, owner: &LuaTypeOwner) {
+        let key = CompactTypeOwner::from_owner(owner);
         let mut files = self
             .fact_metadata
-            .get(owner)
+            .get(&key)
             .map(Self::metadata_referenced_files)
             .unwrap_or_default();
         if let Some(metadata) = self
@@ -3153,7 +3272,7 @@ impl LuaTypeIndex {
         replace_reverse_edges(
             &mut self.fact_refs_by_file,
             &mut self.fact_ref_files,
-            owner.clone(),
+            key,
             files,
         );
     }
@@ -3163,7 +3282,8 @@ impl LuaTypeIndex {
             self.refresh_fact_refs(owner);
             return;
         }
-        remove_reverse_edges(&mut self.fact_refs_by_file, &mut self.fact_ref_files, owner);
+        let key = CompactTypeOwner::from_owner(owner);
+        remove_reverse_edges(&mut self.fact_refs_by_file, &mut self.fact_ref_files, &key);
     }
 
     fn refresh_definition_fact_refs(&mut self, definition: &LuaDefinitionId) {
@@ -3216,10 +3336,11 @@ impl LuaTypeIndex {
         let mut support_dependents: HashMap<LuaInferenceNodeId, HashSet<FileId>> =
             HashMap::default();
 
-        for (owner, metadata) in &self.fact_metadata {
-            let Some(cache) = self.types.get(owner) else {
+        for (key, metadata) in &self.fact_metadata {
+            let Some(cache) = self.types.get(key) else {
                 continue;
             };
+            let owner = key.to_owner();
             let fact = LuaTypeFact::from_normalized_parts(
                 cache.as_type().clone(),
                 metadata.confidence,
@@ -3227,8 +3348,8 @@ impl LuaTypeIndex {
                 metadata.provenance.clone(),
             );
             collect_fact_derived_state(
-                owner.get_file_id(),
-                Some(owner),
+                key.get_file_id(),
+                Some(&owner),
                 &fact,
                 &mut events_by_file,
                 &mut support_dependents,
@@ -3275,8 +3396,10 @@ impl LuaTypeIndex {
         self.support_dependents = support_dependents.into();
     }
 
-    pub fn iter_type_caches(&self) -> impl Iterator<Item = (&LuaTypeOwner, &LuaTypeCache)> {
-        self.types.iter().map(|(owner, fact)| (owner, &fact.cache))
+    pub fn iter_type_caches(&self) -> impl Iterator<Item = (LuaTypeOwner, &LuaTypeCache)> {
+        self.types
+            .iter()
+            .map(|(owner, fact)| (owner.to_owner(), &fact.cache))
     }
 
     /// Registers the class a table literal became. Stored types that name
@@ -3342,17 +3465,18 @@ impl LuaTypeIndex {
         let mut removed = Vec::new();
         for member_id in member_ids {
             let owner = LuaTypeOwner::Member(*member_id);
+            let key = CompactTypeOwner::from_owner(&owner);
             derivation::note_write(|| FactKey::type_cache(&owner));
             // `cache_refs` has to come off with the cache, the way
             // `insert_type_cache` and the file sweep both keep them in step.
-            if let Some(previous) = self.types.remove(&owner) {
+            if let Some(previous) = self.types.remove(&key) {
                 self.cache_refs
                     .remove(member_id.file_id, previous.as_type());
                 removed.push(owner.clone());
             }
-            self.fact_metadata.remove(&owner);
+            self.fact_metadata.remove(&key);
             self.drop_fact_refs(&owner);
-            self.source_types.remove(&owner);
+            self.source_types.remove(&key);
         }
         removed
     }
@@ -3381,9 +3505,8 @@ impl LuaTypeIndex {
             .flat_map(|owner_file_id| {
                 self.types
                     .file_entries(owner_file_id)
-                    .map(|(owner, _)| owner)
+                    .map(|(owner, _)| owner.to_owner())
             })
-            .cloned()
             .collect();
 
         let mut updates = Vec::new();
@@ -3412,7 +3535,8 @@ impl LuaTypeIndex {
                     ));
                 }
             }
-            let Some(cache) = self.types.get(&owner) else {
+            let key = CompactTypeOwner::from_owner(&owner);
+            let Some(cache) = self.types.get(&key) else {
                 continue;
             };
             let result = remap_identities_in_type(cache.as_type(), remap);
@@ -3464,7 +3588,7 @@ impl LuaTypeIndex {
             if result.lost {
                 lost.push(crate::LostFact::new(
                     member_id.file_id,
-                    FactKey::MemberCollection(member_id),
+                    FactKey::member_collection(member_id),
                 ));
             } else if let Some(new_base) = result.typ {
                 collection_updates.push((member_id, new_base));
@@ -3481,7 +3605,7 @@ impl LuaTypeIndex {
                 self.cache_refs.remove(member_id.file_id, &old);
             }
             self.cache_refs.add(member_id.file_id, &new_base);
-            derivation::note_write(|| FactKey::MemberCollection(member_id));
+            derivation::note_write(|| FactKey::member_collection(member_id));
         }
         lost.extend(self.remap_inference_facts(remap));
         lost
@@ -3514,10 +3638,11 @@ impl LuaTypeIndex {
         let candidates = self
             .fact_refs_by_file
             .get(&remap.file_id)
-            .map(|owners| owners.iter().cloned().collect::<Vec<_>>())
+            .map(|owners| owners.iter().copied().collect::<Vec<_>>())
             .unwrap_or_default();
         let mut statement_updates = Vec::new();
-        for owner in candidates {
+        for key in candidates {
+            let owner = key.to_owner();
             let remapped = |metadata: &LuaTypeFactMetadata, lost: &mut bool| {
                 remap_provenance(&metadata.provenance, remap, lost).map(|provenance| {
                     LuaTypeFactMetadata {
@@ -3541,7 +3666,7 @@ impl LuaTypeIndex {
                 ));
             }
             let mut visible_lost = false;
-            if let Some(metadata) = self.fact_metadata.get(&owner)
+            if let Some(metadata) = self.fact_metadata.get(&key)
                 && let Some(metadata) = remapped(metadata, &mut visible_lost)
             {
                 metadata_updates.push((owner.clone(), metadata));
@@ -3561,7 +3686,8 @@ impl LuaTypeIndex {
         metadata_updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (owner, metadata) in metadata_updates {
             derivation::note_write(|| FactKey::type_cache(&owner));
-            self.fact_metadata.insert(owner, metadata);
+            self.fact_metadata
+                .insert(CompactTypeOwner::from_owner(&owner), metadata);
         }
 
         let mut fact_updates = Vec::new();
@@ -3581,14 +3707,14 @@ impl LuaTypeIndex {
             if lost {
                 lost_facts.push(crate::LostFact::new(
                     definition.file_id(),
-                    FactKey::DefinitionFact(definition),
+                    FactKey::definition_fact(definition),
                 ));
             }
         }
         fact_updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (definition, fact) in fact_updates {
             self.definition_facts.insert(definition, fact);
-            derivation::note_write(|| FactKey::DefinitionFact(definition));
+            derivation::note_write(|| FactKey::definition_fact(definition));
         }
         lost_facts
     }
@@ -3718,7 +3844,7 @@ impl LuaTypeIndex {
             );
         }
         if let FactKey::TypeContrib(id) = key {
-            return derivation::fingerprint_opt(self.derived_contributions.get(id));
+            return derivation::fingerprint_opt(self.derived_contributions.get(&id.to_id()));
         }
         if let FactKey::SourceTypeDecl(id) = key {
             if self
@@ -3733,41 +3859,42 @@ impl LuaTypeIndex {
                 &decl.map(|decl| (decl.kind(), decl.get_attribute_type())),
             );
         }
+        if let Some(owner) = key.as_type_owner() {
+            let compact = CompactTypeOwner::from_owner(&owner);
+            let Some(cache) = self.types.get(&compact) else {
+                return derivation::ABSENT;
+            };
+            let metadata = self.fact_metadata.get(&compact);
+            // What the statements left under a fallback moves the key
+            // too: the fallback was guessed from it.
+            return match self.statement_type(&owner).filter(|statement| {
+                statement.cache.as_ref() != Some(&cache.cache)
+                    || statement.metadata.as_ref() != metadata
+            }) {
+                Some(statement) => derivation::fingerprint_of(&(cache, metadata, statement)),
+                None => derivation::fingerprint_of(&(cache, metadata)),
+            };
+        }
         match key {
-            FactKey::TypeCache(owner) => {
-                let owner = owner.to_owner();
-                let Some(cache) = self.types.get(&owner) else {
-                    return derivation::ABSENT;
-                };
-                let metadata = self.fact_metadata.get(&owner);
-                // What the statements left under a fallback moves the key
-                // too: the fallback was guessed from it.
-                match self.statement_type(&owner).filter(|statement| {
-                    statement.cache.as_ref() != Some(&cache.cache)
-                        || statement.metadata.as_ref() != metadata
-                }) {
-                    Some(statement) => derivation::fingerprint_of(&(cache, metadata, statement)),
-                    None => derivation::fingerprint_of(&(cache, metadata)),
-                }
-            }
             FactKey::TypeFallbacks(file_id) => {
                 self.fallbacks
                     .get(file_id)
                     .map_or(derivation::ABSENT, |covered| {
                         covered
                             .keys()
-                            .fold(derivation::ABSENT, |sum, owner| {
+                            .fold(derivation::ABSENT, |sum, compact| {
+                                let owner = compact.to_owner();
                                 sum.wrapping_add(derivation::fingerprint_of(&(
-                                    owner,
-                                    self.types.get(owner),
-                                    self.fact_metadata.get(owner),
+                                    &owner,
+                                    self.types.get(compact),
+                                    self.fact_metadata.get(compact),
                                 )))
                             })
                             .max(1)
                     })
             }
             FactKey::DefinitionFact(definition) => {
-                derivation::fingerprint_opt(self.definition_facts.get(definition))
+                derivation::fingerprint_opt(self.definition_facts.get(definition.as_ref()))
             }
             FactKey::TypeDecl(decl_id) => self
                 .full_name_type_map
@@ -3845,7 +3972,7 @@ impl LuaTypeIndex {
                 },
             ),
             FactKey::MemberCollection(member_id) => {
-                derivation::fingerprint_opt(self.member_collection_bases.get(member_id))
+                derivation::fingerprint_opt(self.member_collection_bases.get(&member_id.to_id()))
             }
             FactKey::TypeDeclScan => self.decl_scan_fingerprint,
             FactKey::TypeFile(file_id) => {
@@ -4161,7 +4288,7 @@ impl LuaIndex for LuaTypeIndex {
         });
         for definition in dropped_definitions {
             self.drop_definition_fact_refs(&definition);
-            derivation::note_write(|| FactKey::DefinitionFact(definition));
+            derivation::note_write(|| FactKey::definition_fact(definition));
         }
 
         if !changed_files.is_empty() {
@@ -4315,12 +4442,13 @@ impl LuaTypeIndex {
         if self.fallbacks.remove(&file_id).is_some() {
             derivation::note_write(|| FactKey::TypeFallbacks(file_id));
         }
-        let type_owners: Vec<LuaTypeOwner> = self
+        let type_owners: Vec<CompactTypeOwner> = self
             .types
             .file_entries(file_id)
-            .map(|(owner, _)| owner.clone())
+            .map(|(owner, _)| *owner)
             .collect();
-        for type_owner in type_owners {
+        for key in type_owners {
+            let type_owner = key.to_owner();
             derivation::note_write(|| FactKey::type_cache(&type_owner));
             if let LuaTypeOwner::Decl(decl_id) = &type_owner {
                 if self.decl_write_claims.remove(decl_id).is_some() {
@@ -4328,10 +4456,10 @@ impl LuaTypeIndex {
                 }
                 self.unbind_decl(decl_id);
             }
-            self.types.remove(&type_owner);
-            self.fact_metadata.remove(&type_owner);
+            self.types.remove(&key);
+            self.fact_metadata.remove(&key);
             self.drop_fact_refs(&type_owner);
-            self.source_types.remove(&type_owner);
+            self.source_types.remove(&key);
         }
 
         let collection_members: Vec<LuaMemberId> = self
@@ -4341,7 +4469,7 @@ impl LuaTypeIndex {
             .collect();
         for member_id in collection_members {
             if self.member_collection_bases.remove(&member_id).is_some() {
-                derivation::note_write(|| FactKey::MemberCollection(member_id));
+                derivation::note_write(|| FactKey::member_collection(member_id));
             }
         }
         self.cache_refs.remove_file(file_id);
@@ -4382,7 +4510,7 @@ impl LuaTypeIndex {
             }
         }
         for owner in self.types.keys() {
-            derivation::note_write(|| FactKey::type_cache(owner));
+            derivation::note_write(|| FactKey::type_cache(&owner.to_owner()));
         }
         for file_id in self.fallbacks.keys() {
             derivation::note_write(|| FactKey::TypeFallbacks(*file_id));
@@ -4391,10 +4519,10 @@ impl LuaTypeIndex {
             derivation::note_write(|| FactKey::DeclClaim(*decl_id));
         }
         for member_id in self.member_collection_bases.keys() {
-            derivation::note_write(|| FactKey::MemberCollection(*member_id));
+            derivation::note_write(|| FactKey::member_collection(*member_id));
         }
         for definition in self.definition_facts.keys() {
-            derivation::note_write(|| FactKey::DefinitionFact(*definition));
+            derivation::note_write(|| FactKey::definition_fact(*definition));
         }
     }
 }
@@ -5298,7 +5426,7 @@ mod batch_removal_tests {
         index
             .types
             .iter()
-            .map(|(owner, cache)| (owner.clone(), cache.as_type().clone()))
+            .map(|(owner, cache)| (owner.to_owner(), cache.as_type().clone()))
             .collect()
     }
 
@@ -5386,13 +5514,10 @@ mod batch_removal_tests {
                 "fact refs for {owner:?}"
             );
         }
-        let mut expected_by_file: HashMap<FileId, HashSet<LuaTypeOwner>> = HashMap::default();
+        let mut expected_by_file: HashMap<FileId, HashSet<CompactTypeOwner>> = HashMap::default();
         for (owner, files) in &index.fact_ref_files {
             for file_id in files.as_slice() {
-                expected_by_file
-                    .entry(*file_id)
-                    .or_default()
-                    .insert(owner.clone());
+                expected_by_file.entry(*file_id).or_default().insert(*owner);
             }
         }
         assert_eq!(index.fact_refs_by_file, CowShards::from(expected_by_file));
@@ -5569,11 +5694,12 @@ mod batch_removal_tests {
             LuaTypeFact::certain(LuaType::Number),
         );
         assert_reverse_maps_consistent(&index);
+        let unrelated_key = CompactTypeOwner::from_owner(&unrelated_owner);
         assert!(
             index
                 .fact_refs_by_file
                 .get(&edited)
-                .is_none_or(|owners| !owners.contains(&unrelated_owner))
+                .is_none_or(|owners| !owners.contains(&unrelated_key))
         );
 
         let before_metadata = index.fact_metadata.clone();
@@ -5585,8 +5711,8 @@ mod batch_removal_tests {
         assert_reverse_maps_consistent(&index);
 
         assert_eq!(
-            index.fact_metadata.get(&unrelated_owner),
-            before_metadata.get(&unrelated_owner)
+            index.fact_metadata.get(&unrelated_key),
+            before_metadata.get(&unrelated_key)
         );
         assert_eq!(index.definition_facts, before_definitions);
     }
@@ -5643,7 +5769,7 @@ mod remap_walker_tests {
             index.remap_file_identities(&deletion, &HashSet::default()),
             [crate::LostFact::new(
                 consumer,
-                FactKey::DefinitionFact(definition)
+                FactKey::definition_fact(definition)
             )],
         );
     }

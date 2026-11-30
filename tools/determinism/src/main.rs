@@ -585,7 +585,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     for (owner, cache) in type_index.iter_type_caches() {
         let value = format!("{:?}", cache.as_type());
         if with_provenance {
-            let fact = type_index.get_type_fact(owner);
+            let fact = type_index.get_type_fact(&owner);
             let (confidence, base, steps) = match &fact {
                 Some(fact) => (
                     format!("{:?}", fact.confidence()),
@@ -605,8 +605,8 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
                 glua_code_analysis::LuaTypeOwner::Member(member_id) => {
                     let member_index = db.get_member_index();
                     member_index
-                        .get_member(member_id)
-                        .zip(member_index.get_member_owner(member_id))
+                        .get_member(&member_id)
+                        .zip(member_index.get_member_owner(&member_id))
                         .map(|(member, member_owner)| {
                             member_index
                                 .get_current_owner_members_for_key(member_owner, member.get_key())
@@ -811,7 +811,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     // differs between two builds of the same text.
     for (file_id, tree) in flow.flow_trees() {
         flow_trees.insert(
-            file_label(analysis, *file_id),
+            file_label(analysis, file_id),
             format!("{:016x}", tree.content_fingerprint()),
         );
     }
@@ -934,14 +934,14 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     }
     let mut string_references = HashDump::new("string_references");
     for (file_id, string_reference) in reference_index.iter_string_references() {
-        let file = file_label(analysis, *file_id);
+        let file = file_label(analysis, file_id);
         for (string, ranges) in string_reference.iter_string_references() {
             string_references.insert(format!("{file}|{string}"), format!("{ranges:?}"));
         }
     }
     let mut type_references = HashDump::new("type_references");
     for (file_id, by_decl) in reference_index.iter_type_references() {
-        let file = file_label(analysis, *file_id);
+        let file = file_label(analysis, file_id);
         for (type_decl_id, ranges) in by_decl {
             let mut sites = ranges
                 .iter()
@@ -953,7 +953,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
     }
     let mut local_reassignments = HashDump::new("local_reassignments");
     for (file_id, positions) in reference_index.iter_local_reassignments() {
-        let file = file_label(analysis, *file_id);
+        let file = file_label(analysis, file_id);
         for (decl_id, position) in positions {
             local_reassignments.insert(
                 format!("{file}|{decl_id:?}"),
@@ -1428,15 +1428,15 @@ fn canonical_signature(signature: &glua_code_analysis::LuaSignature) -> String {
          require_guard_param={:?} nil_return_guard_params={:?} return_correlations={:?} \
          direct_param_return_alias={:?} class_name_param_return_alias={:?} \
          falsy_param_nil_free_return_slots={:?} falsy_param_return_aliases={:?}",
-        signature.generic_params,
-        signature.overloads,
-        signature.out_params,
+        signature.generic_params(),
+        signature.overloads(),
+        signature.out_params(),
         signature.params,
         signature.return_docs,
         signature.resolve_return,
         signature.is_colon_define,
         signature.async_state,
-        signature.nodiscard,
+        signature.nodiscard(),
         signature.is_vararg,
         signature.params_filled_from_slot,
         signature.return_filled_from_slot,

@@ -128,7 +128,7 @@ pub fn analyze_closure_expr(analyzer: &mut DeclAnalyzer, expr: LuaClosureExpr) -
             LuaDeclExtra::Param {
                 idx,
                 signature_id,
-                owner_member_id: member_id,
+                owner_member_id: member_id.map(Box::new),
             },
             None,
         );
@@ -275,10 +275,33 @@ fn analyze_closure_params(
         is_colon_define,
         params: Vec::new(),
         is_vararg: None,
+        calls_param: false,
     };
     let finished = closure_params(closure, &mut signature);
+    if let DeclOp::Signature {
+        params,
+        calls_param,
+        ..
+    } = &mut signature
+        && !params.is_empty()
+        && let Some(block) = closure.get_block()
+    {
+        *calls_param = block_calls_any_param(&block, params);
+    }
     analyzer.ops.push(signature);
     finished
+}
+
+fn block_calls_any_param(block: &glua_parser::LuaBlock, params: &[SmolStr]) -> bool {
+    for call in block.descendants::<glua_parser::LuaCallExpr>() {
+        if let Some(glua_parser::LuaExpr::NameExpr(name_expr)) = call.get_prefix_expr()
+            && let Some(name) = name_expr.get_name_text()
+            && params.iter().any(|param| param.as_str() == name.as_str())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn closure_params(closure: &LuaClosureExpr, signature: &mut DeclOp) -> Option<()> {

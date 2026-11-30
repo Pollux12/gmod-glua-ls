@@ -489,7 +489,7 @@ fn get_type_at_flow_walk(
             visited_flow_ids.push(antecedent_flow_id);
         }
 
-        let flow_node = tree
+        let flow_node = &tree
             .get_flow_node(antecedent_flow_id)
             .ok_or(InferFailReason::None)?;
         match &flow_node.kind {
@@ -1353,7 +1353,7 @@ fn merge_antecedent_types(
     let mut accepted_any = false;
     let mut branch_types = Vec::with_capacity(antecedents.len());
     for &flow_id in antecedents {
-        let Some(antecedent_node) = tree.get_flow_node(flow_id) else {
+        let Some(ref antecedent_node) = tree.get_flow_node(flow_id) else {
             continue;
         };
         if matches!(
@@ -1382,7 +1382,7 @@ fn merge_antecedent_types(
         // with capacity, reused for the realm-unfiltered fallback instead of
         // allocating a second vector.
         for &flow_id in antecedents {
-            let Some(antecedent_node) = tree.get_flow_node(flow_id) else {
+            let Some(ref antecedent_node) = tree.get_flow_node(flow_id) else {
                 continue;
             };
             if matches!(
@@ -1628,11 +1628,7 @@ fn merge_flow_branch_types(
         }
     }
 
-    let mut result_type = LuaType::Never;
-    for branch_type in branch_types {
-        result_type = TypeOps::Union.apply(db, &result_type, &branch_type);
-    }
-    result_type
+    TypeOps::union_all(db, branch_types)
 }
 
 fn var_ref_has_explicit_any(db: &DbIndex, var_ref_id: &VarRefId) -> bool {
@@ -2005,7 +2001,7 @@ fn branch_special_call_effect_uncached(
     var_key: &VarRefCacheKey,
     visited: &mut HashSet<FlowId>,
 ) -> bool {
-    let Some(flow_node) = tree.get_flow_node(flow_id) else {
+    let Some(ref flow_node) = tree.get_flow_node(flow_id) else {
         return false;
     };
 
@@ -4250,7 +4246,7 @@ fn explicit_default_reaches_inner(
         return false;
     }
 
-    let Some(flow_node) = tree.get_flow_node(flow_id) else {
+    let Some(ref flow_node) = tree.get_flow_node(flow_id) else {
         return false;
     };
 
@@ -4349,7 +4345,7 @@ fn walk_antecedents_for_explicit_default(
                 let base_visited = visited.clone();
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
-                    let Some(ante_node) = tree.get_flow_node(antecedent_id) else {
+                    let Some(ref ante_node) = tree.get_flow_node(antecedent_id) else {
                         continue;
                     };
                     if ante_node.kind.is_unreachable() || ante_node.kind.is_change_flow() {
@@ -4386,7 +4382,7 @@ fn walk_antecedents_for_explicit_default(
                 // retry without realm checks for conservative behaviour.
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
-                    let Some(ante_node) = tree.get_flow_node(antecedent_id) else {
+                    let Some(ref ante_node) = tree.get_flow_node(antecedent_id) else {
                         continue;
                     };
                     if ante_node.kind.is_unreachable() || ante_node.kind.is_change_flow() {
@@ -4460,7 +4456,7 @@ fn inferred_string_default_reaches_inner(
         return false;
     }
 
-    let Some(flow_node) = tree.get_flow_node(flow_id) else {
+    let Some(ref flow_node) = tree.get_flow_node(flow_id) else {
         return false;
     };
 
@@ -4566,7 +4562,7 @@ fn walk_antecedents_for_default(
                 let base_visited = visited.clone();
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
-                    let Some(ante_node) = tree.get_flow_node(antecedent_id) else {
+                    let Some(ref ante_node) = tree.get_flow_node(antecedent_id) else {
                         continue;
                     };
                     if ante_node.kind.is_unreachable() || ante_node.kind.is_change_flow() {
@@ -4604,7 +4600,7 @@ fn walk_antecedents_for_default(
                 // retry without realm checks for conservative behaviour.
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
-                    let Some(ante_node) = tree.get_flow_node(antecedent_id) else {
+                    let Some(ref ante_node) = tree.get_flow_node(antecedent_id) else {
                         continue;
                     };
                     if ante_node.kind.is_unreachable() || ante_node.kind.is_change_flow() {

@@ -11,7 +11,7 @@ pub(super) enum SlotIds {
     #[default]
     Empty,
     One(LuaMemberId),
-    Many(Box<[LuaMemberId]>),
+    Many(Box<Vec<LuaMemberId>>),
 }
 
 const _: () = assert!(std::mem::size_of::<SlotIds>() == 24);
@@ -23,7 +23,7 @@ impl Deref for SlotIds {
         match self {
             Self::Empty => &[],
             Self::One(id) => std::slice::from_ref(id),
-            Self::Many(ids) => ids,
+            Self::Many(ids) => ids.as_slice(),
         }
     }
 }
@@ -33,7 +33,7 @@ impl SlotIds {
         match ids.len() {
             0 => Self::Empty,
             1 => Self::One(ids[0]),
-            _ => Self::Many(ids.into_boxed_slice()),
+            _ => Self::Many(Box::new(ids)),
         }
     }
 
@@ -48,18 +48,14 @@ impl SlotIds {
             Self::One(existing) => {
                 let existing = *existing;
                 let pair = if at == 0 {
-                    [id, existing]
+                    vec![id, existing]
                 } else {
-                    [existing, id]
+                    vec![existing, id]
                 };
                 *self = Self::Many(Box::new(pair));
             }
             Self::Many(ids) => {
-                let mut vec = Vec::with_capacity(ids.len() + 1);
-                vec.extend_from_slice(&ids[..at]);
-                vec.push(id);
-                vec.extend_from_slice(&ids[at..]);
-                *self = Self::Many(vec.into_boxed_slice());
+                ids.insert(at, id);
             }
         }
     }
@@ -93,33 +89,28 @@ impl SlotIds {
                 if ids.len() == 2 {
                     *self = Self::One(ids[1 - at]);
                 } else {
-                    let mut vec = Vec::with_capacity(ids.len() - 1);
-                    vec.extend_from_slice(&ids[..at]);
-                    vec.extend_from_slice(&ids[at + 1..]);
-                    *self = Self::Many(vec.into_boxed_slice());
+                    ids.remove(at);
                 }
             }
         }
         true
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&LuaMemberId) -> bool) {
+    pub(super) fn retain(&mut self, keep: impl FnMut(&LuaMemberId) -> bool) {
         match self {
             Self::Empty => {}
             Self::One(id) => {
+                let mut keep = keep;
                 if !keep(id) {
                     *self = Self::Empty;
                 }
             }
             Self::Many(ids) => {
-                let mut kept = Vec::with_capacity(ids.len());
-                for id in ids.iter() {
-                    if keep(id) {
-                        kept.push(*id);
-                    }
-                }
-                if kept.len() != ids.len() {
-                    *self = Self::from_vec(kept);
+                ids.retain(keep);
+                match ids.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(ids[0]),
+                    _ => {}
                 }
             }
         }
@@ -146,5 +137,57 @@ impl<'a> IntoIterator for &'a SlotIds {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glua_parser::{LuaSyntaxId, LuaSyntaxKind};
+    use rowan::TextRange;
+
+    use super::*;
+    use crate::FileId;
+
+    fn member_id(file: u32, start: u32) -> LuaMemberId {
+        LuaMemberId::new(
+            LuaSyntaxId::new(
+                LuaSyntaxKind::TableFieldAssign.into(),
+                TextRange::new(start.into(), (start + 4).into()),
+            ),
+            FileId::new(file),
+        )
+    }
+
+    #[test]
+    fn slot_ids_insert_remove_and_retain_preserve_order_and_shape() {
+        let a = member_id(1, 0);
+        let b = member_id(1, 10);
+        let c = member_id(1, 20);
+        let d = member_id(2, 0);
+
+        let mut slot = SlotIds::default();
+        assert!(slot.is_empty());
+        assert!(slot.insert_sorted(c));
+        assert!(matches!(slot, SlotIds::One(id) if id == c));
+        assert!(!slot.insert_sorted(c));
+
+        assert!(slot.insert_sorted(a));
+        assert_eq!(slot.as_slice(), &[a, c]);
+        assert!(slot.insert_sorted(d));
+        assert!(slot.insert_sorted(b));
+        assert_eq!(slot.as_slice(), &[a, b, c, d]);
+
+        assert!(slot.remove_sorted(b));
+        assert!(!slot.remove_sorted(b));
+        assert_eq!(slot.as_slice(), &[a, c, d]);
+
+        slot.retain(|id| id.file_id == FileId::new(1));
+        assert_eq!(slot.as_slice(), &[a, c]);
+
+        assert!(slot.remove_sorted(a));
+        assert!(matches!(slot, SlotIds::One(id) if id == c));
+
+        slot.retain(|_| false);
+        assert!(matches!(slot, SlotIds::Empty));
     }
 }

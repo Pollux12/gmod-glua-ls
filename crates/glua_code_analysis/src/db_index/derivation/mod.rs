@@ -259,89 +259,187 @@ impl FactName {
     }
 }
 
-/// Compact 20-byte representation of [`LuaTypeOwner`] for [`FactKey::TypeCache`],
-/// packing `LuaMemberId`'s `slot` as `u16` alongside `LuaKind` so `FactKey`
-/// fits in 24 bytes without heap-allocating the most frequent key variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompactTypeOwner {
-    Decl(LuaDeclId),
-    Member {
-        file_id: FileId,
-        range: TextRange,
-        kind: glua_parser::LuaKind,
-        slot: u16,
-    },
-    SyntaxId {
-        file_id: FileId,
-        syntax_id: LuaSyntaxId,
-    },
+/// Compact 15-byte representation of [`LuaMemberId`] (align 1), packing its
+/// `LuaKind` (9 bits: syntax/token flag + 8-bit kind) and `slot` (15 bits)
+/// into 3 bytes so `FactKey` fits in 16 bytes with zero heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompactMemberId([u8; 15]);
+
+const _: () = assert!(std::mem::size_of::<CompactMemberId>() == 15);
+const _: () = assert!(std::mem::align_of::<CompactMemberId>() == 1);
+
+impl CompactMemberId {
+    #[inline]
+    pub fn from_id(id: LuaMemberId) -> Self {
+        let syntax = id.get_syntax_id();
+        let range = syntax.get_range();
+        let raw = syntax.raw_kind().get_raw();
+        debug_assert!((raw & 0x7FFF) < 256, "LuaKind discriminant fits in u8");
+        let k9 = ((raw >> 7) & 0x100) | (raw & 0xFF);
+        let slot = id.get_slot();
+        assert!(slot < (1 << 15), "member slot fits in 15 bits");
+        let packed = (slot << 9) | u32::from(k9);
+        let mut buf = [0u8; 15];
+        buf[0..4].copy_from_slice(&id.file_id.id.to_ne_bytes());
+        buf[4..8].copy_from_slice(&u32::from(range.start()).to_ne_bytes());
+        buf[8..12].copy_from_slice(&u32::from(range.end()).to_ne_bytes());
+        buf[12] = packed as u8;
+        buf[13] = (packed >> 8) as u8;
+        buf[14] = (packed >> 16) as u8;
+        Self(buf)
+    }
+
+    #[inline]
+    pub fn file_id(self) -> FileId {
+        FileId::new(u32::from_ne_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3],
+        ]))
+    }
+
+    #[inline]
+    pub fn to_id(self) -> LuaMemberId {
+        let file_id = self.file_id();
+        let start = TextSize::new(u32::from_ne_bytes([
+            self.0[4], self.0[5], self.0[6], self.0[7],
+        ]));
+        let end = TextSize::new(u32::from_ne_bytes([
+            self.0[8], self.0[9], self.0[10], self.0[11],
+        ]));
+        let packed =
+            u32::from(self.0[12]) | (u32::from(self.0[13]) << 8) | (u32::from(self.0[14]) << 16);
+        let k9 = (packed & 0x1FF) as u16;
+        let raw = ((k9 & 0x100) << 7) | (k9 & 0xFF);
+        let slot = packed >> 9;
+        LuaMemberId::new_in_slot(
+            LuaSyntaxId::new(
+                glua_parser::LuaKind::from_raw(raw),
+                TextRange::new(start, end),
+            ),
+            file_id,
+            slot,
+        )
+    }
 }
 
-const _: () = assert!(std::mem::size_of::<CompactTypeOwner>() == 20);
+impl std::fmt::Debug for CompactMemberId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.to_id(), f)
+    }
+}
 
-impl CompactTypeOwner {
-    pub fn from_owner(owner: &LuaTypeOwner) -> Self {
-        match owner {
-            LuaTypeOwner::Decl(id) => Self::Decl(*id),
-            LuaTypeOwner::Member(id) => {
-                let syntax = *id.get_syntax_id();
-                Self::Member {
-                    file_id: id.file_id,
-                    range: syntax.get_range(),
-                    kind: syntax.raw_kind(),
-                    slot: u16::try_from(id.get_slot()).expect("member slot fits in u16"),
-                }
-            }
-            LuaTypeOwner::SyntaxId(id) => Self::SyntaxId {
-                file_id: id.file_id,
-                syntax_id: id.value,
-            },
+impl From<LuaMemberId> for CompactMemberId {
+    #[inline]
+    fn from(id: LuaMemberId) -> Self {
+        Self::from_id(id)
+    }
+}
+
+/// Compact 14-byte representation of [`InFiled<LuaSyntaxId>`] (align 1) so
+/// `FactKey::TypeCacheSyntax` fits in 16 bytes without heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompactSyntaxId([u8; 14]);
+
+const _: () = assert!(std::mem::size_of::<CompactSyntaxId>() == 14);
+const _: () = assert!(std::mem::align_of::<CompactSyntaxId>() == 1);
+
+impl CompactSyntaxId {
+    #[inline]
+    pub fn from_in_filed(id: InFiled<LuaSyntaxId>) -> Self {
+        let range = id.value.get_range();
+        let raw = id.value.raw_kind().get_raw();
+        let mut buf = [0u8; 14];
+        buf[0..4].copy_from_slice(&id.file_id.id.to_ne_bytes());
+        buf[4..8].copy_from_slice(&u32::from(range.start()).to_ne_bytes());
+        buf[8..12].copy_from_slice(&u32::from(range.end()).to_ne_bytes());
+        buf[12..14].copy_from_slice(&raw.to_ne_bytes());
+        Self(buf)
+    }
+
+    #[inline]
+    pub fn file_id(self) -> FileId {
+        FileId::new(u32::from_ne_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3],
+        ]))
+    }
+
+    #[inline]
+    pub fn to_in_filed(self) -> InFiled<LuaSyntaxId> {
+        let file_id = self.file_id();
+        let start = TextSize::new(u32::from_ne_bytes([
+            self.0[4], self.0[5], self.0[6], self.0[7],
+        ]));
+        let end = TextSize::new(u32::from_ne_bytes([
+            self.0[8], self.0[9], self.0[10], self.0[11],
+        ]));
+        let raw = u16::from_ne_bytes([self.0[12], self.0[13]]);
+        InFiled::new(
+            file_id,
+            LuaSyntaxId::new(
+                glua_parser::LuaKind::from_raw(raw),
+                TextRange::new(start, end),
+            ),
+        )
+    }
+}
+
+impl std::fmt::Debug for CompactSyntaxId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.to_in_filed(), f)
+    }
+}
+
+/// Compact 15-byte representation of [`DerivationId`] (align 1) so
+/// contribution keys fit in 16-byte [`FactKey`] without heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompactDerivationId([u8; 15]);
+
+const _: () = assert!(std::mem::size_of::<CompactDerivationId>() == 15);
+const _: () = assert!(std::mem::align_of::<CompactDerivationId>() == 1);
+
+impl CompactDerivationId {
+    #[inline]
+    pub fn from_id(id: DerivationId) -> Self {
+        let mut buf = [0u8; 15];
+        buf[0..4].copy_from_slice(&id.file_id.id.to_ne_bytes());
+        buf[4..8].copy_from_slice(&id.start.to_ne_bytes());
+        buf[8..12].copy_from_slice(&id.end.to_ne_bytes());
+        buf[12..14].copy_from_slice(
+            &(glua_parser::LuaKind::Syntax(id.syntax_kind).get_raw()).to_ne_bytes(),
+        );
+        buf[14] = id.kind as u8;
+        Self(buf)
+    }
+
+    #[inline]
+    pub fn to_id(self) -> DerivationId {
+        let file_id = FileId::new(u32::from_ne_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3],
+        ]));
+        let start = u32::from_ne_bytes([self.0[4], self.0[5], self.0[6], self.0[7]]);
+        let end = u32::from_ne_bytes([self.0[8], self.0[9], self.0[10], self.0[11]]);
+        let raw_kind = u16::from_ne_bytes([self.0[12], self.0[13]]);
+        let syntax_kind = glua_parser::LuaKind::from_raw(raw_kind).to_syntax();
+        let kind = DerivationKind::from_u8(self.0[14]);
+        DerivationId {
+            kind,
+            file_id,
+            syntax_kind,
+            start,
+            end,
         }
     }
+}
 
-    pub fn to_owner(self) -> LuaTypeOwner {
-        match self {
-            Self::Decl(id) => LuaTypeOwner::Decl(id),
-            Self::Member {
-                file_id,
-                range,
-                kind,
-                slot,
-            } => LuaTypeOwner::Member(LuaMemberId::new_in_slot(
-                LuaSyntaxId::new(kind, range),
-                file_id,
-                u32::from(slot),
-            )),
-            Self::SyntaxId { file_id, syntax_id } => {
-                LuaTypeOwner::SyntaxId(InFiled::new(file_id, syntax_id))
-            }
-        }
-    }
-
-    pub fn get_file_id(&self) -> FileId {
-        match self {
-            Self::Decl(id) => id.file_id,
-            Self::Member { file_id, .. } => *file_id,
-            Self::SyntaxId { file_id, .. } => *file_id,
-        }
+impl std::fmt::Debug for CompactDerivationId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.to_id(), f)
     }
 }
 
-impl From<LuaTypeOwner> for CompactTypeOwner {
-    fn from(owner: LuaTypeOwner) -> Self {
-        Self::from_owner(&owner)
-    }
-}
-
-impl From<&LuaTypeOwner> for CompactTypeOwner {
-    fn from(owner: &LuaTypeOwner) -> Self {
-        Self::from_owner(owner)
-    }
-}
-
-impl PartialEq<LuaTypeOwner> for CompactTypeOwner {
-    fn eq(&self, other: &LuaTypeOwner) -> bool {
-        self.to_owner() == *other
+impl From<DerivationId> for CompactDerivationId {
+    #[inline]
+    fn from(id: DerivationId) -> Self {
+        Self::from_id(id)
     }
 }
 
@@ -350,13 +448,17 @@ impl PartialEq<LuaTypeOwner> for CompactTypeOwner {
 /// of that key can observe.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FactKey {
-    /// A stored type and its fact metadata.
-    TypeCache(CompactTypeOwner),
+    /// A stored declaration type and its fact metadata.
+    TypeCacheDecl(LuaDeclId),
+    /// A stored member type and its fact metadata.
+    TypeCacheMember(CompactMemberId),
+    /// A stored syntax-id type and its fact metadata.
+    TypeCacheSyntax(CompactSyntaxId),
     /// The types a file's local fallbacks published over what its statements
     /// left (see [`writes_fallback_of`]).
     TypeFallbacks(FileId),
     /// A definition-anchored inferred fact.
-    DefinitionFact(LuaDefinitionId),
+    DefinitionFact(Box<LuaDefinitionId>),
     /// A `---` type declaration: its object, alias origin included, and the
     /// flags any of its locations carries, but not where it is declared.
     TypeDecl(LuaTypeDeclId),
@@ -384,15 +486,15 @@ pub enum FactKey {
     /// its kind and attribute type.
     SourceTypeDecl(LuaTypeDeclId),
     /// The type declaration locations and super edges one derivation added.
-    TypeContrib(DerivationId),
+    TypeContrib(CompactDerivationId),
     /// The class a registration turned a table literal into.
     TableClass(InFiled<TextRange>),
     /// The global-path class candidates one derivation proposed.
-    PathClassContrib(DerivationId),
+    PathClassContrib(CompactDerivationId),
     /// The declarations one derivation synthesized.
-    DeclContrib(DerivationId),
+    DeclContrib(CompactDerivationId),
     /// The member-key references one derivation added.
-    ReferenceContrib(DerivationId),
+    ReferenceContrib(CompactDerivationId),
     /// What one dynamic-field write site filed: an assignment or function
     /// statement, or a call, by its range.
     DynamicFieldSite(InFiled<TextRange>),
@@ -404,7 +506,7 @@ pub enum FactKey {
     DeclClaim(LuaDeclId),
     /// The raw inferred collection element base assigned directly to a member,
     /// before sibling-collection widening or element appends.
-    MemberCollection(LuaMemberId),
+    MemberCollection(CompactMemberId),
     /// Every type declaration (whole-map enumeration).
     TypeDeclScan,
     /// A file's namespace, `using` list and declared types.
@@ -414,31 +516,31 @@ pub enum FactKey {
     /// A file's whole declaration tree.
     DeclTree(FileId),
     /// A member object with its owner, flags and function scope.
-    Member(LuaMemberId),
+    Member(CompactMemberId),
     /// A member object alone: its key, feature and global id. Read out of its
     /// [`FactKey::Member`].
-    MemberObject(LuaMemberId),
+    MemberObject(CompactMemberId),
     /// Where a member lives now: its owner, whether it is listed there, and
     /// the global path it was homed through. Its own writers and a transfer
     /// both move it.
-    MemberHome(LuaMemberId),
+    MemberHome(CompactMemberId),
     /// The class a scripted-class synthesis moved a member to, and whether a
     /// global path's class change leaves it there.
-    MemberTransfer(LuaMemberId),
+    MemberTransfer(CompactMemberId),
     /// A member's path provenance, flags and function scope. Read out of its
     /// [`FactKey::Member`].
-    MemberMarks(LuaMemberId),
+    MemberMarks(CompactMemberId),
     /// The visible members of one owner under one key.
     MemberSlot(Box<(LuaMemberOwner, LuaMemberKey)>),
     /// Every member of one owner.
-    MemberOwnerMap(LuaMemberOwner),
+    MemberOwnerMap(Box<LuaMemberOwner>),
     /// The members of one owner whose key is an expression.
-    MemberOwnerExprKeys(LuaMemberOwner),
+    MemberOwnerExprKeys(Box<LuaMemberOwner>),
     /// The members of one owner that are not methods: what a structural
     /// check against the owner compares.
-    MemberOwnerFields(LuaMemberOwner),
+    MemberOwnerFields(Box<LuaMemberOwner>),
     /// Whether one owner has a member map at all.
-    MemberOwnerPresence(LuaMemberOwner),
+    MemberOwnerPresence(Box<LuaMemberOwner>),
     /// Every current member under one key, across owners.
     MemberKey(Box<LuaMemberKey>),
     /// A file's members and member-function scopes.
@@ -464,7 +566,7 @@ pub enum FactKey {
     /// Out-param member names a receiver type is known to carry.
     ReceiverOutParam(FactName),
     /// A call-site-inferred parameter of a callee.
-    Contrib(LuaSignatureId, usize),
+    Contrib(LuaSignatureId, u32),
     /// The call-site parameter evidence one file holds, every call's and its
     /// callback receivers'.
     CallSiteFile(FileId),
@@ -491,30 +593,36 @@ pub enum FactKey {
     SpecialCall(FileId, TextSize),
     /// Every special-call effect of one file.
     SpecialCallFile(FileId),
-    /// The special-call effects of one file that narrow one variable
+    /// The special-call effects of one file that narrow one local declaration,
+    /// read out of its [`FactKey::SpecialCallFile`].
+    SpecialCallForDecl(FileId, LuaDeclId),
+    /// The special-call effects of one file that narrow one non-local variable
     /// reference: their positions and targets, read out of its
     /// [`FactKey::SpecialCallFile`].
     SpecialCallFor(FileId, Box<crate::VarRefId>),
     /// What the callee of one call resolves to.
     CallTarget(InFiled<TextRange>),
+    /// The declared signature of one call when it carries `@[call_arg]`
+    /// metadata, read out of its [`FactKey::CallTarget`].
+    CallTargetRole(InFiled<TextRange>),
     /// A file's flow tree and casts.
     FlowTree(FileId),
     /// One dynamic field (`None`: the owner's named fields as a whole).
     DynamicField(Box<(DynamicFieldOwner, Option<FactName>)>),
     /// An owner's wildcard (dynamic-key) definition sites.
-    DynamicFieldWildcards(DynamicFieldOwner),
+    DynamicFieldWildcards(Box<DynamicFieldOwner>),
     /// An owner's members written through a finite set of names.
-    DynamicFieldFinite(DynamicFieldOwner),
+    DynamicFieldFinite(Box<DynamicFieldOwner>),
     /// The types that hold a direct dynamic field, by name.
     DynamicFieldName(FactName),
     /// An unattributed dynamic field, by name.
     UnattributedField(FactName),
     /// One operand owner's operator table.
-    OperatorOwner(LuaOperatorOwner),
+    OperatorOwner(Box<LuaOperatorOwner>),
     /// A file's operators.
     OperatorFile(FileId),
     /// The operators one derivation installed.
-    OperatorContrib(DerivationId),
+    OperatorContrib(CompactDerivationId),
     /// One setmetatable binding site.
     Metatable(InFiled<TextRange>),
     /// A file's setmetatable factory bindings.
@@ -557,6 +665,11 @@ pub enum FactKey {
     /// A file's own realm evidence (its realm branches and `---@realm`
     /// annotation), read out of its [`FactKey::GmodInferFile`].
     GmodRealmInputs(FileId),
+    /// A file's `hook.Run` / `hook.Call` emit sites, read out of its
+    /// [`FactKey::GmodInferFile`].
+    GmodHookEmits(FileId),
+    /// The `hook.Add` callback sites registered under one hook name, across files.
+    GmodHookAdds(FactName),
     /// The gmod realm and hook aggregates across files.
     GmodInferScan,
     /// The gmod system registrations of one kind under one name, across files.
@@ -602,8 +715,14 @@ pub enum FactKey {
     NetFlows(InFiled<TextRange>),
     /// A file's function-body summaries, from its syntax and local references.
     FunctionSummaries(FileId),
-    /// A property (docs, attributes, visibility) of a semantic declaration.
-    Property(Box<LuaSemanticDeclId>),
+    /// A property (docs, attributes, visibility) of a type declaration.
+    PropertyTypeDecl(LuaTypeDeclId),
+    /// A property (docs, attributes, visibility) of a member.
+    PropertyMember(CompactMemberId),
+    /// A property (docs, attributes, visibility) of a declaration.
+    PropertyDecl(LuaDeclId),
+    /// A property (docs, attributes, visibility) of a signature.
+    PropertySignature(LuaSignatureId),
     /// A declaration's inferred string default.
     DeclDefault(LuaDeclId),
     /// Global declarations of one name.
@@ -637,7 +756,7 @@ pub enum FactKey {
     /// A file's path and its place in the file order.
     FilePath(FileId),
     /// Which file is at a path: the one there whose text readers see.
-    PathFile(std::sync::Arc<std::path::Path>),
+    PathFile(std::sync::Arc<std::path::PathBuf>),
     /// One statement of a file, by its range: its kind and text, and the kind
     /// and range of every node between it and the top-level block.
     Syntax(InFiled<TextRange>),
@@ -654,36 +773,192 @@ pub enum FactKey {
     CallbackParams(LuaSignatureId),
 }
 
-const _: () = assert!(std::mem::size_of::<FactKey>() <= 24);
-const _: () = assert!(std::mem::size_of::<Option<HashedKey>>() <= 32);
+const _: () = assert!(std::mem::size_of::<FactKey>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<FactKey>>() == 16);
+const _: () = assert!(std::mem::size_of::<HashedKey>() == 24);
 
 impl FactKey {
+    #[inline]
     pub fn type_cache(owner: &LuaTypeOwner) -> Self {
-        Self::TypeCache(CompactTypeOwner::from_owner(owner))
+        match owner {
+            LuaTypeOwner::Decl(id) => Self::TypeCacheDecl(*id),
+            LuaTypeOwner::Member(id) => Self::TypeCacheMember(CompactMemberId::from_id(*id)),
+            LuaTypeOwner::SyntaxId(id) => {
+                Self::TypeCacheSyntax(CompactSyntaxId::from_in_filed(id.clone()))
+            }
+        }
     }
 
+    #[inline]
+    pub fn as_type_owner(&self) -> Option<LuaTypeOwner> {
+        match self {
+            Self::TypeCacheDecl(id) => Some(LuaTypeOwner::Decl(*id)),
+            Self::TypeCacheMember(id) => Some(LuaTypeOwner::Member(id.to_id())),
+            Self::TypeCacheSyntax(id) => Some(LuaTypeOwner::SyntaxId(id.to_in_filed())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn matches_type_owner(&self, owner: &LuaTypeOwner) -> bool {
+        self.as_type_owner().as_ref() == Some(owner)
+    }
+
+    #[inline]
+    pub fn definition_fact(definition: LuaDefinitionId) -> Self {
+        Self::DefinitionFact(Box::new(definition))
+    }
+
+    #[inline]
+    pub fn type_contrib(id: DerivationId) -> Self {
+        Self::TypeContrib(CompactDerivationId::from_id(id))
+    }
+
+    #[inline]
+    pub fn path_class_contrib(id: DerivationId) -> Self {
+        Self::PathClassContrib(CompactDerivationId::from_id(id))
+    }
+
+    #[inline]
+    pub fn decl_contrib(id: DerivationId) -> Self {
+        Self::DeclContrib(CompactDerivationId::from_id(id))
+    }
+
+    #[inline]
+    pub fn reference_contrib(id: DerivationId) -> Self {
+        Self::ReferenceContrib(CompactDerivationId::from_id(id))
+    }
+
+    #[inline]
+    pub fn operator_contrib(id: DerivationId) -> Self {
+        Self::OperatorContrib(CompactDerivationId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member(id: LuaMemberId) -> Self {
+        Self::Member(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_object(id: LuaMemberId) -> Self {
+        Self::MemberObject(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_home(id: LuaMemberId) -> Self {
+        Self::MemberHome(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_transfer(id: LuaMemberId) -> Self {
+        Self::MemberTransfer(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_marks(id: LuaMemberId) -> Self {
+        Self::MemberMarks(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_collection(id: LuaMemberId) -> Self {
+        Self::MemberCollection(CompactMemberId::from_id(id))
+    }
+
+    #[inline]
+    pub fn member_owner_map(owner: LuaMemberOwner) -> Self {
+        Self::MemberOwnerMap(Box::new(owner))
+    }
+
+    #[inline]
+    pub fn member_owner_expr_keys(owner: LuaMemberOwner) -> Self {
+        Self::MemberOwnerExprKeys(Box::new(owner))
+    }
+
+    #[inline]
+    pub fn member_owner_fields(owner: LuaMemberOwner) -> Self {
+        Self::MemberOwnerFields(Box::new(owner))
+    }
+
+    #[inline]
+    pub fn member_owner_presence(owner: LuaMemberOwner) -> Self {
+        Self::MemberOwnerPresence(Box::new(owner))
+    }
+
+    #[inline]
+    pub fn contrib(signature_id: LuaSignatureId, param_idx: usize) -> Self {
+        Self::Contrib(
+            signature_id,
+            u32::try_from(param_idx).expect("param index fits in u32"),
+        )
+    }
+
+    #[inline]
     pub fn special_call_for(file_id: FileId, var_ref_id: crate::VarRefId) -> Self {
-        Self::SpecialCallFor(file_id, Box::new(var_ref_id))
+        match var_ref_id {
+            crate::VarRefId::VarRef(decl_id) => Self::SpecialCallForDecl(file_id, decl_id),
+            other => Self::SpecialCallFor(file_id, Box::new(other)),
+        }
     }
 
+    #[inline]
     pub fn property(owner: LuaSemanticDeclId) -> Self {
-        Self::Property(Box::new(owner))
+        match owner {
+            LuaSemanticDeclId::TypeDecl(id) => Self::PropertyTypeDecl(id),
+            LuaSemanticDeclId::Member(id) => Self::PropertyMember(CompactMemberId::from_id(id)),
+            LuaSemanticDeclId::LuaDecl(id) => Self::PropertyDecl(id),
+            LuaSemanticDeclId::Signature(id) => Self::PropertySignature(id),
+        }
     }
 
+    #[inline]
+    pub fn as_property_owner(&self) -> Option<LuaSemanticDeclId> {
+        match self {
+            Self::PropertyTypeDecl(id) => Some(LuaSemanticDeclId::TypeDecl(id.clone())),
+            Self::PropertyMember(id) => Some(LuaSemanticDeclId::Member(id.to_id())),
+            Self::PropertyDecl(id) => Some(LuaSemanticDeclId::LuaDecl(*id)),
+            Self::PropertySignature(id) => Some(LuaSemanticDeclId::Signature(*id)),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn member_slot(owner: LuaMemberOwner, key: LuaMemberKey) -> Self {
         Self::MemberSlot(Box::new((owner, key)))
     }
 
+    #[inline]
     pub fn member_key(key: LuaMemberKey) -> Self {
         Self::MemberKey(Box::new(key))
     }
 
+    #[inline]
     pub fn dynamic_field(owner: DynamicFieldOwner, name: Option<FactName>) -> Self {
         Self::DynamicField(Box::new((owner, name)))
     }
 
+    #[inline]
+    pub fn dynamic_field_wildcards(owner: DynamicFieldOwner) -> Self {
+        Self::DynamicFieldWildcards(Box::new(owner))
+    }
+
+    #[inline]
+    pub fn dynamic_field_finite(owner: DynamicFieldOwner) -> Self {
+        Self::DynamicFieldFinite(Box::new(owner))
+    }
+
+    #[inline]
+    pub fn operator_owner(owner: LuaOperatorOwner) -> Self {
+        Self::OperatorOwner(Box::new(owner))
+    }
+
+    #[inline]
     pub fn call_role(key: CallRoleKey) -> Self {
         Self::CallRole(Box::new(key))
+    }
+
+    #[inline]
+    pub fn path_file(path: std::path::PathBuf) -> Self {
+        Self::PathFile(std::sync::Arc::new(path))
     }
 }
 
@@ -828,7 +1103,9 @@ impl FactKey {
         use FactKey as K;
         matches!(
             self,
-            K::TypeCache(_)
+            K::TypeCacheDecl(_)
+                | K::TypeCacheMember(_)
+                | K::TypeCacheSyntax(_)
                 | K::TypeFallbacks(_)
                 | K::DefinitionFact(_)
                 | K::DeclClaim(_)
@@ -916,7 +1193,9 @@ impl FactKey {
                 | K::ModuleName(_)
                 | K::ModulePath(_)
                 | K::DynamicFieldSite(_)
-                | K::TypeCache(_)
+                | K::TypeCacheDecl(_)
+                | K::TypeCacheMember(_)
+                | K::TypeCacheSyntax(_)
                 | K::TypeFallbacks(_)
                 | K::DefinitionFact(_)
                 | K::Signature(_)
@@ -952,6 +1231,7 @@ impl FactKey {
                 | K::GmodRealm(_)
                 | K::GmodLoadFile(_)
                 | K::CallTarget(_)
+                | K::CallTargetRole(_)
                 | K::ReceiverAuthority(_)
                 | K::CallbackParams(_)
         )
@@ -966,9 +1246,11 @@ impl FactKey {
         use FactKey as K;
         match self {
             K::TypeDecl(_) | K::TypeDeclLocations(_) | K::TypeSupers(_) => {
-                Some(K::TypeContrib(writer))
+                Some(K::type_contrib(writer))
             }
-            K::GmodInferScan | K::GmodSystem(..) => Some(K::GmodInferFile(writer.file_id)),
+            K::GmodInferScan | K::GmodSystem(..) | K::GmodHookAdds(_) => {
+                Some(K::GmodInferFile(writer.file_id))
+            }
             _ => None,
         }
     }
@@ -1012,12 +1294,10 @@ impl FactKey {
     /// renames: the owning file, or the file of a positional property owner.
     pub fn positional_file(&self) -> Option<FileId> {
         match self {
-            FactKey::Property(id) => match id.as_ref() {
-                LuaSemanticDeclId::Member(id) => Some(id.file_id),
-                LuaSemanticDeclId::LuaDecl(id) => Some(id.file_id),
-                LuaSemanticDeclId::Signature(id) => Some(id.get_file_id()),
-                LuaSemanticDeclId::TypeDecl(_) => None,
-            },
+            FactKey::PropertyMember(id) => Some(id.file_id()),
+            FactKey::PropertyDecl(id) => Some(id.file_id),
+            FactKey::PropertySignature(id) => Some(id.get_file_id()),
+            FactKey::PropertyTypeDecl(_) => None,
             FactKey::NetDefinitionUses(site) => Some(site.file_id),
             _ => self.owning_file(),
         }
@@ -1050,9 +1330,37 @@ impl FactKey {
                 | FactKey::ReferencesByName(_)
                 | FactKey::References(_)
                 | FactKey::SpecialCallFile(_)
+                | FactKey::CallTarget(_)
                 | FactKey::GmodClassFile(_)
                 | FactKey::TypeDeclLocations(_)
                 | FactKey::TypeSupers(_)
+        )
+    }
+
+    /// Whether this key is read out of another key ([`Self::base`] returns `Some`).
+    #[inline]
+    pub fn has_base(&self) -> bool {
+        matches!(
+            self,
+            FactKey::GmodRealmAt(_, _)
+                | FactKey::GmodMemberRealmAt(_, _)
+                | FactKey::GmodRealmInputs(_)
+                | FactKey::GmodHookEmits(_)
+                | FactKey::SignatureDecl(_)
+                | FactKey::SignatureReturnsNever(_)
+                | FactKey::SpecialCallSignature(_)
+                | FactKey::MemberObject(_)
+                | FactKey::MemberMarks(_)
+                | FactKey::IndexReferenceFiles(_)
+                | FactKey::DeclReferences(_)
+                | FactKey::SpecialCallForDecl(_, _)
+                | FactKey::SpecialCallFor(_, _)
+                | FactKey::CallTargetRole(_)
+                | FactKey::GmodVguiRegistrations(_)
+                | FactKey::TypeDeclFiles(_)
+                | FactKey::TypeSuperTypes(_)
+                | FactKey::TypeSuperEdges(_)
+                | FactKey::TypeSuperRealms(_, _)
         )
     }
 
@@ -1062,9 +1370,9 @@ impl FactKey {
     pub fn base(&self) -> Option<FactKey> {
         match self {
             FactKey::GmodRealmAt(file_id, _) => Some(FactKey::GmodRealm(*file_id)),
-            FactKey::GmodMemberRealmAt(file_id, _) | FactKey::GmodRealmInputs(file_id) => {
-                Some(FactKey::GmodInferFile(*file_id))
-            }
+            FactKey::GmodMemberRealmAt(file_id, _)
+            | FactKey::GmodRealmInputs(file_id)
+            | FactKey::GmodHookEmits(file_id) => Some(FactKey::GmodInferFile(*file_id)),
             FactKey::SignatureDecl(signature_id)
             | FactKey::SignatureReturnsNever(signature_id)
             | FactKey::SpecialCallSignature(signature_id) => {
@@ -1075,7 +1383,10 @@ impl FactKey {
             }
             FactKey::IndexReferenceFiles(name) => Some(FactKey::ReferencesByName(name.clone())),
             FactKey::DeclReferences(decl_id) => Some(FactKey::References(decl_id.file_id)),
-            FactKey::SpecialCallFor(file_id, _) => Some(FactKey::SpecialCallFile(*file_id)),
+            FactKey::SpecialCallForDecl(file_id, _) | FactKey::SpecialCallFor(file_id, _) => {
+                Some(FactKey::SpecialCallFile(*file_id))
+            }
+            FactKey::CallTargetRole(site) => Some(FactKey::CallTarget(site.clone())),
             FactKey::GmodVguiRegistrations(file_id) => Some(FactKey::GmodClassFile(*file_id)),
             FactKey::TypeDeclFiles(decl_id) => Some(FactKey::TypeDeclLocations(decl_id.clone())),
             FactKey::TypeSuperTypes(decl_id) | FactKey::TypeSuperEdges(decl_id) => {
@@ -1092,7 +1403,9 @@ impl FactKey {
     pub fn owning_file(&self) -> Option<FileId> {
         use FactKey as K;
         match self {
-            K::TypeCache(owner) => Some(owner.get_file_id()),
+            K::TypeCacheDecl(id) => Some(id.file_id),
+            K::TypeCacheMember(id) => Some(id.file_id()),
+            K::TypeCacheSyntax(id) => Some(id.file_id()),
             K::DefinitionFact(id) => Some(id.file_id()),
             K::BoundDecls(_, file_id) => Some(*file_id),
             K::DeclClaim(decl_id) | K::Decl(decl_id) | K::DeclDefault(decl_id) => {
@@ -1103,11 +1416,12 @@ impl FactKey {
             | K::MemberObject(member_id)
             | K::MemberHome(member_id)
             | K::MemberTransfer(member_id)
-            | K::MemberMarks(member_id) => Some(member_id.file_id),
+            | K::MemberMarks(member_id) => Some(member_id.file_id()),
             K::NetCall(site) | K::NetHelper(site) | K::NetFlows(site) => Some(site.file_id),
             K::GmodRealmAt(file_id, _)
             | K::GmodMemberRealmAt(file_id, _)
-            | K::GmodRealmInputs(file_id) => Some(*file_id),
+            | K::GmodRealmInputs(file_id)
+            | K::GmodHookEmits(file_id) => Some(*file_id),
             K::MemberSlot(boxed) => match &boxed.0 {
                 LuaMemberOwner::Element(site) => Some(site.file_id),
                 _ => None,
@@ -1115,12 +1429,13 @@ impl FactKey {
             K::MemberOwnerMap(owner)
             | K::MemberOwnerExprKeys(owner)
             | K::MemberOwnerFields(owner)
-            | K::MemberOwnerPresence(owner) => match owner {
+            | K::MemberOwnerPresence(owner) => match owner.as_ref() {
                 LuaMemberOwner::Element(site) => Some(site.file_id),
                 _ => None,
             },
             K::DefinitionSite(site)
             | K::CallTarget(site)
+            | K::CallTargetRole(site)
             | K::CallSiteParam(site)
             | K::Metatable(site)
             | K::TableClass(site)
@@ -1144,6 +1459,7 @@ impl FactKey {
             },
             K::SpecialCall(file_id, _)
             | K::SpecialCallFile(file_id)
+            | K::SpecialCallForDecl(file_id, _)
             | K::SpecialCallFor(file_id, _)
             | K::ValidGuardFile(file_id)
             | K::TypeFile(file_id)
@@ -1183,9 +1499,16 @@ impl FactKey {
                 DynamicFieldOwner::Table(site) => Some(site.file_id),
                 _ => None,
             },
-            K::DynamicFieldWildcards(DynamicFieldOwner::Table(site))
-            | K::DynamicFieldFinite(DynamicFieldOwner::Table(site)) => Some(site.file_id),
-            K::OperatorOwner(LuaOperatorOwner::Table(site)) => Some(site.file_id),
+            K::DynamicFieldWildcards(owner) | K::DynamicFieldFinite(owner) => {
+                match owner.as_ref() {
+                    DynamicFieldOwner::Table(site) => Some(site.file_id),
+                    _ => None,
+                }
+            }
+            K::OperatorOwner(owner) => match owner.as_ref() {
+                LuaOperatorOwner::Table(site) => Some(site.file_id),
+                _ => None,
+            },
             K::TypeDecl(_)
             | K::TypeDeclLocations(_)
             | K::TypeDeclFiles(_)
@@ -1204,16 +1527,14 @@ impl FactKey {
             | K::ModulePath(_)
             | K::ModuleNamespace(_)
             | K::ModuleFiles
-            | K::DynamicFieldWildcards(_)
-            | K::DynamicFieldFinite(_)
             | K::DynamicFieldName(_)
             | K::UnattributedField(_)
-            | K::OperatorOwner(_)
             | K::GmodMeta(_)
             | K::VguiParentCallFiles
             | K::VguiChain(_)
             | K::GmodInferScan
             | K::GmodSystem(..)
+            | K::GmodHookAdds(_)
             | K::NetworkScan
             | K::NetSends(_)
             | K::NetReceives(_)
@@ -1228,7 +1549,10 @@ impl FactKey {
             | K::ValidGuardName(_)
             | K::NetHelperName(_)
             | K::NetOperationNames
-            | K::Property(_)
+            | K::PropertyTypeDecl(_)
+            | K::PropertyMember(_)
+            | K::PropertyDecl(_)
+            | K::PropertySignature(_)
             | K::Global(_)
             | K::GlobalScan
             | K::ReferencesByName(_)
@@ -1248,6 +1572,7 @@ impl FactKey {
 /// evaluates kinds in: each kind comes after the kinds whose facts it mostly
 /// reads, so few evaluations read a fact before its producer ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum DerivationKind {
     /// A file's syntactic facts: declarations, docs, flow, references and
     /// gmod call-site metadata. Replaced only when the file's text changes.
@@ -1313,21 +1638,67 @@ pub enum DerivationKind {
     /// A file's callback receiver contributions: what its named vgui
     /// callbacks receive.
     CallSiteParams,
-    /// A file's local types guessed from their uses.
-    LocalFallbacks,
     /// What one call is in the net subsystem.
     NetCall,
     /// One function body's net summary.
     NetHelper,
     /// The net flows one call starts, receives or materializes.
     NetFlows,
+    /// A file's local types guessed from their uses. Runs after the other
+    /// closed-stage passes so dynamic fields, call-site params, and net flows
+    /// have settled first.
+    LocalFallbacks,
     /// A file's diagnostics: reads only, never evaluated by the engine.
     Diagnostics,
 }
 
 impl DerivationKind {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Source,
+            1 => Self::GmodHelperScan,
+            2 => Self::GmodCallRoles,
+            3 => Self::NetHelperNames,
+            4 => Self::GmodLoadCallSites,
+            5 => Self::GmodPre,
+            6 => Self::GmodLoad,
+            7 => Self::ValidGuardScan,
+            8 => Self::ValidGuards,
+            9 => Self::Guard,
+            10 => Self::LocalStat,
+            11 => Self::AssignStat,
+            12 => Self::ForRangeStat,
+            13 => Self::FuncStat,
+            14 => Self::LocalFuncStat,
+            15 => Self::TableField,
+            16 => Self::Closure,
+            17 => Self::Call,
+            18 => Self::Setmetatable,
+            19 => Self::ChunkReturn,
+            20 => Self::GmodClassCallSites,
+            21 => Self::GmodPost,
+            22 => Self::VguiRelations,
+            23 => Self::VguiChains,
+            24 => Self::AccessorFunc,
+            25 => Self::DynamicFieldWrite,
+            26 => Self::SetmetatableFactory,
+            27 => Self::CallTarget,
+            28 => Self::ReceiverAuthority,
+            29 => Self::CallbackParams,
+            30 => Self::CallSiteParam,
+            31 => Self::CallSiteParams,
+            32 => Self::NetCall,
+            33 => Self::NetHelper,
+            34 => Self::NetFlows,
+            35 => Self::LocalFallbacks,
+            36 => Self::Diagnostics,
+            other => unreachable!("invalid DerivationKind discriminant {other}"),
+        }
+    }
+
     pub fn rank(self) -> u8 {
         match self {
+            Self::GmodClassCallSites => Self::GmodLoadCallSites as u8,
             Self::LocalStat
             | Self::AssignStat
             | Self::ForRangeStat
@@ -1337,7 +1708,6 @@ impl DerivationKind {
             | Self::Closure
             | Self::Call
             | Self::Setmetatable => Self::LocalStat as u8,
-            Self::LocalFallbacks => Self::AccessorFunc as u8,
             kind => kind as u8,
         }
     }
@@ -1710,27 +2080,17 @@ impl Evaluation {
         (id, reads, outputs)
     }
 
-    /// The evaluation's interned reads, each with the fingerprint in `seen`
-    /// at its position among them, and its outputs: a task's evaluation,
-    /// whose reads were fingerprinted where it ran.
-    pub fn into_recorded_seen(
-        mut self,
-        seen: Vec<Fingerprint>,
-    ) -> (DerivationId, Vec<(KeyIdx, Fingerprint)>, Vec<HashedKey>) {
-        debug_assert_eq!(self.read.len(), seen.len());
+    /// The evaluation's raw interned reads (in the order `seen` parallels) and
+    /// its sorted, deduplicated outputs, parking the evaluation's spare buffers.
+    pub fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
         debug_assert!(self.reads.is_empty(), "a task reads through its entries");
-        let mut slots = std::mem::take(&mut self.read)
-            .into_iter()
-            .zip(seen)
-            .collect::<Vec<_>>();
-        slots.sort_unstable_by_key(|(slot, _)| *slot);
-        slots.dedup_by_key(|(slot, _)| *slot);
+        let read = std::mem::take(&mut self.read);
         self.outputs.sort_unstable_by_key(|key| key.hash);
         self.outputs.dedup();
         let id = self.id;
         let outputs = std::mem::take(&mut self.outputs);
         Spare::park(&mut self);
-        (id, slots, outputs)
+        (id, read, outputs)
     }
 
     /// The evaluation's interned reads, its reads made while no key table
@@ -1787,12 +2147,12 @@ impl Evaluation {
                 None => {}
             }
         }
-        let mut slots = self
-            .viewed
-            .drain()
-            .filter(|slot| records_read(id, graph.key(*slot), |_| false))
-            .map(|slot| (slot, graph.slot_fingerprint(slot, &fingerprint)))
-            .collect::<Vec<_>>();
+        let mut slots = Vec::with_capacity(self.viewed.len());
+        for slot in self.viewed.drain() {
+            if records_read(id, graph.key(slot), |_| false) {
+                slots.push((slot, graph.slot_fingerprint(slot, &fingerprint)));
+            }
+        }
         slots.sort_unstable_by_key(|(slot, _)| *slot);
         let seen = slots.iter().map(|(_, seen)| *seen).collect();
         let slots = slots.iter().map(|(slot, _)| *slot).collect();
@@ -1819,22 +2179,44 @@ impl Evaluation {
         self.outputs.sort_unstable_by_key(|key| key.hash);
         self.outputs.dedup();
         let id = self.id;
-        let reads = self
-            .reads
-            .drain()
-            .filter(|key| records_read(id, key, |_| contains_hashed(&self.outputs, key)))
-            .map(|key| {
+        let mut reads = Vec::with_capacity(self.reads.len());
+        for key in self.reads.drain() {
+            if records_read(id, &key, |_| contains_hashed(&self.outputs, &key)) {
                 let seen = self
                     .staged
                     .get(&key)
                     .filter(|_| !contains_hashed(&self.outputs, &key))
                     .copied();
-                (key, seen)
-            })
-            .collect();
+                reads.push((key, seen));
+            }
+        }
         let outputs = std::mem::take(&mut self.outputs);
         Spare::park(&mut self);
         (id, reads, outputs)
+    }
+
+    /// The kept read keys of an evaluation whose outputs and staged
+    /// fingerprints are not needed by the caller.
+    fn into_read_keys(mut self) -> Vec<HashedKey> {
+        debug_assert!(self.log.is_empty(), "interned reads need the key table");
+        if !self.outputs.is_empty() {
+            self.outputs.sort_unstable_by_key(|key| key.hash);
+            self.outputs.dedup();
+        }
+        let id = self.id;
+        let mut reads = Vec::with_capacity(self.reads.len());
+        for key in self.reads.drain() {
+            let kept = if self.outputs.is_empty() {
+                records_read(id, &key, |_| false)
+            } else {
+                records_read(id, &key, |_| contains_hashed(&self.outputs, &key))
+            };
+            if kept {
+                reads.push(key);
+            }
+        }
+        Spare::park(&mut self);
+        reads
     }
 }
 
@@ -2286,8 +2668,7 @@ pub fn detached<T>(id: DerivationId, f: impl FnOnce() -> T) -> (T, Vec<HashedKey
     let result = f();
     let evaluation = end();
     drop(saved);
-    let (_, reads, _) = evaluation.into_unfingerprinted_parts();
-    (result, reads.into_iter().map(|(key, _)| key).collect())
+    (result, evaluation.into_read_keys())
 }
 
 /// Continues recording an evaluation that [`end`] handed back, for a
@@ -2623,6 +3004,7 @@ pub fn note_dynamic_field_read(owner: &DynamicFieldOwner, name: Option<&str>) {
 pub enum FileFact {
     GmodRealm,
     GmodInferFile,
+    GmodHookEmits,
     ModuleMeta,
     References,
     FlowTree,
@@ -2636,6 +3018,7 @@ pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
     note_read_by((fact as u8, u128::from(file_id.id)), || match fact {
         FileFact::GmodRealm => FactKey::GmodRealm(file_id),
         FileFact::GmodInferFile => FactKey::GmodInferFile(file_id),
+        FileFact::GmodHookEmits => FactKey::GmodHookEmits(file_id),
         FileFact::ModuleMeta => FactKey::ModuleMeta(file_id),
         FileFact::References => FactKey::References(file_id),
         FileFact::FlowTree => FactKey::FlowTree(file_id),
@@ -2782,19 +3165,19 @@ fn note_member_read(kind: u8, id: &LuaMemberId, key: impl FnOnce() -> FactKey) {
 
 /// Records a read of the current owner of the member `id`.
 pub fn note_member_home_read(id: LuaMemberId) {
-    note_member_read(u8::MAX - 1, &id, || FactKey::MemberHome(id));
+    note_member_read(u8::MAX - 1, &id, || FactKey::member_home(id));
 }
 
 /// Records a read of the path provenance, flags and function scope of the
 /// member `id`.
 pub fn note_member_marks_read(id: LuaMemberId) {
-    note_member_read(u8::MAX - 22, &id, || FactKey::MemberMarks(id));
+    note_member_read(u8::MAX - 22, &id, || FactKey::member_marks(id));
 }
 
 /// Records a read of the member object `id` alone: its key, feature and
 /// global id.
 pub fn note_member_object_read(id: LuaMemberId) {
-    note_member_read(u8::MAX - 20, &id, || FactKey::MemberObject(id));
+    note_member_read(u8::MAX - 20, &id, || FactKey::member_object(id));
 }
 
 /// Records a read of the declaration object `id`.
@@ -2878,20 +3261,17 @@ impl PartialEq for FactRead {
 impl FactRead {
     pub(crate) fn recomputes(&self, owner: &LuaTypeOwner) -> bool {
         use std::sync::atomic::Ordering;
-        let compact = CompactTypeOwner::from_owner(owner);
-        if let Some(windowed) = transport::with_keys(|worker| {
-            worker.windowed(&HashedKey::new(FactKey::TypeCache(compact)))
-        }) {
+        let target = FactKey::type_cache(owner);
+        if let Some(windowed) =
+            transport::with_keys(|worker| worker.windowed(&HashedKey::new(target.clone())))
+        {
             return windowed;
         }
         KEYS.with(|keys| {
             keys.borrow().as_ref().is_some_and(|table| {
                 table
-                    .matching_slot(
-                        self.0.load(Ordering::Relaxed),
-                        |fact| matches!(fact, FactKey::TypeCache(stored) if *stored == compact),
-                    )
-                    .or_else(|| table.find(&HashedKey::new(FactKey::TypeCache(compact))))
+                    .matching_slot(self.0.load(Ordering::Relaxed), |fact| *fact == target)
+                    .or_else(|| table.find(&HashedKey::new(target.clone())))
                     .is_some_and(|slot| table.windowed(slot))
             })
         })

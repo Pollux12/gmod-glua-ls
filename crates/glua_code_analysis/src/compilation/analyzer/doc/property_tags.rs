@@ -61,10 +61,10 @@ pub fn analyze_nodiscard(analyzer: &mut DocAnalyzer, nodiscard: LuaDocTagNodisca
         None
     };
 
-    signature.nodiscard = match message {
+    signature.set_nodiscard(match message {
         Some(message) => Some(LuaNoDiscard::NoDiscardWithMessage(Box::new(message))),
         None => Some(LuaNoDiscard::NoDiscard),
-    };
+    });
 
     Some(())
 }

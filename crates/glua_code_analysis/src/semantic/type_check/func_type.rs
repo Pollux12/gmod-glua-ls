@@ -400,7 +400,7 @@ fn check_doc_func_type_compact_for_signature(
         return Ok(());
     }
 
-    for overload_func in &signature.overloads {
+    for overload_func in signature.overloads() {
         match check_doc_func_type_compact_for_params(
             context,
             source_func,

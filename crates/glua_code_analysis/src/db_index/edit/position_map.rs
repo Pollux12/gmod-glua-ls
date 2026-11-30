@@ -936,7 +936,7 @@ impl FileRemap {
     pub fn member_id(&self, id: LuaMemberId) -> Remap<LuaMemberId> {
         let mapped = match self.range(id.file_id, id.get_syntax_id().get_range()) {
             Remap::Moved(range) => Remap::Moved(LuaMemberId::new_in_slot(
-                with_range(*id.get_syntax_id(), range),
+                with_range(id.get_syntax_id(), range),
                 id.file_id,
                 id.get_slot(),
             )),

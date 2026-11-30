@@ -716,6 +716,10 @@ pub(crate) struct Engine {
     serial_stage: bool,
     /// What superstep tasks took, to start the costliest first.
     task_costs: TaskCosts,
+    /// Keys whose readers were checked during this run, up to a small cap so
+    /// incremental consumers (e.g. `SharedDiagnosticComponentCache`) can skip
+    /// re-fingerprinting untouched files; `None` once the cap is exceeded.
+    touched_keys: Option<FxHashSet<HashedKey>>,
     /// The groups a worker superstep that stopped left unrun, by file: the
     /// next superstep runs them as they were decided before it takes another
     /// entry.
@@ -766,9 +770,17 @@ impl TaskCosts {
     }
 
     /// The estimated cost of each of `plans` at `rank`, a file with no task
-    /// there yet taken at the average; `None` before any task ran at `rank`.
+    /// there yet taken at the average; before any task ran at `rank`, group
+    /// count orders the heaviest files first.
     fn estimates(&self, rank: u8, plans: &[TaskPlan]) -> Option<Vec<f64>> {
-        let (sum, count) = self.by_rank.get(&rank)?;
+        let Some((sum, count)) = self.by_rank.get(&rank) else {
+            return Some(
+                plans
+                    .iter()
+                    .map(|plan| plan.groups.len().max(1) as f64)
+                    .collect(),
+            );
+        };
         let average = sum / *count as f64;
         Some(
             plans
@@ -850,9 +862,14 @@ impl Engine {
             next_round: Queue::new(schedule),
             to_follow: edits.clone(),
             edits,
+            touched_keys: Some(FxHashSet::default()),
             unsettled_panics: cfg!(debug_assertions) || check_convergence(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn take_touched_keys(&mut self) -> Option<FxHashSet<HashedKey>> {
+        self.touched_keys.take()
     }
 
     /// Stops a yielding slice between two evaluations while `interrupt` is set.
@@ -1160,6 +1177,7 @@ impl Engine {
         db: &DbIndex,
         keys: impl IntoIterator<Item = &'a HashedKey>,
     ) {
+        const MAX_TRACKED_TOUCHED_KEYS: usize = 32_768;
         let keys = keys.into_iter().collect::<Vec<_>>();
         if db.reader_graph().has_diagnostics() {
             self.diagnostic_writes.extend(keys.iter().filter_map(|key| {
@@ -1170,6 +1188,19 @@ impl Engine {
         }
         let found = self.stale_readers_of(db, &keys);
         let derived = self.derived_keys_to_check(db, &keys);
+        if let Some(tracked) = &mut self.touched_keys {
+            if tracked
+                .len()
+                .saturating_add(keys.len())
+                .saturating_add(derived.len())
+                > MAX_TRACKED_TOUCHED_KEYS
+            {
+                self.touched_keys = None;
+            } else {
+                tracked.extend(keys.iter().map(|key| (*key).clone()));
+                tracked.extend(derived.iter().cloned());
+            }
+        }
         for (key, readers) in keys.into_iter().zip(found) {
             self.queue_readers(db, key, readers);
         }
@@ -1593,7 +1624,21 @@ impl Engine {
     /// Evaluates the worklist stage by stage until it settles or `slice` is
     /// over. Returns whether it settled; one that did not stopped between two
     /// evaluations and goes on from there.
+    #[cfg(test)]
     pub(crate) fn run(&mut self, db: &mut DbIndex, recipe: &dyn Recipe, slice: Slice) -> bool {
+        self.run_tracking_diagnostic_writes(db, recipe, slice, None)
+    }
+
+    /// [`Self::run`], finalizing `before`'s diagnostic-write comparison before
+    /// any detached superstep snapshots the reader graph so `bump_file_fact_revision`
+    /// mutates the graph in place instead of cloning it via CoW.
+    pub(crate) fn run_tracking_diagnostic_writes(
+        &mut self,
+        db: &mut DbIndex,
+        recipe: &dyn Recipe,
+        slice: Slice,
+        mut before_diagnostic_writes: Option<DbIndex>,
+    ) -> bool {
         let started = self.stats.total_evaluations();
         if let Some(mut superstep) = self.detached.take() {
             self.detached_files.clear();
@@ -1614,13 +1659,14 @@ impl Engine {
                         .first_rank()
                         .is_some_and(|rank| self.worklist.spans_files(rank)));
             if interrupted || slice.over(self.stats.total_evaluations() - started) {
+                self.flush_slot_notifications(db);
+                self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                 // The superstep due next runs while readers share the index,
                 // and the next slice installs it.
                 if superstep_due && !interrupted && self.detach && matches!(slice, Slice::Until(_))
                 {
                     self.detach_superstep(db, slice);
                 }
-                self.flush_slot_notifications(db);
                 self.cursor = None;
                 return false;
             }
@@ -1662,6 +1708,7 @@ impl Engine {
                         self.focus.clear();
                         self.handed_back = true;
                         crate::profile::phase_report("focus");
+                        self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                         self.cursor = None;
                         return false;
                     }
@@ -1670,6 +1717,7 @@ impl Engine {
                         // for it; loops cleared ahead of it settle first.
                         if slice.yields() && !self.released_unrun && self.loop_focus.is_empty() {
                             self.released_unrun = true;
+                            self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                             self.cursor = None;
                             return false;
                         }
@@ -1709,6 +1757,7 @@ impl Engine {
         if check_settled() {
             self.report_unsettled(db);
         }
+        self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
         true
     }
 
@@ -2360,13 +2409,10 @@ impl Engine {
         // replaced: a fact one stops producing still came from it.
         let produced_before = {
             let graph = db.reader_graph();
-            let mut produced = FxHashMap::<HashedKey, Vec<DerivationId>>::default();
+            let mut produced = FxHashMap::<derivation::KeyIdx, Vec<DerivationId>>::default();
             for member in &ran {
-                for key in graph.outputs_of(*member) {
-                    produced
-                        .entry(HashedKey::new(key.clone()))
-                        .or_default()
-                        .push(*member);
+                for slot in graph.output_slots_of(*member) {
+                    produced.entry(slot).or_default().push(*member);
                 }
             }
             produced
@@ -2469,6 +2515,12 @@ impl Engine {
             })
             .into_iter()
             .collect::<Vec<_>>();
+            // `reset_fact` moves values without marking them written, so their
+            // cached fingerprints are forgotten here; a superstep's written
+            // keys were forgotten when it marked them.
+            for key in &reset {
+                db.reader_graph().forget_fingerprint(key);
+            }
             self.forget_installed(db, &unowned, &reset);
             self.readers_of(db, unowned.iter().chain(reset.iter()));
             for producer in producers {
@@ -2578,7 +2630,7 @@ impl Engine {
         &mut self,
         db: &DbIndex,
         ran: &FxHashSet<DerivationId>,
-        produced_before: &FxHashMap<HashedKey, Vec<DerivationId>>,
+        produced_before: &FxHashMap<derivation::KeyIdx, Vec<DerivationId>>,
         queued: Vec<(DerivationId, HashedKey)>,
     ) {
         let graph = db.reader_graph();
@@ -2587,7 +2639,12 @@ impl Engine {
             if !ran.contains(&reader) {
                 continue;
             }
-            let before = produced_before.get(&key).into_iter().flatten().copied();
+            let before = graph
+                .find_slot(&key)
+                .and_then(|slot| produced_before.get(&slot))
+                .into_iter()
+                .flatten()
+                .copied();
             for producer in graph.producers(&key).chain(before) {
                 if producer != reader && ran.contains(&producer) {
                     reaches.entry(reader).or_default().push(producer);
@@ -2626,14 +2683,14 @@ impl Engine {
         alternates
     }
 
-    /// Forgets what was taken of the index before the tasks' forks were
-    /// installed: inference, and the cached fingerprints of the keys the
-    /// tasks `touched` and `written`, the only ones whose values they moved.
+    /// Forgets inference and pre-edit fingerprints of facts moved by the
+    /// installed tasks. A written key's current fingerprint was forgotten
+    /// when it was marked, or, when it was written without a mark, by the
+    /// caller before it queues the key's readers.
     fn forget_installed(&mut self, db: &DbIndex, touched: &[HashedKey], written: &[HashedKey]) {
         let graph = db.reader_graph();
         touched
             .par_iter()
-            .chain(written.par_iter())
             .for_each(|key| graph.forget_fingerprint(key));
         derivation::advance_write_generation();
         let before_edits = self.before_edits_mut();
@@ -2866,7 +2923,7 @@ impl Engine {
                     && (self.removed_outputs.contains_key(&moved.key) || {
                         let mut producers = graph.producers(&moved.key).peekable();
                         producers.peek().is_none()
-                            || producers.any(|producer| !lp.contains(&producer))
+                            || producers.any(|producer| lp.binary_search(&producer).is_err())
                     })
             })
     }
@@ -3026,23 +3083,17 @@ impl Engine {
         if released.is_empty() {
             return false;
         }
-        let parked = released.iter().copied().collect::<FxHashSet<_>>();
-        // Statements that settled on a moved fact root loops too, so a loop
-        // downstream of one of theirs waits for it.
-        let roots = released
+        let parked_roots = released
             .iter()
-            .filter_map(|reader| self.moved_from.get_key_value(reader))
-            .chain(&self.settled_on)
-            .filter(|(member, moved)| {
-                moved
-                    .iter()
-                    .any(|moved| self.net_moved(db, **member, moved))
+            .copied()
+            .filter(|reader| {
+                reader.kind.closes_loops() && db.reader_graph().outputs_of(*reader).next().is_some()
             })
-            .map(|(member, _)| *member)
-            .collect::<BTreeSet<_>>();
-        if roots.is_empty() {
+            .collect::<Vec<_>>();
+        if parked_roots.is_empty() {
             return false;
         }
+        let parked = released.iter().copied().collect::<FxHashSet<_>>();
         // A loop cleared since the last check that cleared none settles at
         // quiescence.
         let pending = self
@@ -3051,17 +3102,59 @@ impl Engine {
             .flat_map(|lp| &lp.members)
             .copied()
             .collect::<FxHashSet<_>>();
-        let loops = db.reader_graph().read_loops(
-            with_co_producers(db, roots),
-            DerivationKind::closes_loops,
-            |lp| {
-                lp.iter().any(|member| {
-                    !self.cleared.contains(member)
-                        && !self.cleared_parked.contains(member)
-                        && !pending.contains(member)
-                }) && self.loop_moved_from_outside(db, lp, &parked)
-            },
-        );
+        // Fast pre-check: any qualifying loop containing a parked member is an
+        // SCC reachable from `parked_roots` itself. If searching from
+        // `parked_roots` finds no qualifying loop at all, the full workspace
+        // search from `self.settled_on` cannot find one containing a parked
+        // member either.
+        let has_candidate = {
+            let _pre = crate::profile::PhaseGuard::new("release: loops precheck");
+            !db.reader_graph()
+                .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
+                    lp.iter().any(|member| {
+                        !self.cleared.contains(member)
+                            && !self.cleared_parked.contains(member)
+                            && !pending.contains(member)
+                    }) && self.loop_moved_from_outside(db, lp, &parked)
+                })
+                .is_empty()
+        };
+        if !has_candidate {
+            return false;
+        }
+        // Statements that settled on a moved fact root loops too, so a loop
+        // downstream of one of theirs waits for it.
+        let roots = {
+            let _roots = crate::profile::PhaseGuard::new("release: loops roots");
+            released
+                .iter()
+                .filter_map(|reader| self.moved_from.get_key_value(reader))
+                .chain(&self.settled_on)
+                .filter(|(member, moved)| {
+                    moved
+                        .iter()
+                        .any(|moved| self.net_moved(db, **member, moved))
+                })
+                .map(|(member, _)| *member)
+                .collect::<BTreeSet<_>>()
+        };
+        if roots.is_empty() {
+            return false;
+        }
+        let loops = {
+            let _search = crate::profile::PhaseGuard::new("release: loops search");
+            db.reader_graph().read_loops(
+                with_co_producers(db, roots),
+                DerivationKind::closes_loops,
+                |lp| {
+                    lp.iter().any(|member| {
+                        !self.cleared.contains(member)
+                            && !self.cleared_parked.contains(member)
+                            && !pending.contains(member)
+                    }) && self.loop_moved_from_outside(db, lp, &parked)
+                },
+            )
+        };
         let loops = loops
             .into_iter()
             .filter(|lp| lp.iter().any(|member| parked.contains(member)))
@@ -3071,12 +3164,12 @@ impl Engine {
         }
         // Waiting work outside the loops moves what they read when it runs,
         // through derivations of any kind.
-        let downstream = {
+        let loops = {
+            let _filter = crate::profile::PhaseGuard::new("release: loops filter");
             let graph = db.reader_graph();
-            let members = loops
-                .iter()
-                .flatten()
-                .flat_map(|statement| co_producers(db, *statement))
+            let members = graph
+                .co_producers_of(loops.iter().flatten().copied())
+                .into_iter()
                 .collect::<FxHashSet<_>>();
             let sources = self.stale_sources.iter().flat_map(|file_id| {
                 graph
@@ -3087,18 +3180,9 @@ impl Engine {
                 .iter()
                 .copied()
                 .filter(|reader| !members.contains(reader))
-                .chain(sources)
-                .collect::<Vec<_>>();
-            let outputs = upstream
-                .iter()
-                .flat_map(|id| graph.outputs_of(*id).cloned().map(HashedKey::new))
-                .collect::<Vec<_>>();
-            graph.readers_downstream(outputs.iter(), |_| true)
+                .chain(sources);
+            graph.filter_loops_not_downstream_of_derivs(upstream, loops, |_| true)
         };
-        let loops = loops
-            .into_iter()
-            .filter(|lp| !lp.iter().any(|member| downstream.contains(member)))
-            .collect::<Vec<_>>();
         if loops.is_empty() {
             return false;
         }
@@ -5531,31 +5615,13 @@ fn with_co_producers(
     db: &DbIndex,
     ids: impl IntoIterator<Item = DerivationId>,
 ) -> BTreeSet<DerivationId> {
-    ids.into_iter()
-        .flat_map(|id| co_producers(db, id))
-        .collect()
+    db.reader_graph().co_producers_of(ids).into_iter().collect()
 }
 
 /// `id` and every derivation that shares a primary output key with it,
 /// transitively, in canonical order.
 fn co_producers(db: &DbIndex, id: DerivationId) -> Vec<DerivationId> {
-    let graph = db.reader_graph();
-    let mut group = BTreeSet::from([id]);
-    let mut pending = vec![id];
-    while let Some(member) = pending.pop() {
-        for key in graph.outputs_of(member).filter(|key| key.is_primary()) {
-            // The source layer is what a reset restores, not a co-producer.
-            for producer in graph
-                .producers_of_fact(key)
-                .filter(|producer| producer.kind != DerivationKind::Source)
-            {
-                if group.insert(producer) {
-                    pending.push(producer);
-                }
-            }
-        }
-    }
-    group.into_iter().collect()
+    db.reader_graph().co_producers_of([id])
 }
 
 /// Forgets the lent key table if evaluating a group unwinds.
@@ -5570,7 +5636,7 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// The queued entries one worker superstep takes at most, short of a file's:
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
-const SUPERSTEP_ENTRIES: usize = 8_192;
+const SUPERSTEP_ENTRIES: usize = 65_536;
 
 /// How often a worker superstep runs one derivation within a stage before the
 /// stage settles on the serial loop.
@@ -6812,7 +6878,7 @@ function holder.receiver:Use() end
             .rekey_member(member, crate::LuaMemberKey::name("renamed"))
             .unwrap();
         let slot = HashedKey::new(FactKey::member_slot(owner.clone(), key));
-        let map = HashedKey::new(FactKey::MemberOwnerMap(owner));
+        let map = HashedKey::new(FactKey::member_owner_map(owner));
         db.reader_graph().forget_fingerprint(&slot);
         db.reader_graph().forget_fingerprint(&map);
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
@@ -7405,7 +7471,9 @@ function holder.receiver:Use() end
         let runners = (0..12).map(|index| {
             (
                 format!("lua/autorun/sh_runner_{index}.lua"),
-                format!("function RunWith{index}(cb)\n    cb({{ ready = {ready} }})\nend\n"),
+                format!(
+                    "local v = {ready}\nfunction RunWith{index}(cb)\n    cb({{ ready = v }})\nend\n"
+                ),
             )
         });
         let callers = (0..12).map(|index| {

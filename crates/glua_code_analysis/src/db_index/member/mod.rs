@@ -158,20 +158,20 @@ fn note_slot_write(owner: &LuaMemberOwner, key: &LuaMemberKey) {
 /// Notes a change to `owner`'s members. Whether it has a member map at all
 /// moves only where the map appears or goes ([`note_owner_presence_write`]).
 fn note_owner_map_write(owner: &LuaMemberOwner) {
-    derivation::note_write(|| FactKey::MemberOwnerMap(owner.clone()));
-    derivation::note_write(|| FactKey::MemberOwnerExprKeys(owner.clone()));
-    derivation::note_write(|| FactKey::MemberOwnerFields(owner.clone()));
+    derivation::note_write(|| FactKey::member_owner_map(owner.clone()));
+    derivation::note_write(|| FactKey::member_owner_expr_keys(owner.clone()));
+    derivation::note_write(|| FactKey::member_owner_fields(owner.clone()));
 }
 
 /// Notes that `owner`'s member map appeared or went, or that the owner a
 /// name canonicalises to moved: its members and its presence.
 fn note_owner_presence_write(owner: &LuaMemberOwner) {
     note_owner_map_write(owner);
-    derivation::note_write(|| FactKey::MemberOwnerPresence(owner.clone()));
+    derivation::note_write(|| FactKey::member_owner_presence(owner.clone()));
 }
 
 fn note_owner_presence_read(owner: &LuaMemberOwner) {
-    derivation::note_read(|| FactKey::MemberOwnerPresence(owner.clone()));
+    derivation::note_read(|| FactKey::member_owner_presence(owner.clone()));
 }
 
 fn note_slot_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
@@ -179,7 +179,7 @@ fn note_slot_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
 }
 
 fn note_owner_map_read(owner: &LuaMemberOwner) {
-    derivation::note_read(|| FactKey::MemberOwnerMap(owner.clone()));
+    derivation::note_read(|| FactKey::member_owner_map(owner.clone()));
 }
 
 /// A member as the source layer left it, kept while a derivation has changed
@@ -390,26 +390,28 @@ impl LuaMemberIndex {
     /// The fingerprint of what a read of `key` observes now.
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
         match key {
-            FactKey::Member(id) => self.member_fingerprint(*id),
+            FactKey::Member(id) => self.member_fingerprint(id.to_id()),
             FactKey::MemberObject(id) => self
                 .members
-                .get(id)
+                .get(&id.to_id())
                 .map_or(ABSENT, |member| fingerprint_of(&member_object(member))),
             FactKey::MemberHome(id) => {
-                let owner = self.member_current_owner.get(id);
-                let provenance = self.member_path_provenance.get(id);
-                let owner_only = self.owner_only_members.contains(id);
+                let id = id.to_id();
+                let owner = self.member_current_owner.get(&id);
+                let provenance = self.member_path_provenance.get(&id);
+                let owner_only = self.owner_only_members.contains(&id);
                 if owner.is_none() && provenance.is_none() && !owner_only {
                     return ABSENT;
                 }
                 fingerprint_of(&(owner, owner_only, provenance))
             }
             FactKey::MemberTransfer(id) => {
-                derivation::fingerprint_opt(self.member_transfers.get(id))
+                derivation::fingerprint_opt(self.member_transfers.get(&id.to_id()))
             }
             FactKey::MemberMarks(id) => {
-                let (provenance, flags) = self.member_marks(*id);
-                let scope = self.member_scope(*id);
+                let id = id.to_id();
+                let (provenance, flags) = self.member_marks(id);
+                let scope = self.member_scope(id);
                 if provenance.is_none() && scope.is_none() && !flags.contains(&true) {
                     return ABSENT;
                 }
@@ -421,23 +423,26 @@ impl LuaMemberIndex {
                 self.innermost_function_scope(site.file_id, site.value),
             )),
             FactKey::MemberOwnerPresence(owner) => {
-                if self.owner_members.contains_key(owner) {
+                if self.owner_members.contains_key(owner.as_ref()) {
                     fingerprint_of(&true)
                 } else {
                     ABSENT
                 }
             }
-            FactKey::MemberOwnerFields(owner) => {
-                self.owner_members.get(owner).map_or(ABSENT, |members| {
+            FactKey::MemberOwnerFields(owner) => self
+                .owner_members
+                .get(owner.as_ref())
+                .map_or(ABSENT, |members| {
                     fingerprint_of(&self.field_member_ids(members).collect::<Vec<_>>())
-                })
-            }
-            FactKey::MemberOwnerExprKeys(owner) => {
-                self.owner_members.get(owner).map_or(ABSENT, |members| {
+                }),
+            FactKey::MemberOwnerExprKeys(owner) => self
+                .owner_members
+                .get(owner.as_ref())
+                .map_or(ABSENT, |members| {
                     fingerprint_of(&members.sorted_expr_key_member_ids())
-                })
-            }
+                }),
             FactKey::MemberOwnerMap(owner) => {
+                let owner = owner.as_ref();
                 let items = self.owner_members.get(owner).map_or(ABSENT, |members| {
                     members
                         .fingerprint()
@@ -477,7 +482,7 @@ impl LuaMemberIndex {
                 fingerprint_of(&(sites, class, candidates))
             }
             FactKey::PathClassContrib(id) => {
-                derivation::fingerprint_opt(self.derived_path_classes.get(id))
+                derivation::fingerprint_opt(self.derived_path_classes.get(&id.to_id()))
             }
             FactKey::DefinitionSite(site) => {
                 derivation::fingerprint_opt(self.definition_site_owner.get(site))
@@ -621,9 +626,9 @@ impl LuaMemberIndex {
             return;
         }
         if homing == Homing::Filed {
-            derivation::note_write(|| FactKey::Member(id));
+            derivation::note_write(|| FactKey::member(id));
         }
-        derivation::note_write(|| FactKey::MemberHome(id));
+        derivation::note_write(|| FactKey::member_home(id));
         let key = self.members.get(&id).map(LuaMember::get_key);
         if let Some(key) = key {
             derivation::note_write(|| FactKey::member_key(key.clone()));
@@ -877,11 +882,11 @@ impl LuaMemberIndex {
             .chain(self.deferred_index_expr_members.iter())
             .chain(self.non_overwriting_assignment_members.iter());
         for id in ids {
-            derivation::note_write(|| FactKey::Member(*id));
-            derivation::note_write(|| FactKey::MemberHome(*id));
+            derivation::note_write(|| FactKey::member(*id));
+            derivation::note_write(|| FactKey::member_home(*id));
         }
         for id in self.member_transfers.keys() {
-            derivation::note_write(|| FactKey::MemberTransfer(*id));
+            derivation::note_write(|| FactKey::member_transfer(*id));
         }
         for (owner, members) in &self.owner_members {
             note_owner_presence_write(owner);
@@ -948,9 +953,9 @@ impl LuaMemberIndex {
     /// [`Self::note_member_object_write`] for a write by `homing`.
     fn note_object_write(&self, member_id: LuaMemberId, homing: Homing) {
         if homing == Homing::Filed {
-            derivation::note_write(|| FactKey::Member(member_id));
+            derivation::note_write(|| FactKey::member(member_id));
         }
-        derivation::note_write(|| FactKey::MemberHome(member_id));
+        derivation::note_write(|| FactKey::member_home(member_id));
     }
 
     /// Keeps the source layer's version of `id` before a derivation first
@@ -959,7 +964,7 @@ impl LuaMemberIndex {
         if derivation::writes_source() {
             return;
         }
-        derivation::note_write(|| FactKey::Member(id));
+        derivation::note_write(|| FactKey::member(id));
         if self.source_members.contains_key(&id) {
             return;
         }
@@ -1357,7 +1362,7 @@ impl LuaMemberIndex {
     /// [`Self::set_global_path_class`] moves the path's members onto the
     /// annotated class.
     pub fn transfer_member(&mut self, owner: LuaMemberOwner, id: LuaMemberId, pinned: bool) {
-        derivation::note_write(|| FactKey::MemberTransfer(id));
+        derivation::note_write(|| FactKey::member_transfer(id));
         self.unapply_transfer(id);
         self.member_transfers
             .insert(id, MemberTransfer { owner, pinned });
@@ -1369,7 +1374,7 @@ impl LuaMemberIndex {
     pub(crate) fn reset_transfer(&mut self, id: LuaMemberId) {
         self.unapply_transfer(id);
         if self.member_transfers.remove(&id).is_some() {
-            derivation::note_write(|| FactKey::MemberTransfer(id));
+            derivation::note_write(|| FactKey::member_transfer(id));
         }
     }
 
@@ -2149,7 +2154,7 @@ impl LuaMemberIndex {
             derivation::current()
         };
         if let Some(id) = holder {
-            derivation::note_write(|| FactKey::PathClassContrib(id));
+            derivation::note_write(|| FactKey::path_class_contrib(id));
             self.derived_path_classes
                 .entry(id)
                 .or_default()
@@ -2516,7 +2521,7 @@ impl LuaMemberIndex {
     /// [`Self::get_members`] would yield them.
     pub fn get_field_members(&self, owner: &LuaMemberOwner) -> Option<Vec<&LuaMember>> {
         let owner = self.canonical(owner);
-        derivation::note_read(|| FactKey::MemberOwnerFields(owner.clone()));
+        derivation::note_read(|| FactKey::member_owner_fields(owner.clone()));
         let owner_members = self.owner_members.get(owner)?;
         Some(
             self.field_member_ids(owner_members)
@@ -2544,7 +2549,7 @@ impl LuaMemberIndex {
     /// the same order [`Self::get_members`] would yield them.
     pub fn get_expr_key_members(&self, owner: &LuaMemberOwner) -> Option<Vec<&LuaMember>> {
         let owner = self.canonical(owner);
-        derivation::note_read(|| FactKey::MemberOwnerExprKeys(owner.clone()));
+        derivation::note_read(|| FactKey::member_owner_expr_keys(owner.clone()));
         let owner_members = self.owner_members.get(owner)?;
         Some(
             owner_members
@@ -3274,7 +3279,7 @@ impl LuaMemberIndex {
             .collect::<Vec<_>>();
         for member_id in transferred {
             self.member_transfers.remove(&member_id);
-            derivation::note_write(|| FactKey::MemberTransfer(member_id));
+            derivation::note_write(|| FactKey::member_transfer(member_id));
         }
         if let Some(owners) = owners {
             self.unlist_from_owners(owners, |id| id.file_id == file_id);
@@ -3675,7 +3680,7 @@ impl LuaIndex for LuaMemberIndex {
                 .map(|(member_id, _)| *member_id)
                 .collect::<Vec<_>>();
             for member_id in scoped {
-                derivation::note_write(|| FactKey::Member(member_id));
+                derivation::note_write(|| FactKey::member(member_id));
                 self.member_function_scope_ranges.remove(&member_id);
             }
         }

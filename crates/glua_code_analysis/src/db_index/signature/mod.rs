@@ -278,9 +278,10 @@ impl LuaSignatureIndex {
     }
 
     /// `signature_id`'s signature for a reader of what it declares only: its
-    /// params with their docs, overloads, generic params and colon and vararg
-    /// flags. Records a read of those alone, so what inference later resolves
-    /// for the signature leaves the reader standing.
+    /// params with their docs, overloads, generic params, colon and vararg
+    /// flags, and whether its body calls a parameter. Records a read of those
+    /// alone, so what inference later resolves for the signature leaves the
+    /// reader standing.
     pub fn get_declared(&self, signature_id: &LuaSignatureId) -> Option<&LuaSignature> {
         derivation::note_signature_decl_read(*signature_id);
         self.signatures.get(signature_id)
@@ -1113,7 +1114,7 @@ mod tests {
                     attributes: None,
                     return_kind: crate::db_index::signature::ReturnTypeKind::Reference,
                 });
-            signature.generic_params.push(std::sync::Arc::new(
+            signature.push_generic_param(std::sync::Arc::new(
                 crate::db_index::signature::LuaGenericParamInfo::new(
                     "T".to_string(),
                     Some(signature_ref(source_a, 7)),
@@ -1169,7 +1170,7 @@ mod tests {
             for ret in &mut signature.return_docs {
                 ret.type_ref = LuaType::String;
             }
-            for generic in &mut signature.generic_params {
+            for generic in signature.generic_params_mut() {
                 let rebuilt = crate::db_index::signature::LuaGenericParamInfo::new(
                     generic.name.clone(),
                     None,

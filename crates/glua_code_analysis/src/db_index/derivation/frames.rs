@@ -944,35 +944,30 @@ fn reuse_on_worker(
             stats.reused_here += 1;
             stats.sites.entry(caller).or_default()[2] += 1;
         });
-    } else if let Some(log) = worker.task_log(Arc::as_ptr(&provenance.0.log) as usize) {
-        let Some(reads) = log.get(range) else {
-            return Reuse::Elsewhere;
-        };
-        let reads = reads.to_vec();
-        if provenance.0.has_query && !worker.local_queries_hold(&reads) {
-            return Reuse::Elsewhere;
-        }
-        match worker.local_freshness(&reads, provenance.0.since) {
-            Freshness::Unwritten => {}
-            Freshness::Recomputing => return Reuse::Elsewhere,
-            Freshness::Written => {
+    } else if let Some(status) = worker.reuse_task_log(
+        evaluation,
+        provenance,
+        Arc::as_ptr(&provenance.0.log) as usize,
+        range,
+        provenance.0.since,
+        provenance.0.has_query,
+    ) {
+        match status {
+            super::transport::TaskLogReuse::Held(replayed) => {
+                if replayed {
+                    replay_unkeyed(evaluation, provenance);
+                }
+                count(|stats| {
+                    stats.reused += 1;
+                    stats.sites.entry(caller).or_default()[3] += 1;
+                });
+            }
+            super::transport::TaskLogReuse::Elsewhere => return Reuse::Elsewhere,
+            super::transport::TaskLogReuse::Stale => {
                 count(|stats| stats.stale += 1);
                 return Reuse::Stale;
             }
         }
-        if worker.replays_into(provenance, evaluation.frame_stamp(), reads.len()) {
-            for local in reads {
-                worker.log(evaluation, local);
-                if provenance.0.has_query {
-                    worker.observe_ready(local);
-                }
-            }
-            replay_unkeyed(evaluation, provenance);
-        }
-        count(|stats| {
-            stats.reused += 1;
-            stats.sites.entry(caller).or_default()[3] += 1;
-        });
     } else {
         let Some(reads) = provenance.0.log.reads(provenance.0.start, provenance.0.end) else {
             return Reuse::Elsewhere;

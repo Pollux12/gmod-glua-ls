@@ -1078,7 +1078,11 @@ fn infer_param_inner(
             idx,
             signature_id,
             owner_member_id: closure_owner_syntax_id,
-        } => (*idx, *signature_id, *closure_owner_syntax_id),
+        } => (
+            *idx,
+            *signature_id,
+            closure_owner_syntax_id.as_deref().copied(),
+        ),
         _ => unreachable!(),
     };
 
@@ -2425,7 +2429,7 @@ fn find_signature_overload_param_type(
     is_dots: bool,
 ) -> Option<LuaType> {
     let mut final_type = None;
-    for overload in &signature.overloads {
+    for overload in signature.overloads() {
         let adjusted_idx =
             adjust_param_idx(param_idx, current_colon_define, overload.is_colon_define());
 
@@ -2487,7 +2491,7 @@ fn find_param_type_from_type(
                     }
 
                     let mut final_type = None;
-                    for overload in &signature.overloads {
+                    for overload in signature.overloads() {
                         let adjusted_idx = adjust_param_idx(
                             param_idx,
                             current_colon_define,
@@ -2578,7 +2582,7 @@ fn find_param_type_from_union(
                 };
             }
             let mut final_type = None;
-            for overload in &signature.overloads {
+            for overload in signature.overloads() {
                 let adjusted_idx =
                     adjust_param_idx(param_idx, origin_colon_define, overload.is_colon_define());
 
@@ -3638,7 +3642,7 @@ end
         let direct = direct_table_field_from_member_id(&root, member_id);
         let scan = root
             .descendants::<LuaTableField>()
-            .find(|field| field.get_syntax_id() == *member_id.get_syntax_id());
+            .find(|field| field.get_syntax_id() == member_id.get_syntax_id());
 
         assert!(direct.is_none());
         assert!(scan.is_none());

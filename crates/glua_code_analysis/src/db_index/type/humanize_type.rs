@@ -968,7 +968,7 @@ fn humanize_signature_type(
         .join(", ");
 
     let generics = signature
-        .generic_params
+        .generic_params()
         .iter()
         .map(|generic_param| generic_param.name.to_string())
         .collect::<Vec<_>>()

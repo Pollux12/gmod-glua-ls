@@ -29,6 +29,194 @@ pub struct FlowNode {
 
 const _: () = assert!(std::mem::size_of::<FlowNode>() == 24);
 
+/// Compact 16-byte representation of [`FlowNode`] stored in [`crate::FlowTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackedFlowNode {
+    start: u32,
+    end: u32,
+    antecedent: u32,
+    syntax_kind: u16,
+    tag: u8,
+    _pad: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<PackedFlowNode>() == 16);
+
+impl PackedFlowNode {
+    const NO_ANTECEDENT: u32 = u32::MAX;
+    const MULTI_FLAG: u32 = 1 << 31;
+
+    const TAG_START: u8 = 0;
+    const TAG_UNREACHABLE: u8 = 1;
+    const TAG_BRANCH_LABEL: u8 = 2;
+    const TAG_LOOP_LABEL: u8 = 3;
+    const TAG_NAMED_LABEL: u8 = 4;
+    const TAG_DECL_POSITION: u8 = 5;
+    const TAG_CLOSURE_ENTRY: u8 = 6;
+    const TAG_ASSIGN_NAME_ONLY: u8 = 7;
+    const TAG_ASSIGN_INDEX_ONLY: u8 = 8;
+    const TAG_ASSIGN_MIXED: u8 = 9;
+    const TAG_CALL: u8 = 10;
+    const TAG_TRUE_CONDITION: u8 = 11;
+    const TAG_FALSE_CONDITION: u8 = 12;
+    const TAG_IMPL_FUNC: u8 = 13;
+    const TAG_FOR_I_STAT: u8 = 14;
+    const TAG_TAG_CAST: u8 = 15;
+    const TAG_BREAK: u8 = 16;
+    const TAG_RETURN: u8 = 17;
+
+    pub(crate) fn pack(node: FlowNode) -> Self {
+        let antecedent = match node.antecedent {
+            None => Self::NO_ANTECEDENT,
+            Some(FlowAntecedent::Single(id)) => {
+                debug_assert!(id.0 < Self::MULTI_FLAG);
+                id.0
+            }
+            Some(FlowAntecedent::Multiple(id)) => {
+                debug_assert!(id < Self::MULTI_FLAG - 1);
+                id | Self::MULTI_FLAG
+            }
+        };
+        let (tag, syntax_kind, start, end) = match node.kind {
+            FlowNodeKind::Start => (Self::TAG_START, 0, 0, 0),
+            FlowNodeKind::Unreachable => (Self::TAG_UNREACHABLE, 0, 0, 0),
+            FlowNodeKind::BranchLabel => (Self::TAG_BRANCH_LABEL, 0, 0, 0),
+            FlowNodeKind::LoopLabel => (Self::TAG_LOOP_LABEL, 0, 0, 0),
+            FlowNodeKind::NamedLabel => (Self::TAG_NAMED_LABEL, 0, 0, 0),
+            FlowNodeKind::DeclPosition(pos) => (Self::TAG_DECL_POSITION, 0, u32::from(pos), 0),
+            FlowNodeKind::ClosureEntry(pos) => (Self::TAG_CLOSURE_ENTRY, 0, u32::from(pos), 0),
+            FlowNodeKind::Assignment(ptr, hint) => {
+                let tag = match hint {
+                    AssignVarHint::NameOnly => Self::TAG_ASSIGN_NAME_ONLY,
+                    AssignVarHint::IndexOnly => Self::TAG_ASSIGN_INDEX_ONLY,
+                    AssignVarHint::Mixed => Self::TAG_ASSIGN_MIXED,
+                };
+                let r = ptr.syntax_id.get_range();
+                (
+                    tag,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::Call(ptr) => {
+                let r = ptr.syntax_id.get_range();
+                (
+                    Self::TAG_CALL,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::TrueCondition(ptr) => {
+                let r = ptr.syntax_id.get_range();
+                (
+                    Self::TAG_TRUE_CONDITION,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::FalseCondition(ptr) => {
+                let r = ptr.syntax_id.get_range();
+                (
+                    Self::TAG_FALSE_CONDITION,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::ImplFunc(ptr) => {
+                let r = ptr.syntax_id.get_range();
+                (
+                    Self::TAG_IMPL_FUNC,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::ForIStat(ptr) => {
+                let r = ptr.syntax_id.get_range();
+                (
+                    Self::TAG_FOR_I_STAT,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::TagCast(ptr) => {
+                let r = ptr.syntax_id.get_range();
+                (
+                    Self::TAG_TAG_CAST,
+                    glua_parser::LuaKind::from(ptr.syntax_id.get_kind()).get_raw(),
+                    r.start().into(),
+                    r.end().into(),
+                )
+            }
+            FlowNodeKind::Break => (Self::TAG_BREAK, 0, 0, 0),
+            FlowNodeKind::Return => (Self::TAG_RETURN, 0, 0, 0),
+        };
+        Self {
+            start,
+            end,
+            antecedent,
+            syntax_kind,
+            tag,
+            _pad: 0,
+        }
+    }
+
+    pub(crate) fn unpack(self) -> FlowNode {
+        let antecedent = if self.antecedent == Self::NO_ANTECEDENT {
+            None
+        } else if (self.antecedent & Self::MULTI_FLAG) != 0 {
+            Some(FlowAntecedent::Multiple(
+                self.antecedent & !Self::MULTI_FLAG,
+            ))
+        } else {
+            Some(FlowAntecedent::Single(FlowId(self.antecedent)))
+        };
+        let sid = || {
+            glua_parser::LuaSyntaxId::new(
+                glua_parser::LuaKind::from_raw(self.syntax_kind),
+                TextRange::new(TextSize::from(self.start), TextSize::from(self.end)),
+            )
+        };
+        let kind = match self.tag {
+            Self::TAG_START => FlowNodeKind::Start,
+            Self::TAG_UNREACHABLE => FlowNodeKind::Unreachable,
+            Self::TAG_BRANCH_LABEL => FlowNodeKind::BranchLabel,
+            Self::TAG_LOOP_LABEL => FlowNodeKind::LoopLabel,
+            Self::TAG_NAMED_LABEL => FlowNodeKind::NamedLabel,
+            Self::TAG_DECL_POSITION => FlowNodeKind::DeclPosition(TextSize::from(self.start)),
+            Self::TAG_CLOSURE_ENTRY => FlowNodeKind::ClosureEntry(TextSize::from(self.start)),
+            Self::TAG_ASSIGN_NAME_ONLY => {
+                FlowNodeKind::Assignment(LuaAstPtr::from_syntax_id(sid()), AssignVarHint::NameOnly)
+            }
+            Self::TAG_ASSIGN_INDEX_ONLY => {
+                FlowNodeKind::Assignment(LuaAstPtr::from_syntax_id(sid()), AssignVarHint::IndexOnly)
+            }
+            Self::TAG_ASSIGN_MIXED => {
+                FlowNodeKind::Assignment(LuaAstPtr::from_syntax_id(sid()), AssignVarHint::Mixed)
+            }
+            Self::TAG_CALL => FlowNodeKind::Call(LuaAstPtr::from_syntax_id(sid())),
+            Self::TAG_TRUE_CONDITION => {
+                FlowNodeKind::TrueCondition(LuaAstPtr::from_syntax_id(sid()))
+            }
+            Self::TAG_FALSE_CONDITION => {
+                FlowNodeKind::FalseCondition(LuaAstPtr::from_syntax_id(sid()))
+            }
+            Self::TAG_IMPL_FUNC => FlowNodeKind::ImplFunc(LuaAstPtr::from_syntax_id(sid())),
+            Self::TAG_FOR_I_STAT => FlowNodeKind::ForIStat(LuaAstPtr::from_syntax_id(sid())),
+            Self::TAG_TAG_CAST => FlowNodeKind::TagCast(LuaAstPtr::from_syntax_id(sid())),
+            Self::TAG_BREAK => FlowNodeKind::Break,
+            Self::TAG_RETURN => FlowNodeKind::Return,
+            _ => unreachable!("invalid PackedFlowNode tag"),
+        };
+        FlowNode { kind, antecedent }
+    }
+}
+
 /// Lightweight hint about which kinds of LHS variables appear in an assignment.
 /// Used to skip non-matching assignments in flow analysis without AST reconstruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

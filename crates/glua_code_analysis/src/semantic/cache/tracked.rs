@@ -69,7 +69,7 @@ impl<K: Hash + Eq + Clone, V> TrackedMap<K, V> {
         lookup: Lookup,
         keyed: &[u64],
     ) -> (Option<&V>, bool) {
-        if self.local.contains_key(key) {
+        if !self.local.is_empty() && self.local.contains_key(key) {
             derivation::taint();
             return (self.local.get(key), false);
         }
@@ -83,6 +83,14 @@ impl<K: Hash + Eq + Clone, V> TrackedMap<K, V> {
                 (None, true)
             }
             Reuse::Elsewhere => (None, false),
+        }
+    }
+
+    pub fn reserve_for(&mut self, additional: usize, shared: bool) {
+        if shared {
+            self.shared.reserve(additional);
+        } else {
+            self.local.reserve(additional);
         }
     }
 

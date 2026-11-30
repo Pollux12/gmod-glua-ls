@@ -1,18 +1,111 @@
 //! Which derivations a file has, and how each kind is evaluated.
 
 use glua_parser::{
-    LuaAst, LuaAstNode, LuaChunk, LuaExpr, LuaSyntaxId, LuaTableExpr, LuaTableField,
+    LuaAst, LuaAstNode, LuaBinaryExpr, LuaChunk, LuaExpr, LuaIndexKey, LuaLiteralToken,
+    LuaSyntaxId, LuaTableExpr, LuaTableField, NumberResult, UnaryOperator,
 };
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
 
 use super::{
     AnalyzeContext, ScriptedScopes, call_site_params, call_target, dynamic_field, gmod,
     local_inference, lua, setmetatable_factory, synthesize_accessorfunc_members, unresolve,
 };
 use crate::db_index::derivation::{DerivationId, DerivationKind};
-use crate::{DbIndex, FileId, InFiled};
+use crate::{DbIndex, FileId, InFiled, LuaSignatureId, LuaType};
+
+/// A table field whose value type is decided purely by its syntax (scalar
+/// literal, negated number literal, non-guarded non-array table literal, or
+/// closure) and has no expression key, so the source layer can bind it directly
+/// unless doc annotations (`@type`/`@class`/`@as`) require full `TableField`
+/// evaluation.
+pub(super) struct SourceTableField {
+    pub(super) syntax_id: LuaSyntaxId,
+    pub(super) expr_id: LuaSyntaxId,
+    pub(super) inner_expr_id: Option<LuaSyntaxId>,
+    pub(super) ty: LuaType,
+}
+
+fn static_table_field(
+    file_id: FileId,
+    field: &LuaTableField,
+    syntax_id: LuaSyntaxId,
+) -> Option<SourceTableField> {
+    if field.is_trailing_spread() {
+        return None;
+    }
+    if field.is_assign_field() && matches!(field.get_field_key(), Some(LuaIndexKey::Expr(_))) {
+        return None;
+    }
+    let value_expr = field.get_value_expr()?;
+    let expr_id = value_expr.get_syntax_id();
+    let (ty, inner_expr_id) = match &value_expr {
+        LuaExpr::LiteralExpr(lit) => {
+            let ty = match lit.get_literal()? {
+                LuaLiteralToken::Nil(_) => LuaType::Nil,
+                LuaLiteralToken::Bool(b) => LuaType::BooleanConst(b.is_true()),
+                LuaLiteralToken::Number(num) => match num.get_number_value() {
+                    NumberResult::Int(i) => LuaType::IntegerConst(i),
+                    NumberResult::Float(f) => LuaType::FloatConst(f),
+                    _ => LuaType::Number,
+                },
+                LuaLiteralToken::String(s) => {
+                    LuaType::StringConst(SmolStr::new(s.get_value()).into())
+                }
+                _ => return None,
+            };
+            (ty, None)
+        }
+        LuaExpr::UnaryExpr(unary) => {
+            if unary.get_op_token()?.get_op() != UnaryOperator::OpUnm {
+                return None;
+            }
+            let Some(LuaExpr::LiteralExpr(lit)) = unary.get_expr() else {
+                return None;
+            };
+            let Some(LuaLiteralToken::Number(num)) = lit.get_literal() else {
+                return None;
+            };
+            let ty = match num.get_number_value() {
+                NumberResult::Int(i) => LuaType::IntegerConst(i.checked_neg()?),
+                NumberResult::Float(f) => LuaType::FloatConst(-f),
+                _ => return None,
+            };
+            (ty, Some(lit.get_syntax_id()))
+        }
+        LuaExpr::TableExpr(table) => {
+            if table.is_array() && !table.is_shaped_array_literal() {
+                return None;
+            }
+            // Guarded `x = x or { y = {} }` bootstraps canonicalize across
+            // files and must run through full TableField evaluation.
+            if field
+                .get_parent::<LuaTableExpr>()
+                .and_then(|parent| parent.syntax().parent())
+                .is_some_and(|parent| LuaBinaryExpr::can_cast(parent.kind().into()))
+            {
+                return None;
+            }
+            (
+                LuaType::TableConst(InFiled::new(file_id, table.get_range())),
+                None,
+            )
+        }
+        LuaExpr::ClosureExpr(closure) => (
+            LuaType::Signature(LuaSignatureId::from_closure(file_id, closure)),
+            None,
+        ),
+        _ => return None,
+    };
+    Some(SourceTableField {
+        syntax_id,
+        expr_id,
+        inner_expr_id,
+        ty,
+    })
+}
 
 /// Whether a table field is a positional value of a table that is not a
 /// shaped array literal and is not a trailing call or `...` of an object
@@ -43,11 +136,31 @@ fn is_inert_value_field(
 /// call-site parameters, net facts and net flows of its calls, the net
 /// summaries of its function bodies, its table fields and its dynamic-field
 /// write sites, in tree order; positional fields of tables that are not
-/// shaped array literals have none.
-pub(super) fn syntax_derivations(file_id: FileId, root: &LuaChunk) -> Vec<DerivationId> {
+/// shaped array literals have none, and syntax-decided table fields are
+/// returned separately for direct binding in the source layer.
+pub(super) fn syntax_derivations(
+    file_id: FileId,
+    root: &LuaChunk,
+) -> (Vec<DerivationId>, Vec<SourceTableField>) {
     let mut ids = Vec::new();
+    let mut static_fields = Vec::new();
     let mut shaped_tables = FxHashMap::default();
+    // Active closure blocks `(block_end, net_helper_idx, saw_call)`. A closure
+    // whose block contains no `LuaCallExpr` descendant can never produce a net
+    // operation or call a net helper, so its `NetHelper` derivation is omitted.
+    let mut closure_stack: Vec<(rowan::TextSize, usize, bool)> = Vec::new();
+    let mut drop_net_helpers: Vec<usize> = Vec::new();
     for node in root.descendants::<LuaAst>() {
+        let node_start = node.syntax().text_range().start();
+        while let Some(&(block_end, idx, saw_call)) = closure_stack.last() {
+            if node_start < block_end {
+                break;
+            }
+            closure_stack.pop();
+            if !saw_call {
+                drop_net_helpers.push(idx);
+            }
+        }
         let kind = match &node {
             LuaAst::LuaLocalStat(_) => DerivationKind::LocalStat,
             LuaAst::LuaAssignStat(_) => DerivationKind::AssignStat,
@@ -56,6 +169,11 @@ pub(super) fn syntax_derivations(file_id: FileId, root: &LuaChunk) -> Vec<Deriva
             LuaAst::LuaLocalFuncStat(_) => DerivationKind::LocalFuncStat,
             LuaAst::LuaTableField(field) => {
                 if is_inert_value_field(field, &mut shaped_tables) {
+                    continue;
+                }
+                let syntax_id = LuaSyntaxId::from_node(node.syntax());
+                if let Some(static_field) = static_table_field(file_id, field, syntax_id) {
+                    static_fields.push(static_field);
                     continue;
                 }
                 DerivationKind::TableField
@@ -68,6 +186,9 @@ pub(super) fn syntax_derivations(file_id: FileId, root: &LuaChunk) -> Vec<Deriva
         let syntax_id = LuaSyntaxId::from_node(node.syntax());
         ids.push(DerivationId::new(kind, file_id, syntax_id));
         if matches!(node, LuaAst::LuaCallExpr(_)) {
+            for entry in &mut closure_stack {
+                entry.2 = true;
+            }
             for kind in [
                 DerivationKind::CallTarget,
                 DerivationKind::CallSiteParam,
@@ -78,15 +199,16 @@ pub(super) fn syntax_derivations(file_id: FileId, root: &LuaChunk) -> Vec<Deriva
             }
         }
         if let LuaAst::LuaClosureExpr(closure) = &node
-            && closure
-                .get_block()
-                .is_some_and(|block| block.get_stats().next().is_some())
+            && let Some(block) = closure.get_block()
+            && block.get_stats().next().is_some()
         {
+            let idx = ids.len();
             ids.push(DerivationId::new(
                 DerivationKind::NetHelper,
                 file_id,
                 syntax_id,
             ));
+            closure_stack.push((block.syntax().text_range().end(), idx, false));
         }
         if matches!(
             kind,
@@ -103,7 +225,27 @@ pub(super) fn syntax_derivations(file_id: FileId, root: &LuaChunk) -> Vec<Deriva
             ));
         }
     }
-    ids
+    for (_, idx, saw_call) in closure_stack {
+        if !saw_call {
+            drop_net_helpers.push(idx);
+        }
+    }
+    if !drop_net_helpers.is_empty() {
+        drop_net_helpers.sort_unstable();
+        let mut drop_iter = drop_net_helpers.into_iter().peekable();
+        let mut cur = 0usize;
+        ids.retain(|_| {
+            let keep = if drop_iter.peek() == Some(&cur) {
+                drop_iter.next();
+                false
+            } else {
+                true
+            };
+            cur += 1;
+            keep
+        });
+    }
+    (ids, static_fields)
 }
 
 /// Every derivation of one file except its source layer, in canonical order:
@@ -158,7 +300,7 @@ pub(crate) struct Recipes {
     /// file, so concurrent tasks on different files rarely share a lock.
     caches: Box<[std::sync::Mutex<FxHashMap<FileId, crate::LuaInferCache>>]>,
     /// Memos of applied results, committed and stored by [`Self::settle_caches`].
-    unsettled: std::sync::Mutex<Vec<(FileId, crate::LuaInferCache)>>,
+    unsettled: std::sync::Mutex<Vec<(FileId, Box<crate::LuaInferCache>)>>,
     /// Each file's dynamic-field write targets, read off its syntax when its
     /// first write site is evaluated.
     write_sites: std::sync::Mutex<FxHashMap<FileId, std::sync::Arc<dynamic_field::FileWriteSites>>>,
@@ -267,7 +409,7 @@ impl Recipes {
         self.unsettled
             .lock()
             .expect("unsettled memos")
-            .push((file_id, cache));
+            .push((file_id, Box::new(cache)));
     }
 
     /// Commits the transaction and parks every memo held
@@ -275,22 +417,30 @@ impl Recipes {
     /// Inside a superstep task it settles the memos of the task's files
     /// alone, in place.
     fn settle_caches(&self) {
-        let settle = |(file_id, mut cache): (FileId, crate::LuaInferCache)| {
+        let settle = |(file_id, mut cache): (FileId, Box<crate::LuaInferCache>)| {
             cache.commit_transaction();
             cache.park();
-            self.store_cache(file_id, cache);
+            self.store_cache(file_id, *cache);
         };
         let mut held = self.unsettled.lock().expect("unsettled memos");
+        if held.is_empty() {
+            return;
+        }
         if !super::parallel::task_running() {
             let unsettled = std::mem::take(&mut *held);
             drop(held);
             unsettled.into_par_iter().for_each(settle);
             return;
         }
-        let (own, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *held)
-            .into_iter()
-            .partition(|(file_id, _)| super::parallel::task_covers(*file_id));
-        *held = others;
+        let mut own = Vec::new();
+        let mut i = 0;
+        while i < held.len() {
+            if super::parallel::task_covers(held[i].0) {
+                own.push(held.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         drop(held);
         own.into_iter().for_each(settle);
     }

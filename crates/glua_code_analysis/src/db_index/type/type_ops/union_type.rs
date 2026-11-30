@@ -282,9 +282,34 @@ pub fn union_all(db: &DbIndex, types: Vec<LuaType>) -> LuaType {
         return LuaType::from_vec_structural(types);
     }
 
+    // `union_type` differs from `union_type_shallow` only by dereferencing a
+    // top-level alias `Ref` accumulator via `get_real_type`. Joining union
+    // arms splices their members into the accumulator and can unwind it to a
+    // single member, so an alias `Ref` nested in an input union can become
+    // that top-level accumulator even when no input arm is one at the top.
+    // Otherwise the accumulator can never be an alias, so
+    // `fold_union_shallow` matches the ordered pairwise fold bit-for-bit
+    // without O(n^2) rebuilds on callable/order-sensitive unions.
+    let has_alias = types.iter().any(|typ| contains_alias_ref(db, typ));
+    if !has_alias {
+        return fold_union_shallow(types);
+    }
+
     types
         .into_iter()
         .fold(LuaType::Never, |acc, ty| union_type(db, acc, ty))
+}
+
+/// Whether `typ` is an alias `Ref`, or a union that joining can expose as one.
+fn contains_alias_ref(db: &DbIndex, typ: &LuaType) -> bool {
+    match typ {
+        LuaType::Ref(id) => db
+            .get_type_index()
+            .get_type_decl(id)
+            .is_some_and(|decl| decl.is_alias()),
+        LuaType::Union(union) => union.types().any(|member| contains_alias_ref(db, member)),
+        _ => false,
+    }
 }
 
 /// Whether [`LuaType::from_vec_structural`] matches the DB-aware ordered fold.
@@ -1294,5 +1319,28 @@ mod union_shortcut_tests {
         let old = inferred_before_optimisation(types.clone());
         let actual = LuaType::from_inferred_vec(types);
         assert_eq!(format!("{actual:?}"), format!("{old:?}"));
+    }
+
+    /// Joining union arms splices their members into the accumulator and can
+    /// unwind it to a single member, so an alias nested in a union arm
+    /// reaches the fold dereferenced, exactly as a top-level alias arm does.
+    #[test]
+    fn an_alias_nested_in_a_joined_union_reaches_the_fold_dereferenced() {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file_id = ws.def_file("alias_union.lua", "---@alias FoldAlias string\n");
+        let db = ws.analysis.compilation.get_db();
+        let alias = LuaType::Ref(
+            db.get_type_index()
+                .find_type_decl(file_id, "FoldAlias")
+                .expect("the alias is declared")
+                .get_id(),
+        );
+        let types = vec![
+            LuaType::Union(LuaUnionType::from_vec(vec![alias]).into()),
+            LuaType::Union(LuaUnionType::from_vec(Vec::new()).into()),
+            LuaType::StringConst(ArcIntern::new(SmolStr::new("x"))),
+        ];
+
+        assert_eq!(union_all(db, types), LuaType::String);
     }
 }

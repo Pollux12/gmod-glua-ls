@@ -96,4 +96,44 @@ function Provider.Describe() end
         );
         assert_eq!(parts, whole);
     }
+
+    /// The property name candidates are recomputed at every index revision,
+    /// so a `@version` write — and its removal — reaches files diagnosed
+    /// warm, not only a cold build.
+    #[test]
+    fn property_name_candidates_follow_version_writes_between_revisions() {
+        let mut ws = VirtualWorkspace::new();
+        let plain = "ReviewVersioned = 1\n";
+        let versioned = "---@version > 5.4\nReviewVersioned = 1\n";
+        ws.def_file("lua/autorun/review_api.lua", plain);
+        ws.def_file(
+            "lua/autorun/review_user.lua",
+            "local x = ReviewVersioned\nprint(x)\n",
+        );
+        let cache = crate::SharedDiagnosticComponentCache::new();
+        let reports_version_gate = |ws: &VirtualWorkspace| {
+            cache
+                .shared_data(&ws.analysis.compilation)
+                .property_name_candidates
+                .access_invisible
+                .contains("ReviewVersioned")
+        };
+
+        assert!(!reports_version_gate(&ws));
+        let uri = ws
+            .virtual_url_generator
+            .new_uri("lua/autorun/review_api.lua");
+        ws.analysis
+            .update_file_by_uri(&uri, Some(versioned.to_string()));
+        assert!(
+            reports_version_gate(&ws),
+            "a warm version write must reach the candidates"
+        );
+        ws.analysis
+            .update_file_by_uri(&uri, Some(plain.to_string()));
+        assert!(
+            !reports_version_gate(&ws),
+            "removing the version must leave the candidates"
+        );
+    }
 }

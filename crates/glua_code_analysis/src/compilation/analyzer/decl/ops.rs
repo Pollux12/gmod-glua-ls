@@ -47,6 +47,7 @@ pub(super) enum DeclOp {
         is_colon_define: bool,
         params: Vec<SmolStr>,
         is_vararg: Option<bool>,
+        calls_param: bool,
     },
     BindLocalFuncDecl {
         signature_id: LuaSignatureId,
@@ -189,6 +190,7 @@ impl DeclOp {
                 is_colon_define,
                 params,
                 is_vararg,
+                calls_param,
             } => {
                 let signature = db.get_signature_index_mut().get_or_create(id);
                 signature.is_colon_define = is_colon_define;
@@ -196,6 +198,7 @@ impl DeclOp {
                 if let Some(is_vararg) = is_vararg {
                     signature.is_vararg = is_vararg;
                 }
+                signature.calls_param = calls_param;
             }
             Self::BindLocalFuncDecl {
                 signature_id,

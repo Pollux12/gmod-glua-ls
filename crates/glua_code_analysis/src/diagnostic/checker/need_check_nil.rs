@@ -4391,7 +4391,7 @@ fn signature_param_accepts_null(
         },
         _ => arg_idx,
     };
-    if !signature.overloads.is_empty() {
+    if !signature.overloads().is_empty() {
         return Some(false);
     }
     let param = signature.get_param_info_by_id(param_idx)?;

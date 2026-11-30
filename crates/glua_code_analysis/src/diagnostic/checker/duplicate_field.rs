@@ -281,7 +281,7 @@ fn check_one_member(
             continue;
         }
         // No need to check itself
-        if in_filed.value == *member_id.get_syntax_id() {
+        if in_filed.value == member_id.get_syntax_id() {
             continue;
         }
         let node = in_filed.value.to_node_from_root(root)?;

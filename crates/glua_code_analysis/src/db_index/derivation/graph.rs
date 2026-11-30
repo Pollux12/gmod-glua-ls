@@ -1,10 +1,12 @@
+use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::paged::{PAGE, Paged};
+use super::paged::{AtomicSparsePaged, PAGE, Paged, SparsePaged};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
@@ -12,6 +14,38 @@ use crate::FileId;
 pub type KeyIdx = u32;
 /// A derivation's slot in [`ReaderGraph::derivations`].
 type DerivIdx = u32;
+
+const MAX_SCRATCH_BYTES: usize = 64 * 1024;
+const MAX_SCRATCH_DERIVS: usize = 16 * 1024;
+
+thread_local! {
+    static ENCODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static READER_SCRATCH: RefCell<Vec<DerivIdx>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_encode_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    ENCODE_BUF.with(|buf| {
+        let mut bytes = buf.borrow_mut();
+        bytes.clear();
+        let out = f(&mut bytes);
+        if bytes.capacity() > MAX_SCRATCH_BYTES {
+            *bytes = Vec::new();
+        }
+        out
+    })
+}
+
+fn with_reader_scratch<R>(f: impl FnOnce(&mut Vec<DerivIdx>) -> R) -> R {
+    READER_SCRATCH.with(|buf| {
+        let mut scratch = buf.borrow_mut();
+        scratch.clear();
+        let out = f(&mut scratch);
+        if scratch.capacity() > MAX_SCRATCH_DERIVS {
+            *scratch = Vec::new();
+        }
+        out
+    })
+}
 
 #[inline]
 fn encode_varint(mut v: u32, out: &mut Vec<u8>) {
@@ -126,15 +160,100 @@ impl Iterator for DeltaVarintIter<'_> {
 }
 
 /// What one derivation's last evaluation read and wrote, as sorted key slots
-/// stored delta-varint encoded in one compact byte slice.
+/// stored delta-varint encoded in one compact byte buffer. Up to 14 bytes live
+/// inline with zero heap allocation; larger records spill to an exact-sized
+/// heap allocation. Both variants share one 16-byte layout with niche space for
+/// `Option<Record>`.
 /// The fingerprint a read saw is the reader group the derivation sits in on
 /// the key ([`Readers`]).
-#[derive(Debug, Clone, Default)]
-struct Record(Box<[u8]>);
+enum Record {
+    Inline {
+        len: u8,
+        bytes: [u8; 14],
+    },
+    Heap {
+        len: u32,
+        ptr: std::ptr::NonNull<u8>,
+    },
+}
+
+// SAFETY: `Record::Heap` exclusively owns its allocation with no interior
+// mutability, identical to `Box<[u8]>`.
+unsafe impl Send for Record {}
+unsafe impl Sync for Record {}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            bytes: [0; 14],
+        }
+    }
+}
+
+impl Clone for Record {
+    fn clone(&self) -> Self {
+        Self::from_bytes(self.as_bytes())
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if let Self::Heap { len, ptr } = *self {
+            let layout =
+                std::alloc::Layout::array::<u8>(len as usize).expect("valid record layout");
+            // SAFETY: `ptr` was allocated in `Record::from_bytes` with `layout`.
+            unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_bytes()).finish()
+    }
+}
 
 const _: () = assert!(std::mem::size_of::<Record>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<Record>>() == 16);
 
 impl Record {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() <= 14 {
+            let mut inline = [0u8; 14];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                bytes: inline,
+            }
+        } else {
+            let len = u32::try_from(bytes.len()).expect("record fits in u32");
+            let layout =
+                std::alloc::Layout::array::<u8>(len as usize).expect("valid record layout");
+            // SAFETY: `len > 14 > 0`, so layout size is non-zero.
+            let raw = unsafe { std::alloc::alloc(layout) };
+            let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            // SAFETY: `ptr` is valid for `bytes.len()` bytes and does not overlap `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len());
+            }
+            Self::Heap { len, ptr }
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..*len as usize],
+            Self::Heap { len, ptr } => {
+                // SAFETY: `ptr` points to `len` initialized bytes owned by `self`.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len as usize) }
+            }
+        }
+    }
+
     fn new(reads: impl ExactSizeIterator<Item = KeyIdx>, outputs: &[KeyIdx]) -> Self {
         Self::encode(reads, outputs, &[])
     }
@@ -147,34 +266,35 @@ impl Record {
         if reads.len() == 0 && outputs.is_empty() && encoded_outputs.is_empty() {
             return Self::default();
         }
-        let mut bytes =
-            Vec::with_capacity(2 + (reads.len() + outputs.len()) * 2 + encoded_outputs.len());
-        bytes.extend_from_slice(&[0, 0]);
-        let read_count = encode_sorted(reads, &mut bytes);
-        let reads_end = bytes.len();
-        bytes.extend_from_slice(encoded_outputs);
-        encode_sorted(outputs.iter().copied(), &mut bytes);
+        with_encode_buf(|bytes| {
+            bytes.extend_from_slice(&[0, 0]);
+            let read_count = encode_sorted(reads, bytes);
+            let reads_end = bytes.len();
+            bytes.extend_from_slice(encoded_outputs);
+            encode_sorted(outputs.iter().copied(), bytes);
 
-        let reads_bytes = u32::try_from(reads_end - 2).expect("fewer than 2^32 record read bytes");
-        let (mut length, mut count) = ([0; 5], [0; 5]);
-        let length_len = encode_varint_buf(reads_bytes, &mut length);
-        let count_len = encode_varint_buf(read_count, &mut count);
-        let header_len = length_len + count_len;
-        if header_len > 2 {
-            let len = bytes.len();
-            bytes.resize(len + header_len - 2, 0);
-            bytes.copy_within(2..len, header_len);
-        }
-        bytes[..length_len].copy_from_slice(&length[..length_len]);
-        bytes[length_len..header_len].copy_from_slice(&count[..count_len]);
-        Self(bytes.into_boxed_slice())
+            let reads_bytes =
+                u32::try_from(reads_end - 2).expect("fewer than 2^32 record read bytes");
+            let (mut length, mut count) = ([0; 5], [0; 5]);
+            let length_len = encode_varint_buf(reads_bytes, &mut length);
+            let count_len = encode_varint_buf(read_count, &mut count);
+            let header_len = length_len + count_len;
+            if header_len > 2 {
+                let len = bytes.len();
+                bytes.resize(len + header_len - 2, 0);
+                bytes.copy_within(2..len, header_len);
+            }
+            bytes[..length_len].copy_from_slice(&length[..length_len]);
+            bytes[length_len..header_len].copy_from_slice(&count[..count_len]);
+            Self::from_bytes(bytes.as_slice())
+        })
     }
 
     fn parts(&self) -> (u32, &[u8], &[u8]) {
-        if self.0.is_empty() {
+        let mut bytes = self.as_bytes();
+        if bytes.is_empty() {
             return (0, &[], &[]);
         }
-        let mut bytes = self.0.as_ref();
         let reads_bytes = decode_varint(&mut bytes);
         let read_count = decode_varint(&mut bytes);
         let (reads, outputs) = bytes.split_at(reads_bytes as usize);
@@ -195,12 +315,15 @@ impl Record {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.0.len()
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap { len, .. } => *len as usize,
+        }
     }
 
     #[cfg(test)]
     fn bytes_ptr(&self) -> *const u8 {
-        self.0.as_ptr()
+        self.as_bytes().as_ptr()
     }
 
     fn with_reads(&self, reads: &[KeyIdx]) -> Self {
@@ -212,11 +335,13 @@ impl Record {
         if reads.is_empty() {
             return Self::new(std::iter::empty(), outputs);
         }
-        let retained = self.0.len() - old_outputs.len();
-        let mut bytes = Vec::with_capacity(retained + outputs.len() * 2);
-        bytes.extend_from_slice(&self.0[..retained]);
-        encode_sorted(outputs.iter().copied(), &mut bytes);
-        Self(bytes.into_boxed_slice())
+        let raw = self.as_bytes();
+        let retained = raw.len() - old_outputs.len();
+        with_encode_buf(|bytes| {
+            bytes.extend_from_slice(&raw[..retained]);
+            encode_sorted(outputs.iter().copied(), bytes);
+            Self::from_bytes(bytes.as_slice())
+        })
     }
 }
 
@@ -230,31 +355,217 @@ fn positional_files(key: &FactKey) -> impl Iterator<Item = FileId> {
     key.positional_file().into_iter().chain(referenced)
 }
 
-/// The live slots of `keys` by each file whose positions their key names.
-fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, FxHashSet<KeyIdx>> {
+/// The live slots of `keys` by each file whose positions their key names,
+/// sorted and deduplicated per file.
+fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, Vec<KeyIdx>> {
     use rayon::prelude::*;
-    let mut pairs = keys
+    let shards: Vec<FxHashMap<FileId, Vec<KeyIdx>>> = keys
         .pages()
         .par_iter()
         .enumerate()
-        .flat_map_iter(|(page, slots)| {
-            slots.iter().enumerate().flat_map(move |(offset, entry)| {
-                let slot =
-                    KeyIdx::try_from(page * PAGE + offset).expect("fewer than 2^32 fact keys");
-                entry
-                    .key
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(positional_files)
-                    .map(move |file_id| (file_id, slot))
-            })
-        })
-        .collect::<Vec<_>>();
-    pairs.par_sort_unstable();
-    pairs
-        .par_chunk_by(|left, right| left.0 == right.0)
-        .map(|group| (group[0].0, group.iter().map(|(_, slot)| *slot).collect()))
-        .collect()
+        .fold(
+            FxHashMap::<FileId, Vec<KeyIdx>>::default,
+            |mut acc, (page, slots)| {
+                let base = page * PAGE;
+                for (offset, entry) in slots.iter().enumerate() {
+                    let Some(key) = entry.key.as_ref() else {
+                        continue;
+                    };
+                    let slot = KeyIdx::try_from(base + offset).expect("fewer than 2^32 fact keys");
+                    for file_id in positional_files(key) {
+                        let list = acc.entry(file_id).or_default();
+                        if list.last().copied() != Some(slot) {
+                            list.push(slot);
+                        }
+                    }
+                }
+                acc
+            },
+        )
+        .collect();
+    let mut merged: FxHashMap<FileId, Vec<KeyIdx>> = FxHashMap::default();
+    for shard in shards {
+        for (file_id, mut slots) in shard {
+            match merged.entry(file_id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(slots);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().append(&mut slots);
+                }
+            }
+        }
+    }
+    let mut entries: Vec<(FileId, Vec<KeyIdx>)> = merged.into_iter().collect();
+    entries.par_iter_mut().for_each(|(_, slots)| {
+        slots.sort_unstable();
+        slots.dedup();
+        slots.shrink_to_fit();
+    });
+    entries.into_iter().collect()
+}
+
+/// Inline storage for up to 3 `u32` slot indices without a heap allocation
+/// (16 bytes total), spilling to a boxed `Vec<u32>` only for 4+ slots.
+#[derive(Debug, Clone, Default)]
+enum SmallSlots {
+    #[default]
+    Empty,
+    One([u32; 1]),
+    Two([u32; 2]),
+    Three([u32; 3]),
+    Many(Box<Vec<u32>>),
+}
+
+const _: () = assert!(std::mem::size_of::<SmallSlots>() == 16);
+
+impl SmallSlots {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::One(s) => s,
+            Self::Two(s) => s,
+            Self::Three(s) => s,
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn push(&mut self, value: u32) {
+        *self = match std::mem::take(self) {
+            Self::Empty => Self::One([value]),
+            Self::One([a]) => Self::Two([a, value]),
+            Self::Two([a, b]) => Self::Three([a, b, value]),
+            Self::Three([a, b, c]) => Self::Many(Box::new(vec![a, b, c, value])),
+            Self::Many(mut v) => {
+                v.push(value);
+                Self::Many(v)
+            }
+        };
+    }
+
+    fn pop(&mut self) -> Option<u32> {
+        let (next, popped) = match std::mem::take(self) {
+            Self::Empty => (Self::Empty, None),
+            Self::One([a]) => (Self::Empty, Some(a)),
+            Self::Two([a, b]) => (Self::One([a]), Some(b)),
+            Self::Three([a, b, c]) => (Self::Two([a, b]), Some(c)),
+            Self::Many(mut v) => {
+                let popped = v.pop();
+                let next = match v.as_slice() {
+                    [] => Self::Empty,
+                    [a] => Self::One([*a]),
+                    [a, b] => Self::Two([*a, *b]),
+                    [a, b, c] => Self::Three([*a, *b, *c]),
+                    _ => Self::Many(v),
+                };
+                (next, popped)
+            }
+        };
+        *self = next;
+        popped
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One([a]) => {
+                if !keep(*a) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Two([a, b]) => match (keep(*a), keep(*b)) {
+                (true, true) => {}
+                (true, false) => *self = Self::One([*a]),
+                (false, true) => *self = Self::One([*b]),
+                (false, false) => *self = Self::Empty,
+            },
+            Self::Three([a, b, c]) => {
+                let mut kept = [0u32; 3];
+                let mut n = 0usize;
+                for v in [*a, *b, *c] {
+                    if keep(v) {
+                        kept[n] = v;
+                        n += 1;
+                    }
+                }
+                *self = match n {
+                    0 => Self::Empty,
+                    1 => Self::One([kept[0]]),
+                    2 => Self::Two([kept[0], kept[1]]),
+                    _ => Self::Three(kept),
+                };
+            }
+            Self::Many(v) => {
+                v.retain(|&x| keep(x));
+                match v.as_slice() {
+                    [] => *self = Self::Empty,
+                    [a] => *self = Self::One([*a]),
+                    [a, b] => *self = Self::Two([*a, *b]),
+                    [a, b, c] => *self = Self::Three([*a, *b, *c]),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn remove_value(&mut self, value: u32) {
+        match self {
+            Self::Empty => {}
+            Self::One([a]) => {
+                if *a == value {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Two([a, b]) => {
+                if *a == value {
+                    *self = Self::One([*b]);
+                } else if *b == value {
+                    *self = Self::One([*a]);
+                }
+            }
+            Self::Three([a, b, c]) => {
+                if *a == value {
+                    *self = Self::Two([*c, *b]);
+                } else if *b == value {
+                    *self = Self::Two([*a, *c]);
+                } else if *c == value {
+                    *self = Self::Two([*a, *b]);
+                }
+            }
+            Self::Many(v) => {
+                if let Some(at) = v.iter().position(|&x| x == value) {
+                    v.swap_remove(at);
+                    match v.as_slice() {
+                        [a, b, c] => *self = Self::Three([*a, *b, *c]),
+                        [a, b] => *self = Self::Two([*a, *b]),
+                        [a] => *self = Self::One([*a]),
+                        [] => *self = Self::Empty,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Many(v) => {
+                std::mem::size_of::<Vec<u32>>() + v.capacity() * std::mem::size_of::<u32>()
+            }
+            _ => 0,
+        }
+    }
 }
 
 /// Ephemeral per-slot log/write stamps kept only while a reanalysis is active
@@ -293,53 +604,21 @@ impl Clone for FpSlot {
     }
 }
 
-/// A fact key and the derivations that read or produced it. `key` is `None`
-/// while the slot is free.
-#[derive(Debug, Clone)]
+/// A fact key and the derivations that read it. `key` is `None` while the slot
+/// is free. Producer/window marks live in the parallel [`KeyTable::marks`] array
+/// so `KeySlot` avoids 4 bytes of trailing padding per slot.
+#[derive(Debug, Clone, Default)]
 struct KeySlot {
     key: Option<FactKey>,
     readers: Readers,
-    /// The key's first producer ([`NO_PRODUCER`]: none) in the bits under
-    /// [`MORE_PRODUCERS`], [`WINDOWED`] and [`HELD`].
-    marks: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<KeySlot>() == 48);
+const _: () = assert!(std::mem::size_of::<KeySlot>() == 32);
 
 impl KeySlot {
-    fn producer(&self) -> DerivIdx {
-        self.marks & NO_PRODUCER
-    }
-
-    fn set_producer(&mut self, deriv: DerivIdx) {
-        self.marks = (self.marks & !NO_PRODUCER) | deriv;
-    }
-
-    fn marked(&self, mark: u32) -> bool {
-        (self.marks & mark) != 0
-    }
-
-    fn set_mark(&mut self, mark: u32, on: bool) {
-        if on {
-            self.marks |= mark;
-        } else {
-            self.marks &= !mark;
-        }
-    }
-
     /// Whether the key is a query's output.
     fn is_query(&self) -> bool {
         self.key.as_ref().is_some_and(FactKey::is_query_output)
-    }
-}
-
-impl Default for KeySlot {
-    fn default() -> Self {
-        Self {
-            key: None,
-            readers: Readers::default(),
-            marks: NO_PRODUCER,
-        }
     }
 }
 
@@ -363,7 +642,7 @@ mod query_presence_tests {
 
     #[test]
     fn parallel_transport_query_slot_width_clone_and_recycle() {
-        assert_eq!(std::mem::size_of::<KeySlot>(), 48);
+        assert_eq!(std::mem::size_of::<KeySlot>(), 32);
         let mut graph = ReaderGraph::default();
         let query = HashedKey::new(FactKey::CallbackParams(LuaSignatureId::new(
             FileId::new(1),
@@ -409,10 +688,25 @@ mod query_presence_tests {
     }
 }
 
-/// Single-allocation delta-varint reader group: header followed inline by
-/// `cap` bytes of delta-varint encoded sorted `DerivIdx`s.
+/// Compact 16-byte header for small delta-varint reader groups (`count <= u16::MAX`,
+/// `cap <= 255`), which covers the vast majority of groups. Tagged via bit 0 of
+/// [`CompactGroup`]'s 8-byte-aligned pointer.
 #[repr(C)]
-struct GroupHeader {
+struct SmallGroupHeader {
+    seen: Fingerprint,
+    last: DerivIdx,
+    count: u16,
+    len: u8,
+    cap: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<SmallGroupHeader>() == 16);
+const _: () = assert!(std::mem::align_of::<SmallGroupHeader>() == 8);
+
+/// Full 24-byte header for large delta-varint reader groups (`count > u16::MAX` or
+/// `cap > 255`). Untagged (bit 0 = 0) in [`CompactGroup`].
+#[repr(C)]
+struct LargeGroupHeader {
     seen: Fingerprint,
     last: DerivIdx,
     count: u32,
@@ -420,7 +714,16 @@ struct GroupHeader {
     cap: u32,
 }
 
-struct CompactGroup(std::ptr::NonNull<GroupHeader>);
+const _: () = assert!(std::mem::size_of::<LargeGroupHeader>() == 24);
+const _: () = assert!(std::mem::align_of::<LargeGroupHeader>() == 8);
+
+/// Single-allocation delta-varint reader group: either a 16-byte
+/// [`SmallGroupHeader`] (pointer bit 0 = 1) or a 24-byte [`LargeGroupHeader`]
+/// (pointer bit 0 = 0), followed inline by `cap` bytes of delta-varint encoded
+/// sorted `DerivIdx`s.
+struct CompactGroup(std::ptr::NonNull<u8>);
+
+const _: () = assert!(std::mem::size_of::<CompactGroup>() == 8);
 
 // SAFETY: `CompactGroup` exclusively owns its heap allocation with no interior
 // mutability, identical to `Box<T>`.
@@ -428,55 +731,166 @@ unsafe impl Send for CompactGroup {}
 unsafe impl Sync for CompactGroup {}
 
 impl CompactGroup {
+    const SMALL_TAG: usize = 1;
+
     #[inline]
-    fn layout(cap: u32) -> std::alloc::Layout {
+    fn is_small(&self) -> bool {
+        (self.0.as_ptr().addr() & Self::SMALL_TAG) != 0
+    }
+
+    #[inline]
+    fn untagged(&self) -> *mut u8 {
+        self.0.as_ptr().map_addr(|addr| addr & !Self::SMALL_TAG)
+    }
+
+    #[inline]
+    fn small_layout(cap: u8) -> std::alloc::Layout {
         std::alloc::Layout::from_size_align(
-            std::mem::size_of::<GroupHeader>() + cap as usize,
-            std::mem::align_of::<GroupHeader>(),
+            std::mem::size_of::<SmallGroupHeader>() + cap as usize,
+            std::mem::align_of::<SmallGroupHeader>(),
         )
-        .expect("valid CompactGroup layout")
+        .expect("valid SmallGroupHeader layout")
     }
 
     #[inline]
-    fn header(&self) -> &GroupHeader {
-        // SAFETY: `self.0` always points to an initialized `GroupHeader`.
-        unsafe { self.0.as_ref() }
+    fn large_layout(cap: u32) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(
+            std::mem::size_of::<LargeGroupHeader>() + cap as usize,
+            std::mem::align_of::<LargeGroupHeader>(),
+        )
+        .expect("valid LargeGroupHeader layout")
     }
 
     #[inline]
-    fn header_mut(&mut self) -> &mut GroupHeader {
-        // SAFETY: `&mut self` grants exclusive access to the allocation.
-        unsafe { self.0.as_mut() }
+    fn small_header(&self) -> &SmallGroupHeader {
+        debug_assert!(self.is_small());
+        // SAFETY: tagged `self.0` always points to an initialized `SmallGroupHeader`.
+        unsafe { &*(self.untagged() as *const SmallGroupHeader) }
+    }
+
+    #[inline]
+    fn small_header_mut(&mut self) -> &mut SmallGroupHeader {
+        debug_assert!(self.is_small());
+        // SAFETY: `&mut self` grants exclusive access to the `SmallGroupHeader`.
+        unsafe { &mut *(self.untagged() as *mut SmallGroupHeader) }
+    }
+
+    #[inline]
+    fn large_header(&self) -> &LargeGroupHeader {
+        debug_assert!(!self.is_small());
+        // SAFETY: untagged `self.0` always points to an initialized `LargeGroupHeader`.
+        unsafe { &*(self.untagged() as *const LargeGroupHeader) }
+    }
+
+    #[inline]
+    fn large_header_mut(&mut self) -> &mut LargeGroupHeader {
+        debug_assert!(!self.is_small());
+        // SAFETY: `&mut self` grants exclusive access to the `LargeGroupHeader`.
+        unsafe { &mut *(self.untagged() as *mut LargeGroupHeader) }
+    }
+
+    #[inline]
+    fn header_size(&self) -> usize {
+        if self.is_small() {
+            std::mem::size_of::<SmallGroupHeader>()
+        } else {
+            std::mem::size_of::<LargeGroupHeader>()
+        }
+    }
+
+    #[inline]
+    fn count(&self) -> u32 {
+        if self.is_small() {
+            u32::from(self.small_header().count)
+        } else {
+            self.large_header().count
+        }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> u32 {
+        if self.is_small() {
+            u32::from(self.small_header().len)
+        } else {
+            self.large_header().len
+        }
+    }
+
+    #[inline]
+    fn cap(&self) -> u32 {
+        if self.is_small() {
+            u32::from(self.small_header().cap)
+        } else {
+            self.large_header().cap
+        }
+    }
+
+    #[inline]
+    fn data_ptr(&self) -> *mut u8 {
+        // SAFETY: data bytes immediately follow the header in the same allocation.
+        unsafe { self.untagged().add(self.header_size()) }
     }
 
     #[inline]
     fn data(&self) -> &[u8] {
-        let len = self.header().len as usize;
-        // SAFETY: `len <= cap` bytes follow `GroupHeader` in the same allocation.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().add(1) as *const u8, len) }
+        let len = self.byte_len() as usize;
+        // SAFETY: `len <= cap` bytes follow the header in the same allocation.
+        unsafe { std::slice::from_raw_parts(self.data_ptr(), len) }
     }
 
-    fn alloc_raw(seen: Fingerprint, last: DerivIdx, count: u32, bytes: &[u8]) -> Self {
-        let len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
-        let layout = Self::layout(len);
-        // SAFETY: `layout.size() >= size_of::<GroupHeader>() > 0`.
-        let raw = unsafe { std::alloc::alloc(layout) } as *mut GroupHeader;
+    fn alloc_small(seen: Fingerprint, last: DerivIdx, count: u16, bytes: &[u8], cap: u8) -> Self {
+        debug_assert!(bytes.len() <= cap as usize);
+        let layout = Self::small_layout(cap);
+        // SAFETY: `layout.size() >= size_of::<SmallGroupHeader>() > 0`.
+        let raw = unsafe { std::alloc::alloc(layout) };
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
             std::alloc::handle_alloc_error(layout);
         };
-        // SAFETY: `ptr` is valid for `GroupHeader` + `len` bytes.
+        debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+        // SAFETY: `ptr` is aligned for `SmallGroupHeader` and valid for `16 + cap` bytes.
         unsafe {
-            ptr.as_ptr().write(GroupHeader {
+            (ptr.as_ptr() as *mut SmallGroupHeader).write(SmallGroupHeader {
                 seen,
                 last,
                 count,
-                len,
-                cap: len,
+                len: bytes.len() as u8,
+                cap,
             });
             if !bytes.is_empty() {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
-                    ptr.as_ptr().add(1) as *mut u8,
+                    ptr.as_ptr().add(std::mem::size_of::<SmallGroupHeader>()),
+                    bytes.len(),
+                );
+            }
+        }
+        let tagged = ptr.map_addr(|addr| addr | Self::SMALL_TAG);
+        Self(tagged)
+    }
+
+    fn alloc_large(seen: Fingerprint, last: DerivIdx, count: u32, bytes: &[u8], cap: u32) -> Self {
+        debug_assert!(bytes.len() <= cap as usize);
+        let len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
+        let layout = Self::large_layout(cap);
+        // SAFETY: `layout.size() >= size_of::<LargeGroupHeader>() > 0`.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+        // SAFETY: `ptr` is aligned for `LargeGroupHeader` and valid for `24 + cap` bytes.
+        unsafe {
+            (ptr.as_ptr() as *mut LargeGroupHeader).write(LargeGroupHeader {
+                seen,
+                last,
+                count,
+                len,
+                cap,
+            });
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    ptr.as_ptr().add(std::mem::size_of::<LargeGroupHeader>()),
                     bytes.len(),
                 );
             }
@@ -484,140 +898,293 @@ impl CompactGroup {
         Self(ptr)
     }
 
-    fn from_sorted(seen: Fingerprint, derivs: &[DerivIdx]) -> Self {
-        let mut bytes = Vec::with_capacity(derivs.len() * 2);
-        let count = encode_sorted(derivs.iter().copied(), &mut bytes);
-        let last = derivs.last().copied().unwrap_or(0);
-        Self::alloc_raw(seen, last, count, &bytes)
+    fn alloc_raw(seen: Fingerprint, last: DerivIdx, count: u32, bytes: &[u8]) -> Self {
+        if count <= u32::from(u16::MAX) && bytes.len() <= usize::from(u8::MAX) {
+            Self::alloc_small(seen, last, count as u16, bytes, bytes.len() as u8)
+        } else {
+            let cap = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
+            Self::alloc_large(seen, last, count, bytes, cap)
+        }
     }
 
-    fn ensure_cap(&mut self, needed: u32) {
-        let cap = self.header().cap;
+    fn from_sorted(seen: Fingerprint, derivs: &[DerivIdx]) -> Self {
+        let last = derivs.last().copied().unwrap_or(0);
+        with_encode_buf(|bytes| {
+            let count = encode_sorted(derivs.iter().copied(), bytes);
+            Self::alloc_raw(seen, last, count, bytes)
+        })
+    }
+
+    fn ensure_cap(&mut self, needed: u32, next_count: u32) {
+        if self.is_small() {
+            let h = self.small_header();
+            let cap = u32::from(h.cap);
+            if needed <= cap && next_count <= u32::from(u16::MAX) {
+                return;
+            }
+            if needed <= u32::from(u8::MAX) && next_count <= u32::from(u16::MAX) {
+                let new_cap = cap
+                    .saturating_add(cap / 2)
+                    .max(needed)
+                    .max(8)
+                    .min(u32::from(u8::MAX)) as u8;
+                let old_layout = Self::small_layout(h.cap);
+                let new_size = std::mem::size_of::<SmallGroupHeader>() + new_cap as usize;
+                // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size > 0`.
+                let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
+                let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                    std::alloc::handle_alloc_error(Self::small_layout(new_cap));
+                };
+                debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+                self.0 = ptr.map_addr(|addr| addr | Self::SMALL_TAG);
+                self.small_header_mut().cap = new_cap;
+                return;
+            }
+            let new_cap = cap.saturating_add(cap / 2).max(needed).max(256);
+            let promoted =
+                Self::alloc_large(h.seen, h.last, u32::from(h.count), self.data(), new_cap);
+            *self = promoted;
+            return;
+        }
+        let cap = self.large_header().cap;
         if needed <= cap {
             return;
         }
         let new_cap = cap.saturating_add(cap / 2).max(needed).max(8);
-        let old_layout = Self::layout(cap);
-        let new_size = std::mem::size_of::<GroupHeader>() + new_cap as usize;
-        // SAFETY: `self.0` was allocated with `old_layout`, `new_size > 0`.
-        let raw = unsafe { std::alloc::realloc(self.0.as_ptr() as *mut u8, old_layout, new_size) }
-            as *mut GroupHeader;
+        let old_layout = Self::large_layout(cap);
+        let new_size = std::mem::size_of::<LargeGroupHeader>() + new_cap as usize;
+        // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size > 0`.
+        let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
-            std::alloc::handle_alloc_error(Self::layout(new_cap));
+            std::alloc::handle_alloc_error(Self::large_layout(new_cap));
         };
         self.0 = ptr;
-        self.header_mut().cap = new_cap;
+        self.large_header_mut().cap = new_cap;
     }
 
+    #[inline]
     fn seen(&self) -> Fingerprint {
-        self.header().seen
+        if self.is_small() {
+            self.small_header().seen
+        } else {
+            self.large_header().seen
+        }
     }
 
+    #[inline]
     fn set_seen(&mut self, seen: Fingerprint) {
-        self.header_mut().seen = seen;
+        if self.is_small() {
+            self.small_header_mut().seen = seen;
+        } else {
+            self.large_header_mut().seen = seen;
+        }
     }
 
+    #[inline]
     fn len(&self) -> usize {
-        self.header().count as usize
+        self.count() as usize
+    }
+
+    #[inline]
+    fn last(&self) -> DerivIdx {
+        if self.is_small() {
+            self.small_header().last
+        } else {
+            self.large_header().last
+        }
+    }
+
+    #[inline]
+    fn set_meta(&mut self, len: u32, count: u32, last: Option<DerivIdx>) {
+        if self.is_small() {
+            let h = self.small_header_mut();
+            h.len = len as u8;
+            h.count = count as u16;
+            if let Some(last) = last {
+                h.last = last;
+            }
+        } else {
+            let h = self.large_header_mut();
+            h.len = len;
+            h.count = count;
+            if let Some(last) = last {
+                h.last = last;
+            }
+        }
     }
 
     fn iter(&self) -> DeltaVarintIter<'_> {
-        DeltaVarintIter::new(self.data(), self.header().count)
+        DeltaVarintIter::new(self.data(), self.count())
     }
 
     fn contains(&self, deriv: DerivIdx) -> bool {
-        let h = self.header();
-        if h.count == 0 || deriv > h.last {
+        let count = self.count();
+        let last = self.last();
+        if count == 0 || deriv > last {
             return false;
         }
-        if deriv == h.last {
+        if deriv == last {
             return true;
         }
         self.iter().contains(deriv)
     }
 
     fn insert(&mut self, deriv: DerivIdx) {
-        let h = self.header();
-        if h.count == 0 || deriv > h.last {
-            let delta = if h.count == 0 { deriv } else { deriv - h.last };
+        let count = self.count();
+        let last = self.last();
+        if count == 0 || deriv > last {
+            let delta = if count == 0 { deriv } else { deriv - last };
             let mut buf = [0u8; 5];
             let n = encode_varint_buf(delta, &mut buf);
-            let old_len = h.len;
+            let old_len = self.byte_len();
             let new_len = old_len + n as u32;
-            self.ensure_cap(new_len);
-            // SAFETY: `new_len <= cap` bytes follow `GroupHeader`.
+            let new_count = count + 1;
+            self.ensure_cap(new_len, new_count);
+            // SAFETY: `new_len <= cap` bytes follow the header.
             unsafe {
-                let dst = (self.0.as_ptr().add(1) as *mut u8).add(old_len as usize);
+                let dst = self.data_ptr().add(old_len as usize);
                 std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
             }
-            let h = self.header_mut();
-            h.len = new_len;
-            h.last = deriv;
-            h.count += 1;
+            self.set_meta(new_len, new_count, Some(deriv));
             return;
         }
-        if deriv == h.last {
+        if deriv == last {
             return;
         }
-        let mut derivs = self.to_vec();
-        if let Err(at) = derivs.binary_search(&deriv) {
-            derivs.insert(at, deriv);
-            self.replace_sorted(&derivs);
+        let data = self.data();
+        let old_len = data.len();
+        let mut cursor = data;
+        let mut prev_val = 0u32;
+        let (pos, next_pos, cur_val) = loop {
+            let pos = old_len - cursor.len();
+            if cursor.is_empty() {
+                return;
+            }
+            let delta = decode_varint(&mut cursor);
+            let cur_val = prev_val + delta;
+            if cur_val == deriv {
+                return;
+            }
+            if cur_val > deriv {
+                let next_pos = old_len - cursor.len();
+                break (pos, next_pos, cur_val);
+            }
+            prev_val = cur_val;
+        };
+        let mut buf = [0u8; 10];
+        let mut tmp = [0u8; 5];
+        let n1 = encode_varint_buf(deriv - prev_val, &mut tmp);
+        buf[..n1].copy_from_slice(&tmp[..n1]);
+        let n2 = encode_varint_buf(cur_val - deriv, &mut tmp);
+        buf[n1..n1 + n2].copy_from_slice(&tmp[..n2]);
+        let new_w = n1 + n2;
+        let old_w = next_pos - pos;
+        debug_assert!(new_w >= old_w);
+        let grow = new_w - old_w;
+        let new_len = old_len + grow;
+        let new_count = count + 1;
+        self.ensure_cap(
+            u32::try_from(new_len).expect("CompactGroup len fits in u32"),
+            new_count,
+        );
+        // SAFETY: `new_len <= cap` bytes follow the header; `ptr::copy` handles overlap.
+        unsafe {
+            let base = self.data_ptr();
+            let tail_len = old_len - next_pos;
+            if grow > 0 && tail_len > 0 {
+                std::ptr::copy(base.add(next_pos), base.add(pos + new_w), tail_len);
+            }
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(pos), new_w);
         }
+        self.set_meta(new_len as u32, new_count, None);
     }
 
     fn remove(&mut self, deriv: DerivIdx) -> bool {
-        let h = self.header();
-        if h.count == 0 || deriv > h.last {
+        let count = self.count();
+        if count == 0 || deriv > self.last() {
             return false;
         }
-        let mut derivs = self.to_vec();
-        if let Ok(at) = derivs.binary_search(&deriv) {
-            derivs.remove(at);
-            self.replace_sorted(&derivs);
-            true
-        } else {
-            false
+        let data = self.data();
+        let old_len = data.len();
+        let mut cursor = data;
+        let mut prev_val = 0u32;
+        let (pos, next_pos, delta) = loop {
+            let pos = old_len - cursor.len();
+            if cursor.is_empty() {
+                return false;
+            }
+            let delta = decode_varint(&mut cursor);
+            let cur_val = prev_val + delta;
+            if cur_val == deriv {
+                let next_pos = old_len - cursor.len();
+                break (pos, next_pos, delta);
+            }
+            if cur_val > deriv {
+                return false;
+            }
+            prev_val = cur_val;
+        };
+        if next_pos == old_len {
+            self.set_meta(pos as u32, count - 1, Some(prev_val));
+            return true;
         }
-    }
-
-    fn replace_sorted(&mut self, derivs: &[DerivIdx]) {
-        let mut bytes = Vec::with_capacity(derivs.len() * 2);
-        let count = encode_sorted(derivs.iter().copied(), &mut bytes);
-        let len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
-        self.ensure_cap(len);
-        // SAFETY: `len <= cap` bytes follow `GroupHeader`.
+        let next_delta = decode_varint(&mut cursor);
+        let after_pos = old_len - cursor.len();
+        let mut buf = [0u8; 5];
+        let new_w = encode_varint_buf(delta + next_delta, &mut buf);
+        let old_w = after_pos - pos;
+        debug_assert!(new_w <= old_w);
+        let shrink = old_w - new_w;
+        // SAFETY: `pos + new_w <= after_pos <= old_len <= cap`; `ptr::copy` handles overlap.
         unsafe {
-            if !bytes.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.0.as_ptr().add(1) as *mut u8,
-                    bytes.len(),
-                );
+            let base = self.data_ptr();
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(pos), new_w);
+            let tail_len = old_len - after_pos;
+            if shrink > 0 && tail_len > 0 {
+                std::ptr::copy(base.add(after_pos), base.add(pos + new_w), tail_len);
             }
         }
-        let h = self.header_mut();
-        h.last = derivs.last().copied().unwrap_or(0);
-        h.count = count;
-        h.len = len;
+        self.set_meta((old_len - shrink) as u32, count - 1, None);
+        true
     }
 
     fn shrink_to_fit(&mut self) {
-        let h = self.header();
+        if self.is_small() {
+            let h = self.small_header();
+            if h.len >= h.cap {
+                return;
+            }
+            let old_layout = Self::small_layout(h.cap);
+            let new_len = h.len;
+            let new_size = std::mem::size_of::<SmallGroupHeader>() + new_len as usize;
+            // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size >= 16`.
+            let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
+            let Some(ptr) = std::ptr::NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(Self::small_layout(new_len));
+            };
+            debug_assert_eq!(ptr.as_ptr().addr() & Self::SMALL_TAG, 0);
+            self.0 = ptr.map_addr(|addr| addr | Self::SMALL_TAG);
+            self.small_header_mut().cap = new_len;
+            return;
+        }
+        let h = self.large_header();
+        if h.count <= u32::from(u16::MAX) && h.len <= u32::from(u8::MAX) {
+            *self = Self::alloc_small(h.seen, h.last, h.count as u16, self.data(), h.len as u8);
+            return;
+        }
         if h.len >= h.cap {
             return;
         }
-        let old_layout = Self::layout(h.cap);
+        let old_layout = Self::large_layout(h.cap);
         let new_len = h.len;
-        let new_size = std::mem::size_of::<GroupHeader>() + new_len as usize;
-        // SAFETY: `self.0` was allocated with `old_layout`, `new_size >= size_of::<GroupHeader>() > 0`.
-        let raw = unsafe { std::alloc::realloc(self.0.as_ptr() as *mut u8, old_layout, new_size) }
-            as *mut GroupHeader;
+        let new_size = std::mem::size_of::<LargeGroupHeader>() + new_len as usize;
+        // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size >= 24`.
+        let raw = unsafe { std::alloc::realloc(self.untagged(), old_layout, new_size) };
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
-            std::alloc::handle_alloc_error(Self::layout(new_len));
+            std::alloc::handle_alloc_error(Self::large_layout(new_len));
         };
         self.0 = ptr;
-        self.header_mut().cap = new_len;
+        self.large_header_mut().cap = new_len;
     }
 
     fn to_vec(&self) -> Vec<DerivIdx> {
@@ -627,22 +1194,25 @@ impl CompactGroup {
     }
 
     fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<GroupHeader>() + self.header().cap as usize
+        self.header_size() + self.cap() as usize
     }
 }
 
 impl Clone for CompactGroup {
     fn clone(&self) -> Self {
-        let h = self.header();
-        Self::alloc_raw(h.seen, h.last, h.count, self.data())
+        Self::alloc_raw(self.seen(), self.last(), self.count(), self.data())
     }
 }
 
 impl Drop for CompactGroup {
     fn drop(&mut self) {
-        let layout = Self::layout(self.header().cap);
-        // SAFETY: `self.0` was allocated with `layout`.
-        unsafe { std::alloc::dealloc(self.0.as_ptr() as *mut u8, layout) };
+        let layout = if self.is_small() {
+            Self::small_layout(self.small_header().cap)
+        } else {
+            Self::large_layout(self.large_header().cap)
+        };
+        // SAFETY: `self.untagged()` was allocated with `layout`.
+        unsafe { std::alloc::dealloc(self.untagged(), layout) };
     }
 }
 
@@ -762,11 +1332,14 @@ impl Readers {
                 *self = Self::Groups(Box::new(vec![(*group, vec![*reader]), (seen, vec![deriv])]));
             }
             Self::Group(group) => {
-                group.remove(deriv);
                 let prev_seen = group.seen();
-                let derivs = group.to_vec();
-                *self = Self::Groups(Box::new(vec![(prev_seen, derivs), (seen, vec![deriv])]));
-                self.collapse();
+                let mut derivs = Vec::with_capacity(group.len());
+                derivs.extend(group.iter().filter(|&d| d != deriv));
+                if derivs.is_empty() {
+                    *self = Self::One(seen, deriv);
+                } else {
+                    *self = Self::Groups(Box::new(vec![(prev_seen, derivs), (seen, vec![deriv])]));
+                }
             }
         }
     }
@@ -875,6 +1448,94 @@ impl Readers {
             op.apply(self);
             return;
         }
+        if ops.is_empty() {
+            return;
+        }
+        if let ReaderOp::Insert(_, target_seen) = ops[0].1
+            && ops
+                .iter()
+                .all(|(_, op)| matches!(*op, ReaderOp::Insert(_, seen) if seen == target_seen))
+        {
+            match self {
+                Self::None => {
+                    *self = with_reader_scratch(|buf| {
+                        buf.extend(ops.iter().map(|(_, op)| match *op {
+                            ReaderOp::Insert(deriv, _) => deriv,
+                            _ => unreachable!(),
+                        }));
+                        buf.sort_unstable();
+                        buf.dedup();
+                        match buf.as_slice() {
+                            [] => Self::None,
+                            [reader] => Self::One(target_seen, *reader),
+                            sorted => Self::Group(CompactGroup::from_sorted(target_seen, sorted)),
+                        }
+                    });
+                    return;
+                }
+                Self::One(seen, existing) if *seen == target_seen => {
+                    let existing = *existing;
+                    *self = with_reader_scratch(|buf| {
+                        buf.push(existing);
+                        buf.extend(ops.iter().map(|(_, op)| match *op {
+                            ReaderOp::Insert(deriv, _) => deriv,
+                            _ => unreachable!(),
+                        }));
+                        buf.sort_unstable();
+                        buf.dedup();
+                        match buf.as_slice() {
+                            [reader] => Self::One(target_seen, *reader),
+                            sorted => Self::Group(CompactGroup::from_sorted(target_seen, sorted)),
+                        }
+                    });
+                    return;
+                }
+                Self::Group(group) if group.seen() == target_seen => {
+                    let last = group.last();
+                    let mut non_append = 0usize;
+                    for &(_, op) in ops {
+                        if let ReaderOp::Insert(deriv, _) = op
+                            && deriv <= last
+                        {
+                            non_append += 1;
+                        }
+                    }
+                    if non_append == 0 {
+                        with_reader_scratch(|buf| {
+                            buf.extend(ops.iter().map(|(_, op)| match *op {
+                                ReaderOp::Insert(deriv, _) => deriv,
+                                _ => unreachable!(),
+                            }));
+                            buf.sort_unstable();
+                            buf.dedup();
+                            for &deriv in buf.iter() {
+                                group.insert(deriv);
+                            }
+                        });
+                    } else if non_append <= 2 && ops.len() <= 8 {
+                        for &(_, op) in ops {
+                            if let ReaderOp::Insert(deriv, _) = op {
+                                group.insert(deriv);
+                            }
+                        }
+                    } else {
+                        *group = with_reader_scratch(|buf| {
+                            buf.reserve(group.len() + ops.len());
+                            buf.extend(group.iter());
+                            buf.extend(ops.iter().map(|(_, op)| match *op {
+                                ReaderOp::Insert(deriv, _) => deriv,
+                                _ => unreachable!(),
+                            }));
+                            buf.sort_unstable();
+                            buf.dedup();
+                            CompactGroup::from_sorted(target_seen, buf)
+                        });
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Groups in order with their sizes, and each touched reader's group
         // before the ops and after those applied so far: a group leaves the
         // order once emptied and joins at its end once its value is first
@@ -883,8 +1544,35 @@ impl Readers {
             .groups()
             .map(|(seen, derivs)| (seen, derivs.len()))
             .collect::<Vec<_>>();
-        let mut touched =
-            FxHashMap::<DerivIdx, (Option<Fingerprint>, Option<Fingerprint>)>::default();
+        let mut touched = FxHashMap::<DerivIdx, (Option<Fingerprint>, Option<Fingerprint>)>::with_capacity_and_hasher(
+            ops.len(),
+            Default::default(),
+        );
+        if let Self::Group(group) = self
+            && ops.len() > 2
+        {
+            let seen = group.seen();
+            with_reader_scratch(|buf| {
+                buf.extend(ops.iter().map(|(_, op)| match *op {
+                    ReaderOp::Seen(deriv, _)
+                    | ReaderOp::Insert(deriv, _)
+                    | ReaderOp::Remove(deriv) => deriv,
+                }));
+                buf.sort_unstable();
+                buf.dedup();
+                let mut iter = group.iter();
+                let mut cur = iter.next();
+                for &deriv in buf.iter() {
+                    while let Some(v) = cur
+                        && v < deriv
+                    {
+                        cur = iter.next();
+                    }
+                    let before = (cur == Some(deriv)).then_some(seen);
+                    touched.insert(deriv, (before, before));
+                }
+            });
+        }
         for (_, op) in ops {
             let (deriv, to) = match *op {
                 ReaderOp::Seen(deriv, seen) | ReaderOp::Insert(deriv, seen) => (deriv, Some(seen)),
@@ -927,6 +1615,21 @@ impl Readers {
         if leaving.is_empty() && joining.is_empty() {
             return;
         }
+        if let Self::Group(group) = self
+            && order.len() == 1
+            && order[0].0 == group.seen()
+            && order[0].1 >= 2
+            && leaving.len() + joining.len() <= 4
+        {
+            for &(_, deriv) in &leaving {
+                group.remove(deriv);
+            }
+            for &(_, deriv) in &joining {
+                group.insert(deriv);
+            }
+            debug_assert_eq!(group.len(), order[0].1);
+            return;
+        }
         leaving.sort_unstable();
         joining.sort_unstable();
         let mut groups = match std::mem::take(self) {
@@ -935,30 +1638,44 @@ impl Readers {
             Self::Group(group) => vec![(group.seen(), group.to_vec())],
             Self::Groups(groups) => *groups,
         };
-        let of = |moved: &[(Fingerprint, DerivIdx)], seen: Fingerprint| {
-            let start = moved.partition_point(|(group, _)| *group < seen);
-            let end = moved.partition_point(|(group, _)| *group <= seen);
-            moved[start..end]
-                .iter()
-                .map(|(_, deriv)| *deriv)
-                .collect::<Vec<_>>()
-        };
-        let regrouped = order
-            .into_iter()
-            .map(|(seen, len)| {
+        let mut regrouped = Vec::with_capacity(order.len());
+        with_reader_scratch(|scratch| {
+            for (seen, len) in order {
                 let mut derivs = groups
                     .iter()
                     .position(|(group, _)| *group == seen)
                     .map(|at| groups.swap_remove(at).1)
                     .unwrap_or_default();
-                remove_sorted(&mut derivs, &of(&leaving, seen));
-                insert_sorted(&mut derivs, &of(&joining, seen));
+                let start = leaving.partition_point(|(group, _)| *group < seen);
+                let end = leaving.partition_point(|(group, _)| *group <= seen);
+                if start < end {
+                    scratch.clear();
+                    scratch.extend(leaving[start..end].iter().map(|(_, deriv)| *deriv));
+                    remove_sorted(&mut derivs, scratch);
+                }
+                let start = joining.partition_point(|(group, _)| *group < seen);
+                let end = joining.partition_point(|(group, _)| *group <= seen);
+                if start < end {
+                    scratch.clear();
+                    scratch.extend(joining[start..end].iter().map(|(_, deriv)| *deriv));
+                    insert_sorted(&mut derivs, scratch);
+                }
                 debug_assert_eq!(derivs.len(), len);
-                (seen, derivs)
-            })
-            .collect::<Vec<_>>();
-        *self = Self::Groups(Box::new(regrouped));
-        self.collapse();
+                regrouped.push((seen, derivs));
+            }
+        });
+        *self = match regrouped.len() {
+            0 => Self::None,
+            1 => {
+                let (seen, derivs) = regrouped.pop().expect("single group");
+                match derivs.as_slice() {
+                    [] => Self::None,
+                    [reader] => Self::One(seen, *reader),
+                    sorted => Self::Group(CompactGroup::from_sorted(seen, sorted)),
+                }
+            }
+            _ => Self::Groups(Box::new(regrouped)),
+        };
     }
 
     /// The group `deriv` reads in, if it is a reader.
@@ -1152,10 +1869,15 @@ pub struct KeyTable {
     /// in its slot.
     key_slots: HashTable<FiledKey>,
     keys: Paged<KeySlot>,
-    /// Ephemeral log/write stamps for `keys`, freed once reanalysis settles.
-    stamps: Paged<SlotStamps>,
-    /// Ephemeral cached fingerprints for `keys`, freed once diagnostics go idle.
-    fp_cache: Paged<FpSlot>,
+    /// Per-slot first producer ([`NO_PRODUCER`]: none) in the low 29 bits
+    /// under [`MORE_PRODUCERS`], [`WINDOWED`] and [`HELD`].
+    marks: Paged<u32>,
+    /// Ephemeral log/write stamps for `keys`, allocated lazily per page and
+    /// freed once reanalysis settles.
+    stamps: SparsePaged<SlotStamps>,
+    /// Ephemeral cached fingerprints for `keys`, allocated lazily per 1024-slot
+    /// page and freed once diagnostics go idle.
+    fp_cache: AtomicSparsePaged<FpSlot>,
     fp_cache_enabled: bool,
     free_keys: Vec<KeyIdx>,
     retirement: Option<Arc<AtomicBool>>,
@@ -1165,7 +1887,7 @@ pub struct KeyTable {
     derived: FxHashMap<KeyIdx, DerivedKeys>,
     /// The producers of a key past the one its slot keeps: few keys have more
     /// than one.
-    more_producers: FxHashMap<KeyIdx, Vec<DerivIdx>>,
+    more_producers: FxHashMap<KeyIdx, SmallSlots>,
     /// The stamp of the latest write or release of a live slot.
     last_written: u64,
     /// The keys an evaluation took away to compute again, each with the stamp
@@ -1174,9 +1896,9 @@ pub struct KeyTable {
     /// The keys a cleared loop took away until it settles again, each with the
     /// stamp it was written at before; see [`Self::hold_window`].
     held: FxHashMap<KeyIdx, u64>,
-    /// The live slots of the keys naming each file's positions, built by the
-    /// first edit that renames keys and kept from then on.
-    positional: Option<FxHashMap<FileId, FxHashSet<KeyIdx>>>,
+    /// The live slots of the keys naming each file's positions, sorted per
+    /// file, built by the first edit that renames keys and kept from then on.
+    positional: Option<FxHashMap<FileId, Vec<KeyIdx>>>,
 }
 
 impl Default for KeyTable {
@@ -1184,8 +1906,9 @@ impl Default for KeyTable {
         Self {
             key_slots: HashTable::new(),
             keys: Paged::default(),
-            stamps: Paged::default(),
-            fp_cache: Paged::default(),
+            marks: Paged::default(),
+            stamps: SparsePaged::default(),
+            fp_cache: AtomicSparsePaged::default(),
             fp_cache_enabled: true,
             free_keys: Vec::new(),
             retirement: None,
@@ -1233,13 +1956,21 @@ pub(super) enum Freshness {
 }
 
 impl Freshness {
-    /// What two sets of reads say together.
     pub(super) fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Written, _) | (_, Self::Written) => Self::Written,
-            (Self::Recomputing, _) | (_, Self::Recomputing) => Self::Recomputing,
-            _ => Self::Unwritten,
+        Self::combine([self, other])
+    }
+
+    /// What a set of reads says together.
+    pub(super) fn combine(reads: impl IntoIterator<Item = Self>) -> Self {
+        let mut combined = Self::Unwritten;
+        for read in reads {
+            match read {
+                Self::Written => return Self::Written,
+                Self::Recomputing => combined = Self::Recomputing,
+                Self::Unwritten => {}
+            }
         }
+        combined
     }
 }
 
@@ -1247,7 +1978,7 @@ impl Freshness {
 /// readers were last checked ([`UNCHECKED`]: never).
 #[derive(Debug)]
 struct DerivedKeys {
-    slots: Vec<KeyIdx>,
+    slots: SmallSlots,
     checked_at: AtomicU64,
 }
 
@@ -1256,7 +1987,7 @@ const UNCHECKED: Fingerprint = Fingerprint::MAX;
 impl Default for DerivedKeys {
     fn default() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: SmallSlots::Empty,
             checked_at: AtomicU64::new(UNCHECKED),
         }
     }
@@ -1353,8 +2084,9 @@ impl KeyTable {
             .map(|filed| filed.slot)
     }
 
-    /// Unfiles the live `slot`, whose key is `key`.
-    fn unfile(&mut self, key: &FactKey, slot: KeyIdx) {
+    /// Unfiles the live `slot`, whose key is `key`, deferring positional list
+    /// pruning to [`Self::flush_removed_positional`].
+    fn unfile(&mut self, key: &FactKey, slot: KeyIdx, dirty_positional: &mut FxHashSet<FileId>) {
         let index_hash = FiledKey::index_hash(HashedKey::hash_fact(key) as u32);
         if let Ok(entry) = self
             .key_slots
@@ -1362,14 +2094,44 @@ impl KeyTable {
         {
             entry.remove();
         }
-        if let Some(positional) = &mut self.positional {
-            for file_id in positional_files(key) {
-                if let Some(slots) = positional.get_mut(&file_id) {
-                    slots.remove(&slot);
-                    if slots.is_empty() {
-                        positional.remove(&file_id);
-                    }
-                }
+        if self.positional.is_some() {
+            dirty_positional.extend(positional_files(key));
+        }
+    }
+
+    /// Prunes every retired slot from the positional lists of `dirty` in one
+    /// linear pass per file.
+    fn flush_removed_positional(&mut self, dirty: FxHashSet<FileId>) {
+        if dirty.is_empty() {
+            return;
+        }
+        let Some(positional) = &mut self.positional else {
+            return;
+        };
+        for file_id in dirty {
+            let Some(slots) = positional.get_mut(&file_id) else {
+                continue;
+            };
+            slots.retain(|&slot| self.keys[slot as usize].key.is_some());
+            if slots.is_empty() {
+                positional.remove(&file_id);
+            }
+        }
+    }
+
+    /// Re-sorts and deduplicates the positional lists appended to by
+    /// [`Self::intern_defer_positional`].
+    fn flush_added_positional(&mut self, dirty: FxHashSet<FileId>) {
+        if dirty.is_empty() {
+            return;
+        }
+        let Some(positional) = &mut self.positional else {
+            return;
+        };
+        for file_id in dirty {
+            if let Some(slots) = positional.get_mut(&file_id) {
+                slots.sort_unstable();
+                slots.dedup();
             }
         }
     }
@@ -1382,6 +2144,10 @@ impl KeyTable {
         let positional = self.positional.get_or_insert_with(|| {
             crate::profile::phase("reader graph: positional index", || build_positional(keys))
         });
+        if files.len() == 1 {
+            let file_id = files.iter().next().expect("single file");
+            return positional.get(file_id).cloned().unwrap_or_default();
+        }
         let mut slots = files
             .iter()
             .filter_map(|file_id| positional.get(file_id))
@@ -1393,45 +2159,108 @@ impl KeyTable {
         slots
     }
 
+    #[inline]
+    fn slot_producer(&self, slot: KeyIdx) -> DerivIdx {
+        self.marks[slot as usize] & NO_PRODUCER
+    }
+
+    #[inline]
+    fn set_slot_producer(&mut self, slot: KeyIdx, deriv: DerivIdx) {
+        let m = &mut self.marks[slot as usize];
+        *m = (*m & !NO_PRODUCER) | deriv;
+    }
+
+    #[inline]
+    fn slot_marked(&self, slot: KeyIdx, mark: u32) -> bool {
+        (self.marks[slot as usize] & mark) != 0
+    }
+
+    #[inline]
+    fn set_slot_mark(&mut self, slot: KeyIdx, mark: u32, on: bool) {
+        let m = &mut self.marks[slot as usize];
+        if on {
+            *m |= mark;
+        } else {
+            *m &= !mark;
+        }
+    }
+
     /// Interns `key`. A new slot counts as written at stamp `now`: older
     /// memos cannot have read the key it now names.
     fn intern(&mut self, key: HashedKey, now: u64) -> KeyIdx {
-        self.intern_created(key, now).0
+        self.intern_created_inner(key, now, None).0
+    }
+
+    /// Interns `key`, appending any positional entries unsorted and recording
+    /// their files in `dirty_positional` for [`Self::flush_added_positional`].
+    fn intern_defer_positional(
+        &mut self,
+        key: HashedKey,
+        now: u64,
+        dirty_positional: &mut FxHashSet<FileId>,
+    ) -> KeyIdx {
+        self.intern_created_inner(key, now, Some(dirty_positional))
+            .0
     }
 
     /// [`Self::intern`], and for a slot it created, the slot of the key's
     /// base.
     fn intern_created(&mut self, key: HashedKey, now: u64) -> (KeyIdx, Option<Option<KeyIdx>>) {
+        self.intern_created_inner(key, now, None)
+    }
+
+    fn intern_created_inner(
+        &mut self,
+        key: HashedKey,
+        now: u64,
+        mut dirty_positional: Option<&mut FxHashSet<FileId>>,
+    ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
         if let Some(slot) = self.find(&key) {
             return (slot, None);
         }
         let slot = match self.free_keys.pop() {
-            Some(slot) => slot,
-            None => KeyIdx::try_from(self.keys.push(KeySlot::default()))
-                .expect("fewer than 2^32 fact keys"),
+            Some(slot) => {
+                self.marks[slot as usize] = NO_PRODUCER;
+                slot
+            }
+            None => {
+                let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
+                    .expect("fewer than 2^32 fact keys");
+                self.marks.push(NO_PRODUCER);
+                idx
+            }
         };
         let base = key.base();
         let half = FiledKey::half(&key);
         let entry = &mut self.keys[slot as usize];
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
-                positional.entry(file_id).or_default().insert(slot);
+                let slots = positional.entry(file_id).or_default();
+                if let Some(dirty) = dirty_positional.as_deref_mut() {
+                    slots.push(slot);
+                    dirty.insert(file_id);
+                } else if slots.last().copied() < Some(slot) {
+                    slots.push(slot);
+                } else if let Err(at) = slots.binary_search(&slot) {
+                    slots.insert(at, slot);
+                }
             }
         }
         entry.key = Some(key.key);
-        if !self.stamps.is_empty() || now != 0 {
-            self.stamps
-                .resize_with(self.keys.len(), SlotStamps::default);
-            let stamps = &mut self.stamps[slot as usize];
+        if now != 0 {
+            let stamps = self.stamps.slot_mut(slot as usize);
             stamps.stamp = 0;
             stamps.written = now;
+        } else if let Some(stamps) = self.stamps.get_mut(slot as usize) {
+            stamps.stamp = 0;
+            stamps.written = 0;
         }
         if self.fp_cache_enabled {
-            self.fp_cache.resize_with(self.keys.len(), FpSlot::default);
-            self.fp_cache[slot as usize]
-                .generation
-                .store(NO_GENERATION, Ordering::Relaxed);
+            self.fp_cache.ensure_len(self.keys.len());
+            if let Some(fp) = self.fp_cache.get_existing(slot as usize) {
+                fp.generation.store(NO_GENERATION, Ordering::Relaxed);
+            }
         }
         self.key_slots.insert_unique(
             FiledKey::index_hash(half),
@@ -1439,7 +2268,9 @@ impl KeyTable {
             |filed| FiledKey::index_hash(filed.hash),
         );
         let base = base.map(|base| {
-            let base = self.intern(HashedKey::new(base), now);
+            let base = self
+                .intern_created_inner(HashedKey::new(base), now, dirty_positional)
+                .0;
             self.derived.entry(base).or_default().slots.push(slot);
             base
         });
@@ -1486,14 +2317,13 @@ impl KeyTable {
             let windowed = self.windowed(base_slot);
             let held = self.held(base_slot);
             let written = self.written_of(slot);
-            let entry = &mut self.keys[slot as usize];
             if windowed {
                 self.windows.entry(slot).or_insert(written);
-                entry.set_mark(WINDOWED, true);
+                self.set_slot_mark(slot, WINDOWED, true);
             }
             if held {
                 self.held.entry(slot).or_insert(written);
-                entry.set_mark(HELD, true);
+                self.set_slot_mark(slot, HELD, true);
             }
             let Some(base) = self.key(base_slot).base() else {
                 return slot;
@@ -1515,19 +2345,9 @@ impl KeyTable {
     }
 
     #[inline]
-    fn ensure_stamps(&mut self) {
-        if self.stamps.len() < self.keys.len() {
-            self.stamps
-                .resize_with(self.keys.len(), SlotStamps::default);
-        }
-    }
-
-    #[inline]
     fn ensure_fp_cache(&mut self) {
         self.fp_cache_enabled = true;
-        if self.fp_cache.len() < self.keys.len() {
-            self.fp_cache.resize_with(self.keys.len(), FpSlot::default);
-        }
+        self.fp_cache.ensure_len(self.keys.len());
     }
 
     /// Marks `key` written at stamp `now`, if anything ever read it, and every
@@ -1535,10 +2355,14 @@ impl KeyTable {
     pub(super) fn mark_written(&mut self, key: &HashedKey, now: u64) {
         if let Some(slot) = self.find(key) {
             self.last_written = self.last_written.max(now);
-            self.ensure_stamps();
-            self.stamps[slot as usize].written = now;
-            for derived in self.derived.get(&slot).into_iter().flat_map(|d| &d.slots) {
-                self.stamps[*derived as usize].written = now;
+            self.stamps.slot_mut(slot as usize).written = now;
+            for derived in self
+                .derived
+                .get(&slot)
+                .into_iter()
+                .flat_map(|d| d.slots.as_slice())
+            {
+                self.stamps.slot_mut(*derived as usize).written = now;
             }
         }
     }
@@ -1551,15 +2375,19 @@ impl KeyTable {
         };
         let logged = self.stamp_of(slot) >= since;
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
-        self.stamps[slot as usize].written = now;
-        for derived in self.derived.get(&slot).into_iter().flat_map(|d| &d.slots) {
-            self.stamps[*derived as usize].written = now;
+        self.stamps.slot_mut(slot as usize).written = now;
+        for derived in self
+            .derived
+            .get(&slot)
+            .into_iter()
+            .flat_map(|d| d.slots.as_slice())
+        {
+            self.stamps.slot_mut(*derived as usize).written = now;
         }
         logged
     }
 
-    /// Marks each of `slots` written at stamp `now`, a chunk of slots at a
+    /// Marks each of `slots` written at stamp `now`, a page of slots at a
     /// time on worker threads.
     fn mark_slots_written(&mut self, slots: &mut [KeyIdx], now: u64) {
         use rayon::prelude::*;
@@ -1567,19 +2395,9 @@ impl KeyTable {
             return;
         }
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
         slots.par_sort_unstable();
-        let slots: &[KeyIdx] = slots;
-        par_reached_chunks_in(
-            &mut self.stamps,
-            slots,
-            |slot| *slot,
-            |first, chunk, range| {
-                for slot in &slots[range] {
-                    chunk[*slot as usize - first].written = now;
-                }
-            },
-        );
+        self.stamps
+            .par_update_sorted(slots, |slot| *slot as usize, |s| s.written = now);
     }
 
     /// Marks `key`, and every key read out of it, written at stamp `now` by an
@@ -1591,13 +2409,16 @@ impl KeyTable {
             return;
         };
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
-        let derived = self.derived.get(&slot).into_iter().flat_map(|d| &d.slots);
+        let derived = self
+            .derived
+            .get(&slot)
+            .into_iter()
+            .flat_map(|d| d.slots.as_slice());
         for slot in std::iter::once(&slot).chain(derived) {
-            let stamps = &mut self.stamps[*slot as usize];
+            let stamps = self.stamps.slot_mut(*slot as usize);
             self.windows.entry(*slot).or_insert(stamps.written);
             stamps.written = now;
-            self.keys[*slot as usize].set_mark(WINDOWED, true);
+            self.marks[*slot as usize] |= WINDOWED;
         }
     }
 
@@ -1605,23 +2426,23 @@ impl KeyTable {
     /// of it, is written as it was before its window opened.
     pub(super) fn close_windows(&mut self, unchanged: impl Fn(&HashedKey) -> bool) {
         let windows = std::mem::take(&mut self.windows);
-        if !windows.is_empty() {
-            self.ensure_stamps();
-        }
         for (slot, before) in &windows {
-            let entry = &mut self.keys[*slot as usize];
-            entry.set_mark(WINDOWED, false);
-            let Some(key) = entry.key.as_ref() else {
+            self.marks[*slot as usize] &= !WINDOWED;
+            let Some(key) = self.keys[*slot as usize].key.as_ref() else {
                 continue;
             };
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
-            self.stamps[*slot as usize].written = *before;
-            let derived = self.derived.get(slot).into_iter().flat_map(|d| &d.slots);
+            self.stamps.slot_mut(*slot as usize).written = *before;
+            let derived = self
+                .derived
+                .get(slot)
+                .into_iter()
+                .flat_map(|d| d.slots.as_slice());
             for derived in derived {
                 if let Some(before) = windows.get(derived) {
-                    self.stamps[*derived as usize].written = *before;
+                    self.stamps.slot_mut(*derived as usize).written = *before;
                 }
             }
         }
@@ -1635,13 +2456,16 @@ impl KeyTable {
             return;
         };
         self.last_written = self.last_written.max(now);
-        self.ensure_stamps();
-        let derived = self.derived.get(&slot).into_iter().flat_map(|d| &d.slots);
+        let derived = self
+            .derived
+            .get(&slot)
+            .into_iter()
+            .flat_map(|d| d.slots.as_slice());
         for slot in std::iter::once(&slot).chain(derived) {
-            let stamps = &mut self.stamps[*slot as usize];
+            let stamps = self.stamps.slot_mut(*slot as usize);
             self.held.entry(*slot).or_insert(stamps.written);
             stamps.written = now;
-            self.keys[*slot as usize].set_mark(HELD, true);
+            self.marks[*slot as usize] |= HELD;
         }
     }
 
@@ -1649,23 +2473,23 @@ impl KeyTable {
     /// out of it, is written as it was before its window opened.
     pub(super) fn release_held(&mut self, unchanged: impl Fn(&HashedKey) -> bool) {
         let held = std::mem::take(&mut self.held);
-        if !held.is_empty() {
-            self.ensure_stamps();
-        }
         for (slot, before) in &held {
-            let entry = &mut self.keys[*slot as usize];
-            entry.set_mark(HELD, false);
-            let Some(key) = entry.key.as_ref() else {
+            self.marks[*slot as usize] &= !HELD;
+            let Some(key) = self.keys[*slot as usize].key.as_ref() else {
                 continue;
             };
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
-            self.stamps[*slot as usize].written = *before;
-            let derived = self.derived.get(slot).into_iter().flat_map(|d| &d.slots);
+            self.stamps.slot_mut(*slot as usize).written = *before;
+            let derived = self
+                .derived
+                .get(slot)
+                .into_iter()
+                .flat_map(|d| d.slots.as_slice());
             for derived in derived {
                 if let Some(before) = held.get(derived) {
-                    self.stamps[*derived as usize].written = *before;
+                    self.stamps.slot_mut(*derived as usize).written = *before;
                 }
             }
         }
@@ -1682,7 +2506,7 @@ impl KeyTable {
     fn unreferenced_after(&self, slot: KeyIdx, freed_from: &FxHashMap<KeyIdx, usize>) -> bool {
         let entry = &self.keys[slot as usize];
         entry.readers.is_empty()
-            && entry.producer() == NO_PRODUCER
+            && self.slot_producer(slot) == NO_PRODUCER
             && self
                 .derived
                 .get(&slot)
@@ -1698,7 +2522,7 @@ impl KeyTable {
             };
             derived
                 .slots
-                .retain(|slot| self.keys[*slot as usize].key.is_some());
+                .retain(|slot| self.keys[slot as usize].key.is_some());
             if derived.slots.is_empty() {
                 self.derived.remove(&base);
             }
@@ -1706,72 +2530,76 @@ impl KeyTable {
     }
 
     fn add_producer(&mut self, slot: KeyIdx, deriv: DerivIdx) {
-        let entry = &mut self.keys[slot as usize];
-        if entry.producer() == NO_PRODUCER {
-            entry.set_producer(deriv);
+        if self.slot_producer(slot) == NO_PRODUCER {
+            self.set_slot_producer(slot, deriv);
         } else {
-            entry.set_mark(MORE_PRODUCERS, true);
+            self.set_slot_mark(slot, MORE_PRODUCERS, true);
             self.more_producers.entry(slot).or_default().push(deriv);
         }
     }
 
     fn remove_producer(&mut self, slot: KeyIdx, deriv: DerivIdx) {
-        let entry = &mut self.keys[slot as usize];
-        if !entry.marked(MORE_PRODUCERS) {
-            if entry.producer() == deriv {
-                entry.set_producer(NO_PRODUCER);
+        if !self.slot_marked(slot, MORE_PRODUCERS) {
+            if self.slot_producer(slot) == deriv {
+                self.set_slot_producer(slot, NO_PRODUCER);
             }
             return;
         }
+        let is_primary = self.slot_producer(slot) == deriv;
         let more = self
             .more_producers
             .get_mut(&slot)
             .expect("a slot marked with more producers has them");
-        if entry.producer() == deriv {
-            entry.set_producer(more.pop().expect("more producers are never empty"));
-        } else if let Some(at) = more.iter().position(|producer| *producer == deriv) {
-            more.swap_remove(at);
+        let replacement = if is_primary {
+            Some(more.pop().expect("more producers are never empty"))
+        } else {
+            more.remove_value(deriv);
+            None
+        };
+        let empty = more.is_empty();
+        if let Some(replacement) = replacement {
+            self.set_slot_producer(slot, replacement);
         }
-        if more.is_empty() {
-            entry.set_mark(MORE_PRODUCERS, false);
+        if empty {
+            self.set_slot_mark(slot, MORE_PRODUCERS, false);
             self.more_producers.remove(&slot);
         }
     }
 
     fn producers(&self, slot: KeyIdx) -> impl Iterator<Item = DerivIdx> + '_ {
-        let entry = &self.keys[slot as usize];
-        let more = entry
-            .marked(MORE_PRODUCERS)
+        let producer = self.slot_producer(slot);
+        let more = self
+            .slot_marked(slot, MORE_PRODUCERS)
             .then(|| self.more_producers.get(&slot))
-            .flatten();
-        (entry.producer() != NO_PRODUCER)
-            .then_some(entry.producer())
+            .flatten()
+            .map_or(&[][..], SmallSlots::as_slice);
+        (producer != NO_PRODUCER)
+            .then_some(producer)
             .into_iter()
-            .chain(more.into_iter().flatten().copied())
+            .chain(more.iter().copied())
     }
 
     /// The slots of the keys read out of `slot`'s key.
     pub(super) fn derived_slots(&self, slot: KeyIdx) -> &[KeyIdx] {
         self.derived
             .get(&slot)
-            .map_or(&[], |derived| &derived.slots)
+            .map_or(&[], |derived| derived.slots.as_slice())
     }
 
     /// Whether `slot`'s value is being computed again.
     pub(super) fn windowed(&self, slot: KeyIdx) -> bool {
-        self.keys[slot as usize].marked(WINDOWED)
+        self.slot_marked(slot, WINDOWED)
     }
 
     pub(super) fn held(&self, slot: KeyIdx) -> bool {
-        self.keys[slot as usize].marked(HELD)
+        self.slot_marked(slot, HELD)
     }
 
     /// Whether a read of `slot` sees a value only the evaluation reading it
     /// can rely on: one being computed again, or one a cleared loop holds
     /// until it settles.
     pub(super) fn taints(&self, slot: KeyIdx) -> bool {
-        let entry = &self.keys[slot as usize];
-        entry.marked(WINDOWED | HELD)
+        self.slot_marked(slot, WINDOWED | HELD)
     }
 
     /// Whether a slot was written or released after stamp `stamp`.
@@ -1809,8 +2637,11 @@ impl KeyTable {
 
     /// Puts back the log stamp a nested evaluation overwrote.
     pub(super) fn restore_log_stamp(&mut self, slot: KeyIdx, stamp: u64) {
-        self.ensure_stamps();
-        self.stamps[slot as usize].stamp = stamp;
+        if stamp != 0 {
+            self.stamps.slot_mut(slot as usize).stamp = stamp;
+        } else if let Some(stamps) = self.stamps.get_mut(slot as usize) {
+            stamps.stamp = 0;
+        }
     }
 
     /// Whether a read of `slot` goes into a log whose innermost open frame
@@ -1825,8 +2656,7 @@ impl KeyTable {
         evaluation: u64,
     ) -> (Option<bool>, bool) {
         let is_query = self.keys[slot as usize].is_query();
-        self.ensure_stamps();
-        let stamps = &mut self.stamps[slot as usize];
+        let stamps = self.stamps.slot_mut(slot as usize);
         if stamps.stamp >= frame {
             return (None, is_query);
         }
@@ -1859,7 +2689,7 @@ pub struct ReaderGraph {
     deriv_slots: HashTable<DerivIdx>,
     derivations: Paged<DerivSlot>,
     free_derivations: Vec<DerivIdx>,
-    by_file: FxHashMap<FileId, FxHashSet<DerivIdx>>,
+    by_file: FxHashMap<FileId, Vec<DerivIdx>>,
     /// Derivations that produce keys owned by another file, by that file,
     /// with how many such keys each produces. Removing the file's facts
     /// removes their outputs too, so they must run again when it is
@@ -1902,8 +2732,9 @@ impl ReaderGraph {
     /// stamp arrays after a bulk build settles.
     pub fn shrink_reader_sets(&mut self) {
         use rayon::prelude::*;
-        if self.table.windows.is_empty() && self.table.held.is_empty() {
-            self.table.stamps.clear_and_free();
+        self.clear_stamps_if_settled();
+        for derivs in self.by_file.values_mut() {
+            derivs.shrink_to_fit();
         }
         if self.table.keys.len() < 10_000 {
             return;
@@ -1913,6 +2744,13 @@ impl ReaderGraph {
                 slot.readers.shrink_to_fit();
             }
         });
+    }
+
+    /// Frees ephemeral per-reanalysis stamp arrays when no windows are open.
+    pub fn clear_stamps_if_settled(&mut self) {
+        if self.table.windows.is_empty() && self.table.held.is_empty() {
+            self.table.stamps.clear_and_free();
+        }
     }
 
     /// Frees the ephemeral fingerprint cache (and stamps if no windows are open)
@@ -1957,11 +2795,11 @@ impl ReaderGraph {
             });
         let producer_bytes = hash_table_bytes(
             table.more_producers.capacity(),
-            size_of::<(KeyIdx, Vec<DerivIdx>)>(),
+            size_of::<(KeyIdx, SmallSlots)>(),
         ) + table
             .more_producers
             .values()
-            .map(|more| more.capacity() * size_of::<DerivIdx>())
+            .map(SmallSlots::heap_bytes)
             .sum::<usize>();
         let (reads, outputs, records) = self
             .derivations
@@ -1976,8 +2814,9 @@ impl ReaderGraph {
             });
         let key_map = hash_table_bytes(table.key_slots.capacity(), size_of::<FiledKey>());
         let key_slots = table.keys.capacity() * size_of::<KeySlot>()
-            + table.stamps.capacity() * size_of::<SlotStamps>()
-            + table.fp_cache.capacity() * size_of::<FpSlot>();
+            + table.marks.capacity() * size_of::<u32>()
+            + table.stamps.heap_bytes()
+            + table.fp_cache.heap_bytes();
         let derivation_maps = hash_table_bytes(self.deriv_slots.capacity(), size_of::<DerivIdx>())
             + self.derivations.capacity() * size_of::<DerivSlot>();
         let total = key_map
@@ -2035,8 +2874,9 @@ impl ReaderGraph {
         self.table = table;
     }
 
-    /// Marks `keys` written now: memos that read them no longer hold, and a
-    /// window opened on one later restores to this stamp, not an older one.
+    /// Marks `keys` written now and forgets their cached fingerprints.
+    /// Memos that read them no longer hold, and a window opened on one
+    /// later restores to this stamp.
     pub(crate) fn mark_written<'a>(
         &mut self,
         keys: impl rayon::iter::IntoParallelIterator<Item = &'a HashedKey>,
@@ -2050,6 +2890,7 @@ impl ReaderGraph {
             .flat_map_iter(|slot| {
                 std::iter::once(slot).chain(table.derived_slots(slot).iter().copied())
             })
+            .inspect(|&slot| self.forget_slot_fingerprint(slot))
             .collect::<Vec<_>>();
         self.table.mark_slots_written(&mut slots, now);
     }
@@ -2089,7 +2930,7 @@ impl ReaderGraph {
         slot: KeyIdx,
         fingerprint: impl FnOnce(&FactKey) -> Fingerprint,
     ) -> Fingerprint {
-        let Some(fp) = self.table.fp_cache.get(slot as usize) else {
+        let Some(fp) = self.table.fp_cache.get_or_init(slot as usize) else {
             return fingerprint(self.key(slot));
         };
         if fp.generation.load(Ordering::Acquire) == self.generation {
@@ -2108,17 +2949,16 @@ impl ReaderGraph {
             return;
         }
         if let Some(slot) = self.table.find(key) {
-            for slot in std::iter::once(&slot).chain(
-                self.table
-                    .derived
-                    .get(&slot)
-                    .into_iter()
-                    .flat_map(|derived| &derived.slots),
-            ) {
-                if let Some(fp) = self.table.fp_cache.get(*slot as usize) {
-                    fp.generation.store(NO_GENERATION, Ordering::Relaxed);
-                }
+            for slot in std::iter::once(slot).chain(self.table.derived_slots(slot).iter().copied())
+            {
+                self.forget_slot_fingerprint(slot);
             }
+        }
+    }
+
+    fn forget_slot_fingerprint(&self, slot: KeyIdx) {
+        if let Some(fp) = self.table.fp_cache.get_existing(slot as usize) {
+            fp.generation.store(NO_GENERATION, Ordering::Relaxed);
         }
     }
 
@@ -2128,7 +2968,7 @@ impl ReaderGraph {
             .find(key)
             .and_then(|slot| self.table.derived.get(&slot))
             .into_iter()
-            .flat_map(|derived| &derived.slots)
+            .flat_map(|derived| derived.slots.as_slice())
             .map(|slot| HashedKey::new(self.key(*slot).clone()))
             .collect()
     }
@@ -2156,6 +2996,7 @@ impl ReaderGraph {
         }
         derived
             .slots
+            .as_slice()
             .iter()
             .map(|slot| HashedKey::new(self.key(*slot).clone()))
             .collect()
@@ -2199,14 +3040,14 @@ impl ReaderGraph {
 
     /// Every key whose fingerprint is cached, with it.
     pub fn cached_fingerprints(&self) -> impl Iterator<Item = (&FactKey, Fingerprint)> {
-        self.table
-            .keys
-            .iter()
-            .zip(self.table.fp_cache.iter())
-            .filter_map(|(slot, fp)| {
-                (fp.generation.load(Ordering::Acquire) == self.generation)
-                    .then(|| Some((slot.key.as_ref()?, fp.current.load(Ordering::Relaxed))))?
-            })
+        self.table.fp_cache.iter_existing().filter_map(|(idx, fp)| {
+            (fp.generation.load(Ordering::Acquire) == self.generation).then(|| {
+                Some((
+                    self.table.keys.get(idx)?.key.as_ref()?,
+                    fp.current.load(Ordering::Relaxed),
+                ))
+            })?
+        })
     }
 
     /// Replaces `id`'s record with the reads and outputs of its latest
@@ -2367,7 +3208,7 @@ impl ReaderGraph {
             self.derivations[deriv as usize].record.as_ref(),
             Some(&self.table),
         );
-        let (dropped, ops) = self.finish_kept(diffed, released);
+        let (dropped, ops) = self.finish_kept(diffed, released, None);
         for (slot, op) in ops {
             op.apply(&mut self.table.keys[slot as usize].readers);
         }
@@ -2390,6 +3231,7 @@ impl ReaderGraph {
         let distinct = records.iter().all(|record| ids.insert(record.id));
         drop(ids);
         let mut ops = Vec::with_capacity(records.len());
+        let mut unsorted_files = FxHashSet::default();
         if distinct {
             let known = crate::profile::phase("records: kept known", || {
                 records
@@ -2420,7 +3262,10 @@ impl ReaderGraph {
             });
             crate::profile::phase("records: kept finish", || {
                 for diffed in diffed {
-                    ops.push(self.finish_kept(diffed, released).1);
+                    ops.push(
+                        self.finish_kept(diffed, released, Some(&mut unsorted_files))
+                            .1,
+                    );
                 }
             });
         } else {
@@ -2431,8 +3276,17 @@ impl ReaderGraph {
                 let deriv = self.intern_derivation(record.id);
                 let prepared = self.prepare_kept(record, deriv, now);
                 let diffed = prepared.diff(self.derivations[deriv as usize].record.as_ref(), None);
-                ops.push(self.finish_kept(diffed, released).1);
+                ops.push(
+                    self.finish_kept(diffed, released, Some(&mut unsorted_files))
+                        .1,
+                );
             }
+        }
+        for file in unsorted_files {
+            self.by_file
+                .get_mut(&file)
+                .expect("a filed record")
+                .sort_unstable();
         }
         crate::profile::phase("records: apply reader ops", || {
             self.table.apply_reader_ops(ops)
@@ -2469,6 +3323,7 @@ impl ReaderGraph {
         &mut self,
         diffed: DiffedRecord,
         released: &mut Vec<KeyIdx>,
+        unsorted_files: Option<&mut FxHashSet<FileId>>,
     ) -> (Vec<HashedKey>, Vec<(KeyIdx, ReaderOp)>) {
         let DiffedRecord {
             id,
@@ -2502,7 +3357,15 @@ impl ReaderGraph {
                 .replace(record)
                 .is_none()
         {
-            self.by_file.entry(id.file_id).or_default().insert(deriv);
+            let derivs = self.by_file.entry(id.file_id).or_default();
+            if derivs.last().copied() < Some(deriv) {
+                derivs.push(deriv);
+            } else if let Some(unsorted_files) = unsorted_files {
+                derivs.push(deriv);
+                unsorted_files.insert(id.file_id);
+            } else if let Err(at) = derivs.binary_search(&deriv) {
+                derivs.insert(at, deriv);
+            }
         }
         (dropped, ops)
     }
@@ -2543,13 +3406,25 @@ impl ReaderGraph {
             .map(|(slot, deriv)| (slot, ReaderOp::Remove(deriv)))
             .collect();
         self.table.apply_reader_ops(vec![ops]);
+        let mut freed_from = FxHashMap::default();
+        let mut dirty_positional = FxHashSet::default();
         let mut removed: Vec<_> = derivs
             .into_iter()
             .map(|deriv| {
                 let id = self.derivations[deriv as usize].id;
-                (id, self.detach(deriv, &mut still_read))
+                (
+                    id,
+                    self.detach(
+                        deriv,
+                        &mut still_read,
+                        &mut freed_from,
+                        &mut dirty_positional,
+                    ),
+                )
             })
             .collect();
+        self.table.drop_freed_derived(freed_from.into_keys());
+        self.table.flush_removed_positional(dirty_positional);
         removed.sort_by_key(|entry| entry.0);
         removed
     }
@@ -2735,14 +3610,15 @@ impl ReaderGraph {
         });
         let mapped = crate::profile::phase("rename reads: map keys", || {
             let keys = &self.table.keys;
+            let marks = &self.table.marks;
             positional
                 .par_iter()
                 .filter_map(|slot| {
                     let entry = &keys[*slot as usize];
-                    let key = entry
-                        .key
-                        .as_ref()
-                        .filter(|_| !entry.readers.is_empty() || entry.producer() != NO_PRODUCER)?;
+                    let key = entry.key.as_ref().filter(|_| {
+                        !entry.readers.is_empty()
+                            || (marks[*slot as usize] & NO_PRODUCER) != NO_PRODUCER
+                    })?;
                     match edits.map_key(key) {
                         Some(moved) if moved == *key => None,
                         moved => Some((*slot, moved.map(HashedKey::new))),
@@ -2795,10 +3671,16 @@ impl ReaderGraph {
             .collect::<Vec<_>>();
         let now = super::new_stamp();
         let targets = crate::profile::phase("rename reads: intern moved keys", || {
-            new_keys
+            let mut dirty_positional = FxHashSet::default();
+            let targets = new_keys
                 .into_iter()
-                .map(|key| self.intern_key(key, now))
-                .collect::<Vec<_>>()
+                .map(|key| {
+                    self.table
+                        .intern_defer_positional(key, now, &mut dirty_positional)
+                })
+                .collect::<Vec<_>>();
+            self.table.flush_added_positional(dirty_positional);
+            targets
         });
         let (edges, rewritten) = crate::profile::phase("rename reads: rewrite records", || {
             let mut moves = sources
@@ -2919,6 +3801,124 @@ impl ReaderGraph {
             .map(|slot| slot.id)
     }
 
+    /// `ids` and every derivation that shares a primary output key with one of
+    /// them, transitively, in canonical order, walking slots directly without
+    /// cloning or hashing fact keys.
+    pub fn co_producers_of(
+        &self,
+        ids: impl IntoIterator<Item = DerivationId>,
+    ) -> Vec<DerivationId> {
+        let mut group = std::collections::BTreeSet::new();
+        let mut seen = FxHashSet::<DerivIdx>::default();
+        let mut pending = Vec::new();
+        for id in ids {
+            group.insert(id);
+            if let Some(slot) = self.deriv_slot(&id)
+                && seen.insert(slot)
+            {
+                pending.push(slot);
+            }
+        }
+        while let Some(deriv) = pending.pop() {
+            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                continue;
+            };
+            for key_slot in record.outputs() {
+                if !self.key(key_slot).is_primary() {
+                    continue;
+                }
+                for producer in self.table.producers(key_slot) {
+                    let prod_id = self.derivations[producer as usize].id;
+                    if prod_id.kind != DerivationKind::Source && seen.insert(producer) {
+                        group.insert(prod_id);
+                        pending.push(producer);
+                    }
+                }
+            }
+        }
+        group.into_iter().collect()
+    }
+
+    /// Keeps only the loops in `loops` none of whose members is downstream of
+    /// any output of `upstream` through derivations accepted by `follows`.
+    pub fn filter_loops_not_downstream_of_derivs(
+        &self,
+        upstream: impl IntoIterator<Item = DerivationId>,
+        loops: Vec<Vec<DerivationId>>,
+        follows: impl Fn(DerivationKind) -> bool,
+    ) -> Vec<Vec<DerivationId>> {
+        let mut loops_of = FxHashMap::<DerivIdx, SmallSlots>::default();
+        let mut pending_loops = Vec::with_capacity(loops.len());
+        let mut remaining = 0usize;
+        for lp in &loops {
+            let idx = u32::try_from(pending_loops.len()).expect("fewer than 2^32 loops");
+            let mut has_slot = false;
+            for slot in lp.iter().filter_map(|member| self.deriv_slot(member)) {
+                loops_of.entry(slot).or_default().push(idx);
+                has_slot = true;
+            }
+            pending_loops.push(has_slot);
+            remaining += usize::from(has_slot);
+        }
+        if remaining == 0 {
+            return loops;
+        }
+        let mut marked = vec![false; self.derivations.len()];
+        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
+        let mut pending = Vec::new();
+        let mut on_mark = |deriv: DerivIdx| -> ControlFlow<()> {
+            if let Some(loop_idxs) = loops_of.get(&deriv) {
+                for &idx in loop_idxs.as_slice() {
+                    remaining -= usize::from(std::mem::take(&mut pending_loops[idx as usize]));
+                }
+            }
+            if remaining == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        'walk: {
+            for id in upstream {
+                let Some(deriv) = self.deriv_slot(&id) else {
+                    continue;
+                };
+                let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                    continue;
+                };
+                for output in record.outputs() {
+                    if self
+                        .mark_readers(
+                            output,
+                            &mut seen_slots,
+                            &mut marked,
+                            &mut pending,
+                            &follows,
+                            &mut on_mark,
+                        )
+                        .is_break()
+                    {
+                        break 'walk;
+                    }
+                }
+            }
+            let _ = self.mark_downstream(
+                &mut seen_slots,
+                &mut marked,
+                pending,
+                &follows,
+                &mut on_mark,
+            );
+        }
+        loops
+            .into_iter()
+            .filter(|lp| {
+                !lp.iter()
+                    .any(|member| self.deriv_slot(member).is_some_and(|d| marked[d as usize]))
+            })
+            .collect()
+    }
+
     /// The derivations of the kinds `follows` accepts that read one of `keys`,
     /// or read, through what such derivations write, what one of them writes.
     pub fn readers_downstream<'a>(
@@ -2927,63 +3927,98 @@ impl ReaderGraph {
         follows: impl Fn(DerivationKind) -> bool,
     ) -> FxHashSet<DerivationId> {
         let mut marked = vec![false; self.derivations.len()];
+        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut pending = Vec::new();
-        for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
-            self.mark_readers(slot, &mut marked, &mut pending, &follows);
+        let mut visited = Vec::new();
+        {
+            let mut on_mark = |deriv: DerivIdx| -> ControlFlow<()> {
+                visited.push(deriv);
+                ControlFlow::Continue(())
+            };
+            for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
+                let _ = self.mark_readers(
+                    slot,
+                    &mut seen_slots,
+                    &mut marked,
+                    &mut pending,
+                    &follows,
+                    &mut on_mark,
+                );
+            }
+            let _ = self.mark_downstream(
+                &mut seen_slots,
+                &mut marked,
+                pending,
+                &follows,
+                &mut on_mark,
+            );
         }
-        self.mark_downstream(&mut marked, pending, &follows);
-        marked
-            .iter()
-            .enumerate()
-            .filter(|(_, marked)| **marked)
-            .map(|(deriv, _)| self.derivations[deriv].id)
-            .collect()
+        let mut out = FxHashSet::with_capacity_and_hasher(visited.len(), Default::default());
+        for deriv in visited {
+            out.insert(self.derivations[deriv as usize].id);
+        }
+        out
     }
 
     /// Marks, from the marked derivations in `pending`, every derivation of
-    /// the kinds `follows` accepts that reads what a marked one writes.
+    /// the kinds `follows` accepts that reads what a marked one writes, calling
+    /// `on_mark` on each as it is marked; stops as soon as `on_mark` breaks.
     fn mark_downstream(
         &self,
+        seen_slots: &mut [u64],
         marked: &mut [bool],
         mut pending: Vec<DerivIdx>,
         follows: &impl Fn(DerivationKind) -> bool,
-    ) {
+        on_mark: &mut impl FnMut(DerivIdx) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         while let Some(deriv) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
-                self.mark_readers(output, marked, &mut pending, follows);
+                self.mark_readers(output, seen_slots, marked, &mut pending, follows, on_mark)?;
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// Marks the unmarked readers of `slot`, and of the keys read out of it,
-    /// of the kinds `follows` accepts, and adds them to `pending`.
+    /// of the kinds `follows` accepts, adds them to `pending`, and calls
+    /// `on_mark` on each as it is marked; stops as soon as `on_mark` breaks.
     fn mark_readers(
         &self,
         slot: KeyIdx,
+        seen_slots: &mut [u64],
         marked: &mut [bool],
         pending: &mut Vec<DerivIdx>,
         follows: &impl Fn(DerivationKind) -> bool,
-    ) {
+        on_mark: &mut impl FnMut(DerivIdx) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let derived = self
             .table
             .derived
             .get(&slot)
             .map_or(&[][..], |derived| derived.slots.as_slice());
-        for slot in std::iter::once(&slot).chain(derived) {
-            for (_, readers) in self.table.keys[*slot as usize].readers.groups() {
+        for &slot in std::iter::once(&slot).chain(derived) {
+            let word = &mut seen_slots[slot as usize >> 6];
+            let mask = 1u64 << (slot & 63);
+            if *word & mask != 0 {
+                continue;
+            }
+            *word |= mask;
+            for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                 for reader in readers.iter() {
                     if !marked[reader as usize]
                         && follows(self.derivations[reader as usize].id.kind)
                     {
                         marked[reader as usize] = true;
                         pending.push(reader);
+                        on_mark(reader)?;
                     }
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// The loops through `roots` among the derivations of the kinds `follows`
@@ -2996,61 +4031,133 @@ impl ReaderGraph {
         follows: impl Fn(DerivationKind) -> bool,
         mut selects: impl FnMut(&[DerivationId]) -> bool,
     ) -> Vec<Vec<DerivationId>> {
-        // Tarjan's algorithm along reads, from each root not yet visited:
-        // `order` holds each visited derivation's index and lowest reachable
-        // index.
+        // Tarjan's algorithm along reads, from each root not yet visited,
+        // restricted to derivations downstream of `roots` so incremental
+        // checks allocate in proportion to the reachable subgraph rather than
+        // the whole workspace.
         struct Visit {
-            deriv: DerivIdx,
-            producers: Vec<DerivIdx>,
+            local: u32,
+            start: usize,
             next: usize,
         }
-        // Each key slot's base slot, found once per search: `NO_BASE` for a
-        // key without one, `UNSEEN` until looked up.
-        const UNSEEN: KeyIdx = KeyIdx::MAX;
-        const NO_BASE: KeyIdx = KeyIdx::MAX - 1;
-        let mut base_slots = vec![UNSEEN; self.table.keys.len()];
-        const UNVISITED: u32 = u32::MAX;
-        let count = self.derivations.len();
         let roots = roots
             .into_iter()
             .filter_map(|root| self.deriv_slot(&root))
             .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Vec::new();
+        }
         // A loop through a root, and whatever lies between two such loops,
         // is downstream of a root: the search keeps to what is.
-        let mut downstream_of_roots = vec![false; count];
-        let mut pending = Vec::new();
-        for root in &roots {
-            if !std::mem::replace(&mut downstream_of_roots[*root as usize], true) {
-                pending.push(*root);
+        const UNSEEN: u32 = u32::MAX;
+        let mut local_of = vec![UNSEEN; self.derivations.len()];
+        let mut local_to_deriv = Vec::<DerivIdx>::with_capacity(roots.len());
+        let mut root_locals = Vec::<u32>::with_capacity(roots.len());
+        let mut pending = Vec::<(DerivIdx, u32)>::with_capacity(roots.len());
+        for root in roots {
+            let slot = &mut local_of[root as usize];
+            let local = if *slot == UNSEEN {
+                let idx = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
+                *slot = idx;
+                local_to_deriv.push(root);
+                pending.push((root, idx));
+                idx
+            } else {
+                *slot
+            };
+            root_locals.push(local);
+        }
+        // Output slot -> local indices of derivations in `local_to_deriv` that
+        // produce it, built during the BFS so each slot's readers are scanned
+        // once and Tarjan never probes `local_of` or `table.find(base)`.
+        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
+        while let Some((deriv, deriv_local)) = pending.pop() {
+            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                continue;
+            };
+            for output in record.outputs() {
+                let first_time = match slot_producers.entry(output) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(deriv_local);
+                        false
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(SmallSlots::One([deriv_local]));
+                        true
+                    }
+                };
+                if !first_time {
+                    continue;
+                }
+                interesting[output as usize >> 6] |= 1u64 << (output & 63);
+                let derived = self
+                    .table
+                    .derived
+                    .get(&output)
+                    .map_or(&[][..], |derived| derived.slots.as_slice());
+                for &d in derived {
+                    interesting[d as usize >> 6] |= 1u64 << (d & 63);
+                    derived_to_base.insert(d, output);
+                }
+                for &slot in std::iter::once(&output).chain(derived) {
+                    for (_, readers) in self.table.keys[slot as usize].readers.groups() {
+                        for reader in readers.iter() {
+                            if local_of[reader as usize] == UNSEEN
+                                && follows(self.derivations[reader as usize].id.kind)
+                            {
+                                let idx = u32::try_from(local_to_deriv.len())
+                                    .expect("fewer than 2^32 derivations");
+                                local_of[reader as usize] = idx;
+                                local_to_deriv.push(reader);
+                                pending.push((reader, idx));
+                            }
+                        }
+                    }
+                }
             }
         }
-        self.mark_downstream(&mut downstream_of_roots, pending, &follows);
-        let mut producers_read_by = |deriv: DerivIdx| {
-            let mut producers = Vec::new();
+        drop(local_of);
+        let count = local_to_deriv.len();
+        if count < 2 {
+            return Vec::new();
+        }
+        let producers_read_by = |deriv_local: u32, producers: &mut Vec<u32>| {
+            let deriv = local_to_deriv[deriv_local as usize];
+            producers.clear();
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
-                return producers;
+                return;
             };
             for slot in record.reads() {
-                let base_slot = &mut base_slots[slot as usize];
-                if *base_slot == UNSEEN {
-                    *base_slot = self
-                        .table
-                        .key(slot)
-                        .base()
-                        .and_then(|base| self.table.find(&HashedKey::new(base)))
-                        .unwrap_or(NO_BASE);
+                if interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
+                    continue;
                 }
-                let base = (*base_slot != NO_BASE).then_some(*base_slot);
-                for slot in std::iter::once(slot).chain(base) {
-                    producers.extend(self.table.producers(slot).filter(|producer| {
-                        *producer != deriv && downstream_of_roots[*producer as usize]
-                    }));
+                if let Some(prods) = slot_producers.get(&slot) {
+                    producers.extend(
+                        prods
+                            .as_slice()
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != deriv_local),
+                    );
+                }
+                if let Some(&base) = derived_to_base.get(&slot)
+                    && let Some(prods) = slot_producers.get(&base)
+                {
+                    producers.extend(
+                        prods
+                            .as_slice()
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != deriv_local),
+                    );
                 }
             }
             producers.sort_unstable();
             producers.dedup();
-            producers
         };
+        const UNVISITED: u32 = u32::MAX;
         // Each visited derivation's index and lowest reachable index.
         let mut order = vec![(UNVISITED, UNVISITED); count];
         let mut next_index = 0;
@@ -3065,36 +4172,45 @@ impl ReaderGraph {
         let mut component_of = vec![usize::MAX; count];
         let mut downstream = Vec::<bool>::new();
         let mut reads_selected = vec![false; count];
-        for root in roots {
+        let mut calls = Vec::new();
+        let mut members = Vec::new();
+        let mut producers = Vec::new();
+        let mut producer_stack = Vec::new();
+        let mut visit = |local: u32,
+                         order: &mut [(u32, u32)],
+                         next_index: &mut u32,
+                         stack: &mut Vec<u32>,
+                         on_stack: &mut [bool],
+                         producer_stack: &mut Vec<u32>| {
+            order[local as usize] = (*next_index, *next_index);
+            *next_index += 1;
+            stack.push(local);
+            on_stack[local as usize] = true;
+            producers_read_by(local, &mut producers);
+            let start = producer_stack.len();
+            producer_stack.extend_from_slice(&producers);
+            Visit {
+                local,
+                start,
+                next: start,
+            }
+        };
+        for root in root_locals {
             if order[root as usize].0 != UNVISITED {
                 continue;
             }
-            let mut visit = |deriv: DerivIdx,
-                             order: &mut [(u32, u32)],
-                             next_index: &mut u32,
-                             stack: &mut Vec<DerivIdx>,
-                             on_stack: &mut [bool]| {
-                order[deriv as usize] = (*next_index, *next_index);
-                *next_index += 1;
-                stack.push(deriv);
-                on_stack[deriv as usize] = true;
-                Visit {
-                    deriv,
-                    producers: producers_read_by(deriv),
-                    next: 0,
-                }
-            };
-            let mut calls = vec![visit(
+            calls.push(visit(
                 root,
                 &mut order,
                 &mut next_index,
                 &mut stack,
                 &mut on_stack,
-            )];
+                &mut producer_stack,
+            ));
             while let Some(top) = calls.last_mut() {
-                if let Some(producer) = top.producers.get(top.next).copied() {
+                if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
-                    let reader = top.deriv as usize;
+                    let reader = top.local as usize;
                     let producer_index = producer as usize;
                     if order[producer_index].0 == UNVISITED {
                         let call = visit(
@@ -3103,6 +4219,7 @@ impl ReaderGraph {
                             &mut next_index,
                             &mut stack,
                             &mut on_stack,
+                            &mut producer_stack,
                         );
                         calls.push(call);
                     } else if on_stack[producer_index] {
@@ -3113,20 +4230,21 @@ impl ReaderGraph {
                     continue;
                 }
                 let finished = calls.pop().expect("a call");
-                let (index, low) = order[finished.deriv as usize];
+                producer_stack.truncate(finished.start);
+                let (index, low) = order[finished.local as usize];
                 if let Some(parent) = calls.last() {
-                    let parent_low = &mut order[parent.deriv as usize].1;
+                    let parent_low = &mut order[parent.local as usize].1;
                     *parent_low = (*parent_low).min(low);
                 }
                 if index != low {
                     continue;
                 }
-                let mut members = Vec::new();
+                members.clear();
                 loop {
                     let member = stack.pop().expect("on the stack");
                     on_stack[member as usize] = false;
                     members.push(member);
-                    if member == finished.deriv {
+                    if member == finished.local {
                         break;
                     }
                 }
@@ -3137,12 +4255,19 @@ impl ReaderGraph {
                 let upstream_selected = members
                     .iter()
                     .any(|member| reads_selected[*member as usize]);
-                let mut component = members
-                    .iter()
-                    .map(|member| self.derivations[*member as usize].id)
-                    .collect::<Vec<_>>();
-                component.sort_unstable();
-                let selected = component.len() > 1 && selects(&component);
+                let mut component = Vec::new();
+                let selected = if members.len() > 1 {
+                    component = members
+                        .iter()
+                        .map(|member| {
+                            self.derivations[local_to_deriv[*member as usize] as usize].id
+                        })
+                        .collect();
+                    component.sort_unstable();
+                    selects(&component)
+                } else {
+                    false
+                };
                 downstream.push(upstream_selected || selected);
                 if selected && !upstream_selected {
                     loops.push(component);
@@ -3150,7 +4275,7 @@ impl ReaderGraph {
                 if (upstream_selected || selected)
                     && let Some(parent) = calls.last()
                 {
-                    reads_selected[parent.deriv as usize] = true;
+                    reads_selected[parent.local as usize] = true;
                 }
             }
         }
@@ -3177,7 +4302,8 @@ impl ReaderGraph {
             .collect::<FxHashSet<_>>();
         // Each loop is one node, numbered by its position; each derivation
         // its moved outputs reach is another, numbered after them.
-        let mut node_of = FxHashMap::<DerivIdx, u32>::default();
+        const UNSEEN: u32 = u32::MAX;
+        let mut node_of = vec![UNSEEN; self.derivations.len()];
         let mut derivs_of = Vec::<Vec<DerivIdx>>::with_capacity(loops.len());
         for (lp, _) in loops {
             let node = u32::try_from(derivs_of.len()).expect("fewer than 2^32 loops");
@@ -3186,50 +4312,88 @@ impl ReaderGraph {
                 .filter_map(|id| self.deriv_slot(id))
                 .collect::<Vec<_>>();
             for member in &members {
-                node_of.insert(*member, node);
+                node_of[*member as usize] = node;
             }
             derivs_of.push(members);
         }
-        let mut pending = derivs_of.iter().flatten().copied().collect::<Vec<_>>();
-        while let Some(deriv) = pending.pop() {
+        let mut pending = derivs_of
+            .iter()
+            .enumerate()
+            .flat_map(|(node, members)| members.iter().map(move |&deriv| (deriv, node as u32)))
+            .collect::<Vec<_>>();
+        let mut seen_bfs_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
+        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
+        while let Some((deriv, node)) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
-            for output in record.outputs().filter(|slot| moved.contains(slot)) {
-                for slot in std::iter::once(&output).chain(self.table.derived_slots(output)) {
-                    for (_, reader) in self.table.keys[*slot as usize].readers.iter() {
-                        if node_of.contains_key(&reader)
-                            || !follows(self.derivations[reader as usize].id.kind)
-                        {
-                            continue;
+            for output in record.outputs() {
+                let first_produced = match slot_producers.entry(output) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(node);
+                        false
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(SmallSlots::One([node]));
+                        true
+                    }
+                };
+                if first_produced {
+                    interesting[output as usize >> 6] |= 1u64 << (output & 63);
+                    for &d in self.table.derived_slots(output) {
+                        interesting[d as usize >> 6] |= 1u64 << (d & 63);
+                        derived_to_base.insert(d, output);
+                    }
+                }
+                if !moved.contains(&output) {
+                    continue;
+                }
+                let word = &mut seen_bfs_slots[output as usize >> 6];
+                let mask = 1u64 << (output & 63);
+                if *word & mask != 0 {
+                    continue;
+                }
+                *word |= mask;
+                for &slot in std::iter::once(&output).chain(self.table.derived_slots(output)) {
+                    for (_, readers) in self.table.keys[slot as usize].readers.groups() {
+                        for reader in readers.iter() {
+                            if node_of[reader as usize] != UNSEEN
+                                || !follows(self.derivations[reader as usize].id.kind)
+                            {
+                                continue;
+                            }
+                            let next_node =
+                                u32::try_from(derivs_of.len()).expect("fewer than 2^32 nodes");
+                            node_of[reader as usize] = next_node;
+                            derivs_of.push(vec![reader]);
+                            pending.push((reader, next_node));
                         }
-                        let node = u32::try_from(derivs_of.len()).expect("fewer than 2^32 nodes");
-                        node_of.insert(reader, node);
-                        derivs_of.push(vec![reader]);
-                        pending.push(reader);
                     }
                 }
             }
         }
+        drop(node_of);
         let producers_read_by = |node: u32| {
             let mut producers = Vec::new();
             for deriv in &derivs_of[node as usize] {
                 let Some(record) = self.derivations[*deriv as usize].record.as_ref() else {
                     continue;
                 };
-                for slot in record.reads().filter(|slot| moved.contains(slot)) {
-                    let base = self
-                        .table
-                        .key(slot)
-                        .base()
-                        .and_then(|base| self.table.find(&HashedKey::new(base)));
-                    for slot in std::iter::once(slot).chain(base) {
-                        producers.extend(
-                            self.table
-                                .producers(slot)
-                                .filter_map(|producer| node_of.get(&producer).copied())
-                                .filter(|producer| *producer != node),
-                        );
+                for slot in record.reads() {
+                    if !moved.contains(&slot)
+                        || interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0
+                    {
+                        continue;
+                    }
+                    if let Some(prods) = slot_producers.get(&slot) {
+                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
+                    }
+                    if let Some(&base) = derived_to_base.get(&slot)
+                        && let Some(prods) = slot_producers.get(&base)
+                    {
+                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
                     }
                 }
             }
@@ -3344,6 +4508,12 @@ impl ReaderGraph {
             .map(|key| self.key(key))
     }
 
+    pub(crate) fn output_slots_of(&self, id: DerivationId) -> impl Iterator<Item = KeyIdx> + '_ {
+        self.record(id)
+            .into_iter()
+            .flat_map(|(_, record)| record.outputs())
+    }
+
     pub fn producers(&self, key: &HashedKey) -> impl Iterator<Item = DerivationId> + '_ {
         self.producers_at(self.table.find(key))
     }
@@ -3401,7 +4571,7 @@ impl ReaderGraph {
     }
 
     /// The slot `key` is interned to.
-    pub(super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
+    pub(crate) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
         self.table.find(key)
     }
 
@@ -3470,10 +4640,12 @@ impl ReaderGraph {
         still_read: &FxHashMap<KeyIdx, usize>,
     ) {
         let mut freed_from = FxHashMap::default();
+        let mut dirty_positional = FxHashSet::default();
         for slot in slots {
-            self.release_one(slot, still_read, &mut freed_from);
+            self.release_one(slot, still_read, &mut freed_from, &mut dirty_positional);
         }
         self.table.drop_freed_derived(freed_from.into_keys());
+        self.table.flush_removed_positional(dirty_positional);
     }
 
     /// [`Self::release_slots`] for one slot, counting in `freed_from` the
@@ -3483,6 +4655,7 @@ impl ReaderGraph {
         slot: KeyIdx,
         still_read: &FxHashMap<KeyIdx, usize>,
         freed_from: &mut FxHashMap<KeyIdx, usize>,
+        dirty_positional: &mut FxHashSet<FileId>,
     ) {
         if still_read.get(&slot).is_some_and(|readers| *readers > 0) {
             return;
@@ -3494,16 +4667,14 @@ impl ReaderGraph {
         let Some(key) = entry.key.take() else {
             return;
         };
-        entry.set_mark(HELD, false);
-        entry.set_mark(WINDOWED, false);
+        self.table.set_slot_mark(slot, HELD | WINDOWED, false);
         if !self.table.stamps.is_empty() {
-            self.table.ensure_stamps();
-            self.table.stamps[slot as usize].written = u64::MAX;
+            self.table.stamps.slot_mut(slot as usize).written = u64::MAX;
         }
         self.table.held.remove(&slot);
         self.table.windows.remove(&slot);
         self.table.last_written = super::new_stamp();
-        self.table.unfile(&key, slot);
+        self.table.unfile(&key, slot, dirty_positional);
         self.table.retire(slot);
         let Some(base) = key
             .base()
@@ -3518,7 +4689,7 @@ impl ReaderGraph {
         let freed = freed_from.entry(base).or_default();
         *freed += 1;
         if *freed == derived_keys {
-            self.release_one(base, still_read, freed_from);
+            self.release_one(base, still_read, freed_from, dirty_positional);
         }
     }
 
@@ -3603,6 +4774,8 @@ impl ReaderGraph {
         &mut self,
         deriv: DerivIdx,
         still_read: &mut FxHashMap<KeyIdx, usize>,
+        freed_from: &mut FxHashMap<KeyIdx, usize>,
+        dirty_positional: &mut FxHashSet<FileId>,
     ) -> Box<[HashedKey]> {
         let id = self.derivations[deriv as usize].id;
         let record = self.derivations[deriv as usize]
@@ -3613,19 +4786,21 @@ impl ReaderGraph {
             if let Some(readers) = still_read.get_mut(&key) {
                 *readers -= 1;
             }
-            self.release_slots([key], still_read);
+            self.release_one(key, still_read, freed_from, dirty_positional);
         }
         let outputs = record
             .outputs()
             .map(|key| {
                 let fact = HashedKey::new(self.key(key).clone());
                 self.unproduce(key, deriv, id.file_id);
-                self.release_slots([key], still_read);
+                self.release_one(key, still_read, freed_from, dirty_positional);
                 fact
             })
             .collect();
         if let Some(derivs) = self.by_file.get_mut(&id.file_id) {
-            derivs.remove(&deriv);
+            if let Ok(at) = derivs.binary_search(&deriv) {
+                derivs.remove(at);
+            }
             if derivs.is_empty() {
                 self.by_file.remove(&id.file_id);
             }
@@ -3677,9 +4852,23 @@ impl PreparedRecord {
             dropped_reads,
             outputs,
         } = self;
-        let none = Record::default();
-        let filed = old.is_some();
-        let old = old.unwrap_or(&none);
+        let Some(old) = old else {
+            let ops = reads
+                .iter()
+                .map(|&(new_key, new_seen)| (new_key, ReaderOp::Insert(deriv, new_seen)))
+                .collect::<Vec<_>>();
+            let record = Some(Record::new(reads.iter().map(|(key, _)| *key), &outputs));
+            return DiffedRecord {
+                id,
+                deriv,
+                ops,
+                unread: Vec::new(),
+                dropped_reads,
+                added: outputs,
+                dropped: Vec::new(),
+                record,
+            };
+        };
         let mut ops = Vec::new();
         let mut unread = Vec::new();
         let (mut old_reads, mut new_reads) =
@@ -3717,7 +4906,7 @@ impl PreparedRecord {
             |key| added.push(key),
         );
         let unchanged =
-            filed && ops.is_empty() && unread.is_empty() && added.is_empty() && dropped.is_empty();
+            ops.is_empty() && unread.is_empty() && added.is_empty() && dropped.is_empty();
         let record = (!unchanged).then(|| Record::new(reads.iter().map(|(key, _)| *key), &outputs));
         DiffedRecord {
             id,
@@ -3755,88 +4944,120 @@ impl ReaderOp {
     }
 }
 
-/// The slots one worker updates at a time: a page of keys every record reads
-/// still spreads over the workers.
-const READER_CHUNK: usize = 1 << 10;
+const READER_CHUNK: usize = 1 << 13;
 
 const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
 
 impl KeyTable {
     /// Applies each record's `ops`, each slot's together in record order:
-    /// worker threads split runs of records by the chunk of slots each op
-    /// reaches, then each chunk gathers its ops from the runs in order, sorts
-    /// them by slot, a slot's keeping record order, and takes them on a
-    /// worker.
+    /// small batches sort and apply directly; large batches split runs of
+    /// records by chunk with exact pre-sized buckets, then each chunk gathers
+    /// its ops from the runs in order, sorts them by slot, a slot's keeping
+    /// record order, and applies them in parallel, the pages its ops
+    /// concentrate on with their slots split into disjoint chunks.
     fn apply_reader_ops(&mut self, ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
         use rayon::prelude::*;
-        let chunks = self.keys.len().div_ceil(READER_CHUNK);
+        let total_ops: usize = ops.iter().map(Vec::len).sum();
+        if total_ops == 0 {
+            return;
+        }
+        if total_ops <= READER_CHUNK {
+            let mut flat = Vec::with_capacity(total_ops);
+            for record_ops in ops {
+                flat.extend_from_slice(&record_ops);
+            }
+            flat.sort_by_key(|(slot, _)| *slot);
+            for same_slot in flat.chunk_by(|(left, _), (right, _)| left == right) {
+                self.keys[same_slot[0].0 as usize]
+                    .readers
+                    .apply_all(same_slot);
+            }
+            return;
+        }
+        let num_pages = self.keys.pages().len();
+        let pages_per_bucket = num_pages.div_ceil(rayon::current_num_threads() * 4).max(1);
+        let bucket_stride = pages_per_bucket * PAGE;
+        let buckets = num_pages.div_ceil(pages_per_bucket);
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
         let runs = ops
             .par_chunks(records_per_run)
             .map(|records| {
-                let mut by_chunk = vec![Vec::new(); chunks];
-                for &(slot, op) in records.iter().flatten() {
-                    by_chunk[slot as usize / READER_CHUNK].push((slot, op));
+                let mut counts = vec![0usize; buckets];
+                for &(slot, _) in records.iter().flatten() {
+                    counts[slot as usize / bucket_stride] += 1;
                 }
-                by_chunk
+                let mut by_bucket = counts
+                    .into_iter()
+                    .map(Vec::with_capacity)
+                    .collect::<Vec<_>>();
+                for &(slot, op) in records.iter().flatten() {
+                    by_bucket[slot as usize / bucket_stride].push((slot, op));
+                }
+                by_bucket
             })
             .collect::<Vec<_>>();
         let reached = self
             .keys
             .pages_mut()
-            .iter_mut()
-            .flat_map(|page| page.chunks_mut(READER_CHUNK))
+            .chunks_mut(pages_per_bucket)
             .enumerate()
             .filter(|(index, _)| runs.iter().any(|run| !run[*index].is_empty()))
             .collect::<Vec<_>>();
-        reached.into_par_iter().for_each(|(index, chunk)| {
-            let mut ops = runs
-                .iter()
-                .flat_map(|run| &run[index])
-                .copied()
-                .collect::<Vec<_>>();
-            ops.sort_by_key(|(slot, _)| *slot);
-            let first = index * READER_CHUNK;
-            for same_slot in ops.chunk_by(|(left, _), (right, _)| left == right) {
-                chunk[same_slot[0].0 as usize - first]
-                    .readers
-                    .apply_all(same_slot);
+        reached.into_par_iter().for_each(|(index, pages)| {
+            let cap: usize = runs.iter().map(|run| run[index].len()).sum();
+            let mut ops = Vec::with_capacity(cap);
+            for run in &runs {
+                ops.extend_from_slice(&run[index]);
             }
+            if cap > READER_CHUNK {
+                ops.par_sort_by_key(|(slot, _)| *slot);
+            } else {
+                ops.sort_by_key(|(slot, _)| *slot);
+            }
+            apply_bucket_ops(&ops, index * bucket_stride, pages);
         });
     }
 }
 
-fn par_reached_chunks_in<S: Send, T>(
-    paged: &mut Paged<S>,
-    items: &[T],
-    slot_of: impl Fn(&T) -> KeyIdx,
-    apply: impl Fn(usize, &mut [S], std::ops::Range<usize>) + Sync,
-) {
+/// Splits a hot page across workers while keeping all operations for each
+/// slot on one worker, in record order.
+fn apply_bucket_ops(ops: &[(KeyIdx, ReaderOp)], first: usize, pages: &mut [Vec<KeySlot>]) {
     use rayon::prelude::*;
-    let chunk_of = |item: &T| slot_of(item) as usize / READER_CHUNK;
-    let mut reached = Vec::new();
-    let mut start = 0;
-    while let Some(item) = items.get(start) {
-        let chunk = chunk_of(item);
-        let end = start + items[start..].partition_point(|item| chunk_of(item) == chunk);
-        reached.push((chunk, start..end));
-        start = end;
+    for (page, page_slots) in pages.iter_mut().enumerate() {
+        let page_at = first + page * PAGE;
+        let start = ops.partition_point(|(slot, _)| (*slot as usize) < page_at);
+        let end = ops.partition_point(|(slot, _)| (*slot as usize) < page_at + PAGE);
+        let page_ops = &ops[start..end];
+        if page_ops.is_empty() {
+            continue;
+        }
+        let lo = page_ops[0].0 as usize - page_at;
+        let hi = page_ops[page_ops.len() - 1].0 as usize - page_at + 1;
+        let slots = &mut page_slots[lo..hi];
+        if page_ops.len() <= READER_CHUNK {
+            apply_slot_ops(page_ops, page_at + lo, slots);
+            continue;
+        }
+        let chunks = page_ops.len().div_ceil(READER_CHUNK);
+        let stride = slots.len().div_ceil(chunks).max(1);
+        slots
+            .par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(chunk, slots)| {
+                let at = page_at + lo + chunk * stride;
+                let start = page_ops.partition_point(|(slot, _)| (*slot as usize) < at);
+                let end = page_ops.partition_point(|(slot, _)| (*slot as usize) < at + slots.len());
+                apply_slot_ops(&page_ops[start..end], at, slots);
+            });
     }
-    let mut reached = reached.into_iter().peekable();
-    let chunks = paged
-        .pages_mut()
-        .iter_mut()
-        .flat_map(|page| page.chunks_mut(READER_CHUNK))
-        .enumerate()
-        .filter_map(|(index, chunk)| {
-            reached
-                .next_if(|(reached, _)| *reached == index)
-                .map(|(_, range)| (index * READER_CHUNK, chunk, range))
-        })
-        .collect::<Vec<_>>();
-    chunks
-        .into_par_iter()
-        .for_each(|(first, chunk, range)| apply(first, chunk, range));
+}
+
+fn apply_slot_ops(ops: &[(KeyIdx, ReaderOp)], at: usize, slots: &mut [KeySlot]) {
+    for same_slot in ops.chunk_by(|(left, _), (right, _)| left == right) {
+        slots[same_slot[0].0 as usize - at]
+            .readers
+            .apply_all(same_slot);
+    }
 }
 
 /// A task evaluation's record with the reads it keeps sorted and those it
@@ -3883,16 +5104,26 @@ impl KeyTable {
         evaluation: super::Evaluation,
         seen: Vec<Fingerprint>,
     ) -> (KeptRecord, Vec<HashedKey>) {
-        let (id, slots, written) = evaluation.into_recorded_seen(seen);
-        let (reads, dropped_reads) = kept_reads(
-            id,
-            slots,
-            |slot| self.key(slot),
-            |key| {
-                !written.is_empty()
-                    && super::contains_fact(&written, key, HashedKey::hash_fact(key))
-            },
-        );
+        let (id, raw_reads, written) = evaluation.into_recorded_raw();
+        debug_assert_eq!(raw_reads.len(), seen.len());
+        let is_output = |key: &FactKey| {
+            !written.is_empty() && super::contains_fact(&written, key, HashedKey::hash_fact(key))
+        };
+        let mut reads = Vec::with_capacity(raw_reads.len());
+        let mut dropped_reads = Vec::new();
+        for (slot, fp) in raw_reads.into_iter().zip(seen) {
+            if super::records_read(id, self.key(slot), is_output) {
+                reads.push((slot, fp));
+            } else {
+                dropped_reads.push(slot);
+            }
+        }
+        reads.sort_unstable_by_key(|(slot, _)| *slot);
+        reads.dedup_by_key(|(slot, _)| *slot);
+        if dropped_reads.len() > 1 {
+            dropped_reads.sort_unstable();
+            dropped_reads.dedup();
+        }
         let mut outputs = Vec::with_capacity(written.len());
         let mut new_outputs = Vec::new();
         for key in &written {
@@ -4445,18 +5676,22 @@ mod tests {
 
     #[test]
     fn filing_an_unchanged_record_again_leaves_the_graph_as_filing_it_once_does() {
-        let keys = [key(100), key(101), key(102)];
+        // Enough reads to spill the record past its inline bytes onto the heap.
+        let keys: Vec<_> = (0..21).map(|file| key(100 + file)).collect();
         let fresh = || {
             let mut graph = ReaderGraph::default();
-            let slots = keys.each_ref().map(|key| graph.intern_read(key.clone()));
+            let slots = keys
+                .iter()
+                .map(|key| graph.intern_read(key.clone()))
+                .collect::<Vec<_>>();
             (graph, slots)
         };
-        let file = |graph: &mut ReaderGraph, slots: &[KeyIdx; 3], seen: Fingerprint| {
+        let file = |graph: &mut ReaderGraph, slots: &[KeyIdx], seen: Fingerprint| {
             let record = KeptRecord {
                 id: id(1, 0),
-                reads: vec![(slots[0], seen), (slots[1], seen)],
+                reads: slots[..20].iter().map(|&slot| (slot, seen)).collect(),
                 dropped_reads: Vec::new(),
-                outputs: vec![slots[2]],
+                outputs: vec![slots[20]],
                 new_outputs: Vec::new(),
             };
             let mut released = Vec::new();
@@ -4465,28 +5700,32 @@ mod tests {
         };
         let (mut once, slots) = fresh();
         file(&mut once, &slots, 5);
-        let (mut twice, _) = fresh();
+        let (mut twice, slots) = fresh();
         file(&mut twice, &slots, 5);
         let reads_filed = |graph: &ReaderGraph| {
-            graph.derivations[0]
+            let record = graph.derivations[0]
                 .record
                 .as_ref()
-                .expect("the record is filed")
-                .bytes_ptr()
+                .expect("the record is filed");
+            assert!(
+                matches!(record, Record::Heap { .. }),
+                "the filed record spills to the heap"
+            );
+            record.bytes_ptr()
         };
         let filed = reads_filed(&twice);
 
         let released = file(&mut twice, &slots, 5);
 
         assert!(released.is_empty());
-        assert_eq!(reads_filed(&twice), filed, "the record was replaced");
+        assert_eq!(reads_filed(&twice), filed, "the heap record was reused");
         assert_eq!(
             filed_state(&twice, id(1, 0), &keys),
             filed_state(&once, id(1, 0), &keys)
         );
 
         file(&mut twice, &slots, 6);
-        let (mut other, _) = fresh();
+        let (mut other, slots) = fresh();
         file(&mut other, &slots, 6);
 
         assert_eq!(
@@ -4495,6 +5734,61 @@ mod tests {
         );
         assert_eq!(twice.stale_readers(&keys[0], |seen| seen == 6).count(), 0);
         assert_eq!(twice.stale_readers(&keys[0], |seen| seen == 5).count(), 1);
+    }
+
+    #[test]
+    fn a_rebuilt_file_can_refile_its_derivation_slots_in_reverse_order() {
+        let mut graph = ReaderGraph::default();
+        let file_id = FileId::new(1);
+        let records = || {
+            (0..128)
+                .map(|at| KeptRecord {
+                    id: id(file_id.id, at),
+                    reads: vec![],
+                    dropped_reads: vec![],
+                    outputs: vec![],
+                    new_outputs: vec![],
+                })
+                .collect()
+        };
+        graph.replace_all_kept(records(), &mut Vec::new(), super::super::new_stamp);
+        assert_eq!(graph.remove_files(&[file_id]).len(), 128);
+
+        graph.replace_all_kept(records(), &mut Vec::new(), super::super::new_stamp);
+
+        assert_eq!(graph.deriv_slot(&id(file_id.id, 0)), Some(127));
+        assert!(graph.by_file[&file_id].iter().copied().eq(0..128));
+        assert_eq!(graph.remove_files(&[file_id]).len(), 128);
+    }
+
+    #[test]
+    fn a_large_batch_of_reader_ops_in_one_page_preserves_the_last_fingerprint() {
+        let mut graph = ReaderGraph::default();
+        let id = id(1, 0);
+        let keys = (0..READER_CHUNK as u32 + 64).map(key).collect::<Vec<_>>();
+        let slots = keys
+            .iter()
+            .map(|key| graph.intern_read(key.clone()))
+            .collect::<Vec<_>>();
+        let record = |seen| KeptRecord {
+            id,
+            reads: slots.iter().map(|&slot| (slot, seen)).collect(),
+            dropped_reads: vec![],
+            outputs: vec![],
+            new_outputs: vec![],
+        };
+        assert_eq!(graph.table.keys.pages().len(), 1);
+        graph.replace_all_kept(
+            vec![record(1), record(2)],
+            &mut Vec::new(),
+            super::super::new_stamp,
+        );
+        assert!(keys.iter().all(|key| {
+            graph.stale_readers(key, |seen| seen == 2).count() == 0
+                && graph.stale_readers(key, |seen| seen == 1).count() == 1
+        }));
+        graph.remove_files(&[id.file_id]);
+        assert_eq!(graph.read_keys().count(), 0);
     }
 
     /// A large batch frees the slots one at a time would, in the same order,
@@ -4651,7 +5945,7 @@ mod tests {
             .table
             .derived
             .iter()
-            .map(|(base, derived)| (*base, derived.slots.clone()))
+            .map(|(base, derived)| (*base, derived.slots.as_slice().to_vec()))
             .collect::<Vec<_>>();
         derived.sort();
         format!(
@@ -4852,5 +6146,174 @@ mod tests {
 
         assert_eq!(filed_graph(&batched), filed_graph(&singly));
         assert!(batched.find_slot(&base).is_none());
+    }
+
+    #[test]
+    fn readers_apply_all_single_fingerprint_fast_path_matches_sequential() {
+        let scenarios: &[(&[ReaderOp], &[ReaderOp])] = &[
+            (
+                &[],
+                &[
+                    ReaderOp::Insert(5, 77),
+                    ReaderOp::Insert(2, 77),
+                    ReaderOp::Insert(5, 77),
+                ],
+            ),
+            (
+                &[ReaderOp::Insert(3, 77)],
+                &[ReaderOp::Insert(1, 77), ReaderOp::Insert(9, 77)],
+            ),
+            (
+                &[ReaderOp::Insert(3, 77)],
+                &[ReaderOp::Insert(3, 77), ReaderOp::Insert(3, 77)],
+            ),
+            (
+                &[
+                    ReaderOp::Insert(1, 77),
+                    ReaderOp::Insert(4, 77),
+                    ReaderOp::Insert(9, 77),
+                ],
+                &[
+                    ReaderOp::Insert(2, 77),
+                    ReaderOp::Insert(4, 77),
+                    ReaderOp::Insert(12, 77),
+                ],
+            ),
+            (
+                &[ReaderOp::Insert(1, 77), ReaderOp::Insert(4, 77)],
+                &[
+                    ReaderOp::Insert(2, 88),
+                    ReaderOp::Remove(1),
+                    ReaderOp::Seen(4, 88),
+                ],
+            ),
+        ];
+
+        for (initial, batch) in scenarios {
+            let mut batched = Readers::default();
+            let mut sequential = Readers::default();
+            for &op in *initial {
+                op.apply(&mut batched);
+                op.apply(&mut sequential);
+            }
+            let keyed: Vec<(KeyIdx, ReaderOp)> = batch.iter().map(|&op| (0, op)).collect();
+            batched.apply_all(&keyed);
+            for &op in *batch {
+                op.apply(&mut sequential);
+            }
+            let batched_vec: Vec<_> = batched.iter().collect();
+            let sequential_vec: Vec<_> = sequential.iter().collect();
+            assert_eq!(batched_vec, sequential_vec);
+        }
+    }
+
+    #[test]
+    fn compact_group_in_place_insert_and_remove_across_varint_boundaries() {
+        use std::collections::BTreeSet;
+
+        // Exercise 1-, 2-, 3-, and 4-byte LEB128 boundaries (127/128, 16383/16384, 2^21)
+        // plus front (0), middle, duplicate, and back mutations.
+        let mut group = CompactGroup::from_sorted(42, &[10, 200]);
+        let mut expected: BTreeSet<DerivIdx> = [10, 200].into_iter().collect();
+
+        let assert_matches = |g: &CompactGroup, exp: &BTreeSet<DerivIdx>| {
+            let actual = g.to_vec();
+            let want: Vec<DerivIdx> = exp.iter().copied().collect();
+            assert_eq!(actual, want);
+            assert_eq!(g.len(), want.len());
+            assert_eq!(g.last(), want.last().copied().unwrap_or(0));
+            for &v in &want {
+                assert!(g.contains(v));
+            }
+        };
+
+        let inserts = [
+            0, 10, 200, 5, 137, 138, 64, 128, 16_383, 16_384, 32_768, 1, 2, 2_100_000, 2_097_152,
+            16_383, 199, 201,
+        ];
+        for v in inserts {
+            group.insert(v);
+            expected.insert(v);
+            assert_matches(&group, &expected);
+        }
+
+        // Remove front, varint-boundary middle, missing, back, and drain to empty.
+        let removals = [
+            999_999, 0, 64, 137, 16_384, 2_100_000, 2_097_152, 10, 200, 32_768,
+        ];
+        for v in removals {
+            let removed = group.remove(v);
+            assert_eq!(removed, expected.remove(&v));
+            assert_matches(&group, &expected);
+        }
+
+        while let Some(v) = expected.pop_first() {
+            assert!(group.remove(v));
+            assert_matches(&group, &expected);
+        }
+        assert!(!group.remove(0));
+
+        // Re-populate from empty in reverse order to stress front-insert growth.
+        for v in (0..500u32).rev().map(|i| i * 131) {
+            group.insert(v);
+            expected.insert(v);
+        }
+        assert_matches(&group, &expected);
+        // Deterministic pseudo-random interleaved insert/remove stress.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..1_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = ((seed >> 32) as u32) % 40_000;
+            if (seed & 1) == 0 {
+                group.insert(v);
+                expected.insert(v);
+            } else {
+                assert_eq!(group.remove(v), expected.remove(&v));
+            }
+        }
+        assert_matches(&group, &expected);
+        assert!(
+            !group.is_small(),
+            "large group should have promoted out of SmallGroupHeader"
+        );
+        let cloned = group.clone();
+        assert_matches(&cloned, &expected);
+
+        // Drain back down to a few entries and verify shrink_to_fit demotes to SmallGroupHeader.
+        while expected.len() > 3 {
+            let v = expected.pop_last().unwrap();
+            assert!(group.remove(v));
+        }
+        group.shrink_to_fit();
+        assert!(
+            group.is_small(),
+            "shrunk small group should demote to SmallGroupHeader"
+        );
+        assert_matches(&group, &expected);
+    }
+
+    #[test]
+    fn sparse_paged_stamps_only_materializes_touched_pages() {
+        let mut stamps = SparsePaged::<SlotStamps>::default();
+        assert!(stamps.is_empty());
+        assert!(stamps.get(5_000_000).is_none());
+
+        stamps.slot_mut(5_000_000).written = 99;
+        assert_eq!(stamps.get(5_000_000).map(|s| s.written), Some(99));
+        assert!(stamps.get(0).is_none());
+        // One 1024-slot page (~16 KiB) + outer page pointers (~80 KiB), nowhere near 80 MiB.
+        assert!(stamps.heap_bytes() < 256 * 1024);
+
+        let mut slots = vec![10, 5_000_001, 2_048, 12];
+        slots.sort_unstable();
+        stamps.par_update_sorted(&slots, |s| *s as usize, |st| st.written = 123);
+        for slot in slots {
+            assert_eq!(stamps.get(slot as usize).map(|s| s.written), Some(123));
+        }
+        assert!(stamps.get(1_024).is_none());
+
+        stamps.clear_and_free();
+        assert!(stamps.is_empty());
+        assert_eq!(stamps.heap_bytes(), 0);
     }
 }

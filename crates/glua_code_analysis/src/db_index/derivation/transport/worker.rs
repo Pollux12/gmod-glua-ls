@@ -95,7 +95,77 @@ struct TaskLogs {
     by_log: FxHashMap<usize, usize>,
 }
 
+pub(in super::super) enum TaskLogReuse {
+    /// Held; bool indicates whether reads were replayed into the current frame.
+    Held(bool),
+    Elsewhere,
+    Stale,
+}
+
 impl WorkerContext {
+    /// Checks and replays a slice of an ended evaluation's log within this task
+    /// without cloning the slice, by splitting field borrows on `self`.
+    pub(in super::super) fn reuse_task_log(
+        &mut self,
+        evaluation: &mut Evaluation,
+        provenance: &Provenance,
+        log_ptr: usize,
+        range: std::ops::Range<usize>,
+        since: u64,
+        has_query: bool,
+    ) -> Option<TaskLogReuse> {
+        let task = self.task.as_ref()?;
+        let at = *task.by_log.get(&log_ptr)?;
+        let log = &task.evaluations[at].0.log;
+        let Some(reads) = log.get(range) else {
+            return Some(TaskLogReuse::Elsewhere);
+        };
+        if has_query && !self.local_queries_hold(reads) {
+            return Some(TaskLogReuse::Elsewhere);
+        }
+        match self.keys.freshness(reads, since) {
+            Freshness::Unwritten => {}
+            Freshness::Recomputing => return Some(TaskLogReuse::Elsewhere),
+            Freshness::Written => return Some(TaskLogReuse::Stale),
+        }
+        let frame = evaluation.frame_stamp();
+        let replayed = self
+            .replayed
+            .entry(provenance.identity())
+            .or_insert_with(|| (provenance.clone(), 0));
+        let performs = replayed.1 != frame;
+        replayed.1 = frame;
+        if cfg!(test) || crate::profile::profiling() {
+            self.replay_counts.checks += 1;
+            if performs {
+                self.replay_counts.performed += 1;
+                self.replay_counts.performed_reads += reads.len() as u64;
+            } else {
+                self.replay_counts.already += 1;
+                self.replay_counts.avoided_reads += reads.len() as u64;
+            }
+        }
+        if performs {
+            if !has_query {
+                self.keys.replay_reads_no_query(evaluation, reads);
+            } else {
+                let graph = &self.snapshot.graph;
+                for &local in reads {
+                    self.keys.log(evaluation, local, graph);
+                    if self.keys.is_query(local) {
+                        let key = self.keys.hashed_key(local, graph);
+                        let seen = self.snapshot.queries[&key];
+                        self.queries
+                            .entry(local)
+                            .and_modify(|witness| witness.mixed |= witness.seen != seen)
+                            .or_insert(QueryWitness { seen, mixed: false });
+                    }
+                }
+            }
+        }
+        Some(TaskLogReuse::Held(performs))
+    }
+
     pub(in super::super) fn replays_into(
         &mut self,
         provenance: &Provenance,
@@ -225,14 +295,6 @@ impl WorkerContext {
     /// Whether any of the snapshot's `slots` was written here after `since`.
     pub(in super::super) fn snapshot_freshness(&self, slots: &[KeyIdx], since: u64) -> Freshness {
         self.keys.snapshot_freshness(slots, since)
-    }
-
-    /// The log, in entries, of the ended evaluation of this task `log` is the
-    /// handle of.
-    pub(in super::super) fn task_log(&self, log: usize) -> Option<&[u32]> {
-        let task = self.task.as_ref()?;
-        let at = *task.by_log.get(&log)?;
-        Some(&task.evaluations[at].0.log)
     }
 
     pub(in super::super) fn observe_ready(&mut self, local: u32) {
@@ -382,7 +444,7 @@ impl ComputeInputs {
                     inputs.complete = false;
                 }
             } else {
-                let seen = derivation::untracked(|| match worker.keys.entries[local] {
+                let seen = derivation::untracked(|| match worker.keys.entries[local].key() {
                     super::WorkerKey::Known(slot) => {
                         worker.graph().slot_fingerprint(slot, &fingerprint)
                     }
@@ -390,7 +452,7 @@ impl ComputeInputs {
                 });
                 inputs.reads.push((local as u32, seen));
             }
-            match worker.keys.entries[local] {
+            match worker.keys.entries[local].key() {
                 super::WorkerKey::Known(slot) => flag_slots.push(slot),
                 super::WorkerKey::New(_) => inputs.new_flags.push(local as u32),
             }
@@ -432,7 +494,7 @@ impl ComputeInputs {
                     && table.held(input.slot) == input.held
             })
             && self.new_flags.iter().all(|local| {
-                let super::WorkerKey::New(index) = keys.entries[*local as usize] else {
+                let super::WorkerKey::New(index) = keys.entries[*local as usize].key() else {
                     unreachable!()
                 };
                 table
@@ -444,7 +506,7 @@ impl ComputeInputs {
                 .iter()
                 .all(|key| table.find(key).is_none_or(|slot| !table.taints(slot)))
             && self.reads.iter().all(|(local, seen)| {
-                let (key, slot) = match keys.entries[*local as usize] {
+                let (key, slot) = match keys.entries[*local as usize].key() {
                     super::WorkerKey::Known(slot) => (table.live_key(slot), Some(slot)),
                     super::WorkerKey::New(index) => {
                         (Some(keys.new_keys[index as usize].key()), None)
@@ -480,7 +542,7 @@ impl WorkerEvaluation {
         self.keys
             .entries
             .iter()
-            .filter_map(move |entry| match *entry {
+            .filter_map(move |entry| match entry.key() {
                 super::WorkerKey::Known(slot) => graph.keys().live_key(slot),
                 super::WorkerKey::New(index) => Some(self.keys.new_keys[index as usize].key()),
             })

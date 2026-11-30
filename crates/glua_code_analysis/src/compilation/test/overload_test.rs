@@ -733,4 +733,30 @@ mod test {
             union_callee_call_type(closure, "documented")
         );
     }
+
+    #[test]
+    fn test_doc_string_const_param_matches_only_equal_literal_arg() {
+        let mut ws = VirtualWorkspace::new();
+
+        let file_id = ws.def(
+            r#"
+            ---@param mode string
+            ---@return number
+            ---@overload fun(mode: "literal"): boolean
+            local function pick(mode)
+            end
+
+            ---@type "literal"
+            local doc_mode = "literal"
+
+            local exact = pick(doc_mode)
+            local hit = pick("literal")
+            local miss = pick("other")
+            "#,
+        );
+
+        assert_eq!(ws.humanize_type(ws.local_ty(file_id, "exact")), "boolean");
+        assert_eq!(ws.humanize_type(ws.local_ty(file_id, "hit")), "boolean");
+        assert_eq!(ws.humanize_type(ws.local_ty(file_id, "miss")), "number");
+    }
 }

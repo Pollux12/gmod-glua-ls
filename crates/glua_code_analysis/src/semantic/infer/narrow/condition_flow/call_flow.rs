@@ -1510,10 +1510,12 @@ fn receiver_table_literal(
         idx: 0,
         signature_id,
         owner_member_id: Some(member_id),
-    } = decl.extra
+    } = &decl.extra
     else {
         return None;
     };
+    let signature_id = *signature_id;
+    let member_id = **member_id;
     let signature = db.get_signature_index().get(&signature_id)?;
     if decl.get_name() != "self"
         || signature.is_colon_define
@@ -1525,7 +1527,7 @@ fn receiver_table_literal(
     }
     let field = db
         .get_vfs()
-        .syntax_node_around(&member_id.file_id, *member_id.get_syntax_id())
+        .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())
         .and_then(LuaTableField::cast)?;
     let LuaExpr::ClosureExpr(closure) = field.get_value_expr()? else {
         return None;
