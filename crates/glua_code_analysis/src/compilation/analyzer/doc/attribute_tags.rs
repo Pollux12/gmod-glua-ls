@@ -199,7 +199,6 @@ fn infer_attribute_arg_type(expr: LuaLiteralExpr) -> LuaType {
     LuaType::Unknown
 }
 
-/// Finds the owner of an attribute
 fn attribute_use_get_owner(
     analyzer: &mut DocAnalyzer,
     attribute_use: &LuaDocTagAttributeUse,

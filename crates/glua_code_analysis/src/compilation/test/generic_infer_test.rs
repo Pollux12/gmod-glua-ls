@@ -4,7 +4,6 @@ mod test {
 
     #[test]
     fn test_simple_infer_through_generic_func() {
-        // First verify that basic infer through generic function works
         let mut ws = VirtualWorkspace::new();
         ws.def(
             r#"
@@ -20,7 +19,6 @@ mod test {
         );
 
         let z_ty = ws.expr_ty("Z");
-        // Should be "string" if basic infer works through generic functions
         assert_eq!(ws.humanize_type(z_ty), "string");
     }
 
@@ -97,13 +95,11 @@ mod test {
         );
 
         let c_ty = ws.expr_ty("C");
-        // Should be a tuple of the inferred parameters
         assert_eq!(ws.humanize_type(c_ty), "(string,number)");
     }
 
     #[test]
     fn test_object_literal_infer_constructor_params_single() {
-        // Test that single parameter constructors also return a tuple for consistent spreading
         let mut ws = VirtualWorkspace::new();
         ws.def(
             r#"
@@ -125,8 +121,7 @@ mod test {
         );
 
         let d_ty = ws.expr_ty("D");
-        // Single parameter should also be a tuple for consistent variadic spreading
-        // This ensures `fun(...: ConstructorParams<T>...)` works correctly
+        // A single parameter stays a tuple so `fun(...: ConstructorParams<T>...)` spreads it uniformly
         assert_eq!(ws.humanize_type(d_ty), "(string)");
     }
 
@@ -201,8 +196,6 @@ mod test {
 
     #[test]
     fn test_object_literal_infer_true_variadic_params() {
-        // Test that true variadic functions (fun(self, ...: T)) preserve variadic behavior
-        // This should NOT be wrapped in a tuple - it should stay as the base type
         let mut ws = VirtualWorkspace::new();
         ws.def(
             r#"
@@ -224,8 +217,7 @@ mod test {
         );
 
         let v_ty = ws.expr_ty("V");
-        // True variadic should return the base type (not wrapped in tuple)
-        // so that variadic spreading continues to work as expected
+        // The base type, not a tuple, so variadic spreading stays variadic
         assert_eq!(ws.humanize_type(v_ty), "string");
     }
 }

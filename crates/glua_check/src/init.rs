@@ -204,7 +204,6 @@ pub(crate) fn apply_gamemode_base_detection(
         workspace_folders.to_vec()
     };
 
-    // Normalize: file path -> parent dir; dedupe by canonical path.
     let mut seen_canon: HashSet<PathBuf> = HashSet::new();
     let mut normalized: Vec<PathBuf> = Vec::new();
     for root in raw_roots {

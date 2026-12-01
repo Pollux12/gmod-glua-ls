@@ -24,7 +24,6 @@ fn main() {
     }
 
     let current_dir = std::env::current_dir().unwrap();
-    // 向上查找到有crates的目录
     let workspace_dir = current_dir
         .ancestors()
         .find(|dir| dir.join("crates").exists())

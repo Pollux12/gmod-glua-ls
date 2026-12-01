@@ -239,7 +239,6 @@ fn check_tuple_type_compact_object_type(
     let object_members = object_type.get_fields();
 
     let tuple_members = source_tuple.get_types();
-    // for i in 0..size {
     for (i, source_tuple_member_type) in tuple_members.iter().enumerate() {
         let key = LuaMemberKey::Integer((i + 1) as i64);
         if let Some(object_member_type) = object_members.get(&key) {

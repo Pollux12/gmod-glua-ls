@@ -1330,14 +1330,6 @@ mod tests {
             .expect("production-sized worker must not overflow when VFS drops deep trees");
     }
 
-    /// VFS `set_file_content` (real parse through the shared `NodeCache`)
-    /// followed by `clear` and by VFS destruction must drop safely on a
-    /// production-sized (2 MB) thread — including a red root retained past
-    /// `clear`, whose final release previously aborted in recursive `GreenNode`
-    /// destruction. Rowan now frees green nodes iteratively, so the retained
-    /// red, the cleared trees, the dropped `NodeCache`, and the destroyed VFS
-    /// below are all safe on this 2 MB stack; join-based like the existing
-    /// 2 MB test.
     #[test]
     fn concurrent_parsing_matches_serial_parsing_and_keeps_id_order() {
         let uris: Vec<Uri> = (0..40)
@@ -1407,6 +1399,14 @@ mod tests {
         }
     }
 
+    /// VFS `set_file_content` (real parse through the shared `NodeCache`)
+    /// followed by `clear` and by VFS destruction must drop safely on a
+    /// production-sized (2 MB) thread — including a red root retained past
+    /// `clear`, whose final release previously aborted in recursive `GreenNode`
+    /// destruction. Rowan now frees green nodes iteratively, so the retained
+    /// red, the cleared trees, the dropped `NodeCache`, and the destroyed VFS
+    /// below are all safe on this 2 MB stack; join-based like the existing
+    /// 2 MB test.
     #[test]
     fn deep_tree_vfs_clear_and_destroy_drop_safely_on_small_stack() {
         fn deep_blocks(depth: usize) -> String {

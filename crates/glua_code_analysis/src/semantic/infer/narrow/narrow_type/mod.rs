@@ -105,7 +105,6 @@ pub fn narrow_down_type(
                     return None;
                 }
 
-                // `userdata` needs special handling
                 if let Some(super_types) = db.get_type_index().get_super_types_iter(type_decl_id) {
                     for super_type in super_types {
                         if super_type.is_userdata() {

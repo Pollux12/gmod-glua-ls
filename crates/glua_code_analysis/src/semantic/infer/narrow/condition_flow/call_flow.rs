@@ -210,10 +210,7 @@ fn get_type_at_call_expr_by_function_type(
                         policy,
                     )
                 }
-                _ => {
-                    // If the return type is not a type guard, we cannot infer the type cast.
-                    Ok(ResultTypeOrContinue::Continue)
-                }
+                _ => Ok(ResultTypeOrContinue::Continue),
             };
             if matches!(type_guard_result, Ok(ResultTypeOrContinue::Continue))
                 && let Some(signature_id) = prefix_signature_id
@@ -267,7 +264,6 @@ fn get_type_at_call_expr_by_function_type(
                     if !matches!(type_guard_result, Ok(ResultTypeOrContinue::Continue)) {
                         return type_guard_result;
                     }
-                    // TypeGuard narrowing didn't apply; fall through to member guard fallback.
                     type_guard_did_not_apply = true;
                 }
                 LuaType::Call(call) => {
@@ -304,7 +300,6 @@ fn get_type_at_call_expr_by_function_type(
             // If TypeGuard narrowing didn't apply, skip the signature_cast path
             // and go directly to the member guard fallback.
             if type_guard_did_not_apply {
-                // Fall through to the fallback at the end of the function.
             } else if let Some(signature_cast) = signature_cast {
                 return match signature_cast.name.as_str() {
                     "self" => get_type_at_call_expr_by_signature_self(
@@ -341,10 +336,7 @@ fn get_type_at_call_expr_by_function_type(
             // fallback narrowing can still run.
             Ok(ResultTypeOrContinue::Continue)
         }
-        _ => {
-            // If the prefix expression is not a function, we cannot infer the type cast.
-            Ok(ResultTypeOrContinue::Continue)
-        }
+        _ => Ok(ResultTypeOrContinue::Continue),
     }
 }
 
@@ -712,8 +704,7 @@ fn name_expr_has_local_binding(
 
 /// Returns `true` when `name_expr` refers to an unshadowed global whose
 /// resolved signature carries `call_arg("gmod.member_guard", ...)` metadata
-/// on its first parameter. Replaces the previous hardcoded member-guard
-/// name check.
+/// on its first parameter.
 fn is_member_guard_callee(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -725,7 +716,6 @@ fn is_member_guard_callee(
         return false;
     }
 
-    // Resolve the callee's type and extract its signature.
     let Ok(callee_type) = infer_expr(db, cache, LuaExpr::NameExpr(name_expr.clone())) else {
         return false;
     };
@@ -757,7 +747,7 @@ fn is_member_guard_callee(
 /// metadata on its first parameter, and that first argument is a member access
 /// on the variable tracked by `var_ref_id`, narrow the variable's type to the
 /// subtypes where the accessed member is callable (true branch) or not callable
-/// (false branch). Replaces the previous hardcoded member-guard name check.
+/// (false branch).
 #[allow(clippy::too_many_arguments)]
 fn try_narrow_member_guard(
     db: &DbIndex,

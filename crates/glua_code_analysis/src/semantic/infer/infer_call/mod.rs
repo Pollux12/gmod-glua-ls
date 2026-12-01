@@ -2090,7 +2090,6 @@ fn infer_union(
                         return Err(InferFailReason::UnResolveSignatureReturn(signature_id));
                     }
 
-                    // Handle overloads
                     let overloads = if signature.is_generic() {
                         signature
                             .overloads()
@@ -2109,7 +2108,6 @@ fn infer_union(
                     };
                     all_overloads.extend(overloads);
 
-                    // Handle the signature's own function type
                     let mut fake_doc_function = LuaFunctionType::new(
                         signature.async_state,
                         signature.is_colon_define,
@@ -2503,7 +2501,6 @@ fn signature_is_generic(
         };
         let prefix_type = infer_expr(db, cache, index_expr.get_prefix_expr()?).ok()?;
         match prefix_type {
-            // Treat Generic directly as generic
             LuaType::Generic(_) => Some(true),
             _ => Some(prefix_type.contain_tpl()),
         }

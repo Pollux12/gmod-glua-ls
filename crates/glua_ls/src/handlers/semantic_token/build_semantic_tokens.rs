@@ -203,7 +203,6 @@ fn build_tokens_semantic_token(
                 builder.push(token, SemanticTokenType::OPERATOR);
             }
         }
-        // delimiter
         LuaTokenKind::TkLeftBracket | LuaTokenKind::TkRightBracket => {
             if let Some(parent) = token.parent()
                 && matches!(
@@ -649,7 +648,7 @@ fn build_node_semantic_token(
                 true,
             )
             .unwrap_or_else(|| {
-                // Improvement: provide a better default classification for unknown names
+                // TODO: classify unknown names better; default_identifier_token_type currently discards the name and always returns VARIABLE
                 let name_text = name_token.get_name_text();
                 builder.push(
                     name_token.syntax(),
@@ -825,7 +824,6 @@ fn build_node_semantic_token(
                 || name_text == "userdata"
                 || name_text == "thread"
             {
-                // Lua built-in types
                 builder.push_with_modifier(
                     name.syntax(),
                     SemanticTokenType::TYPE,
@@ -875,7 +873,6 @@ fn build_node_semantic_token(
             }
         }
         LuaAst::LuaIndexExpr(index_expr) => {
-            // Handle the module prefix
             if let Some(LuaExpr::NameExpr(prefix_name_expr)) = index_expr.get_prefix_expr()
                 && let Some(prefix_name) = prefix_name_expr.get_name_token()
                 && !builder.contains_token(prefix_name.syntax())
@@ -1025,7 +1022,6 @@ fn build_node_semantic_token(
                 return Some(());
             }
 
-            // Default case: check whether it is in a call context
             if index_expr
                 .syntax()
                 .parent()
@@ -1216,15 +1212,12 @@ fn build_node_semantic_token(
             }
         }
         LuaAst::LuaDocTagAttributeUse(tag_use) => {
-            // Color `@[`
             if let Some(token) = tag_use.token_by_kind(LuaTokenKind::TkDocAttributeUse) {
                 builder.push(token.syntax(), SemanticTokenType::KEYWORD);
             }
-            // Color `]`
             if let Some(token) = tag_use.syntax().last_token() {
                 builder.push(&token, SemanticTokenType::KEYWORD);
             }
-            // Color the name
             for attribute_use in tag_use.get_attribute_uses() {
                 if let Some(token) = attribute_use.get_type()?.get_name_token() {
                     builder.push_with_modifiers(
@@ -1255,12 +1248,10 @@ fn build_node_semantic_token(
             }
         }
         LuaAst::LuaDocInferType(infer_type) => {
-            // Inferred generic definition
             if let Some(gen_decl) = infer_type.get_generic_decl() {
                 render_type_parameter(builder, &gen_decl);
             }
             if let Some(name) = infer_type.token::<LuaNameToken>() {
-                // Should set the color separately
                 if name.get_name_text() == "infer" {
                     builder.push(name.syntax(), SemanticTokenType::COMMENT);
                 }
@@ -1481,7 +1472,7 @@ fn handle_name_node(
         _ => {}
     }
 
-    // Default case: if the type cannot be determined, infer from naming conventions
+    // Default case: the type could not be determined; fall back to VARIABLE
     builder.push(
         name_token.syntax(),
         default_identifier_token_type(name_text),
@@ -1876,7 +1867,6 @@ fn member_is_callable(db: &DbIndex, child: &glua_code_analysis::LuaMember) -> bo
 
 fn render_doc_at(builder: &mut SemanticBuilder, token: &LuaSyntaxToken) {
     let text = token.text();
-    // find '@'/'|'
     let mut start = 0;
     let mut len = 0;
     for (i, c) in text.char_indices() {
@@ -1970,7 +1960,7 @@ fn render_desc_ranges(
                     CodeBlockHighlightKind::Property => SemanticTokenType::PROPERTY,
                     CodeBlockHighlightKind::Decorator => SemanticTokenType::DECORATOR,
                     CodeBlockHighlightKind::Operators => SemanticTokenType::OPERATOR,
-                    _ => continue, // Fallback for other kinds
+                    _ => continue,
                 };
                 builder.push_at_range(token_text, item.range, token_type, &[]);
                 pos = item.range.end();

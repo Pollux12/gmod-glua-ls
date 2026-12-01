@@ -399,7 +399,6 @@ impl<'a> HoverBuilder<'a> {
 
         let mut result = sections.join("\n\n---\n\n");
 
-        // Clear whitespace characters
         result = result.trim().to_string();
 
         Some(Hover {
@@ -433,7 +432,6 @@ fn marked_string_to_markdown(marked_string: &MarkedString) -> String {
     }
 }
 
-// Infer the base generic replacer
 fn infer_substitutor_base_type(
     semantic_model: &SemanticModel,
     trigger_token: LuaSyntaxToken,

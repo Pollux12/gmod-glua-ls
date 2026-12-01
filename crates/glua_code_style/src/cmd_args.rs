@@ -85,7 +85,6 @@ pub fn resolve_style(args: &CliArgs) -> Result<LuaCodeStyle, String> {
         LuaCodeStyle::default()
     };
 
-    // Indent overrides
     match (args.tab, args.spaces) {
         (true, Some(_)) => return Err("--tab 与 --spaces 不能同时使用".into()),
         (true, None) => style.indent = LuaIndent::Tab,

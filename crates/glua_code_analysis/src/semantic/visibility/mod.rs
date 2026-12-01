@@ -173,11 +173,6 @@ fn check_def_visibility(
     let prefix_expr = index_expr.get_prefix_expr()?;
     let typ = infer_expr(db, infer_config, prefix_expr.clone()).ok()?;
 
-    // This fixed `require` results still being a `Def` type; it is no longer needed but kept just in case
-    // if !in_def_file(db, &typ, file_id) {
-    //     return Some(false);
-    // }
-
     match visibility {
         VisibilityKind::Protected => match (typ, member_owner) {
             (LuaType::Def(left), LuaMemberOwner::Type(right)) => {
@@ -222,23 +217,6 @@ fn expr_root_is_local(db: &DbIndex, file_id: FileId, expr: &LuaExpr) -> bool {
         .and_then(|id| db.get_decl_index().get_decl(&id))
         .is_some_and(|decl| decl.is_local())
 }
-
-// fn in_def_file(db: &DbIndex, typ: &LuaType, file_id: FileId) -> bool {
-//     match typ {
-//         LuaType::Def(id) => {
-//             let decl = db.get_type_index().get_type_decl(id);
-//             if let Some(decl) = decl {
-//                 decl.get_locations()
-//                     .iter()
-//                     .any(|location| location.file_id == file_id)
-//             } else {
-//                 false
-//             }
-//         }
-//         LuaType::TableConst(in_file) => in_file.file_id == file_id,
-//         _ => false,
-//     }
-// }
 
 fn get_property<'a>(
     db: &'a DbIndex,

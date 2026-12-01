@@ -781,7 +781,6 @@ fn infer_conditional_type(
     cond_type: &LuaDocConditionalType,
 ) -> LuaType {
     if let Some((condition, when_true, when_false)) = cond_type.get_types() {
-        // Collect all infer declarations in the condition
         let infer_params = collect_cond_infer_params(&condition);
         if !infer_params.is_empty() {
             // Type parameters declared by infer in the condition may only be used in the `true` branch
@@ -794,7 +793,6 @@ fn infer_conditional_type(
                 .append_generic_params(scope_id, infer_params.clone());
         }
 
-        // Process the condition and branch types
         let condition_type = infer_type(analyzer, condition);
         let true_type = infer_type(analyzer, when_true);
         let false_type = infer_type(analyzer, when_false);

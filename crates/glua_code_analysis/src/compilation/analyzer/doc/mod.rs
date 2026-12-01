@@ -158,7 +158,6 @@ pub fn preprocess_description(mut description: &str, owner: Option<&LuaSemanticD
     for mut line in lines {
         let indent_count = line.chars().take_while(|c| c.is_whitespace()).count();
         if indent_count == line.len() {
-            // empty line
             result.push('\n');
             continue;
         }
@@ -181,7 +180,6 @@ pub fn preprocess_description(mut description: &str, owner: Option<&LuaSemanticD
         result.push('\n');
     }
 
-    // trim end
     result.trim_end().to_string()
 }
 

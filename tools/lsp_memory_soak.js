@@ -148,7 +148,6 @@ function pickTargetFiles(root, maxFiles = 6) {
     add(shared[0]);
     add(shared[1]);
 
-    // Plus the largest general Lua files
     const bySize = [...all].sort((a, b) => b.size - a.size);
     for (const f of bySize) {
         add(f);
@@ -310,7 +309,6 @@ async function main() {
     try {
         recordPoint('workspaceLoaded', 0);
 
-        // Wait for startupComplete + initial workspace diagnostics to settle.
         if (!client.statusAt.has('startupComplete')) {
             await client.waitForStatus('startupComplete', 300000);
         }
@@ -321,7 +319,6 @@ async function main() {
         // Initial explorer request (as VS Code GMod Explorer sends on startup).
         await safeReq('gluals/gmodScriptedClassesV2', {});
 
-        // Open initial targets.
         for (const t of targets) openFile(t);
         await sleep(300);
         recordPoint('filesOpened', 0);
@@ -417,7 +414,6 @@ async function main() {
             }
         }
 
-        // Close all open files and settle.
         for (const t of targets) closeFile(t);
         await client.waitForPublishQuiet(opts.quietMs, Date.now());
         recordPoint('allClosed', opts.cycles);

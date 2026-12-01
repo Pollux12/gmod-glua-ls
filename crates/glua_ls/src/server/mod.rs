@@ -54,7 +54,6 @@ pub async fn run_ls(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + Send
 
     connection.initialize_finish(id, initialize_data)?;
 
-    // Create async connection wrapper
     let async_connection = AsyncConnection::from_sync(connection);
     // The session ends at `exit` or when the client closes the connection.
     // Work still running then, such as a workspace load that has not finished,

@@ -8,7 +8,6 @@ use crate::{
     infer_doc_type,
 };
 
-// Generic constraint context
 pub struct CallConstraintContext {
     pub params: Vec<(String, Option<LuaType>)>,
     pub arg_infos: Vec<LuaType>,
@@ -25,7 +24,6 @@ pub fn build_call_constraint_context(
 
     let mut substitutor = TypeSubstitutor::new();
 
-    // Read the explicitly passed generic arguments
     if let Some(type_list) = call_expr.get_call_generic_type_list() {
         let doc_ctx =
             DocTypeInferContext::new(semantic_model.get_db(), semantic_model.get_file_id());
@@ -35,7 +33,6 @@ pub fn build_call_constraint_context(
         }
     }
 
-    // Handle the difference between colon calls and function definitions on the self parameter
     match (call_expr.is_colon_call(), doc_func.is_colon_define()) {
         (true, true) | (false, false) => {}
         (false, true) => {
@@ -58,19 +55,15 @@ pub fn build_call_constraint_context(
     ))
 }
 
-// Convert the inference result into a form that is easier to compare
 pub fn normalize_constraint_type(db: &DbIndex, ty: LuaType) -> LuaType {
     match ty {
         LuaType::Tuple(tuple) if tuple.is_infer_resolve() => tuple.cast_down_array_base(db),
-        // Shaped sequential literals infer as TableConst; normalize to their
-        // array element base for generic argument matching, matching the prior
-        // tuple-based behavior.
+        // Shaped sequential literals infer as TableConst; normalize to their array element base for generic argument matching.
         LuaType::TableConst(ref range) => crate::table_const_array_base(db, range).unwrap_or(ty),
         _ => ty,
     }
 }
 
-// Collect the generic inference for each parameter
 fn collect_generic_assignments(
     substitutor: &mut TypeSubstitutor,
     params: &[(String, Option<LuaType>)],
@@ -87,7 +80,6 @@ fn collect_generic_assignments(
     }
 }
 
-// Actually write into the generic substitution table
 fn record_generic_assignment(
     param_type: &LuaType,
     arg_type: &LuaType,
@@ -112,7 +104,6 @@ fn record_generic_assignment(
     }
 }
 
-// Resolve the concrete type of the caller for colon calls
 fn infer_call_source_type(
     semantic_model: &SemanticModel,
     call_expr: &LuaCallExpr,
@@ -177,7 +168,6 @@ fn infer_call_source_type(
     None
 }
 
-// Infer the type of each argument
 fn get_arg_infos(semantic_model: &SemanticModel, call_expr: &LuaCallExpr) -> Option<Vec<LuaType>> {
     let arg_exprs = call_expr.get_args_list()?.get_args().collect::<Vec<_>>();
     let mut arg_infos = infer_expr_list_types(semantic_model, &arg_exprs);
@@ -288,7 +278,6 @@ fn overload_matches_call(
     true
 }
 
-// Get the constraint type
 fn get_constraint_type(
     semantic_model: &SemanticModel,
     arg_type: &LuaType,
@@ -352,7 +341,6 @@ fn rebuild_constraint_union(
     )
 }
 
-// Infer multiple expressions into a list of concrete types
 fn infer_expr_list_types(
     semantic_model: &SemanticModel,
     exprs: &[LuaExpr],

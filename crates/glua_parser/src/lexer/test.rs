@@ -89,9 +89,6 @@ mod tests {
         let mut errors: Vec<LuaParseError> = Vec::new();
         let mut lexer = LuaLexer::new(Reader::new(text), config, Some(&mut errors));
         let tokens = lexer.tokenize();
-        // for token in &tokens {
-        //     println!("{:?}", token);
-        // }
 
         let test_str = tokens
             .iter()

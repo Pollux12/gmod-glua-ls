@@ -49,7 +49,6 @@ pub fn check_intersection_type_compact(
             Ok(())
         }
         LuaType::Intersection(compact_intersection) => {
-            // Intersection against intersection: check all components
             check_intersection_type_compact_intersection(
                 context,
                 source_intersection,

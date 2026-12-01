@@ -175,7 +175,7 @@ fn maybe_field_exist_narrow(
     for sub_type in &candidates {
         let member_type = match infer_member_by_member_key(db, cache, sub_type, index.clone()) {
             Ok(member_type) => member_type,
-            Err(_) => continue, // If we cannot infer the member type, skip this type
+            Err(_) => continue,
         };
         // donot use always true
         // `Never` means the member cannot exist on this candidate (e.g. the
@@ -684,10 +684,9 @@ fn find_safe_direct_field_definers(
         .filter(|t| {
             let type_id = match t {
                 LuaType::Ref(id) | LuaType::Def(id) => id,
-                _ => return true, // Keep non-Ref/Def types
+                _ => return true,
             };
             let owner = LuaMemberOwner::Type(type_id.clone());
-            // Check if this type directly owns the member (no inheritance walk)
             if member_index.get_member_item(&owner, &key).is_some() {
                 return true;
             }
@@ -699,7 +698,6 @@ fn find_safe_direct_field_definers(
         .collect();
 
     if direct.is_empty() {
-        // Fallback: no direct definers found (shouldn't happen normally)
         candidates.to_vec()
     } else {
         let direct_snapshot = direct.clone();

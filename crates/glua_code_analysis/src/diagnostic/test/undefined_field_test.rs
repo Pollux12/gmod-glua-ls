@@ -5228,7 +5228,6 @@ owner:CompletelyMadeUpMethod()
             .diagnostic
             .enable_only(DiagnosticCode::UndefinedField);
 
-        // File 1
         ws.def_file(
             "lua/glide/sh_lighting_api.lua",
             r#"
@@ -5238,7 +5237,6 @@ owner:CompletelyMadeUpMethod()
         "#,
         );
 
-        // File 2
         let file2 = ws.def_file(
             "lua/glide/sh_lighting_api_2.lua",
             r#"
@@ -5763,7 +5761,7 @@ owner:CompletelyMadeUpMethod()
     }
 
     // -----------------------------------------------------------------------
-    // Metadata-driven member guard tests (Phase 2)
+    // Metadata-driven member guard tests
     // -----------------------------------------------------------------------
 
     /// A custom guard function (not named `isfunction`) with `call_arg("gmod.member_guard", ...)`

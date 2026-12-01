@@ -18,7 +18,6 @@ pub fn narrow_false_or_nil(db: &DbIndex, t: LuaType) -> LuaType {
             return LuaType::BooleanConst(false);
         }
         LuaType::Union(u) => {
-            // For unions, collect all the falsy parts from each member
             let falsy_types: Vec<_> = u
                 .types()
                 .map(|member| narrow_false_or_nil(db, member.clone()))
@@ -29,8 +28,6 @@ pub fn narrow_false_or_nil(db: &DbIndex, t: LuaType) -> LuaType {
         LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false) => {
             return t;
         }
-        // Instance types wrap an inner base type. Recurse to find falsy parts
-        // within the Instance's base type.
         LuaType::Instance(instance_type) => {
             return narrow_false_or_nil(db, instance_type.get_base().clone());
         }
@@ -93,8 +90,6 @@ pub fn remove_false_or_nil(t: LuaType) -> LuaType {
 
             LuaType::from_vec(new_types)
         }
-        // Instance types wrap an inner base type (e.g., `(instance) T|nil`).
-        // Recurse into the Instance to remove nil/false from its base type.
         LuaType::Instance(instance_type) => {
             let new_base = remove_false_or_nil(instance_type.get_base().clone());
             if new_base.is_unknown() {

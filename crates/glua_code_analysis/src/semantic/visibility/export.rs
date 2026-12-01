@@ -7,7 +7,6 @@ pub fn check_export_visibility(
     semantic_model: &SemanticModel,
     module_info: &ModuleInfo,
 ) -> Option<bool> {
-    // Check whether the module has an export tag
     let Some(export) = module_info.get_export(semantic_model.get_db()) else {
         return check_default_export_visibility(semantic_model, module_info);
     };
@@ -51,12 +50,10 @@ fn check_default_export_visibility(
     semantic_model: &SemanticModel,
     module_info: &ModuleInfo,
 ) -> Option<bool> {
-    // If require_export_global is not enabled, the module is visible by default.
     if !semantic_model.emmyrc.strict.require_export_global {
         return Some(true);
     }
 
-    // A module declared as a library file is not considered visible.
     if semantic_model
         .db
         .get_module_index()

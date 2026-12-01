@@ -86,4 +86,4 @@ impl BinaryOperator {
     }
 }
 
-pub const UNARY_PRIORITY: i32 = 12; // priority for unary operators
+pub const UNARY_PRIORITY: i32 = 12;

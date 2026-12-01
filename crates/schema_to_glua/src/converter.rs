@@ -30,12 +30,10 @@ impl SchemaConverter {
         let walker = SchemaWalker::new(schema);
         let mut emitter = EmmyLuaEmitter::new(self.is_private);
 
-        // Header
         emitter.write_line("--- This file was auto-generated from JSON Schema.");
         emitter.write_line("--- Do not edit manually.");
         emitter.blank_line();
 
-        // First, process all $defs (aliases and classes)
         let defs = walker.get_definitions();
 
         // Separate into enums/aliases and object classes so we emit aliases first
@@ -50,14 +48,12 @@ impl SchemaConverter {
             }
         }
 
-        // Emit aliases (enums)
         for (name, def_schema) in &alias_defs {
             let prefixed = format!("{}{}", self.type_prefix, name);
             self.emit_definition(&walker, &mut emitter, &prefixed, def_schema);
             emitter.blank_line();
         }
 
-        // Emit classes from $defs
         for (name, def_schema) in &class_defs {
             let prefixed = format!("{}{}", self.type_prefix, name);
             self.emit_definition(&walker, &mut emitter, &prefixed, def_schema);
@@ -65,7 +61,6 @@ impl SchemaConverter {
         }
 
         let mut root_type_name = "schema.root".to_string();
-        // Emit the root schema as a class
         if let Some(title) = walker.root_title() {
             root_type_name = format!("{}{}", self.type_prefix, title);
             let root = walker.root_schema();
@@ -92,11 +87,9 @@ impl SchemaConverter {
 
     /// Check if a schema definition is an enum/alias (not an object class).
     fn is_enum_or_alias(&self, schema: &Value) -> bool {
-        // Has `enum` array
         if schema.get("enum").and_then(|v| v.as_array()).is_some() {
             return true;
         }
-        // Has `oneOf` with const values
         if let Some(one_of) = schema.get("oneOf").and_then(|v| v.as_array()) {
             if one_of
                 .iter()
@@ -105,7 +98,6 @@ impl SchemaConverter {
                 return true;
             }
         }
-        // Has `anyOf` but is not object-like (union of types)
         schema.get("anyOf").is_some() && schema.get("properties").is_none()
     }
 
@@ -117,26 +109,22 @@ impl SchemaConverter {
         name: &str,
         schema: &Value,
     ) {
-        // Determine kind
         if let Some(enum_values) = schema.get("enum").and_then(|v| v.as_array()) {
             // Description for non-object types (object classes handle their own description)
             if let Some(desc) = schema.get("description").and_then(|v| v.as_str()) {
                 emitter.write_doc_comment(&sanitize_description(desc));
             }
-            // Simple enum: ---@alias Name "v1" | "v2" | ...
             self.emit_enum_alias(emitter, name, enum_values);
         } else if let Some(one_of) = schema.get("oneOf").and_then(|v| v.as_array()) {
             if let Some(desc) = schema.get("description").and_then(|v| v.as_str()) {
                 emitter.write_doc_comment(&sanitize_description(desc));
             }
-            // oneOf with const values → alias
             if one_of
                 .iter()
                 .all(|item| item.get("const").is_some() || item.get("enum").is_some())
             {
                 self.emit_one_of_alias(emitter, name, one_of);
             } else {
-                // oneOf with mixed types → alias with type variants
                 self.emit_one_of_type_alias(walker, emitter, name, one_of);
             }
         } else if schema.get("anyOf").is_some() && schema.get("properties").is_none() {
@@ -147,10 +135,8 @@ impl SchemaConverter {
         } else if schema.get("properties").is_some()
             || schema.get("type").and_then(|v| v.as_str()) == Some("object")
         {
-            // Object → class (emit_object_class handles its own description)
             self.emit_object_class(walker, emitter, name, schema);
         } else {
-            // Fallback: emit as alias to the resolved type
             if let Some(desc) = schema.get("description").and_then(|v| v.as_str()) {
                 emitter.write_doc_comment(&sanitize_description(desc));
             }
@@ -233,21 +219,18 @@ impl SchemaConverter {
         name: &str,
         schema: &Value,
     ) {
-        // Description
         if let Some(desc) = schema.get("description").and_then(|v| v.as_str()) {
             emitter.write_doc_comment(&sanitize_description(desc));
         }
 
         emitter.write_class(name);
 
-        // Required fields set
         let required: Vec<&str> = schema
             .get("required")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
 
-        // Properties → fields
         if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
             for (field_name, field_schema) in props {
                 let desc = field_schema.get("description").and_then(|v| v.as_str());
@@ -257,7 +240,6 @@ impl SchemaConverter {
             }
         }
 
-        // additionalProperties → index signature
         if let Some(additional) = schema.get("additionalProperties") {
             if additional.is_object() {
                 let value_ty = self.resolve_type(walker, additional);
@@ -293,13 +275,11 @@ impl SchemaConverter {
         if let Some(arr) = schema.get("type").and_then(|v| v.as_array()) {
             return arr.iter().any(|t| t.as_str() == Some("null"));
         }
-        // anyOf with null
         if let Some(any_of) = schema.get("anyOf").and_then(|v| v.as_array()) {
             return any_of
                 .iter()
                 .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("null"));
         }
-        // oneOf with null
         if let Some(one_of) = schema.get("oneOf").and_then(|v| v.as_array()) {
             return one_of
                 .iter()
@@ -311,13 +291,11 @@ impl SchemaConverter {
     #[allow(clippy::only_used_in_recursion)]
     /// Resolve a schema node into a LuaLS type string.
     fn resolve_type(&self, walker: &SchemaWalker, schema: &Value) -> String {
-        // $ref → type name with prefix
         if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
             let name = SchemaWalker::ref_type_name(ref_str).unwrap_or("any");
             return format!("{}{}", self.type_prefix, name);
         }
 
-        // anyOf → union type (excluding null)
         if let Some(any_of) = schema.get("anyOf").and_then(|v| v.as_array()) {
             let types: Vec<String> = any_of
                 .iter()
@@ -334,7 +312,6 @@ impl SchemaConverter {
             return result;
         }
 
-        // oneOf → check if it's a string enum or union
         if let Some(one_of) = schema.get("oneOf").and_then(|v| v.as_array()) {
             let types: Vec<String> = one_of
                 .iter()
@@ -350,7 +327,6 @@ impl SchemaConverter {
             return types.join(" | ");
         }
 
-        // type field
         if let Some(type_val) = schema.get("type") {
             // Array type: ["string", "null"]
             if let Some(arr) = type_val.as_array() {
@@ -368,11 +344,9 @@ impl SchemaConverter {
                 return result;
             }
 
-            // Simple type
             if let Some(type_str) = type_val.as_str() {
                 match type_str {
                     "array" => {
-                        // Resolve items type
                         let item_type = if let Some(items) = schema.get("items") {
                             self.resolve_type(walker, items)
                         } else {
@@ -381,7 +355,6 @@ impl SchemaConverter {
                         return format!("{}[]", item_type);
                     }
                     "object" => {
-                        // Object with additionalProperties
                         if let Some(additional) = schema.get("additionalProperties") {
                             if additional.is_object() {
                                 let value_ty = self.resolve_type(walker, additional);
@@ -407,7 +380,6 @@ impl SchemaConverter {
             return variants.join(" | ");
         }
 
-        // const
         if let Some(const_val) = schema.get("const").and_then(|v| v.as_str()) {
             return format!("\"{}\"", const_val);
         }

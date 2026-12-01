@@ -279,8 +279,6 @@ fn check_general_type_compact(
         LuaType::Def(type_decl_id) => {
             check_ref_type_compact(context, type_decl_id, &compact_type, check_guard)
         }
-        // invaliad source type
-        // LuaType::Module(arc_intern) => todo!(),
 
         // function type
         LuaType::DocFunction(doc_func) => {
@@ -308,8 +306,6 @@ fn check_general_type_compact(
         LuaType::Generic(generic) => {
             check_generic_type_compact(context, generic, &compact_type, check_guard)
         }
-        // invalid source type
-        // LuaType::MemberPathExist(_) |
         LuaType::Instance(instantiate) => check_general_type_compact(
             context,
             instantiate.get_base(),

@@ -141,33 +141,27 @@ impl<'a> JsonLexer<'a> {
     }
 
     fn lex_number(&mut self) -> JsonTokenKind {
-        // Handle negative numbers
         if self.reader.current_char() == '-' {
             self.reader.bump();
         }
 
-        // Integer part
         if self.reader.current_char() == '0' {
             self.reader.bump();
         } else if self.reader.current_char().is_ascii_digit() {
             self.reader.eat_while(|c| c.is_ascii_digit());
         } else {
-            // Invalid number (just a minus sign or something else)
             return JsonTokenKind::TkUnknown;
         }
 
-        // Decimal part
         if self.reader.current_char() == '.' {
             self.reader.bump();
             if self.reader.current_char().is_ascii_digit() {
                 self.reader.eat_while(|c| c.is_ascii_digit());
             } else {
-                // Invalid number (decimal point without digits)
                 return JsonTokenKind::TkUnknown;
             }
         }
 
-        // Exponent part
         if self.reader.current_char() == 'e' || self.reader.current_char() == 'E' {
             self.reader.bump();
             if self.reader.current_char() == '+' || self.reader.current_char() == '-' {
@@ -176,7 +170,6 @@ impl<'a> JsonLexer<'a> {
             if self.reader.current_char().is_ascii_digit() {
                 self.reader.eat_while(|c| c.is_ascii_digit());
             } else {
-                // Invalid number (exponent without digits)
                 return JsonTokenKind::TkUnknown;
             }
         }
@@ -219,7 +212,6 @@ mod tests {
         let mut lexer = JsonLexer::new_with_state(reader, LexerState::Normal);
         let tokens = lexer.tokenize();
 
-        // Count different token types
         let mut string_count = 0;
         let mut number_count = 0;
         let mut keyword_count = 0;
@@ -305,7 +297,6 @@ mod tests {
         let mut lexer = JsonLexer::new_with_state(reader, LexerState::Normal);
         let tokens = lexer.tokenize();
 
-        // Should have proper structure tokens
         let has_left_brace = tokens.iter().any(|t| t.kind == JsonTokenKind::TkLeftBrace);
         let has_right_brace = tokens.iter().any(|t| t.kind == JsonTokenKind::TkRightBrace);
         let has_left_bracket = tokens

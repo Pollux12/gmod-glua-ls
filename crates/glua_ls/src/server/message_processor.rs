@@ -23,7 +23,6 @@ pub(super) enum InitOutcome {
     Closed,
 }
 
-/// Server initialization and message processing state
 pub(super) struct ServerMessageProcessor {
     initialization_complete: bool,
     /// Whether the client sent `shutdown`: requests are refused from then on
@@ -64,14 +63,12 @@ impl ServerMessageProcessor {
         }
     }
 
-    /// Process message during normal operation (after initialization)
     pub(super) async fn process_message(
         &mut self,
         msg: Message,
         connection: &mut AsyncConnection,
         server_context: &mut context::ServerContext,
     ) -> Result<bool, Box<dyn Error + Sync + Send>> {
-        // During normal operation, process all messages
         self.handle_message(msg, connection, server_context).await
     }
 
@@ -107,7 +104,6 @@ impl ServerMessageProcessor {
         self.shutdown_requested
     }
 
-    /// Process all pending messages after initialization
     pub(super) async fn process_pending_messages(
         &mut self,
         connection: &mut AsyncConnection,

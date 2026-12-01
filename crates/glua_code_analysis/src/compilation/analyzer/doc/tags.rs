@@ -174,7 +174,7 @@ pub fn get_owner_id(
                 LuaVarExpr::IndexExpr(index_expr) => {
                     let member_id = LuaMemberId::new(index_expr.get_syntax_id(), analyzer.file_id);
                     Some(LuaSemanticDeclId::Member(member_id))
-                } // _ => None,
+                }
             }
         }
         LuaAst::LuaLocalStat(local_stat) => {

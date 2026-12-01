@@ -1657,7 +1657,7 @@ mod test {
     }
 
     // -----------------------------------------------------------------------
-    // Metadata-driven guard recognition tests (Phase 2)
+    // Metadata-driven guard recognition tests
     // -----------------------------------------------------------------------
 
     /// A custom global guard function (not named `IsValid`) with TypeGuard
@@ -1747,7 +1747,7 @@ mod test {
     }
 
     // -----------------------------------------------------------------------
-    // Colon-call self-guard branch tests (Phase 2 / R4)
+    // Colon-call self-guard branch tests
     // -----------------------------------------------------------------------
 
     /// A colon-call whose method has NO guard metadata should not suppress

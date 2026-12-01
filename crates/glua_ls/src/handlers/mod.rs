@@ -89,7 +89,6 @@ capabilities!(modules: {
     document_highlight => DocumentHighlightCapabilities,
     document_formatting => DocumentFormattingCapabilities,
     document_range_formatting => DocumentRangeFormattingCapabilities,
-    // document_type_format => DocumentTypeFormattingCapabilities,
     completion => CompletionCapabilities,
     inlay_hint => InlayHintCapabilities,
     definition => DefinitionCapabilities,

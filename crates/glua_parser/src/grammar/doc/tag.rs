@@ -601,7 +601,6 @@ fn parse_tag_cast(p: &mut LuaDocParser) -> DocParseResult {
         }
     }
 
-    // 切换回正常状态
     parse_op_type(p)?;
     while p.current_token() == LuaTokenKind::TkComma {
         p.bump();
@@ -617,7 +616,6 @@ fn parse_cast_expr(p: &mut LuaDocParser) -> DocParseResult {
     let m = p.mark(LuaSyntaxKind::NameExpr);
     p.bump();
     let mut cm = m.complete(p);
-    // 处理多级字段访问
     while p.current_token() == LuaTokenKind::TkDot {
         let index_m = cm.precede(p, LuaSyntaxKind::IndexExpr);
         p.bump();
@@ -799,8 +797,8 @@ fn parse_tag_fileparam(p: &mut LuaDocParser) -> DocParseResult {
     p.set_lexer_state(LuaDocLexerState::Normal);
     let m = p.mark(LuaSyntaxKind::DocTagFileparam);
     p.bump();
-    expect_token(p, LuaTokenKind::TkName)?; // param name
-    parse_type(p)?; // type
+    expect_token(p, LuaTokenKind::TkName)?;
+    parse_type(p)?;
     p.set_lexer_state(LuaDocLexerState::Description);
     parse_description(p);
     Ok(m.complete(p))
@@ -852,10 +850,8 @@ fn parse_tag_attribute(p: &mut LuaDocParser) -> DocParseResult {
     let m = p.mark(LuaSyntaxKind::DocTagAttribute);
     p.bump();
 
-    // 解析属性名称
     expect_token(p, LuaTokenKind::TkName)?;
 
-    // 解析参数列表
     parse_type_attribute(p)?;
 
     p.set_lexer_state(LuaDocLexerState::Description);
@@ -886,20 +882,18 @@ fn parse_type_attribute(p: &mut LuaDocParser) -> DocParseResult {
 // ---@generic [attribute] T
 pub fn parse_tag_attribute_use(p: &mut LuaDocParser, allow_description: bool) -> DocParseResult {
     let m = p.mark(LuaSyntaxKind::DocTagAttributeUse);
-    p.bump(); // consume '['
+    p.bump();
 
     while p.current_token() == LuaTokenKind::TkName {
         parse_doc_attribute_use(p)?;
         if p.current_token() != LuaTokenKind::TkComma {
             break;
         }
-        p.bump(); // consume comma
+        p.bump();
     }
 
-    // 期望结束符号 ']'
     expect_token(p, LuaTokenKind::TkRightBracket)?;
 
-    // 属性使用解析完成后, 重置状态
     if allow_description {
         p.set_lexer_state(LuaDocLexerState::Description);
         parse_description(p);
@@ -914,10 +908,8 @@ pub fn parse_tag_attribute_use(p: &mut LuaDocParser, allow_description: bool) ->
 fn parse_doc_attribute_use(p: &mut LuaDocParser) -> DocParseResult {
     let m = p.mark(LuaSyntaxKind::DocAttributeUse);
 
-    // attribute 被视为类型
     parse_type(p)?;
 
-    // 解析参数列表, 允许没有参数的特性在使用时省略括号
     if p.current_token() == LuaTokenKind::TkLeftParen {
         parse_attribute_arg_list(p)?;
     }
@@ -925,12 +917,10 @@ fn parse_doc_attribute_use(p: &mut LuaDocParser) -> DocParseResult {
     Ok(m.complete(p))
 }
 
-// 解析属性参数列表
 fn parse_attribute_arg_list(p: &mut LuaDocParser) -> DocParseResult {
     let m = p.mark(LuaSyntaxKind::DocAttributeCallArgList);
-    p.bump(); // consume '('
+    p.bump();
 
-    // 解析参数值列表
     if p.current_token() != LuaTokenKind::TkRightParen {
         loop {
             if p.current_token() == LuaTokenKind::TkEof {
@@ -940,7 +930,7 @@ fn parse_attribute_arg_list(p: &mut LuaDocParser) -> DocParseResult {
             if p.current_token() != LuaTokenKind::TkComma {
                 break;
             }
-            p.bump(); // consume comma
+            p.bump();
             if p.current_token() == LuaTokenKind::TkRightParen {
                 break; // trailing comma
             }
@@ -951,7 +941,6 @@ fn parse_attribute_arg_list(p: &mut LuaDocParser) -> DocParseResult {
     Ok(m.complete(p))
 }
 
-// 解析单个属性参数
 fn parse_attribute_arg(p: &mut LuaDocParser) -> DocParseResult {
     let m = p.mark(LuaSyntaxKind::LiteralExpr);
 

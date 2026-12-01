@@ -50,7 +50,6 @@ impl Checker for RedefinedLocalChecker {
             &syntax_registrations,
         );
 
-        // Add the diagnostic
         for decl_id in diagnostics {
             if let Some(decl) = decl_tree.get_decl(&decl_id) {
                 context.add_diagnostic(
@@ -79,7 +78,6 @@ fn check_scope_for_redefined_locals(
     let should_add_to_parent = should_add_to_parent_scope(scope);
     let scope_change_start = changes.len();
 
-    // Check the declarations in the current scope
     for child in scope.get_children() {
         if let ScopeOrDeclId::Decl(decl_id) = child
             && let Some(decl) = decl_tree.get_decl(decl_id)
@@ -117,16 +115,13 @@ fn check_scope_for_redefined_locals(
                         continue;
                     }
 
-                    // Redefinition found, record the diagnostic
                     diagnostics.insert(*decl_id);
                 }
-                // Add the current declaration to the map
                 insert_visible_local(visible_locals, changes, name, *decl_id);
             }
         }
     }
 
-    // Check child scopes
     for child in scope.get_children() {
         if let ScopeOrDeclId::Scope(scope_id) = child
             && let Some(child_scope) = decl_tree.get_scope(scope_id)
@@ -145,7 +140,6 @@ fn check_scope_for_redefined_locals(
         }
     }
 
-    // Update to the parent scope
     if !should_add_to_parent {
         rollback_visible_locals(visible_locals, changes, scope_change_start);
     }
@@ -369,7 +363,6 @@ fn table_arg_range(
         .map(|arg| arg.syntax_id.get_range())
 }
 
-/// Checks whether it needs to be added to the parent scope
 fn should_add_to_parent_scope(scope: &LuaScope) -> bool {
     scope.get_kind() == LuaScopeKind::FuncStat
         || scope.get_kind() == LuaScopeKind::LocalOrAssignStat

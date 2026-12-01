@@ -256,7 +256,6 @@ fn infer_member_type_pass_flow(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     index_expr: LuaIndexExpr,
-    // prefix_type: &LuaType,
     member_type: LuaType,
 ) -> InferResult {
     if !index_expr_has_flow_node(db, cache, &index_expr) {
@@ -761,7 +760,6 @@ fn infer_member_by_member_key_with_table_guard(
             infer_guard,
             table_member_lookup_guard,
         ),
-        // LuaType::Module(_) => todo!(),
         LuaType::Tuple(tuple_type) => infer_tuple_member(db, cache, tuple_type, index_expr),
         LuaType::Object(object_type) => infer_object_member(db, cache, object_type, index_expr),
         LuaType::Union(union_type) => infer_union_member(
@@ -2685,7 +2683,6 @@ fn infer_custom_type_member(
         return Ok(dynamic_field.typ);
     }
 
-    // Handle `key` being an expression
     if let LuaIndexKey::Expr(expr) = index_key
         && let Some(keys) = get_expr_member_key(db, cache, &expr)
     {
@@ -2887,7 +2884,7 @@ fn get_expr_key_members(
 
 fn get_all_member_key(db: &DbIndex, origin_type: &LuaType) -> Option<Vec<LuaMemberKey>> {
     let mut result = Vec::new();
-    let mut stack = vec![origin_type.clone()]; // Stack used for iterative processing
+    let mut stack = vec![origin_type.clone()];
     let mut visited = FxHashSet::default();
 
     while let Some(current_type) = stack.pop() {
@@ -2906,7 +2903,7 @@ fn get_all_member_key(db: &DbIndex, origin_type: &LuaType) -> Option<Vec<LuaMemb
                             result.push((*i).into());
                         }
                         LuaType::Ref(_) => {
-                            stack.push(typ.clone()); // Push the Ref type onto the stack for further processing
+                            stack.push(typ.clone());
                         }
                         _ => {}
                     }
@@ -2915,7 +2912,7 @@ fn get_all_member_key(db: &DbIndex, origin_type: &LuaType) -> Option<Vec<LuaMemb
             LuaType::Union(union_type) => {
                 for typ in union_type.types() {
                     if let LuaType::Ref(_) = typ {
-                        stack.push(typ.clone()); // Push onto the stack
+                        stack.push(typ.clone());
                     }
                 }
             }
@@ -3417,7 +3414,6 @@ pub fn infer_member_by_operator(
         LuaType::Def(decl_id) => {
             infer_member_by_index_custom_type(db, cache, decl_id, index_expr, infer_guard)
         }
-        // LuaType::Module(arc) => todo!(),
         LuaType::Array(array_type) => {
             infer_member_by_index_array(db, cache, array_type.get_base(), index_expr)
         }
@@ -3906,7 +3902,6 @@ fn infer_member_by_index_custom_type(
         }
     }
 
-    // find member by key in super
     if type_decl.is_class()
         && let Some(super_types) =
             visible_super_types_for_index(db, cache, prefix_type_id, &index_expr)
@@ -4129,7 +4124,6 @@ fn infer_member_by_index_generic(
         }
     }
 
-    // for supers
     if let Some(supers) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr) {
         for super_type in supers {
             let result = infer_member_by_operator(

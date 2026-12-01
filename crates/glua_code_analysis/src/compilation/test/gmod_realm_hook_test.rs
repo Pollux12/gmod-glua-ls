@@ -1493,9 +1493,7 @@ mod test {
             .cloned()
             .expect("expected realm metadata");
 
-        // File should be shared (sh_ prefix)
         assert_eq!(metadata.inferred_realm, GmodRealm::Shared);
-        // But branch ranges should contain a Client range
         assert!(
             metadata
                 .branch_realm_ranges
@@ -1656,7 +1654,6 @@ mod test {
     fn test_directory_over_filename_precedence_client_init_lua() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
-        // The bug case: pac3/lua/pac3/client/init.lua should be Client, not Server
         let file_id = ws.def_file("lua/pac3/client/init.lua", "local x = true");
 
         assert_eq!(
@@ -1673,7 +1670,6 @@ mod test {
     fn test_directory_over_filename_precedence_server_shared_lua() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
-        // server/shared.lua should be Server, not Shared
         let file_id = ws.def_file("lua/pac3/server/shared.lua", "local x = true");
 
         assert_eq!(
@@ -1690,7 +1686,6 @@ mod test {
     fn test_filename_prefix_takes_precedence_over_directory() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
-        // cl_something.lua in server directory should still be Client (prefix > directory)
         let file_id = ws.def_file("lua/pac3/server/cl_something.lua", "local x = true");
 
         assert_eq!(
@@ -1737,7 +1732,6 @@ mod test {
     fn test_cl_init_lua_is_client() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
-        // cl_init.lua should still be detected as Client
         let file_id = ws.def_file("lua/entities/cl_init.lua", "local x = true");
 
         assert_eq!(
@@ -1754,7 +1748,6 @@ mod test {
     fn test_shared_directory_detection() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
-        // Files in shared/ directory should be detected as Shared
         let file_id = ws.def_file(
             "lua/pac3/core/shared/hash.lua",
             "function pac.Hash(obj) end",
@@ -1774,7 +1767,6 @@ mod test {
     fn test_sh_directory_detection() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
-        // Files in sh/ directory should be detected as Shared
         let file_id = ws.def_file("lua/pac3/sh/util.lua", "local x = true");
 
         assert_eq!(
@@ -1893,9 +1885,7 @@ mod test {
             .cloned()
             .expect("expected realm metadata");
 
-        // File should be shared (sh_ prefix)
         assert_eq!(metadata.inferred_realm, GmodRealm::Shared);
-        // But there should be a Client branch range covering code after the early-return guard
         assert!(
             metadata
                 .branch_realm_ranges
@@ -1925,9 +1915,7 @@ mod test {
             .cloned()
             .expect("expected realm metadata");
 
-        // File should be shared (sh_ prefix)
         assert_eq!(metadata.inferred_realm, GmodRealm::Shared);
-        // But there should be a Server branch range covering code after the early-return guard
         assert!(
             metadata
                 .branch_realm_ranges
@@ -1957,9 +1945,7 @@ mod test {
             .cloned()
             .expect("expected realm metadata");
 
-        // File should be shared (sh_ prefix)
         assert_eq!(metadata.inferred_realm, GmodRealm::Shared);
-        // But there should be a Server branch range covering code after the early-return guard
         assert!(
             metadata
                 .branch_realm_ranges
@@ -2021,9 +2007,7 @@ print(\"server-only\")
             .cloned()
             .expect("expected realm metadata");
 
-        // File should be shared (sh_ prefix)
         assert_eq!(metadata.inferred_realm, GmodRealm::Shared);
-        // Should have a Client branch range for the nested early-return
         assert!(
             metadata
                 .branch_realm_ranges
@@ -2103,7 +2087,6 @@ print(\"server-only\")
             .get_realm_file_metadata(&stool_file)
             .expect("stool file should have realm metadata");
 
-        // The stool file should be Shared (default), NOT Server
         assert_eq!(
             stool_metadata.inferred_realm,
             GmodRealm::Shared,
@@ -2119,9 +2102,7 @@ print(\"server-only\")
             .get_realm_file_metadata(&_weapon_shared)
             .expect("weapon shared should have realm metadata");
 
-        // Verify the weapon init is correctly Server (filename detection: init.lua)
         assert_eq!(weapon_init_metadata.inferred_realm, GmodRealm::Server);
-        // Verify the weapon shared is correctly Shared (filename detection: shared.lua)
         assert_eq!(weapon_shared_metadata.inferred_realm, GmodRealm::Shared);
     }
 
@@ -2134,15 +2115,12 @@ print(\"server-only\")
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
 
-        // A server-side addon file that includes its own "duplicator.lua" helper
         let _server_init = ws.def_file("lua/server/sv_init.lua", r#"include("duplicator.lua")"#);
-        // The sibling file it INTENDS to include
         let _server_helper = ws.def_file(
             "lua/server/duplicator.lua",
             "-- server-side duplicator helper",
         );
 
-        // An unrelated stool file with the same base name — should NOT be affected
         let stool_file = ws.def_file(
             "gamemodes/sandbox/entities/weapons/gmod_tool/stools/duplicator.lua",
             r##"
@@ -2160,9 +2138,6 @@ print(\"server-only\")
             .get_realm_file_metadata(&stool_file)
             .expect("stool file should have realm metadata");
 
-        // The stool file should be Shared (default realm), NOT Server.
-        // If fuzzy resolution incorrectly matches the include("duplicator.lua") call
-        // in sv_init.lua to this stool file, include propagation would leak Server realm.
         assert_eq!(
             metadata.inferred_realm,
             GmodRealm::Shared,
@@ -2191,7 +2166,6 @@ print(\"server-only\")
 
         let infer_index = ws.get_db_mut().get_gmod_infer_index();
 
-        // sv_init.lua has Server filename prefix — must stay Server
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&sv_init_file_id)
@@ -2200,8 +2174,6 @@ print(\"server-only\")
             "sv_init.lua should be Server (filename hint)",
         );
 
-        // utils.lua receives both a Server hint (via include propagation) and a Client hint
-        // (via AddCSLuaFile) — the two hints must both be kept → Shared
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&utils_file_id)
@@ -2232,9 +2204,7 @@ print(\"server-only\")
         );
     }
 
-    /// Tests Fix #2 variant: when a file already has a Server filename hint, that hint
-    /// takes priority over any dependency-derived hints.
-    /// `sv_boot.lua` calling `AddCSLuaFile()` with no args should still be Server.
+    /// When a file already has a Server filename hint, that hint takes priority over any dependency-derived hints: `sv_boot.lua` calling `AddCSLuaFile()` with no args still resolves to Server.
     #[gtest]
     fn test_addcsluafile_no_args_in_server_file() {
         let mut ws = VirtualWorkspace::new();
@@ -2252,16 +2222,13 @@ print(\"server-only\")
         );
     }
 
-    /// Tests Fix #4 (3+ hints): when a file accumulates three or more dependency hints
-    /// covering multiple realms, the resolution must still produce a valid result (Shared)
-    /// rather than panicking or picking arbitrarily.
+    /// A file that accumulates three or more dependency hints covering multiple realms must still resolve to a valid realm (Shared), not panic or pick arbitrarily.
     #[gtest]
     fn test_three_dependency_hints_resolve_to_shared() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
 
         let utils_file_id = ws.def_file("lua/utils.lua", "return {}");
-        // sv_main.lua: include → Server hint on utils.lua, AddCSLuaFile → Client hint on utils.lua
         ws.def_file(
             "lua/sv_main.lua",
             r#"
@@ -2269,7 +2236,6 @@ print(\"server-only\")
             AddCSLuaFile("utils.lua")
             "#,
         );
-        // A second caller via require → Shared hint on utils.lua
         ws.def_file("lua/sh_loader.lua", r#"require("utils")"#);
 
         assert_eq!(
@@ -2282,8 +2248,7 @@ print(\"server-only\")
         );
     }
 
-    /// Tests Fix #5 (iteration cap): include propagation must reach at least 5 levels deep
-    /// so that a chain sv_root → a → b → c → d → e all resolve to Server.
+    /// Include propagation must reach at least 5 levels deep, so a chain sv_root → a → b → c → d → e all resolves to Server.
     #[gtest]
     fn test_include_chain_deeper_than_three_levels() {
         let mut ws = VirtualWorkspace::new();
@@ -2296,7 +2261,6 @@ print(\"server-only\")
         let c_id = ws.def_file("lua/c.lua", r#"include("d.lua")"#);
         let b_id = ws.def_file("lua/b.lua", r#"include("c.lua")"#);
         let a_id = ws.def_file("lua/a.lua", r#"include("b.lua")"#);
-        // Root has a Server filename hint and starts the chain
         ws.def_file("lua/sv_root.lua", r#"include("a.lua")"#);
 
         let infer_index = ws.get_db_mut().get_gmod_infer_index();
@@ -2378,7 +2342,6 @@ print(\"server-only\")
             .cloned()
             .expect("expected realm metadata");
 
-        // Annotation (client) must override the sv_ filename hint (server)
         assert_eq!(
             metadata.inferred_realm,
             GmodRealm::Client,
@@ -2404,7 +2367,6 @@ print(\"server-only\")
         let ids = ws.def_files(vec![
             ("lua/a.lua", r#"include("b.lua")"#),
             ("lua/b.lua", r#"include("a.lua")"#),
-            // sv_entry.lua has Server filename hint and seeds the cycle
             ("lua/sv_entry.lua", r#"include("a.lua")"#),
         ]);
         let a_id = ids[0];
@@ -2470,8 +2432,6 @@ print(\"server-only\")
 
         let infer_index = ws.get_db_mut().get_gmod_infer_index();
 
-        // AddCSLuaFile no longer adds a Server hint to the source file.
-        // loader.lua has no filename hint and no dependency hints → default Shared.
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&loader_id)
@@ -2480,7 +2440,6 @@ print(\"server-only\")
             "loader.lua calling AddCSLuaFile should be Shared (no source hint, default realm)",
         );
 
-        // The target is always marked Client by AddCSLuaFile
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&helpers_id)
@@ -2512,8 +2471,6 @@ print(\"server-only\")
 
         let infer_index = ws.get_db_mut().get_gmod_infer_index();
 
-        // AddCSLuaFile no longer adds hints to the source file.
-        // loader.lua defaults to Shared (no filename hint, no dependency hints).
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&loader_id)
@@ -2522,7 +2479,6 @@ print(\"server-only\")
             "loader.lua with AddCSLuaFile in else-block should be Shared (default, no source hints)",
         );
 
-        // helpers.lua is always Client (targeted by AddCSLuaFile)
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&helpers_id)
@@ -2555,7 +2511,6 @@ print(\"server-only\")
 
         let infer_index = ws.get_db_mut().get_gmod_infer_index();
 
-        // sv_main.lua retains Server from its filename hint
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&sv_main_id)
@@ -2564,8 +2519,6 @@ print(\"server-only\")
             "sv_main.lua should be Server (filename hint wins over branch content)",
         );
 
-        // helpers.lua is not loaded by this branch: sv_main.lua is server-only, so
-        // the CLIENT branch is not reachable for load propagation.
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&helpers_id)
@@ -2614,8 +2567,6 @@ print(\"server-only\")
             "sh_config.lua should be Shared (sh_ filename hint)",
         );
 
-        // helper.lua receives Server via forward propagation from sv_main.
-        // No backward propagation from sh_config — a server file can include shared files.
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&helper_id)
@@ -2811,7 +2762,6 @@ print(\"server-only\")
 
         let infer_index = ws.get_db_mut().get_gmod_infer_index();
 
-        // sv_main.lua keeps Server from filename hint
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&sv_main_id)
@@ -2820,8 +2770,6 @@ print(\"server-only\")
             "sv_main.lua should be Server (filename hint)",
         );
 
-        // helpers.lua gets Client (AddCSLuaFile component) + Server (include propagation from sv_main)
-        // {Client, Server} → Shared
         assert_eq!(
             infer_index
                 .get_realm_file_metadata(&target_id)

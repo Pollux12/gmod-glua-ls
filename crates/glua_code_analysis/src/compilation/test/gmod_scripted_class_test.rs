@@ -1189,7 +1189,6 @@ end
             .filter_map(|m| m.get_key().get_name().map(|n| n.to_string()))
             .collect();
 
-        // Should have Get/Set for Health, Name, Active + backing fields
         assert!(
             member_names.contains(&"GetHealth".to_string()),
             "missing GetHealth in {member_names:?}"
@@ -3850,7 +3849,6 @@ end
         ws.update_emmyrc(emmyrc);
         ws.def_gmod_call_arg_builtins();
 
-        // Legacy assignment form (ENT.Type = "nextbot")
         ws.def_file(
             "lua/entities/base_nextbot/shared.lua",
             r#"
@@ -4327,7 +4325,6 @@ end
         ws.enable_check(DiagnosticCode::UndefinedMethod);
 
         let file_ids = ws.def_files(vec![
-            // The base gamemode the root workspace derives from.
             (
                 "gamemodes/sandbox/gamemode/init.lua",
                 r#"
@@ -4863,11 +4860,9 @@ end
         let db = ws.get_db_mut();
         let class_id = LuaTypeDeclId::global("MyPanel");
 
-        // Class should exist
         let decl = db.get_type_index().get_type_decl(&class_id);
         assert!(decl.is_some(), "MyPanel class should be created");
 
-        // Should have DPanel as super type
         let super_types: Vec<_> = db
             .get_type_index()
             .get_super_types_iter(&class_id)
@@ -5885,8 +5880,6 @@ end
         ws.enable_check(DiagnosticCode::UncheckedNilAccess);
         ws.enable_check(DiagnosticCode::NeedCheckNil);
 
-        // Case 1: Valid self-assignment registration — PANEL = vgui.RegisterTable(PANEL, ...)
-        // This SHOULD bind the table literal and NOT produce nil diagnostics.
         let valid_file_id = ws.def_file(
             "lua/vgui/register_table_self_assign.lua",
             r#"
@@ -6141,8 +6134,6 @@ end
                 DiagnosticCode::UndefinedField.get_name().to_string(),
             )),
         ];
-        // The RegisterTable call should still synthesize the panel class,
-        // so `self.Btn` inside Init should NOT produce nil/undefined diagnostics.
         let has_nil_diag = diagnostics.iter().any(|d| nil_codes.contains(&d.code));
         assert!(
             !has_nil_diag,
@@ -7574,7 +7565,6 @@ end
         "#,
         );
 
-        // Verify collection
         let metadata = ws
             .get_db_mut()
             .get_gmod_class_metadata_index()
@@ -7588,7 +7578,6 @@ end
             metadata.network_var_element_calls.len()
         );
 
-        // Verify synthesis
         let db = ws.get_db_mut();
         let class_id = LuaTypeDeclId::global("nve_entity");
         let owner = LuaMemberOwner::Type(class_id);
@@ -7692,7 +7681,6 @@ end
             ),
         ]);
 
-        // Verify base entity has the NetworkVar members
         {
             let db = ws.get_db_mut();
             let base_class_id = LuaTypeDeclId::global("base_glide_car");
@@ -7715,7 +7703,6 @@ end
             );
         }
 
-        // Verify derived entity inherits from base
         {
             let db = ws.get_db_mut();
             let derived_class_id = LuaTypeDeclId::global("fl_dodge_charger");
@@ -7767,7 +7754,6 @@ end
             .filter_map(|m| m.get_key().get_name().map(|n| n.to_string()))
             .collect();
 
-        // 3-arg NetworkVar
         assert!(
             member_names.contains(&"GetSpeed".to_string()),
             "missing GetSpeed in {member_names:?}"
@@ -7776,7 +7762,6 @@ end
             member_names.contains(&"SetSpeed".to_string()),
             "missing SetSpeed in {member_names:?}"
         );
-        // 2-arg NetworkVar
         assert!(
             member_names.contains(&"GetLabel".to_string()),
             "missing GetLabel in {member_names:?}"
@@ -7785,7 +7770,6 @@ end
             member_names.contains(&"SetLabel".to_string()),
             "missing SetLabel in {member_names:?}"
         );
-        // NetworkVarElement
         assert!(
             member_names.contains(&"GetPosition".to_string()),
             "missing GetPosition in {member_names:?}"
@@ -8455,7 +8439,6 @@ end
     "#,
         );
 
-        // Check: cl_init.lua should have no UndefinedField diagnostics
         let diagnostics = ws
             .analysis
             .diagnose_file(cl_file_id, CancellationToken::new())
@@ -8780,7 +8763,6 @@ end
     "##,
         );
 
-        // First check: members should exist on base_glide class
         let member_names: Vec<String> = {
             let db = ws.get_db_mut();
             let class_id = LuaTypeDeclId::global("base_glide");
@@ -8822,7 +8804,6 @@ end
             member_names
         };
 
-        // Second check: no UndefinedField diagnostics within the same file
         let diagnostics = ws
             .analysis
             .diagnose_file(file_id, CancellationToken::new())
@@ -9611,7 +9592,6 @@ end
         ws.def_gmod_call_arg_builtins();
         ws.enable_check(DiagnosticCode::UndefinedField);
 
-        // Class defined in file A
         ws.def_file(
             "lua/entities/base_glide_car/shared.lua",
             r#"
@@ -9623,7 +9603,6 @@ end
             "#,
         );
 
-        // Dynamic field used in file B
         let file_id = ws.def_file(
             "lua/entities/base_glide_car/init.lua",
             r#"
@@ -10158,7 +10137,6 @@ end
             "#,
         );
 
-        // selfTbl is typed as `table` (no @type annotation)
         let file_id = ws.def_file(
             "lua/entities/base_glide_car/sv_braking.lua",
             r#"
@@ -12219,7 +12197,6 @@ end
         let class_id = LuaTypeDeclId::global("dual_realm_ent");
         let owner = LuaMemberOwner::Type(class_id.clone());
 
-        // Get all members of the class
         let members = db.get_member_index().get_members(&owner);
         let fuel_members: Vec<_> = members
             .unwrap_or_default()
@@ -12231,7 +12208,6 @@ end
             })
             .collect();
 
-        // We expect BOTH definitions (init.lua server + shared.lua client)
         assert!(
             fuel_members.len() >= 2,
             "Expected at least 2 member definitions for GetFuelAmountUnits on dual_realm_ent, got {} from files {:?}",
@@ -12271,7 +12247,6 @@ end
 
         let db = ws.get_db_mut();
 
-        // Verify the class type was created
         let class_id = LuaTypeDeclId::global("TestDermaPanel");
         let class_decl = db.get_type_index().get_type_decl(&class_id);
         assert!(
@@ -12279,7 +12254,6 @@ end
             "TestDermaPanel class should be created"
         );
 
-        // Verify the global was registered
         let global_decl_ids = db.get_global_index().get_global_decl_ids("TestDermaPanel");
         assert!(
             global_decl_ids.is_some(),
@@ -12321,7 +12295,6 @@ end
 
         let db = ws.get_db_mut();
 
-        // Each weapon's class should own only its own field
         let weapon_a_members = db
             .get_member_index()
             .get_members(&LuaMemberOwner::Type(LuaTypeDeclId::global("weapon_a")))
@@ -12358,7 +12331,6 @@ end
             "weapon_b should NOT contain UniqueFieldA from weapon_a, got {weapon_b_names:?}"
         );
 
-        // Neither field should be left on the global SWEP path after migration
         let global_swep_members = db
             .get_member_index()
             .get_members(&LuaMemberOwner::GlobalPath(GlobalId::new("SWEP")));
@@ -12531,8 +12503,7 @@ end
         "#,
         );
 
-        // The scoped-class detection must produce a `gamemode_sandbox` class (folder
-        // name `sandbox` with the `gamemode_` prefix), not plain `sandbox`.
+        // Folder name `sandbox` plus the scope's `gamemode_` prefix, not plain `sandbox`.
         let info = ws
             .get_db_mut()
             .get_gmod_infer_index()
@@ -12554,8 +12525,7 @@ end
 
     #[gtest]
     fn test_gamemode_scope_nested_entities_resolve_to_entity_scope() {
-        // A file under `gamemodes/<name>/gamemode/entities/<ent>/...` must be detected
-        // as the ENT scope (class name = ent folder), not as the outer gamemode scope.
+        // The nested `entities/<ent>` path is the ENT scope (class name = ent folder), not the outer gamemode scope.
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = Emmyrc::default();
         emmyrc.gmod.enabled = true;
@@ -12859,8 +12829,6 @@ GM.TestValue = 1"#,
         "#,
         );
 
-        // Assertion 1: `Sandbox` member was synthesized on `gamemode_darkrp`
-        // and points at `LuaType::Ref(gamemode_sandbox)`.
         let derived_id = LuaTypeDeclId::global("gamemode_darkrp");
         let db = ws.get_db_mut();
         let owner = LuaMemberOwner::Type(derived_id);
@@ -12885,7 +12853,6 @@ GM.TestValue = 1"#,
             bound.as_type()
         );
 
-        // Assertion 2: no UndefinedField diagnostic on `self.Sandbox.SetupMove`.
         let diagnostics = ws
             .analysis
             .diagnose_file(call_file, CancellationToken::new())
@@ -13016,8 +12983,6 @@ GM.TestValue = 1"#,
             .get_member_index()
             .get_member_item(&owner, &key)
             .expect("expected a Sandbox member (user-written) on gamemode_darkrp");
-        // Exactly one member id — the user's explicit assignment. No synthetic
-        // duplicate should have been added on top of it.
         let count = match member_item {
             crate::LuaMemberIndexItem::One(_) => 1,
             crate::LuaMemberIndexItem::Many(ids) => ids.len(),
@@ -13405,7 +13370,6 @@ GM.TestValue = 1"#,
             ),
         ]);
 
-        // Verify the delegating entity has the NetworkVar members from the target
         let db = ws.get_db_mut();
         let class_id = LuaTypeDeclId::global("edit_sky");
         let owner = LuaMemberOwner::Type(class_id);
@@ -13521,7 +13485,6 @@ GM.TestValue = 1"#,
         ws.update_emmyrc(emmyrc);
         ws.def_gmod_call_arg_builtins();
 
-        // Test direct call: scripted_ents.GetMember("class", "method")(self)
         ws.def_files(vec![
             (
                 "lua/entities/target_ent/init.lua",
@@ -13575,7 +13538,6 @@ GM.TestValue = 1"#,
         ws.update_emmyrc(emmyrc);
         ws.def_gmod_call_arg_builtins();
 
-        // Verify the target entity still has its own NetworkVar members
         ws.def_files(vec![
             (
                 "lua/entities/target_ent/init.lua",
@@ -13598,7 +13560,6 @@ GM.TestValue = 1"#,
 
         let db = ws.get_db_mut();
 
-        // Target should still have its members
         let target_class_id = LuaTypeDeclId::global("target_ent");
         let target_owner = LuaMemberOwner::Type(target_class_id);
         let target_members = db
@@ -13614,7 +13575,6 @@ GM.TestValue = 1"#,
             "target_ent missing GetSpeed in {target_names:?}"
         );
 
-        // Delegating entity should also have the members
         let deleg_class_id = LuaTypeDeclId::global("delegating_ent");
         let deleg_owner = LuaMemberOwner::Type(deleg_class_id);
         let deleg_members = db
@@ -13828,7 +13788,6 @@ GM.TestValue = 1"#,
         ws.update_emmyrc(emmyrc);
         ws.def_gmod_call_arg_builtins();
 
-        // Delegation to a nonexistent class should not crash
         ws.def_file(
             "lua/entities/edit_sky/init.lua",
             r#"
@@ -13846,7 +13805,6 @@ GM.TestValue = 1"#,
             .get_member_index()
             .get_members(&owner)
             .expect("expected members");
-        // Should not have get/set members from the nonexistent class
         let member_names: Vec<_> = members
             .iter()
             .filter_map(|m| m.get_key().get_name().map(|n| n.to_string()))
@@ -13903,13 +13861,11 @@ GM.TestValue = 1"#,
         let x_display = ws.humanize_type(x_type.clone());
         let y_display = ws.humanize_type(y_type.clone());
 
-        // Region A: self.value = "stringval" → x should resolve to string
         assert!(
             x_display.contains("string"),
             "PanelA region: self.value should resolve to string, got {x_display:?}"
         );
 
-        // Region B: self.value = 123 → y should resolve to number/integer
         assert!(
             y_display.contains("number")
                 || y_display.contains("integer")
@@ -13920,7 +13876,6 @@ GM.TestValue = 1"#,
             "PanelB region: self.value should resolve to number/integer, got {y_display:?} ({y_type:?})"
         );
 
-        // The two types must be distinct — collapse would make them identical
         assert_ne!(
             x_type, y_type,
             "self.value types should differ across regions (collapse detected): \

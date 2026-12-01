@@ -91,12 +91,10 @@ pub fn build_label_parts(semantic_model: &SemanticModel, typ: &LuaType) -> Vec<I
             }
         }
     }
-    // Deduplicate
     let parts: Vec<InlayHintLabelPart> = parts
         .into_iter()
         .unique_by(|part| part.value.clone())
         .collect();
-    // Move the "?" label to the end
     let mut normal_parts = Vec::new();
     let mut nil_parts = Vec::new();
     for part in parts {
@@ -115,7 +113,6 @@ pub fn build_label_parts(semantic_model: &SemanticModel, typ: &LuaType) -> Vec<I
         }
         result.push(part);
     }
-    // If there is only a single `nil` label, change it to ": nil"
     if result.len() == 1 && result[0].value == "?" {
         result[0].value = ": nil".to_string();
     }

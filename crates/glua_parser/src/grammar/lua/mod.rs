@@ -26,7 +26,6 @@ pub fn parse_chunk(p: &mut LuaParser) {
             let error_range = p.current_token_range();
             let m = p.mark(LuaSyntaxKind::UnknownStat);
 
-            // Provide more detailed error information
             let error_msg = match p.current_token() {
                 LuaTokenKind::TkRightBrace => {
                     "unexpected '}' - missing opening '{' or extra closing brace".to_string()
@@ -110,7 +109,6 @@ fn if_token_bump(p: &mut LuaParser, token: LuaTokenKind) -> bool {
     }
 }
 
-/// Check if a token is a statement start token
 fn is_statement_start_token(token: LuaTokenKind) -> bool {
     matches!(
         token,

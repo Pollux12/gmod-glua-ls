@@ -22,14 +22,11 @@ impl Default for CacheOptions {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum LuaAnalysisPhase {
-    // Ordered phase
     #[default]
     Ordered,
-    // Unordered phase
     Unordered,
-    // Force analysis phase
     Force,
-    // Diagnostics phase - types are final, cache everything
+    // types are final, cache everything
     Diagnostics,
 }
 

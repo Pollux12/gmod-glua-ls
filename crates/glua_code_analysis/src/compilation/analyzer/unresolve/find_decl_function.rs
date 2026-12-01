@@ -511,7 +511,6 @@ fn find_function_type_by_operator(
             infer_guard,
             deep_guard,
         ),
-        // LuaType::Module(arc) => todo!(),
         LuaType::Array(array_type) => {
             infer_member_by_index_array(db, cache, array_type.get_base(), index_expr)
         }
@@ -670,7 +669,6 @@ fn find_member_by_index_custom_type(
         }
     }
 
-    // find member by key in super
     if type_decl.is_class()
         && let Some(super_types) =
             visible_super_types_for_index(db, cache, prefix_type_id, &index_expr)
@@ -868,7 +866,6 @@ fn find_member_by_index_generic(
         }
     }
 
-    // for supers
     if let Some(supers) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr) {
         for super_type in supers {
             let result = find_function_type_by_operator(

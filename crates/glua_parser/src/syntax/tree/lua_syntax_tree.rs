@@ -18,7 +18,6 @@ impl LuaSyntaxTree {
         LuaSyntaxTree { root, errors }
     }
 
-    // get root node
     pub fn get_red_root(&self) -> LuaSyntaxNode {
         LuaSyntaxNode::new_root(self.root.clone())
     }

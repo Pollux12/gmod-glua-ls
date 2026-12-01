@@ -109,7 +109,6 @@ fn is_gmod_color_call(text: &str) -> bool {
 fn get_color_tuple_arity(semantic_model: &SemanticModel, range: rowan::TextRange) -> Option<usize> {
     let root = semantic_model.get_root();
 
-    // Find the token at the start of the range, and traverse ancestors to find the matching CallExpr.
     let token = root
         .syntax()
         .token_at_offset(range.start())
@@ -308,7 +307,7 @@ mod tests {
             return None;
         }
 
-        // Use the first generated color range, skipping normal Color(...) calls
+        // Use the last generated color range, skipping normal Color(...) calls
         // to specifically test semantic tuple logic if there are multiple.
         let range = doc.to_rowan_range(colors.last().unwrap().range).unwrap();
         get_color_tuple_arity(&semantic_model, range)

@@ -1119,10 +1119,7 @@ mod tests {
         assert_eq!(index.settled_special_call_facts().count(), 1);
     }
 
-    /// Removing a file evicts its fact records, so reinstalling the same facts
-    /// afterwards is novel again: the drop was observable to readers.
-    /// `special_call_holders` names exactly the holders a scan of every
-    /// effect's type finds.
+    /// Asserts `special_call_holders` names exactly the holders a scan of every effect's type finds.
     fn assert_special_call_holders_match_a_scan(index: &LuaFlowIndex) {
         let mut expected: HashMap<FileId, FxHashSet<FileId>> = HashMap::default();
         for (holder, _, effect) in index.special_call_effects() {

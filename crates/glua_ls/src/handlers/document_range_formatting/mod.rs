@@ -64,7 +64,6 @@ pub async fn on_range_formatting_handler(
         let ext = emmyrc.format.external_tool_range_format.clone();
         (text, normalized, opts, ext)
     };
-    // analysis read lock is now dropped
 
     let formatted_result = if let Some(external_tool) = &external_tool {
         // Re-acquire briefly for document access needed by external_tool_range_format

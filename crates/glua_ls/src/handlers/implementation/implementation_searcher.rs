@@ -119,7 +119,6 @@ pub fn search_member_implementations(
         let root = reference_semantic_model.get_root();
         let node = in_filed_syntax_id.value.to_node_from_root(root.syntax())?;
         if let Some(is_signature) = check_member_reference(reference_semantic_model, node.clone()) {
-            // Check if this reference semantically matches any of the origin owners.
             let matches_owner = property_owners.iter().any(|owner| {
                 reference_semantic_model.is_reference_to(
                     node.clone(),
@@ -214,14 +213,12 @@ fn check_member_reference(semantic_model: &SemanticModel, node: LuaSyntaxNode) -
             {
                 is_signature = true;
             }
-            // Look upwards for the stat node
             let stat = expr.ancestors::<LuaStat>().next()?;
             match stat {
                 LuaStat::FuncStat(_) => {
                     return Some(is_signature);
                 }
                 LuaStat::AssignStat(assign_stat) => {
-                    // Determine whether it is on the left side
                     let (vars, _) = assign_stat.get_var_and_expr_list();
                     for var in vars {
                         if var

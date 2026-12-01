@@ -90,7 +90,6 @@ fn parse_simple_expr(p: &mut LuaParser) -> ParseResult {
         LuaTokenKind::TkFunction => parse_closure_expr(p),
         LuaTokenKind::TkName | LuaTokenKind::TkLeftParen => parse_suffixed_expr(p),
         _ => {
-            // Provide more specific error information
             let error_msg = match p.current_token() {
                 LuaTokenKind::TkEof => "unexpected end of file, expected expression".to_string(),
                 LuaTokenKind::TkRightParen => "unexpected ')', expected expression".to_string(),
@@ -169,7 +168,6 @@ fn parse_param_list(p: &mut LuaParser) -> ParseResult {
                         "expected parameter name",
                         p.current_token_range(),
                     ));
-                    // Try to recover to next comma or right parenthesis
                     while !matches!(
                         p.current_token(),
                         LuaTokenKind::TkComma
@@ -185,7 +183,6 @@ fn parse_param_list(p: &mut LuaParser) -> ParseResult {
 
             if p.current_token() == LuaTokenKind::TkComma {
                 p.bump();
-                // Check if there is a parameter after comma
                 if p.current_token() == LuaTokenKind::TkRightParen {
                     p.push_error(LuaParseError::syntax_error_from(
                         "expected parameter name after ','",
@@ -249,14 +246,13 @@ fn parse_param_name(p: &mut LuaParser, is_vararg: &mut bool) -> ParseResult {
 
 fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
     let mut m = p.mark(LuaSyntaxKind::TableEmptyExpr);
-    p.bump(); // consume '{'
+    p.bump();
 
     if p.current_token() == LuaTokenKind::TkRightBrace {
         p.bump();
         return Ok(m.complete(p));
     }
 
-    // Parse first field
     match parse_field_with_recovery(p) {
         Ok(cm) => match cm.kind {
             LuaSyntaxKind::TableFieldAssign => {
@@ -268,18 +264,16 @@ fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
             _ => {}
         },
         Err(_) => {
-            // If first field parsing failed, continue trying to recover
             recover_to_table_boundary(p);
         }
     }
 
-    // Parse remaining fields
     while matches!(
         p.current_token(),
         LuaTokenKind::TkComma | LuaTokenKind::TkSemicolon
     ) {
         let separator_token = p.current_token();
-        p.bump(); // consume separator
+        p.bump();
 
         if p.current_token() == LuaTokenKind::TkRightBrace {
             // Allow trailing separator
@@ -297,7 +291,6 @@ fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
                     &format!("invalid table field after '{}'", separator_token),
                     p.current_token_range(),
                 ));
-                // Recover to next field boundary
                 recover_to_table_boundary(p);
                 if p.current_token() == LuaTokenKind::TkRightBrace {
                     break;
@@ -306,7 +299,6 @@ fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
         }
     }
 
-    // Handle closing brace
     if p.current_token() == LuaTokenKind::TkRightBrace {
         p.bump();
     } else {
@@ -315,7 +307,6 @@ fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
             p.current_token_range(),
         ));
 
-        // Try to recover: look for possible closing brace
         let mut found_brace = false;
         let mut brace_count = 1; // 我们已经在表中
 
@@ -324,7 +315,7 @@ fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
                 LuaTokenKind::TkRightBrace => {
                     brace_count -= 1;
                     if brace_count == 0 {
-                        p.bump(); // 消费闭合括号
+                        p.bump();
                         found_brace = true;
                         break;
                     }
@@ -350,7 +341,6 @@ fn parse_table_expr(p: &mut LuaParser) -> ParseResult {
         }
 
         if !found_brace {
-            // 如果没有找到闭合括号，在当前位置创建一个错误标记
             p.push_error(LuaParseError::syntax_error_from(
                 "table constructor was not properly closed",
                 p.current_token_range(),
@@ -368,7 +358,7 @@ fn parse_field_with_recovery(p: &mut LuaParser) -> ParseResult {
         LuaTokenKind::TkLeftBracket => {
             // [expr] = expr 形式
             m.set_kind(p, LuaSyntaxKind::TableFieldAssign);
-            p.bump(); // consume '['
+            p.bump();
 
             match parse_expr(p) {
                 Ok(_) => {}
@@ -377,7 +367,6 @@ fn parse_field_with_recovery(p: &mut LuaParser) -> ParseResult {
                         "expected expression inside table index brackets",
                         p.current_token_range(),
                     ));
-                    // 恢复到边界
                     while !matches!(
                         p.current_token(),
                         LuaTokenKind::TkRightBracket
@@ -424,8 +413,8 @@ fn parse_field_with_recovery(p: &mut LuaParser) -> ParseResult {
             // 可能是 name = expr 或者只是 expr
             if p.peek_next_token() == LuaTokenKind::TkAssign {
                 m.set_kind(p, LuaSyntaxKind::TableFieldAssign);
-                p.bump(); // consume name
-                p.bump(); // consume '='
+                p.bump();
+                p.bump();
                 match parse_expr(p) {
                     Ok(_) => {}
                     Err(_) => {
@@ -436,7 +425,6 @@ fn parse_field_with_recovery(p: &mut LuaParser) -> ParseResult {
                     }
                 }
             } else {
-                // 作为表达式解析
                 match parse_expr(p) {
                     Ok(_) => {}
                     Err(_) => {
@@ -455,25 +443,21 @@ fn parse_field_with_recovery(p: &mut LuaParser) -> ParseResult {
                 p.current_token_range(),
             ));
         }
-        _ => {
-            // 尝试解析为普通表达式
-            match parse_expr(p) {
-                Ok(_) => {}
-                Err(_) => {
-                    p.push_error(LuaParseError::syntax_error_from(
-                        "invalid table field, expected expression, field assignment, or table end",
-                        p.current_token_range(),
-                    ));
-                }
+        _ => match parse_expr(p) {
+            Ok(_) => {}
+            Err(_) => {
+                p.push_error(LuaParseError::syntax_error_from(
+                    "invalid table field, expected expression, field assignment, or table end",
+                    p.current_token_range(),
+                ));
             }
-        }
+        },
     }
 
     Ok(m.complete(p))
 }
 
 fn recover_to_table_boundary(p: &mut LuaParser) {
-    // 跳过直到找到表边界或字段分隔符
     while !matches!(
         p.current_token(),
         LuaTokenKind::TkComma
@@ -678,7 +662,6 @@ fn parse_args(p: &mut LuaParser) -> ParseResult {
                                 "expected argument expression",
                                 p.current_token_range(),
                             ));
-                            // 跳过到下一个逗号或右括号
                             while !matches!(
                                 p.current_token(),
                                 LuaTokenKind::TkComma

@@ -30,39 +30,29 @@ use crate::{
 /// - `(Opts|MyClass)` → true (at least one type - Opts - can be satisfied)
 fn can_empty_table_satisfy_type(db: &DbIndex, ty: &LuaType) -> bool {
     match ty {
-        // Plain table types can always be satisfied by {}
         LuaType::Table | LuaType::TableConst(_) => true,
 
-        // For class/ref types, check if all fields (including inherited) are optional
         LuaType::Ref(type_decl_id) => {
-            // Collect this type and all its super types (includes inheritance)
             let all_types = type_decl_id.collect_super_types_with_self(db, ty.clone());
 
-            // Check each type in the hierarchy for required fields
             for typ in all_types {
                 if let LuaType::Ref(decl_id) = typ {
                     if has_required_fields(db, &decl_id) {
-                        return false; // Found a required field somewhere in hierarchy
+                        return false;
                     }
                 }
             }
 
-            true // No required fields found
+            true
         }
 
-        // For unions, at least ONE type must be satisfiable by {}
-        LuaType::Union(union_type) => {
-            match union_type.nullable_inner() {
-                // For Type?, check the inner type (nil is already removed)
-                Some(inner) => can_empty_table_satisfy_type(db, inner),
-                // At least one type in union must be satisfiable
-                None => union_type
-                    .types()
-                    .any(|t| can_empty_table_satisfy_type(db, t)),
-            }
-        }
+        LuaType::Union(union_type) => match union_type.nullable_inner() {
+            Some(inner) => can_empty_table_satisfy_type(db, inner),
+            None => union_type
+                .types()
+                .any(|t| can_empty_table_satisfy_type(db, t)),
+        },
 
-        // Other types (string, number, function, etc.) cannot be satisfied by empty table
         _ => false,
     }
 }
@@ -73,27 +63,24 @@ fn has_required_fields(db: &DbIndex, type_decl_id: &LuaTypeDeclId) -> bool {
     let member_index = db.get_member_index();
     let type_index = db.get_type_index();
 
-    // Get all direct members of this type
     let members = match member_index.get_members(&LuaMemberOwner::Type(type_decl_id.clone())) {
         Some(members) => members,
-        None => return false, // No members = no required fields
+        None => return false,
     };
 
-    // Check each member to see if it's required
     for member in members {
         let member_type = type_index
             .get_type_cache(&member.get_id().into())
             .unwrap_or(&LuaTypeCache::InferType(LuaType::Unknown))
             .as_type();
 
-        // A field is required if it's NOT optional
         // is_optional() returns true for: nil, any, unknown, variadic, or unions containing these
         if !member_type.is_optional() {
-            return true; // Found a required field
+            return true;
         }
     }
 
-    false // No required fields in this type
+    false
 }
 
 pub fn try_bootstrap_or(

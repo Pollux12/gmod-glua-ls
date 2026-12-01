@@ -516,7 +516,6 @@ pub fn type_is_net_read_op(db: &DbIndex, typ: &LuaType) -> bool {
 }
 
 /// Index of the bit-width parameter of a net payload op, when one is annotated.
-/// Replaces the old per-op-kind hardcoded argument index.
 pub fn signature_net_bits_param_idx(db: &DbIndex, signature_id: LuaSignatureId) -> Option<usize> {
     let signature = db.get_signature_index().get_declared(&signature_id)?;
     find_param_idx_with_role(signature, GMOD_DOMAIN_NET_PAYLOAD, GMOD_ROLE_NET_BITS)
@@ -1328,7 +1327,6 @@ mod tests {
         let mut copied: Vec<&str> = GMOD_CALL_ARG_DOMAINS.to_vec();
         let mut sorted = copied.clone();
         sorted.sort_unstable();
-        // Already sorted.
         assert_eq!(copied, sorted, "GMOD_CALL_ARG_DOMAINS is sorted");
         copied.sort_unstable();
         copied.dedup();

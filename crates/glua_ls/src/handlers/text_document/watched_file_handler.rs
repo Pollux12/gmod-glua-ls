@@ -125,7 +125,6 @@ pub async fn on_did_change_watched_files(
     stage("apply", &mut at);
     crate::util::ls_profile::emit_ls_watched(files, &stages);
 
-    // Handle editorconfig / emmyrc updates
     if apply_editorconfig_updates {
         if !editorconfig_paths.is_empty() {
             let _ = tokio::task::spawn_blocking(move || {

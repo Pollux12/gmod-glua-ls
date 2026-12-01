@@ -207,7 +207,6 @@ pub fn add_member_completion_with_description_hint(
             new_text: "".to_string(),
         }]);
     }
-    // Special handling when defining a function
     if matches!(
         status,
         CompletionTriggerStatus::Dot | CompletionTriggerStatus::Colon
@@ -246,7 +245,6 @@ pub fn add_member_completion_with_description_hint(
         builder.add_completion_item(completion_item)?;
     }
 
-    // add overloads if the type is function
     add_signature_overloads(
         builder,
         property_owner,
@@ -480,7 +478,7 @@ fn resolve_function_params(
     typ: &LuaType,
     call_display: CallDisplay,
 ) -> Option<()> {
-    // Currently only triggers when `completion_item.label` has a value
+    // Only applies when the item is inserted via its label, without `insert_text` or `text_edit`
     if completion_item.insert_text.is_some() || completion_item.text_edit.is_some() {
         return None;
     }
@@ -491,7 +489,6 @@ fn resolve_function_params(
         .parent_ancestors()
         .find_map(LuaIndexExpr::cast)?;
     let func_stat = index_expr.get_parent::<LuaFuncStat>()?;
-    // Parse from the ast
     if func_stat.get_closure().is_some() {
         return None;
     }
@@ -508,7 +505,6 @@ fn resolve_function_params(
     }
     // May be unstable! completion_item.label is applied first and then this item, by which time the range has changed
     let document = builder.semantic_model.get_document();
-    // Get the position of the left parenthesis first
     let add_range = left_paren.syntax().text_range();
     let mut lsp_add_range = document.to_lsp_range(add_range)?;
     // Must move one character so it does not overlap the label insertion position
@@ -577,7 +573,6 @@ fn try_add_alias_completion_item_new(
         label.as_str()
     ));
 
-    // Update label_details to add the alias hint
     let index_hint = format!("index {label}");
     let label_details = alias_completion_item
         .label_details

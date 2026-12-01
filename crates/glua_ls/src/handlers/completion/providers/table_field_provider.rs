@@ -26,7 +26,7 @@ fn add_table_field_key_completion(builder: &mut CompletionBuilder) -> Option<()>
     if !can_add_key_completion(builder) {
         return None;
     }
-    // In the following cases completion is for a value
+    // After `=` the cursor completes a value, not a key
     let prev_token = builder.trigger_token.prev_token()?;
     if builder.trigger_token.kind() == LuaKind::Token(LuaTokenKind::TkWhitespace)
         && prev_token.kind() == LuaKind::Token(LuaTokenKind::TkAssign)
@@ -206,7 +206,6 @@ fn in_env(builder: &mut CompletionBuilder, target_name: &str, target_type: &LuaT
                     .unwrap_or(LuaType::Unknown),
             )
         };
-        // The name must be the same and the type compatible
         if name == target_name && builder.semantic_model.type_check(target_type, &typ).is_ok() {
             return Some(());
         }
@@ -241,7 +240,6 @@ fn add_table_field_value_completion(builder: &mut CompletionBuilder) -> Option<(
                     let member_info = member_infos.iter().find(|m| m.key == key)?;
 
                     if add_field_value_completion(builder, member_info.clone()).is_some() {
-                        // Stop if a completion item was added
                         builder.stop_here();
                     }
                 } else {

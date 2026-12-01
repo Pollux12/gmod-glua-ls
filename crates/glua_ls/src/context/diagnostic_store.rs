@@ -283,8 +283,6 @@ impl DiagnosticStore {
         (self.computed.notified(), self.dirtied.notified())
     }
 
-    /// Whether a file is being computed or a worker could claim a dirty Edited
-    /// file now: its text was taken and the re-analysis has no work left in it.
     /// Counts the workers as started without spawning any, so queued jobs
     /// stay unclaimed.
     #[cfg(test)]
@@ -293,6 +291,8 @@ impl DiagnosticStore {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether a file is being computed or a worker could claim a dirty Edited
+    /// file now: its text was taken and the re-analysis has no work left in it.
     pub async fn edited_work_pending(&self, debounced: &DebouncedAnalysis) -> bool {
         if !self.working.load(std::sync::atomic::Ordering::Acquire) {
             return false;
@@ -1089,8 +1089,6 @@ mod tests {
         })
     }
 
-    /// A computation that panics is tried again only once the file is
-    /// invalidated: trying again at once would spin a worker on it.
     /// Sending to a client that has not read the last message yet blocks, as
     /// stdio does; an edit's write lock must not wait for it.
     #[gtest]
@@ -1190,6 +1188,8 @@ mod tests {
         result
     }
 
+    /// A computation that panics is tried again only once the file is
+    /// invalidated: trying again at once would spin a worker on it.
     #[gtest]
     fn a_panicking_computation_waits_for_the_next_invalidation() -> Result<()> {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should build");

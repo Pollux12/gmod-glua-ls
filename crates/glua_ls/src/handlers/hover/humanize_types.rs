@@ -192,7 +192,6 @@ pub fn infer_prefix_global_name<'a>(
     None
 }
 
-/// Description info struct
 #[derive(Debug, Clone)]
 pub struct DescriptionInfo {
     pub description: Option<String>,
@@ -221,7 +220,6 @@ impl DescriptionInfo {
     }
 }
 
-/// Gets the description info from the attribute owner
 pub fn extract_description_from_property_owner(
     semantic_model: &SemanticModel,
     property_owner: &LuaSemanticDeclId,
@@ -387,7 +385,6 @@ fn realm_from_doc_tag(tag: &LuaDocTagRealm) -> Option<GmodRealm> {
     }
 }
 
-/// Extracts the owner name from element_id
 pub fn extract_owner_name_from_element(
     semantic_model: &SemanticModel,
     element_id: &InFiled<TextRange>,
@@ -398,7 +395,6 @@ pub fn extract_owner_name_from_element(
         .get_syntax_tree(&element_id.file_id)?
         .get_red_root();
 
-    // Find the corresponding AST node through the TextRange
     let node = LuaSyntaxId::to_node_at_range(&root, element_id.value)?;
     let stat = LuaStat::cast(node.clone().parent()?)?;
     match stat {

@@ -1087,7 +1087,6 @@ fn infer_param_inner(
     };
 
     let mut colon_define = false;
-    // find local annotation
     if let Some(signature) = db.get_signature_index().get_declared(&signature_id) {
         colon_define = signature.is_colon_define;
         if let Some(param_info) = signature.get_param_info_by_id(param_idx) {
@@ -3072,8 +3071,8 @@ fn infer_legacy_module_local_type(
             .map(|cache| cache.as_type().clone());
     }
 
-    // fallback: cross-file member search via GlobalPath member index
-    // (module-scoped decls in other files are stored under GlobalPath, not the global index)
+    // Cross-file member search: module-scoped decls in other files are stored under
+    // the GlobalPath member index, not the global index
     let owner = LuaMemberOwner::GlobalPath(crate::GlobalId::new(&module_env.module_path));
     let member_key = LuaMemberKey::name(name);
     if let Some(member_item) = db.get_member_index().get_member_item(&owner, &member_key) {

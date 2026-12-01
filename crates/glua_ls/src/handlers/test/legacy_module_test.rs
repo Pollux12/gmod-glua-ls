@@ -12,8 +12,6 @@ mod tests {
         emmyrc
     }
 
-    // ── Hover: bare module name ──────────────────────────────────────────────
-
     /// Hovering over the bare legacy-module name in another file must NOT
     /// render as `{ includes }`.  The type is a `LuaType::Namespace` which
     /// `humanize_type` must render cleanly as just `includes` (or a simple
@@ -64,8 +62,6 @@ local mod = inclu<??>des
 
         Ok(())
     }
-
-    // ── Hover: member access ─────────────────────────────────────────────────
 
     /// Hovering over `includes.File` in an external consumer file must produce
     /// a rich hover containing the function signature and doc comment.
@@ -128,8 +124,6 @@ includes.Fi<??>le("sv_init.lua")
         Ok(())
     }
 
-    // ── Hover: method-style member ───────────────────────────────────────────
-
     /// Hovering over `netstream.Send` (dot-access on method) in an external
     /// consumer file must produce a rich hover with signature and docs.
     #[gtest]
@@ -183,8 +177,6 @@ netstream.Se<??>nd("chat", {})
         Ok(())
     }
 
-    // ── Goto-definition: static member ──────────────────────────────────────
-
     /// Goto-definition on `includes.File` in a consumer file must jump to the
     /// function definition line inside `includes.lua`.
     #[gtest]
@@ -219,8 +211,6 @@ includes.Fi<??>le("sv_init.lua")
 
         Ok(())
     }
-
-    // ── Goto-definition: netstream method ───────────────────────────────────
 
     /// Goto-definition on `netstream.Send` must resolve to the Send definition
     /// inside `netstream.lua`.

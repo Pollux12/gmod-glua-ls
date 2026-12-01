@@ -71,7 +71,6 @@ impl LuaFormatter {
                         }
                     }
                     (_, LuaTokenKind::TkEndOfLine) => {
-                        // No space expected
                         context.reset_whitespace();
                         context.text.push('\n');
                         context.is_line_first_token = true;

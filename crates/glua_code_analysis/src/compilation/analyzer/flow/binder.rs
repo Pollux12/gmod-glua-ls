@@ -222,16 +222,14 @@ impl<'a> FlowBinder<'a> {
 
     pub fn add_antecedent(&mut self, node_id: FlowId, antecedent: FlowId) {
         if antecedent == self.unreachable || node_id == self.unreachable {
-            // If the antecedent is the unreachable node, we don't need to add it
             return;
         }
 
         if let Some(existing) = self.flow_nodes.get_mut(node_id.0 as usize) {
             match existing.antecedent {
                 Some(FlowAntecedent::Single(existing_id)) => {
-                    // If the existing antecedent is a single node, convert it to multiple
                     if existing_id == antecedent {
-                        return; // No change needed if it's the same antecedent
+                        return;
                     }
                     existing.antecedent = Some(FlowAntecedent::Multiple(
                         self.multiple_antecedents.len() as u32,
@@ -240,7 +238,6 @@ impl<'a> FlowBinder<'a> {
                         .push(vec![existing_id, antecedent]);
                 }
                 Some(FlowAntecedent::Multiple(index)) => {
-                    // Add to multiple antecedents
                     if let Some(multiple) = self.multiple_antecedents.get_mut(index as usize) {
                         multiple.push(antecedent);
                     } else {
@@ -248,7 +245,6 @@ impl<'a> FlowBinder<'a> {
                     }
                 }
                 _ => {
-                    // Set new antecedent
                     existing.antecedent = Some(FlowAntecedent::Single(antecedent));
                 }
             };
@@ -548,7 +544,6 @@ impl<'a> FlowBinder<'a> {
             self.decl_bind_expr_ref,
             self.flow_nodes,
             self.multiple_antecedents,
-            // self.labels,
             self.bindings,
             self.branch_label_info,
             self.condition_label_entries,

@@ -108,7 +108,9 @@ pub fn signature_help(
                 token,
             )
         }
-        // todo
+        // TODO: implement signature help for generic type argument lists (TypeGeneric)
+        // and doc type lists (DocTypeList); these positions are matched above but
+        // currently return no help
         LuaSyntaxKind::TypeGeneric | LuaSyntaxKind::DocTypeList => None,
         _ => None,
     }
