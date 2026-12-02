@@ -150,6 +150,7 @@ pub(super) fn syntax_derivations(
     // operation or call a net helper, so its `NetHelper` derivation is omitted.
     let mut closure_stack: Vec<(rowan::TextSize, usize, bool)> = Vec::new();
     let mut drop_net_helpers: Vec<usize> = Vec::new();
+    let mut has_calls = false;
     for node in root.descendants::<LuaAst>() {
         let node_start = node.syntax().text_range().start();
         while let Some(&(block_end, idx, saw_call)) = closure_stack.last() {
@@ -182,6 +183,7 @@ pub(super) fn syntax_derivations(
             LuaAst::LuaCallExpr(call) if call.is_setmetatable() => DerivationKind::Setmetatable,
             LuaAst::LuaCallExpr(call) => {
                 let syntax_id = LuaSyntaxId::from_node(node.syntax());
+                has_calls = true;
                 for entry in &mut closure_stack {
                     entry.2 = true;
                 }
@@ -192,12 +194,7 @@ pub(super) fn syntax_derivations(
                 {
                     ids.push(DerivationId::new(DerivationKind::Call, file_id, syntax_id));
                 }
-                for kind in [
-                    DerivationKind::CallTarget,
-                    DerivationKind::CallSiteParam,
-                    DerivationKind::NetCall,
-                    DerivationKind::NetFlows,
-                ] {
+                for kind in [DerivationKind::CallTarget, DerivationKind::CallSiteParam] {
                     ids.push(DerivationId::new(kind, file_id, syntax_id));
                 }
                 if dynamic_field::is_write_site(node.syntax()) {
@@ -214,15 +211,11 @@ pub(super) fn syntax_derivations(
         let syntax_id = LuaSyntaxId::from_node(node.syntax());
         ids.push(DerivationId::new(kind, file_id, syntax_id));
         if matches!(node, LuaAst::LuaCallExpr(_)) {
+            has_calls = true;
             for entry in &mut closure_stack {
                 entry.2 = true;
             }
-            for kind in [
-                DerivationKind::CallTarget,
-                DerivationKind::CallSiteParam,
-                DerivationKind::NetCall,
-                DerivationKind::NetFlows,
-            ] {
+            for kind in [DerivationKind::CallTarget, DerivationKind::CallSiteParam] {
                 ids.push(DerivationId::new(kind, file_id, syntax_id));
             }
         }
@@ -257,6 +250,11 @@ pub(super) fn syntax_derivations(
         if !saw_call {
             drop_net_helpers.push(idx);
         }
+    }
+    if has_calls {
+        let chunk = LuaSyntaxId::from_node(root.syntax());
+        ids.push(DerivationId::new(DerivationKind::NetCall, file_id, chunk));
+        ids.push(DerivationId::new(DerivationKind::NetFlows, file_id, chunk));
     }
     if !drop_net_helpers.is_empty() {
         drop_net_helpers.sort_unstable();

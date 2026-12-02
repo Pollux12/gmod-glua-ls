@@ -75,10 +75,9 @@ pub(super) enum NetSiteKind {
 
 impl NetSiteKind {
     pub(super) fn key(self, file_id: FileId, range: TextRange) -> FactKey {
-        let site = InFiled::new(file_id, range);
         match self {
-            Self::Call => FactKey::NetCall(site),
-            Self::Helper => FactKey::NetHelper(site),
+            Self::Call => FactKey::NetCall(file_id),
+            Self::Helper => FactKey::NetHelper(InFiled::new(file_id, range)),
         }
     }
 }
@@ -88,13 +87,39 @@ impl NetSiteKind {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct FileNetSites {
     calls: FxHashMap<TextRange, StoredNetCall>,
+    calls_fingerprint: Fingerprint,
     helpers: FxHashMap<TextRange, NetSite>,
     named: FxHashMap<FileId, usize>,
+}
+
+fn call_entry_fingerprint(own: FileId, range: TextRange, call: &StoredNetCall) -> Fingerprint {
+    derivation::in_file(Some(own), || {
+        derivation::fingerprint_of(&(InFiled::new(own, range), call.fingerprint(own)))
+    })
 }
 
 impl FileNetSites {
     pub(super) fn get_call(&self, range: TextRange) -> Option<&StoredNetCall> {
         self.calls.get(&range)
+    }
+
+    pub(super) fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    pub(super) fn calls_fingerprint(&self, own: FileId) -> Fingerprint {
+        if self.calls.is_empty() {
+            return derivation::ABSENT;
+        }
+        if derivation::mapping_back() {
+            self.calls
+                .iter()
+                .map(|(range, call)| call_entry_fingerprint(own, *range, call))
+                .fold(0u64, Fingerprint::wrapping_add)
+                .max(1)
+        } else {
+            self.calls_fingerprint.max(1)
+        }
     }
 
     pub(super) fn get_helper(&self, range: TextRange) -> Option<&NetSite> {
@@ -146,22 +171,6 @@ impl FileNetSites {
         sites
     }
 
-    /// Every site key, calls first, each kind in range order.
-    pub(super) fn sorted_keys(&self) -> Vec<(NetSiteKind, TextRange)> {
-        let mut keys = self
-            .calls
-            .keys()
-            .map(|range| (NetSiteKind::Call, *range))
-            .chain(
-                self.helpers
-                    .keys()
-                    .map(|range| (NetSiteKind::Helper, *range)),
-            )
-            .collect::<Vec<_>>();
-        keys.sort_unstable_by_key(|(kind, range)| (*kind, range.start(), range.end()));
-        keys
-    }
-
     /// The files whose positions some site names.
     pub(super) fn named_files(&self) -> impl Iterator<Item = FileId> + '_ {
         self.named.keys().copied()
@@ -177,9 +186,55 @@ impl FileNetSites {
         unlinked: &mut Vec<FileId>,
     ) {
         self.name_call(own, &call, linked);
+        let added_fp = call_entry_fingerprint(own, range, &call);
+        self.calls_fingerprint = self.calls_fingerprint.wrapping_add(added_fp);
         if let Some(previous) = self.calls.insert(range, call) {
+            let removed_fp = call_entry_fingerprint(own, range, &previous);
+            self.calls_fingerprint = self.calls_fingerprint.wrapping_sub(removed_fp);
             self.unname_call(own, &previous, unlinked);
         }
+    }
+
+    /// Replaces every call site of `own` in one pass, updating `linked` and
+    /// `unlinked`.
+    pub(super) fn replace_calls(
+        &mut self,
+        own: FileId,
+        new_calls: Vec<(TextRange, StoredNetCall)>,
+        linked: &mut Vec<FileId>,
+        unlinked: &mut Vec<FileId>,
+    ) {
+        let old = std::mem::take(&mut self.calls);
+        for (_, prev) in old {
+            self.unname_call(own, &prev, unlinked);
+        }
+        self.calls_fingerprint = 0;
+        if !new_calls.is_empty() {
+            self.calls.reserve(new_calls.len());
+            for (range, call) in new_calls {
+                self.name_call(own, &call, linked);
+                let fp = call_entry_fingerprint(own, range, &call);
+                self.calls_fingerprint = self.calls_fingerprint.wrapping_add(fp);
+                if let Some(prev) = self.calls.insert(range, call) {
+                    let prev_fp = call_entry_fingerprint(own, range, &prev);
+                    self.calls_fingerprint = self.calls_fingerprint.wrapping_sub(prev_fp);
+                    self.unname_call(own, &prev, unlinked);
+                }
+            }
+        }
+    }
+
+    /// Clears every call site of `own`, adding unlinked files to `unlinked`.
+    pub(super) fn clear_calls(&mut self, own: FileId, unlinked: &mut Vec<FileId>) -> bool {
+        if self.calls.is_empty() {
+            return false;
+        }
+        let old = std::mem::take(&mut self.calls);
+        self.calls_fingerprint = 0;
+        for (_, prev) in old {
+            self.unname_call(own, &prev, unlinked);
+        }
+        true
     }
 
     /// Files a helper `site` under `range`, adding to `linked` each file that
@@ -212,6 +267,8 @@ impl FileNetSites {
                 let Some(previous) = self.calls.remove(&range) else {
                     return false;
                 };
+                let removed_fp = call_entry_fingerprint(own, range, &previous);
+                self.calls_fingerprint = self.calls_fingerprint.wrapping_sub(removed_fp);
                 self.unname_call(own, &previous, unlinked);
                 true
             }

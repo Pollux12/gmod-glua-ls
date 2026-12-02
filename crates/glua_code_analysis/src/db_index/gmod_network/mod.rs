@@ -627,15 +627,17 @@ impl GmodNetworkIndex {
             FactKey::NetworkFile(file_id) => {
                 derivation::fingerprint_opt(self.file_data.get(file_id))
             }
-            FactKey::NetFlows(site) => self
-                .call_flows
-                .get(&site.file_id)
-                .and_then(|calls| calls.get(&site.value))
-                .map_or(derivation::ABSENT, |flows| {
-                    derivation::in_file(Some(site.file_id), || {
-                        derivation::fingerprint_of(&(site.file_id, flows))
+            FactKey::NetFlows(file_id) => {
+                self.call_flows
+                    .get(file_id)
+                    .map_or(derivation::ABSENT, |calls| {
+                        let mut sorted = calls.iter().collect::<Vec<_>>();
+                        sorted.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
+                        derivation::in_file(Some(*file_id), || {
+                            derivation::fingerprint_of(&(file_id, sorted))
+                        })
                     })
-                }),
+            }
             FactKey::NetOperationNames => {
                 let mut names = self.op_names.iter().collect::<Vec<_>>();
                 names.sort_unstable();
@@ -778,6 +780,29 @@ impl GmodNetworkIndex {
         coverage
     }
 
+    /// Files every flow of `file_id` in one pass, assembling the file's
+    /// network data once.
+    pub fn set_file_call_flows(&mut self, file_id: FileId, flows: FxHashMap<TextRange, CallFlows>) {
+        if flows.is_empty() {
+            if self.call_flows.contains_key(&file_id) {
+                self.reset_file_call_flows(file_id);
+            }
+            return;
+        }
+        derivation::note_write(|| FactKey::NetFlows(file_id));
+        self.call_flows.insert(file_id, Arc::new(flows));
+        self.assemble_file(file_id);
+    }
+
+    /// Drops every flow of `file_id`, before its `NetFlows` derivation runs
+    /// again.
+    pub(crate) fn reset_file_call_flows(&mut self, file_id: FileId) {
+        derivation::note_write(|| FactKey::NetFlows(file_id));
+        if self.call_flows.remove(&file_id).is_some() {
+            self.assemble_file(file_id);
+        }
+    }
+
     /// Files the flows the call at `call` of `file_id` starts, receives or
     /// materializes.
     pub fn set_call_flows(&mut self, file_id: FileId, call: TextRange, flows: CallFlows) {
@@ -790,14 +815,14 @@ impl GmodNetworkIndex {
     }
 
     fn insert_call_flows(&mut self, file_id: FileId, call: TextRange, flows: CallFlows) {
-        derivation::note_write(|| FactKey::NetFlows(crate::InFiled::new(file_id, call)));
+        derivation::note_write(|| FactKey::NetFlows(file_id));
         Arc::make_mut(self.call_flows.entry(file_id).or_default()).insert(call, flows);
     }
 
     /// Drops the flows the call at `call` of `file_id` filed, before the
     /// derivation that found them runs again.
     pub(crate) fn reset_call_flows(&mut self, file_id: FileId, call: TextRange) {
-        derivation::note_write(|| FactKey::NetFlows(crate::InFiled::new(file_id, call)));
+        derivation::note_write(|| FactKey::NetFlows(file_id));
         let Some(calls) = self.call_flows.get_mut(&file_id) else {
             return;
         };
@@ -932,12 +957,8 @@ impl GmodNetworkIndex {
 
     pub fn remove_file(&mut self, file_id: FileId) {
         derivation::note_write(|| FactKey::NetworkFile(file_id));
-        if let Some(calls) = self.call_flows.remove(&file_id)
-            && derivation::recording()
-        {
-            for call in calls.keys() {
-                derivation::note_write(|| FactKey::NetFlows(crate::InFiled::new(file_id, *call)));
-            }
+        if self.call_flows.remove(&file_id).is_some() && derivation::recording() {
+            derivation::note_write(|| FactKey::NetFlows(file_id));
         }
         if let Some(data) = self.file_data.remove(&file_id) {
             self.remove_file_data_indexes(file_id, &data);
@@ -962,15 +983,16 @@ impl GmodNetworkIndex {
             let mut calls = calls.iter().collect::<Vec<_>>();
             calls.sort_unstable_by_key(|(call, _)| (call.start(), call.end()));
             let mut moved = Vec::new();
+            let mut file_lost = false;
             for (call, flows) in calls {
                 match remap_call_flows(flows, remap) {
                     Remap::Moved(flows) => moved.push((*call, flows)),
-                    Remap::Lost => lost.push(crate::LostFact::new(
-                        file_id,
-                        FactKey::NetFlows(crate::InFiled::new(file_id, *call)),
-                    )),
+                    Remap::Lost => file_lost = true,
                     Remap::Unrelated => {}
                 }
+            }
+            if file_lost {
+                lost.push(crate::LostFact::new(file_id, FactKey::NetFlows(file_id)));
             }
             if moved.is_empty() {
                 continue;
@@ -985,12 +1007,8 @@ impl GmodNetworkIndex {
 
     pub fn clear(&mut self) {
         if derivation::recording() {
-            for (file_id, calls) in self.call_flows.iter() {
-                for call in calls.keys() {
-                    derivation::note_write(|| {
-                        FactKey::NetFlows(crate::InFiled::new(*file_id, *call))
-                    });
-                }
+            for file_id in self.call_flows.keys() {
+                derivation::note_write(|| FactKey::NetFlows(*file_id));
             }
             for file_id in self.file_data.keys() {
                 derivation::note_write(|| FactKey::NetworkFile(*file_id));

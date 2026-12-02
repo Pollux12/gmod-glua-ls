@@ -144,7 +144,7 @@ end
         let mut cold = gmod_workspace();
         cold.def_files(vec![(SENDERS, &wider), (SENDER_CALLS, SENDER_CALLS_TEXT)]);
 
-        assert_eq!((net_flows, net_helpers), (7 + 1, 3));
+        assert_eq!((net_flows, net_helpers), (1 + 1, 3));
         assert_eq!(ws.settled_digest(), cold.settled_digest());
         assert!(ws.stale_derivations().is_empty());
     }

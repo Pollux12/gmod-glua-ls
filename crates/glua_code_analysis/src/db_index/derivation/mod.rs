@@ -716,13 +716,13 @@ pub enum FactKey {
     NetHelperName(FactName),
     /// The names the net operations are declared under.
     NetOperationNames,
-    /// What one call is in the net subsystem: its role, the function body it
-    /// expands into, and whether it can expand into a helper.
-    NetCall(InFiled<TextRange>),
+    /// A file's net call facts: each call's role, the function body it expands
+    /// into, and whether it can expand into a helper.
+    NetCall(FileId),
     /// One function body's net summary, by the body's block.
     NetHelper(InFiled<TextRange>),
-    /// The net flows one call starts, receives or materializes.
-    NetFlows(InFiled<TextRange>),
+    /// The net flows a file's calls start, receive or materialize.
+    NetFlows(FileId),
     /// A file's function-body summaries, from its syntax and local references.
     FunctionSummaries(FileId),
     /// A property (docs, attributes, visibility) of a type declaration.
@@ -1478,7 +1478,8 @@ impl FactKey {
             | K::MemberHome(member_id)
             | K::MemberTransfer(member_id)
             | K::MemberMarks(member_id) => Some(member_id.file_id()),
-            K::NetCall(site) | K::NetHelper(site) | K::NetFlows(site) => Some(site.file_id),
+            K::NetHelper(site) => Some(site.file_id),
+            K::NetCall(file_id) | K::NetFlows(file_id) => Some(*file_id),
             K::GmodRealmAt(file_id, _)
             | K::GmodMemberRealmAt(file_id, _)
             | K::GmodRealmInputs(file_id)

@@ -648,7 +648,7 @@ impl FileNetSyntax {
     }
 }
 
-/// One call's net fact.
+/// Every call's net fact in `id.file_id`.
 pub(crate) fn evaluate_net_call(
     db: &mut DbIndex,
     id: crate::db_index::derivation::DerivationId,
@@ -658,20 +658,36 @@ pub(crate) fn evaluate_net_call(
         return;
     }
     let file_id = id.file_id;
-    let Some(call_expr) = super::super::call_target::call_at(db, file_id, id.syntax_id()) else {
+    let Some(root) = db
+        .get_vfs()
+        .get_syntax_tree(&file_id)
+        .map(|tree| tree.get_chunk_node())
+    else {
         return;
     };
-    let roles = derive::call_role_entries(db);
-    let Some(fact) = net_call_fact(db, file_id, &call_expr, &roles.registry, syntax) else {
+    let mut call_iter = root.descendants::<LuaCallExpr>().peekable();
+    if call_iter.peek().is_none() {
+        db.set_file_net_calls::<NetCallFact>(file_id, Vec::new());
         return;
-    };
-    if fact.role.is_none() && fact.bits_param_idx.is_none() && !fact.candidate {
-        if let Some(target) = fact.target {
-            db.set_net_call_target_only(file_id, call_expr.get_range(), target);
-            return;
-        }
     }
-    db.set_net_call(file_id, call_expr.get_range(), Arc::new(fact));
+    let roles = derive::call_role_entries(db);
+    let mut entries = Vec::new();
+    for call_expr in call_iter {
+        let Some(fact) = net_call_fact(db, file_id, &call_expr, &roles.registry, syntax) else {
+            continue;
+        };
+        let entry = if fact.role.is_none() && fact.bits_param_idx.is_none() && !fact.candidate {
+            if let Some(target) = fact.target {
+                crate::db_index::NetCallLookup::TargetOnly(target)
+            } else {
+                crate::db_index::NetCallLookup::Full(Arc::new(fact))
+            }
+        } else {
+            crate::db_index::NetCallLookup::Full(Arc::new(fact))
+        };
+        entries.push((call_expr.get_range(), entry));
+    }
+    db.set_file_net_calls(file_id, entries);
 }
 
 /// What `call_expr` is in the net subsystem, `None` for a call that is none.
@@ -1397,10 +1413,10 @@ fn bits_param_idx(
     )
 }
 
-/// One call's net message flows.
+/// Every call's net message flows in `id.file_id`.
 ///
-/// The call reads the facts of the calls around it and the summaries of the
-/// helpers it expands into, so it runs again when one of those changes.
+/// Reads the file's net call facts and the summaries of the helpers its calls
+/// expand into, assembling the file's network data once.
 pub(crate) fn evaluate_net_flows(
     db: &mut DbIndex,
     id: crate::db_index::derivation::DerivationId,
@@ -1418,25 +1434,22 @@ pub(crate) fn evaluate_net_flows(
     else {
         return;
     };
-    let Some(call_expr) = id
-        .syntax_id()
-        .to_node_from_root(root.syntax())
-        .and_then(LuaCallExpr::cast)
-    else {
-        return;
-    };
-    let flows = {
+    let mut file_flows = rustc_hash::FxHashMap::default();
+    {
         let mut ctx = NetCollectCtx {
             site: NetFileSite::new(db, file_id, &root, syntax),
             memo: HelperMemo::default(),
             compositions,
         };
-        collect_call_flows(&mut ctx, &call_expr)
-    };
-    if !flows.is_empty() {
-        db.get_gmod_network_index_mut()
-            .set_call_flows(file_id, call_expr.get_range(), flows);
+        for call_expr in root.descendants::<LuaCallExpr>() {
+            let flows = collect_call_flows(&mut ctx, &call_expr);
+            if !flows.is_empty() {
+                file_flows.insert(call_expr.get_range(), flows);
+            }
+        }
     }
+    db.get_gmod_network_index_mut()
+        .set_file_call_flows(file_id, file_flows);
 }
 
 /// The flows `call_expr` starts, receives or materializes: the receive it

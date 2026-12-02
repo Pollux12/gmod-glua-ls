@@ -875,7 +875,10 @@ impl LuaMemberIndex {
                     &frozen.file_fingerprints,
                 )
                 .then(|| {
-                    std::mem::replace(&mut fork.file_fingerprints, frozen.file_fingerprints.clone())
+                    std::mem::replace(
+                        &mut fork.file_fingerprints,
+                        frozen.file_fingerprints.clone(),
+                    )
                 })
             })
             .collect();

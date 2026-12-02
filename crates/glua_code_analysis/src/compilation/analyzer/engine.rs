@@ -2608,11 +2608,12 @@ impl Engine {
         self.queued_while_installing = Some(Vec::new());
         crate::profile::phase("readers: touched", || {
             if db.reader_graph().has_diagnostics() {
-                self.diagnostic_writes.extend(touched.iter().filter_map(|key| {
-                    key.owning_file()
-                        .filter(|owner| db.reader_graph().has_file_diagnostics(*owner))
-                        .map(|_| key.clone())
-                }));
+                self.diagnostic_writes
+                    .extend(touched.iter().filter_map(|key| {
+                        key.owning_file()
+                            .filter(|owner| db.reader_graph().has_file_diagnostics(*owner))
+                            .map(|_| key.clone())
+                    }));
             }
             let touched_refs: Vec<&HashedKey> = if self.touched_keys.is_some() {
                 touched.iter().collect()
