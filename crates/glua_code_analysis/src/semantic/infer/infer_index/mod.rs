@@ -219,9 +219,11 @@ pub fn infer_index_expr(
     // only holds once none can add it any more.
     if pass_flow
         && index_expr_has_flow_node(db, cache, &index_expr)
+        && let Some(var_ref_id) = get_index_expr_var_ref_id(db, cache, &index_expr)
+        && var_ref_can_be_narrowed(db, &cache.get_file_id(), &var_ref_id)
         && db.stage_rule_holds(crate::db_index::derivation::StageRule::FloorUnsettled)
     {
-        match infer_member_type_fallback_pass_flow(db, cache, index_expr) {
+        match infer_member_type_fallback_pass_flow(db, cache, index_expr, var_ref_id) {
             // A guard on the path leaves the missing member unknown rather than nil, and a
             // floor must not read it as the nil it proved absent.
             Ok(member_type) if member_type.is_unknown() => {
@@ -301,15 +303,8 @@ fn infer_member_type_fallback_pass_flow(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     index_expr: LuaIndexExpr,
+    var_ref_id: VarRefId,
 ) -> InferResult {
-    if !index_expr_has_flow_node(db, cache, &index_expr) {
-        return Err(InferFailReason::FieldNotFound);
-    }
-
-    let Some(var_ref_id) = get_index_expr_var_ref_id(db, cache, &index_expr) else {
-        return Err(InferFailReason::FieldNotFound);
-    };
-
     let Some(flow_id) = db
         .get_flow_index()
         .get_flow_tree(&cache.get_file_id())
@@ -2075,7 +2070,7 @@ fn member_is_finite_named_dynamic_assignment(
     }
 
     crate::dynamic_field_owner_of(db, owner).is_some_and(|dynamic_owner| {
-        db.get_dynamic_field_index()
+        db.dynamic_field_index_for_owner(&dynamic_owner)
             .member_has_finite_named_definition(&dynamic_owner, member.get_id())
     })
 }
@@ -2091,7 +2086,7 @@ fn owner_has_finite_named_dynamic_assignment(
     }
 
     crate::dynamic_field_owner_of(db, owner).is_some_and(|dynamic_owner| {
-        db.get_dynamic_field_index()
+        db.dynamic_field_index_for_owner(&dynamic_owner)
             .owner_has_finite_named_members(&dynamic_owner)
     })
 }
@@ -2109,7 +2104,7 @@ fn owner_wildcard_covers_literal_key(db: &DbIndex, owner: &LuaMemberOwner) -> bo
         return false;
     };
 
-    let index = db.get_dynamic_field_index();
+    let index = db.dynamic_field_index_for_owner(&dynamic_owner);
     index.has_wildcard_definitions(&dynamic_owner)
         && index
             .get_fields(&dynamic_owner)

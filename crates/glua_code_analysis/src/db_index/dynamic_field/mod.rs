@@ -60,7 +60,7 @@ pub fn dynamic_field_owner_of(db: &DbIndex, owner: &LuaMemberOwner) -> Option<Dy
 /// declares. Fields its own literal or assignments write leave it open, as the
 /// computed writes add names beside them.
 pub fn is_pure_wildcard_registry(db: &DbIndex, owner: &DynamicFieldOwner) -> bool {
-    let index = db.get_dynamic_field_index();
+    let index = db.dynamic_field_index_for_owner(owner);
     if !index.has_wildcard_definitions(owner) {
         return false;
     }
@@ -561,6 +561,29 @@ impl DynamicFieldIndex {
     /// Whether no write site filed anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.site_contributions.is_empty()
+    }
+
+    pub(crate) fn has_field_entry(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        direct_only: bool,
+    ) -> bool {
+        let map = if direct_only {
+            &self.direct_field_definitions
+        } else {
+            &self.field_definitions
+        };
+        map.get(owner)
+            .and_then(|fields| fields.get(field_name))
+            .is_some_and(|sites| !sites.is_empty())
+    }
+
+    pub(crate) fn has_owner_entries(&self, owner: &DynamicFieldOwner) -> bool {
+        self.field_definitions.contains_key(owner)
+            || self.direct_field_definitions.contains_key(owner)
+            || self.finite_named_members.contains_key(owner)
+            || self.wildcard_definitions.contains_key(owner)
     }
 
     /// The record of what `site` filed, created on its first contribution.

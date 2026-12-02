@@ -1562,6 +1562,38 @@ impl DbIndex {
         self.dynamic_field_index.as_ref()
     }
 
+    pub(crate) fn dynamic_field_index_for_field(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        direct_only: bool,
+    ) -> &DynamicFieldIndex {
+        static UNFILED: std::sync::LazyLock<DynamicFieldIndex> =
+            std::sync::LazyLock::new(DynamicFieldIndex::default);
+        if self
+            .dynamic_field_index
+            .has_field_entry(owner, field_name, direct_only)
+            && !self.stage_rule_holds(derivation::StageRule::DynamicFieldsFiled)
+        {
+            return &UNFILED;
+        }
+        self.dynamic_field_index.as_ref()
+    }
+
+    pub(crate) fn dynamic_field_index_for_owner(
+        &self,
+        owner: &DynamicFieldOwner,
+    ) -> &DynamicFieldIndex {
+        static UNFILED: std::sync::LazyLock<DynamicFieldIndex> =
+            std::sync::LazyLock::new(DynamicFieldIndex::default);
+        if self.dynamic_field_index.has_owner_entries(owner)
+            && !self.stage_rule_holds(derivation::StageRule::DynamicFieldsFiled)
+        {
+            return &UNFILED;
+        }
+        self.dynamic_field_index.as_ref()
+    }
+
     pub fn get_dynamic_field_index_mut(&mut self) -> &mut DynamicFieldIndex {
         domain_mut!(self, dynamic_field_index)
     }

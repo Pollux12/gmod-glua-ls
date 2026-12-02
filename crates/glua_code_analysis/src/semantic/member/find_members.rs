@@ -1221,7 +1221,7 @@ fn append_dynamic_field_names(
 ) -> bool {
     let own_writes_only = reads_own_writes_only(ctx, owner);
     let in_file = (!dynamic_fields_global).then(|| ctx.file_id()).flatten();
-    let index = db.get_dynamic_field_index();
+    let index = db.dynamic_field_index_for_owner(owner);
     let mut field_names = if own_writes_only {
         index
             .get_direct_fields(owner)
@@ -1374,7 +1374,7 @@ fn dynamic_field_visible_at_offset(
     site: &DynamicFieldAccessSite,
     own_writes_only: bool,
 ) -> bool {
-    let index = db.get_dynamic_field_index();
+    let index = db.dynamic_field_index_for_field(owner, field_name, own_writes_only);
     let definitions = if own_writes_only {
         index.direct_definitions_of(owner, field_name)
     } else {
@@ -1424,7 +1424,7 @@ fn append_keyed_dynamic_field(
 
     let own_writes_only = reads_own_writes_only(ctx, owner);
     let in_file = (!dynamic_fields_global).then(|| ctx.file_id()).flatten();
-    let index = db.get_dynamic_field_index();
+    let index = db.dynamic_field_index_for_field(owner, field_name, own_writes_only);
     let is_visible = if own_writes_only {
         index
             .direct_definitions_of(owner, field_name)

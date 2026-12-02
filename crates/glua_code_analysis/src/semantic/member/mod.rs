@@ -1460,7 +1460,7 @@ pub(crate) fn record_member_slot_read(db: &DbIndex, owner: &LuaMemberOwner, key:
         && crate::db_index::derivation::dynamic_fields_visible()
         && let Some(dynamic_owner) = crate::dynamic_field_owner_of(db, owner)
     {
-        db.get_dynamic_field_index()
+        db.dynamic_field_index_for_field(&dynamic_owner, name.as_str(), false)
             .field_definitions(&dynamic_owner, name.as_str());
     }
 }
@@ -1473,7 +1473,7 @@ fn record_dynamic_field_read_for_prefix(db: &DbIndex, prefix_type: &LuaType, fie
     }
     // `field_definitions` records the `(owner, field)` read itself.
     fn flag_masked_if_present(db: &DbIndex, owner: &crate::DynamicFieldOwner, field_name: &str) {
-        db.get_dynamic_field_index()
+        db.dynamic_field_index_for_field(owner, field_name, false)
             .field_definitions(owner, field_name);
     }
 
@@ -1528,7 +1528,7 @@ fn dynamic_field_definitions_for_owner(
     let mut visible = Vec::new();
     // Consulted in the index's canonical order, unfiltered and unsorted: the
     // elected arm and the elected semantic decl both follow it.
-    let index = db.get_dynamic_field_index();
+    let index = db.dynamic_field_index_for_field(owner, field_name, direct_only);
     let definitions = if direct_only {
         index.direct_definitions_of(owner, field_name)
     } else {
