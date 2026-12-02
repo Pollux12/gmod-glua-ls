@@ -124,4 +124,42 @@ end
 
         crate::compilation::test::schedule_order_test::test::assert_schedule_independent(&files);
     }
+
+    #[test]
+    fn same_file_table_literal_preferred_over_instance_for_member_home() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+---@class Box
+
+---@return (instance) Box?
+local function make_instance()
+    return nil
+end
+
+local function init()
+    local target = make_instance() or {}
+    target.tag = "ok"
+    return target.tag
+end
+"#,
+        );
+        let db = ws.analysis.compilation.get_db();
+        let source = db.get_vfs().get_file_content(&file_id).unwrap();
+        let literal_start = source.rfind("{}").unwrap();
+        let literal_range = rowan::TextRange::new(
+            rowan::TextSize::from(literal_start as u32),
+            rowan::TextSize::from((literal_start + 2) as u32),
+        );
+        let literal_owner =
+            crate::LuaMemberOwner::Element(crate::InFiled::new(file_id, literal_range));
+        let has_tag = db
+            .get_member_index()
+            .get_member_item(
+                &literal_owner,
+                &crate::LuaMemberKey::Name(smol_str::SmolStr::new_static("tag").into()),
+            )
+            .is_some();
+        assert!(has_tag);
+    }
 }

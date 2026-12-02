@@ -412,11 +412,18 @@ fn pick_preferred_index_expr_member_owner<'a>(
         }
     }
 
+    let mut preferred_instance_owner = None;
     let mut exact_type_owner = None;
     let mut fallback_owner = None;
-    for (_, owner_info) in candidates {
+    for (typ, owner_info) in candidates {
         if owner_matches_preferred_file(&owner_info.0, preferred_file_id) {
-            return Some(owner_info);
+            if !matches!(typ, LuaType::Instance(_)) {
+                return Some(owner_info);
+            }
+            if preferred_instance_owner.is_none() {
+                preferred_instance_owner = Some(owner_info);
+            }
+            continue;
         }
 
         if matches!(&owner_info.0, LuaMemberOwner::Type(_)) && !owner_info.1 {
@@ -431,7 +438,9 @@ fn pick_preferred_index_expr_member_owner<'a>(
         }
     }
 
-    exact_type_owner.or(fallback_owner)
+    preferred_instance_owner
+        .or(exact_type_owner)
+        .or(fallback_owner)
 }
 
 pub(in crate::compilation::analyzer::lua) fn owner_matches_preferred_file(
