@@ -2279,23 +2279,39 @@ impl KeyTable {
         mut dirty_positional: Option<&mut FxHashSet<FileId>>,
     ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
-        if let Some(slot) = self.find(&key) {
-            return (slot, None);
-        }
-        let slot = match self.free_keys.pop() {
-            Some(slot) => {
-                self.marks[slot as usize] = NO_PRODUCER;
-                slot
-            }
-            None => {
-                let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
-                    .expect("fewer than 2^32 fact keys");
-                self.marks.push(NO_PRODUCER);
-                idx
+        let half = FiledKey::half(&key);
+        let hash = FiledKey::index_hash(half);
+        let slot = {
+            let keys = &self.keys;
+            match self.key_slots.entry(
+                hash,
+                |filed| {
+                    filed.hash == half && keys[filed.slot as usize].key.as_ref() == Some(key.key())
+                },
+                |filed| FiledKey::index_hash(filed.hash),
+            ) {
+                hashbrown::hash_table::Entry::Occupied(entry) => {
+                    return (entry.get().slot, None);
+                }
+                hashbrown::hash_table::Entry::Vacant(vacant) => {
+                    let slot = match self.free_keys.pop() {
+                        Some(slot) => {
+                            self.marks[slot as usize] = NO_PRODUCER;
+                            slot
+                        }
+                        None => {
+                            let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
+                                .expect("fewer than 2^32 fact keys");
+                            self.marks.push(NO_PRODUCER);
+                            idx
+                        }
+                    };
+                    vacant.insert(FiledKey { slot, hash: half });
+                    slot
+                }
             }
         };
         let base = key.base();
-        let half = FiledKey::half(&key);
         let entry = &mut self.keys[slot as usize];
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
@@ -2325,11 +2341,6 @@ impl KeyTable {
                 fp.generation.store(NO_GENERATION, Ordering::Relaxed);
             }
         }
-        self.key_slots.insert_unique(
-            FiledKey::index_hash(half),
-            FiledKey { slot, hash: half },
-            |filed| FiledKey::index_hash(filed.hash),
-        );
         let base = base.map(|base| {
             let base = self
                 .intern_created_inner(HashedKey::new(base), now, dirty_positional)
@@ -3091,15 +3102,7 @@ impl ReaderGraph {
             .collect()
     }
 
-    /// Whether any key read out of `key` was ever interned.
-    #[cfg(test)]
-    pub fn has_derived_keys(&self, key: &HashedKey) -> bool {
-        self.table
-            .find(key)
-            .is_some_and(|slot| self.has_derived_keys_slot(slot))
-    }
-
-    /// Slot-indexed counterpart of [`Self::has_derived_keys`].
+    /// Whether any key read out of `slot` was ever interned.
     pub fn has_derived_keys_slot(&self, slot: KeyIdx) -> bool {
         self.table.derived.contains_key(&slot)
     }
@@ -3112,18 +3115,9 @@ impl ReaderGraph {
         })
     }
 
-    /// The keys read out of `key` whose readers have to be checked now that
-    /// `key` fingerprints as `now`: none when they were last checked at that
+    /// The keys read out of `slot` whose readers have to be checked now that
+    /// `slot` fingerprints as `now`: none when they were last checked at that
     /// value, since each is a function of it.
-    #[cfg(test)]
-    pub fn derived_keys_to_check(&self, key: &HashedKey, now: Fingerprint) -> Vec<HashedKey> {
-        let Some(slot) = self.table.find(key) else {
-            return Vec::new();
-        };
-        self.derived_keys_to_check_slot(slot, now)
-    }
-
-    /// Slot-indexed counterpart of [`Self::derived_keys_to_check`].
     pub fn derived_keys_to_check_slot(&self, slot: KeyIdx, now: Fingerprint) -> Vec<HashedKey> {
         let Some(derived) = self.table.derived.get(&slot) else {
             return Vec::new();
@@ -3151,22 +3145,8 @@ impl ReaderGraph {
         ids
     }
 
-    /// Has the next [`Self::derived_keys_to_check`] of each of `keys` check
+    /// Has the next [`Self::derived_keys_to_check_slot`] of `slot` check
     /// its derived keys whatever the base's fingerprint.
-    #[cfg(test)]
-    pub(crate) fn uncheck_derived<'a>(
-        &self,
-        keys: impl rayon::iter::IntoParallelIterator<Item = &'a HashedKey>,
-    ) {
-        use rayon::prelude::*;
-        keys.into_par_iter().for_each(|key| {
-            if let Some(slot) = self.table.find(key) {
-                self.uncheck_derived_slot(slot);
-            }
-        });
-    }
-
-    /// Slot-indexed counterpart of [`Self::uncheck_derived`].
     pub(crate) fn uncheck_derived_slot(&self, slot: KeyIdx) {
         if let Some(derived) = self.table.derived.get(&slot) {
             derived.checked_at.store(UNCHECKED, Ordering::Relaxed);
@@ -3718,14 +3698,26 @@ impl ReaderGraph {
     /// Takes, on worker threads, the fingerprint of every key the records of
     /// `ids` read, so the checks that follow find each cached. Query outputs
     /// are left to the checks, as taking one may compute the query.
+    #[inline]
+    fn has_cached_fingerprint(&self, slot: KeyIdx) -> bool {
+        self.table
+            .fp_cache
+            .get_existing(slot as usize)
+            .is_some_and(|fp| fp.generation.load(Ordering::Acquire) == self.generation)
+    }
+
     pub fn warm_reads(
         &self,
         ids: impl Iterator<Item = DerivationId>,
         fingerprint: impl Fn(&FactKey) -> Fingerprint + Sync,
     ) {
+        if !self.table.fp_cache_enabled {
+            return;
+        }
         let slots = ids
             .filter_map(|id| self.record(id))
             .flat_map(|(_, record)| record.reads())
+            .filter(|&slot| !self.table.is_query(slot) && !self.has_cached_fingerprint(slot))
             .collect();
         self.warm_slots(slots, fingerprint);
     }
@@ -3736,7 +3728,9 @@ impl ReaderGraph {
         fingerprint: impl Fn(&FactKey) -> Fingerprint + Sync,
     ) {
         use rayon::prelude::*;
-        slots.retain(|slot| !self.table.is_query(*slot));
+        if slots.is_empty() {
+            return;
+        }
         slots.sort_unstable();
         slots.dedup();
         slots.par_iter().for_each(|slot| {
@@ -4279,9 +4273,9 @@ impl ReaderGraph {
         mut selects: impl FnMut(&[DerivationId]) -> bool,
     ) -> Vec<Vec<DerivationId>> {
         // Tarjan's algorithm along reads, from each root not yet visited,
-        // restricted to derivations downstream of `roots` so incremental
-        // checks allocate in proportion to the reachable subgraph rather than
-        // the whole workspace.
+        // restricted to derivations downstream of `roots`. Forward BFS uses
+        // compact bitsets and Tarjan reads producers directly from the key
+        // table, assigning dense local indices only to visited derivations.
         struct Visit {
             local: u32,
             start: usize,
@@ -4294,56 +4288,34 @@ impl ReaderGraph {
         if roots.is_empty() {
             return Vec::new();
         }
-        // A loop through a root, and whatever lies between two such loops,
-        // is downstream of a root: the search keeps to what is.
-        const UNSEEN: u32 = u32::MAX;
-        let mut local_of = vec![UNSEEN; self.derivations.len()];
-        let mut local_to_deriv = Vec::<DerivIdx>::with_capacity(roots.len());
-        let mut root_locals = Vec::<u32>::with_capacity(roots.len());
-        let mut pending = Vec::<(DerivIdx, u32)>::with_capacity(roots.len());
-        for root in roots {
-            let slot = &mut local_of[root as usize];
-            let local = if *slot == UNSEEN {
-                let idx = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
-                *slot = idx;
-                local_to_deriv.push(root);
-                pending.push((root, idx));
-                idx
-            } else {
-                *slot
-            };
-            root_locals.push(local);
+        let mut downstream_derivs = vec![0u64; self.derivations.len().div_ceil(64)];
+        let mut pending = Vec::<DerivIdx>::with_capacity(roots.len());
+        let mut reachable_count = 0usize;
+        for &root in &roots {
+            let word = &mut downstream_derivs[root as usize >> 6];
+            let mask = 1u64 << (root & 63);
+            if *word & mask == 0 {
+                *word |= mask;
+                reachable_count += 1;
+                pending.push(root);
+            }
         }
-        // Output slot -> local indices of derivations in `local_to_deriv` that
-        // produce it, built during the BFS so each slot's readers are scanned
-        // once and Tarjan never probes `local_of` or `table.find(base)`.
-        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
-        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
-        while let Some((deriv, deriv_local)) = pending.pop() {
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        while let Some(deriv) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
-                let first_time = match slot_producers.entry(output) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(deriv_local);
-                        false
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(SmallSlots::One([deriv_local]));
-                        true
-                    }
-                };
-                if !first_time {
+                let word = &mut seen_slots[output as usize >> 6];
+                let mask = 1u64 << (output & 63);
+                if *word & mask != 0 {
                     continue;
                 }
-                interesting[output as usize >> 6] |= 1u64 << (output & 63);
-                let derived = self
-                    .table
-                    .derived
-                    .get(&output)
-                    .map_or(&[][..], |derived| derived.slots.as_slice());
+                *word |= mask;
+                interesting[output as usize >> 6] |= mask;
+                let derived = self.table.derived_slots(output);
                 for &d in derived {
                     interesting[d as usize >> 6] |= 1u64 << (d & 63);
                     derived_to_base.insert(d, output);
@@ -4351,89 +4323,89 @@ impl ReaderGraph {
                 for &slot in std::iter::once(&output).chain(derived) {
                     for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                         for reader in readers.iter() {
-                            if local_of[reader as usize] == UNSEEN
-                                && follows(self.derivations[reader as usize].id.kind)
-                            {
-                                let idx = u32::try_from(local_to_deriv.len())
-                                    .expect("fewer than 2^32 derivations");
-                                local_of[reader as usize] = idx;
-                                local_to_deriv.push(reader);
-                                pending.push((reader, idx));
+                            let w = &mut downstream_derivs[reader as usize >> 6];
+                            let m = 1u64 << (reader & 63);
+                            if *w & m == 0 && follows(self.derivations[reader as usize].id.kind) {
+                                *w |= m;
+                                reachable_count += 1;
+                                pending.push(reader);
                             }
                         }
                     }
                 }
             }
         }
-        drop(local_of);
-        let count = local_to_deriv.len();
-        if count < 2 {
+        if reachable_count < 2 {
             return Vec::new();
         }
-        let producers_read_by = |deriv_local: u32, producers: &mut Vec<u32>| {
-            let deriv = local_to_deriv[deriv_local as usize];
+        let producers_read_by = |deriv: DerivIdx, producers: &mut Vec<DerivIdx>| {
             producers.clear();
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 return;
             };
+            let has_derived = !derived_to_base.is_empty();
             for slot in record.reads() {
-                if interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
+                let word_idx = slot as usize >> 6;
+                let mask = 1u64 << (slot & 63);
+                if interesting[word_idx] & mask == 0 {
                     continue;
                 }
-                if let Some(prods) = slot_producers.get(&slot) {
-                    producers.extend(
-                        prods
-                            .as_slice()
-                            .iter()
-                            .copied()
-                            .filter(|&p| p != deriv_local),
-                    );
+                if seen_slots[word_idx] & mask != 0 {
+                    for p in self.table.producers(slot) {
+                        if p != deriv
+                            && (downstream_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0
+                        {
+                            producers.push(p);
+                        }
+                    }
                 }
-                if let Some(&base) = derived_to_base.get(&slot)
-                    && let Some(prods) = slot_producers.get(&base)
-                {
-                    producers.extend(
-                        prods
-                            .as_slice()
-                            .iter()
-                            .copied()
-                            .filter(|&p| p != deriv_local),
-                    );
+                if has_derived && let Some(&base) = derived_to_base.get(&slot) {
+                    for p in self.table.producers(base) {
+                        if p != deriv
+                            && (downstream_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0
+                        {
+                            producers.push(p);
+                        }
+                    }
                 }
             }
             producers.sort_unstable();
             producers.dedup();
         };
-        const UNVISITED: u32 = u32::MAX;
-        // Each visited derivation's index and lowest reachable index.
-        let mut order = vec![(UNVISITED, UNVISITED); count];
-        let mut next_index = 0;
-        let mut stack = Vec::new();
-        let mut on_stack = vec![false; count];
+        let mut tarjan_id = FxHashMap::<DerivIdx, u32>::default();
+        let mut local_to_deriv = Vec::<DerivIdx>::new();
+        let mut order = Vec::<(u32, u32)>::new();
+        let mut next_index = 0u32;
+        let mut stack = Vec::<u32>::new();
+        let mut on_stack = Vec::<bool>::new();
         let mut loops = Vec::new();
-        // Each finished derivation's component, and whether a selected loop
-        // is in or upstream of it. A component finishes after every one it
-        // reads from, so theirs are known by then: a derivation that reads
-        // from a finished component one is in or below is marked when it
-        // does.
-        let mut component_of = vec![usize::MAX; count];
+        let mut component_of = Vec::<usize>::new();
         let mut downstream = Vec::<bool>::new();
-        let mut reads_selected = vec![false; count];
+        let mut reads_selected = Vec::<bool>::new();
         let mut calls = Vec::new();
         let mut members = Vec::new();
         let mut producers = Vec::new();
-        let mut producer_stack = Vec::new();
-        let mut visit = |local: u32,
-                         order: &mut [(u32, u32)],
+        let mut producer_stack = Vec::<DerivIdx>::new();
+        let mut visit = |deriv: DerivIdx,
+                         tarjan_id: &mut FxHashMap<DerivIdx, u32>,
+                         local_to_deriv: &mut Vec<DerivIdx>,
+                         order: &mut Vec<(u32, u32)>,
                          next_index: &mut u32,
                          stack: &mut Vec<u32>,
-                         on_stack: &mut [bool],
-                         producer_stack: &mut Vec<u32>| {
-            order[local as usize] = (*next_index, *next_index);
+                         on_stack: &mut Vec<bool>,
+                         component_of: &mut Vec<usize>,
+                         reads_selected: &mut Vec<bool>,
+                         producer_stack: &mut Vec<DerivIdx>| {
+            let local = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
+            tarjan_id.insert(deriv, local);
+            local_to_deriv.push(deriv);
+            order.push((*next_index, *next_index));
             *next_index += 1;
             stack.push(local);
-            on_stack[local as usize] = true;
-            producers_read_by(local, &mut producers);
+            on_stack.push(true);
+            component_of.push(usize::MAX);
+            reads_selected.push(false);
+            producers_read_by(deriv, &mut producers);
             let start = producer_stack.len();
             producer_stack.extend_from_slice(&producers);
             Visit {
@@ -4442,37 +4414,47 @@ impl ReaderGraph {
                 next: start,
             }
         };
-        for root in root_locals {
-            if order[root as usize].0 != UNVISITED {
+        for root in roots {
+            if tarjan_id.contains_key(&root) {
                 continue;
             }
             calls.push(visit(
                 root,
+                &mut tarjan_id,
+                &mut local_to_deriv,
                 &mut order,
                 &mut next_index,
                 &mut stack,
                 &mut on_stack,
+                &mut component_of,
+                &mut reads_selected,
                 &mut producer_stack,
             ));
             while let Some(top) = calls.last_mut() {
                 if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
                     let reader = top.local as usize;
-                    let producer_index = producer as usize;
-                    if order[producer_index].0 == UNVISITED {
+                    if let Some(&producer_local) = tarjan_id.get(&producer) {
+                        let producer_index = producer_local as usize;
+                        if on_stack[producer_index] {
+                            order[reader].1 = order[reader].1.min(order[producer_index].0);
+                        } else if downstream[component_of[producer_index]] {
+                            reads_selected[reader] = true;
+                        }
+                    } else {
                         let call = visit(
                             producer,
+                            &mut tarjan_id,
+                            &mut local_to_deriv,
                             &mut order,
                             &mut next_index,
                             &mut stack,
                             &mut on_stack,
+                            &mut component_of,
+                            &mut reads_selected,
                             &mut producer_stack,
                         );
                         calls.push(call);
-                    } else if on_stack[producer_index] {
-                        order[reader].1 = order[reader].1.min(order[producer_index].0);
-                    } else if downstream[component_of[producer_index]] {
-                        reads_selected[reader] = true;
                     }
                     continue;
                 }
@@ -4543,58 +4525,49 @@ impl ReaderGraph {
         if loops.len() < 2 {
             return vec![None; loops.len()];
         }
-        let moved = moved
-            .iter()
-            .filter_map(|key| self.table.find(key))
-            .collect::<FxHashSet<_>>();
-        // Each loop is one node, numbered by its position; each derivation
-        // its moved outputs reach is another, numbered after them.
-        const UNSEEN: u32 = u32::MAX;
-        let mut node_of = vec![UNSEEN; self.derivations.len()];
-        let mut derivs_of = Vec::<Vec<DerivIdx>>::with_capacity(loops.len());
-        for (lp, _) in loops {
-            let node = u32::try_from(derivs_of.len()).expect("fewer than 2^32 loops");
+        let mut moved_bits = vec![0u64; self.table.keys.len().div_ceil(64)];
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        for key in moved {
+            let Some(slot) = self.table.find(key) else {
+                continue;
+            };
+            moved_bits[slot as usize >> 6] |= 1u64 << (slot & 63);
+            if let Some(base_key) = key.key().base()
+                && let Some(base_slot) = self.table.find(&HashedKey::new(base_key))
+            {
+                derived_to_base.insert(slot, base_slot);
+            }
+        }
+        // Each loop is one node, numbered `0..loops.len()`; each other
+        // derivation Tarjan visits gets an index starting at `loops.len()`.
+        let mut reachable_derivs = vec![0u64; self.derivations.len().div_ceil(64)];
+        let mut loop_of = FxHashMap::<DerivIdx, u32>::default();
+        let mut loop_members = Vec::<Vec<DerivIdx>>::with_capacity(loops.len());
+        let mut pending = Vec::<DerivIdx>::new();
+        for (node_idx, (lp, _)) in loops.iter().enumerate() {
+            let node = u32::try_from(node_idx).expect("fewer than 2^32 loops");
             let members = lp
                 .iter()
                 .filter_map(|id| self.deriv_slot(id))
                 .collect::<Vec<_>>();
-            for member in &members {
-                node_of[*member as usize] = node;
+            for &member in &members {
+                loop_of.insert(member, node);
+                let w = &mut reachable_derivs[member as usize >> 6];
+                let m = 1u64 << (member & 63);
+                if *w & m == 0 {
+                    *w |= m;
+                    pending.push(member);
+                }
             }
-            derivs_of.push(members);
+            loop_members.push(members);
         }
-        let mut pending = derivs_of
-            .iter()
-            .enumerate()
-            .flat_map(|(node, members)| members.iter().map(move |&deriv| (deriv, node as u32)))
-            .collect::<Vec<_>>();
         let mut seen_bfs_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
-        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
-        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
-        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
-        while let Some((deriv, node)) = pending.pop() {
+        while let Some(deriv) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
-                let first_produced = match slot_producers.entry(output) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(node);
-                        false
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(SmallSlots::One([node]));
-                        true
-                    }
-                };
-                if first_produced {
-                    interesting[output as usize >> 6] |= 1u64 << (output & 63);
-                    for &d in self.table.derived_slots(output) {
-                        interesting[d as usize >> 6] |= 1u64 << (d & 63);
-                        derived_to_base.insert(d, output);
-                    }
-                }
-                if !moved.contains(&output) {
+                if moved_bits[output as usize >> 6] & (1u64 << (output & 63)) == 0 {
                     continue;
                 }
                 let word = &mut seen_bfs_slots[output as usize >> 6];
@@ -4606,91 +4579,127 @@ impl ReaderGraph {
                 for &slot in std::iter::once(&output).chain(self.table.derived_slots(output)) {
                     for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                         for reader in readers.iter() {
-                            if node_of[reader as usize] != UNSEEN
-                                || !follows(self.derivations[reader as usize].id.kind)
-                            {
-                                continue;
+                            let w = &mut reachable_derivs[reader as usize >> 6];
+                            let m = 1u64 << (reader & 63);
+                            if *w & m == 0 && follows(self.derivations[reader as usize].id.kind) {
+                                *w |= m;
+                                pending.push(reader);
                             }
-                            let next_node =
-                                u32::try_from(derivs_of.len()).expect("fewer than 2^32 nodes");
-                            node_of[reader as usize] = next_node;
-                            derivs_of.push(vec![reader]);
-                            pending.push((reader, next_node));
                         }
                     }
                 }
             }
         }
-        drop(node_of);
-        let producers_read_by = |node: u32| {
-            let mut producers = Vec::new();
-            for deriv in &derivs_of[node as usize] {
-                let Some(record) = self.derivations[*deriv as usize].record.as_ref() else {
-                    continue;
-                };
-                for slot in record.reads() {
-                    if !moved.contains(&slot)
-                        || interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0
-                    {
-                        continue;
-                    }
-                    if let Some(prods) = slot_producers.get(&slot) {
-                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
-                    }
-                    if let Some(&base) = derived_to_base.get(&slot)
-                        && let Some(prods) = slot_producers.get(&base)
-                    {
-                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
-                    }
-                }
-            }
-            producers.sort_unstable();
-            producers.dedup();
-            producers
-        };
         // Tarjan's algorithm along reads from each loop, as in
         // [`Self::read_loops`]: each component carries the latest stamp of the
         // loops in or upstream of it, and each loop the latest its component
         // reads from another.
         struct Visit {
             node: u32,
-            producers: Vec<u32>,
+            start: usize,
             next: usize,
         }
         const UNVISITED: u32 = u32::MAX;
-        let count = derivs_of.len();
-        let mut order = vec![(UNVISITED, UNVISITED); count];
-        let mut next_index = 0;
-        let mut stack = Vec::new();
-        let mut on_stack = vec![false; count];
-        let mut component_of = vec![usize::MAX; count];
+        let loop_count = loops.len();
+        let mut extra_node_of = FxHashMap::<DerivIdx, u32>::default();
+        let mut extra_derivs = Vec::<DerivIdx>::new();
+        let mut order = vec![(UNVISITED, UNVISITED); loop_count];
+        let mut next_index = 0u32;
+        let mut stack = Vec::<u32>::new();
+        let mut on_stack = vec![false; loop_count];
+        let mut component_of = vec![usize::MAX; loop_count];
         let mut latest = Vec::<Option<usize>>::new();
-        let mut reads_latest = vec![None::<usize>; count];
-        let mut upstream = vec![None; loops.len()];
-        let mut visit = |node: u32, order: &mut [(u32, u32)], stack: &mut Vec<u32>| {
-            order[node as usize] = (next_index, next_index);
-            next_index += 1;
-            stack.push(node);
-            Visit {
-                node,
-                producers: producers_read_by(node),
-                next: 0,
-            }
-        };
-        for root in 0..u32::try_from(loops.len()).expect("fewer than 2^32 loops") {
+        let mut reads_latest = vec![None::<usize>; loop_count];
+        let mut upstream = vec![None; loop_count];
+        let mut calls = Vec::new();
+        let mut members = Vec::new();
+        let mut producers = Vec::<u32>::new();
+        let mut producer_stack = Vec::<u32>::new();
+        let has_derived = !derived_to_base.is_empty();
+
+        macro_rules! push_producer {
+            ($p:expr, $node:expr, $producers:expr) => {{
+                let p: DerivIdx = $p;
+                if (reachable_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0 {
+                    let p_node = if let Some(&ln) = loop_of.get(&p) {
+                        ln
+                    } else if let Some(&en) = extra_node_of.get(&p) {
+                        en
+                    } else {
+                        let next_node = u32::try_from(loop_count + extra_derivs.len())
+                            .expect("fewer than 2^32 nodes");
+                        extra_derivs.push(p);
+                        extra_node_of.insert(p, next_node);
+                        order.push((UNVISITED, UNVISITED));
+                        on_stack.push(false);
+                        component_of.push(usize::MAX);
+                        reads_latest.push(None);
+                        next_node
+                    };
+                    if p_node != $node {
+                        $producers.push(p_node);
+                    }
+                }
+            }};
+        }
+
+        macro_rules! visit_node {
+            ($node:expr) => {{
+                let node: u32 = $node;
+                order[node as usize] = (next_index, next_index);
+                next_index += 1;
+                stack.push(node);
+                on_stack[node as usize] = true;
+                producers.clear();
+                let single;
+                let derivs: &[DerivIdx] = if (node as usize) < loop_count {
+                    &loop_members[node as usize]
+                } else {
+                    single = [extra_derivs[node as usize - loop_count]];
+                    &single
+                };
+                for &deriv in derivs {
+                    let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                        continue;
+                    };
+                    for slot in record.reads() {
+                        if moved_bits[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
+                            continue;
+                        }
+                        for p in self.table.producers(slot) {
+                            push_producer!(p, node, producers);
+                        }
+                        if has_derived && let Some(&base) = derived_to_base.get(&slot) {
+                            for p in self.table.producers(base) {
+                                push_producer!(p, node, producers);
+                            }
+                        }
+                    }
+                }
+                producers.sort_unstable();
+                producers.dedup();
+                let start = producer_stack.len();
+                producer_stack.extend_from_slice(&producers);
+                Visit {
+                    node,
+                    start,
+                    next: start,
+                }
+            }};
+        }
+
+        for root in 0..u32::try_from(loop_count).expect("fewer than 2^32 loops") {
             if order[root as usize].0 != UNVISITED {
                 continue;
             }
-            on_stack[root as usize] = true;
-            let mut calls = vec![visit(root, &mut order, &mut stack)];
+            calls.push(visit_node!(root));
             while let Some(top) = calls.last_mut() {
-                if let Some(producer) = top.producers.get(top.next).copied() {
+                if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
                     let reader = top.node as usize;
                     let at = producer as usize;
                     if order[at].0 == UNVISITED {
-                        on_stack[at] = true;
-                        let call = visit(producer, &mut order, &mut stack);
+                        let call = visit_node!(producer);
                         calls.push(call);
                     } else if on_stack[at] {
                         order[reader].1 = order[reader].1.min(order[at].0);
@@ -4700,6 +4709,7 @@ impl ReaderGraph {
                     continue;
                 }
                 let finished = calls.pop().expect("a call");
+                producer_stack.truncate(finished.start);
                 let (index, low) = order[finished.node as usize];
                 if let Some(parent) = calls.last() {
                     let parent_low = &mut order[parent.node as usize].1;
@@ -4708,7 +4718,7 @@ impl ReaderGraph {
                 if index != low {
                     continue;
                 }
-                let mut members = Vec::new();
+                members.clear();
                 loop {
                     let member = stack.pop().expect("on the stack");
                     on_stack[member as usize] = false;
@@ -4729,7 +4739,7 @@ impl ReaderGraph {
                 let mut reached = read;
                 for member in members
                     .iter()
-                    .filter(|member| (**member as usize) < loops.len())
+                    .filter(|member| (**member as usize) < loop_count)
                 {
                     upstream[*member as usize] = read;
                     reached = reached.max(Some(loops[*member as usize].1));
@@ -4753,13 +4763,6 @@ impl ReaderGraph {
             .into_iter()
             .flat_map(|(_, record)| record.outputs())
             .map(|key| self.key(key))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn output_slots_of(&self, id: DerivationId) -> impl Iterator<Item = KeyIdx> + '_ {
-        self.record(id)
-            .into_iter()
-            .flat_map(|(_, record)| record.outputs())
     }
 
     pub fn producers(&self, key: &HashedKey) -> impl Iterator<Item = DerivationId> + '_ {
