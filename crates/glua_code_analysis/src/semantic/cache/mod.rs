@@ -195,7 +195,7 @@ impl<T> CacheEntry<T> {
 
 /// A closure-baseline walk set aside by [`LuaInferCache::suspend_baseline`].
 pub(crate) struct SuspendedBaseline {
-    memo: FxHashMap<(VarRefCacheKey, FlowCacheInnerKey), LuaType>,
+    memo: FxHashMap<(VarRefCacheKey, FlowCacheInnerKey), Result<LuaType, InferFailReason>>,
     depth: u32,
     root: Option<VarRefCacheKey>,
     scope: derivation::ScopeMark,
@@ -231,6 +231,7 @@ impl GenericCallBindings {
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveFlowWalk {
     key: VarRefCacheKey,
+    key_hash: u64,
     realm: GmodRealm,
     origin: FlowOrigin,
     nodes: FxHashSet<FlowId>,
@@ -289,7 +290,8 @@ pub struct LuaInferCache {
     /// must never answer a later query. A query for another variable that an
     /// inference during the walk starts is a query of its own, with its own
     /// memo (see [`Self::suspend_baseline`]).
-    pub baseline_flow_memo: FxHashMap<(VarRefCacheKey, FlowCacheInnerKey), LuaType>,
+    pub baseline_flow_memo:
+        FxHashMap<(VarRefCacheKey, FlowCacheInnerKey), Result<LuaType, InferFailReason>>,
     pub baseline_flow_depth: u32,
     /// The variable the closure-baseline walk in progress is for.
     pub(crate) baseline_root: Option<VarRefCacheKey>,
@@ -1295,9 +1297,12 @@ impl LuaInferCache {
         realm: GmodRealm,
         origin: FlowOrigin,
     ) {
+        use std::hash::BuildHasher;
+        let key_hash = rustc_hash::FxBuildHasher.hash_one(&key);
         let nodes = self.normal_flow_set_pool.pop().unwrap_or_default();
         self.normal_flow_in_progress.push(ActiveFlowWalk {
             key,
+            key_hash,
             realm,
             origin,
             nodes,
@@ -1313,7 +1318,8 @@ impl LuaInferCache {
             return false;
         }
         for walk in earlier.iter() {
-            if walk.realm == current.realm
+            if walk.key_hash == current.key_hash
+                && walk.realm == current.realm
                 && walk.origin == current.origin
                 && walk.key == current.key
                 && walk.nodes.contains(&flow_id)

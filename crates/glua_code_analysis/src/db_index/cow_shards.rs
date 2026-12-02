@@ -647,79 +647,115 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
                     .extend(held.replace(forked.unwrap_or_default()));
                 continue;
             }
-            let was = was.map(|was| &**was);
-            let mut forked = forked.map(Arc::unwrap_or_clone).unwrap_or_default();
-            let removed = was
-                .into_iter()
-                .flat_map(|was| was.keys())
-                .filter(|key| !forked.contains_key(*key))
-                .cloned()
-                .collect::<Vec<_>>();
-            let target = Arc::make_mut(held.get_or_insert_with(Default::default));
             let mut fork_conflicted = false;
-            for (key, value) in forked.drain() {
-                let before = was.and_then(|was| was.get(&key));
-                if before == Some(&value) {
-                    continue;
+            if let Some(was) = was.map(|was| &**was) {
+                let target = Arc::make_mut(held.get_or_insert_with(Default::default));
+                let forked_ref = forked.as_deref();
+                let mut matched_in_was = 0usize;
+                if let Some(forked_map) = forked_ref {
+                    for (key, value) in forked_map {
+                        let before = was.get(key);
+                        if before.is_some() {
+                            matched_in_was += 1;
+                        }
+                        if before == Some(value) {
+                            continue;
+                        }
+                        let now = target.get(key);
+                        let identical = now == Some(value);
+                        let next_value = if now == before {
+                            Some(value.clone())
+                        } else if let Some(merge) = merge {
+                            // Merged even when both wrote the same value: two tasks'
+                            // equal sums are two changes.
+                            let mut merged = target.remove(key);
+                            match merge(&mut merged, before, Some(value)) {
+                                Ok(()) => merged,
+                                Err(Conflict) => {
+                                    fork_conflicted |= !identical;
+                                    replaced.values.extend(merged);
+                                    Some(value.clone())
+                                }
+                            }
+                        } else if identical {
+                            continue;
+                        } else {
+                            fork_conflicted = true;
+                            Some(value.clone())
+                        };
+                        replaced.values.extend(match next_value {
+                            Some(value) => target.insert(key.clone(), value),
+                            None => target.remove(key),
+                        });
+                    }
                 }
-                let now = target.get(&key);
-                let identical = now == Some(&value);
-                let value = if now == before {
-                    Some(value)
-                } else if let Some(merge) = merge {
-                    // Merged even when both wrote the same value: two tasks'
-                    // equal sums are two changes.
-                    let mut merged = target.remove(&key);
-                    match merge(&mut merged, before, Some(&value)) {
-                        Ok(()) => merged,
-                        Err(Conflict) => {
-                            fork_conflicted |= !identical;
-                            replaced.values.extend(merged);
-                            Some(value)
+                if matched_in_was < was.len() {
+                    for (key, before) in was {
+                        if forked_ref.is_some_and(|s| s.contains_key(key)) {
+                            continue;
                         }
-                    }
-                } else if identical {
-                    continue;
-                } else {
-                    fork_conflicted = true;
-                    Some(value)
-                };
-                replaced.values.extend(match value {
-                    Some(value) => target.insert(key, value),
-                    None => target.remove(&key),
-                });
-            }
-            for key in removed {
-                let before = was.and_then(|was| was.get(&key));
-                let now = target.get(&key);
-                let identical = now.is_none();
-                let value = if now == before {
-                    None
-                } else if let Some(merge) = merge {
-                    let mut merged = target.remove(&key);
-                    match merge(&mut merged, before, None) {
-                        Ok(()) => merged,
-                        Err(Conflict) => {
-                            fork_conflicted |= !identical;
-                            replaced.values.extend(merged);
+                        let before = Some(before);
+                        let now = target.get(key);
+                        let identical = now.is_none();
+                        let next_value = if now == before {
                             None
-                        }
+                        } else if let Some(merge) = merge {
+                            let mut merged = target.remove(key);
+                            match merge(&mut merged, before, None) {
+                                Ok(()) => merged,
+                                Err(Conflict) => {
+                                    fork_conflicted |= !identical;
+                                    replaced.values.extend(merged);
+                                    None
+                                }
+                            }
+                        } else if identical {
+                            continue;
+                        } else {
+                            fork_conflicted = true;
+                            None
+                        };
+                        replaced.values.extend(match next_value {
+                            Some(value) => target.insert(key.clone(), value),
+                            None => target.remove(key),
+                        });
                     }
-                } else if identical {
-                    continue;
-                } else {
-                    fork_conflicted = true;
-                    None
-                };
-                replaced.values.extend(match value {
-                    Some(value) => target.insert(key, value),
-                    None => target.remove(&key),
-                });
+                }
+                replaced.shards.extend(forked);
+            } else {
+                let mut forked = forked.map(Arc::unwrap_or_clone).unwrap_or_default();
+                let target = Arc::make_mut(held.get_or_insert_with(Default::default));
+                for (key, value) in forked.drain() {
+                    let now = target.get(&key);
+                    let identical = now == Some(&value);
+                    let next_value = if now.is_none() {
+                        Some(value)
+                    } else if let Some(merge) = merge {
+                        let mut merged = target.remove(&key);
+                        match merge(&mut merged, None, Some(&value)) {
+                            Ok(()) => merged,
+                            Err(Conflict) => {
+                                fork_conflicted |= !identical;
+                                replaced.values.extend(merged);
+                                Some(value)
+                            }
+                        }
+                    } else if identical {
+                        continue;
+                    } else {
+                        fork_conflicted = true;
+                        Some(value)
+                    };
+                    replaced.values.extend(match next_value {
+                        Some(value) => target.insert(key, value),
+                        None => target.remove(&key),
+                    });
+                }
+                replaced.left.push(forked);
             }
             if fork_conflicted {
                 conflicted.push(place);
             }
-            replaced.left.push(forked);
         }
         (held.unwrap_or_default(), conflicted, replaced)
     }
@@ -763,13 +799,36 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
 {
     /// The keys `fork`, a fork of `frozen`, changed.
     pub(crate) fn changed_keys(frozen: &Self, fork: &Self) -> Vec<K> {
-        Self::forked_slots(frozen, fork)
-            .into_iter()
-            .flat_map(|at| {
-                changed_entries(frozen.held_shard(at), fork.held_shard(at))
-                    .map(|(key, _)| key.clone())
-            })
-            .collect()
+        let mut keys = Vec::new();
+        for at in Self::forked_slots(frozen, fork) {
+            let f = frozen.held_shard(at);
+            let s = fork.held_shard(at);
+            if same_shard(f, s) {
+                continue;
+            }
+            let mut matched_in_frozen = 0usize;
+            if let Some(shard) = s {
+                for (key, value) in shard.iter() {
+                    let before = f.and_then(|frozen| frozen.get(key));
+                    if before.is_some() {
+                        matched_in_frozen += 1;
+                    }
+                    if before != Some(value) {
+                        keys.push(key.clone());
+                    }
+                }
+            }
+            if let Some(frozen_shard) = f
+                && matched_in_frozen < frozen_shard.len()
+            {
+                for key in frozen_shard.keys() {
+                    if !s.is_some_and(|shard| shard.contains_key(key)) {
+                        keys.push(key.clone());
+                    }
+                }
+            }
+        }
+        keys
     }
 
     /// The keys `fork`, a fork of `frozen`, changed that `self` changed too,
@@ -791,25 +850,6 @@ fn same_shard<K, V>(a: Option<&Arc<Shard<K, V>>>, b: Option<&Arc<Shard<K, V>>>) 
         (None, None) => true,
         _ => false,
     }
-}
-
-/// The entries of `shard` that differ from `frozen`, with `None` for a key
-/// `shard` dropped.
-fn changed_entries<'a, K: Eq + Hash, V: PartialEq>(
-    frozen: Option<&'a Arc<Shard<K, V>>>,
-    shard: Option<&'a Arc<Shard<K, V>>>,
-) -> impl Iterator<Item = (&'a K, Option<&'a V>)> {
-    let changed = shard
-        .into_iter()
-        .flat_map(|shard| shard.iter())
-        .filter(move |(key, value)| frozen.and_then(|frozen| frozen.get(*key)) != Some(*value))
-        .map(|(key, value)| (key, Some(value)));
-    let dropped = frozen
-        .into_iter()
-        .flat_map(|frozen| frozen.keys())
-        .filter(move |key| !shard.is_some_and(|shard| shard.contains_key(*key)))
-        .map(|key| (key, None));
-    changed.chain(dropped)
 }
 
 impl<K: Clone, V: Clone> CowShards<K, V> {
@@ -1893,29 +1933,20 @@ pub(crate) fn merge_map<M: MapOf>(
     fork: Option<&M>,
     inner: Merge<M::Value>,
 ) -> Merged {
-    fn entry<'a, M: MapOf>(map: Option<&'a M>, key: &M::Key) -> Option<&'a M::Value> {
-        map.and_then(|map| map.entry_of(key))
-    }
-    let changed = fork
-        .into_iter()
-        .flat_map(MapOf::keys_of)
-        .filter(|key| entry(fork, key) != entry(frozen, key))
-        .chain(
-            frozen
-                .into_iter()
-                .flat_map(MapOf::keys_of)
-                .filter(|key| entry(fork, key).is_none()),
-        );
-    let merged = current.get_or_insert_with(M::default);
-    for key in changed {
-        let (before, value) = (entry(frozen, key), entry(fork, key));
+    fn apply_entry<M: MapOf>(
+        merged: &mut M,
+        key: &M::Key,
+        before: Option<&M::Value>,
+        value: Option<&M::Value>,
+        inner: Merge<M::Value>,
+    ) -> Merged {
         let now = merged.entry_of(key);
         if now == before {
             match value {
                 Some(value) => merged.put_entry(key.clone(), value.clone()),
                 None => merged.drop_entry(key),
             }
-            continue;
+            return Ok(());
         }
         let identical = now == value;
         let mut slot = merged.take_entry(key);
@@ -1924,13 +1955,40 @@ pub(crate) fn merge_map<M: MapOf>(
                 if let Some(slot) = slot {
                     merged.put_entry(key.clone(), slot);
                 }
+                Ok(())
             }
             Err(Conflict) if identical => {
                 if let Some(value) = value {
                     merged.put_entry(key.clone(), value.clone());
                 }
+                Ok(())
             }
-            Err(conflict) => return Err(conflict),
+            Err(conflict) => Err(conflict),
+        }
+    }
+
+    let merged = current.get_or_insert_with(M::default);
+    let mut matched_in_frozen = 0usize;
+    if let Some(fork_map) = fork {
+        for (key, value) in fork_map.iter_of() {
+            let before = frozen.and_then(|map| map.entry_of(key));
+            if before.is_some() {
+                matched_in_frozen += 1;
+            }
+            if before == Some(value) {
+                continue;
+            }
+            apply_entry(merged, key, before, Some(value), inner)?;
+        }
+    }
+    if let Some(frozen_map) = frozen
+        && matched_in_frozen < frozen_map.len_of()
+    {
+        for (key, before) in frozen_map.iter_of() {
+            if fork.is_some_and(|map| map.entry_of(key).is_some()) {
+                continue;
+            }
+            apply_entry(merged, key, Some(before), None, inner)?;
         }
     }
     prune(current, M::is_empty);
@@ -1941,7 +1999,8 @@ pub(crate) fn merge_map<M: MapOf>(
 pub(crate) trait MapOf: Clone + Default {
     type Key: Clone;
     type Value: Clone + PartialEq;
-    fn keys_of(&self) -> impl Iterator<Item = &Self::Key>;
+    fn iter_of(&self) -> impl Iterator<Item = (&Self::Key, &Self::Value)>;
+    fn len_of(&self) -> usize;
     fn entry_of(&self, key: &Self::Key) -> Option<&Self::Value>;
     fn put_entry(&mut self, key: Self::Key, value: Self::Value);
     fn take_entry(&mut self, key: &Self::Key) -> Option<Self::Value>;
@@ -1955,8 +2014,12 @@ impl<K: Eq + Hash + Clone, V: Clone + PartialEq, S: BuildHasher + Default + Clon
     type Key = K;
     type Value = V;
 
-    fn keys_of(&self) -> impl Iterator<Item = &K> {
-        self.keys()
+    fn iter_of(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.iter()
+    }
+
+    fn len_of(&self) -> usize {
+        self.len()
     }
 
     fn entry_of(&self, key: &K) -> Option<&V> {
@@ -1984,8 +2047,12 @@ impl<K: Ord + Clone, V: Clone + PartialEq> MapOf for std::collections::BTreeMap<
     type Key = K;
     type Value = V;
 
-    fn keys_of(&self) -> impl Iterator<Item = &K> {
-        self.keys()
+    fn iter_of(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.iter()
+    }
+
+    fn len_of(&self) -> usize {
+        self.len()
     }
 
     fn entry_of(&self, key: &K) -> Option<&V> {

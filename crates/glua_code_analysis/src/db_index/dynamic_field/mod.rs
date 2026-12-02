@@ -92,15 +92,32 @@ pub fn is_pure_wildcard_registry(db: &DbIndex, owner: &DynamicFieldOwner) -> boo
 
 /// Sorted, deduplicated definition sites for one `(owner, field_name)` slot.
 /// Most slots hold one site, which lives inline with no heap allocation.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, Eq, Hash)]
 pub struct DefSites(DefSitesInner);
 
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, Eq, Hash)]
 enum DefSitesInner {
     #[default]
     Empty,
     One(InFiled<TextRange>),
-    Many(Box<[InFiled<TextRange>]>),
+    Many(std::sync::Arc<[InFiled<TextRange>]>),
+}
+
+impl PartialEq for DefSitesInner {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::One(a), Self::One(b)) => a == b,
+            (Self::Many(a), Self::Many(b)) => std::sync::Arc::ptr_eq(a, b) || **a == **b,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for DefSites {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<DefSites>() == 24);
@@ -137,7 +154,7 @@ impl DefSites {
         Self(match sites.len() {
             0 => DefSitesInner::Empty,
             1 => DefSitesInner::One(sites[0].clone()),
-            _ => DefSitesInner::Many(sites.into_boxed_slice()),
+            _ => DefSitesInner::Many(std::sync::Arc::from(sites)),
         })
     }
 
@@ -161,14 +178,14 @@ impl DefSites {
                 } else {
                     [existing, definition]
                 };
-                self.0 = DefSitesInner::Many(Box::new(pair));
+                self.0 = DefSitesInner::Many(std::sync::Arc::from(pair));
             }
             DefSitesInner::Many(sites) => {
                 let mut vec = Vec::with_capacity(sites.len() + 1);
                 vec.extend_from_slice(&sites[..at]);
                 vec.push(definition);
                 vec.extend_from_slice(&sites[at..]);
-                self.0 = DefSitesInner::Many(vec.into_boxed_slice());
+                self.0 = DefSitesInner::Many(std::sync::Arc::from(vec));
             }
         }
         true
@@ -195,7 +212,7 @@ impl DefSites {
                     let mut vec = Vec::with_capacity(sites.len() - 1);
                     vec.extend_from_slice(&sites[..at]);
                     vec.extend_from_slice(&sites[at + 1..]);
-                    self.0 = DefSitesInner::Many(vec.into_boxed_slice());
+                    self.0 = DefSitesInner::Many(std::sync::Arc::from(vec));
                 }
                 true
             }
@@ -216,6 +233,62 @@ impl DefSites {
         merged.sort_unstable_by_key(definition_sort_key);
         merged.dedup();
         *self = Self::from_vec(merged);
+    }
+}
+
+/// Tracks `(owner, field_name)` pairs mutated inside a task fork so
+/// `DynamicFieldIndex::changed_names` skips scanning untouched fields.
+#[derive(Debug, Default, Clone)]
+struct ForkTouchedNames {
+    names: Option<HashMap<DynamicFieldOwner, HashSet<SmolStr>>>,
+    whole_owners: HashSet<DynamicFieldOwner>,
+}
+
+impl ForkTouchedNames {
+    fn note_named(&mut self, owner: &DynamicFieldOwner, field_name: &str) {
+        if let Some(names) = &mut self.names
+            && !self.whole_owners.contains(owner)
+        {
+            names
+                .entry(owner.clone())
+                .or_default()
+                .insert(SmolStr::new(field_name));
+        }
+    }
+
+    fn note_whole_owner(&mut self, owner: &DynamicFieldOwner) {
+        if let Some(names) = &mut self.names {
+            names.remove(owner);
+            self.whole_owners.insert(owner.clone());
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(names) = &mut self.names {
+            names.clear();
+        }
+        self.whole_owners.clear();
+    }
+}
+
+impl crate::db_index::cow_shards::TaskFork for ForkTouchedNames {
+    fn task_fork(&self) -> Self {
+        Self {
+            names: Some(HashMap::default()),
+            whole_owners: HashSet::default(),
+        }
+    }
+
+    fn wrote(&self, _frozen: &Self) -> bool {
+        false
+    }
+
+    fn install_task(&mut self, _frozen: &Self, _fork: Self) -> bool {
+        false
+    }
+
+    fn install_tasks(&mut self, _frozen: &Self, _forks: Vec<(usize, Self)>) -> Vec<usize> {
+        Vec::new()
     }
 }
 
@@ -252,6 +325,7 @@ pub struct DynamicFieldIndex {
     /// Multiset fingerprint of each owner's named slots, maintained by
     /// [`DynamicFieldIndex::settle_named`].
     owner_named_fingerprints: CowShards<DynamicFieldOwner, Fingerprint>,
+    fork_touched: ForkTouchedNames,
 }
 
 /// What one write site filed, each list in the order its derivation filed
@@ -882,6 +956,7 @@ impl DynamicFieldIndex {
             let contributors = self.owners_contributors(&lost);
             for owner in &lost {
                 self.note_whole_owner_write(owner);
+                self.fork_touched.note_whole_owner(owner);
                 self.owner_named_fingerprints.remove(owner);
                 // Dropping the group is a novel fact for its readers.
                 let field_names = self
@@ -1024,6 +1099,7 @@ impl DynamicFieldIndex {
             .collect();
         for owner in &remapped_owners {
             self.note_whole_owner_write(owner);
+            self.fork_touched.note_whole_owner(owner);
         }
 
         remap_owner_keyed!(self.field_definitions, |slot, group| {
@@ -1359,6 +1435,7 @@ impl DynamicFieldIndex {
         }
         derivation::note_write(|| FactKey::dynamic_field(owner.clone(), Some(field_name.into())));
         derivation::note_write(|| FactKey::dynamic_field(owner.clone(), None));
+        self.fork_touched.note_named(owner, field_name);
         let digest = self
             .owner_named_fingerprints
             .entry(owner.clone())
@@ -1413,6 +1490,14 @@ impl DynamicFieldIndex {
         owner: &DynamicFieldOwner,
         names: &mut HashSet<&'a SmolStr>,
     ) {
+        if let Some(touched) = &fork.fork_touched.names
+            && !fork.fork_touched.whole_owners.contains(owner)
+        {
+            if let Some(owner_names) = touched.get(owner) {
+                names.extend(owner_names.iter());
+            }
+            return;
+        }
         fn changed<'a, V: PartialEq>(
             frozen: Option<&'a HashMap<SmolStr, V>>,
             fork: Option<&'a HashMap<SmolStr, V>>,
@@ -1716,6 +1801,7 @@ impl LuaIndex for DynamicFieldIndex {
             }
         }
         self.owner_named_fingerprints.clear();
+        self.fork_touched.clear();
         self.field_definitions.clear();
         self.direct_field_definitions.clear();
         self.finite_named_members.clear();
@@ -2593,5 +2679,6 @@ crate::db_index::cow_shards::task_fork_fields!(DynamicFieldIndex {
     },
     site_contributions,
     owner_named_fingerprints => crate::db_index::cow_shards::rebuilt,
+    fork_touched,
 } prepare owners_to_rebuild then rebuild_owner_named
   by_field install_owner_named => rebuild_owner_named);

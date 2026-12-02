@@ -128,7 +128,17 @@ pub fn get_type_at_flow_with_origin(
             return Ok(narrow_type);
         }
         Some(CacheEntry::Error(reason)) => {
-            return Err(InferFailReason::clone(reason));
+            if !crate::db_index::derivation::recording()
+                && let InferFailReason::UnResolveDeclType(decl_id) = &**reason
+                && db
+                    .get_type_index()
+                    .get_type_cache(&(*decl_id).into())
+                    .is_some()
+            {
+                // Stale error outside a tracked derivation run: fall through to re-walk.
+            } else {
+                return Err(InferFailReason::clone(reason));
+            }
         }
         _ => {}
     }
@@ -189,25 +199,16 @@ pub fn get_type_at_flow_with_origin(
             // Don't cache — this is a transient cycle-detection signal.
         }
         Err(reason) => {
-            let should_cache = match reason {
-                InferFailReason::UnResolveDeclType(_) => {
-                    cache.get_config().analysis_phase.is_diagnostics()
-                }
-                _ => true,
-            };
-
-            if should_cache {
-                let entry = CacheEntry::error(reason.clone());
-                cache.set_flow_cache_batch_with_origin_by_key(
-                    &cache_key,
-                    &visited_flow_ids,
-                    flow_id,
-                    query_realm,
-                    policy.origin,
-                    entry,
-                    provenance,
-                );
-            }
+            let entry = CacheEntry::error(reason.clone());
+            cache.set_flow_cache_batch_with_origin_by_key(
+                &cache_key,
+                &visited_flow_ids,
+                flow_id,
+                query_realm,
+                policy.origin,
+                entry,
+                provenance,
+            );
         }
     }
 
@@ -256,9 +257,9 @@ pub(super) fn get_type_at_flow_in_mode(
                 cache.resume_baseline(suspended);
                 return result;
             }
-            if let Some(narrow_type) = cache.baseline_flow_memo.get(&memo_key) {
+            if let Some(cached) = cache.baseline_flow_memo.get(&memo_key) {
                 crate::db_index::derivation::consult_scope(cache.baseline_scope);
-                return Ok(narrow_type.clone());
+                return cached.clone();
             }
 
             #[cfg(test)]
@@ -283,10 +284,8 @@ pub(super) fn get_type_at_flow_in_mode(
                 policy,
                 false,
             );
-            if let Ok(narrow_type) = &result {
-                cache
-                    .baseline_flow_memo
-                    .insert(memo_key, narrow_type.clone());
+            if !matches!(&result, Err(InferFailReason::RecursiveInfer)) {
+                cache.baseline_flow_memo.insert(memo_key, result.clone());
             }
             cache.baseline_flow_depth -= 1;
             if cache.baseline_flow_depth == 0 {
@@ -475,7 +474,19 @@ fn get_type_at_flow_walk(
                 Some(CacheEntry::Cache(cached_type)) => {
                     return Ok(cached_type.as_ref().clone());
                 }
-                Some(CacheEntry::Error(reason)) => return Err(InferFailReason::clone(reason)),
+                Some(CacheEntry::Error(reason)) => {
+                    if !crate::db_index::derivation::recording()
+                        && let InferFailReason::UnResolveDeclType(decl_id) = &**reason
+                        && db
+                            .get_type_index()
+                            .get_type_cache(&(*decl_id).into())
+                            .is_some()
+                    {
+                        // Stale error outside a tracked derivation run: continue walking.
+                    } else {
+                        return Err(InferFailReason::clone(reason));
+                    }
+                }
                 _ => {}
             }
         }

@@ -110,21 +110,14 @@ impl LuaOwnerMembers {
         let frozen = frozen.unwrap_or(&empty);
         let fork = fork.unwrap_or(&empty);
         let merged = current.get_or_insert_with(Self::new);
-        let changed = fork
-            .members
-            .keys()
-            .filter(|key| fork.members.get(*key) != frozen.members.get(*key))
-            .chain(
-                frozen
-                    .members
-                    .keys()
-                    .filter(|key| !fork.members.contains_key(*key)),
-            );
-        for key in changed {
-            let (before, value) = (frozen.members.get(key), fork.members.get(key));
+        let apply_key = |merged: &mut Self,
+                         key: &LuaMemberKey,
+                         before: Option<&LuaMemberIndexItem>,
+                         value: Option<&LuaMemberIndexItem>|
+         -> Merged {
             let now = merged.members.get(key);
             if now == value {
-                continue;
+                return Ok(());
             }
             let mut item = merged.members.remove(key);
             if let Some(old) = &item {
@@ -140,6 +133,26 @@ impl LuaOwnerMembers {
                     .fingerprint
                     .wrapping_add(item_fingerprint(key, &item));
                 merged.members.insert(key.clone(), item);
+            }
+            Ok(())
+        };
+        let mut matched_in_frozen = 0usize;
+        for (key, value) in &fork.members {
+            let before = frozen.members.get(key);
+            if before.is_some() {
+                matched_in_frozen += 1;
+            }
+            if before == Some(value) {
+                continue;
+            }
+            apply_key(merged, key, before, Some(value))?;
+        }
+        if matched_in_frozen < frozen.members.len() {
+            for (key, before) in &frozen.members {
+                if fork.members.contains_key(key) {
+                    continue;
+                }
+                apply_key(merged, key, Some(before), None)?;
             }
         }
         if fork.resolve_state != frozen.resolve_state {
