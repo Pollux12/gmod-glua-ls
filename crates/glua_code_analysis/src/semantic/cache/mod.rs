@@ -1047,7 +1047,6 @@ impl LuaInferCache {
         self.baseline_flow_depth = 0;
         self.baseline_root = None;
         self.unambiguous_int_const_cache.0.clear();
-        self.decl_name_index = None;
         self.index_ref_origin_type_cache.clear();
         self.keyed.clear();
         self.param_type_cache.0.clear();
@@ -1098,6 +1097,7 @@ impl LuaInferCache {
             }
         }
         self.clear();
+        self.decl_name_index = None;
         release_map(&mut self.expr_in_progress);
         release_map(&mut self.call_cache_local);
         release_map(&mut self.generic_call_bindings.0);

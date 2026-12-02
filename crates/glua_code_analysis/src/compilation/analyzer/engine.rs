@@ -552,6 +552,12 @@ pub(crate) trait Recipe: Sync {
 
     /// Drops all cached per-file memos at a stage transition.
     fn release_all_caches(&self) {}
+
+    /// Runs `run` for a worker task operating on `file_id`, letting the recipe
+    /// keep per-file scratch state warm across the task's derivations.
+    fn in_file_task(&self, _file_id: crate::FileId, run: &mut dyn FnMut()) {
+        run();
+    }
 }
 
 #[derive(Default)]
@@ -1951,7 +1957,38 @@ impl Engine {
                 }
             }
             if !groups.is_empty() {
-                plans.push(TaskPlan { file_id, groups });
+                let shard_min = if rank == DerivationKind::DynamicFieldWrite.rank() {
+                    Some((32usize, 16usize))
+                } else if rank == DerivationKind::CallTarget.rank() {
+                    Some((192usize, 128usize))
+                } else {
+                    None
+                };
+                if let Some((threshold, min_chunk)) = shard_min
+                    && groups.len() > threshold
+                    && groups
+                        .iter()
+                        .all(|g| g.members.len() == 1 && g.members[0].file_id == file_id)
+                {
+                    let chunk_size = groups.len().div_ceil(8).max(min_chunk);
+                    let mut rest = groups;
+                    while rest.len() > chunk_size {
+                        let tail = rest.split_off(chunk_size);
+                        plans.push(TaskPlan {
+                            file_id,
+                            groups: rest,
+                        });
+                        rest = tail;
+                    }
+                    if !rest.is_empty() {
+                        plans.push(TaskPlan {
+                            file_id,
+                            groups: rest,
+                        });
+                    }
+                } else {
+                    plans.push(TaskPlan { file_id, groups });
+                }
             }
         }
         drop(dispatching);
@@ -4778,39 +4815,36 @@ impl Superstep {
             .iter()
             .map(|plan| plan.file_id)
             .collect::<Vec<_>>();
-        let by_file = self
-            .plans
-            .iter()
-            .map(|plan| (plan.file_id, plan))
-            .collect::<FxHashMap<_, _>>();
-        let longest = std::sync::Mutex::new((std::time::Duration::ZERO, crate::FileId::VIRTUAL));
+        let longest = std::sync::Mutex::new((std::time::Duration::ZERO, 0usize));
         let cost = tasks.cost.take();
         let snapshot = tasks.snapshot.take().expect("a superstep's tasks run once");
         let (frozen, profiling, stop) = (&tasks.frozen, tasks.profiling, &self.stop);
         let started = std::time::Instant::now();
-        let mut outcomes = super::parallel::map_tasks_collect(db, &files, cost, |_, file_id| {
-            let started = std::time::Instant::now();
-            let outcome = run_task_on_worker(
-                frozen,
-                &snapshot,
-                by_file[&file_id],
-                recipe,
-                profiling,
-                stop,
-            );
-            let elapsed = started.elapsed();
-            crate::profile::add_phase("superstep: task cpu", elapsed, 0);
-            let mut longest = lock(&longest);
-            if elapsed > longest.0 {
-                *longest = (elapsed, file_id);
-            }
-            (outcome, elapsed)
-        });
+        let mut outcomes =
+            super::parallel::map_indexed_tasks_collect(db, &files, cost, |_, idx| {
+                let started = std::time::Instant::now();
+                let outcome = run_task_on_worker(
+                    frozen,
+                    &snapshot,
+                    &self.plans[idx],
+                    recipe,
+                    profiling,
+                    stop,
+                );
+                let elapsed = started.elapsed();
+                crate::profile::add_phase("superstep: task cpu", elapsed, 0);
+                let mut longest = lock(&longest);
+                if elapsed > longest.0 {
+                    *longest = (elapsed, idx);
+                }
+                (outcome, elapsed)
+            });
         let wall = started.elapsed();
-        let (longest, longest_file) = *lock(&longest);
+        let (longest, longest_idx) = *lock(&longest);
         crate::profile::add_phase("superstep: longest task", longest, 0);
         if crate::profile::phase_enabled() && longest > std::time::Duration::from_millis(20) {
-            let plan = by_file[&longest_file];
+            let plan = &self.plans[longest_idx];
+            let longest_file = plan.file_id;
             let mut kinds = BTreeMap::<String, usize>::new();
             for group in &plan.groups {
                 for member in &group.members {
@@ -5266,12 +5300,13 @@ fn run_task_on_worker(
     let mut db = frozen.task_fork();
     let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
-    let groups = super::parallel::in_task(&plan.files(), || {
-        plan.groups
-            .iter()
-            .enumerate()
-            .take_while(|(at, _)| *at == 0 || !stop.reached())
-            .map(|(_, group)| {
+    let mut groups = Vec::with_capacity(plan.groups.len());
+    super::parallel::in_task(&plan.files(), || {
+        recipe.in_file_task(plan.file_id, &mut || {
+            for (at, group) in plan.groups.iter().enumerate() {
+                if at > 0 && stop.reached() {
+                    break;
+                }
                 stop.progress();
                 let started = profiling.then(std::time::Instant::now);
                 let moved = group
@@ -5282,7 +5317,7 @@ fn run_task_on_worker(
                 let (records, group_touched) =
                     evaluate_on_worker(&mut db, &recorder, &group.members, recipe);
                 touched.extend(group_touched);
-                GroupRun {
+                groups.push(GroupRun {
                     members: group.members.clone(),
                     records: records
                         .into_iter()
@@ -5291,9 +5326,9 @@ fn run_task_on_worker(
                     moved,
                     rerun: group.rerun,
                     elapsed: started.map(|started| started.elapsed()),
-                }
-            })
-            .collect()
+                });
+            }
+        });
     });
     let reruns = derivation::take_reruns();
     Some(TaskOutcome {

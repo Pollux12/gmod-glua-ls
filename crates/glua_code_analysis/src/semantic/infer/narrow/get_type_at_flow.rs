@@ -3391,10 +3391,11 @@ fn file_decl_name_index<'a>(
     db: &DbIndex,
     cache: &'a mut LuaInferCache,
 ) -> Option<&'a FxHashMap<SmolStr, Vec<LuaDeclId>>> {
+    let file_id = cache.get_file_id();
+    let tree = db.get_decl_index().get_decl_tree(&file_id);
     if cache.decl_name_index.is_none() {
-        let file_id = cache.get_file_id();
         let mut index: FxHashMap<SmolStr, Vec<LuaDeclId>> = FxHashMap::default();
-        if let Some(tree) = db.get_decl_index().get_decl_tree(&file_id) {
+        if let Some(tree) = tree {
             for decl in tree.get_decls().values() {
                 index
                     .entry(SmolStr::new(decl.get_name()))

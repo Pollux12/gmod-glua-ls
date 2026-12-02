@@ -174,9 +174,9 @@ where
 }
 
 /// [`map_files_collect`] for superstep tasks, which each cost far more than
-/// the dispatch: two files already run on the pool, the costliest first by
-/// `cost`, each file's estimate, when there is one.
-pub(crate) fn map_tasks_collect<T, F>(
+/// the dispatch: two tasks already run on the pool, the costliest first by
+/// `cost`, each task's estimate, when there is one.
+pub(crate) fn map_indexed_tasks_collect<T, F>(
     db: &DbIndex,
     file_ids: &[FileId],
     cost: Option<Vec<f64>>,
@@ -184,10 +184,10 @@ pub(crate) fn map_tasks_collect<T, F>(
 ) -> Vec<T>
 where
     T: Send,
-    F: Fn(&DbIndex, FileId) -> T + Sync,
+    F: Fn(&DbIndex, usize) -> T + Sync,
 {
     if runs_on_caller(file_ids.len()) {
-        return file_ids.iter().map(|&id| f(db, id)).collect();
+        return (0..file_ids.len()).map(|idx| f(db, idx)).collect();
     }
     let dispatch = match cost {
         Some(cost) => {
@@ -197,7 +197,8 @@ where
         }
         None => dispatch_order(db, file_ids),
     };
-    map_on_pool(db, file_ids, dispatch, f)
+    let indices = (0..file_ids.len()).collect::<Vec<_>>();
+    map_on_pool(db, &indices, dispatch, f)
 }
 
 fn map_on_pool<I, T, F>(db: &DbIndex, items: &[I], dispatch: Vec<usize>, f: F) -> Vec<T>
