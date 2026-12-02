@@ -1121,6 +1121,9 @@ fn replace_files(
     crate::progress::enter_phase("Reading annotations", total, "files");
     let mut documented_count = 0;
     let mut changed = Vec::new();
+    let can_prune_touched =
+        before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
+    let mut total_source_outputs = 0usize;
     // Each batch's tails are computed together on the pool, outside every
     // recording evaluation, then published file by file in canonical order.
     let mut declared = declared.into_iter();
@@ -1139,7 +1142,13 @@ fn replace_files(
         });
         documented_count += documented.len();
         for ((file_id, (evaluation, context)), tail) in documented.into_iter().zip(tails) {
-            let (outputs, derivations) = document_source(db, file_id, evaluation, context, tail);
+            let keep_all_touched = !can_prune_touched || total_source_outputs <= 32_768;
+            let (outputs, output_count, derivations) =
+                document_source(db, file_id, evaluation, context, tail, keep_all_touched);
+            total_source_outputs += output_count;
+            if can_prune_touched && total_source_outputs > 32_768 {
+                engine.overflow_touched_keys();
+            }
             touched.extend(outputs);
             changed.extend(derivations);
         }
@@ -1386,7 +1395,12 @@ fn document_source(
     evaluation: derivation::Evaluation,
     mut context: AnalyzeContext,
     mut tail: SourceTail,
-) -> (Vec<derivation::HashedKey>, Vec<derivation::DerivationId>) {
+    keep_all_touched: bool,
+) -> (
+    Vec<derivation::HashedKey>,
+    usize,
+    Vec<derivation::DerivationId>,
+) {
     let _recording = derivation::resume(evaluation);
     run_analysis::<doc::DocAnalysisPipeline>(db, &mut context);
     let source_root = db
@@ -1463,12 +1477,25 @@ fn document_source(
     let evaluation = derivation::end();
     let moved = evaluation.moved().cloned().collect::<Vec<_>>();
     let (id, reads, outputs) = evaluation.into_parts(|key| db.fact_fingerprint(key));
+    let output_count = outputs.len() + moved.len();
+    let mut touched_out = if keep_all_touched {
+        let mut out = Vec::with_capacity(output_count);
+        out.extend(outputs.iter().cloned());
+        out
+    } else {
+        let graph = db.reader_graph();
+        outputs
+            .iter()
+            .filter(|key| graph.has_readers_or_derived(key))
+            .cloned()
+            .collect()
+    };
     let reads = reads
         .into_iter()
         .map(|(key, seen)| (key, Some(seen)))
         .collect();
     db.reader_graph_mut()
-        .replace(id, reads, outputs.clone(), |_| derivation::ABSENT);
+        .replace(id, reads, outputs, |_| derivation::ABSENT);
     let root = db
         .get_vfs()
         .get_syntax_tree(&file_id)
@@ -1480,7 +1507,8 @@ fn document_source(
         tail.syntax_derivations,
         &context.inferred_guard_candidates,
     );
-    (outputs.into_iter().chain(moved).collect(), derivations)
+    touched_out.extend(moved);
+    (touched_out, output_count, derivations)
 }
 
 fn assert_send<T: Send>() {}

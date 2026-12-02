@@ -634,13 +634,17 @@ impl<'a> FlowBinder<'a> {
         let mut index_paths = Vec::new();
         let mut has_opaque_name = false;
         let mut has_opaque_index = false;
-        let mut may_narrow_realm_or_never = false;
+        let mut may_narrow_realm = false;
+        let mut may_narrow_never = false;
         let mut pending = vec![condition_expr.clone()];
         let mut expanded = FxHashSet::default();
 
         while let Some(expr) = pending.pop() {
-            if !may_narrow_realm_or_never && expr_may_narrow_realm_or_never(&expr) {
-                may_narrow_realm_or_never = true;
+            if !may_narrow_realm && expr_may_narrow_realm(&expr) {
+                may_narrow_realm = true;
+            }
+            if !may_narrow_never && expr_may_narrow_never(&expr) {
+                may_narrow_never = true;
             }
             for node in expr.syntax().descendants() {
                 if let Some(name_expr) = LuaNameExpr::cast(node.clone()) {
@@ -759,7 +763,8 @@ impl<'a> FlowBinder<'a> {
                 has_opaque_name,
                 has_opaque_index,
             ),
-            may_narrow_realm_or_never,
+            may_narrow_realm,
+            may_narrow_never,
         });
         self.condition_info_index.push((true_id, info_idx));
         self.condition_info_index.push((false_id, info_idx));
@@ -788,28 +793,50 @@ impl<'a> FlowBinder<'a> {
     }
 }
 
-fn expr_may_narrow_realm_or_never(expr: &LuaExpr) -> bool {
+fn expr_may_narrow_realm(expr: &LuaExpr) -> bool {
     if crate::compilation::analyzer::gmod::realm_from_condition(expr).is_some() {
         return true;
     }
     match expr {
         LuaExpr::ParenExpr(p) => p
             .get_expr()
-            .is_some_and(|inner| expr_may_narrow_realm_or_never(&inner)),
+            .is_some_and(|inner| expr_may_narrow_realm(&inner)),
         LuaExpr::UnaryExpr(u) => u
             .get_expr()
-            .is_some_and(|inner| expr_may_narrow_realm_or_never(&inner)),
+            .is_some_and(|inner| expr_may_narrow_realm(&inner)),
         LuaExpr::BinaryExpr(b) => {
             b.get_op_token().is_some_and(|op| {
                 matches!(
                     op.get_op(),
                     glua_parser::BinaryOperator::OpAnd | glua_parser::BinaryOperator::OpOr
                 )
-            }) && b.get_exprs().is_some_and(|(l, r)| {
-                expr_may_narrow_realm_or_never(&l) || expr_may_narrow_realm_or_never(&r)
-            })
+            }) && b
+                .get_exprs()
+                .is_some_and(|(l, r)| expr_may_narrow_realm(&l) || expr_may_narrow_realm(&r))
         }
+        _ => false,
+    }
+}
+
+fn expr_may_narrow_never(expr: &LuaExpr) -> bool {
+    match expr {
         LuaExpr::LiteralExpr(_) => true,
+        LuaExpr::ParenExpr(p) => p
+            .get_expr()
+            .is_some_and(|inner| expr_may_narrow_never(&inner)),
+        LuaExpr::UnaryExpr(u) => u
+            .get_expr()
+            .is_some_and(|inner| expr_may_narrow_never(&inner)),
+        LuaExpr::BinaryExpr(b) => {
+            b.get_op_token().is_some_and(|op| {
+                matches!(
+                    op.get_op(),
+                    glua_parser::BinaryOperator::OpAnd | glua_parser::BinaryOperator::OpOr
+                )
+            }) && b
+                .get_exprs()
+                .is_some_and(|(l, r)| expr_may_narrow_never(&l) || expr_may_narrow_never(&r))
+        }
         _ => false,
     }
 }

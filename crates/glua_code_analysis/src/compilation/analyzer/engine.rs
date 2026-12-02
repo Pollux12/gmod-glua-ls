@@ -878,6 +878,14 @@ impl Engine {
         self.touched_keys.take()
     }
 
+    pub(crate) fn overflow_touched_keys(&mut self) {
+        self.touched_keys = None;
+    }
+
+    pub(crate) fn has_edits_to_apply(&self) -> bool {
+        !self.to_follow.is_empty()
+    }
+
     /// Stops a yielding slice between two evaluations while `interrupt` is set.
     pub(crate) fn interrupt_with(
         &mut self,

@@ -901,10 +901,11 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::TrueCondition(condition_ptr) => {
-                if let Some(info) = tree.get_condition_info(antecedent_flow_id)
-                    && !info.may_narrow_realm_or_never
-                    && !condition_can_narrow_var_ref(db, info, var_ref_id)
-                {
+                let cond_info = tree.get_condition_info(antecedent_flow_id);
+                let can_narrow_var = cond_info.is_none_or(|info| {
+                    info.may_narrow_never || condition_can_narrow_var_ref(db, info, var_ref_id)
+                });
+                if !can_narrow_var && cond_info.is_some_and(|info| !info.may_narrow_realm) {
                     if let Some(merged_type) = try_get_multi_antecedent_type(
                         db,
                         tree,
@@ -934,6 +935,22 @@ fn get_type_at_flow_walk(
                     policy,
                 ) {
                     return realm_type;
+                }
+                if !can_narrow_var {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
                 }
                 if policy.is_closure_baseline() {
                     if let Some(condition) = condition
@@ -1007,10 +1024,11 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::FalseCondition(condition_ptr) => {
-                if let Some(info) = tree.get_condition_info(antecedent_flow_id)
-                    && !info.may_narrow_realm_or_never
-                    && !condition_can_narrow_var_ref(db, info, var_ref_id)
-                {
+                let cond_info = tree.get_condition_info(antecedent_flow_id);
+                let can_narrow_var = cond_info.is_none_or(|info| {
+                    info.may_narrow_never || condition_can_narrow_var_ref(db, info, var_ref_id)
+                });
+                if !can_narrow_var && cond_info.is_some_and(|info| !info.may_narrow_realm) {
                     if let Some(merged_type) = try_get_multi_antecedent_type(
                         db,
                         tree,
@@ -1040,6 +1058,22 @@ fn get_type_at_flow_walk(
                     policy,
                 ) {
                     return realm_type;
+                }
+                if !can_narrow_var {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
                 }
                 if policy.is_closure_baseline() {
                     if let Some(condition) = condition

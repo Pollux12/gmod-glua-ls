@@ -170,7 +170,8 @@ pub struct BranchLabelInfo {
 #[derive(Debug, Clone, Default, Hash)]
 pub struct ConditionNarrowingInfo {
     pub capability: FileNarrowingCapability,
-    pub may_narrow_realm_or_never: bool,
+    pub may_narrow_realm: bool,
+    pub may_narrow_never: bool,
 }
 
 #[derive(Debug, Clone, Default)]

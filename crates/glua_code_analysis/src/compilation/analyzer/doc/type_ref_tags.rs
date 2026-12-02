@@ -780,9 +780,21 @@ pub(crate) fn register_inferred_accessor_generators(
 ) {
     let db = &*scan_db;
     let candidates = root
-        .descendants::<LuaAst>()
-        .filter_map(|ast| generator_candidate(&ast))
+        .syntax()
+        .descendants_matching(|kind| {
+            matches!(
+                kind,
+                glua_parser::LuaKind::Syntax(
+                    glua_parser::LuaSyntaxKind::FuncStat
+                        | glua_parser::LuaSyntaxKind::LocalFuncStat
+                )
+            )
+        })
+        .filter_map(|node| LuaAst::cast(node).and_then(|ast| generator_candidate(&ast)))
         .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return;
+    }
     let scan = GeneratorScan { db, file_id };
     // Forwarding only adds pairs, of which a file's functions can name finitely many,
     // so this reaches the least fixed point whatever order the functions come in.
@@ -790,6 +802,9 @@ pub(crate) fn register_inferred_accessor_generators(
         .iter()
         .map(|candidate| direct_accessor_pairs(&scan, candidate))
         .collect::<Vec<_>>();
+    if made.iter().all(|pairs| pairs.is_empty()) {
+        return;
+    }
     loop {
         let mut changed = false;
         for index in 0..candidates.len() {

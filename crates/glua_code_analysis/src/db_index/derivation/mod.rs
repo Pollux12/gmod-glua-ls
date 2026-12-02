@@ -3454,7 +3454,7 @@ impl FactRead {
                         .expect("snapshot hint is live");
                 } else {
                     let key = HashedKey::new(key.take().expect("a key to build")());
-                    if let Some(global) = worker.find_slot(&key) {
+                    if let Some(global) = worker.find_slot_mut(&key) {
                         self.0.store(global, Ordering::Relaxed);
                         worker
                             .record_known(evaluation, global)

@@ -3092,6 +3092,14 @@ impl ReaderGraph {
             .is_some_and(|slot| self.table.derived.contains_key(&slot))
     }
 
+    /// Whether `key` has any recorded readers or derived keys in the graph.
+    pub fn has_readers_or_derived(&self, key: &HashedKey) -> bool {
+        self.table.find(key).is_some_and(|slot| {
+            !self.table.keys[slot as usize].readers.is_empty()
+                || self.table.derived.contains_key(&slot)
+        })
+    }
+
     /// The keys read out of `key` whose readers have to be checked now that
     /// `key` fingerprints as `now`: none when they were last checked at that
     /// value, since each is a function of it.
