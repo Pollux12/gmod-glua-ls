@@ -474,7 +474,7 @@ impl LuaMemberIndex {
                 .owner_members
                 .get(owner.as_ref())
                 .map_or(ABSENT, |members| {
-                    fingerprint_of(&self.field_member_ids(members).collect::<Vec<_>>())
+                    derivation::fingerprint_iter(self.field_member_ids(members))
                 }),
             FactKey::MemberOwnerExprKeys(owner) => {
                 self.owner_members
@@ -643,17 +643,16 @@ impl LuaMemberIndex {
         if visible.is_none() && history.is_empty() {
             return ABSENT;
         }
-        let entries = [visible.map_or(&[][..], SlotIds::as_slice), &history].map(|ids| {
-            ids.iter()
-                .map(|id| {
-                    let homed = self.member_current_owner.get(id) == Some(owner);
-                    let key_matches =
-                        homed.then(|| self.members.get(id).map(|member| member.get_key() == key));
-                    (id, homed, key_matches)
-                })
-                .collect::<Vec<_>>()
-        });
-        fingerprint_of(&entries)
+        let mut hasher = derivation::FingerprintHasher::default();
+        for ids in [visible.map_or(&[][..], SlotIds::as_slice), &history] {
+            hasher.write_iter(ids.iter().map(|id| {
+                let homed = self.member_current_owner.get(id) == Some(owner);
+                let key_matches =
+                    homed.then(|| self.members.get(id).map(|member| member.get_key() == key));
+                (id, homed, key_matches)
+            }));
+        }
+        hasher.finish()
     }
 
     /// Notes every fact naming `id`'s current home: the member object, its

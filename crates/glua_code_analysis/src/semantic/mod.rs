@@ -79,7 +79,7 @@ pub(crate) use member::find_members;
 pub(crate) use member::get_buildin_type_map_type_id;
 pub use member::get_member_map;
 pub use member::get_member_value_expr;
-pub(crate) use member::infer_owner_raw_member_type_with_realm;
+pub(crate) use member::{has_owner_raw_member_with_realm, infer_owner_raw_member_type_with_realm};
 pub(crate) use member::infer_raw_member_type_with_cache;
 pub(crate) use member::merge_open_table_types;
 pub(crate) use member::visible_super_types_in_workspace_for_file_at_offset;

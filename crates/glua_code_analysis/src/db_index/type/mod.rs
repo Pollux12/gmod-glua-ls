@@ -3965,20 +3965,17 @@ impl LuaTypeIndex {
                 self.supers
                     .get(decl_id)
                     .map_or(derivation::ABSENT, |supers| {
-                        derivation::fingerprint_of(
-                            &distinct_super_types(supers).collect::<Vec<_>>(),
-                        )
+                        derivation::fingerprint_iter(distinct_super_types(supers))
                     })
             }
             FactKey::TypeSuperEdges(decl_id) => {
                 self.supers
                     .get(decl_id)
                     .map_or(derivation::ABSENT, |supers| {
-                        derivation::fingerprint_of(
-                            &supers
+                        derivation::fingerprint_iter(
+                            supers
                                 .iter()
-                                .map(|entry| (entry.file_id, &entry.value.typ))
-                                .collect::<Vec<_>>(),
+                                .map(|entry| (entry.file_id, &entry.value.typ)),
                         )
                     })
             }
@@ -4002,11 +3999,7 @@ impl LuaTypeIndex {
                 };
                 let mut children = children.iter().collect::<Vec<_>>();
                 children.sort_by(|left, right| left.stable_cmp(right));
-                let children = children
-                    .into_iter()
-                    .map(LuaTypeDeclId::get_id)
-                    .collect::<Vec<_>>();
-                derivation::fingerprint_of(&children)
+                derivation::fingerprint_iter(children.into_iter().map(LuaTypeDeclId::get_id))
             }
             FactKey::BoundDecls(type_id, file_id) => {
                 let mut decls = self

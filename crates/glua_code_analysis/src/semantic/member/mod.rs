@@ -32,7 +32,7 @@ use glua_parser::{
 };
 use glua_parser::{LuaAstNode, LuaIndexExpr};
 pub(crate) use infer_raw_member::{
-    MemberReadSite, infer_owner_raw_member_type_with_realm,
+    MemberReadSite, has_owner_raw_member_with_realm, infer_owner_raw_member_type_with_realm,
     infer_owner_raw_member_type_with_realm_cached, resolve_member_item_with_realm,
     source_survives_table_generation_cutoff,
 };

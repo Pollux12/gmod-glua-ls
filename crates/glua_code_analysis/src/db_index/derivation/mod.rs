@@ -1055,6 +1055,43 @@ pub fn fingerprint_of<T: std::hash::Hash + ?Sized>(value: &T) -> Fingerprint {
     mix(hasher.finish()).max(1)
 }
 
+pub fn fingerprint_iter<I>(iter: I) -> Fingerprint
+where
+    I: IntoIterator,
+    I::Item: std::hash::Hash,
+{
+    let mut hasher = FingerprintHasher::default();
+    hasher.write_iter(iter);
+    hasher.finish()
+}
+
+#[derive(Default)]
+pub struct FingerprintHasher {
+    hasher: rustc_hash::FxHasher,
+}
+
+impl FingerprintHasher {
+    pub fn write_iter<I>(&mut self, iter: I) -> usize
+    where
+        I: IntoIterator,
+        I::Item: std::hash::Hash,
+    {
+        let mut len = 0usize;
+        for item in iter {
+            positions::hash_value(&item, &mut self.hasher);
+            len += 1;
+        }
+        positions::hash_value(&len, &mut self.hasher);
+        len
+    }
+
+    #[inline]
+    pub fn finish(self) -> Fingerprint {
+        use std::hash::Hasher;
+        mix(self.hasher.finish()).max(1)
+    }
+}
+
 /// MurmurHash3's 64-bit finalizer: a bijection in which every input bit
 /// flips each output bit with probability about one half.
 fn mix(mut hash: u64) -> u64 {
@@ -2025,7 +2062,7 @@ impl Evaluation {
         keep_log: bool,
     ) -> EndedEvaluation {
         let (log, log_handle, recycled_log_handle) = if keep_log {
-            (std::mem::take(&mut self.log), Some(self.log_handle), None)
+            (self.log.clone(), Some(self.log_handle), None)
         } else {
             let mut handle = self.log_handle;
             let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);

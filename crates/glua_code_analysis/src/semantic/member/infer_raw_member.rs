@@ -254,6 +254,52 @@ pub(crate) fn infer_owner_raw_member_type_with_realm(
     )
 }
 
+pub(crate) fn has_owner_raw_member_with_realm(
+    db: &DbIndex,
+    member_owner: &LuaMemberOwner,
+    member_key: &LuaMemberKey,
+    caller_file_id: FileId,
+    caller_position: TextSize,
+) -> Result<(), InferFailReason> {
+    let site = CallerSite::new(caller_file_id, caller_position);
+    let member_index = db.get_member_index();
+    if let Some(member_item) = member_index.get_member_item(member_owner, member_key) {
+        super::record_member_slot_read(db, member_owner, member_key);
+        return member_item.has_resolved_type_at_site(db, &site);
+    }
+
+    let Some(access_key_type) = member_key_as_type(member_key) else {
+        return Err(InferFailReason::FieldNotFound);
+    };
+
+    let owner_members = if matches!(member_key, LuaMemberKey::Name(_) | LuaMemberKey::Integer(_)) {
+        member_index.get_expr_key_members(member_owner)
+    } else {
+        member_index.get_members(member_owner)
+    };
+    let Some(owner_members) = owner_members else {
+        return Err(InferFailReason::FieldNotFound);
+    };
+
+    let mut pending_reason = None;
+    let matcher = super::AccessKeyMatcher::new(&access_key_type);
+    for member in owner_members {
+        if !matcher.matches(db, member.get_key()) {
+            continue;
+        }
+        let member_item = LuaMemberIndexItem::One(member.get_id());
+        match member_item.has_resolved_type_at_site(db, &site) {
+            Ok(()) => return Ok(()),
+            Err(reason) if reason.is_need_resolve() => {
+                pending_reason.get_or_insert(reason);
+            }
+            Err(_) => {}
+        }
+    }
+
+    Err(pending_reason.unwrap_or(InferFailReason::FieldNotFound))
+}
+
 /// Where a memoised raw member read holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemberReadSite {

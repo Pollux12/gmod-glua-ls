@@ -915,6 +915,73 @@ impl CompactGroup {
         })
     }
 
+    fn extend_sorted_after_last(&mut self, sorted: &[DerivIdx]) {
+        if sorted.is_empty() {
+            return;
+        }
+        let count = self.count();
+        let mut prev = if count == 0 { 0 } else { self.last() };
+        debug_assert!(count == 0 || sorted[0] > prev);
+        with_encode_buf(|bytes| {
+            for &v in sorted {
+                debug_assert!(v > prev || (count == 0 && bytes.is_empty()));
+                encode_varint(v - prev, bytes);
+                prev = v;
+            }
+            let old_len = self.byte_len();
+            let extra_len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
+            let new_len = old_len + extra_len;
+            let new_count = count + sorted.len() as u32;
+            self.ensure_cap(new_len, new_count);
+            // SAFETY: `new_len <= cap` bytes follow the header.
+            unsafe {
+                let dst = self.data_ptr().add(old_len as usize);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            }
+            self.set_meta(new_len, new_count, Some(prev));
+        });
+    }
+
+    fn merge_sorted(&self, seen: Fingerprint, new_sorted: &[DerivIdx]) -> Self {
+        with_encode_buf(|bytes| {
+            let mut existing = self.iter();
+            let mut cur_a = existing.next();
+            let mut idx_b = 0usize;
+            let mut prev = 0u32;
+            let mut count = 0u32;
+            loop {
+                let v = match (cur_a, new_sorted.get(idx_b).copied()) {
+                    (Some(a), Some(b)) => {
+                        if a < b {
+                            cur_a = existing.next();
+                            a
+                        } else if b < a {
+                            idx_b += 1;
+                            b
+                        } else {
+                            cur_a = existing.next();
+                            idx_b += 1;
+                            a
+                        }
+                    }
+                    (Some(a), None) => {
+                        cur_a = existing.next();
+                        a
+                    }
+                    (None, Some(b)) => {
+                        idx_b += 1;
+                        b
+                    }
+                    (None, None) => break,
+                };
+                encode_varint(v - prev, bytes);
+                prev = v;
+                count += 1;
+            }
+            Self::alloc_raw(seen, prev, count, bytes)
+        })
+    }
+
     fn ensure_cap(&mut self, needed: u32, next_count: u32) {
         if self.is_small() {
             let h = self.small_header();
@@ -1508,9 +1575,7 @@ impl Readers {
                             }));
                             buf.sort_unstable();
                             buf.dedup();
-                            for &deriv in buf.iter() {
-                                group.insert(deriv);
-                            }
+                            group.extend_sorted_after_last(buf);
                         });
                     } else if non_append <= 2 && ops.len() <= 8 {
                         for &(_, op) in ops {
@@ -1520,15 +1585,13 @@ impl Readers {
                         }
                     } else {
                         *group = with_reader_scratch(|buf| {
-                            buf.reserve(group.len() + ops.len());
-                            buf.extend(group.iter());
                             buf.extend(ops.iter().map(|(_, op)| match *op {
                                 ReaderOp::Insert(deriv, _) => deriv,
                                 _ => unreachable!(),
                             }));
                             buf.sort_unstable();
                             buf.dedup();
-                            CompactGroup::from_sorted(target_seen, buf)
+                            group.merge_sorted(target_seen, buf)
                         });
                     }
                     return;
@@ -5019,6 +5082,19 @@ impl KeyTable {
             }
             return;
         }
+        struct PageBuckets {
+            data: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>,
+            offsets: Vec<usize>,
+        }
+        impl PageBuckets {
+            #[inline]
+            fn page(&self, page: usize) -> &[(KeyIdx, ReaderOp)] {
+                let start = self.offsets[page];
+                let end = self.offsets[page + 1];
+                // SAFETY: Every slot in `0..offsets[num_pages]` was initialized during scatter.
+                unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start) }
+            }
+        }
         let num_pages = self.keys.pages().len();
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
         let runs = ops
@@ -5028,14 +5104,28 @@ impl KeyTable {
                 for &(slot, _) in records.iter().flatten() {
                     counts[slot as usize / PAGE] += 1;
                 }
-                let mut by_page = counts
-                    .into_iter()
-                    .map(Vec::with_capacity)
-                    .collect::<Vec<_>>();
-                for &(slot, op) in records.iter().flatten() {
-                    by_page[slot as usize / PAGE].push((slot, op));
+                let mut offsets = Vec::with_capacity(num_pages + 1);
+                let mut total = 0usize;
+                for &c in &counts {
+                    offsets.push(total);
+                    total += c;
                 }
-                by_page
+                offsets.push(total);
+                let mut write_pos = counts;
+                write_pos.copy_from_slice(&offsets[..num_pages]);
+                let mut data = Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
+                #[allow(clippy::uninit_vec)]
+                // SAFETY: Every slot in `0..total` is written once in the scatter loop below.
+                unsafe {
+                    data.set_len(total);
+                }
+                for &(slot, op) in records.iter().flatten() {
+                    let page = slot as usize / PAGE;
+                    let idx = write_pos[page];
+                    write_pos[page] = idx + 1;
+                    data[idx].write((slot, op));
+                }
+                PageBuckets { data, offsets }
             })
             .collect::<Vec<_>>();
         let reached = self
@@ -5043,7 +5133,7 @@ impl KeyTable {
             .pages_mut()
             .iter_mut()
             .enumerate()
-            .filter(|(page, _)| runs.iter().any(|run| !run[*page].is_empty()))
+            .filter(|(page, _)| runs.iter().any(|run| !run.page(*page).is_empty()))
             .collect::<Vec<_>>();
         reached.into_par_iter().for_each_init(
             || {
@@ -5054,13 +5144,13 @@ impl KeyTable {
                 )
             },
             |(small_ops, buf_a, buf_b), (page, page_slots)| {
-                let cap: usize = runs.iter().map(|run| run[page].len()).sum();
+                let cap: usize = runs.iter().map(|run| run.page(page).len()).sum();
                 let page_at = page * PAGE;
                 if cap <= 512 {
                     small_ops.clear();
                     small_ops.reserve(cap);
                     for run in &runs {
-                        small_ops.extend_from_slice(&run[page]);
+                        small_ops.extend_from_slice(run.page(page));
                     }
                     small_ops.sort_by_key(|(slot, _)| *slot);
                     apply_page_ops(small_ops, page_at, page_slots);
@@ -5069,7 +5159,7 @@ impl KeyTable {
                 let mut c0 = [0usize; 256];
                 let mut c1 = [0usize; 256];
                 for run in &runs {
-                    for &(slot, _) in &run[page] {
+                    for &(slot, _) in run.page(page) {
                         let off = slot as usize - page_at;
                         c0[off & 0xFF] += 1;
                         c1[(off >> 8) & 0xFF] += 1;
@@ -5096,7 +5186,7 @@ impl KeyTable {
                     buf_a.set_len(cap);
                 }
                 for run in &runs {
-                    for &(slot, op) in &run[page] {
+                    for &(slot, op) in run.page(page) {
                         let b = (slot as usize - page_at) & 0xFF;
                         let dst = p0[b];
                         p0[b] = dst + 1;
