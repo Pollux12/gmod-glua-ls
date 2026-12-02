@@ -1283,7 +1283,10 @@ impl Engine {
             && self.loop_focus.is_empty()
             && matches!(
                 key.key(),
-                FactKey::MemberSlot(..) | FactKey::MemberOwnerMap(_)
+                FactKey::MemberSlot(..)
+                    | FactKey::MemberSlotHistory(..)
+                    | FactKey::MemberOwnerMap(_)
+                    | FactKey::MemberOwnerHistory(_)
             )
         {
             self.note_checked(key);
@@ -1686,15 +1689,17 @@ impl Engine {
                     let before = db.analysis_stage();
                     let advanced =
                         crate::profile::phase("engine: stage", || self.advance_stage(db));
-                    if before != AnalysisStage::Closed
-                        && db.analysis_stage() == AnalysisStage::Closed
-                        && self.evaluated.len() >= 64
-                    {
-                        recipe.release_all_caches();
-                        crate::purge_analysis_heap();
-                    } else if advanced {
-                        recipe.release_all_caches();
-                        crate::release_analysis_caches_with(|| {});
+                    if self.loop_focus.is_empty() {
+                        if before != AnalysisStage::Closed
+                            && db.analysis_stage() == AnalysisStage::Closed
+                            && self.evaluated.len() >= 64
+                        {
+                            recipe.release_all_caches();
+                            crate::purge_analysis_heap();
+                        } else if advanced {
+                            recipe.release_all_caches();
+                            crate::release_analysis_caches_with(|| {});
+                        }
                     }
                     if advanced {
                         continue;

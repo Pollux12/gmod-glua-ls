@@ -462,6 +462,8 @@ pub enum FactKey {
     /// A `---` type declaration: its object, alias origin included, and the
     /// flags any of its locations carries, but not where it is declared.
     TypeDecl(LuaTypeDeclId),
+    /// Whether a type declaration has any non-auto-generated declaration site.
+    TypeDeclNonAuto(LuaTypeDeclId),
     /// Where a type declaration is declared: its locations and their flags.
     TypeDeclLocations(LuaTypeDeclId),
     /// The files a type declaration is declared in and the flags each location
@@ -532,8 +534,14 @@ pub enum FactKey {
     MemberMarks(CompactMemberId),
     /// The visible members of one owner under one key.
     MemberSlot(Box<(LuaMemberOwner, LuaMemberKey)>),
+    /// The owner-key history of one owner under one key, including owner-only
+    /// writes and displaced members.
+    MemberSlotHistory(Box<(LuaMemberOwner, LuaMemberKey)>),
     /// Every member of one owner.
     MemberOwnerMap(Box<LuaMemberOwner>),
+    /// Every member ever keyed or currently homed under one owner, including
+    /// owner-only writes and displaced history.
+    MemberOwnerHistory(Box<LuaMemberOwner>),
     /// The members of one owner whose key is an expression.
     MemberOwnerExprKeys(Box<LuaMemberOwner>),
     /// The members of one owner that are not methods: what a structural
@@ -870,6 +878,11 @@ impl FactKey {
     }
 
     #[inline]
+    pub fn member_owner_history(owner: LuaMemberOwner) -> Self {
+        Self::MemberOwnerHistory(Box::new(owner))
+    }
+
+    #[inline]
     pub fn member_owner_expr_keys(owner: LuaMemberOwner) -> Self {
         Self::MemberOwnerExprKeys(Box::new(owner))
     }
@@ -924,6 +937,11 @@ impl FactKey {
     #[inline]
     pub fn member_slot(owner: LuaMemberOwner, key: LuaMemberKey) -> Self {
         Self::MemberSlot(Box::new((owner, key)))
+    }
+
+    #[inline]
+    pub fn member_slot_history(owner: LuaMemberOwner, key: LuaMemberKey) -> Self {
+        Self::MemberSlotHistory(Box::new((owner, key)))
     }
 
     #[inline]
@@ -1213,7 +1231,9 @@ impl FactKey {
                 | K::MemberTransfer(_)
                 | K::MemberMarks(_)
                 | K::MemberSlot(..)
+                | K::MemberSlotHistory(..)
                 | K::MemberOwnerMap(_)
+                | K::MemberOwnerHistory(_)
                 | K::MemberOwnerExprKeys(_)
                 | K::MemberOwnerFields(_)
                 | K::Contrib(..)
@@ -1245,7 +1265,7 @@ impl FactKey {
     pub fn writer_share(&self, writer: DerivationId) -> Option<FactKey> {
         use FactKey as K;
         match self {
-            K::TypeDecl(_) | K::TypeDeclLocations(_) | K::TypeSupers(_) => {
+            K::TypeDecl(_) | K::TypeDeclNonAuto(_) | K::TypeDeclLocations(_) | K::TypeSupers(_) => {
                 Some(K::type_contrib(writer))
             }
             K::GmodInferScan | K::GmodSystem(..) | K::GmodHookAdds(_) => {
@@ -1269,8 +1289,10 @@ impl FactKey {
         matches!(
             self,
             K::MemberSlot(..)
+                | K::MemberSlotHistory(..)
                 | K::MemberFile(_)
                 | K::MemberOwnerMap(_)
+                | K::MemberOwnerHistory(_)
                 | K::MemberOwnerExprKeys(_)
                 | K::MemberOwnerFields(_)
                 | K::MemberOwnerPresence(_)
@@ -1307,7 +1329,7 @@ impl FactKey {
     /// filed under, which can name other files' table literals.
     pub fn expr_key_type(&self) -> Option<&crate::LuaType> {
         match self {
-            FactKey::MemberSlot(boxed) => match &boxed.1 {
+            FactKey::MemberSlot(boxed) | FactKey::MemberSlotHistory(boxed) => match &boxed.1 {
                 LuaMemberKey::ExprType(typ) => Some(typ),
                 _ => None,
             },
@@ -1422,11 +1444,12 @@ impl FactKey {
             | K::GmodMemberRealmAt(file_id, _)
             | K::GmodRealmInputs(file_id)
             | K::GmodHookEmits(file_id) => Some(*file_id),
-            K::MemberSlot(boxed) => match &boxed.0 {
+            K::MemberSlot(boxed) | K::MemberSlotHistory(boxed) => match &boxed.0 {
                 LuaMemberOwner::Element(site) => Some(site.file_id),
                 _ => None,
             },
             K::MemberOwnerMap(owner)
+            | K::MemberOwnerHistory(owner)
             | K::MemberOwnerExprKeys(owner)
             | K::MemberOwnerFields(owner)
             | K::MemberOwnerPresence(owner) => match owner.as_ref() {
@@ -1510,6 +1533,7 @@ impl FactKey {
                 _ => None,
             },
             K::TypeDecl(_)
+            | K::TypeDeclNonAuto(_)
             | K::TypeDeclLocations(_)
             | K::TypeDeclFiles(_)
             | K::TypeSupers(_)
@@ -3051,6 +3075,26 @@ pub fn note_member_slot_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
     };
     note_named_read(u8::MAX - 17, owner_id, name, || {
         FactKey::member_slot(owner.clone(), key.clone())
+    });
+}
+
+pub fn note_member_slot_history_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
+    let name = match key {
+        LuaMemberKey::Name(name) => Some(name.as_str()),
+        LuaMemberKey::None => None,
+        LuaMemberKey::Integer(_) | LuaMemberKey::ExprType(_) => {
+            note_read(|| FactKey::member_slot_history(owner.clone(), key.clone()));
+            return;
+        }
+    };
+    let owner_id = match owner {
+        LuaMemberOwner::Type(id) => owner_identity(1, u128::from(id.interned_address())),
+        LuaMemberOwner::GlobalPath(path) => owner_identity(2, u128::from(path.interned_address())),
+        LuaMemberOwner::Element(site) => owner_identity(3, site_identity(site)),
+        LuaMemberOwner::LocalUnresolve => owner_identity(4, 0),
+    };
+    note_named_read(u8::MAX - 19, owner_id, name, || {
+        FactKey::member_slot_history(owner.clone(), key.clone())
     });
 }
 

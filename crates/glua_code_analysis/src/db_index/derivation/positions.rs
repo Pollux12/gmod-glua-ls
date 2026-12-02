@@ -234,8 +234,12 @@ impl EditMaps {
             K::MemberSlot(boxed) => {
                 K::member_slot(self.member_owner(&boxed.0)?, self.member_key(&boxed.1)?)
             }
+            K::MemberSlotHistory(boxed) => {
+                K::member_slot_history(self.member_owner(&boxed.0)?, self.member_key(&boxed.1)?)
+            }
             K::MemberKey(key) => K::member_key(self.member_key(key)?),
             K::MemberOwnerMap(owner) => K::member_owner_map(self.member_owner(owner)?),
+            K::MemberOwnerHistory(owner) => K::member_owner_history(self.member_owner(owner)?),
             K::MemberOwnerExprKeys(owner) => K::member_owner_expr_keys(self.member_owner(owner)?),
             K::MemberOwnerFields(owner) => K::member_owner_fields(self.member_owner(owner)?),
             K::MemberOwnerPresence(owner) => K::member_owner_presence(self.member_owner(owner)?),

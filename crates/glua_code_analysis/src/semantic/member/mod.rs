@@ -1454,8 +1454,7 @@ fn dynamic_field_definitions_for_table(
 /// as their reader; the pass collecting dynamic fields never sees them, so it
 /// reads only the slot.
 pub(crate) fn record_member_slot_read(db: &DbIndex, owner: &LuaMemberOwner, key: &LuaMemberKey) {
-    db.get_member_index()
-        .get_member_count_for_owner_key(owner, key);
+    db.get_member_index().note_member_slot_read(owner, key);
     if let LuaMemberKey::Name(name) = key
         && crate::db_index::derivation::dynamic_fields_visible()
         && let Some(dynamic_owner) = crate::dynamic_field_owner_of(db, owner)
