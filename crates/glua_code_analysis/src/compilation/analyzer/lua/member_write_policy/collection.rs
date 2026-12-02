@@ -396,10 +396,11 @@ fn pick_preferred_index_expr_member_owner<'a>(
                         first_table_const = Some(range);
                     } else {
                         if count == 2 {
-                            let first = first_table_const.expect("first table const");
-                            if crate::compilation::analyzer::is_guarded_table_definition_site(
-                                db, first,
-                            ) {
+                            if let Some(first) = first_table_const
+                                && crate::compilation::analyzer::is_guarded_table_definition_site(
+                                    db, first,
+                                )
+                            {
                                 min_guarded_range = Some(first);
                             } else {
                                 all_guarded_bootstraps = false;

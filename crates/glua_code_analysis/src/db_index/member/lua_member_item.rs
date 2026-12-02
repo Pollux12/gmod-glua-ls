@@ -1315,7 +1315,7 @@ fn has_resolved_member_type_at_site(
                 }
             }
             match resolve_state {
-                MemberTypeResolveState::All => has_typed_members(db, members.into_iter()),
+                MemberTypeResolveState::All => has_typed_members(db, members),
                 MemberTypeResolveState::Meta => has_typed_members(
                     db,
                     members
