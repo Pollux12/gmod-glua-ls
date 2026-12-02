@@ -830,9 +830,8 @@ impl LuaMemberIndex {
         fn take_in<K: ShardKey + Clone + Send + Sync + 'static>(
             installed: &mut CowShards<K, Fingerprint>,
             frozen: &CowShards<K, Fingerprint>,
-            forked: &mut CowShards<K, Fingerprint>,
+            forked: CowShards<K, Fingerprint>,
         ) {
-            let forked = std::mem::replace(forked, frozen.clone());
             let conflicted = crate::db_index::cow_shards::MergeFork::install_merging(
                 installed,
                 frozen,
@@ -841,32 +840,91 @@ impl LuaMemberIndex {
             );
             debug_assert!(!conflicted, "a rebuilt fingerprint never conflicts");
         }
-        let mut rebuild = FingerprintsToRebuild::default();
-        for (_, fork) in forks {
-            let planned = self.fingerprints_to_rebuild(frozen, fork);
-            rebuild.owners.extend(planned.owners);
-            rebuild.keys.extend(planned.keys);
-            rebuild.files.extend(planned.files);
-            take_in(
-                &mut self.owner_history_fingerprints,
-                &frozen.owner_history_fingerprints,
-                &mut fork.owner_history_fingerprints,
-            );
-            take_in(
-                &mut self.key_fingerprints,
-                &frozen.key_fingerprints,
-                &mut fork.key_fingerprints,
-            );
-            take_in(
-                &mut self.file_fingerprints,
-                &frozen.file_fingerprints,
-                &mut fork.file_fingerprints,
-            );
+        let owner_forks: Vec<_> = forks
+            .iter_mut()
+            .filter_map(|(_, fork)| {
+                crate::db_index::cow_shards::TaskFork::wrote(
+                    &fork.owner_history_fingerprints,
+                    &frozen.owner_history_fingerprints,
+                )
+                .then(|| {
+                    std::mem::replace(
+                        &mut fork.owner_history_fingerprints,
+                        frozen.owner_history_fingerprints.clone(),
+                    )
+                })
+            })
+            .collect();
+        let key_forks: Vec<_> = forks
+            .iter_mut()
+            .filter_map(|(_, fork)| {
+                crate::db_index::cow_shards::TaskFork::wrote(
+                    &fork.key_fingerprints,
+                    &frozen.key_fingerprints,
+                )
+                .then(|| {
+                    std::mem::replace(&mut fork.key_fingerprints, frozen.key_fingerprints.clone())
+                })
+            })
+            .collect();
+        let file_forks: Vec<_> = forks
+            .iter_mut()
+            .filter_map(|(_, fork)| {
+                crate::db_index::cow_shards::TaskFork::wrote(
+                    &fork.file_fingerprints,
+                    &frozen.file_fingerprints,
+                )
+                .then(|| {
+                    std::mem::replace(&mut fork.file_fingerprints, frozen.file_fingerprints.clone())
+                })
+            })
+            .collect();
+        let mut owners = Vec::new();
+        let mut keys = Vec::new();
+        let mut files = Vec::new();
+        let dst_owners = &mut self.owner_history_fingerprints;
+        let dst_keys = &mut self.key_fingerprints;
+        let dst_files = &mut self.file_fingerprints;
+        rayon::scope(|s| {
+            if !owner_forks.is_empty() {
+                s.spawn(|_| {
+                    for forked in owner_forks {
+                        owners.extend(
+                            dst_owners
+                                .both_changed_keys(&frozen.owner_history_fingerprints, &forked),
+                        );
+                        take_in(dst_owners, &frozen.owner_history_fingerprints, forked);
+                    }
+                });
+            }
+            if !key_forks.is_empty() {
+                s.spawn(|_| {
+                    for forked in key_forks {
+                        keys.extend(dst_keys.both_changed_keys(&frozen.key_fingerprints, &forked));
+                        take_in(dst_keys, &frozen.key_fingerprints, forked);
+                    }
+                });
+            }
+            if !file_forks.is_empty() {
+                s.spawn(|_| {
+                    for forked in file_forks {
+                        files.extend(
+                            dst_files.both_changed_keys(&frozen.file_fingerprints, &forked),
+                        );
+                        take_in(dst_files, &frozen.file_fingerprints, forked);
+                    }
+                });
+            }
+        });
+        FingerprintsToRebuild {
+            owners,
+            keys,
+            files,
         }
-        rebuild
     }
 
     fn rebuild_fingerprints(&mut self, rebuild: FingerprintsToRebuild) {
+        use rayon::prelude::*;
         fn store<K: ShardKey + Clone>(
             sums: &mut CowShards<K, Fingerprint>,
             key: K,
@@ -878,16 +936,92 @@ impl LuaMemberIndex {
                 sums.insert(key, sum);
             }
         }
-        for owner in rebuild.owners.into_iter().collect::<HashSet<_>>() {
-            let sum = self.recomputed_owner_history_fingerprint(&owner);
+        let owners: Vec<_> = rebuild
+            .owners
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let keys: Vec<_> = rebuild
+            .keys
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let files: Vec<_> = rebuild
+            .files
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let (owner_sums, (key_sums, file_sums)) = rayon::join(
+            || {
+                if owners.len() > 16 {
+                    owners
+                        .into_par_iter()
+                        .map(|owner| {
+                            let sum = self.recomputed_owner_history_fingerprint(&owner);
+                            (owner, sum)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    owners
+                        .into_iter()
+                        .map(|owner| {
+                            let sum = self.recomputed_owner_history_fingerprint(&owner);
+                            (owner, sum)
+                        })
+                        .collect()
+                }
+            },
+            || {
+                rayon::join(
+                    || {
+                        if keys.len() > 16 {
+                            keys.into_par_iter()
+                                .map(|key| {
+                                    let sum = self.recomputed_key_fingerprint(&key);
+                                    (key, sum)
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            keys.into_iter()
+                                .map(|key| {
+                                    let sum = self.recomputed_key_fingerprint(&key);
+                                    (key, sum)
+                                })
+                                .collect()
+                        }
+                    },
+                    || {
+                        if files.len() > 16 {
+                            files
+                                .into_par_iter()
+                                .map(|file_id| {
+                                    let sum = self.recomputed_file_fingerprint(file_id);
+                                    (file_id, sum)
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            files
+                                .into_iter()
+                                .map(|file_id| {
+                                    let sum = self.recomputed_file_fingerprint(file_id);
+                                    (file_id, sum)
+                                })
+                                .collect()
+                        }
+                    },
+                )
+            },
+        );
+        for (owner, sum) in owner_sums {
             store(&mut self.owner_history_fingerprints, owner, sum);
         }
-        for key in rebuild.keys.into_iter().collect::<HashSet<_>>() {
-            let sum = self.recomputed_key_fingerprint(&key);
+        for (key, sum) in key_sums {
             store(&mut self.key_fingerprints, key, sum);
         }
-        for file_id in rebuild.files.into_iter().collect::<HashSet<_>>() {
-            let sum = self.recomputed_file_fingerprint(file_id);
+        for (file_id, sum) in file_sums {
             store(&mut self.file_fingerprints, file_id, sum);
         }
     }

@@ -1211,22 +1211,46 @@ impl TypeCacheRefIndex {
     /// The `(owner file, reference)` counts `fork`, a task fork of `frozen`,
     /// changed: which owners hold a reference follows from the merged counts.
     fn refs_to_rebuild(&self, frozen: &Self, fork: &Self) -> Vec<(FileId, TypeCacheRef)> {
-        CowShards::changed_keys(&frozen.owner_refs, &fork.owner_refs)
-            .into_iter()
-            .flat_map(|file_id| {
-                let was = frozen.owner_refs.get(&file_id);
-                let now = fork.owner_refs.get(&file_id);
-                let count = |refs: Option<&HashMap<TypeCacheRef, u32>>, type_ref: &TypeCacheRef| {
-                    refs.and_then(|refs| refs.get(type_ref)).copied()
-                };
-                was.into_iter()
-                    .chain(now)
-                    .flat_map(HashMap::keys)
-                    .filter(|type_ref| count(was, type_ref) != count(now, type_ref))
-                    .map(|type_ref| (file_id, type_ref.clone()))
-                    .collect::<HashSet<_>>()
-            })
-            .collect()
+        let mut out = Vec::new();
+        for file_id in CowShards::changed_keys(&frozen.owner_refs, &fork.owner_refs) {
+            let was = frozen.owner_refs.get(&file_id);
+            let now = fork.owner_refs.get(&file_id);
+            if let Some(now) = now {
+                for (type_ref, &now_count) in now {
+                    let was_count = was.and_then(|m| m.get(type_ref)).copied();
+                    if was_count != Some(now_count) {
+                        out.push((file_id, type_ref.clone()));
+                    }
+                }
+            }
+            if let Some(was) = was {
+                for type_ref in was.keys() {
+                    if !now.is_some_and(|m| m.contains_key(type_ref)) {
+                        out.push((file_id, type_ref.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn install_refs_plan(
+        &mut self,
+        frozen: &Self,
+        forks: &mut [(usize, Self)],
+    ) -> Vec<(FileId, TypeCacheRef)> {
+        use rayon::prelude::*;
+        if forks.len() > 8 {
+            forks
+                .par_iter()
+                .flat_map(|(_, fork)| self.refs_to_rebuild(frozen, fork))
+                .collect()
+        } else {
+            forks
+                .iter()
+                .flat_map(|(_, fork)| self.refs_to_rebuild(frozen, fork))
+                .collect()
+        }
     }
 
     fn rebuild_refs(&mut self, refs: Vec<(FileId, TypeCacheRef)>) {
@@ -5930,4 +5954,5 @@ crate::db_index::cow_shards::task_fork_fields!(TypeCacheRefIndex {
     },
     ref_owners => crate::db_index::cow_shards::rebuilt,
     refs_by_file => crate::db_index::cow_shards::rebuilt,
-} prepare refs_to_rebuild then rebuild_refs);
+} prepare refs_to_rebuild then rebuild_refs
+  by_field install_refs_plan => rebuild_refs);

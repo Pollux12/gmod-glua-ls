@@ -3061,10 +3061,16 @@ impl ReaderGraph {
             return;
         }
         if let Some(slot) = self.table.find(key) {
-            for slot in std::iter::once(slot).chain(self.table.derived_slots(slot).iter().copied())
-            {
-                self.forget_slot_fingerprint(slot);
-            }
+            self.forget_fingerprint_slot(slot);
+        }
+    }
+
+    pub fn forget_fingerprint_slot(&self, slot: KeyIdx) {
+        if self.table.fp_cache.is_empty() {
+            return;
+        }
+        for slot in std::iter::once(slot).chain(self.table.derived_slots(slot).iter().copied()) {
+            self.forget_slot_fingerprint(slot);
         }
     }
 
@@ -3086,10 +3092,16 @@ impl ReaderGraph {
     }
 
     /// Whether any key read out of `key` was ever interned.
+    #[cfg(test)]
     pub fn has_derived_keys(&self, key: &HashedKey) -> bool {
         self.table
             .find(key)
-            .is_some_and(|slot| self.table.derived.contains_key(&slot))
+            .is_some_and(|slot| self.has_derived_keys_slot(slot))
+    }
+
+    /// Slot-indexed counterpart of [`Self::has_derived_keys`].
+    pub fn has_derived_keys_slot(&self, slot: KeyIdx) -> bool {
+        self.table.derived.contains_key(&slot)
     }
 
     /// Whether `key` has any recorded readers or derived keys in the graph.
@@ -3103,12 +3115,17 @@ impl ReaderGraph {
     /// The keys read out of `key` whose readers have to be checked now that
     /// `key` fingerprints as `now`: none when they were last checked at that
     /// value, since each is a function of it.
+    #[cfg(test)]
     pub fn derived_keys_to_check(&self, key: &HashedKey, now: Fingerprint) -> Vec<HashedKey> {
-        let Some(derived) = self
-            .table
-            .find(key)
-            .and_then(|slot| self.table.derived.get(&slot))
-        else {
+        let Some(slot) = self.table.find(key) else {
+            return Vec::new();
+        };
+        self.derived_keys_to_check_slot(slot, now)
+    }
+
+    /// Slot-indexed counterpart of [`Self::derived_keys_to_check`].
+    pub fn derived_keys_to_check_slot(&self, slot: KeyIdx, now: Fingerprint) -> Vec<HashedKey> {
+        let Some(derived) = self.table.derived.get(&slot) else {
             return Vec::new();
         };
         if derived.checked_at.swap(now, Ordering::Relaxed) == now {
@@ -3136,20 +3153,24 @@ impl ReaderGraph {
 
     /// Has the next [`Self::derived_keys_to_check`] of each of `keys` check
     /// its derived keys whatever the base's fingerprint.
+    #[cfg(test)]
     pub(crate) fn uncheck_derived<'a>(
         &self,
         keys: impl rayon::iter::IntoParallelIterator<Item = &'a HashedKey>,
     ) {
         use rayon::prelude::*;
         keys.into_par_iter().for_each(|key| {
-            if let Some(derived) = self
-                .table
-                .find(key)
-                .and_then(|slot| self.table.derived.get(&slot))
-            {
-                derived.checked_at.store(UNCHECKED, Ordering::Relaxed);
+            if let Some(slot) = self.table.find(key) {
+                self.uncheck_derived_slot(slot);
             }
         });
+    }
+
+    /// Slot-indexed counterpart of [`Self::uncheck_derived`].
+    pub(crate) fn uncheck_derived_slot(&self, slot: KeyIdx) {
+        if let Some(derived) = self.table.derived.get(&slot) {
+            derived.checked_at.store(UNCHECKED, Ordering::Relaxed);
+        }
     }
 
     /// Forgets every cached fingerprint.
@@ -3173,6 +3194,7 @@ impl ReaderGraph {
     /// Replaces `id`'s record with the reads and outputs of its latest
     /// evaluation. Returns the outputs the previous evaluation produced and
     /// this one did not.
+    #[cfg(test)]
     pub fn replace(
         &mut self,
         id: DerivationId,
@@ -3328,7 +3350,7 @@ impl ReaderGraph {
             self.derivations[deriv as usize].record.as_ref(),
             Some(&self.table),
         );
-        let (dropped, ops) = self.finish_kept(diffed, released, None, true);
+        let (dropped, ops) = self.finish_kept(diffed, released, None, true, None);
         for (slot, op) in ops {
             op.apply(&mut self.table.keys[slot as usize].readers);
         }
@@ -3340,10 +3362,76 @@ impl ReaderGraph {
     /// on worker threads, unless the batch files one derivation twice, and
     /// the readers of the keys they read are updated a page of slots at a
     /// time on worker threads.
+    /// Replaces many derivations' records in one batched graph update.
+    pub fn replace_batch(
+        &mut self,
+        batch: Vec<(DerivationId, Vec<(HashedKey, Fingerprint)>, Vec<HashedKey>)>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let now = super::new_stamp();
+        let mut kept = Vec::with_capacity(batch.len());
+        for (id, reads, outputs) in batch {
+            let mut out_slots = Vec::with_capacity(outputs.len());
+            for key in outputs {
+                out_slots.push(self.intern_key(key, now));
+            }
+            if out_slots.len() > 1 {
+                out_slots.sort_unstable();
+                out_slots.dedup();
+            }
+            let mut read_slots = Vec::with_capacity(reads.len());
+            let mut dropped_reads = Vec::new();
+            for (key, fp) in reads {
+                let slot = self.intern_key(key, now);
+                let is_out = !out_slots.is_empty()
+                    && if out_slots.len() <= 8 {
+                        out_slots.contains(&slot)
+                    } else {
+                        out_slots.binary_search(&slot).is_ok()
+                    };
+                if super::records_read(id, self.key(slot), |_| is_out) {
+                    read_slots.push((slot, fp));
+                } else {
+                    dropped_reads.push(slot);
+                }
+            }
+            if read_slots.len() > 1 {
+                read_slots.sort_unstable_by_key(|(slot, _)| *slot);
+                read_slots.dedup_by_key(|(slot, _)| *slot);
+            }
+            if dropped_reads.len() > 1 {
+                dropped_reads.sort_unstable();
+                dropped_reads.dedup();
+            }
+            kept.push(KeptRecord {
+                id,
+                reads: read_slots,
+                dropped_reads,
+                outputs: out_slots,
+                new_outputs: Vec::new(),
+            });
+        }
+        let mut released = Vec::new();
+        self.replace_all_kept(kept, &mut released, super::new_stamp);
+        self.release_keys(released);
+    }
+
     pub fn replace_all_kept(
         &mut self,
         records: Vec<KeptRecord>,
         released: &mut Vec<KeyIdx>,
+        stamp: impl FnMut() -> u64,
+    ) {
+        self.replace_all_kept_tracking_dropped(records, released, None, stamp);
+    }
+
+    pub fn replace_all_kept_tracking_dropped(
+        &mut self,
+        records: Vec<KeptRecord>,
+        released: &mut Vec<KeyIdx>,
+        mut dropped_producers: Option<&mut FxHashMap<KeyIdx, Vec<DerivationId>>>,
         mut stamp: impl FnMut() -> u64,
     ) {
         use rayon::prelude::*;
@@ -3383,8 +3471,14 @@ impl ReaderGraph {
             crate::profile::phase("records: kept finish", || {
                 for diffed in diffed {
                     ops.push(
-                        self.finish_kept(diffed, released, Some(&mut unsorted_files), false)
-                            .1,
+                        self.finish_kept(
+                            diffed,
+                            released,
+                            Some(&mut unsorted_files),
+                            false,
+                            dropped_producers.as_deref_mut(),
+                        )
+                        .1,
                     );
                 }
             });
@@ -3397,8 +3491,14 @@ impl ReaderGraph {
                 let prepared = self.prepare_kept(record, deriv, now);
                 let diffed = prepared.diff(self.derivations[deriv as usize].record.as_ref(), None);
                 ops.push(
-                    self.finish_kept(diffed, released, Some(&mut unsorted_files), false)
-                        .1,
+                    self.finish_kept(
+                        diffed,
+                        released,
+                        Some(&mut unsorted_files),
+                        false,
+                        dropped_producers.as_deref_mut(),
+                    )
+                    .1,
                 );
             }
         }
@@ -3445,6 +3545,7 @@ impl ReaderGraph {
         released: &mut Vec<KeyIdx>,
         unsorted_files: Option<&mut FxHashSet<FileId>>,
         collect_dropped: bool,
+        mut dropped_producers: Option<&mut FxHashMap<KeyIdx, Vec<DerivationId>>>,
     ) -> (Vec<HashedKey>, Vec<(KeyIdx, ReaderOp)>) {
         let DiffedRecord {
             id,
@@ -3463,6 +3564,9 @@ impl ReaderGraph {
             dropped
                 .into_iter()
                 .map(|key| {
+                    if let Some(map) = dropped_producers.as_deref_mut() {
+                        map.entry(key).or_default().push(id);
+                    }
                     let fact = HashedKey::new(self.key(key).clone());
                     self.unproduce(key, deriv, id.file_id);
                     released.push(key);
@@ -3471,6 +3575,9 @@ impl ReaderGraph {
                 .collect()
         } else {
             for key in dropped {
+                if let Some(map) = dropped_producers.as_deref_mut() {
+                    map.entry(key).or_default().push(id);
+                }
                 self.unproduce(key, deriv, id.file_id);
                 released.push(key);
             }
@@ -3589,9 +3696,20 @@ impl ReaderGraph {
     ) -> impl Iterator<Item = (DerivationId, Fingerprint)> + 'a {
         self.table
             .find(key)
-            .map(|slot| self.table.keys[slot as usize].readers.groups())
+            .map(|slot| self.stale_readers_seen_slot(slot, holds))
             .into_iter()
             .flatten()
+    }
+
+    /// Slot-indexed counterpart of [`Self::stale_readers_seen`].
+    pub fn stale_readers_seen_slot<'a>(
+        &'a self,
+        slot: KeyIdx,
+        holds: impl Fn(Fingerprint) -> bool + 'a,
+    ) -> impl Iterator<Item = (DerivationId, Fingerprint)> + 'a {
+        self.table.keys[slot as usize]
+            .readers
+            .groups()
             .filter(move |(seen, _)| !holds(*seen))
             .flat_map(|(seen, derivs)| derivs.iter().map(move |deriv| (deriv, seen)))
             .map(|(deriv, seen)| (self.derivations[deriv as usize].id, seen))
@@ -4637,6 +4755,7 @@ impl ReaderGraph {
             .map(|key| self.key(key))
     }
 
+    #[cfg(test)]
     pub(crate) fn output_slots_of(&self, id: DerivationId) -> impl Iterator<Item = KeyIdx> + '_ {
         self.record(id)
             .into_iter()
@@ -5307,13 +5426,28 @@ impl KeyTable {
         let (id, read_range, written) = evaluation.into_recorded_raw();
         let raw_reads = &read_pool[read_range];
         debug_assert_eq!(raw_reads.len(), seen.len());
-        let is_output = |key: &FactKey| {
-            !written.is_empty() && super::contains_fact(&written, key, HashedKey::hash_fact(key))
-        };
+        let mut outputs = Vec::with_capacity(written.len());
+        let mut new_outputs = Vec::new();
+        for key in &written {
+            match self.find(key) {
+                Some(slot) => outputs.push(slot),
+                None => new_outputs.push(key.clone()),
+            }
+        }
+        if outputs.len() > 1 {
+            outputs.sort_unstable();
+            outputs.dedup();
+        }
         let mut reads = Vec::with_capacity(raw_reads.len());
         let mut dropped_reads = Vec::new();
         for (&slot, fp) in raw_reads.iter().zip(seen) {
-            if super::records_read(id, self.key(slot), is_output) {
+            let is_out = !outputs.is_empty()
+                && if outputs.len() <= 8 {
+                    outputs.contains(&slot)
+                } else {
+                    outputs.binary_search(&slot).is_ok()
+                };
+            if super::records_read(id, self.key(slot), |_| is_out) {
                 reads.push((slot, fp));
             } else {
                 dropped_reads.push(slot);
@@ -5326,18 +5460,6 @@ impl KeyTable {
         if dropped_reads.len() > 1 {
             dropped_reads.sort_unstable();
             dropped_reads.dedup();
-        }
-        let mut outputs = Vec::with_capacity(written.len());
-        let mut new_outputs = Vec::new();
-        for key in &written {
-            match self.find(key) {
-                Some(slot) => outputs.push(slot),
-                None => new_outputs.push(key.clone()),
-            }
-        }
-        if outputs.len() > 1 {
-            outputs.sort_unstable();
-            outputs.dedup();
         }
         let record = KeptRecord {
             id,
