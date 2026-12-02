@@ -637,13 +637,14 @@ impl FileNetSyntax {
     /// Whether `name`, which is not a net-helper name, is bound to a value
     /// written as a net-helper name or as another such alias.
     fn is_alias(&self, network: &crate::db_index::GmodNetworkIndex, name: &SmolStr) -> bool {
+        let Some(sources) = self.bindings.get(name) else {
+            return false;
+        };
         let mut visited = HashSet::default();
         visited.insert(name.clone());
-        self.bindings.get(name).is_some_and(|sources| {
-            sources
-                .iter()
-                .any(|source| self.reaches_helper(network, source, &mut visited))
-        })
+        sources
+            .iter()
+            .any(|source| self.reaches_helper(network, source, &mut visited))
     }
 }
 

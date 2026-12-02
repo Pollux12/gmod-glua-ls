@@ -890,6 +890,25 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::TrueCondition(condition_ptr) => {
+                if let Some(info) = tree.get_condition_info(antecedent_flow_id)
+                    && !info.may_narrow_realm_or_never
+                    && !condition_can_narrow_var_ref(db, info, var_ref_id)
+                {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
+                }
                 let condition = condition_ptr.to_node(root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
@@ -977,6 +996,25 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::FalseCondition(condition_ptr) => {
+                if let Some(info) = tree.get_condition_info(antecedent_flow_id)
+                    && !info.may_narrow_realm_or_never
+                    && !condition_can_narrow_var_ref(db, info, var_ref_id)
+                {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
+                }
                 let condition = condition_ptr.to_node(root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
@@ -1891,6 +1929,40 @@ fn branch_can_narrow_var_ref(
     var_ref_id: &VarRefId,
 ) -> bool {
     branch_capability_reaches_var_ref(db, info, &info.narrowing_capability, var_ref_id)
+}
+
+fn condition_can_narrow_var_ref(
+    db: &DbIndex,
+    info: &crate::ConditionNarrowingInfo,
+    var_ref_id: &VarRefId,
+) -> bool {
+    match var_ref_id {
+        VarRefId::VarRef(decl_id) => {
+            let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
+                return true;
+            };
+            info.capability.name_str_can_be_narrowed(decl.get_name())
+        }
+        VarRefId::SelfRef(_) => info.capability.name_str_can_be_narrowed("self"),
+        VarRefId::GlobalName(name, _) => info.capability.name_can_be_narrowed(name),
+        VarRefId::IndexRef(root, path) => {
+            info.capability.index_path_can_be_narrowed(path)
+                || match root {
+                    crate::VarRefRootId::Decl(decl_id) => {
+                        db.get_decl_index().get_decl(decl_id).is_none_or(|decl| {
+                            info.capability.name_str_can_be_narrowed(decl.get_name())
+                        })
+                    }
+                    crate::VarRefRootId::SelfRef(_) => {
+                        info.capability.name_str_can_be_narrowed("self")
+                    }
+                    crate::VarRefRootId::Member(_) => path
+                        .split('.')
+                        .next()
+                        .is_none_or(|head| info.capability.name_str_can_be_narrowed(head)),
+                }
+        }
+    }
 }
 
 fn branch_can_write_var_ref(

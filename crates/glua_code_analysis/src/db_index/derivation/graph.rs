@@ -2665,6 +2665,10 @@ impl KeyTable {
         self.slot_marked(slot, WINDOWED | HELD)
     }
 
+    pub(super) fn has_any_tainted(&self) -> bool {
+        !self.windows.is_empty() || !self.held.is_empty()
+    }
+
     /// Whether a slot was written or released after stamp `stamp`.
     pub(super) fn written_after(&self, stamp: u64) -> bool {
         self.last_written > stamp
@@ -5082,31 +5086,37 @@ impl KeyTable {
             }
             return;
         }
-        struct PageBuckets {
+        const SUB_PAGE: usize = 2048;
+        const SUB_PAGE_SHIFT: usize = 11;
+        const CHUNKS_PER_PAGE: usize = PAGE / SUB_PAGE;
+        const _: () = assert!(1 << SUB_PAGE_SHIFT == SUB_PAGE);
+        const _: () = assert!(PAGE == CHUNKS_PER_PAGE * SUB_PAGE);
+
+        struct ChunkBuckets {
             data: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>,
             offsets: Vec<usize>,
         }
-        impl PageBuckets {
+        impl ChunkBuckets {
             #[inline]
-            fn page(&self, page: usize) -> &[(KeyIdx, ReaderOp)] {
-                let start = self.offsets[page];
-                let end = self.offsets[page + 1];
-                // SAFETY: Every slot in `0..offsets[num_pages]` was initialized during scatter.
+            fn chunk(&self, chunk: usize) -> &[(KeyIdx, ReaderOp)] {
+                let start = self.offsets[chunk];
+                let end = self.offsets[chunk + 1];
+                // SAFETY: Every slot in `0..offsets[num_chunks]` was initialized during scatter.
                 unsafe {
                     std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start)
                 }
             }
         }
-        let num_pages = self.keys.pages().len();
+        let num_chunks = self.keys.pages().len() * CHUNKS_PER_PAGE;
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
         let runs = ops
             .par_chunks(records_per_run)
             .map(|records| {
-                let mut counts = vec![0usize; num_pages];
+                let mut counts = vec![0usize; num_chunks];
                 for &(slot, _) in records.iter().flatten() {
-                    counts[slot as usize / PAGE] += 1;
+                    counts[(slot as usize) >> SUB_PAGE_SHIFT] += 1;
                 }
-                let mut offsets = Vec::with_capacity(num_pages + 1);
+                let mut offsets = Vec::with_capacity(num_chunks + 1);
                 let mut total = 0usize;
                 for &c in &counts {
                     offsets.push(total);
@@ -5114,7 +5124,7 @@ impl KeyTable {
                 }
                 offsets.push(total);
                 let mut write_pos = counts;
-                write_pos.copy_from_slice(&offsets[..num_pages]);
+                write_pos.copy_from_slice(&offsets[..num_chunks]);
                 let mut data =
                     Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
                 #[allow(clippy::uninit_vec)]
@@ -5123,12 +5133,12 @@ impl KeyTable {
                     data.set_len(total);
                 }
                 for &(slot, op) in records.iter().flatten() {
-                    let page = slot as usize / PAGE;
-                    let idx = write_pos[page];
-                    write_pos[page] = idx + 1;
+                    let chunk = (slot as usize) >> SUB_PAGE_SHIFT;
+                    let idx = write_pos[chunk];
+                    write_pos[chunk] = idx + 1;
                     data[idx].write((slot, op));
                 }
-                PageBuckets { data, offsets }
+                ChunkBuckets { data, offsets }
             })
             .collect::<Vec<_>>();
         let reached = self
@@ -5136,88 +5146,66 @@ impl KeyTable {
             .pages_mut()
             .iter_mut()
             .enumerate()
-            .filter(|(page, _)| runs.iter().any(|run| !run.page(*page).is_empty()))
+            .flat_map(|(page, page_slots)| {
+                let base_chunk = page * CHUNKS_PER_PAGE;
+                page_slots
+                    .chunks_mut(SUB_PAGE)
+                    .enumerate()
+                    .map(move |(sub, slots)| (base_chunk + sub, slots))
+            })
+            .filter(|(chunk, _)| runs.iter().any(|run| !run.chunk(*chunk).is_empty()))
             .collect::<Vec<_>>();
         reached.into_par_iter().for_each_init(
             || {
                 (
                     Vec::<(KeyIdx, ReaderOp)>::new(),
                     Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
-                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
                 )
             },
-            |(small_ops, buf_a, buf_b), (page, page_slots)| {
-                let cap: usize = runs.iter().map(|run| run.page(page).len()).sum();
-                let page_at = page * PAGE;
+            |(small_ops, buf), (chunk, chunk_slots)| {
+                let cap: usize = runs.iter().map(|run| run.chunk(chunk).len()).sum();
+                let chunk_at = chunk << SUB_PAGE_SHIFT;
                 if cap <= 512 {
                     small_ops.clear();
                     small_ops.reserve(cap);
                     for run in &runs {
-                        small_ops.extend_from_slice(run.page(page));
+                        small_ops.extend_from_slice(run.chunk(chunk));
                     }
                     small_ops.sort_by_key(|(slot, _)| *slot);
-                    apply_page_ops(small_ops, page_at, page_slots);
+                    apply_page_ops(small_ops, chunk_at, chunk_slots);
                     return;
                 }
-                let mut c0 = [0usize; 256];
-                let mut c1 = [0usize; 256];
+                let mut counts = [0u32; SUB_PAGE];
                 for run in &runs {
-                    for &(slot, _) in run.page(page) {
-                        let off = slot as usize - page_at;
-                        c0[off & 0xFF] += 1;
-                        c1[(off >> 8) & 0xFF] += 1;
+                    for &(slot, _) in run.chunk(chunk) {
+                        counts[slot as usize - chunk_at] += 1;
                     }
                 }
-                let mut p0 = [0usize; 256];
-                let mut p1 = [0usize; 256];
-                let mut s0 = 0usize;
-                let mut s1 = 0usize;
-                let mut single_hi = false;
-                for i in 0..256 {
-                    p0[i] = s0;
-                    s0 += c0[i];
-                    p1[i] = s1;
-                    s1 += c1[i];
-                    if c1[i] == cap {
-                        single_hi = true;
-                    }
+                let mut pos = [0usize; SUB_PAGE];
+                let mut sum = 0usize;
+                for i in 0..SUB_PAGE {
+                    pos[i] = sum;
+                    sum += counts[i] as usize;
                 }
-                buf_a.clear();
-                buf_a.reserve(cap);
+                buf.clear();
+                buf.reserve(cap);
                 #[allow(clippy::uninit_vec)]
+                // SAFETY: Every slot in `0..cap` is written once in the scatter loop below.
                 unsafe {
-                    buf_a.set_len(cap);
+                    buf.set_len(cap);
                 }
                 for run in &runs {
-                    for &(slot, op) in run.page(page) {
-                        let b = (slot as usize - page_at) & 0xFF;
-                        let dst = p0[b];
-                        p0[b] = dst + 1;
-                        buf_a[dst].write((slot, op));
+                    for &(slot, op) in run.chunk(chunk) {
+                        let off = slot as usize - chunk_at;
+                        let dst = pos[off];
+                        pos[off] = dst + 1;
+                        buf[dst].write((slot, op));
                     }
                 }
-                if single_hi {
-                    let page_ops: &[(KeyIdx, ReaderOp)] =
-                        unsafe { std::slice::from_raw_parts(buf_a.as_ptr().cast(), cap) };
-                    apply_page_ops(page_ops, page_at, page_slots);
-                    return;
-                }
-                buf_b.clear();
-                buf_b.reserve(cap);
-                #[allow(clippy::uninit_vec)]
-                unsafe {
-                    buf_b.set_len(cap);
-                }
-                for item in &buf_a[..cap] {
-                    let (slot, op) = unsafe { item.assume_init() };
-                    let b = ((slot as usize - page_at) >> 8) & 0xFF;
-                    let dst = p1[b];
-                    p1[b] = dst + 1;
-                    buf_b[dst].write((slot, op));
-                }
-                let page_ops: &[(KeyIdx, ReaderOp)] =
-                    unsafe { std::slice::from_raw_parts(buf_b.as_ptr().cast(), cap) };
-                apply_page_ops(page_ops, page_at, page_slots);
+                let chunk_ops: &[(KeyIdx, ReaderOp)] =
+                    // SAFETY: Every slot in `0..cap` was initialized above.
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), cap) };
+                apply_page_ops(chunk_ops, chunk_at, chunk_slots);
             },
         );
     }

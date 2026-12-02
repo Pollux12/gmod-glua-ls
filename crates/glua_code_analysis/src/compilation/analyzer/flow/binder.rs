@@ -6,8 +6,9 @@ use rowan::TextSize;
 use smol_str::SmolStr;
 
 use crate::{
-    AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, DbIndex, FileId,
-    FileNarrowingCapability, FlowAntecedent, FlowId, FlowNode, FlowNodeKind, FlowTree, LuaDeclId,
+    AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, ConditionNarrowingInfo,
+    DbIndex, FileId, FileNarrowingCapability, FlowAntecedent, FlowId, FlowNode, FlowNodeKind,
+    FlowTree, LuaDeclId,
 };
 
 /// Snapshot of the modification counters, used to detect what was created
@@ -47,9 +48,16 @@ pub struct FlowBinder<'a> {
     /// drains these into the diagnostic index sequentially afterward.
     pub errors: Vec<AnalyzeError>,
     pub decl_bind_expr_ref: FxHashMap<LuaDeclId, LuaAstPtr<LuaExpr>>,
+    pub decl_bind_expr_nodes: FxHashMap<LuaDeclId, LuaExpr>,
     /// The call each never reassigned local was declared with: a condition reading
     /// the local narrows what the call does.
     pub call_initializers: FxHashMap<LuaDeclId, LuaExpr>,
+    /// Name/index/paren initializers of locals so per-condition narrowing info
+    /// captures alias targets in both directions.
+    pub alias_initializers: FxHashMap<LuaDeclId, LuaExpr>,
+    name_aliases: FxHashMap<ArcIntern<SmolStr>, Vec<ArcIntern<SmolStr>>>,
+    index_aliases: FxHashMap<ArcIntern<SmolStr>, Vec<ArcIntern<SmolStr>>>,
+    opaque_index_aliases: Vec<ArcIntern<SmolStr>>,
     pub start: FlowId,
     pub unreachable: FlowId,
     pub loop_label: FlowId,
@@ -70,6 +78,8 @@ pub struct FlowBinder<'a> {
     branch_label_info: FxHashMap<FlowId, BranchLabelInfo>,
     condition_label_entries: FxHashMap<FlowId, FlowId>,
     assignment_flow_info: Vec<AssignmentFlowInfo>,
+    condition_infos: Vec<ConditionNarrowingInfo>,
+    condition_info_index: Vec<(FlowId, u32)>,
     // Counters for tracking modifications inside branch blocks.
     name_assign_count: u32,
     index_assign_count: u32,
@@ -92,7 +102,12 @@ impl<'a> FlowBinder<'a> {
             flow_nodes: Vec::new(),
             multiple_antecedents: Vec::new(),
             decl_bind_expr_ref: FxHashMap::default(),
+            decl_bind_expr_nodes: FxHashMap::default(),
             call_initializers: FxHashMap::default(),
+            alias_initializers: FxHashMap::default(),
+            name_aliases: FxHashMap::default(),
+            index_aliases: FxHashMap::default(),
+            opaque_index_aliases: Vec::new(),
             labels: FxHashMap::default(),
             start: FlowId::default(),
             unreachable: FlowId::default(),
@@ -107,6 +122,8 @@ impl<'a> FlowBinder<'a> {
             branch_label_info: FxHashMap::default(),
             condition_label_entries: FxHashMap::default(),
             assignment_flow_info: Vec::new(),
+            condition_infos: Vec::new(),
+            condition_info_index: Vec::new(),
             name_assign_count: 0,
             index_assign_count: 0,
             cast_or_implfunc_count: 0,
@@ -537,6 +554,217 @@ impl<'a> FlowBinder<'a> {
         call_locals
     }
 
+    pub fn record_local_alias(&mut self, alias_name: &str, value: &LuaExpr) {
+        use glua_parser::{LuaIndexKey, PathTrait};
+
+        let mut cur = value.clone();
+        while let LuaExpr::ParenExpr(paren) = cur {
+            let Some(inner) = paren.get_expr() else {
+                return;
+            };
+            cur = inner;
+        }
+        let alias = crate::db_index::intern_smol_str(alias_name);
+        match cur {
+            LuaExpr::NameExpr(name_expr) => {
+                if let Some(src_name) = name_expr.get_name_text() {
+                    let key = crate::db_index::intern_smol_str(&src_name);
+                    let list = self.name_aliases.entry(key).or_default();
+                    if !list.contains(&alias) {
+                        list.push(alias.clone());
+                    }
+                }
+                if let Some(decl_id) = self
+                    .db
+                    .get_reference_index()
+                    .get_var_reference_decl(&self.file_id, name_expr.get_range())
+                {
+                    let root_id = crate::semantic::narrowing_root_decl(self.db, decl_id);
+                    if root_id != decl_id
+                        && let Some(root_decl) = self.db.get_decl_index().get_decl(&root_id)
+                    {
+                        let key = crate::db_index::intern_smol_str(root_decl.get_name());
+                        let list = self.name_aliases.entry(key).or_default();
+                        if !list.contains(&alias) {
+                            list.push(alias);
+                        }
+                    }
+                }
+            }
+            LuaExpr::IndexExpr(index_expr) => {
+                let dynamic = matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_)));
+                match crate::semantic::getter_access_path(&LuaExpr::IndexExpr(index_expr.clone()))
+                    .map(SmolStr::new)
+                    .or_else(|| index_expr.get_access_path())
+                {
+                    Some(path) if !dynamic => {
+                        if let Some(aliased) = self.aliased_index_path(&index_expr, &path) {
+                            let key = crate::db_index::intern_smol_str(&aliased);
+                            let list = self.index_aliases.entry(key).or_default();
+                            if !list.contains(&alias) {
+                                list.push(alias.clone());
+                            }
+                        }
+                        let key = crate::db_index::intern_smol_str(&path);
+                        let list = self.index_aliases.entry(key).or_default();
+                        if !list.contains(&alias) {
+                            list.push(alias);
+                        }
+                    }
+                    _ => {
+                        if !self.opaque_index_aliases.contains(&alias) {
+                            self.opaque_index_aliases.push(alias);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn record_condition_info(
+        &mut self,
+        condition_expr: &LuaExpr,
+        true_id: FlowId,
+        false_id: FlowId,
+    ) {
+        use glua_parser::{LuaCallExpr, LuaIndexKey, LuaNameExpr, PathTrait};
+
+        let mut names = Vec::new();
+        let mut index_paths = Vec::new();
+        let mut has_opaque_name = false;
+        let mut has_opaque_index = false;
+        let mut may_narrow_realm_or_never = false;
+        let mut pending = vec![condition_expr.clone()];
+        let mut expanded = FxHashSet::default();
+
+        while let Some(expr) = pending.pop() {
+            if !may_narrow_realm_or_never && expr_may_narrow_realm_or_never(&expr) {
+                may_narrow_realm_or_never = true;
+            }
+            for node in expr.syntax().descendants() {
+                if let Some(name_expr) = LuaNameExpr::cast(node.clone()) {
+                    if let Some(name) = name_expr.get_name_text() {
+                        names.push(crate::db_index::intern_smol_str(&name));
+                    } else {
+                        has_opaque_name = true;
+                    }
+                    if let Some(decl_id) = self
+                        .db
+                        .get_reference_index()
+                        .get_var_reference_decl(&self.file_id, name_expr.get_range())
+                    {
+                        let root_id = crate::semantic::narrowing_root_decl(self.db, decl_id);
+                        if root_id != decl_id
+                            && let Some(root_decl) = self.db.get_decl_index().get_decl(&root_id)
+                        {
+                            names.push(crate::db_index::intern_smol_str(root_decl.get_name()));
+                        }
+                        if expanded.insert(decl_id) {
+                            if let Some(bound) = self.decl_bind_expr_nodes.get(&decl_id) {
+                                pending.push(bound.clone());
+                            }
+                            if let Some(alias) = self.alias_initializers.get(&decl_id) {
+                                pending.push(alias.clone());
+                            }
+                            if let Some(LuaExpr::CallExpr(call)) =
+                                self.call_initializers.get(&decl_id)
+                            {
+                                pending.extend(
+                                    call.get_args_list()
+                                        .into_iter()
+                                        .flat_map(|args| args.get_args()),
+                                );
+                                if call.is_colon_call()
+                                    && let Some(LuaExpr::IndexExpr(method)) = call.get_prefix_expr()
+                                    && let Some(receiver) = method.get_prefix_expr()
+                                {
+                                    pending.push(receiver);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(call) = LuaCallExpr::cast(node.clone()) {
+                    if let Some(path) =
+                        crate::semantic::getter_access_path(&LuaExpr::CallExpr(call.clone()))
+                    {
+                        if let Some(LuaExpr::IndexExpr(method)) = call.get_prefix_expr()
+                            && let Some(aliased) = self.aliased_index_path(&method, &path)
+                        {
+                            index_paths.push(crate::db_index::intern_smol_str(&aliased));
+                        }
+                        index_paths.push(crate::db_index::intern_smol_str(&path));
+                    } else if let Some(path) = crate::semantic::raw_get_access_path(&call) {
+                        index_paths.push(crate::db_index::intern_smol_str(&path));
+                    }
+                } else if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
+                    let dynamic = matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_)));
+                    match crate::semantic::getter_access_path(&LuaExpr::IndexExpr(
+                        index_expr.clone(),
+                    ))
+                    .map(SmolStr::new)
+                    .or_else(|| index_expr.get_access_path())
+                    {
+                        Some(path) if !dynamic => {
+                            if let Some(aliased) = self.aliased_index_path(&index_expr, &path) {
+                                index_paths.push(crate::db_index::intern_smol_str(&aliased));
+                            }
+                            index_paths.push(crate::db_index::intern_smol_str(&path));
+                        }
+                        _ => {
+                            has_opaque_index = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.index_aliases.is_empty() {
+            for path in &index_paths {
+                if let Some(aliases) = self.index_aliases.get(path) {
+                    for alias in aliases {
+                        if !names.contains(alias) {
+                            names.push(alias.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if has_opaque_index && !self.opaque_index_aliases.is_empty() {
+            for alias in &self.opaque_index_aliases {
+                if !names.contains(alias) {
+                    names.push(alias.clone());
+                }
+            }
+        }
+        if !self.name_aliases.is_empty() {
+            let mut i = 0;
+            while i < names.len() {
+                if let Some(aliases) = self.name_aliases.get(&names[i]) {
+                    for alias in aliases {
+                        if !names.contains(alias) {
+                            names.push(alias.clone());
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        let info_idx = self.condition_infos.len() as u32;
+        self.condition_infos.push(ConditionNarrowingInfo {
+            capability: FileNarrowingCapability::from_parts(
+                crate::db_index::CompactNameSet::from_vec(names),
+                crate::db_index::CompactNameSet::from_vec(index_paths),
+                has_opaque_name,
+                has_opaque_index,
+            ),
+            may_narrow_realm_or_never,
+        });
+        self.condition_info_index.push((true_id, info_idx));
+        self.condition_info_index.push((false_id, info_idx));
+    }
+
     pub fn finish(self) -> (FlowTree, Vec<AnalyzeError>) {
         let narrowing_capability = FileNarrowingCapability::from_parts(
             crate::db_index::CompactNameSet::from_iter(self.narrowing_names),
@@ -554,8 +782,35 @@ impl<'a> FlowBinder<'a> {
             self.condition_label_entries,
             self.assignment_flow_info,
             narrowing_capability,
-        );
+        )
+        .with_condition_info(self.condition_infos, self.condition_info_index);
         (flow_tree, self.errors)
+    }
+}
+
+fn expr_may_narrow_realm_or_never(expr: &LuaExpr) -> bool {
+    if crate::compilation::analyzer::gmod::realm_from_condition(expr).is_some() {
+        return true;
+    }
+    match expr {
+        LuaExpr::ParenExpr(p) => p
+            .get_expr()
+            .is_some_and(|inner| expr_may_narrow_realm_or_never(&inner)),
+        LuaExpr::UnaryExpr(u) => u
+            .get_expr()
+            .is_some_and(|inner| expr_may_narrow_realm_or_never(&inner)),
+        LuaExpr::BinaryExpr(b) => {
+            b.get_op_token().is_some_and(|op| {
+                matches!(
+                    op.get_op(),
+                    glua_parser::BinaryOperator::OpAnd | glua_parser::BinaryOperator::OpOr
+                )
+            }) && b.get_exprs().is_some_and(|(l, r)| {
+                expr_may_narrow_realm_or_never(&l) || expr_may_narrow_realm_or_never(&r)
+            })
+        }
+        LuaExpr::LiteralExpr(_) => true,
+        _ => false,
     }
 }
 

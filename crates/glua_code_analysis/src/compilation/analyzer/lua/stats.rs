@@ -792,7 +792,12 @@ fn apply_index_expr_member_owner_with_guarded(
         .get_member(&member_id)
         .is_none()
     {
-        let decl_feature = if analyzer.context.metas.contains(&analyzer.file_id) {
+        let decl_feature = if analyzer.context.metas.contains(&analyzer.file_id)
+            || analyzer
+                .db
+                .get_module_index()
+                .is_meta_file(&analyzer.file_id)
+        {
             LuaMemberFeature::MetaDefine
         } else {
             LuaMemberFeature::FileDefine
@@ -2370,7 +2375,12 @@ fn register_expr_key_member(analyzer: &mut LuaAnalyzer, field: &LuaTableField) {
         return;
     };
     let owner_id = LuaMemberOwner::Element(InFiled::new(analyzer.file_id, table_expr.get_range()));
-    let decl_feature = if analyzer.context.metas.contains(&analyzer.file_id) {
+    let decl_feature = if analyzer.context.metas.contains(&analyzer.file_id)
+        || analyzer
+            .db
+            .get_module_index()
+            .is_meta_file(&analyzer.file_id)
+    {
         LuaMemberFeature::MetaDefine
     } else {
         LuaMemberFeature::FileDefine
@@ -2406,7 +2416,12 @@ pub(super) fn register_positional_instance_members(
         return;
     }
     let owner = LuaMemberOwner::Element(InFiled::new(analyzer.file_id, table_expr.get_range()));
-    let feature = if analyzer.context.metas.contains(&analyzer.file_id) {
+    let feature = if analyzer.context.metas.contains(&analyzer.file_id)
+        || analyzer
+            .db
+            .get_module_index()
+            .is_meta_file(&analyzer.file_id)
+    {
         LuaMemberFeature::MetaDefine
     } else {
         LuaMemberFeature::FileDefine

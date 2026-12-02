@@ -180,7 +180,35 @@ pub(super) fn syntax_derivations(
             }
             LuaAst::LuaClosureExpr(_) => DerivationKind::Closure,
             LuaAst::LuaCallExpr(call) if call.is_setmetatable() => DerivationKind::Setmetatable,
-            LuaAst::LuaCallExpr(_) => DerivationKind::Call,
+            LuaAst::LuaCallExpr(call) => {
+                let syntax_id = LuaSyntaxId::from_node(node.syntax());
+                for entry in &mut closure_stack {
+                    entry.2 = true;
+                }
+                if call.is_colon_call()
+                    || call
+                        .get_args_list()
+                        .is_some_and(|args| args.get_args().next().is_some())
+                {
+                    ids.push(DerivationId::new(DerivationKind::Call, file_id, syntax_id));
+                }
+                for kind in [
+                    DerivationKind::CallTarget,
+                    DerivationKind::CallSiteParam,
+                    DerivationKind::NetCall,
+                    DerivationKind::NetFlows,
+                ] {
+                    ids.push(DerivationId::new(kind, file_id, syntax_id));
+                }
+                if dynamic_field::is_write_site(node.syntax()) {
+                    ids.push(DerivationId::new(
+                        DerivationKind::DynamicFieldWrite,
+                        file_id,
+                        syntax_id,
+                    ));
+                }
+                continue;
+            }
             _ => continue,
         };
         let syntax_id = LuaSyntaxId::from_node(node.syntax());
@@ -338,6 +366,7 @@ const CACHE_SHARDS: usize = 64;
 struct ActiveFileTask {
     file_id: FileId,
     cache: Option<crate::LuaInferCache>,
+    context: Option<AnalyzeContext>,
     write_sites: Option<std::sync::Arc<dynamic_field::FileWriteSites>>,
     net_syntax: Option<std::sync::Arc<gmod::FileNetSyntax>>,
     net_compositions: Option<gmod::NetCompositions>,
@@ -385,6 +414,11 @@ impl Recipes {
             Some(
                 task.cache
                     .take()
+                    .or_else(|| {
+                        task.context
+                            .as_mut()
+                            .and_then(|ctx| ctx.infer_manager.take_file(file_id))
+                    })
                     .unwrap_or_else(|| make_file_cache(file_id)),
             )
         });
@@ -817,8 +851,13 @@ impl super::engine::Recipe for Recipes {
             fn drop(&mut self) {
                 let finished = ACTIVE_FILE_TASK
                     .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.prev.take()));
-                if let Some(task) = finished {
-                    if let Some(mut cache) = task.cache {
+                if let Some(mut task) = finished {
+                    let cache = task.cache.take().or_else(|| {
+                        task.context
+                            .as_mut()
+                            .and_then(|ctx| ctx.infer_manager.take_file(task.file_id))
+                    });
+                    if let Some(mut cache) = cache {
                         cache.park();
                         self.recipes
                             .cache_shard(task.file_id)
@@ -841,6 +880,7 @@ impl super::engine::Recipe for Recipes {
             slot.borrow_mut().replace(ActiveFileTask {
                 file_id,
                 cache,
+                context: None,
                 write_sites: None,
                 net_syntax: None,
                 net_compositions: None,
@@ -951,24 +991,42 @@ impl Recipes {
         file_id: FileId,
         f: impl FnOnce(&mut DbIndex, &mut AnalyzeContext),
     ) {
-        let mut context = AnalyzeContext::for_files(db, vec![file_id], &self.scopes);
-        let (cache, from_task) = ACTIVE_FILE_TASK.with(|slot| {
+        let from_task = ACTIVE_FILE_TASK.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if let Some(task) = slot.as_mut().filter(|task| task.file_id == file_id) {
-                (task.cache.take(), true)
-            } else {
-                (None, false)
-            }
+            let task = slot.as_mut().filter(|task| task.file_id == file_id)?;
+            Some((task.context.take(), task.cache.take()))
         });
-        if let Some(cache) = cache {
-            context.infer_manager.restore_file(file_id, cache);
-        } else if !from_task && let Some(cache) = self.cache_shard(file_id).remove(&file_id) {
+        if let Some((context, cache)) = from_task {
+            let mut context = match context {
+                Some(ctx) => {
+                    crate::db_index::derivation::note_file_read(file_id);
+                    ctx
+                }
+                None => AnalyzeContext::for_file_reusable(db, file_id, &self.scopes),
+            };
+            if let Some(cache) = cache {
+                context.infer_manager.restore_file(file_id, cache);
+            }
+            f(db, &mut context);
+            unresolve::resolve_inline(db, &mut context);
+            context.reset_for_next_derivation(file_id);
+            ACTIVE_FILE_TASK.with(|slot| {
+                if let Some(task) = slot.borrow_mut().as_mut()
+                    && task.file_id == file_id
+                {
+                    task.context = Some(context);
+                }
+            });
+            return;
+        }
+        let mut context = AnalyzeContext::for_files(db, vec![file_id], &self.scopes);
+        if let Some(cache) = self.cache_shard(file_id).remove(&file_id) {
             context.infer_manager.restore_file(file_id, cache);
         }
         f(db, &mut context);
         unresolve::resolve_inline(db, &mut context);
         if let Some(cache) = context.infer_manager.take_file(file_id) {
-            self.return_active_cache(file_id, cache, from_task);
+            self.return_active_cache(file_id, cache, false);
         }
     }
 

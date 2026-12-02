@@ -97,6 +97,17 @@ impl InferCacheManager {
         let previous = self.infer_map.insert(file_id, infer_cache);
         debug_assert!(previous.is_none());
     }
+
+    pub fn clear_for_next_derivation(&mut self, file_id: FileId) {
+        if let Some((id, cache)) = &mut self.primary
+            && *id == file_id
+        {
+            cache.clear();
+        }
+        if !self.infer_map.is_empty() {
+            self.infer_map.clear();
+        }
+    }
 }
 
 #[cfg(test)]

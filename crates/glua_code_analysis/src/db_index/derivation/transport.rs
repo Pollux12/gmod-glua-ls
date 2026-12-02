@@ -192,7 +192,10 @@ impl WorkerKeys {
     /// The entry `key` has here, without adding one.
     fn find(&self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
         self.lookup
-            .find(key.hash, |local| self.key(*local, snapshot) == key.key())
+            .find(key.hash, |local| {
+                self.entries[*local as usize].hash == key.hash
+                    && self.key(*local, snapshot) == key.key()
+            })
             .copied()
     }
 
@@ -428,6 +431,9 @@ impl WorkerKeys {
         stored: &super::FactKey,
         snapshot: &ReaderGraph,
     ) -> bool {
+        if !snapshot.keys().has_any_tainted() {
+            return false;
+        }
         if let WorkerKey::Known(slot) = key
             && snapshot.keys().taints(slot)
         {

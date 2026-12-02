@@ -1699,6 +1699,32 @@ impl AnalyzeContext {
         context
     }
 
+    /// Reusable single-file context for an active file task. Defers `ModuleMeta`
+    /// lookups to the few derivations that actually consult `is_meta_file`.
+    pub(crate) fn for_file_reusable(
+        db: &DbIndex,
+        file_id: FileId,
+        scopes: &ScriptedScopes,
+    ) -> Self {
+        let mut context = Self::new();
+        context.scripted_scope_files = Some(scopes.files.clone());
+        if let Some(tree) = db.get_vfs().get_syntax_tree(&file_id) {
+            context.add_tree_chunk(InFiled::new(file_id, tree.get_chunk_node()));
+        }
+        context.infer_manager.set_force();
+        context.infer_manager.set_dynamic_fields_visible();
+        context.infer_manager.set_call_site_params_visible();
+        context
+    }
+
+    pub(crate) fn reset_for_next_derivation(&mut self, file_id: FileId) {
+        self.unresolves.clear();
+        self.inferred_guard_candidates.clear();
+        self.early_callable_signatures.clear();
+        self.early_member_owner_candidates.clear();
+        self.infer_manager.clear_for_next_derivation(file_id);
+    }
+
     pub fn add_meta(&mut self, file_id: FileId) {
         self.metas.insert(file_id);
     }
