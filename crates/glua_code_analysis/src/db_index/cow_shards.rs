@@ -546,7 +546,17 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
                 .filter_map(|(place, fork)| self.install_with(frozen, fork, merge).then_some(place))
                 .collect();
         }
-        let mut entries = Vec::new();
+        let cap: usize = forks
+            .iter()
+            .map(|(_, fork)| {
+                if Arc::ptr_eq(&fork.slots, &frozen.slots) {
+                    fork.dirty.len()
+                } else {
+                    frozen.end().max(fork.end())
+                }
+            })
+            .sum();
+        let mut entries = Vec::with_capacity(cap);
         for (place, mut fork) in forks {
             if Arc::ptr_eq(&fork.slots, &frozen.slots) {
                 for (at, shard) in fork.dirty.drain() {

@@ -1907,8 +1907,10 @@ struct SharedTable {
 pub(crate) struct EndedEvaluation {
     pub id: DerivationId,
     log: Vec<KeyIdx>,
-    read: Vec<KeyIdx>,
-    log_handle: std::sync::Arc<frames::LogHandle>,
+    read_start: u32,
+    read_len: u32,
+    log_handle: Option<std::sync::Arc<frames::LogHandle>>,
+    #[cfg(test)]
     stamp: u64,
     outputs: Vec<HashedKey>,
     rare: Option<Box<RareResults>>,
@@ -1917,10 +1919,12 @@ pub(crate) struct EndedEvaluation {
 /// The results of an [`EndedEvaluation`] that are empty for most.
 #[derive(Default)]
 struct RareResults {
+    #[cfg(test)]
     checks: FxHashSet<u64>,
     reads: FxHashSet<HashedKey>,
     viewed: FxHashSet<KeyIdx>,
     moved: FxHashSet<HashedKey>,
+    #[cfg(test)]
     staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
 }
 
@@ -1935,30 +1939,41 @@ impl EndedEvaluation {
         self.rare.iter().flat_map(|rare| rare.moved.iter())
     }
 
-    pub(crate) fn read_slots(&self) -> &[KeyIdx] {
-        &self.read
+    pub(crate) fn read_range(&self) -> std::ops::Range<usize> {
+        let start = self.read_start as usize;
+        start..start + self.read_len as usize
     }
 
-    pub(crate) fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
+    pub(crate) fn read_slots<'a>(&self, read_pool: &'a [KeyIdx]) -> &'a [KeyIdx] {
+        &read_pool[self.read_range()]
+    }
+
+    pub(crate) fn into_recorded_raw(
+        mut self,
+    ) -> (DerivationId, std::ops::Range<usize>, Vec<HashedKey>) {
+        let read_range = self.read_range();
         if self.outputs.len() > 1 {
             self.outputs.sort_unstable_by_key(|key| key.hash);
             self.outputs.dedup();
         }
-        (self.id, self.read, self.outputs)
+        (self.id, read_range, self.outputs)
     }
 
     /// The evaluation as it ended, to file.
     #[cfg(test)]
-    pub(crate) fn into_evaluation(self) -> Evaluation {
+    pub(crate) fn into_evaluation(self, read_pool: &[KeyIdx]) -> Evaluation {
+        let read = self.read_slots(read_pool).to_vec();
         let rare = self.rare.map(|rare| *rare).unwrap_or_default();
         Evaluation {
             id: self.id,
             log: self.log,
-            read: self.read,
+            read,
             frames: Vec::new(),
             unkeyed: Vec::new(),
             checks: rare.checks,
-            log_handle: self.log_handle,
+            log_handle: self
+                .log_handle
+                .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
             stamp: self.stamp,
             reads: rare.reads,
             viewed: rare.viewed,
@@ -1975,41 +1990,62 @@ impl EndedEvaluation {
 
 impl Evaluation {
     /// The evaluation as a task keeps it once it ended: the lookups
-    /// [`end_unfrozen`] took are empty.
-    pub(crate) fn into_ended(self) -> EndedEvaluation {
-        let Self {
-            id,
-            log,
-            read,
-            checks,
-            log_handle,
-            stamp,
-            reads,
-            viewed,
-            outputs,
-            moved,
-            staged,
-            ..
-        } = self;
-        let rare = (!checks.is_empty()
-            || !reads.is_empty()
-            || !viewed.is_empty()
-            || !moved.is_empty()
-            || !staged.is_empty())
-        .then(|| {
+    /// [`end_unfrozen`] took are empty, and buffers not kept are parked on
+    /// this thread for the next evaluation.
+    pub(crate) fn into_ended(
+        mut self,
+        read_start: u32,
+        read_len: u32,
+        keep_log: bool,
+    ) -> EndedEvaluation {
+        let (log, log_handle, recycled_log_handle) = if keep_log {
+            (std::mem::take(&mut self.log), Some(self.log_handle), None)
+        } else {
+            let mut handle = self.log_handle;
+            let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
+            (Vec::new(), None, recycled)
+        };
+        let outputs = if self.outputs.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.outputs)
+        };
+        let has_rare = !self.reads.is_empty()
+            || !self.viewed.is_empty()
+            || !self.moved.is_empty()
+            || cfg!(test) && (!self.checks.is_empty() || !self.staged.is_empty());
+        let rare = has_rare.then(|| {
             Box::new(RareResults {
-                checks,
-                reads,
-                viewed,
-                moved,
-                staged,
+                #[cfg(test)]
+                checks: std::mem::take(&mut self.checks),
+                reads: std::mem::take(&mut self.reads),
+                viewed: std::mem::take(&mut self.viewed),
+                moved: std::mem::take(&mut self.moved),
+                #[cfg(test)]
+                staged: std::mem::take(&mut self.staged),
             })
         });
+        let id = self.id;
+        #[cfg(test)]
+        let stamp = self.stamp;
+        Spare::park_parts(
+            self.checks,
+            self.log,
+            self.read,
+            self.reads,
+            self.viewed,
+            self.outputs,
+            self.moved,
+            self.staged,
+            recycled_log_handle,
+        );
         EndedEvaluation {
             id,
             log,
-            read,
+            read_start,
+            read_len,
             log_handle,
+            #[cfg(test)]
             stamp,
             outputs,
             rare,
@@ -2091,20 +2127,6 @@ impl Evaluation {
             })
             .collect();
         (id, reads, outputs)
-    }
-
-    /// The evaluation's raw interned reads (in the order `seen` parallels) and
-    /// its sorted, deduplicated outputs, parking the evaluation's spare buffers.
-    #[cfg(test)]
-    pub fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
-        debug_assert!(self.reads.is_empty(), "a task reads through its entries");
-        let read = std::mem::take(&mut self.read);
-        self.outputs.sort_unstable_by_key(|key| key.hash);
-        self.outputs.dedup();
-        let id = self.id;
-        let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
-        (id, read, outputs)
     }
 
     /// The evaluation's interned reads, its reads made while no key table
@@ -2511,7 +2533,9 @@ pub fn begin(id: DerivationId) -> Recording {
         frames: spare.frames,
         unkeyed: spare.unkeyed,
         checks: spare.checks,
-        log_handle: std::sync::Arc::new(frames::LogHandle::default()),
+        log_handle: spare
+            .log_handle
+            .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
         stamp,
         reads: spare.reads,
         viewed: spare.viewed,
@@ -2543,6 +2567,7 @@ struct Spare {
     outputs: Vec<HashedKey>,
     moved: FxHashSet<HashedKey>,
     staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
+    log_handle: Option<std::sync::Arc<frames::LogHandle>>,
 }
 
 /// The most entries a kept buffer may have room for: emptying one costs its
@@ -2567,15 +2592,41 @@ impl Spare {
     /// Takes `evaluation`'s spent result buffers and keeps them like its
     /// lookups.
     fn park(evaluation: &mut Evaluation) {
+        Self::park_parts(
+            std::mem::take(&mut evaluation.checks),
+            std::mem::take(&mut evaluation.log),
+            std::mem::take(&mut evaluation.read),
+            std::mem::take(&mut evaluation.reads),
+            std::mem::take(&mut evaluation.viewed),
+            std::mem::take(&mut evaluation.outputs),
+            std::mem::take(&mut evaluation.moved),
+            std::mem::take(&mut evaluation.staged),
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_parts(
+        checks: FxHashSet<u64>,
+        log: Vec<KeyIdx>,
+        read: Vec<KeyIdx>,
+        reads: FxHashSet<HashedKey>,
+        viewed: FxHashSet<KeyIdx>,
+        outputs: Vec<HashedKey>,
+        moved: FxHashSet<HashedKey>,
+        staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
+        log_handle: Option<std::sync::Arc<frames::LogHandle>>,
+    ) {
         let mut spare = Self {
-            checks: std::mem::take(&mut evaluation.checks),
-            log: std::mem::take(&mut evaluation.log),
-            read: std::mem::take(&mut evaluation.read),
-            reads: std::mem::take(&mut evaluation.reads),
-            viewed: std::mem::take(&mut evaluation.viewed),
-            outputs: std::mem::take(&mut evaluation.outputs),
-            moved: std::mem::take(&mut evaluation.moved),
-            staged: std::mem::take(&mut evaluation.staged),
+            checks,
+            log,
+            read,
+            reads,
+            viewed,
+            outputs,
+            moved,
+            staged,
+            log_handle,
             ..Self::default()
         };
         spare.settle();
@@ -2640,6 +2691,9 @@ impl Spare {
             moved,
             staged
         );
+        if self.log_handle.is_none() {
+            self.log_handle = other.log_handle;
+        }
     }
 }
 

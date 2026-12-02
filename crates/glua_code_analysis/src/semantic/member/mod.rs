@@ -1767,24 +1767,45 @@ pub(crate) fn member_key_matches_type(
     access_key_type: &LuaType,
     member_key: &LuaMemberKey,
 ) -> bool {
-    AccessKeyMatcher::new(access_key_type).matches(db, member_key)
+    if let LuaMemberKey::ExprType(member_key_type) = member_key
+        && member_key_type.is_unknown()
+    {
+        return unknown_index_key_matches_access(access_key_type);
+    }
+
+    if let LuaType::Union(union) = access_key_type
+        && let Some(matched) = match_literal_union_member_key(union, member_key)
+    {
+        return matched;
+    }
+
+    let Some(member_key_type) = member_key_as_type(member_key) else {
+        return false;
+    };
+    member_key_types_overlap(db, access_key_type, &member_key_type)
+}
+
+struct LiteralKeySet<'a> {
+    names: FxHashSet<&'a str>,
+    integers: FxHashSet<i64>,
 }
 
 /// An access key prepared once for matching against many member keys.
 pub(crate) struct AccessKeyMatcher<'a> {
     access_key_type: &'a LuaType,
-    literal_keys: Option<FxHashSet<LuaMemberKey>>,
+    probes: std::cell::Cell<u8>,
+    literal_keys: std::cell::OnceCell<Option<LiteralKeySet<'a>>>,
 }
 
 impl<'a> AccessKeyMatcher<'a> {
+    const LITERAL_SET_THRESHOLD: usize = 12;
+    const BUILD_SET_AFTER_PROBES: u8 = 8;
+
     pub(crate) fn new(access_key_type: &'a LuaType) -> Self {
-        let literal_keys = match access_key_type {
-            LuaType::Union(union) => union.types().map(literal_type_member_key).collect(),
-            _ => None,
-        };
         Self {
             access_key_type,
-            literal_keys,
+            probes: std::cell::Cell::new(0),
+            literal_keys: std::cell::OnceCell::new(),
         }
     }
 
@@ -1795,17 +1816,40 @@ impl<'a> AccessKeyMatcher<'a> {
             return unknown_index_key_matches_access(self.access_key_type);
         }
 
-        if let Some(literal_keys) = &self.literal_keys {
-            match member_key {
-                LuaMemberKey::Name(_) | LuaMemberKey::Integer(_) => {
-                    return literal_keys.contains(member_key);
+        if let LuaType::Union(union) = self.access_key_type {
+            let set = if let Some(cached) = self.literal_keys.get() {
+                cached.as_ref()
+            } else if union.len() >= Self::LITERAL_SET_THRESHOLD {
+                let probes = self.probes.get().saturating_add(1);
+                self.probes.set(probes);
+                if probes >= Self::BUILD_SET_AFTER_PROBES {
+                    self.literal_keys
+                        .get_or_init(|| build_literal_key_set(union))
+                        .as_ref()
+                } else {
+                    None
                 }
-                LuaMemberKey::ExprType(typ) => {
-                    if let Some(key) = literal_type_member_key(typ) {
-                        return literal_keys.contains(&key);
-                    }
+            } else {
+                None
+            };
+
+            if let Some(literal_keys) = set {
+                match member_key {
+                    LuaMemberKey::Name(name) => return literal_keys.names.contains(name.as_str()),
+                    LuaMemberKey::Integer(value) => return literal_keys.integers.contains(value),
+                    LuaMemberKey::ExprType(typ) => match &**typ {
+                        LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
+                            return literal_keys.names.contains(name.as_str());
+                        }
+                        LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                            return literal_keys.integers.contains(value);
+                        }
+                        _ => {}
+                    },
+                    LuaMemberKey::None => return false,
                 }
-                LuaMemberKey::None => return false,
+            } else if let Some(matched) = match_literal_union_member_key(union, member_key) {
+                return matched;
             }
         }
 
@@ -1816,16 +1860,83 @@ impl<'a> AccessKeyMatcher<'a> {
     }
 }
 
-fn literal_type_member_key(typ: &LuaType) -> Option<LuaMemberKey> {
-    match typ {
-        LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
-            Some(LuaMemberKey::Name(name.clone()))
+fn build_literal_key_set<'a>(union: &'a crate::LuaUnionType) -> Option<LiteralKeySet<'a>> {
+    let mut names = FxHashSet::default();
+    let mut integers = FxHashSet::default();
+    for arm in union.types() {
+        match arm {
+            LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
+                names.insert(name.as_str());
+            }
+            LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                integers.insert(*value);
+            }
+            _ => return None,
         }
-        LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
-            Some(LuaMemberKey::Integer(*value))
-        }
-        _ => None,
     }
+    Some(LiteralKeySet { names, integers })
+}
+
+fn match_literal_union_member_key(
+    union: &crate::LuaUnionType,
+    member_key: &LuaMemberKey,
+) -> Option<bool> {
+    enum KeyRef<'a> {
+        Name(&'a str),
+        Integer(i64),
+    }
+
+    let key_ref = match member_key {
+        LuaMemberKey::Name(name) => KeyRef::Name(name.as_str()),
+        LuaMemberKey::Integer(value) => KeyRef::Integer(*value),
+        LuaMemberKey::ExprType(typ) => match &**typ {
+            LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
+                KeyRef::Name(name.as_str())
+            }
+            LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                KeyRef::Integer(*value)
+            }
+            _ => return None,
+        },
+        LuaMemberKey::None => {
+            return union
+                .types()
+                .all(is_literal_member_key_type)
+                .then_some(false);
+        }
+    };
+
+    let mut matched = false;
+    for arm in union.types() {
+        match arm {
+            LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
+                if let KeyRef::Name(target) = key_ref
+                    && name.as_str() == target
+                {
+                    matched = true;
+                }
+            }
+            LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                if let KeyRef::Integer(target) = key_ref
+                    && *value == target
+                {
+                    matched = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(matched)
+}
+
+fn is_literal_member_key_type(typ: &LuaType) -> bool {
+    matches!(
+        typ,
+        LuaType::StringConst(_)
+            | LuaType::DocStringConst(_)
+            | LuaType::IntegerConst(_)
+            | LuaType::DocIntegerConst(_)
+    )
 }
 
 fn member_key_types_overlap(db: &DbIndex, access: &LuaType, member: &LuaType) -> bool {

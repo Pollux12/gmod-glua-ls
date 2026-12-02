@@ -5045,76 +5045,88 @@ impl KeyTable {
             .enumerate()
             .filter(|(page, _)| runs.iter().any(|run| !run[*page].is_empty()))
             .collect::<Vec<_>>();
-        reached.into_par_iter().for_each(|(page, page_slots)| {
-            let cap: usize = runs.iter().map(|run| run[page].len()).sum();
-            let page_at = page * PAGE;
-            if cap <= 512 {
-                let mut page_ops = Vec::with_capacity(cap);
+        reached.into_par_iter().for_each_init(
+            || {
+                (
+                    Vec::<(KeyIdx, ReaderOp)>::new(),
+                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
+                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
+                )
+            },
+            |(small_ops, buf_a, buf_b), (page, page_slots)| {
+                let cap: usize = runs.iter().map(|run| run[page].len()).sum();
+                let page_at = page * PAGE;
+                if cap <= 512 {
+                    small_ops.clear();
+                    small_ops.reserve(cap);
+                    for run in &runs {
+                        small_ops.extend_from_slice(&run[page]);
+                    }
+                    small_ops.sort_by_key(|(slot, _)| *slot);
+                    apply_page_ops(small_ops, page_at, page_slots);
+                    return;
+                }
+                let mut c0 = [0usize; 256];
+                let mut c1 = [0usize; 256];
                 for run in &runs {
-                    page_ops.extend_from_slice(&run[page]);
+                    for &(slot, _) in &run[page] {
+                        let off = slot as usize - page_at;
+                        c0[off & 0xFF] += 1;
+                        c1[(off >> 8) & 0xFF] += 1;
+                    }
                 }
-                page_ops.sort_by_key(|(slot, _)| *slot);
-                apply_page_ops(&page_ops, page_at, page_slots);
-                return;
-            }
-            let mut c0 = [0usize; 256];
-            let mut c1 = [0usize; 256];
-            for run in &runs {
-                for &(slot, _) in &run[page] {
-                    let off = slot as usize - page_at;
-                    c0[off & 0xFF] += 1;
-                    c1[(off >> 8) & 0xFF] += 1;
+                let mut p0 = [0usize; 256];
+                let mut p1 = [0usize; 256];
+                let mut s0 = 0usize;
+                let mut s1 = 0usize;
+                let mut single_hi = false;
+                for i in 0..256 {
+                    p0[i] = s0;
+                    s0 += c0[i];
+                    p1[i] = s1;
+                    s1 += c1[i];
+                    if c1[i] == cap {
+                        single_hi = true;
+                    }
                 }
-            }
-            let mut p0 = [0usize; 256];
-            let mut p1 = [0usize; 256];
-            let mut s0 = 0usize;
-            let mut s1 = 0usize;
-            let mut single_hi = false;
-            for i in 0..256 {
-                p0[i] = s0;
-                s0 += c0[i];
-                p1[i] = s1;
-                s1 += c1[i];
-                if c1[i] == cap {
-                    single_hi = true;
+                buf_a.clear();
+                buf_a.reserve(cap);
+                #[allow(clippy::uninit_vec)]
+                unsafe {
+                    buf_a.set_len(cap);
                 }
-            }
-            let mut buf_a: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>> = Vec::with_capacity(cap);
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                buf_a.set_len(cap);
-            }
-            for run in &runs {
-                for &(slot, op) in &run[page] {
-                    let b = (slot as usize - page_at) & 0xFF;
-                    let dst = p0[b];
-                    p0[b] = dst + 1;
-                    buf_a[dst].write((slot, op));
+                for run in &runs {
+                    for &(slot, op) in &run[page] {
+                        let b = (slot as usize - page_at) & 0xFF;
+                        let dst = p0[b];
+                        p0[b] = dst + 1;
+                        buf_a[dst].write((slot, op));
+                    }
                 }
-            }
-            if single_hi {
+                if single_hi {
+                    let page_ops: &[(KeyIdx, ReaderOp)] =
+                        unsafe { std::slice::from_raw_parts(buf_a.as_ptr().cast(), cap) };
+                    apply_page_ops(page_ops, page_at, page_slots);
+                    return;
+                }
+                buf_b.clear();
+                buf_b.reserve(cap);
+                #[allow(clippy::uninit_vec)]
+                unsafe {
+                    buf_b.set_len(cap);
+                }
+                for item in &buf_a[..cap] {
+                    let (slot, op) = unsafe { item.assume_init() };
+                    let b = ((slot as usize - page_at) >> 8) & 0xFF;
+                    let dst = p1[b];
+                    p1[b] = dst + 1;
+                    buf_b[dst].write((slot, op));
+                }
                 let page_ops: &[(KeyIdx, ReaderOp)] =
-                    unsafe { std::slice::from_raw_parts(buf_a.as_ptr().cast(), cap) };
+                    unsafe { std::slice::from_raw_parts(buf_b.as_ptr().cast(), cap) };
                 apply_page_ops(page_ops, page_at, page_slots);
-                return;
-            }
-            let mut buf_b: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>> = Vec::with_capacity(cap);
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                buf_b.set_len(cap);
-            }
-            for item in &buf_a {
-                let (slot, op) = unsafe { item.assume_init() };
-                let b = ((slot as usize - page_at) >> 8) & 0xFF;
-                let dst = p1[b];
-                p1[b] = dst + 1;
-                buf_b[dst].write((slot, op));
-            }
-            let page_ops: &[(KeyIdx, ReaderOp)] =
-                unsafe { std::slice::from_raw_parts(buf_b.as_ptr().cast(), cap) };
-            apply_page_ops(page_ops, page_at, page_slots);
-        });
+            },
+        );
     }
 }
 
@@ -5187,16 +5199,18 @@ impl KeyTable {
     pub(crate) fn keep_ended_record(
         &self,
         evaluation: super::EndedEvaluation,
+        read_pool: &[KeyIdx],
         seen: Vec<Fingerprint>,
     ) -> (KeptRecord, Vec<HashedKey>) {
-        let (id, raw_reads, written) = evaluation.into_recorded_raw();
+        let (id, read_range, written) = evaluation.into_recorded_raw();
+        let raw_reads = &read_pool[read_range];
         debug_assert_eq!(raw_reads.len(), seen.len());
         let is_output = |key: &FactKey| {
             !written.is_empty() && super::contains_fact(&written, key, HashedKey::hash_fact(key))
         };
         let mut reads = Vec::with_capacity(raw_reads.len());
         let mut dropped_reads = Vec::new();
-        for (slot, fp) in raw_reads.into_iter().zip(seen) {
+        for (&slot, fp) in raw_reads.iter().zip(seen) {
             if super::records_read(id, self.key(slot), is_output) {
                 reads.push((slot, fp));
             } else {

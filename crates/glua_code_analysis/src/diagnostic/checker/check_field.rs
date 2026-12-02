@@ -14,8 +14,8 @@ use crate::{
     LuaInferenceConfidence, LuaMemberKey, LuaMemberOwner, LuaType, LuaTypeDeclId, SemanticModel,
     check_type_compact, enum_variable_is_param, get_keyof_members, get_real_type,
     semantic::{
-        infer_owner_raw_member_type_with_realm, infer_param_is_weak, is_doc_tag_table_const,
-        member_key_matches_type, resolve_decl_backed_global_path_member_type,
+        AccessKeyMatcher, infer_owner_raw_member_type_with_realm, infer_param_is_weak,
+        is_doc_tag_table_const, resolve_decl_backed_global_path_member_type,
     },
 };
 
@@ -1314,6 +1314,7 @@ fn is_valid_member_inner(
         return None;
     }
 
+    let key_matchers: Vec<_> = key_types.iter().map(AccessKeyMatcher::new).collect();
     let prefix_types = get_prefix_types(context, prefix_typ);
     for prefix_type in prefix_types {
         if context.is_cancelled() {
@@ -1324,8 +1325,8 @@ fn is_valid_member_inner(
                 if context.is_cancelled() {
                     return Some(());
                 }
-                for key_type in &key_types {
-                    if member_key_matches_type(semantic_model.get_db(), key_type, &info.key) {
+                for matcher in &key_matchers {
+                    if matcher.matches(semantic_model.get_db(), &info.key) {
                         return Some(());
                     }
                 }

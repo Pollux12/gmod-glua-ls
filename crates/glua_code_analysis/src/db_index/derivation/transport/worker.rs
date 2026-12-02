@@ -92,6 +92,7 @@ pub(in super::super) struct WorkerContext {
 #[derive(Default)]
 struct TaskLogs {
     evaluations: Vec<(EndedEvaluation, bool)>,
+    read_pool: Vec<KeyIdx>,
     by_log: FxHashMap<usize, usize>,
 }
 
@@ -708,7 +709,8 @@ impl TaskRecorder {
         let task = if capacity > 0 {
             TaskLogs {
                 evaluations: Vec::with_capacity(capacity),
-                by_log: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
+                read_pool: Vec::with_capacity(capacity * 4),
+                by_log: FxHashMap::with_capacity_and_hasher(capacity / 2, Default::default()),
             }
         } else {
             TaskLogs::default()
@@ -747,10 +749,18 @@ impl TaskRecorder {
             let requires_canonical = worker.requires_canonical.load(Ordering::Relaxed);
             let task = worker.task.as_mut().expect("a task records into its logs");
             let at = task.evaluations.len();
-            task.by_log
-                .insert(Arc::as_ptr(&evaluation.log_handle) as usize, at);
-            task.evaluations
-                .push((evaluation.into_ended(), requires_canonical));
+            let read_start = u32::try_from(task.read_pool.len()).expect("fewer than 2^32 reads");
+            let read_len = u32::try_from(evaluation.read.len()).expect("fewer than 2^32 reads");
+            task.read_pool.extend_from_slice(&evaluation.read);
+            let keep_log = cfg!(test) || Arc::strong_count(&evaluation.log_handle) > 1;
+            if keep_log {
+                task.by_log
+                    .insert(Arc::as_ptr(&evaluation.log_handle) as usize, at);
+            }
+            task.evaluations.push((
+                evaluation.into_ended(read_start, read_len, keep_log),
+                requires_canonical,
+            ));
             at
         })
         .expect("the task recorder is installed")
@@ -788,7 +798,7 @@ impl TaskRecorder {
         with_keys(|worker| {
             let task = worker.task.as_ref().expect("a task records into its logs");
             let snapshot = &worker.snapshot;
-            let reads = &task.evaluations[at].0.read;
+            let reads = task.evaluations[at].0.read_slots(&task.read_pool);
             let mut out = Vec::with_capacity(reads.len());
             for local in reads {
                 let key = worker.keys.key(*local, &snapshot.graph);
@@ -847,6 +857,7 @@ impl TaskRecorder {
         TaskRecording {
             keys: worker.keys,
             evaluations: task.evaluations,
+            read_pool: task.read_pool,
             #[cfg(test)]
             written,
             stamp: self.stamp,
@@ -867,6 +878,7 @@ impl Drop for TaskRecorder {
 pub(crate) struct TaskRecording {
     keys: WorkerKeys,
     evaluations: Vec<(EndedEvaluation, bool)>,
+    read_pool: Vec<KeyIdx>,
     #[cfg(test)]
     written: Vec<HashedKey>,
     stamp: u64,
@@ -909,11 +921,12 @@ impl TaskRecording {
             return None;
         }
         let slots = self.keys.slots(new_slots);
+        let read_pool = self.read_pool;
         Some(
             self.evaluations
                 .into_par_iter()
                 .map(|(ended, requires_canonical)| {
-                    let mut evaluation = ended.into_evaluation();
+                    let mut evaluation = ended.into_evaluation(&read_pool);
                     super::remap(&mut evaluation, &slots);
                     evaluation.log_handle.freeze(&evaluation.log);
                     (evaluation, requires_canonical)
@@ -923,16 +936,23 @@ impl TaskRecording {
     }
 
     pub(crate) fn canonicalise_ended(
-        self,
+        mut self,
         new_slots: &[KeyIdx],
         table: &KeyTable,
-    ) -> Option<(Vec<Option<(EndedEvaluation, bool)>>, Vec<KeyIdx>)> {
+    ) -> Option<(
+        Vec<Option<(EndedEvaluation, bool)>>,
+        Vec<KeyIdx>,
+        Vec<KeyIdx>,
+    )> {
         use rayon::prelude::*;
         if !self.keys.known_live(table) {
             return None;
         }
         let slots = self.keys.slots(new_slots);
         let written_slots = self.keys.written_slots(&slots, table);
+        for slot in &mut self.read_pool {
+            *slot = slots[*slot as usize];
+        }
         let evaluations = if self.evaluations.len() >= 128 {
             self.evaluations
                 .into_par_iter()
@@ -949,7 +969,7 @@ impl TaskRecording {
             }
             out
         };
-        Some((evaluations, written_slots))
+        Some((evaluations, self.read_pool, written_slots))
     }
 }
 

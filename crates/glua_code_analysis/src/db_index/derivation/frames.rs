@@ -78,6 +78,18 @@ impl Default for LogHandle {
 }
 
 impl LogHandle {
+    pub(super) fn try_reset(handle: &mut Arc<Self>) -> bool {
+        let Some(inner) = Arc::get_mut(handle) else {
+            return false;
+        };
+        if inner.window.get().is_some() {
+            return false;
+        }
+        *inner.start.get_mut() = u32::MAX;
+        *inner.end.get_mut() = 0;
+        true
+    }
+
     /// Widens the window to cover a memo computed from `start..end`. Only the
     /// thread recording the evaluation calls it, before the log is frozen.
     fn cover(&self, start: u32, end: u32) {

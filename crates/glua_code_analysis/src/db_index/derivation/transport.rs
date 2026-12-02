@@ -585,17 +585,14 @@ fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
             .is_none_or(|rare| rare.reads.is_empty() && rare.viewed.is_empty()),
         "worker reads bypassed its registry"
     );
-    for slot in &mut ended.read {
-        *slot = slots[*slot as usize];
-    }
-    if Arc::strong_count(&ended.log_handle) > 1 {
-        let (start, end) = ended.log_handle.window_bounds(ended.log.len());
+    if let Some(log_handle) = &ended.log_handle
+        && Arc::strong_count(log_handle) > 1
+    {
+        let (start, end) = log_handle.window_bounds(ended.log.len());
         for slot in &mut ended.log[start..end] {
             *slot = slots[*slot as usize];
         }
-        ended
-            .log_handle
-            .freeze_owned(std::mem::take(&mut ended.log));
+        log_handle.freeze_owned(std::mem::take(&mut ended.log));
     } else {
         ended.log = Vec::new();
     }

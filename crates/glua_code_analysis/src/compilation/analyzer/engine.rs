@@ -5021,7 +5021,7 @@ fn file_task(
     new_slots: &[derivation::KeyIdx],
     groups: &mut [GroupRun],
 ) -> FiledTask {
-    let (mut evaluations, written_slots) = recording
+    let (mut evaluations, read_pool, written_slots) = recording
         .canonicalise_ended(new_slots, table)
         .expect("no slot is released while tasks run");
     let total_records: usize = groups.iter().map(|group| group.records.len()).sum();
@@ -5045,7 +5045,9 @@ fn file_task(
                     .filter_map(|(at, _)| evaluations[*at].as_ref());
                 let queries = discarded
                     .clone()
-                    .flat_map(|(evaluation, _)| table.read_queries_of(evaluation.read_slots()))
+                    .flat_map(|(evaluation, _)| {
+                        table.read_queries_of(evaluation.read_slots(&read_pool))
+                    })
                     .collect();
                 filed.unowned.extend(
                     discarded
@@ -5059,7 +5061,8 @@ fn file_task(
             for (at, seen) in &mut group.records {
                 let (evaluation, _) = evaluations[*at].take().expect("a record is filed once");
                 filed.touched.extend(evaluation.moved().cloned());
-                let (record, written) = table.keep_ended_record(evaluation, std::mem::take(seen));
+                let (record, written) =
+                    table.keep_ended_record(evaluation, &read_pool, std::mem::take(seen));
                 filed.records.push(record);
                 filed.touched.extend(written);
             }
@@ -5079,7 +5082,9 @@ fn file_task(
                 .filter_map(|(at, _)| evaluations[*at].as_ref());
             let queries = discarded
                 .clone()
-                .flat_map(|(evaluation, _)| table.read_queries_of(evaluation.read_slots()))
+                .flat_map(|(evaluation, _)| {
+                    table.read_queries_of(evaluation.read_slots(&read_pool))
+                })
                 .collect();
             filed.unowned.extend(
                 discarded
@@ -5098,7 +5103,7 @@ fn file_task(
     }
     let kept = kept
         .into_par_iter()
-        .map(|(evaluation, seen)| table.keep_ended_record(evaluation, seen))
+        .map(|(evaluation, seen)| table.keep_ended_record(evaluation, &read_pool, seen))
         .collect::<Vec<_>>();
     for (record, written) in kept {
         filed.records.push(record);

@@ -2299,20 +2299,21 @@ fn materialize_str_tpl_class_from_call(
     arg_names.sort_unstable();
     arg_names.dedup();
 
-    // Whether a declaration owns the name is only final once every
-    // registration has run: deciding earlier would leave a placeholder behind
-    // for a class a later registration declares.
+    let mut pending_decl_ids = Vec::new();
+    for arg_name in &arg_names {
+        let class_decl_id = str_tpl_class_id(&str_tpl, arg_name);
+        if !db.get_type_index().has_non_auto_declaration(&class_decl_id) {
+            pending_decl_ids.push(class_decl_id);
+        }
+    }
+    if pending_decl_ids.is_empty() {
+        return Ok(());
+    }
+
     if !db.stage_rule_holds(StageRule::FloorUnsettled) {
         return Ok(());
     }
-    for arg_name in &arg_names {
-        let class_decl_id = str_tpl_class_id(&str_tpl, arg_name);
-        // A real declaration already owns this name (a `---@class` the author
-        // wrote, or a Register-synthesized one): the materialization must not
-        // add edges behind its back.
-        if db.get_type_index().has_non_auto_declaration(&class_decl_id) {
-            continue;
-        }
+    for class_decl_id in pending_decl_ids {
         let inherit_constraint = !explicit_parent_reaches(
             db,
             cache,
