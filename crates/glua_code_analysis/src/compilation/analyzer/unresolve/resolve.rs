@@ -149,7 +149,8 @@ fn create_deferred_index_expr_member(
         LuaMemberFeature::FileDefine
     };
     let guarded = is_guarded_table_assignment_index_expr(&index_expr);
-    let member = LuaMember::new(member_id, member_key, feature, None);
+    let member = LuaMember::new(member_id, member_key, feature, None)
+        .with_syntax_flags(crate::LuaMemberSyntaxFlags::from_index_expr(&index_expr));
     {
         let member_index = db.get_member_index_mut();
         member_index.add_member_with_owner_only(owner.clone(), member, set_owner_only);

@@ -21,7 +21,7 @@ use crate::{FileId, GlobalId, db_index::member::lua_owner_members::LuaOwnerMembe
 use function_scopes::FunctionScopes;
 use slot_ids::SlotIds;
 
-pub use lua_member::{LuaMember, LuaMemberId, LuaMemberKey};
+pub use lua_member::{LuaMember, LuaMemberId, LuaMemberKey, LuaMemberSyntaxFlags};
 pub use lua_member_feature::LuaMemberFeature;
 pub(crate) use lua_member_item::CallerSite;
 pub use lua_member_item::LuaMemberIndexItem;
@@ -147,6 +147,7 @@ fn member_object(member: &LuaMember) -> impl std::hash::Hash + '_ {
     (
         member.get_key(),
         member.get_feature(),
+        member.get_syntax_flags(),
         member.get_global_id(),
     )
 }

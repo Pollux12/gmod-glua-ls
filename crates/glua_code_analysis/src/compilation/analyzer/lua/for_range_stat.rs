@@ -650,6 +650,16 @@ fn writes_back_loop_value(db: &DbIndex, member_id: &LuaMemberId) -> bool {
 
 fn written_index_expr(db: &DbIndex, member_id: &LuaMemberId) -> Option<LuaIndexExpr> {
     let syntax_id = member_id.get_syntax_id();
+    if syntax_id.get_kind() != glua_parser::LuaSyntaxKind::IndexExpr {
+        return None;
+    }
+    if !db
+        .get_member_index()
+        .get_member(member_id)
+        .is_some_and(crate::LuaMember::in_for_range_index_write)
+    {
+        return None;
+    }
     db.get_vfs()
         .syntax_tree_around(&member_id.file_id, syntax_id.get_range())
         .and_then(|tree| syntax_id.to_node_from_root(&tree.get_red_root()))

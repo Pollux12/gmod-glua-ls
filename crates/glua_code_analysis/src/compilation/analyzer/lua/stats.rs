@@ -802,12 +802,10 @@ fn apply_index_expr_member_owner_with_guarded(
         } else {
             LuaMemberFeature::FileDefine
         };
-        Some(LuaMember::new(
-            member_id,
-            member_key.clone(),
-            decl_feature,
-            None,
-        ))
+        Some(
+            LuaMember::new(member_id, member_key.clone(), decl_feature, None)
+                .with_syntax_flags(crate::LuaMemberSyntaxFlags::from_index_expr(&index_expr)),
+        )
     } else {
         None
     };
@@ -2385,7 +2383,8 @@ fn register_expr_key_member(analyzer: &mut LuaAnalyzer, field: &LuaTableField) {
     } else {
         LuaMemberFeature::FileDefine
     };
-    let member = LuaMember::new(member_id, member_key, decl_feature, None);
+    let member = LuaMember::new(member_id, member_key, decl_feature, None)
+        .with_syntax_flags(crate::LuaMemberSyntaxFlags::from_table_field(&field));
     analyzer.write(StatementWrite::AddMember {
         owner: owner_id,
         member,

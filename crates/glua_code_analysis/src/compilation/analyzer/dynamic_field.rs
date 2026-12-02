@@ -1992,32 +1992,8 @@ fn collect_pairs_source_owners(typ: &LuaType, owners: &mut Vec<LuaMemberOwner>) 
 }
 
 /// Whether a member's key is spelled literally at its write.
-fn member_key_is_written_literally(db: &DbIndex, member: &crate::LuaMember) -> bool {
-    let Some(root) = db
-        .get_vfs()
-        .syntax_tree_around(&member.get_file_id(), member.get_syntax_id().get_range())
-        .map(|tree| tree.get_red_root())
-    else {
-        return false;
-    };
-    let Some(node) = member.get_syntax_id().to_node_from_root(&root) else {
-        return false;
-    };
-    let key = if let Some(index_expr) = glua_parser::LuaIndexExpr::cast(node.clone()) {
-        index_expr.get_index_key()
-    } else if let Some(field) = glua_parser::LuaTableField::cast(node) {
-        field.get_field_key()
-    } else {
-        // Declared in an annotation or synthesized: the name is the source's.
-        return true;
-    };
-    match key {
-        Some(LuaIndexKey::Name(_) | LuaIndexKey::String(_)) => true,
-        Some(LuaIndexKey::Expr(LuaExpr::LiteralExpr(literal))) => {
-            matches!(literal.get_literal(), Some(LuaLiteralToken::String(_)))
-        }
-        _ => false,
-    }
+fn member_key_is_written_literally(_db: &DbIndex, member: &crate::LuaMember) -> bool {
+    member.key_written_literally()
 }
 
 pub(crate) fn is_provably_builtin_pairs_call(

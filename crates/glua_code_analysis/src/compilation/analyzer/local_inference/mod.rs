@@ -2412,8 +2412,12 @@ fn is_nameable(db: &crate::DbIndex, id: &LuaTypeDeclId) -> bool {
 
 /// Descendants already matched against a member key and access shape in this
 /// evaluation.
-pub(crate) type SubtypesWithMember =
-    FxHashMap<(LuaTypeDeclId, LuaMemberKey, bool, Option<VarRefId>), Option<Arc<[LuaTypeDeclId]>>>;
+#[derive(Default)]
+pub(crate) struct SubtypesWithMember {
+    base: FxHashMap<(LuaTypeDeclId, LuaMemberKey, bool), (Option<Arc<[LuaTypeDeclId]>>, bool)>,
+    by_receiver:
+        FxHashMap<(LuaTypeDeclId, LuaMemberKey, bool, VarRefId), Option<Arc<[LuaTypeDeclId]>>>,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2439,101 +2443,126 @@ fn nearest_subtypes_with_member(
     if !db.get_type_index().has_direct_sub_types(base_id) {
         return None;
     }
-    memo.entry((
-        base_id.clone(),
-        member_key.clone(),
-        indexed_into,
-        receiver.cloned(),
-    ))
-    .or_insert_with(|| {
-        #[cfg(test)]
-        DECLARER_LOOKUPS.with(|scans| scans.set(scans.get() + 1));
-        let member_index = db.get_member_index();
-        // A field the receiver is given by a write that, as this pass sees
-        // it, cannot reach `declarer` is no evidence of what the receiver is:
-        // only a type the receiver was taken to be before put it there.
-        let mut given_by_receiver = |site: &InFiled<rowan::TextRange>, declarer: &LuaTypeDeclId| {
+    let file_id = cache.get_file_id();
+    let base_key = (base_id.clone(), member_key.clone(), indexed_into);
+    if let Some((cached, has_same_file_write)) = memo.base.get(&base_key)
+        && (!*has_same_file_write || receiver.is_none())
+    {
+        return cached.clone();
+    }
+    if let Some(receiver) = receiver {
+        let recv_key = (
+            base_id.clone(),
+            member_key.clone(),
+            indexed_into,
+            receiver.clone(),
+        );
+        if let Some(cached) = memo.by_receiver.get(&recv_key) {
+            return cached.clone();
+        }
+    }
+
+    #[cfg(test)]
+    DECLARER_LOOKUPS.with(|scans| scans.set(scans.get() + 1));
+
+    let member_index = db.get_member_index();
+    let mut has_same_file_write = false;
+    let mut given_by_receiver = |site: &InFiled<rowan::TextRange>, declarer: &LuaTypeDeclId| {
+        if site.file_id == file_id {
+            has_same_file_write = true;
             receiver.is_some_and(|receiver| {
                 written_through_without_reaching(db, cache, site, receiver, declarer)
             })
-        };
-        let dynamic_declarers = match member_key {
-            LuaMemberKey::Name(name) => db
-                .get_dynamic_field_index()
-                .types_declaring_field(name)
-                .into_iter()
-                .filter(|type_id| {
-                    db.get_dynamic_field_index()
-                        .field_definitions(&crate::DynamicFieldOwner::Type(type_id.clone()), name)
-                        .iter()
-                        .any(|site| !given_by_receiver(site, type_id))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let declarers = member_index
-            .get_current_members_for_key(member_key)
+        } else {
+            false
+        }
+    };
+    let dynamic_declarers = match member_key {
+        LuaMemberKey::Name(name) => db
+            .get_dynamic_field_index()
+            .types_declaring_field(name)
             .into_iter()
-            .filter(|member| {
-                !indexed_into
-                    || !db
-                        .get_type_index()
-                        .get_type_cache(&crate::LuaTypeOwner::Member(member.get_id()))
-                        .is_some_and(|cache| cache.as_type().is_function())
-            })
-            .filter_map(
-                |member| match member_index.get_member_owner(&member.get_id()) {
-                    Some(LuaMemberOwner::Type(owner_id))
-                        if !member.is_assignment_define()
-                            || !given_by_receiver(
-                                &InFiled::new(member.get_file_id(), member.get_range()),
-                                owner_id,
-                            ) =>
-                    {
-                        Some(owner_id.clone())
-                    }
-                    _ => None,
-                },
-            )
-            .chain(dynamic_declarers)
-            .collect::<FxHashSet<_>>();
-        let mut candidates = Vec::new();
-        for declarer in declarers {
-            let mut supers = Vec::new();
-            declarer.collect_super_types(db, &mut supers);
-            let ancestors = supers
-                .into_iter()
-                .filter_map(|super_type| match super_type {
-                    LuaType::Ref(super_id) => Some(super_id),
-                    _ => None,
-                })
-                .collect::<FxHashSet<_>>();
-            if ancestors.contains(base_id) {
-                candidates.push((declarer, ancestors));
-            }
-        }
-        let mut children = candidates
-            .iter()
-            .filter(|(_, ancestors)| {
-                !candidates
+            .filter(|type_id| {
+                db.get_dynamic_field_index()
+                    .field_definitions(&crate::DynamicFieldOwner::Type(type_id.clone()), name)
                     .iter()
-                    .any(|(other, _)| ancestors.contains(other))
+                    .any(|site| !given_by_receiver(site, type_id))
             })
-            .map(|(declarer, _)| declarer.clone())
-            .collect::<Vec<_>>();
-        // A guard cannot name a declarer the use may reach, so no other
-        // child is worth suggesting.
-        if children.is_empty() || children.iter().any(|child| !is_nameable(db, child)) {
-            return None;
+            .collect(),
+        _ => Vec::new(),
+    };
+    let declarers = member_index
+        .get_current_members_for_key(member_key)
+        .into_iter()
+        .filter(|member| {
+            !indexed_into
+                || !db
+                    .get_type_index()
+                    .get_type_cache(&crate::LuaTypeOwner::Member(member.get_id()))
+                    .is_some_and(|cache| cache.as_type().is_function())
+        })
+        .filter_map(
+            |member| match member_index.get_member_owner(&member.get_id()) {
+                Some(LuaMemberOwner::Type(owner_id))
+                    if !member.is_assignment_define()
+                        || !given_by_receiver(
+                            &InFiled::new(member.get_file_id(), member.get_range()),
+                            owner_id,
+                        ) =>
+                {
+                    Some(owner_id.clone())
+                }
+                _ => None,
+            },
+        )
+        .chain(dynamic_declarers)
+        .collect::<FxHashSet<_>>();
+    let mut candidates = Vec::new();
+    for declarer in declarers {
+        let mut supers = Vec::new();
+        declarer.collect_super_types(db, &mut supers);
+        let ancestors = supers
+            .into_iter()
+            .filter_map(|super_type| match super_type {
+                LuaType::Ref(super_id) => Some(super_id),
+                _ => None,
+            })
+            .collect::<FxHashSet<_>>();
+        if ancestors.contains(base_id) {
+            candidates.push((declarer, ancestors));
         }
+    }
+    let mut children = candidates
+        .iter()
+        .filter(|(_, ancestors)| {
+            !candidates
+                .iter()
+                .any(|(other, _)| ancestors.contains(other))
+        })
+        .map(|(declarer, _)| declarer.clone())
+        .collect::<Vec<_>>();
+    let result = if children.is_empty() || children.iter().any(|child| !is_nameable(db, child)) {
+        None
+    } else {
         children.sort_by(|left, right| {
             left.get_name()
                 .cmp(right.get_name())
                 .then_with(|| left.stable_cmp(right))
         });
         Some(children.into())
-    })
-    .clone()
+    };
+
+    if !has_same_file_write {
+        memo.base.insert(base_key, (result.clone(), false));
+    } else if let Some(receiver) = receiver {
+        memo.by_receiver.insert(
+            (base_key.0, base_key.1, base_key.2, receiver.clone()),
+            result.clone(),
+        );
+    } else {
+        memo.base.insert(base_key, (result.clone(), true));
+    }
+    result
 }
 
 /// Whether the field written at `site`, an index key or the index expression
