@@ -2015,44 +2015,68 @@ pub(crate) fn normalize_call_operator_doc_function(func: &LuaFunctionType) -> Ar
     )
 }
 
+#[derive(PartialEq, Eq)]
+enum CalleeOrderText {
+    Empty,
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl CalleeOrderText {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Shared(s) => s.as_ref(),
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
+impl Ord for CalleeOrderText {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for CalleeOrderText {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Orders a union callee's arms by what they are: a signature by its file's
 /// canonical order key and position, a function type by its rendering.
-fn callee_arm_order_key<'a>(
-    db: &'a DbIndex,
+fn callee_arm_order_key(
+    db: &DbIndex,
     arm: &LuaType,
     need_sig_key: bool,
     need_doc_fn_key: bool,
-) -> (u8, std::borrow::Cow<'a, str>, u32) {
+) -> (u8, CalleeOrderText, u32) {
     match arm {
         LuaType::Signature(signature_id) => {
             if !need_sig_key {
-                return (0, std::borrow::Cow::Borrowed(""), 0);
+                return (0, CalleeOrderText::Empty, 0);
             }
             (
                 0,
-                std::borrow::Cow::Owned(
-                    db.get_vfs()
-                        .file_order_key(&signature_id.get_file_id())
-                        .to_string(),
-                ),
+                CalleeOrderText::Shared(db.get_vfs().file_order_key(&signature_id.get_file_id())),
                 u32::from(signature_id.get_position()),
             )
         }
         LuaType::DocFunction(_) => {
             if !need_doc_fn_key {
-                return (1, std::borrow::Cow::Borrowed(""), 0);
+                return (1, CalleeOrderText::Empty, 0);
             }
             (
                 1,
-                std::borrow::Cow::Owned(crate::humanize_type(
-                    db,
-                    arm,
-                    crate::RenderLevel::Detailed,
-                )),
+                CalleeOrderText::Owned(crate::humanize_type(db, arm, crate::RenderLevel::Detailed)),
                 0,
             )
         }
-        _ => (2, std::borrow::Cow::Borrowed(""), 0),
+        _ => (2, CalleeOrderText::Empty, 0),
     }
 }
 

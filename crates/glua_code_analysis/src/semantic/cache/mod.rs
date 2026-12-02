@@ -229,6 +229,14 @@ impl GenericCallBindings {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ActiveFlowWalk {
+    key: VarRefCacheKey,
+    realm: GmodRealm,
+    origin: FlowOrigin,
+    nodes: FxHashSet<FlowId>,
+}
+
+#[derive(Debug, Clone)]
 pub struct LuaInferCache {
     file_id: FileId,
     config: CacheOptions,
@@ -263,8 +271,7 @@ pub struct LuaInferCache {
     pub call_arg_types_cache: TrackedMap<(LuaSyntaxId, Option<usize>), Arc<[(LuaType, TextRange)]>>,
     pub generic_call_bindings: Untracked<FxHashMap<LuaSyntaxId, GenericCallBindings>>,
     pub flow_node_cache: FxHashMap<VarRefCacheKey, FlowEntries>,
-    pub(crate) condition_flow_cache:
-        TrackedMap<FlowConditionKey, Arc<crate::semantic::infer::narrow::ResultTypeOrContinue>>,
+    pub(crate) condition_flow_cache: TrackedMap<FlowConditionKey, Option<Arc<LuaType>>>,
     /// Var refs whose flow entries include some only this evaluation may use.
     flow_local_keys: Vec<VarRefCacheKey>,
     /// The realm flow queries inherit, and the frame depth its scope began at.
@@ -272,7 +279,8 @@ pub struct LuaInferCache {
     /// Flow nodes the normal-mode walks in progress are evaluating, so a
     /// nested query that reaches one answers `RecursiveInfer` instead of
     /// re-entering the walk through a loop back-edge.
-    pub(crate) normal_flow_in_progress: FxHashSet<(VarRefCacheKey, FlowCacheInnerKey)>,
+    pub(crate) normal_flow_in_progress: Vec<ActiveFlowWalk>,
+    normal_flow_set_pool: Vec<FxHashSet<FlowId>>,
     /// Scratch memo for one top-level closure-baseline query. Without it that
     /// walk re-derives each merge point once per path into it.
     ///
@@ -473,7 +481,8 @@ impl LuaInferCache {
             condition_flow_cache: Default::default(),
             flow_local_keys: Vec::new(),
             flow_query_realm: None,
-            normal_flow_in_progress: Default::default(),
+            normal_flow_in_progress: Vec::new(),
+            normal_flow_set_pool: Vec::new(),
             baseline_flow_memo: Default::default(),
             baseline_flow_depth: 0,
             baseline_root: None,
@@ -1107,7 +1116,12 @@ impl LuaInferCache {
         release_map(&mut self.local_function_call_sites_cache);
         release_map(&mut self.signature_is_generic_cache.0);
         release_map(&mut self.member_query_local_cache);
-        release_set(&mut self.normal_flow_in_progress);
+        if self.normal_flow_in_progress.capacity() > 0 {
+            self.normal_flow_in_progress = Vec::new();
+        }
+        if self.normal_flow_set_pool.capacity() > 0 {
+            self.normal_flow_set_pool = Vec::new();
+        }
         if self.member_query_in_progress.capacity() > 0 {
             self.member_query_in_progress = Vec::new();
         }
@@ -1273,6 +1287,51 @@ impl LuaInferCache {
     pub(crate) fn return_flow_walk_scratch(&mut self, mut scratch: Vec<FlowId>) {
         scratch.clear();
         self.flow_walk_scratch.push(scratch);
+    }
+
+    pub(crate) fn begin_normal_flow_walk(
+        &mut self,
+        key: VarRefCacheKey,
+        realm: GmodRealm,
+        origin: FlowOrigin,
+    ) {
+        let nodes = self.normal_flow_set_pool.pop().unwrap_or_default();
+        self.normal_flow_in_progress.push(ActiveFlowWalk {
+            key,
+            realm,
+            origin,
+            nodes,
+        });
+    }
+
+    pub(crate) fn mark_normal_flow_visited(&mut self, flow_id: FlowId) -> bool {
+        let len = self.normal_flow_in_progress.len();
+        debug_assert!(len > 0);
+        let (earlier, current) = self.normal_flow_in_progress.split_at_mut(len - 1);
+        let current = &mut current[0];
+        if current.nodes.contains(&flow_id) {
+            return false;
+        }
+        for walk in earlier.iter() {
+            if walk.realm == current.realm
+                && walk.origin == current.origin
+                && walk.key == current.key
+                && walk.nodes.contains(&flow_id)
+            {
+                return false;
+            }
+        }
+        current.nodes.insert(flow_id);
+        true
+    }
+
+    pub(crate) fn end_normal_flow_walk(&mut self) {
+        if let Some(mut walk) = self.normal_flow_in_progress.pop() {
+            walk.nodes.clear();
+            if walk.nodes.capacity() <= 256 && self.normal_flow_set_pool.len() < 8 {
+                self.normal_flow_set_pool.push(walk.nodes);
+            }
+        }
     }
 
     #[track_caller]

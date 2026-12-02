@@ -699,14 +699,13 @@ impl DbIndex {
             | K::TableClass(_) => self.types_index.fact_fingerprint(key),
             K::TypeSuperRealms(decl_id, file_id) => derivation::untracked(|| {
                 let mut hasher = derivation::FingerprintHasher::default();
-                let count = hasher.write_iter(
-                    self.types_index
-                        .super_edges_in_file(decl_id, *file_id)
-                        .map(|entry| {
+                let count =
+                    hasher.write_iter(self.types_index.super_edges_in_file(decl_id, *file_id).map(
+                        |entry| {
                             self.gmod_infer_index
                                 .get_realm_at_offset(file_id, entry.value.source_range.start())
-                        }),
-                );
+                        },
+                    ));
                 if count == 0 {
                     derivation::ABSENT
                 } else {

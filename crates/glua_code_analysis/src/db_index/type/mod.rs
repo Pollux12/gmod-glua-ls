@@ -3961,21 +3961,18 @@ impl LuaTypeIndex {
                     derivation::fingerprint_of(&decl.sorted_location_flags())
                 }),
             FactKey::TypeSupers(decl_id) => derivation::fingerprint_opt(self.supers.get(decl_id)),
-            FactKey::TypeSuperTypes(decl_id) => {
-                self.supers
-                    .get(decl_id)
-                    .map_or(derivation::ABSENT, |supers| {
-                        derivation::fingerprint_iter(distinct_super_types(supers))
-                    })
-            }
+            FactKey::TypeSuperTypes(decl_id) => self
+                .supers
+                .get(decl_id)
+                .map_or(derivation::ABSENT, |supers| {
+                    derivation::fingerprint_iter(distinct_super_types(supers))
+                }),
             FactKey::TypeSuperEdges(decl_id) => {
                 self.supers
                     .get(decl_id)
                     .map_or(derivation::ABSENT, |supers| {
                         derivation::fingerprint_iter(
-                            supers
-                                .iter()
-                                .map(|entry| (entry.file_id, &entry.value.typ)),
+                            supers.iter().map(|entry| (entry.file_id, &entry.value.typ)),
                         )
                     })
             }

@@ -148,6 +148,9 @@ pub fn get_type_at_flow_with_origin(
     let frame = crate::db_index::derivation::open_frame_absorbing(LuaInferCache::flow_context_key(
         &cache_key,
     ));
+    if policy.is_normal() {
+        cache.begin_normal_flow_walk(cache_key.clone(), query_realm, policy.origin);
+    }
     let result = get_type_at_flow_walk(
         db,
         tree,
@@ -161,10 +164,8 @@ pub fn get_type_at_flow_with_origin(
         policy.clone(),
         true,
     );
-    for visited in &visited_flow_ids {
-        cache
-            .normal_flow_in_progress
-            .remove(&(cache_key.clone(), (*visited, query_realm, policy.origin)));
+    if policy.is_normal() {
+        cache.end_normal_flow_walk();
     }
     let provenance = cache.close_frame(frame);
     // RecursiveInfer errors are transient (cycle detection) and must NOT be
@@ -479,10 +480,7 @@ fn get_type_at_flow_walk(
             }
         }
         if policy.is_normal() {
-            if !cache.normal_flow_in_progress.insert((
-                cache_key.clone(),
-                (antecedent_flow_id, query_realm, policy.origin),
-            )) {
+            if !cache.mark_normal_flow_visited(antecedent_flow_id) {
                 crate::db_index::derivation::taint();
                 return Err(InferFailReason::RecursiveInfer);
             }
@@ -1612,20 +1610,15 @@ fn merge_flow_branch_types(
         return LuaType::Never;
     }
 
-    if !var_ref_has_explicit_any(db, var_ref_id)
+    if branch_types.len() > 1
+        && branch_types.iter().any(is_bare_any_branch)
+        && !var_ref_has_explicit_any(db, var_ref_id)
         && branch_types.iter().any(is_table_shape_type)
         && branch_types
             .iter()
             .all(is_inferred_any_or_table_shape_branch)
     {
-        let concrete_types = branch_types
-            .iter()
-            .filter(|typ| !is_bare_any_branch(typ))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !concrete_types.is_empty() {
-            branch_types = concrete_types;
-        }
+        branch_types.retain(|typ| !is_bare_any_branch(typ));
     }
 
     TypeOps::union_all(db, branch_types)
@@ -3112,6 +3105,9 @@ fn numeric_table_index_query(
     var_ref_id: &VarRefId,
     cache_key: &VarRefCacheKey,
 ) -> Option<NumericTableIndexQuery> {
+    if !matches!(var_ref_id, VarRefId::IndexRef(..)) && var_ref_id.get_decl_id_ref().is_none() {
+        return None;
+    }
     // Reuse the query shape across walks in the same realm.
     let memo_key = (cache_key.clone(), cache.query_realm());
     if let Some(cached) = cache.tracked_get(

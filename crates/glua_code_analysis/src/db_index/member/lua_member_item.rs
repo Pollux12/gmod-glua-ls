@@ -1216,7 +1216,10 @@ fn resolve_member_type_at_site(
         if let Some(visible_member_id) =
             visible_single_member_id_at_site(db, *member_id, site, site.realm(db))
         {
-            return match db.get_type_index().get_type_cache(&visible_member_id.into()) {
+            return match db
+                .get_type_index()
+                .get_type_cache(&visible_member_id.into())
+            {
                 Some(cache) => Ok(cache.as_type().clone()),
                 None => Err(InferFailReason::UnResolveMemberType(visible_member_id)),
             };
@@ -1269,7 +1272,10 @@ fn has_resolved_member_type_at_site(
         if let Some(visible_member_id) =
             visible_single_member_id_at_site(db, *member_id, site, site.realm(db))
         {
-            return match db.get_type_index().get_type_cache(&visible_member_id.into()) {
+            return match db
+                .get_type_index()
+                .get_type_cache(&visible_member_id.into())
+            {
                 Some(_) => Ok(()),
                 None => Err(InferFailReason::UnResolveMemberType(visible_member_id)),
             };

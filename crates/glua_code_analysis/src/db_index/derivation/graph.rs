@@ -5092,7 +5092,9 @@ impl KeyTable {
                 let start = self.offsets[page];
                 let end = self.offsets[page + 1];
                 // SAFETY: Every slot in `0..offsets[num_pages]` was initialized during scatter.
-                unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start) }
+                unsafe {
+                    std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start)
+                }
             }
         }
         let num_pages = self.keys.pages().len();
@@ -5113,7 +5115,8 @@ impl KeyTable {
                 offsets.push(total);
                 let mut write_pos = counts;
                 write_pos.copy_from_slice(&offsets[..num_pages]);
-                let mut data = Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
+                let mut data =
+                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
                 #[allow(clippy::uninit_vec)]
                 // SAFETY: Every slot in `0..total` is written once in the scatter loop below.
                 unsafe {

@@ -201,6 +201,31 @@ pub fn get_type_at_condition_flow(
     use crate::db_index::derivation;
     use crate::semantic::cache::{FlowConditionKey, VarRefCacheKey};
 
+    match &condition {
+        LuaExpr::LiteralExpr(literal) => {
+            let never = match literal.get_literal() {
+                Some(glua_parser::LuaLiteralToken::Nil(_)) => condition_flow.is_true(),
+                Some(glua_parser::LuaLiteralToken::Bool(token)) => {
+                    !token.is_true() && condition_flow.is_true()
+                }
+                Some(
+                    glua_parser::LuaLiteralToken::String(_)
+                    | glua_parser::LuaLiteralToken::Number(_),
+                ) => condition_flow.is_false(),
+                _ => false,
+            };
+            return Ok(if never {
+                ResultTypeOrContinue::Result(crate::LuaType::Never)
+            } else {
+                ResultTypeOrContinue::Continue
+            });
+        }
+        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => {
+            return Ok(ResultTypeOrContinue::Continue);
+        }
+        _ => {}
+    }
+
     let var_key = VarRefCacheKey::from(var_ref_id);
     let (origin, baseline) = policy.memo_policy();
     let config = cache.get_config();
@@ -222,7 +247,10 @@ pub fn get_type_at_condition_flow(
     };
     cache.watch_reuse();
     if let Some(cached) = cache.tracked_get(|cache| &mut cache.condition_flow_cache, &key) {
-        let result = cached.as_ref().clone();
+        let result = match cached {
+            Some(ty) => ResultTypeOrContinue::Result(ty.as_ref().clone()),
+            None => ResultTypeOrContinue::Continue,
+        };
         cache.check_reuse(&key, &result, |fresh| {
             get_type_at_condition_flow_uncached(
                 db,
@@ -256,9 +284,13 @@ pub fn get_type_at_condition_flow(
     );
     let provenance = cache.close_frame(frame);
     if let (Ok(result), Some(provenance)) = (&result, provenance) {
+        let cached_val = match result {
+            ResultTypeOrContinue::Result(ty) => Some(Arc::new(ty.clone())),
+            ResultTypeOrContinue::Continue => None,
+        };
         cache
             .condition_flow_cache
-            .insert(key, Arc::new(result.clone()), Some(provenance));
+            .insert(key, cached_val, Some(provenance));
     }
     result
 }
