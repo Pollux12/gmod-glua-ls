@@ -10,13 +10,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     CacheEntry, FlowEntries, LuaFunctionType, LuaInferCache, LuaSyntaxId, LuaType, MemberQueryMemo,
-    Provenance, VarRefCacheKey,
+    Provenance, SmallBucket, VarRefCacheKey,
 };
 use std::sync::Arc;
 
 type CallKey = (LuaSyntaxId, Option<usize>);
 type CallBucket = Vec<(LuaType, CacheEntry<Arc<LuaFunctionType>>, Provenance)>;
-type MemberQueryBucket = Vec<MemberQueryMemo>;
+type MemberQueryBucket = SmallBucket<MemberQueryMemo>;
 type KeyedFlowKey = (VarRefCacheKey, LuaType);
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);

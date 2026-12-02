@@ -4425,7 +4425,54 @@ fn get_expr_member_key(
             keys.dedup();
             return Some(keys);
         }
-        LuaType::MultiLineUnion(_) | LuaType::Union(_) => {
+        LuaType::Union(ref union_typ) => {
+            let mut single_key: Option<LuaMemberKey> = None;
+            let mut needs_walk = false;
+            for t in union_typ.types() {
+                match t {
+                    LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
+                        let key = LuaMemberKey::Name(name.clone());
+                        if let Some(ref existing) = single_key {
+                            if existing != &key {
+                                needs_walk = true;
+                                break;
+                            }
+                        } else {
+                            single_key = Some(key);
+                        }
+                    }
+                    LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
+                        let key = LuaMemberKey::Integer(*i);
+                        if let Some(ref existing) = single_key {
+                            if existing != &key {
+                                needs_walk = true;
+                                break;
+                            }
+                        } else {
+                            single_key = Some(key);
+                        }
+                    }
+                    LuaType::Call(_)
+                    | LuaType::MultiLineUnion(_)
+                    | LuaType::Union(_)
+                    | LuaType::TableConst(_)
+                    | LuaType::Tuple(_)
+                    | LuaType::Ref(_) => {
+                        needs_walk = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !needs_walk {
+                return Some(match single_key {
+                    Some(key) => vec![key],
+                    None => Vec::new(),
+                });
+            }
+            stack.push(expr_type);
+        }
+        LuaType::MultiLineUnion(_) => {
             stack.push(expr_type);
         }
         LuaType::Ref(id) => {
