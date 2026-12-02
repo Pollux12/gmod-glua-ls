@@ -93,10 +93,10 @@ pub fn is_pure_wildcard_registry(db: &DbIndex, owner: &DynamicFieldOwner) -> boo
 
 /// Sorted, deduplicated definition sites for one `(owner, field_name)` slot.
 /// Most slots hold one site, which lives inline with no heap allocation.
-#[derive(Clone, Default, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct DefSites(DefSitesInner);
 
-#[derive(Clone, Default, Eq, Hash)]
+#[derive(Clone, Default, Eq)]
 enum DefSitesInner {
     #[default]
     Empty,
@@ -115,9 +115,14 @@ impl PartialEq for DefSitesInner {
     }
 }
 
-impl PartialEq for DefSites {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+impl std::hash::Hash for DefSitesInner {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Empty => {}
+            Self::One(site) => site.hash(state),
+            Self::Many(sites) => sites.hash(state),
+        }
     }
 }
 
