@@ -2377,11 +2377,11 @@ impl Engine {
             recordings.push(recording);
             outcomes.push((file_id, groups, touched, reruns));
         }
-        // The forks install into the index while the reader graph interns the
-        // keys the tasks read first: neither reads what the other writes.
+        // The forks install into the index while the reader graph interns and
+        // canonicalises the tasks' recordings: neither reads what the other writes.
         frozen.release_reader_graph();
         let mut table = db.reader_graph_mut().lend_keys();
-        let (installed, new_slots) = rayon::join(
+        let (installed, filed) = rayon::join(
             || {
                 let installed =
                     crate::profile::phase("install: tasks", || db.install_tasks(&frozen, forks));
@@ -2390,14 +2390,25 @@ impl Engine {
                 installed
             },
             || {
-                crate::profile::phase("records: intern", || {
+                let new_slots = crate::profile::phase("records: intern", || {
                     recordings
                         .iter_mut()
                         .map(|recording| recording.intern(&mut table))
                         .collect::<Vec<_>>()
+                });
+                crate::profile::phase("records: canonicalise", || {
+                    recordings
+                        .into_par_iter()
+                        .zip(new_slots)
+                        .zip(outcomes.par_iter_mut())
+                        .map(|((recording, new_slots), (_, groups, ..))| {
+                            file_task(&table, recording, &new_slots, groups)
+                        })
+                        .collect::<Vec<_>>()
                 })
             },
         );
+        let any_conflict = installed.iter().any(|conflicts| !conflicts.is_empty());
         let mut tasks = Vec::with_capacity(outcomes.len());
         for ((file_id, groups, task_touched, reruns), conflicts) in
             outcomes.into_iter().zip(installed)
@@ -2408,22 +2419,18 @@ impl Engine {
             for field in &conflicts {
                 *self.stats.task_conflicts.entry(field).or_default() += 1;
             }
-            touched.extend(task_touched.iter().cloned());
-            tasks.push((file_id, groups, task_touched, reruns, !conflicts.is_empty()));
+            let kept_touched = if any_conflict {
+                touched.extend(task_touched.iter().cloned());
+                task_touched
+            } else {
+                touched.extend(task_touched);
+                FxHashSet::default()
+            };
+            tasks.push((file_id, groups, kept_touched, reruns, !conflicts.is_empty()));
         }
         drop(installing);
         let filing = crate::profile::PhaseGuard::new("superstep: file records");
-        let canonicalising = crate::profile::PhaseGuard::new("records: canonicalise");
-        let filed = recordings
-            .into_par_iter()
-            .zip(new_slots)
-            .zip(tasks.par_iter_mut())
-            .map(|((recording, new_slots), (_, groups, ..))| {
-                file_task(&table, recording, &new_slots, groups)
-            })
-            .collect::<Vec<_>>();
         db.reader_graph_mut().restore_keys(table);
-        drop(canonicalising);
         let merging = crate::profile::PhaseGuard::new("records: merge filed");
         let mut released = Vec::new();
         let mut on_root = Vec::new();
@@ -2450,11 +2457,17 @@ impl Engine {
         // replaced: a fact one stops producing still came from it.
         let produced_before = {
             let graph = db.reader_graph();
+            let pairs = ran
+                .par_iter()
+                .flat_map_iter(|&member| {
+                    graph
+                        .output_slots_of(member)
+                        .map(move |slot| (slot, member))
+                })
+                .collect::<Vec<_>>();
             let mut produced = FxHashMap::<derivation::KeyIdx, Vec<DerivationId>>::default();
-            for member in &ran {
-                for slot in graph.output_slots_of(*member) {
-                    produced.entry(slot).or_default().push(*member);
-                }
+            for (slot, member) in pairs {
+                produced.entry(slot).or_default().push(member);
             }
             produced
         };

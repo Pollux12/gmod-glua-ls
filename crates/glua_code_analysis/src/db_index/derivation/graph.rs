@@ -3316,7 +3316,7 @@ impl ReaderGraph {
             self.derivations[deriv as usize].record.as_ref(),
             Some(&self.table),
         );
-        let (dropped, ops) = self.finish_kept(diffed, released, None);
+        let (dropped, ops) = self.finish_kept(diffed, released, None, true);
         for (slot, op) in ops {
             op.apply(&mut self.table.keys[slot as usize].readers);
         }
@@ -3371,7 +3371,7 @@ impl ReaderGraph {
             crate::profile::phase("records: kept finish", || {
                 for diffed in diffed {
                     ops.push(
-                        self.finish_kept(diffed, released, Some(&mut unsorted_files))
+                        self.finish_kept(diffed, released, Some(&mut unsorted_files), false)
                             .1,
                     );
                 }
@@ -3385,7 +3385,7 @@ impl ReaderGraph {
                 let prepared = self.prepare_kept(record, deriv, now);
                 let diffed = prepared.diff(self.derivations[deriv as usize].record.as_ref(), None);
                 ops.push(
-                    self.finish_kept(diffed, released, Some(&mut unsorted_files))
+                    self.finish_kept(diffed, released, Some(&mut unsorted_files), false)
                         .1,
                 );
             }
@@ -3432,6 +3432,7 @@ impl ReaderGraph {
         diffed: DiffedRecord,
         released: &mut Vec<KeyIdx>,
         unsorted_files: Option<&mut FxHashSet<FileId>>,
+        collect_dropped: bool,
     ) -> (Vec<HashedKey>, Vec<(KeyIdx, ReaderOp)>) {
         let DiffedRecord {
             id,
@@ -3446,15 +3447,23 @@ impl ReaderGraph {
         for key in added {
             self.produce(key, deriv, id.file_id);
         }
-        let dropped = dropped
-            .into_iter()
-            .map(|key| {
-                let fact = HashedKey::new(self.key(key).clone());
+        let dropped = if collect_dropped {
+            dropped
+                .into_iter()
+                .map(|key| {
+                    let fact = HashedKey::new(self.key(key).clone());
+                    self.unproduce(key, deriv, id.file_id);
+                    released.push(key);
+                    fact
+                })
+                .collect()
+        } else {
+            for key in dropped {
                 self.unproduce(key, deriv, id.file_id);
                 released.push(key);
-                fact
-            })
-            .collect();
+            }
+            Vec::new()
+        };
         // Only now: a key this evaluation stopped reading may be one it
         // started producing.
         released.extend(unread);
