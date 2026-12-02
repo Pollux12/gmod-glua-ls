@@ -2895,6 +2895,47 @@ impl ReaderGraph {
         self.table.mark_slots_written(&mut slots, now);
     }
 
+    pub(crate) fn mark_written_slots(&mut self, written_slots: &mut Vec<KeyIdx>) {
+        use rayon::prelude::*;
+        if written_slots.is_empty() {
+            return;
+        }
+        let now = super::new_stamp();
+        if written_slots.len() > 256 {
+            written_slots.par_sort_unstable();
+        } else {
+            written_slots.sort_unstable();
+        }
+        written_slots.dedup();
+        let table = &self.table;
+        let mut slots = if written_slots.len() >= 256 {
+            written_slots
+                .par_iter()
+                .copied()
+                .filter(|&slot| table.live_key(slot).is_some())
+                .flat_map_iter(|slot| {
+                    std::iter::once(slot).chain(table.derived_slots(slot).iter().copied())
+                })
+                .inspect(|&slot| self.forget_slot_fingerprint(slot))
+                .collect::<Vec<_>>()
+        } else {
+            let mut out = Vec::with_capacity(written_slots.len());
+            for &slot in written_slots.iter() {
+                if table.live_key(slot).is_none() {
+                    continue;
+                }
+                self.forget_slot_fingerprint(slot);
+                out.push(slot);
+                for &derived in table.derived_slots(slot) {
+                    self.forget_slot_fingerprint(derived);
+                    out.push(derived);
+                }
+            }
+            out
+        };
+        self.table.mark_slots_written(&mut slots, now);
+    }
+
     /// Holds `keys` written until [`Self::release_held`]; see
     /// [`KeyTable::hold_window`].
     pub fn hold_windows<'a>(&mut self, keys: impl IntoIterator<Item = &'a HashedKey>) {
@@ -4580,6 +4621,10 @@ impl ReaderGraph {
         &self.table
     }
 
+    pub(crate) fn live_key(&self, slot: KeyIdx) -> Option<&FactKey> {
+        self.table.live_key(slot)
+    }
+
     pub(super) fn key(&self, slot: KeyIdx) -> &FactKey {
         self.table.key(slot)
     }
@@ -4975,81 +5020,127 @@ impl KeyTable {
             return;
         }
         let num_pages = self.keys.pages().len();
-        let pages_per_bucket = num_pages.div_ceil(rayon::current_num_threads() * 4).max(1);
-        let bucket_stride = pages_per_bucket * PAGE;
-        let buckets = num_pages.div_ceil(pages_per_bucket);
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
         let runs = ops
             .par_chunks(records_per_run)
             .map(|records| {
-                let mut counts = vec![0usize; buckets];
+                let mut counts = vec![0usize; num_pages];
                 for &(slot, _) in records.iter().flatten() {
-                    counts[slot as usize / bucket_stride] += 1;
+                    counts[slot as usize / PAGE] += 1;
                 }
-                let mut by_bucket = counts
+                let mut by_page = counts
                     .into_iter()
                     .map(Vec::with_capacity)
                     .collect::<Vec<_>>();
                 for &(slot, op) in records.iter().flatten() {
-                    by_bucket[slot as usize / bucket_stride].push((slot, op));
+                    by_page[slot as usize / PAGE].push((slot, op));
                 }
-                by_bucket
+                by_page
             })
             .collect::<Vec<_>>();
         let reached = self
             .keys
             .pages_mut()
-            .chunks_mut(pages_per_bucket)
+            .iter_mut()
             .enumerate()
-            .filter(|(index, _)| runs.iter().any(|run| !run[*index].is_empty()))
+            .filter(|(page, _)| runs.iter().any(|run| !run[*page].is_empty()))
             .collect::<Vec<_>>();
-        reached.into_par_iter().for_each(|(index, pages)| {
-            let cap: usize = runs.iter().map(|run| run[index].len()).sum();
-            let mut ops = Vec::with_capacity(cap);
+        reached.into_par_iter().for_each(|(page, page_slots)| {
+            let cap: usize = runs.iter().map(|run| run[page].len()).sum();
+            let page_at = page * PAGE;
+            if cap <= 512 {
+                let mut page_ops = Vec::with_capacity(cap);
+                for run in &runs {
+                    page_ops.extend_from_slice(&run[page]);
+                }
+                page_ops.sort_by_key(|(slot, _)| *slot);
+                apply_page_ops(&page_ops, page_at, page_slots);
+                return;
+            }
+            let mut c0 = [0usize; 256];
+            let mut c1 = [0usize; 256];
             for run in &runs {
-                ops.extend_from_slice(&run[index]);
+                for &(slot, _) in &run[page] {
+                    let off = slot as usize - page_at;
+                    c0[off & 0xFF] += 1;
+                    c1[(off >> 8) & 0xFF] += 1;
+                }
             }
-            if cap > READER_CHUNK {
-                ops.par_sort_by_key(|(slot, _)| *slot);
-            } else {
-                ops.sort_by_key(|(slot, _)| *slot);
+            let mut p0 = [0usize; 256];
+            let mut p1 = [0usize; 256];
+            let mut s0 = 0usize;
+            let mut s1 = 0usize;
+            let mut single_hi = false;
+            for i in 0..256 {
+                p0[i] = s0;
+                s0 += c0[i];
+                p1[i] = s1;
+                s1 += c1[i];
+                if c1[i] == cap {
+                    single_hi = true;
+                }
             }
-            apply_bucket_ops(&ops, index * bucket_stride, pages);
+            let mut buf_a: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>> = Vec::with_capacity(cap);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                buf_a.set_len(cap);
+            }
+            for run in &runs {
+                for &(slot, op) in &run[page] {
+                    let b = (slot as usize - page_at) & 0xFF;
+                    let dst = p0[b];
+                    p0[b] = dst + 1;
+                    buf_a[dst].write((slot, op));
+                }
+            }
+            if single_hi {
+                let page_ops: &[(KeyIdx, ReaderOp)] =
+                    unsafe { std::slice::from_raw_parts(buf_a.as_ptr().cast(), cap) };
+                apply_page_ops(page_ops, page_at, page_slots);
+                return;
+            }
+            let mut buf_b: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>> = Vec::with_capacity(cap);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                buf_b.set_len(cap);
+            }
+            for item in &buf_a {
+                let (slot, op) = unsafe { item.assume_init() };
+                let b = ((slot as usize - page_at) >> 8) & 0xFF;
+                let dst = p1[b];
+                p1[b] = dst + 1;
+                buf_b[dst].write((slot, op));
+            }
+            let page_ops: &[(KeyIdx, ReaderOp)] =
+                unsafe { std::slice::from_raw_parts(buf_b.as_ptr().cast(), cap) };
+            apply_page_ops(page_ops, page_at, page_slots);
         });
     }
 }
 
-/// Splits a hot page across workers while keeping all operations for each
-/// slot on one worker, in record order.
-fn apply_bucket_ops(ops: &[(KeyIdx, ReaderOp)], first: usize, pages: &mut [Vec<KeySlot>]) {
+fn apply_page_ops(page_ops: &[(KeyIdx, ReaderOp)], page_at: usize, page_slots: &mut [KeySlot]) {
     use rayon::prelude::*;
-    for (page, page_slots) in pages.iter_mut().enumerate() {
-        let page_at = first + page * PAGE;
-        let start = ops.partition_point(|(slot, _)| (*slot as usize) < page_at);
-        let end = ops.partition_point(|(slot, _)| (*slot as usize) < page_at + PAGE);
-        let page_ops = &ops[start..end];
-        if page_ops.is_empty() {
-            continue;
-        }
-        let lo = page_ops[0].0 as usize - page_at;
-        let hi = page_ops[page_ops.len() - 1].0 as usize - page_at + 1;
-        let slots = &mut page_slots[lo..hi];
-        if page_ops.len() <= READER_CHUNK {
-            apply_slot_ops(page_ops, page_at + lo, slots);
-            continue;
-        }
-        let chunks = page_ops.len().div_ceil(READER_CHUNK);
-        let stride = slots.len().div_ceil(chunks).max(1);
-        slots
-            .par_chunks_mut(stride)
-            .enumerate()
-            .for_each(|(chunk, slots)| {
-                let at = page_at + lo + chunk * stride;
-                let start = page_ops.partition_point(|(slot, _)| (*slot as usize) < at);
-                let end = page_ops.partition_point(|(slot, _)| (*slot as usize) < at + slots.len());
-                apply_slot_ops(&page_ops[start..end], at, slots);
-            });
+    if page_ops.is_empty() {
+        return;
     }
+    let lo = page_ops[0].0 as usize - page_at;
+    let hi = page_ops[page_ops.len() - 1].0 as usize - page_at + 1;
+    let slots = &mut page_slots[lo..hi];
+    if page_ops.len() <= READER_CHUNK {
+        apply_slot_ops(page_ops, page_at + lo, slots);
+        return;
+    }
+    let chunks = page_ops.len().div_ceil(READER_CHUNK);
+    let stride = slots.len().div_ceil(chunks).max(1);
+    slots
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(chunk, slots)| {
+            let at = page_at + lo + chunk * stride;
+            let start = page_ops.partition_point(|(slot, _)| (*slot as usize) < at);
+            let end = page_ops.partition_point(|(slot, _)| (*slot as usize) < at + slots.len());
+            apply_slot_ops(&page_ops[start..end], at, slots);
+        });
 }
 
 fn apply_slot_ops(ops: &[(KeyIdx, ReaderOp)], at: usize, slots: &mut [KeySlot]) {
@@ -5073,11 +5164,8 @@ pub struct KeptRecord {
 }
 
 impl KeyTable {
-    /// The query outputs `evaluation`, canonicalised into this table, read.
-    pub fn read_queries(&self, evaluation: &super::Evaluation) -> Vec<HashedKey> {
-        evaluation
-            .read
-            .iter()
+    pub fn read_queries_of(&self, read: &[KeyIdx]) -> Vec<HashedKey> {
+        read.iter()
             .filter(|slot| self.is_query(**slot))
             .map(|slot| HashedKey::new(self.key(*slot).clone()))
             .collect()
@@ -5096,12 +5184,9 @@ impl KeyTable {
         }
     }
 
-    /// The record of a task's `evaluation`, whose reads were canonicalised
-    /// into this table, each with the fingerprint in `seen` at its position,
-    /// and the keys the evaluation wrote.
-    pub fn keep_record(
+    pub(crate) fn keep_ended_record(
         &self,
-        evaluation: super::Evaluation,
+        evaluation: super::EndedEvaluation,
         seen: Vec<Fingerprint>,
     ) -> (KeptRecord, Vec<HashedKey>) {
         let (id, raw_reads, written) = evaluation.into_recorded_raw();
@@ -5118,8 +5203,10 @@ impl KeyTable {
                 dropped_reads.push(slot);
             }
         }
-        reads.sort_unstable_by_key(|(slot, _)| *slot);
-        reads.dedup_by_key(|(slot, _)| *slot);
+        if reads.len() > 1 {
+            reads.sort_unstable_by_key(|(slot, _)| *slot);
+            reads.dedup_by_key(|(slot, _)| *slot);
+        }
         if dropped_reads.len() > 1 {
             dropped_reads.sort_unstable();
             dropped_reads.dedup();
@@ -5132,8 +5219,10 @@ impl KeyTable {
                 None => new_outputs.push(key.clone()),
             }
         }
-        outputs.sort_unstable();
-        outputs.dedup();
+        if outputs.len() > 1 {
+            outputs.sort_unstable();
+            outputs.dedup();
+        }
         let record = KeptRecord {
             id,
             reads,

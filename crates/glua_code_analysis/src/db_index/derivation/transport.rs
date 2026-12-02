@@ -9,7 +9,7 @@ use super::{Evaluation, HashedKey, KeyIdx, KeyTable, ReaderGraph, frames};
 
 mod worker;
 pub(crate) use worker::{
-    ReadState, RecordingSnapshot, TaskRecorder, TaskRecording, compute_recorded,
+    ReadStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, compute_recorded,
     note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
@@ -375,6 +375,7 @@ impl WorkerKeys {
     }
 
     /// Every key written here.
+    #[cfg(test)]
     pub(crate) fn written_keys<'a>(
         &'a self,
         snapshot: &'a ReaderGraph,
@@ -388,6 +389,23 @@ impl WorkerKeys {
             .filter(|local| self.entries[*local as usize].written != 0)
             .map(|local| self.hashed_key(local, snapshot))
             .chain(self.unread_writes.iter().cloned())
+    }
+
+    pub(crate) fn written_slots(&self, slots: &[KeyIdx], table: &KeyTable) -> Vec<KeyIdx> {
+        let mut out = Vec::new();
+        if self.last_written != 0 {
+            for (local, entry) in self.entries.iter().enumerate() {
+                if entry.written != 0 {
+                    out.push(slots[local]);
+                }
+            }
+        }
+        for key in &self.unread_writes {
+            if let Some(slot) = table.find(key) {
+                out.push(slot);
+            }
+        }
+        out
     }
 
     pub(crate) fn key<'a>(&'a self, local: u32, snapshot: &'a ReaderGraph) -> &'a super::FactKey {
@@ -559,6 +577,30 @@ impl WorkerKeys {
 
 /// Rewrites the entries `evaluation` recorded as the slots they canonicalise
 /// to.
+fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
+    debug_assert!(
+        ended
+            .rare
+            .as_ref()
+            .is_none_or(|rare| rare.reads.is_empty() && rare.viewed.is_empty()),
+        "worker reads bypassed its registry"
+    );
+    for slot in &mut ended.read {
+        *slot = slots[*slot as usize];
+    }
+    if Arc::strong_count(&ended.log_handle) > 1 {
+        let (start, end) = ended.log_handle.window_bounds(ended.log.len());
+        for slot in &mut ended.log[start..end] {
+            *slot = slots[*slot as usize];
+        }
+        ended
+            .log_handle
+            .freeze_owned(std::mem::take(&mut ended.log));
+    } else {
+        ended.log = Vec::new();
+    }
+}
+
 fn remap(evaluation: &mut Evaluation, slots: &[KeyIdx]) {
     assert!(
         evaluation.frames.is_empty(),

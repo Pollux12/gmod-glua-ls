@@ -2335,10 +2335,6 @@ impl Engine {
             recordings.push(recording);
             outcomes.push((file_id, groups, touched, reruns));
         }
-        let written = recordings
-            .iter_mut()
-            .flat_map(|recording| recording.take_written())
-            .collect::<Vec<_>>();
         // The forks install into the index while the reader graph interns the
         // keys the tasks read first: neither reads what the other writes.
         frozen.release_reader_graph();
@@ -2391,12 +2387,15 @@ impl Engine {
         let mut on_root = Vec::new();
         let mut unowned = Vec::new();
         let mut records = Vec::with_capacity(filed.iter().map(|task| task.records.len()).sum());
+        let mut written_slots =
+            Vec::with_capacity(filed.iter().map(|task| task.written_slots.len()).sum());
         touched.reserve(filed.iter().map(|task| task.touched.len()).sum());
         for task in filed {
             touched.extend(task.touched);
             on_root.extend(task.on_root);
             unowned.extend(task.unowned);
             records.extend(task.records);
+            written_slots.extend(task.written_slots);
         }
         let ran = tasks
             .iter()
@@ -2453,13 +2452,13 @@ impl Engine {
             db.reader_graph_mut().restore_keys(table);
         });
         crate::profile::phase("records: mark written", || {
-            db.reader_graph_mut().mark_written(&written)
+            db.reader_graph_mut().mark_written_slots(&mut written_slots)
         });
         drop(filing);
         let checking = crate::profile::PhaseGuard::new("superstep: readers of");
         derivation::dedup_keys(&mut touched);
         crate::profile::phase("readers: forget installed", || {
-            self.forget_installed(db, &touched, &written)
+            self.forget_installed_slots(db, &touched, &written_slots)
         });
         db.reader_graph().uncheck_derived(&touched);
         self.queued_while_installing = Some(Vec::new());
@@ -2694,8 +2693,35 @@ impl Engine {
             .for_each(|key| graph.forget_fingerprint(key));
         derivation::advance_write_generation();
         let before_edits = self.before_edits_mut();
-        for key in touched.iter().chain(written) {
-            forget_before_edits(before_edits, graph, key);
+        if !before_edits.is_empty() {
+            for key in touched.iter().chain(written) {
+                forget_before_edits(before_edits, graph, key);
+            }
+        }
+    }
+
+    fn forget_installed_slots(
+        &mut self,
+        db: &DbIndex,
+        touched: &[HashedKey],
+        written_slots: &[derivation::KeyIdx],
+    ) {
+        let graph = db.reader_graph();
+        touched
+            .par_iter()
+            .for_each(|key| graph.forget_fingerprint(key));
+        derivation::advance_write_generation();
+        let before_edits = self.before_edits_mut();
+        if !before_edits.is_empty() {
+            for key in touched {
+                forget_before_edits(before_edits, graph, key);
+            }
+            for &slot in written_slots {
+                if let Some(key) = graph.live_key(slot) {
+                    let hashed = HashedKey::new(key.clone());
+                    forget_before_edits(before_edits, graph, &hashed);
+                }
+            }
         }
     }
 
@@ -3107,9 +3133,9 @@ impl Engine {
         // `parked_roots` finds no qualifying loop at all, the full workspace
         // search from `self.settled_on` cannot find one containing a parked
         // member either.
-        let has_candidate = {
+        let precheck_loops = {
             let _pre = crate::profile::PhaseGuard::new("release: loops precheck");
-            !db.reader_graph()
+            db.reader_graph()
                 .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
                     lp.iter().any(|member| {
                         !self.cleared.contains(member)
@@ -3117,9 +3143,35 @@ impl Engine {
                             && !pending.contains(member)
                     }) && self.loop_moved_from_outside(db, lp, &parked)
                 })
+                .into_iter()
+                .filter(|lp| lp.iter().any(|member| parked.contains(member)))
+                .collect::<Vec<_>>()
+        };
+        if precheck_loops.is_empty() {
+            return false;
+        }
+        let survives_filter = {
+            let _filter = crate::profile::PhaseGuard::new("release: loops filter");
+            let graph = db.reader_graph();
+            let members = graph
+                .co_producers_of(precheck_loops.iter().flatten().copied())
+                .into_iter()
+                .collect::<FxHashSet<_>>();
+            let sources = self.stale_sources.iter().flat_map(|file_id| {
+                graph
+                    .derivations_of_file(*file_id)
+                    .filter(|id| id.kind == DerivationKind::Source)
+            });
+            let upstream = released
+                .iter()
+                .copied()
+                .filter(|reader| !members.contains(reader))
+                .chain(sources);
+            !graph
+                .filter_loops_not_downstream_of_derivs(upstream, precheck_loops, |_| true)
                 .is_empty()
         };
-        if !has_candidate {
+        if !survives_filter {
             return false;
         }
         // Statements that settled on a moved fact root loops too, so a loop
@@ -4958,6 +5010,7 @@ struct FiledTask {
     /// installed with the task, they belong to no record.
     unowned: Vec<HashedKey>,
     touched: Vec<HashedKey>,
+    written_slots: Vec<derivation::KeyIdx>,
 }
 
 /// Canonicalises a task's `recording` into `table`, its new keys interned at
@@ -4968,17 +5021,52 @@ fn file_task(
     new_slots: &[derivation::KeyIdx],
     groups: &mut [GroupRun],
 ) -> FiledTask {
-    let evaluations = recording
-        .canonicalise_interned(new_slots, table)
+    let (mut evaluations, written_slots) = recording
+        .canonicalise_ended(new_slots, table)
         .expect("no slot is released while tasks run");
-    let mut evaluations = evaluations.into_iter().map(Some).collect::<Vec<_>>();
+    let total_records: usize = groups.iter().map(|group| group.records.len()).sum();
     let mut filed = FiledTask {
-        records: Vec::new(),
+        records: Vec::with_capacity(total_records),
         on_root: Vec::new(),
         unowned: Vec::new(),
         touched: Vec::new(),
+        written_slots,
     };
-    let mut kept = Vec::new();
+    if total_records < 128 {
+        for group in groups {
+            if group.records.iter().any(|(at, _)| {
+                evaluations[*at]
+                    .as_ref()
+                    .is_some_and(|(_, canonical)| *canonical)
+            }) {
+                let discarded = group
+                    .records
+                    .iter()
+                    .filter_map(|(at, _)| evaluations[*at].as_ref());
+                let queries = discarded
+                    .clone()
+                    .flat_map(|(evaluation, _)| table.read_queries_of(evaluation.read_slots()))
+                    .collect();
+                filed.unowned.extend(
+                    discarded
+                        .flat_map(|(evaluation, _)| evaluation.outputs())
+                        .filter(|key| key.is_primary())
+                        .cloned(),
+                );
+                filed.on_root.push((group.members.clone(), queries));
+                continue;
+            }
+            for (at, seen) in &mut group.records {
+                let (evaluation, _) = evaluations[*at].take().expect("a record is filed once");
+                filed.touched.extend(evaluation.moved().cloned());
+                let (record, written) = table.keep_ended_record(evaluation, std::mem::take(seen));
+                filed.records.push(record);
+                filed.touched.extend(written);
+            }
+        }
+        return filed;
+    }
+    let mut kept = Vec::with_capacity(total_records);
     for group in groups {
         if group.records.iter().any(|(at, _)| {
             evaluations[*at]
@@ -4991,7 +5079,7 @@ fn file_task(
                 .filter_map(|(at, _)| evaluations[*at].as_ref());
             let queries = discarded
                 .clone()
-                .flat_map(|(evaluation, _)| table.read_queries(evaluation))
+                .flat_map(|(evaluation, _)| table.read_queries_of(evaluation.read_slots()))
                 .collect();
             filed.unowned.extend(
                 discarded
@@ -5010,9 +5098,8 @@ fn file_task(
     }
     let kept = kept
         .into_par_iter()
-        .map(|(evaluation, seen)| table.keep_record(evaluation, seen))
+        .map(|(evaluation, seen)| table.keep_ended_record(evaluation, seen))
         .collect::<Vec<_>>();
-    filed.records.reserve(kept.len());
     for (record, written) in kept {
         filed.records.push(record);
         filed.touched.extend(written);
@@ -5167,7 +5254,7 @@ fn run_task_on_worker(
         return None;
     }
     let mut db = frozen.task_fork();
-    let recorder = derivation::TaskRecorder::start(snapshot);
+    let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
     let groups = super::parallel::in_task(&plan.files(), || {
         plan.groups
@@ -5294,18 +5381,19 @@ fn evaluate_on_worker(
                 .enumerate()
                 .map(|(position, (at, ended))| {
                     let id = recorder.with_ended(at, |evaluation, _| evaluation.id);
-                    let seen = recorder
-                        .read_states(at, ended, |key| reset_before(&reset, key, position))
-                        .into_iter()
-                        .map(|state| match state {
-                            derivation::ReadState::Unseen => derivation::UNSEEN,
-                            derivation::ReadState::Query(seen) => seen,
-                            derivation::ReadState::Snapshot(slot) => db
+                    let seen = recorder.fingerprint_reads(
+                        at,
+                        ended,
+                        |key| reset_before(&reset, key, position),
+                        |state| match state {
+                            derivation::ReadStateRef::Unseen => derivation::UNSEEN,
+                            derivation::ReadStateRef::Query(seen) => seen,
+                            derivation::ReadStateRef::Snapshot(slot) => db
                                 .reader_graph()
                                 .slot_fingerprint(slot, |key| db.fact_fingerprint(key)),
-                            derivation::ReadState::Fact(key) => db.fact_fingerprint(&key),
-                        })
-                        .collect();
+                            derivation::ReadStateRef::Fact(key) => db.fact_fingerprint(key),
+                        },
+                    );
                     (at, id, seen)
                 })
                 .collect();

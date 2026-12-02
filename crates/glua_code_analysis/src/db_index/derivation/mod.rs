@@ -13,8 +13,8 @@ mod transport;
 
 pub(crate) use transport::query_requires_canonical as worker_requires_canonical;
 pub(crate) use transport::{
-    ReadState, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording, compute_recorded,
-    note_observed_query_read, require_canonical_query, worker_query_readiness,
+    ReadStateRef, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording,
+    compute_recorded, note_observed_query_read, require_canonical_query, worker_query_readiness,
 };
 
 use std::cell::RefCell;
@@ -1935,7 +1935,20 @@ impl EndedEvaluation {
         self.rare.iter().flat_map(|rare| rare.moved.iter())
     }
 
+    pub(crate) fn read_slots(&self) -> &[KeyIdx] {
+        &self.read
+    }
+
+    pub(crate) fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
+        if self.outputs.len() > 1 {
+            self.outputs.sort_unstable_by_key(|key| key.hash);
+            self.outputs.dedup();
+        }
+        (self.id, self.read, self.outputs)
+    }
+
     /// The evaluation as it ended, to file.
+    #[cfg(test)]
     pub(crate) fn into_evaluation(self) -> Evaluation {
         let rare = self.rare.map(|rare| *rare).unwrap_or_default();
         Evaluation {
@@ -2082,6 +2095,7 @@ impl Evaluation {
 
     /// The evaluation's raw interned reads (in the order `seen` parallels) and
     /// its sorted, deduplicated outputs, parking the evaluation's spare buffers.
+    #[cfg(test)]
     pub fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
         debug_assert!(self.reads.is_empty(), "a task reads through its entries");
         let read = std::mem::take(&mut self.read);
@@ -2705,7 +2719,9 @@ pub fn suspend() -> Evaluation {
 
 pub fn end() -> Evaluation {
     let evaluation = end_unfrozen();
-    evaluation.log_handle.freeze(&evaluation.log);
+    if std::sync::Arc::strong_count(&evaluation.log_handle) > 1 {
+        evaluation.log_handle.freeze(&evaluation.log);
+    }
     evaluation
 }
 

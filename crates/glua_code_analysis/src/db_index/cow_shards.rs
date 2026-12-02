@@ -548,11 +548,23 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
         }
         let mut entries = Vec::new();
         for (place, mut fork) in forks {
-            for at in Self::forked_slots(frozen, &fork) {
-                if !same_shard(frozen.held_shard(at), fork.held_shard(at)) {
-                    entries.push((at, place, fork.take_held_shard(at)));
+            if Arc::ptr_eq(&fork.slots, &frozen.slots) {
+                for (at, shard) in fork.dirty.drain() {
+                    let at = at as usize;
+                    if !same_shard(frozen.held_shard(at), Some(&shard)) {
+                        entries.push((at, place, Some(shard)));
+                    }
+                }
+            } else {
+                for at in 0..frozen.end().max(fork.end()) {
+                    if !same_shard(frozen.held_shard(at), fork.held_shard(at)) {
+                        entries.push((at, place, fork.take_held_shard(at)));
+                    }
                 }
             }
+        }
+        if entries.is_empty() {
+            return Vec::new();
         }
         entries.sort_unstable_by_key(|(at, place, _)| (*at, *place));
         let mut shards: Vec<(
@@ -560,35 +572,47 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             Option<Arc<Shard<K, V>>>,
             Vec<(usize, Option<Arc<Shard<K, V>>>)>,
         )> = Vec::new();
-        for (at, place, shard) in entries {
-            match shards.last_mut() {
-                Some((last_at, _, group)) if *last_at == at => group.push((place, shard)),
-                _ => shards.push((at, self.take_held_shard(at), vec![(place, shard)])),
-            }
-        }
-        let installed = shards
-            .into_par_iter()
-            .map(|(at, held, forked)| {
-                (
-                    at,
-                    Self::install_shard(frozen.held_shard(at), held, forked, merge),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut conflicted = Vec::new();
         let mut replaced = Replaced::default();
-        for (at, (shard, conflicts, shard_replaced)) in installed {
-            self.dirty.insert(at as u32, shard);
-            conflicted.extend(conflicts);
-            replaced.shards.extend(shard_replaced.shards);
-            replaced.left.extend(shard_replaced.left);
-            replaced.values.extend(shard_replaced.values);
+        let mut iter = entries.into_iter().peekable();
+        while let Some((at, place, shard)) = iter.next() {
+            let next_same = iter.peek().is_some_and(|(next_at, _, _)| *next_at == at);
+            if !next_same && same_shard(frozen.held_shard(at), self.held_shard(at)) {
+                replaced.shards.extend(self.place_shard(at, shard));
+                continue;
+            }
+            let mut group = Vec::with_capacity(if next_same { 2 } else { 1 });
+            group.push((place, shard));
+            while let Some((_, place, shard)) = iter.next_if(|(next_at, _, _)| *next_at == at) {
+                group.push((place, shard));
+            }
+            shards.push((at, self.take_held_shard(at), group));
+        }
+        let mut conflicted = Vec::new();
+        if !shards.is_empty() {
+            let installed = shards
+                .into_par_iter()
+                .map(|(at, held, forked)| {
+                    (
+                        at,
+                        Self::install_shard(frozen.held_shard(at), held, forked, merge),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (at, (shard, conflicts, shard_replaced)) in installed {
+                self.dirty.insert(at as u32, shard);
+                conflicted.extend(conflicts);
+                replaced.shards.extend(shard_replaced.shards);
+                replaced.left.extend(shard_replaced.left);
+                replaced.values.extend(shard_replaced.values);
+            }
         }
         if !replaced.is_empty() {
             drop_apart(replaced);
         }
-        conflicted.sort_unstable();
-        conflicted.dedup();
+        if conflicted.len() > 1 {
+            conflicted.sort_unstable();
+            conflicted.dedup();
+        }
         conflicted
     }
 
@@ -2130,12 +2154,17 @@ macro_rules! install_tasks_body {
                 let base = &$frozen.$field;
                 let column = forks
                     .iter_mut()
-                    .map(|(at, fork)| (*at, std::mem::replace(&mut fork.$field, base.clone())))
+                    .filter_map(|(at, fork)| {
+                        $crate::db_index::cow_shards::TaskFork::wrote(&fork.$field, base)
+                            .then(|| (*at, std::mem::replace(&mut fork.$field, base.clone())))
+                    })
                     .collect::<Vec<_>>();
                 let out = out.next().expect("a report per field");
-                scope.spawn(move |_| {
-                    out.extend($crate::db_index::cow_shards::install_column!(*target, *base, column $(, $merge)?));
-                });
+                if !column.is_empty() {
+                    scope.spawn(move |_| {
+                        out.extend($crate::db_index::cow_shards::install_column!(*target, *base, column $(, $merge)?));
+                    });
+                }
             })*
         });
         let mut reported = reported.into_iter();
