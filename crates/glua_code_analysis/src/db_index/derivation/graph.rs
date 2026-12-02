@@ -2669,6 +2669,10 @@ impl KeyTable {
         !self.windows.is_empty() || !self.held.is_empty()
     }
 
+    pub(super) fn has_any_windowed(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
     /// Whether a slot was written or released after stamp `stamp`.
     pub(super) fn written_after(&self, stamp: u64) -> bool {
         self.last_written > stamp

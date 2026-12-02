@@ -14,7 +14,8 @@ mod transport;
 pub(crate) use transport::query_requires_canonical as worker_requires_canonical;
 pub(crate) use transport::{
     ReadStateRef, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording,
-    compute_recorded, note_observed_query_read, require_canonical_query, worker_query_readiness,
+    clear_slot_cache, compute_recorded, note_observed_query_read, require_canonical_query,
+    worker_query_readiness,
 };
 
 use std::cell::RefCell;
@@ -3453,7 +3454,7 @@ impl FactRead {
                         .expect("snapshot hint is live");
                 } else {
                     let key = HashedKey::new(key.take().expect("a key to build")());
-                    if let Some(global) = worker.graph().find_slot(&key) {
+                    if let Some(global) = worker.find_slot(&key) {
                         self.0.store(global, Ordering::Relaxed);
                         worker
                             .record_known(evaluation, global)

@@ -40,6 +40,7 @@ pub(crate) fn clear_thread_caches() {
     intern::clear_smol_str_intern_cache();
     r#type::clear_type_decl_id_intern_cache();
     global::clear_global_id_intern_cache();
+    derivation::clear_slot_cache();
 }
 
 use rustc_hash::{FxHashMap, FxHashSet};

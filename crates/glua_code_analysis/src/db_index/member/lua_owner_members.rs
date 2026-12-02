@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashMap as HashMap;
 
@@ -10,12 +10,12 @@ use crate::{LuaMemberId, LuaMemberIndexItem, LuaMemberKey};
 #[allow(unused)]
 #[derive(Debug, Clone)]
 pub struct LuaOwnerMembers {
-    members: HashMap<LuaMemberKey, LuaMemberIndexItem>,
+    members: Arc<HashMap<LuaMemberKey, LuaMemberIndexItem>>,
     // `members` is private and these four mutators are the complete id-set
     // invalidation surface: `add_member`, `get_member_mut`, `iter_mut`, and
     // `remove_member`.
-    sorted_ids_cache: OnceLock<Box<[LuaMemberId]>>,
-    sorted_expr_ids_cache: OnceLock<Box<[LuaMemberId]>>,
+    sorted_ids_cache: OnceLock<Arc<[LuaMemberId]>>,
+    sorted_expr_ids_cache: OnceLock<Arc<[LuaMemberId]>>,
     resolve_state: OwnerMemberStatus,
     /// Wrapping sum of [`listed_id_fingerprint`] over every listed
     /// `(key, id)`. `add_member`, `remove_member` and `remove_id` keep it;
@@ -30,7 +30,7 @@ impl PartialEq for LuaOwnerMembers {
     fn eq(&self, other: &Self) -> bool {
         self.fingerprint == other.fingerprint
             && self.resolve_state == other.resolve_state
-            && self.members == other.members
+            && (Arc::ptr_eq(&self.members, &other.members) || *self.members == *other.members)
     }
 }
 
@@ -81,7 +81,7 @@ fn item_fingerprint(key: &LuaMemberKey, item: &LuaMemberIndexItem) -> Fingerprin
 impl LuaOwnerMembers {
     pub fn new() -> Self {
         Self {
-            members: HashMap::default(),
+            members: Arc::new(HashMap::default()),
             sorted_ids_cache: OnceLock::new(),
             sorted_expr_ids_cache: OnceLock::new(),
             resolve_state: OwnerMemberStatus::UnResolved,
@@ -91,11 +91,12 @@ impl LuaOwnerMembers {
 
     pub fn add_member(&mut self, key: LuaMemberKey, item: LuaMemberIndexItem) {
         self.invalidate_sorted_member_ids();
-        if let Some(old) = self.members.get(&key) {
+        let members = Arc::make_mut(&mut self.members);
+        if let Some(old) = members.get(&key) {
             self.fingerprint = self.fingerprint.wrapping_sub(item_fingerprint(&key, old));
         }
         self.fingerprint = self.fingerprint.wrapping_add(item_fingerprint(&key, &item));
-        self.members.insert(key, item);
+        members.insert(key, item);
     }
 
     /// Merges two tasks' changes to one owner's members key by key. An absent
@@ -119,7 +120,8 @@ impl LuaOwnerMembers {
             if now == value {
                 return Ok(());
             }
-            let mut item = merged.members.remove(key);
+            let members = Arc::make_mut(&mut merged.members);
+            let mut item = members.remove(key);
             if let Some(old) = &item {
                 merged.fingerprint = merged.fingerprint.wrapping_sub(item_fingerprint(key, old));
             }
@@ -132,12 +134,12 @@ impl LuaOwnerMembers {
                 merged.fingerprint = merged
                     .fingerprint
                     .wrapping_add(item_fingerprint(key, &item));
-                merged.members.insert(key.clone(), item);
+                members.insert(key.clone(), item);
             }
             Ok(())
         };
         let mut matched_in_frozen = 0usize;
-        for (key, value) in &fork.members {
+        for (key, value) in fork.members.iter() {
             let before = frozen.members.get(key);
             if before.is_some() {
                 matched_in_frozen += 1;
@@ -148,7 +150,7 @@ impl LuaOwnerMembers {
             apply_key(merged, key, before, Some(value))?;
         }
         if matched_in_frozen < frozen.members.len() {
-            for (key, before) in &frozen.members {
+            for (key, before) in frozen.members.iter() {
                 if fork.members.contains_key(key) {
                     continue;
                 }
@@ -225,8 +227,11 @@ impl LuaOwnerMembers {
     }
 
     pub fn get_member_mut(&mut self, key: &LuaMemberKey) -> Option<&mut LuaMemberIndexItem> {
+        if !self.members.contains_key(key) {
+            return None;
+        }
         self.invalidate_sorted_member_ids();
-        self.members.get_mut(key)
+        Arc::make_mut(&mut self.members).get_mut(key)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&LuaMemberKey, &LuaMemberIndexItem)> {
@@ -251,7 +256,7 @@ impl LuaOwnerMembers {
                 }
             }
             member_ids.sort_by_key(|member_id| member_id_sort_key(*member_id));
-            member_ids.into_boxed_slice()
+            Arc::from(member_ids)
         })
     }
 
@@ -262,18 +267,21 @@ impl LuaOwnerMembers {
                 member_ids.extend_from_slice(item.member_ids_slice());
             }
             member_ids.sort_by_key(|member_id| member_id_sort_key(*member_id));
-            member_ids.into_boxed_slice()
+            Arc::from(member_ids)
         })
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&LuaMemberKey, &mut LuaMemberIndexItem)> {
         self.invalidate_sorted_member_ids();
-        self.members.iter_mut()
+        Arc::make_mut(&mut self.members).iter_mut()
     }
 
     pub fn remove_member(&mut self, key: &LuaMemberKey) -> Option<LuaMemberIndexItem> {
+        if !self.members.contains_key(key) {
+            return None;
+        }
         self.invalidate_sorted_member_ids();
-        let removed = self.members.remove(key);
+        let removed = Arc::make_mut(&mut self.members).remove(key);
         if let Some(item) = &removed {
             self.fingerprint = self.fingerprint.wrapping_sub(item_fingerprint(key, item));
         }

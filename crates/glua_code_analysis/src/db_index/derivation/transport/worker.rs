@@ -196,6 +196,10 @@ impl WorkerContext {
         &self.snapshot.graph
     }
 
+    pub(in super::super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
+        find_slot_cached(self.snapshot.started, &self.snapshot.graph, key)
+    }
+
     pub(in super::super) fn record(&mut self, evaluation: &mut Evaluation, key: HashedKey) -> u32 {
         self.keys.record(evaluation, key, &self.snapshot.graph)
     }
@@ -282,10 +286,9 @@ impl WorkerContext {
     /// Whether `key` is being computed again, here or in the snapshot.
     pub(in super::super) fn windowed(&self, key: &HashedKey) -> bool {
         self.keys.windowed(key, &self.snapshot.graph)
-            || self
-                .graph()
-                .find_slot(key)
-                .is_some_and(|slot| self.graph().keys().windowed(slot))
+            || (self.graph().keys().has_any_windowed()
+                && find_slot_cached(self.snapshot.started, self.graph(), key)
+                    .is_some_and(|slot| self.graph().keys().windowed(slot)))
     }
 
     /// Whether any of the entries `locals` was written here after `since`.
@@ -307,9 +310,54 @@ impl WorkerContext {
     }
 }
 
+const SLOT_CACHE_BITS: usize = 12;
+const SLOT_CACHE_LEN: usize = 1 << SLOT_CACHE_BITS;
+const SLOT_CACHE_MASK: usize = SLOT_CACHE_LEN - 1;
+const ABSENT_SLOT: u32 = u32::MAX;
+
+#[derive(Default)]
+struct SlotCacheEntry {
+    epoch: u64,
+    hash: u64,
+    key: Option<FactKey>,
+    slot: u32,
+}
+
 thread_local! {
     static WORKER: RefCell<Option<WorkerContext>> = const { RefCell::new(None) };
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
+    static SLOT_CACHE: RefCell<Vec<SlotCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn find_slot_cached(
+    epoch: u64,
+    snapshot: &ReaderGraph,
+    key: &HashedKey,
+) -> Option<KeyIdx> {
+    if epoch == 0 {
+        return snapshot.find_slot(key);
+    }
+    SLOT_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if entries.is_empty() {
+            entries.resize_with(SLOT_CACHE_LEN, SlotCacheEntry::default);
+        }
+        let idx = ((key.hash ^ (key.hash >> 32)) as usize) & SLOT_CACHE_MASK;
+        let entry = &mut entries[idx];
+        if entry.epoch == epoch && entry.hash == key.hash && entry.key.as_ref() == Some(key.key()) {
+            return (entry.slot != ABSENT_SLOT).then_some(entry.slot);
+        }
+        let found = snapshot.find_slot(key);
+        entry.epoch = epoch;
+        entry.hash = key.hash;
+        entry.key = Some(key.key().clone());
+        entry.slot = found.unwrap_or(ABSENT_SLOT);
+        found
+    })
+}
+
+pub(crate) fn clear_slot_cache() {
+    SLOT_CACHE.with(|cache| *cache.borrow_mut() = Vec::new());
 }
 
 struct QueryView {
@@ -460,7 +508,7 @@ impl ComputeInputs {
             let mut base = key.base();
             while let Some(key) = base {
                 let key = HashedKey::new(key);
-                if let Some(slot) = worker.graph().find_slot(&key) {
+                if let Some(slot) = worker.find_slot(&key) {
                     flag_slots.push(slot);
                 } else {
                     absent_bases.insert(key.clone());
@@ -625,7 +673,7 @@ pub(crate) fn compute_recorded<T>(
     WORKER.with(|worker| {
         *worker.borrow_mut() = Some(WorkerContext {
             snapshot: Arc::clone(&snapshot.0),
-            keys: WorkerKeys::default(),
+            keys: WorkerKeys::for_snapshot(snapshot.0.started),
             queries: FxHashMap::default(),
             replayed: FxHashMap::default(),
             replay_counts: ReplayCounts::default(),
@@ -718,7 +766,7 @@ impl TaskRecorder {
         WORKER.with(|worker| {
             *worker.borrow_mut() = Some(WorkerContext {
                 snapshot: Arc::clone(&snapshot.0),
-                keys: WorkerKeys::default(),
+                keys: WorkerKeys::for_snapshot(snapshot.0.started),
                 queries: FxHashMap::default(),
                 replayed: FxHashMap::default(),
                 replay_counts: ReplayCounts::default(),

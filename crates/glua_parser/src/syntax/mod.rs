@@ -113,19 +113,16 @@ impl LuaSyntaxResolver {
             if node.text_range() == id.range && node.kind() == id.kind {
                 return Some(node);
             }
-            let (kind, range, is_node) = node.child_at_range_info(id.range)?;
-            if !is_node {
-                return None;
+            let (kind, range, child, created) =
+                node.child_node_at_range_cached(id.range, |kind, range| {
+                    let child_id = LuaSyntaxId { kind, range };
+                    self.entries.get(&child_id).and_then(|entry| entry.clone())
+                })?;
+            if created {
+                self.entries
+                    .insert(LuaSyntaxId { kind, range }, Some(child.clone()));
             }
-            let child_id = LuaSyntaxId { kind, range };
-            node = match self.entries.get(&child_id) {
-                Some(Some(child)) => child.clone(),
-                _ => {
-                    let child = node.child_or_token_at_range(id.range)?.into_node()?;
-                    self.entries.insert(child_id, Some(child.clone()));
-                    child
-                }
-            };
+            node = child;
         }
     }
 }
@@ -145,7 +142,7 @@ impl LuaSyntaxResolver {
 mod node_memo {
     use super::{LuaSyntaxId, LuaSyntaxNode, LuaSyntaxResolver};
 
-    const MAX_ROOTS: usize = 16;
+    pub(super) const MAX_ROOTS: usize = 48;
 
     #[derive(Default)]
     pub(super) struct NodeMemo {
@@ -350,7 +347,8 @@ end
     #[test]
     fn resolver_memo_recycles_evicted_table_and_clears_old_entries() {
         clear_syntax_resolver_memo();
-        let roots = (0..20)
+        let total = node_memo::MAX_ROOTS + 4;
+        let roots = (0..total)
             .map(|index| parsed_root(&format!("local v{index} = {index} + 1\n")))
             .collect::<Vec<_>>();
         for root in &roots {
@@ -359,9 +357,9 @@ end
                 assert_eq!(id.to_node_from_root(root), Some(node));
             }
         }
-        assert_eq!(memo_roots_len(), 16);
+        assert_eq!(memo_roots_len(), node_memo::MAX_ROOTS);
         assert!(!memo_has_root(&roots[0]));
-        assert!(memo_has_root(&roots[19]));
+        assert!(memo_has_root(&roots[total - 1]));
         let cap = NODE_MEMO.with(|memo| memo.borrow().roots[0].entries.capacity());
         assert!(cap > 0);
     }

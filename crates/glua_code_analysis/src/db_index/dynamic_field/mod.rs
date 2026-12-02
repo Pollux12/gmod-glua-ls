@@ -1,5 +1,6 @@
 use std::hash::Hash;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use internment::ArcIntern;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -292,6 +293,65 @@ impl crate::db_index::cow_shards::TaskFork for ForkTouchedNames {
     }
 }
 
+/// Per-owner field map behind an `Arc` so cloning a shared `CowShards` page
+/// does not deep-copy untouched large owners (such as `Entity` or `GM`) and
+/// shard equality compares unchanged owners in O(1).
+#[derive(Debug, Default, Clone, Eq)]
+struct OwnerFieldMap(Arc<HashMap<SmolStr, DefSites>>);
+
+impl PartialEq for OwnerFieldMap {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Deref for OwnerFieldMap {
+    type Target = HashMap<SmolStr, DefSites>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl OwnerFieldMap {
+    fn make_mut(&mut self) -> &mut HashMap<SmolStr, DefSites> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl crate::db_index::cow_shards::MapOf for OwnerFieldMap {
+    type Key = SmolStr;
+    type Value = DefSites;
+
+    fn iter_of(&self) -> impl Iterator<Item = (&SmolStr, &DefSites)> {
+        self.0.iter()
+    }
+
+    fn len_of(&self) -> usize {
+        self.0.len()
+    }
+
+    fn entry_of(&self, key: &SmolStr) -> Option<&DefSites> {
+        self.0.get(key)
+    }
+
+    fn put_entry(&mut self, key: SmolStr, value: DefSites) {
+        self.make_mut().insert(key, value);
+    }
+
+    fn take_entry(&mut self, key: &SmolStr) -> Option<DefSites> {
+        self.make_mut().remove(key)
+    }
+
+    fn drop_entry(&mut self, key: &SmolStr) {
+        self.make_mut().remove(key);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Index tracking dynamically-assigned fields on typed variables.
 ///
 /// When `gmod.inferDynamicFields` is enabled, field assignments like
@@ -300,9 +360,9 @@ impl crate::db_index::cow_shards::TaskFork for ForkTouchedNames {
 #[derive(Debug, Default, Clone)]
 pub struct DynamicFieldIndex {
     /// owner → (field_name → assignment locations); also answers assigning-file queries.
-    field_definitions: CowShards<DynamicFieldOwner, HashMap<SmolStr, DefSites>>,
+    field_definitions: CowShards<DynamicFieldOwner, OwnerFieldMap>,
     /// Exact fields collected on their original owner, excluding inherited propagation.
-    direct_field_definitions: CowShards<DynamicFieldOwner, HashMap<SmolStr, DefSites>>,
+    direct_field_definitions: CowShards<DynamicFieldOwner, OwnerFieldMap>,
     /// Expression-key members whose complete string domain was resolved to finite names.
     finite_named_members: CowShards<DynamicFieldOwner, HashSet<LuaMemberId>>,
     /// owner → assignment locations for writes through non-literal keys.
@@ -560,14 +620,22 @@ fn definition_sort_key(definition: &InFiled<TextRange>) -> (u32, u32, u32) {
 
 /// Merges one owner's named definitions into another's, per field name, so a
 /// name both hold keeps the definitions of each.
-fn merge_field_definitions(
-    into: &mut HashMap<SmolStr, DefSites>,
-    from: HashMap<SmolStr, DefSites>,
-) {
-    for (field_name, definitions) in from {
+fn merge_field_definitions(into: &mut OwnerFieldMap, from: OwnerFieldMap) {
+    if from.is_empty() {
+        return;
+    }
+    if into.is_empty() {
+        *into = from;
+        return;
+    }
+    let target = into.make_mut();
+    for (field_name, definitions) in Arc::unwrap_or_clone(from.0) {
         // The canonical order and the no-duplicates rule `add_field_inner`
         // maintains on insert have to survive the merge.
-        into.entry(field_name).or_default().merge_from(definitions);
+        target
+            .entry(field_name)
+            .or_default()
+            .merge_from(definitions);
     }
 }
 
@@ -683,6 +751,7 @@ impl DynamicFieldIndex {
             .direct_field_definitions
             .entry(owner.clone())
             .or_default()
+            .make_mut()
             .entry(field_name.clone())
             .or_default();
         let is_new_direct = direct_definitions.insert_sorted(definition);
@@ -738,6 +807,7 @@ impl DynamicFieldIndex {
             .field_definitions
             .entry(owner.clone())
             .or_default()
+            .make_mut()
             .entry(field_name.clone())
             .or_default();
         let is_new_definition = field_definitions.insert_sorted(InFiled::new(site.file_id, range));
@@ -1011,7 +1081,7 @@ impl DynamicFieldIndex {
                 let named = [&self.field_definitions, &self.direct_field_definitions]
                     .into_iter()
                     .filter_map(|definitions| definitions.get(owner))
-                    .flat_map(HashMap::values)
+                    .flat_map(|fields| fields.values())
                     .flatten()
                     .map(|definition| definition.file_id);
                 let wildcards = self
@@ -1222,7 +1292,7 @@ impl DynamicFieldIndex {
 
     pub fn get_fields(&self, owner: &DynamicFieldOwner) -> Option<&HashMap<SmolStr, DefSites>> {
         derivation::note_dynamic_field_read(owner, None);
-        self.field_definitions.get(owner)
+        self.field_definitions.get(owner).map(Deref::deref)
     }
 
     /// Whether `owner` has a direct definition of `field_name`: read as that
@@ -1239,7 +1309,7 @@ impl DynamicFieldIndex {
         owner: &DynamicFieldOwner,
     ) -> Option<&HashMap<SmolStr, DefSites>> {
         derivation::note_dynamic_field_read(owner, None);
-        self.direct_field_definitions.get(owner)
+        self.direct_field_definitions.get(owner).map(Deref::deref)
     }
 
     /// Marks `member_id`, written by `site`, as named finitely on `owner`.
@@ -1368,7 +1438,9 @@ impl DynamicFieldIndex {
     pub fn iter_all_field_definitions(
         &self,
     ) -> impl Iterator<Item = (&DynamicFieldOwner, &HashMap<SmolStr, DefSites>)> {
-        self.field_definitions.iter()
+        self.field_definitions
+            .iter()
+            .map(|(owner, fields)| (owner, &**fields))
     }
 
     /// Every owner's direct field-definition sites, for whole-index
@@ -1378,7 +1450,9 @@ impl DynamicFieldIndex {
     pub fn iter_all_direct_field_definitions(
         &self,
     ) -> impl Iterator<Item = (&DynamicFieldOwner, &HashMap<SmolStr, DefSites>)> {
-        self.direct_field_definitions.iter()
+        self.direct_field_definitions
+            .iter()
+            .map(|(owner, fields)| (owner, &**fields))
     }
 
     /// Every unattributed-field record, for whole-index snapshots.
@@ -1513,13 +1587,13 @@ impl DynamicFieldIndex {
             }
         }
         changed(
-            frozen.field_definitions.get(owner),
-            fork.field_definitions.get(owner),
+            frozen.field_definitions.get(owner).map(Deref::deref),
+            fork.field_definitions.get(owner).map(Deref::deref),
             names,
         );
         changed(
-            frozen.direct_field_definitions.get(owner),
-            fork.direct_field_definitions.get(owner),
+            frozen.direct_field_definitions.get(owner).map(Deref::deref),
+            fork.direct_field_definitions.get(owner).map(Deref::deref),
             names,
         );
     }
@@ -1719,7 +1793,7 @@ impl DynamicFieldIndex {
 /// Drops `definition` from `owner`'s `field_name`. Returns whether it was
 /// there.
 fn remove_field_definition(
-    definitions: &mut CowShards<DynamicFieldOwner, HashMap<SmolStr, DefSites>>,
+    definitions: &mut CowShards<DynamicFieldOwner, OwnerFieldMap>,
     owner: &DynamicFieldOwner,
     field_name: &str,
     definition: &InFiled<TextRange>,
@@ -1727,14 +1801,18 @@ fn remove_field_definition(
     let Some(fields) = definitions.get_mut(owner) else {
         return false;
     };
-    let Some(entries) = fields.get_mut(field_name) else {
+    if !fields.contains_key(field_name) {
+        return false;
+    }
+    let fields_mut = fields.make_mut();
+    let Some(entries) = fields_mut.get_mut(field_name) else {
         return false;
     };
     let removed = entries.remove(definition);
     if entries.is_empty() {
-        fields.remove(field_name);
+        fields_mut.remove(field_name);
     }
-    if fields.is_empty() {
+    if fields_mut.is_empty() {
         definitions.remove(owner);
     }
     removed
@@ -1742,7 +1820,7 @@ fn remove_field_definition(
 
 #[cfg(test)]
 fn normalize_field_definitions(
-    definitions: &CowShards<DynamicFieldOwner, HashMap<SmolStr, DefSites>>,
+    definitions: &CowShards<DynamicFieldOwner, OwnerFieldMap>,
 ) -> HashMap<DynamicFieldOwner, HashMap<SmolStr, HashMap<InFiled<TextRange>, usize>>> {
     definitions
         .iter()

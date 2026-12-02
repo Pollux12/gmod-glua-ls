@@ -9,8 +9,8 @@ use super::{Evaluation, HashedKey, KeyIdx, KeyTable, ReaderGraph, frames};
 
 mod worker;
 pub(crate) use worker::{
-    ReadStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, compute_recorded,
-    note_observed_query_read, query_requires_canonical, require_canonical_query,
+    ReadStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_slot_cache,
+    compute_recorded, note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
 pub(super) use worker::{
@@ -105,8 +105,10 @@ pub(crate) struct WorkerKeys {
     entries: Vec<WorkerEntry>,
     new_keys: Vec<HashedKey>,
     known: FxHashMap<KeyIdx, u32>,
-    /// Every entry by its key's hash, as `entries[i].hash` holds them.
+    /// `WorkerKey::New` entries by their key's hash, as `entries[i].hash` holds them.
     lookup: HashTable<u32>,
+    /// Snapshot release epoch for the thread-local slot cache; `0` disables caching.
+    cache_epoch: u64,
     /// The entries an evaluation here computes again, each with the stamp it
     /// was written at before; see [`KeyTable::open_window`].
     windows: FxHashMap<u32, u64>,
@@ -122,6 +124,13 @@ pub(crate) struct WorkerKeys {
 }
 
 impl WorkerKeys {
+    pub(super) fn for_snapshot(epoch: u64) -> Self {
+        Self {
+            cache_epoch: epoch,
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, key: WorkerKey, hash: u64, snapshot: &ReaderGraph) -> u32 {
         let local = u32::try_from(self.entries.len()).expect("fewer than 2^32 fact keys");
         let (index, is_new, stored) = match key {
@@ -140,10 +149,13 @@ impl WorkerKeys {
             index,
             flags,
         });
-        let entries = &self.entries;
-        self.lookup
-            .insert_unique(hash, local, |local| entries[*local as usize].hash);
+        if is_new {
+            let entries = &self.entries;
+            self.lookup
+                .insert_unique(hash, local, |local| entries[*local as usize].hash);
+        }
         if !self.awaiting_base.is_empty()
+            && stored.is_base()
             && let Some(children) = self.awaiting_base.remove(&HashedKey {
                 hash,
                 key: stored.clone(),
@@ -176,12 +188,24 @@ impl WorkerKeys {
         local
     }
 
-    fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
-        if let Some(local) = self.find(&key, snapshot) {
-            return local;
+    fn find_new(&self, key: &HashedKey) -> Option<u32> {
+        if self.lookup.is_empty() {
+            return None;
         }
-        if let Some(slot) = snapshot.find_slot(&key) {
+        self.lookup
+            .find(key.hash, |local| {
+                let entry = self.entries[*local as usize];
+                entry.hash == key.hash && self.new_keys[entry.index as usize].key() == key.key()
+            })
+            .copied()
+    }
+
+    fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
+        if let Some(slot) = worker::find_slot_cached(self.cache_epoch, snapshot, &key) {
             return self.known(slot, key.hash, snapshot);
+        }
+        if let Some(local) = self.find_new(&key) {
+            return local;
         }
         let index = u32::try_from(self.new_keys.len()).expect("fewer than 2^32 fact keys");
         let hash = key.hash;
@@ -191,12 +215,10 @@ impl WorkerKeys {
 
     /// The entry `key` has here, without adding one.
     fn find(&self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        self.lookup
-            .find(key.hash, |local| {
-                self.entries[*local as usize].hash == key.hash
-                    && self.key(*local, snapshot) == key.key()
-            })
-            .copied()
+        if let Some(slot) = worker::find_slot_cached(self.cache_epoch, snapshot, key) {
+            return self.known.get(&slot).copied();
+        }
+        self.find_new(key)
     }
 
     /// The entry a write of `key` marks: one if anything read the key, here
@@ -204,23 +226,18 @@ impl WorkerKeys {
     /// Its derived keys the snapshot has slots for get entries too, so they
     /// are marked with it.
     fn written_entry(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        let slot = match self.find(key, snapshot) {
-            Some(local) => match self.entries[local as usize].key() {
-                WorkerKey::Known(slot) => Some(slot),
-                WorkerKey::New(_) => return Some(local),
-            },
-            None => snapshot.find_slot(key),
-        };
-        let slot = slot?;
-        let local = self.known(slot, key.hash, snapshot);
-        for derived in snapshot.keys().derived_slots(slot) {
-            self.known(
-                *derived,
-                HashedKey::hash_fact(snapshot.key(*derived)),
-                snapshot,
-            );
+        if let Some(slot) = worker::find_slot_cached(self.cache_epoch, snapshot, key) {
+            let local = self.known(slot, key.hash, snapshot);
+            for derived in snapshot.keys().derived_slots(slot) {
+                self.known(
+                    *derived,
+                    HashedKey::hash_fact(snapshot.key(*derived)),
+                    snapshot,
+                );
+            }
+            return Some(local);
         }
-        Some(local)
+        self.find_new(key)
     }
 
     fn stamp(&mut self, local: u32, now: u64) {
@@ -442,8 +459,7 @@ impl WorkerKeys {
         let mut base = stored.base();
         while let Some(key) = base {
             let key = HashedKey::new(key);
-            if snapshot
-                .find_slot(&key)
+            if worker::find_slot_cached(self.cache_epoch, snapshot, &key)
                 .is_some_and(|slot| snapshot.keys().taints(slot))
             {
                 return true;
