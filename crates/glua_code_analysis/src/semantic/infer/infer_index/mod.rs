@@ -628,12 +628,10 @@ pub fn infer_member_by_member_key(
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
     let syntax_id = index_expr.get_syntax_id();
-    let local_key = cache.member_query_local_key(syntax_id, prefix_type);
-    if let Some(value) = local_key
-        .as_ref()
-        .and_then(|key| cache.member_query_local_cache.get(key))
+    let local_context = cache.member_query_local_context();
+    if let Some((realm, gates)) = local_context
+        && let Some(value) = cache.get_member_query_local(syntax_id, prefix_type, realm, gates)
     {
-        let value = value.clone();
         crate::db_index::derivation::taint();
         return value;
     }
@@ -644,10 +642,9 @@ pub fn infer_member_by_member_key(
     {
         return infer_member_query_uncached(db, cache, prefix_type, index_expr);
     }
-    let key = (syntax_id, prefix_type.clone());
     cache.watch_reuse();
-    if let Some(value) = cache.tracked_get(|cache| &mut cache.member_query_cache, &key) {
-        cache.check_reuse(&key, &value, |fresh| {
+    if let Some(value) = cache.get_member_query_cache(syntax_id, prefix_type) {
+        cache.check_reuse((syntax_id, prefix_type), &value, |fresh| {
             Some(infer_member_query_uncached(
                 db,
                 fresh,
@@ -657,22 +654,52 @@ pub fn infer_member_by_member_key(
         });
         return value;
     }
-    cache.member_query_in_progress.push(key.clone());
+    cache
+        .member_query_in_progress
+        .push((syntax_id, prefix_type.clone()));
     let frame = crate::db_index::derivation::open_frame_viewed();
     let result = infer_member_query_uncached(db, cache, prefix_type, index_expr);
-    cache.member_query_in_progress.pop();
+    let (_, prefix_owned) = cache
+        .member_query_in_progress
+        .pop()
+        .expect("member query in progress");
     let provenance = cache.close_frame(frame);
-    if !matches!(result, Err(InferFailReason::RecursiveInfer))
-        && let Some(key) = local_key
-    {
-        cache.member_query_local_cache.insert(key, result.clone());
-    }
-    if !matches!(result, Err(InferFailReason::RecursiveInfer))
-        && let Some(provenance) = provenance
-    {
-        cache
-            .member_query_cache
-            .insert(key, result.clone(), Some(provenance));
+    if !matches!(result, Err(InferFailReason::RecursiveInfer)) {
+        match (local_context, provenance) {
+            (Some((realm, gates)), Some(provenance)) => {
+                cache.insert_member_query_local(
+                    syntax_id,
+                    prefix_owned.clone(),
+                    realm,
+                    gates,
+                    result.clone(),
+                );
+                cache.insert_member_query_cache(
+                    syntax_id,
+                    prefix_owned,
+                    result.clone(),
+                    provenance,
+                );
+            }
+            (Some((realm, gates)), None) => {
+                cache.insert_member_query_local(
+                    syntax_id,
+                    prefix_owned,
+                    realm,
+                    gates,
+                    result.clone(),
+                );
+            }
+            (None, Some(provenance)) => {
+                cache.insert_member_query_cache(
+                    syntax_id,
+                    prefix_owned,
+                    result.clone(),
+                    provenance,
+                );
+            }
+            (None, None) => {}
+        }
     }
     result
 }
@@ -3394,6 +3421,13 @@ fn infer_instance_member(
     )
 }
 
+#[derive(Default)]
+struct OperatorLookupContext {
+    custom_type_cache: Option<rustc_hash::FxHashMap<LuaTypeDeclId, InferResult>>,
+    saw_cycle: bool,
+    table_key_cache: Option<Result<(LuaType, Option<LuaMemberKey>), InferFailReason>>,
+}
+
 pub fn infer_member_by_operator(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -3401,51 +3435,74 @@ pub fn infer_member_by_operator(
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
 ) -> InferResult {
+    let mut ctx = OperatorLookupContext::default();
+    infer_member_by_operator_with_ctx(db, cache, prefix_type, index_expr, infer_guard, &mut ctx)
+}
+
+fn infer_member_by_operator_with_ctx(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    index_expr: LuaIndexMemberExpr,
+    infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
+) -> InferResult {
     let member_type = match &prefix_type {
         LuaType::Table => Ok(LuaType::Unknown),
         LuaType::TableConst(in_filed) => {
-            infer_member_by_index_table(db, cache, in_filed, index_expr)
+            infer_member_by_index_table(db, cache, in_filed, index_expr, ctx)
         }
         LuaType::Ref(decl_id) => {
-            infer_member_by_index_custom_type(db, cache, decl_id, index_expr, infer_guard)
+            infer_member_by_index_custom_type(db, cache, decl_id, index_expr, infer_guard, ctx)
         }
         LuaType::Def(decl_id) => {
-            infer_member_by_index_custom_type(db, cache, decl_id, index_expr, infer_guard)
+            infer_member_by_index_custom_type(db, cache, decl_id, index_expr, infer_guard, ctx)
         }
         // LuaType::Module(arc) => todo!(),
         LuaType::Array(array_type) => {
             infer_member_by_index_array(db, cache, array_type.get_base(), index_expr)
         }
         LuaType::Object(object) => infer_member_by_index_object(db, cache, object, index_expr),
-        LuaType::MergedTable(merged_table) => {
-            infer_member_by_index_merged_table(db, cache, merged_table, index_expr, infer_guard)
-        }
+        LuaType::MergedTable(merged_table) => infer_member_by_index_merged_table(
+            db,
+            cache,
+            merged_table,
+            index_expr,
+            infer_guard,
+            ctx,
+        ),
         LuaType::Union(union) => {
-            infer_member_by_index_union(db, cache, union, index_expr, infer_guard)
+            infer_member_by_index_union(db, cache, union, index_expr, infer_guard, ctx)
         }
-        LuaType::Intersection(intersection) => {
-            infer_member_by_index_intersection(db, cache, intersection, index_expr, infer_guard)
-        }
+        LuaType::Intersection(intersection) => infer_member_by_index_intersection(
+            db,
+            cache,
+            intersection,
+            index_expr,
+            infer_guard,
+            ctx,
+        ),
         LuaType::Generic(generic) => {
-            infer_member_by_index_generic(db, cache, generic, index_expr, infer_guard)
+            infer_member_by_index_generic(db, cache, generic, index_expr, infer_guard, ctx)
         }
         LuaType::TableGeneric(table_generic) => {
             infer_member_by_index_table_generic(db, cache, table_generic, index_expr)
         }
         LuaType::Instance(inst) => {
             let base = inst.get_base();
-            infer_member_by_operator(db, cache, base, index_expr, infer_guard)
+            infer_member_by_operator_with_ctx(db, cache, base, index_expr, infer_guard, ctx)
         }
         LuaType::ModuleRef(file_id) => {
             let module_info = db.get_module_index().get_module(*file_id);
             if let Some(module_info) = module_info {
                 if let Some(export_type) = &module_info.export_type {
-                    return infer_member_by_operator(
+                    return infer_member_by_operator_with_ctx(
                         db,
                         cache,
                         export_type,
                         index_expr,
                         infer_guard,
+                        ctx,
                     );
                 } else {
                     return Err(InferFailReason::UnResolveModuleExport(*file_id));
@@ -3465,17 +3522,19 @@ fn infer_member_by_index_merged_table(
     merged_table: &LuaMergedTableType,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
 ) -> InferResult {
     let mut member_types = Vec::new();
     let mut last_resolve_reason = InferFailReason::FieldNotFound;
 
     for component in merged_table.get_types() {
-        match infer_member_by_operator(
+        match infer_member_by_operator_with_ctx(
             db,
             cache,
             component,
             index_expr.clone(),
             &infer_guard.fork(),
+            ctx,
         ) {
             Ok(typ) if !typ.is_never() => member_types.push(typ),
             Ok(_) => {}
@@ -3654,6 +3713,7 @@ fn infer_member_by_index_table(
     cache: &mut LuaInferCache,
     table_range: &InFiled<TextRange>,
     index_expr: LuaIndexMemberExpr,
+    ctx: &mut OperatorLookupContext,
 ) -> InferResult {
     let metatable = db.get_metatable_index().get(table_range);
     match metatable {
@@ -3681,17 +3741,31 @@ fn infer_member_by_index_table(
             }
         }
         None => {
-            let index_key = index_expr.get_index_key().ok_or(InferFailReason::None)?;
-            let key_type = index_key_access_type(db, cache, &index_key)?;
+            let (key_type, access_key) = match ctx.table_key_cache.as_ref() {
+                Some(Ok((key_type, access_key))) => (key_type, access_key),
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    let computed =
+                        (|| -> Result<(LuaType, Option<LuaMemberKey>), InferFailReason> {
+                            let index_key =
+                                index_expr.get_index_key().ok_or(InferFailReason::None)?;
+                            let key_type = index_key_access_type(db, cache, &index_key)?;
+                            let access_key =
+                                LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key).ok();
+                            Ok((key_type, access_key))
+                        })();
+                    let slot = ctx.table_key_cache.insert(computed);
+                    match slot {
+                        Ok((key_type, access_key)) => (&*key_type, &*access_key),
+                        Err(err) => return Err(err.clone()),
+                    }
+                }
+            };
             let owner = LuaMemberOwner::Element(table_range.clone());
-            let access_key = LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key).ok();
             let member_index = db.get_member_index();
             let source_min_position = (member_index.canonical_owner(owner.clone()) != owner)
                 .then(|| InFiled::new(table_range.file_id, table_range.value.start()));
-            // A literal key matches a literal member key only when the two are
-            // equal, so the candidates are that one key plus the
-            // expression-keyed members.
-            let members = match &access_key {
+            let members = match access_key {
                 Some(key @ (LuaMemberKey::Name(_) | LuaMemberKey::Integer(_))) => member_index
                     .get_members_with_key(&owner, key)
                     .map(|mut candidates| {
@@ -3705,16 +3779,13 @@ fn infer_member_by_index_table(
                 _ => member_index.get_members(&owner),
             };
             if let Some(mut members) = members {
-                members.sort_by(|a, b| a.get_key().cmp(b.get_key()));
+                if members.len() > 1 {
+                    members.sort_by(|a, b| a.get_key().cmp(b.get_key()));
+                }
                 let mut member_types = Vec::with_capacity(members.len());
                 let mut matched_inferred_index_key = false;
-                // Track matches independently of the union being non-Unknown:
-                // a matched member whose type is (temporarily) Unknown must not
-                // be confused with "no member matched". This keeps shaped
-                // sequential TableConst rows indexable via the operator path
-                // (MergedTable/Union components), mirroring `infer_table_member`.
                 let mut saw_match = false;
-                let matcher = crate::semantic::member::AccessKeyMatcher::new(&key_type);
+                let matcher = crate::semantic::member::AccessKeyMatcher::new(key_type);
                 for member in members {
                     if !matcher.matches(db, member.get_key()) {
                         continue;
@@ -3745,7 +3816,7 @@ fn infer_member_by_index_table(
                     if table_index_result_may_be_nil(
                         db,
                         cache.get_file_id(),
-                        &key_type,
+                        key_type,
                         matched_inferred_index_key,
                     ) {
                         result_type = TypeOps::Union.apply(db, &result_type, &LuaType::Nil);
@@ -3869,6 +3940,39 @@ fn infer_member_by_index_custom_type(
     prefix_type_id: &LuaTypeDeclId,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
+) -> InferResult {
+    if let Some(cached) = ctx
+        .custom_type_cache
+        .as_ref()
+        .and_then(|map| map.get(prefix_type_id))
+    {
+        return cached.clone();
+    }
+    let prev_saw_cycle = std::mem::replace(&mut ctx.saw_cycle, false);
+    let result = infer_member_by_index_custom_type_uncached(
+        db,
+        cache,
+        prefix_type_id,
+        index_expr,
+        infer_guard,
+        ctx,
+    );
+    let hit_cycle = ctx.saw_cycle || matches!(result, Err(InferFailReason::RecursiveInfer));
+    ctx.saw_cycle = prev_saw_cycle || hit_cycle;
+    if !hit_cycle && let Some(map) = ctx.custom_type_cache.as_mut() {
+        map.insert(prefix_type_id.clone(), result.clone());
+    }
+    result
+}
+
+fn infer_member_by_index_custom_type_uncached(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type_id: &LuaTypeDeclId,
+    index_expr: LuaIndexMemberExpr,
+    infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
 ) -> InferResult {
     infer_guard.check(prefix_type_id)?;
     let type_index = db.get_type_index();
@@ -3877,7 +3981,14 @@ fn infer_member_by_index_custom_type(
         .ok_or(InferFailReason::None)?;
     if type_decl.is_alias() {
         if let Some(origin_type) = type_decl.get_alias_origin(db, None) {
-            return infer_member_by_operator(db, cache, &origin_type, index_expr, infer_guard);
+            return infer_member_by_operator_with_ctx(
+                db,
+                cache,
+                &origin_type,
+                index_expr,
+                infer_guard,
+                ctx,
+            );
         }
         return Err(InferFailReason::None);
     }
@@ -3901,18 +4012,18 @@ fn infer_member_by_index_custom_type(
         }
     }
 
-    // find member by key in super
     if type_decl.is_class()
         && let Some(super_types) =
             visible_super_types_for_index(db, cache, prefix_type_id, &index_expr)
     {
         for super_type in super_types {
-            let result = infer_member_by_operator(
+            let result = infer_member_by_operator_with_ctx(
                 db,
                 cache,
                 &super_type,
                 index_expr.clone(),
                 &infer_guard.fork(),
+                ctx,
             );
             match result {
                 Ok(member_type) => {
@@ -3975,20 +4086,53 @@ fn infer_member_by_index_object(
     Err(InferFailReason::FieldNotFound)
 }
 
+fn can_resolve_member_by_operator(typ: &LuaType) -> bool {
+    matches!(
+        typ,
+        LuaType::Table
+            | LuaType::TableConst(_)
+            | LuaType::Ref(_)
+            | LuaType::Def(_)
+            | LuaType::Array(_)
+            | LuaType::Object(_)
+            | LuaType::MergedTable(_)
+            | LuaType::Union(_)
+            | LuaType::Intersection(_)
+            | LuaType::Generic(_)
+            | LuaType::TableGeneric(_)
+            | LuaType::Instance(_)
+            | LuaType::ModuleRef(_)
+    )
+}
+
 fn infer_member_by_index_union(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     union: &LuaUnionType,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
 ) -> InferResult {
-    let mut member_types = Vec::with_capacity(union.len());
-    // An arm that resolves to Unknown is still a resolved arm, so track that
-    // separately from the accumulated type.
+    let installed_custom_cache = if union.len() >= 4 && ctx.custom_type_cache.is_none() {
+        ctx.custom_type_cache = Some(rustc_hash::FxHashMap::default());
+        true
+    } else {
+        false
+    };
+    let mut member_types = Vec::new();
     let mut saw_match = false;
     for member in union.types() {
-        let result =
-            infer_member_by_operator(db, cache, member, index_expr.clone(), &infer_guard.fork());
+        if !can_resolve_member_by_operator(member) {
+            continue;
+        }
+        let result = infer_member_by_operator_with_ctx(
+            db,
+            cache,
+            member,
+            index_expr.clone(),
+            &infer_guard.fork(),
+            ctx,
+        );
         match result {
             Ok(typ) => {
                 saw_match = true;
@@ -3996,9 +4140,15 @@ fn infer_member_by_index_union(
             }
             Err(InferFailReason::FieldNotFound) => {}
             Err(err) => {
+                if installed_custom_cache {
+                    ctx.custom_type_cache = None;
+                }
                 return Err(err);
             }
         }
+    }
+    if installed_custom_cache {
+        ctx.custom_type_cache = None;
     }
 
     if !saw_match {
@@ -4041,10 +4191,18 @@ fn infer_member_by_index_intersection(
     intersection: &LuaIntersectionType,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
 ) -> InferResult {
     let mut result: Option<LuaType> = None;
     for member in intersection.get_types() {
-        match infer_member_by_operator(db, cache, member, index_expr.clone(), &infer_guard.fork()) {
+        match infer_member_by_operator_with_ctx(
+            db,
+            cache,
+            member,
+            index_expr.clone(),
+            &infer_guard.fork(),
+            ctx,
+        ) {
             Ok(ty) => {
                 result = Some(match result {
                     Some(prev) => intersect_member_types(db, prev, ty),
@@ -4069,6 +4227,7 @@ fn infer_member_by_index_generic(
     generic: &LuaGenericType,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
+    ctx: &mut OperatorLookupContext,
 ) -> InferResult {
     let base_type = generic.get_base_type();
     let type_decl_id = if let LuaType::Ref(id) = base_type {
@@ -4084,12 +4243,13 @@ fn infer_member_by_index_generic(
         .ok_or(InferFailReason::None)?;
     if type_decl.is_alias() {
         if let Some(origin_type) = type_decl.get_alias_origin(db, Some(&substitutor)) {
-            return infer_member_by_operator(
+            return infer_member_by_operator_with_ctx(
                 db,
                 cache,
                 &instantiate_type_generic(db, &origin_type, &substitutor),
                 index_expr.clone(),
                 &infer_guard.fork(),
+                ctx,
             );
         }
         return Err(InferFailReason::None);
@@ -4124,15 +4284,15 @@ fn infer_member_by_index_generic(
         }
     }
 
-    // for supers
     if let Some(supers) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr) {
         for super_type in supers {
-            let result = infer_member_by_operator(
+            let result = infer_member_by_operator_with_ctx(
                 db,
                 cache,
                 &instantiate_type_generic(db, &super_type, &substitutor),
                 index_expr.clone(),
                 &infer_guard.fork(),
+                ctx,
             );
             match result {
                 Ok(member_type) => {
@@ -4237,10 +4397,61 @@ fn get_expr_member_key(
     expr: &LuaExpr,
 ) -> Option<Vec<LuaMemberKey>> {
     let expr_type = infer_expr(db, cache, expr.clone()).ok()?;
-    let mut keys: FxHashSet<LuaMemberKey> = FxHashSet::default();
-    let mut stack = vec![expr_type.clone()];
     let mut visited = FxHashSet::default();
+    let mut stack = Vec::new();
+    match expr_type {
+        LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
+            return Some(vec![LuaMemberKey::Name(name)]);
+        }
+        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
+            return Some(vec![LuaMemberKey::Integer(i)]);
+        }
+        LuaType::TableConst(_) | LuaType::Tuple(_) => {
+            return Some(vec![LuaMemberKey::ExprType(Box::new(expr_type))]);
+        }
+        LuaType::Call(alias_call) => {
+            if alias_call.get_call_kind() != LuaAliasCallKind::KeyOf {
+                return Some(Vec::new());
+            }
+            let operands = alias_call.get_operands();
+            if operands.len() != 1 {
+                return Some(Vec::new());
+            }
+            let Some(members) = get_keyof_members(db, &operands[0]) else {
+                return Some(Vec::new());
+            };
+            let mut keys: Vec<_> = members.into_iter().map(|member| member.key).collect();
+            keys.sort();
+            keys.dedup();
+            return Some(keys);
+        }
+        LuaType::MultiLineUnion(_) | LuaType::Union(_) => {
+            stack.push(expr_type);
+        }
+        LuaType::Ref(id) => {
+            let Some(type_decl) = db.get_type_index().get_type_decl(&id) else {
+                return Some(Vec::new());
+            };
+            if type_decl.is_alias() {
+                if let Some(origin_type) = type_decl.get_alias_origin(db, None) {
+                    if origin_type == LuaType::Ref(id.clone()) {
+                        return Some(Vec::new());
+                    }
+                    visited.insert(LuaType::Ref(id));
+                    stack.push(origin_type);
+                } else {
+                    return Some(vec![LuaMemberKey::ExprType(Box::new(LuaType::Ref(id)))]);
+                }
+            } else if type_decl.is_enum() {
+                return Some(vec![LuaMemberKey::ExprType(Box::new(LuaType::Ref(id)))]);
+            } else {
+                return Some(Vec::new());
+            }
+        }
+        _ => return Some(Vec::new()),
+    }
 
+    let mut keys: FxHashSet<LuaMemberKey> = FxHashSet::default();
     while let Some(current_type) = stack.pop() {
         if !visited.insert(current_type.clone()) {
             continue;
@@ -4298,7 +4509,6 @@ fn get_expr_member_key(
         }
     }
 
-    // Convert to a Vec and sort to ensure deterministic order
     let mut keys: Vec<_> = keys.into_iter().collect();
     keys.sort();
     Some(keys)
@@ -4483,14 +4693,17 @@ mod member_query_memo_tests {
         let module = FileId::new(2);
         let prefix = LuaType::ModuleRef(module);
         let expr = expression();
-        let key = (expr.get_syntax_id(), prefix.clone());
         derivation::lend_keys(KeyTable::default());
         begin();
         assert_eq!(
             infer_member_by_member_key(&db, &mut cache, &prefix, expr.clone()),
             Err(InferFailReason::FieldNotFound)
         );
-        assert!(cache.member_query_cache.provenance(&key).is_some());
+        assert!(
+            cache
+                .member_query_cache_provenance(expr.get_syntax_id(), &prefix)
+                .is_some()
+        );
         derivation::end();
         cache.clear();
         begin();
@@ -4580,8 +4793,7 @@ mod member_query_memo_tests {
         );
         assert!(
             cache
-                .member_query_cache
-                .peek(&(expr.get_syntax_id(), LuaType::ModuleRef(module)))
+                .member_query_cache_peek(expr.get_syntax_id(), &LuaType::ModuleRef(module))
                 .is_none()
         );
         assert!(cache.member_query_in_progress.is_empty());
@@ -4668,18 +4880,22 @@ mod member_query_memo_tests {
         cache
             .expr_in_progress
             .insert(syntax, derivation::scope_mark());
-        assert!(cache.member_query_local_key(syntax, &prefix).is_none());
+        assert!(cache.member_query_local_context().is_none());
         cache.expr_in_progress.clear();
         let previous = cache.set_query_realm(Some(crate::GmodRealm::Server));
-        let realm_key = cache.member_query_local_key(syntax, &prefix).unwrap();
-        assert!(!cache.member_query_local_cache.contains_key(&realm_key));
+        let (realm, gates) = cache.member_query_local_context().unwrap();
+        assert!(
+            cache
+                .get_member_query_local(syntax, &prefix, realm, gates)
+                .is_none()
+        );
         cache.restore_query_realm(previous);
         drop(view);
         let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
         let _recording = derivation::begin(DerivationId::diagnostics(file));
         let view = derivation::view_graph(graph.clone());
-        assert!(cache.member_query_local_key(syntax, &prefix).is_some());
+        assert!(cache.member_query_local_context().is_some());
         assert!(cache.member_query_local_cache.is_empty());
         assert_eq!(
             infer_member_by_member_key(&db, &mut cache, &prefix, expr),
@@ -4702,7 +4918,6 @@ mod member_query_memo_tests {
         let expr = expression();
         let syntax = expr.get_syntax_id();
         let prefix = LuaType::ModuleRef(FileId::new(2));
-        let key = (syntax, prefix.clone());
         let graph = std::sync::Arc::new(derivation::ReaderGraph::default());
         let expected = Err(InferFailReason::FieldNotFound);
         for _ in 0..2 {
@@ -4711,12 +4926,16 @@ mod member_query_memo_tests {
             cache
                 .expr_in_progress
                 .insert(syntax, derivation::scope_mark());
-            assert!(cache.member_query_local_key(syntax, &prefix).is_none());
+            assert!(cache.member_query_local_context().is_none());
             assert_eq!(
                 infer_member_by_member_key(&db, &mut cache, &prefix, expr.clone()),
                 expected
             );
-            assert!(cache.member_query_cache.provenance(&key).is_some());
+            assert!(
+                cache
+                    .member_query_cache_provenance(syntax, &prefix)
+                    .is_some()
+            );
             assert_eq!(
                 infer_member_by_member_key(&db, &mut cache, &prefix, expr.clone()),
                 expected

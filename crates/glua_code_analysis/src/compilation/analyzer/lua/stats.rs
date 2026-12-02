@@ -1,5 +1,3 @@
-use rustc_hash::FxHashSet;
-
 use crate::{
     CacheEntry, DbIndex, FileId, GlobalId, InFiled, InferFailReason, LuaInferCache, LuaMemberKey,
     LuaSemanticDeclId, LuaSignatureId, LuaTypeCache, LuaTypeOwner, TypeOps,
@@ -583,34 +581,33 @@ fn should_skip_ambiguous_unknown_key_table_owner(
 pub(in crate::compilation::analyzer) fn has_multiple_distinct_index_expr_member_owners(
     typ: &LuaType,
 ) -> bool {
-    let mut owners = FxHashSet::default();
-    collect_distinct_index_expr_member_owners(typ, &mut owners);
-    owners.len() > 1
+    let mut first = None;
+    collect_distinct_index_expr_member_owners(typ, &mut first)
 }
 
 fn collect_distinct_index_expr_member_owners(
     typ: &LuaType,
-    owners: &mut FxHashSet<LuaMemberOwner>,
+    first: &mut Option<LuaMemberOwner>,
 ) -> bool {
     match typ {
         LuaType::TableConst(in_file_range) => {
-            insert_index_expr_member_owner(owners, LuaMemberOwner::Element(in_file_range.clone()))
+            insert_index_expr_member_owner(first, LuaMemberOwner::Element(in_file_range.clone()))
         }
         LuaType::Def(def_id) => {
-            insert_index_expr_member_owner(owners, LuaMemberOwner::Type(def_id.clone()))
+            insert_index_expr_member_owner(first, LuaMemberOwner::Type(def_id.clone()))
         }
         LuaType::Ref(ref_id) => {
-            insert_index_expr_member_owner(owners, LuaMemberOwner::Type(ref_id.clone()))
+            insert_index_expr_member_owner(first, LuaMemberOwner::Type(ref_id.clone()))
         }
         LuaType::Instance(instance) => insert_index_expr_member_owner(
-            owners,
+            first,
             LuaMemberOwner::Element(instance.get_range().clone()),
         ),
-        LuaType::TableOf(inner) => collect_distinct_index_expr_member_owners(inner, owners),
-        LuaType::TypeGuard(inner) => collect_distinct_index_expr_member_owners(inner, owners),
+        LuaType::TableOf(inner) => collect_distinct_index_expr_member_owners(inner, first),
+        LuaType::TypeGuard(inner) => collect_distinct_index_expr_member_owners(inner, first),
         LuaType::Union(union) => {
             for typ in union.types() {
-                if collect_distinct_index_expr_member_owners(typ, owners) {
+                if collect_distinct_index_expr_member_owners(typ, first) {
                     return true;
                 }
             }
@@ -618,7 +615,7 @@ fn collect_distinct_index_expr_member_owners(
         }
         LuaType::Intersection(intersection) => {
             for typ in intersection.get_types() {
-                if collect_distinct_index_expr_member_owners(typ, owners) {
+                if collect_distinct_index_expr_member_owners(typ, first) {
                     return true;
                 }
             }
@@ -633,10 +630,10 @@ fn collect_distinct_index_expr_member_owners(
             .get_types()
             .iter()
             .find_map(representative_index_expr_member_owner)
-            .is_some_and(|owner| insert_index_expr_member_owner(owners, owner)),
+            .is_some_and(|owner| insert_index_expr_member_owner(first, owner)),
         LuaType::MultiLineUnion(union) => {
             for (typ, _) in union.get_unions() {
-                if collect_distinct_index_expr_member_owners(typ, owners) {
+                if collect_distinct_index_expr_member_owners(typ, first) {
                     return true;
                 }
             }
@@ -676,11 +673,16 @@ fn representative_index_expr_member_owner(typ: &LuaType) -> Option<LuaMemberOwne
 }
 
 fn insert_index_expr_member_owner(
-    owners: &mut FxHashSet<LuaMemberOwner>,
+    first: &mut Option<LuaMemberOwner>,
     owner: LuaMemberOwner,
 ) -> bool {
-    owners.insert(owner);
-    owners.len() > 1
+    match first {
+        Some(existing) => *existing != owner,
+        None => {
+            *first = Some(owner);
+            false
+        }
+    }
 }
 
 fn try_resolve_scoped_class_prefix_member_owner(

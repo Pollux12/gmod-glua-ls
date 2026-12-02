@@ -5,7 +5,7 @@ use std::sync::Arc;
 use glua_parser::LuaSyntaxId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{CacheEntry, FlowEntries, LuaInferCache, TrackedMap, VarRefCacheKey};
+use super::{CacheEntry, FlowEntries, LuaInferCache, MemberQueryMemo, TrackedMap, VarRefCacheKey};
 use crate::db_index::derivation::Provenance;
 use crate::{LuaFunctionType, LuaType};
 
@@ -74,7 +74,6 @@ impl MemoFootprint {
         }
         tracked!(
             expr_cache,
-            member_query_cache,
             call_arg_types_cache,
             condition_flow_cache,
             flow_node_realm_cache,
@@ -88,10 +87,24 @@ impl MemoFootprint {
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,
             dynamic_field_definition_syntax_cache,
+            dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
             owner_raw_member_type_cache,
             gamemode_class_cache,
         );
+        let member_query_cache = &cache.member_query_cache;
+        self.table(
+            "member_query_cache",
+            member_query_cache.values().map(Vec::len).sum(),
+            table_bytes::<(LuaSyntaxId, Vec<MemberQueryMemo>)>(member_query_cache.capacity())
+                + member_query_cache
+                    .values()
+                    .map(|bucket| bucket.capacity() * std::mem::size_of::<MemberQueryMemo>())
+                    .sum::<usize>(),
+        );
+        for (_, _, provenance) in member_query_cache.values().flatten() {
+            self.provenance(provenance);
+        }
         let call_cache = &cache.call_cache;
         self.table(
             "call_cache",

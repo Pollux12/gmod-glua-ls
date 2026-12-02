@@ -29,7 +29,14 @@ use crate::{
     },
 };
 
-pub type MemberQueryLocalKey = (LuaSyntaxId, LuaType, Option<GmodRealm>, Gates);
+pub type MemberQueryMemo = (LuaType, Result<LuaType, InferFailReason>, Provenance);
+
+pub type MemberQueryLocalEntry = (
+    LuaType,
+    Option<GmodRealm>,
+    Gates,
+    Result<LuaType, InferFailReason>,
+);
 
 pub type FlowCacheInnerKey = (FlowId, GmodRealm, FlowOrigin);
 
@@ -171,9 +178,9 @@ pub struct LuaInferCache {
     config: CacheOptions,
     transaction: Option<Box<transaction::CacheUndo>>,
     pub expr_cache: TrackedMap<LuaSyntaxId, CacheEntry<LuaType>>,
-    pub member_query_cache: TrackedMap<(LuaSyntaxId, LuaType), Result<LuaType, InferFailReason>>,
+    pub member_query_cache: FxHashMap<LuaSyntaxId, Vec<MemberQueryMemo>>,
     pub member_query_in_progress: Vec<(LuaSyntaxId, LuaType)>,
-    pub member_query_local_cache: FxHashMap<MemberQueryLocalKey, Result<LuaType, InferFailReason>>,
+    pub member_query_local_cache: FxHashMap<LuaSyntaxId, Vec<MemberQueryLocalEntry>>,
     member_query_local_scope: derivation::ScopeMark,
     /// Expressions being inferred, and where each began: reaching one again
     /// is a recursion cut.
@@ -364,6 +371,8 @@ pub struct LuaInferCache {
     pub dynamic_field_type_cache: TrackedMap<LuaMemberId, Option<LuaType>>,
     pub dynamic_field_definition_syntax_cache:
         TrackedMap<InFiled<TextRange>, DynamicFieldDefinitionSyntax>,
+    pub dynamic_field_shared_prefix_cache:
+        TrackedMap<(u32, usize, VarRefCacheKey), (usize, Option<LuaType>)>,
     /// Dynamic fields being resolved, and where each began: a read of one is a
     /// recursion cut.
     pub dynamic_field_resolving: FxHashMap<LuaMemberId, derivation::ScopeMark>,
@@ -442,6 +451,7 @@ impl LuaInferCache {
             local_class_table_member_ids_cache: Default::default(),
             dynamic_field_type_cache: Default::default(),
             dynamic_field_definition_syntax_cache: Default::default(),
+            dynamic_field_shared_prefix_cache: Default::default(),
             dynamic_field_resolving: Default::default(),
             vgui_parent_fallback_calls: Default::default(),
             vgui_parent_chain_calls: Default::default(),
@@ -452,11 +462,7 @@ impl LuaInferCache {
         }
     }
 
-    pub fn member_query_local_key(
-        &mut self,
-        syntax: LuaSyntaxId,
-        prefix: &LuaType,
-    ) -> Option<MemberQueryLocalKey> {
+    pub fn member_query_local_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
         if !self.config.analysis_phase.is_diagnostics()
             || derivation::current() != Some(derivation::DerivationId::diagnostics(self.file_id))
             || !self.expr_in_progress.is_empty()
@@ -473,11 +479,113 @@ impl LuaInferCache {
             self.member_query_local_scope = scope;
         }
         Some((
-            syntax,
-            prefix.clone(),
             self.flow_query_realm.map(|(realm, _)| realm),
             self.view_gates(),
         ))
+    }
+
+    pub fn get_member_query_local(
+        &self,
+        syntax_id: LuaSyntaxId,
+        prefix_type: &LuaType,
+        realm: Option<GmodRealm>,
+        gates: Gates,
+    ) -> Option<Result<LuaType, InferFailReason>> {
+        self.member_query_local_cache
+            .get(&syntax_id)
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|(ty, r, g, _)| *r == realm && *g == gates && ty == prefix_type)
+            })
+            .map(|(_, _, _, value)| value.clone())
+    }
+
+    pub fn insert_member_query_local(
+        &mut self,
+        syntax_id: LuaSyntaxId,
+        prefix_type: LuaType,
+        realm: Option<GmodRealm>,
+        gates: Gates,
+        value: Result<LuaType, InferFailReason>,
+    ) {
+        let bucket = self
+            .member_query_local_cache
+            .entry(syntax_id)
+            .or_insert_with(|| Vec::with_capacity(1));
+        match bucket
+            .iter_mut()
+            .find(|(ty, r, g, _)| *r == realm && *g == gates && *ty == prefix_type)
+        {
+            Some(slot) => slot.3 = value,
+            None => bucket.push((prefix_type, realm, gates, value)),
+        }
+    }
+
+    #[track_caller]
+    pub fn get_member_query_cache(
+        &mut self,
+        syntax_id: LuaSyntaxId,
+        prefix_type: &LuaType,
+    ) -> Option<Result<LuaType, InferFailReason>> {
+        let lookup = self.lookup();
+        let bucket = self.member_query_cache.get_mut(&syntax_id)?;
+        let at = bucket.iter().position(|(ty, _, _)| ty == prefix_type)?;
+        match derivation::reuse(&bucket[at].2, lookup.gates, &self.keyed, lookup.realm) {
+            Reuse::Held => Some(bucket[at].1.clone()),
+            Reuse::Stale => {
+                self.capture_member_query(&syntax_id);
+                if let Some(bucket) = self.member_query_cache.get_mut(&syntax_id) {
+                    let _ = bucket.swap_remove(at);
+                }
+                None
+            }
+            Reuse::Elsewhere => None,
+        }
+    }
+
+    pub fn insert_member_query_cache(
+        &mut self,
+        syntax_id: LuaSyntaxId,
+        prefix_type: LuaType,
+        value: Result<LuaType, InferFailReason>,
+        provenance: Provenance,
+    ) {
+        self.capture_member_query(&syntax_id);
+        let bucket = self
+            .member_query_cache
+            .entry(syntax_id)
+            .or_insert_with(|| Vec::with_capacity(1));
+        match bucket.iter_mut().find(|(ty, _, _)| *ty == prefix_type) {
+            Some(slot) => *slot = (prefix_type, value, provenance),
+            None => bucket.push((prefix_type, value, provenance)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn member_query_cache_provenance(
+        &self,
+        syntax_id: LuaSyntaxId,
+        prefix_type: &LuaType,
+    ) -> Option<&Provenance> {
+        self.member_query_cache
+            .get(&syntax_id)?
+            .iter()
+            .find(|(ty, _, _)| ty == prefix_type)
+            .map(|(_, _, provenance)| provenance)
+    }
+
+    #[cfg(test)]
+    pub fn member_query_cache_peek(
+        &self,
+        syntax_id: LuaSyntaxId,
+        prefix_type: &LuaType,
+    ) -> Option<&Result<LuaType, InferFailReason>> {
+        self.member_query_cache
+            .get(&syntax_id)?
+            .iter()
+            .find(|(ty, _, _)| ty == prefix_type)
+            .map(|(_, value, _)| value)
     }
 
     pub fn get_config(&self) -> &CacheOptions {
@@ -815,7 +923,6 @@ impl LuaInferCache {
     pub fn clear(&mut self) {
         self.expr_cache.clear_local();
         self.condition_flow_cache.clear_local();
-        self.member_query_cache.clear_local();
         self.member_query_in_progress.clear();
         self.normal_flow_in_progress.clear();
         self.member_query_local_cache.clear();
@@ -859,6 +966,7 @@ impl LuaInferCache {
         self.owner_raw_member_type_cache.clear_local();
         self.dynamic_field_type_cache.clear_local();
         self.dynamic_field_definition_syntax_cache.clear_local();
+        self.dynamic_field_shared_prefix_cache.clear_local();
         self.dynamic_field_resolving.clear();
         self.vgui_parent_fallback_calls.clear();
         self.vgui_parent_chain_calls.clear();
@@ -922,7 +1030,6 @@ impl LuaInferCache {
         }
         release!(
             expr_cache,
-            member_query_cache,
             call_arg_types_cache,
             condition_flow_cache,
             flow_node_realm_cache,
@@ -936,6 +1043,7 @@ impl LuaInferCache {
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,
             dynamic_field_definition_syntax_cache,
+            dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
             owner_raw_member_type_cache,
             gamemode_class_cache,
@@ -1001,13 +1109,22 @@ impl LuaInferCache {
         entry: CacheEntry<Arc<LuaType>>,
         provenance: Option<Provenance>,
     ) {
-        if provenance.is_none() {
-            self.flow_local_keys.push(cache_key.clone());
-        }
-        if provenance.is_some() {
+        let is_local = provenance.is_none();
+        if !is_local {
             self.touch_flow(cache_key);
         }
+        if let Some(by_flow) = self.flow_node_cache.get_mut(cache_key) {
+            let had_local = by_flow.has_local();
+            by_flow.insert((flow_id, query_realm, origin), entry, provenance);
+            if is_local && !had_local {
+                self.flow_local_keys.push(cache_key.clone());
+            }
+            return;
+        }
         self.capture_new_flow(cache_key);
+        if is_local {
+            self.flow_local_keys.push(cache_key.clone());
+        }
         self.flow_node_cache
             .entry(cache_key.clone())
             .or_default()
@@ -1024,15 +1141,32 @@ impl LuaInferCache {
         entry: CacheEntry<Arc<LuaType>>,
         provenance: Option<Provenance>,
     ) {
-        if provenance.is_none() {
-            self.flow_local_keys.push(cache_key.clone());
-        }
-        if provenance.is_some() {
+        let is_local = provenance.is_none();
+        if !is_local {
             self.touch_flow(cache_key);
         }
+        if let Some(by_flow) = self.flow_node_cache.get_mut(cache_key) {
+            let had_local = by_flow.has_local();
+            by_flow.reserve_for(visited_flow_ids.len() + 1, !is_local);
+            for visited_flow_id in visited_flow_ids {
+                by_flow.insert(
+                    (*visited_flow_id, query_realm, origin),
+                    entry.clone(),
+                    provenance.clone(),
+                );
+            }
+            by_flow.insert((flow_id, query_realm, origin), entry, provenance);
+            if is_local && !had_local {
+                self.flow_local_keys.push(cache_key.clone());
+            }
+            return;
+        }
         self.capture_new_flow(cache_key);
+        if is_local {
+            self.flow_local_keys.push(cache_key.clone());
+        }
         let by_flow = self.flow_node_cache.entry(cache_key.clone()).or_default();
-        by_flow.reserve_for(visited_flow_ids.len() + 1, provenance.is_some());
+        by_flow.reserve_for(visited_flow_ids.len() + 1, !is_local);
         for visited_flow_id in visited_flow_ids {
             by_flow.insert(
                 (*visited_flow_id, query_realm, origin),

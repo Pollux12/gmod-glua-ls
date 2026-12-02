@@ -569,41 +569,63 @@ fn shared_prefix_type(
         } else {
             0
         };
-        for &idx in &bucket[start..] {
-            if idx >= at {
-                break;
+        if bucket.get(start).is_some_and(|&first| first < at) {
+            let cache_key = (class, start, crate::semantic::VarRefCacheKey::from(var_ref));
+            if cache
+                .dynamic_field_shared_prefix_cache
+                .peek(&cache_key)
+                .is_some_and(|(first_idx, _)| *first_idx < at)
+                && let Some((_, cached_type)) = cache.tracked_get(
+                    |cache| &mut cache.dynamic_field_shared_prefix_cache,
+                    &cache_key,
+                )
+            {
+                return cached_type.or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
             }
-            let earlier = &sites.targets[idx];
-            let Some(node) = earlier.statement.to_node_from_root(root.syntax()) else {
-                continue;
-            };
-            let Some((_, index_expr, value_expr)) = field_definition_sites(db, file_id, &node)
-                .into_iter()
-                .find(|(var, _, _)| *var == earlier.var)
-            else {
-                continue;
-            };
-            let Some(earlier_prefix) = index_expr.get_prefix_expr() else {
-                continue;
-            };
-            if PrefixKey::from_expr(db, cache, &earlier_prefix) != *key {
-                continue;
+            let frame = crate::db_index::derivation::open_frame();
+            for &idx in &bucket[start..] {
+                if idx >= at {
+                    break;
+                }
+                let earlier = &sites.targets[idx];
+                let Some(node) = earlier.statement.to_node_from_root(root.syntax()) else {
+                    continue;
+                };
+                let Some((_, index_expr, value_expr)) = field_definition_sites(db, file_id, &node)
+                    .into_iter()
+                    .find(|(var, _, _)| *var == earlier.var)
+                else {
+                    continue;
+                };
+                let Some(earlier_prefix) = index_expr.get_prefix_expr() else {
+                    continue;
+                };
+                if PrefixKey::from_expr(db, cache, &earlier_prefix) != *key {
+                    continue;
+                }
+                let Some(reached) = reach_target(
+                    db,
+                    cache,
+                    root,
+                    sites,
+                    mode,
+                    &index_expr,
+                    value_expr.as_ref(),
+                ) else {
+                    continue;
+                };
+                let informative = infer_expr(db, cache, reached.prefix_expr)
+                    .ok()
+                    .filter(crate::db_index::is_informative_type);
+                cache.tracked_insert(
+                    |cache| &mut cache.dynamic_field_shared_prefix_cache,
+                    cache_key,
+                    (idx, informative.clone()),
+                    frame,
+                );
+                return informative.or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
             }
-            let Some(reached) = reach_target(
-                db,
-                cache,
-                root,
-                sites,
-                mode,
-                &index_expr,
-                value_expr.as_ref(),
-            ) else {
-                continue;
-            };
-            return infer_expr(db, cache, reached.prefix_expr)
-                .ok()
-                .filter(crate::db_index::is_informative_type)
-                .or_else(|| infer_expr(db, cache, prefix_expr.clone()).ok());
+            let _ = cache.close_frame(frame);
         }
     }
     infer_expr(db, cache, prefix_expr.clone()).ok()
@@ -862,7 +884,11 @@ pub(super) fn apply_site_dynamic_fields(
     for (owner, field_name, _, range) in propagated {
         index.add_propagated_field(site, owner, field_name, range);
     }
-    let wildcard_definitions = wildcards.iter().cloned().collect::<FxHashSet<_>>();
+    let wildcard_definitions = if !finite.is_empty() && !wildcards.is_empty() {
+        wildcards.iter().cloned().collect::<FxHashSet<_>>()
+    } else {
+        FxHashSet::default()
+    };
     for (owner, _, range) in wildcards {
         index.add_wildcard_definition(site, owner, range);
     }
@@ -2163,20 +2189,23 @@ fn collect_string_const_names(typ: &LuaType, names: &mut Vec<SmolStr>) {
 /// `undefined-field` when user code accesses entity fields through a
 /// base-class reference.  Shared by the initial pass and the settled
 /// re-derivation so both file the same propagated field set.
+fn is_scripted_class_scope_global(config: &crate::Emmyrc, name: &str) -> bool {
+    config
+        .gmod
+        .scripted_class_scopes
+        .resolved_definitions_slice()
+        .iter()
+        .any(|definition| {
+            definition.class_global == name || definition.aliases.iter().any(|alias| alias == name)
+        })
+}
+
 fn propagate_dynamic_fields_to_super_types(
     db: &DbIndex,
     collected: &[(DynamicFieldOwner, SmolStr, crate::FileId, rowan::TextRange)],
 ) -> Vec<(DynamicFieldOwner, SmolStr, crate::FileId, rowan::TextRange)> {
-    // The authoring globals of scripted-class scopes (`ENT`, `SWEP`,
-    // `TOOL`, `GM`, and their aliases) are supers of *every* per-file
-    // scoped class, so propagating there pools each file's fields onto
-    // one table the whole workspace writes. Those scopes are per-file
-    // by design: a `---@type SWEP` read is a read of the generic
-    // authoring table, not of any one weapon, so it should see the
-    // annotated `SWEP` fields and not every weapon's private ones.
-    let mut scoped_globals_by_config: Vec<(&std::sync::Arc<crate::Emmyrc>, FxHashSet<&str>)> =
-        Vec::new();
     let mut propagated = Vec::new();
+    let mut super_types = Vec::new();
     for (owner, field_name, file_id, range) in collected {
         if let DynamicFieldOwner::Table(table) = owner {
             if let Some(prototype) = metatable_index_owner(db, table)
@@ -2190,32 +2219,11 @@ fn propagate_dynamic_fields_to_super_types(
             continue;
         };
         let config = db.get_file_emmyrc(*file_id);
-        let position = match scoped_globals_by_config
-            .iter()
-            .position(|(group, _)| std::sync::Arc::ptr_eq(group, config))
-        {
-            Some(position) => position,
-            None => {
-                let scoped_globals = config
-                    .gmod
-                    .scripted_class_scopes
-                    .resolved_definitions_slice()
-                    .iter()
-                    .flat_map(|definition| {
-                        std::iter::once(definition.class_global.as_str())
-                            .chain(definition.aliases.iter().map(String::as_str))
-                    })
-                    .collect();
-                scoped_globals_by_config.push((config, scoped_globals));
-                scoped_globals_by_config.len() - 1
-            }
-        };
-        let scoped_globals = &scoped_globals_by_config[position].1;
-        let mut super_types = Vec::new();
+        super_types.clear();
         type_id.collect_super_types(db, &mut super_types);
-        for super_type in super_types {
-            if let LuaType::Ref(super_id) = &super_type
-                && !scoped_globals.contains(super_id.get_name())
+        for super_type in &super_types {
+            if let LuaType::Ref(super_id) = super_type
+                && !is_scripted_class_scope_global(config, super_id.get_name())
             {
                 propagated.push((
                     DynamicFieldOwner::Type(super_id.clone()),
@@ -2362,6 +2370,32 @@ fn collect_for_written_type(
     result: &mut Vec<CollectedField>,
     propagated: &mut Vec<CollectedField>,
 ) {
+    match typ {
+        LuaType::Ref(id) | LuaType::Def(id) => {
+            if !contains_gmod_null_type(db, typ) {
+                result.push((
+                    DynamicFieldOwner::Type(id.clone()),
+                    field_name.clone(),
+                    file_id,
+                    range,
+                ));
+            }
+            return;
+        }
+        LuaType::TableConst(table_range) => {
+            result.push((
+                crate::canonical_dynamic_field_owner(
+                    db,
+                    DynamicFieldOwner::Table(table_range.clone()),
+                ),
+                field_name.clone(),
+                file_id,
+                range,
+            ));
+            return;
+        }
+        _ => {}
+    }
     let mut visited = rustc_hash::FxHashSet::default();
     collect_for_type_inner(
         db,
