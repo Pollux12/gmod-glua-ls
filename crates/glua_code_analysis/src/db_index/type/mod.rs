@@ -1952,6 +1952,7 @@ impl LuaTypeIndex {
                 children.retain(|child| child != decl_id);
                 if children.is_empty() {
                     self.sub_types.remove(base_id);
+                    derivation::note_write(|| FactKey::HasSubTypes(base_id.clone()));
                 }
                 derivation::note_write(|| FactKey::SubTypes(base_id.clone()));
             }
@@ -2441,8 +2442,12 @@ impl LuaTypeIndex {
         if let Some(base_id) = base_id {
             let children = self.sub_types.entry(base_id.clone()).or_default();
             if !children.contains(&decl_id) {
+                let was_empty = children.is_empty();
                 children.push(decl_id.clone());
                 derivation::note_write(|| FactKey::SubTypes(base_id.clone()));
+                if was_empty {
+                    derivation::note_write(|| FactKey::HasSubTypes(base_id.clone()));
+                }
             }
         }
         true
@@ -2546,6 +2551,13 @@ impl LuaTypeIndex {
                 self.type_bound_decls.remove(&type_id);
             }
         }
+    }
+
+    pub fn has_direct_sub_types(&self, decl_id: &LuaTypeDeclId) -> bool {
+        derivation::note_read(|| FactKey::HasSubTypes(decl_id.clone()));
+        self.sub_types
+            .get(decl_id)
+            .is_some_and(|children| !children.is_empty())
     }
 
     /// The direct subclasses of `decl_id`, unordered. Each child's declaration
@@ -3973,6 +3985,17 @@ impl LuaTypeIndex {
             FactKey::TypeGenericParams(decl_id) => {
                 derivation::fingerprint_opt(self.generic_params.get(decl_id))
             }
+            FactKey::HasSubTypes(decl_id) => {
+                if self
+                    .sub_types
+                    .get(decl_id)
+                    .is_some_and(|children| !children.is_empty())
+                {
+                    derivation::fingerprint_of(&true)
+                } else {
+                    derivation::ABSENT
+                }
+            }
             FactKey::SubTypes(decl_id) => {
                 let Some(children) = self.sub_types.get(decl_id) else {
                     return derivation::ABSENT;
@@ -4303,6 +4326,7 @@ impl LuaIndex for LuaTypeIndex {
                     children.sort_by(LuaTypeDeclId::stable_cmp);
                     if children.is_empty() {
                         self.sub_types.remove(&base_id);
+                        derivation::note_write(|| FactKey::HasSubTypes(base_id.clone()));
                     }
                 }
                 derivation::note_write(|| FactKey::SubTypes(base_id.clone()));
@@ -4549,6 +4573,7 @@ impl LuaTypeIndex {
         }
         for decl_id in self.sub_types.keys() {
             derivation::note_write(|| FactKey::SubTypes(decl_id.clone()));
+            derivation::note_write(|| FactKey::HasSubTypes(decl_id.clone()));
         }
         for (type_id, decls) in &self.type_bound_decls {
             for decl_id in decls {

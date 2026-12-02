@@ -502,6 +502,7 @@ pub enum FactKey {
     DynamicFieldSite(InFiled<TextRange>),
     /// The direct subtypes of a type declaration.
     SubTypes(LuaTypeDeclId),
+    HasSubTypes(LuaTypeDeclId),
     /// The declarations of one file whose stored type names a class.
     BoundDecls(LuaTypeDeclId, FileId),
     /// The positional claim on a local's type.
@@ -1543,6 +1544,7 @@ impl FactKey {
             | K::TypeGenericParams(_)
             | K::SourceTypeDecl(_)
             | K::SubTypes(_)
+            | K::HasSubTypes(_)
             | K::TypeDeclScan
             | K::MemberKey(_)
             | K::GlobalPath(_)

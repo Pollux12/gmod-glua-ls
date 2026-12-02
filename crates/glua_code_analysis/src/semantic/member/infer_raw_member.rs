@@ -203,7 +203,7 @@ fn infer_owner_raw_member_type(
     };
 
     let matcher = super::AccessKeyMatcher::new(&access_key_type);
-    let mut result_type = LuaType::Never;
+    let mut member_types = Vec::new();
     for member in owner_members {
         if !matcher.matches(db, member.get_key()) {
             continue;
@@ -214,9 +214,13 @@ fn infer_owner_raw_member_type(
             .get_type_cache(&member.get_id().into())
             .map(|it| it.as_type().clone())
             .unwrap_or(LuaType::Unknown);
-        result_type = TypeOps::Union.apply(db, &result_type, &member_type);
+        member_types.push(member_type);
     }
 
+    if member_types.is_empty() {
+        return Err(InferFailReason::FieldNotFound);
+    }
+    let mut result_type = TypeOps::union_all(db, member_types);
     if result_type.is_never() {
         return Err(InferFailReason::FieldNotFound);
     }

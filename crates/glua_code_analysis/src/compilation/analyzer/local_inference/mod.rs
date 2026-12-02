@@ -1087,8 +1087,8 @@ fn collect_unguarded_child_file(
                     .filter(|name| name.get_range() == cell.range)?;
                 let index_expr = name_expr
                     .syntax()
-                    .ancestors()
-                    .find_map(LuaIndexExpr::cast)
+                    .parent()
+                    .and_then(LuaIndexExpr::cast)
                     .filter(|index| {
                         index
                             .get_prefix_expr()
@@ -1157,6 +1157,9 @@ fn collect_unguarded_child_file(
             }
             continue;
         };
+        if !db.get_type_index().has_direct_sub_types(&base_id) {
+            continue;
+        }
         for (name_expr, index_expr) in &all_sites {
             if let Some(profile) = &mut profile {
                 profile.references_scanned += 1;
@@ -1470,42 +1473,35 @@ fn collect_member_path_unguarded_child_evidence(
     index_expr: &LuaIndexExpr,
 ) {
     let file_id = evidence.file_id;
+    if is_assignment_target(index_expr) || is_condition_evidence(index_expr) {
+        return;
+    }
     let Some(index_key) = index_expr.get_index_key() else {
         return;
     };
+    let Some(prefix) = receiver.get_prefix_expr() else {
+        return;
+    };
+    if let Some(root_type) = evidence.declared_root_type
+        && matches!(prefix, LuaExpr::NameExpr(_))
+        && !root_type.contains_object_type()
+        && unguarded_child_base_id(root_type).is_none()
+        && !root_type.is_unknown()
+    {
+        return;
+    }
     if LuaMemberKey::index_key_is_dynamic(db, cache, &index_key) {
         return;
     }
     let Ok(member_key) = LuaMemberKey::from_index_key(db, cache, &index_key) else {
         return;
     };
-    if is_assignment_target(index_expr) {
-        return;
-    }
-    if is_condition_evidence(index_expr) {
-        return;
-    }
     let Some(receiver_key) = receiver
         .get_index_key()
         .and_then(|key| LuaMemberKey::from_index_key(db, cache, &key).ok())
     else {
         return;
     };
-    let Some(prefix) = receiver.get_prefix_expr() else {
-        return;
-    };
-    let receiver_assigned = member_path_assigned_before(
-        db,
-        cache,
-        db.get_flow_index().get_flow_tree(&file_id),
-        receiver,
-    );
-    // At the first level the prefix is the root declaration, whose type is
-    // already resolved for its whole reference set; reading it off the name
-    // expression would run a flow walk per use, and the child lookup below rules
-    // most uses out before narrowing matters. Deeper levels have no such
-    // shortcut and infer their prefix, which the narrowed type below then reads
-    // back from the same cache.
     let prefix_type = match evidence.declared_root_type {
         Some(typ) if matches!(prefix, LuaExpr::NameExpr(_)) => typ.clone(),
         _ => match infer_expr(db, cache, prefix) {
@@ -1513,23 +1509,16 @@ fn collect_member_path_unguarded_child_evidence(
             Err(_) => return,
         },
     };
-    // The path is only worth narrowing if the thing it is read from is itself
-    // settled: a structural object, or a declared class.
     if !prefix_type.contains_object_type()
         && unguarded_child_base_id(&prefix_type).is_none()
         && !prefix_type.is_unknown()
     {
         return;
     }
-    // `infer_raw_member_type` answers from the member and type indexes alone: it
-    // takes no file and no offset, and the cache it is handed only memoises a
-    // lookup keyed by the same type and member. The pair is therefore the whole
-    // key, and the indexes it reads do not change until this pass publishes.
     let declared_base = match evidence
         .declared_path_bases
         .get(&(prefix_type.clone(), receiver_key.clone()))
     {
-        _ if receiver_assigned => None,
         Some(hit) => hit.clone(),
         None => {
             let resolved = crate::semantic::infer_raw_member_type_with_cache(
@@ -1548,8 +1537,16 @@ fn collect_member_path_unguarded_child_evidence(
             resolved
         }
     };
+    let declared_base = declared_base.and_then(|pair| {
+        let assigned = member_path_assigned_before(
+            db,
+            cache,
+            db.get_flow_index().get_flow_tree(&file_id),
+            receiver,
+        );
+        (!assigned).then_some(pair)
+    });
     let indexed_into = member_path_parent(index_expr).is_some();
-    let receiver_ref = get_var_expr_var_ref_id(db, cache, LuaExpr::IndexExpr(receiver.clone()));
     let base_has_visible_member = |base_id: &LuaTypeDeclId| {
         type_has_visible_member_at_use(
             db,
@@ -1560,38 +1557,35 @@ fn collect_member_path_unguarded_child_evidence(
             index_expr.get_position(),
         )
     };
-    let (base_id, current) = match declared_base {
-        // The declaration already names the base, so the child lookup can rule
-        // the use out before its narrowed type is worth computing.
+    let (base_id, current, receiver_ref) = match declared_base {
         Some((declared, base_id)) => {
-            if base_has_visible_member(&base_id)
-                || nearest_subtypes_with_member(
-                    db,
-                    cache,
-                    evidence.subtypes_with_member,
-                    &base_id,
-                    &member_key,
-                    indexed_into,
-                    receiver_ref.as_ref(),
-                )
-                .is_none()
+            if !db.get_type_index().has_direct_sub_types(&base_id)
+                || base_has_visible_member(&base_id)
+            {
+                return;
+            }
+            let receiver_ref =
+                get_var_expr_var_ref_id(db, cache, LuaExpr::IndexExpr(receiver.clone()));
+            if nearest_subtypes_with_member(
+                db,
+                cache,
+                evidence.subtypes_with_member,
+                &base_id,
+                &member_key,
+                indexed_into,
+                receiver_ref.as_ref(),
+            )
+            .is_none()
             {
                 return;
             }
             let current = infer_expr(db, cache, LuaExpr::IndexExpr(receiver.clone()))
                 .unwrap_or(LuaType::Unknown);
-            // A real flow guard wins, exactly as it does for a plain declaration.
             if !unguarded_child_current_matches_base(&current, &declared, &base_id) {
                 return;
             }
-            (base_id, current)
+            (base_id, current, receiver_ref)
         }
-        // Nothing is declared for this path, or an assignment replaced it, so a
-        // guard or the assigned value is the only thing that could have given it
-        // a base. A base read back from this pass's own
-        // published narrowing is not one: scoring against it would descend one
-        // more level of the class tree per round, so the receiver's pre-pass
-        // type is used instead.
         None => {
             let current =
                 published_unguarded_child_base(db, file_id, receiver).unwrap_or_else(|| {
@@ -1601,10 +1595,14 @@ fn collect_member_path_unguarded_child_evidence(
             let Some(base_id) = unguarded_child_base_id(&current) else {
                 return;
             };
-            if base_has_visible_member(&base_id) {
+            if !db.get_type_index().has_direct_sub_types(&base_id)
+                || base_has_visible_member(&base_id)
+            {
                 return;
             }
-            (base_id, current)
+            let receiver_ref =
+                get_var_expr_var_ref_id(db, cache, LuaExpr::IndexExpr(receiver.clone()));
+            (base_id, current, receiver_ref)
         }
     };
     let Some(children) = nearest_subtypes_with_member(
@@ -2438,6 +2436,9 @@ fn nearest_subtypes_with_member(
     indexed_into: bool,
     receiver: Option<&VarRefId>,
 ) -> Option<Arc<[LuaTypeDeclId]>> {
+    if !db.get_type_index().has_direct_sub_types(base_id) {
+        return None;
+    }
     memo.entry((
         base_id.clone(),
         member_key.clone(),

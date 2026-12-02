@@ -67,6 +67,14 @@ use super::{
 };
 
 /// The tables a member lookup is walking, the per-call table whose base
+struct HoistedIndexAccess {
+    syntax_id: glua_parser::LuaSyntaxId,
+    index_key: Option<LuaIndexKey>,
+    member_key: Option<Result<LuaMemberKey, InferFailReason>>,
+    member_key_or_unknown: Option<Result<LuaMemberKey, InferFailReason>>,
+    site_realm: Option<crate::GmodRealm>,
+}
+
 /// the lookup is reading through, and whether it reached the current class
 /// from one of its subclasses.
 #[derive(Default)]
@@ -78,6 +86,7 @@ struct TableMemberLookupGuard {
     /// active while walking a large union of sibling subclasses (e.g. PAC3
     /// part types sharing `pac_part_base`).
     inherited_cache: Option<rustc_hash::FxHashMap<LuaTypeDeclId, InferResult>>,
+    hoisted_access: Option<HoistedIndexAccess>,
     /// Set if an inheritance cycle (`RecursiveInfer`) was hit during the
     /// current `infer_inherited_member` call so cycle-dependent results are
     /// never cached across sibling arms.
@@ -91,6 +100,69 @@ impl TableMemberLookupGuard {
 
     fn remove(&mut self, table: &InFiled<TextRange>) {
         self.tables.remove(table);
+    }
+
+    fn resolve_index_key(&self, index_expr: &LuaIndexMemberExpr) -> Option<LuaIndexKey> {
+        if let Some(hoisted) = &self.hoisted_access
+            && hoisted.syntax_id == index_expr.get_syntax_id()
+        {
+            return hoisted.index_key.clone();
+        }
+        index_expr.get_index_key()
+    }
+
+    fn resolve_member_key(
+        &mut self,
+        db: &DbIndex,
+        cache: &mut LuaInferCache,
+        index_expr: &LuaIndexMemberExpr,
+        index_key: &LuaIndexKey,
+    ) -> Result<LuaMemberKey, InferFailReason> {
+        if let Some(hoisted) = &mut self.hoisted_access
+            && hoisted.syntax_id == index_expr.get_syntax_id()
+        {
+            if let Some(cached) = &hoisted.member_key {
+                return cached.clone();
+            }
+            let result = LuaMemberKey::from_index_key(db, cache, index_key);
+            hoisted.member_key = Some(result.clone());
+            return result;
+        }
+        LuaMemberKey::from_index_key(db, cache, index_key)
+    }
+
+    fn resolve_member_key_or_unknown(
+        &mut self,
+        db: &DbIndex,
+        cache: &mut LuaInferCache,
+        index_expr: &LuaIndexMemberExpr,
+        index_key: &LuaIndexKey,
+    ) -> Result<LuaMemberKey, InferFailReason> {
+        if let Some(hoisted) = &mut self.hoisted_access
+            && hoisted.syntax_id == index_expr.get_syntax_id()
+        {
+            if let Some(cached) = &hoisted.member_key_or_unknown {
+                return cached.clone();
+            }
+            let result = LuaMemberKey::from_index_key_or_unknown(db, cache, index_key);
+            hoisted.member_key_or_unknown = Some(result.clone());
+            return result;
+        }
+        LuaMemberKey::from_index_key_or_unknown(db, cache, index_key)
+    }
+
+    fn resolve_site_realm(
+        &mut self,
+        db: &DbIndex,
+        index_expr: &LuaIndexMemberExpr,
+        site: &CallerSite,
+    ) -> crate::GmodRealm {
+        if let Some(hoisted) = &mut self.hoisted_access
+            && hoisted.syntax_id == index_expr.get_syntax_id()
+        {
+            return *hoisted.site_realm.get_or_insert_with(|| site.realm(db));
+        }
+        site.realm(db)
     }
 
     /// The type the dynamic fields of `table` are read through: the per-call
@@ -1005,8 +1077,15 @@ fn infer_table_member_owner(
     let owner_is_definition_site = member_index.canonical_owner(owner.clone()) != owner;
     let source_min_position =
         owner_is_definition_site.then(|| InFiled::new(inst.file_id, inst.value.start()));
-    let index_key = index_expr.get_index_key().ok_or(InferFailReason::None)?;
-    let key = match LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key) {
+    let index_key = table_member_lookup_guard
+        .resolve_index_key(&index_expr)
+        .ok_or(InferFailReason::None)?;
+    let key = match table_member_lookup_guard.resolve_member_key_or_unknown(
+        db,
+        cache,
+        &index_expr,
+        &index_key,
+    ) {
         Ok(key) => key,
         Err(err)
             if is_unknown_dynamic_key_without_table_data(
@@ -1054,21 +1133,28 @@ fn infer_table_member_owner(
     // path brought every file's writes into one bucket.
     let access_position = index_expr.get_position();
     let site = CallerSite::new(cache.get_file_id(), access_position);
-    let site_realm = site.realm(db);
-    let memo_key = (
-        inst.clone(),
-        key.clone(),
-        cache.get_file_id(),
-        source_min_position.clone(),
-    );
     let literal_key = !matches!(key, LuaMemberKey::ExprType(_));
-    if literal_key
-        && let Some(member_type) =
+    let mut memo_slot = None;
+    if literal_key {
+        let site_realm = table_member_lookup_guard.resolve_site_realm(db, &index_expr, &site);
+        let memo_key = (
+            inst.clone(),
+            key.clone(),
+            cache.get_file_id(),
+            source_min_position.clone(),
+        );
+        if let Some(member_type) =
             exact_member_memo_get(cache, &memo_key, site_realm, access_position)
-    {
-        return Ok(member_type);
+        {
+            return Ok(member_type);
+        }
+        memo_slot = Some((memo_key, site_realm));
     }
-    let frame = derivation::open_frame();
+    let frame = if literal_key {
+        derivation::open_frame()
+    } else {
+        None
+    };
     let exact_type = exact_member_type(
         db,
         &owner,
@@ -1136,7 +1222,7 @@ fn infer_table_member_owner(
         };
         let finite_named_dynamic = is_literal_table_field_access(&index_key)
             && owner_has_finite_named_dynamic_assignment(db, cache.get_file_id(), &owner);
-        if literal_key
+        if let Some((memo_key, site_realm)) = memo_slot
             && !finite_named_dynamic
             && crate::db_index::is_informative_type(&member_type)
         {
@@ -2516,8 +2602,10 @@ fn infer_custom_type_member(
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
     infer_guard.check(&prefix_type_id)?;
-    let index_key = index_expr.get_index_key().ok_or(InferFailReason::None)?;
-    let key = LuaMemberKey::from_index_key(db, cache, &index_key)?;
+    let index_key = table_member_lookup_guard
+        .resolve_index_key(&index_expr)
+        .ok_or(InferFailReason::None)?;
+    let key = table_member_lookup_guard.resolve_member_key(db, cache, &index_expr, &index_key)?;
 
     let type_index = db.get_type_index();
     let type_decl = type_index
@@ -3119,6 +3207,26 @@ fn infer_union_member(
         } else {
             false
         };
+    let prev_hoisted = if union_type.len() >= 2
+        && table_member_lookup_guard
+            .hoisted_access
+            .as_ref()
+            .is_none_or(|h| h.syntax_id != index_expr.get_syntax_id())
+    {
+        Some(
+            table_member_lookup_guard
+                .hoisted_access
+                .replace(HoistedIndexAccess {
+                    syntax_id: index_expr.get_syntax_id(),
+                    index_key: index_expr.get_index_key(),
+                    member_key: None,
+                    member_key_or_unknown: None,
+                    site_realm: None,
+                }),
+        )
+    } else {
+        None
+    };
     let mut member_types = Vec::new();
     let mut meet_string = false;
     let mut missing_arm = false;
@@ -3136,26 +3244,42 @@ fn infer_union_member(
             }
             meet_string = true;
         }
-        let result = infer_member_by_member_key_with_table_guard(
-            db,
-            cache,
-            sub_type,
-            index_expr.clone(),
-            &infer_guard.fork(),
-            table_member_lookup_guard,
-        );
+        let result = if let LuaType::TableConst(inst) = sub_type {
+            infer_table_member(
+                db,
+                cache,
+                inst.clone(),
+                index_expr.clone(),
+                table_member_lookup_guard,
+            )
+        } else {
+            infer_member_by_member_key_with_table_guard(
+                db,
+                cache,
+                sub_type,
+                index_expr.clone(),
+                &infer_guard.fork(),
+                table_member_lookup_guard,
+            )
+        };
         match result {
             Ok(typ) if !typ.is_never() => member_types.push(typ),
             Ok(_) => {}
             Err(InferFailReason::FieldNotFound | InferFailReason::None) => missing_arm = true,
             Err(reason) if reason.is_need_resolve() => last_resolve_reason = Some(reason),
             Err(reason) => {
+                if let Some(prev) = prev_hoisted {
+                    table_member_lookup_guard.hoisted_access = prev;
+                }
                 if installed_inherited_cache {
                     table_member_lookup_guard.inherited_cache = None;
                 }
                 return Err(reason);
             }
         }
+    }
+    if let Some(prev) = prev_hoisted {
+        table_member_lookup_guard.hoisted_access = prev;
     }
     if installed_inherited_cache {
         table_member_lookup_guard.inherited_cache = None;
@@ -3898,8 +4022,7 @@ fn resolve_table_const_array_base(
     let Some(members) = db.get_member_index().get_members(owner) else {
         return Ok(None);
     };
-    let mut ty = LuaType::Never;
-    let mut saw_integer_member = false;
+    let mut widened_types = Vec::new();
     for member in members {
         if !matches!(member.get_key(), LuaMemberKey::Integer(_)) {
             continue;
@@ -3921,17 +4044,16 @@ fn resolve_table_const_array_base(
             },
             None => LuaType::Unknown,
         };
-        saw_integer_member = true;
         let widened = match &member_type {
             LuaType::IntegerConst(int) => LuaType::DocIntegerConst(*int),
             LuaType::FloatConst(_) => LuaType::Number,
             LuaType::StringConst(s) => LuaType::DocStringConst(s.clone()),
             _ => member_type,
         };
-        ty = TypeOps::Union.apply(db, &ty, &widened);
+        widened_types.push(widened);
     }
 
-    Ok(saw_integer_member.then_some(ty))
+    Ok((!widened_types.is_empty()).then(|| TypeOps::union_all(db, widened_types)))
 }
 
 fn infer_member_by_index_custom_type(

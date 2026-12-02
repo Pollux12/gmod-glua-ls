@@ -690,6 +690,7 @@ impl DbIndex {
             | K::SourceTypeDecl(_)
             | K::TypeContrib(_)
             | K::SubTypes(_)
+            | K::HasSubTypes(_)
             | K::BoundDecls(..)
             | K::DeclClaim(_)
             | K::MemberCollection(_)
