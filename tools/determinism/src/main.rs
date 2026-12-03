@@ -269,9 +269,9 @@ fn build_cold(
         // baseline, and every diff taken against it would read as "identical".
         assert_eq!(matched, 1, "override did not match one workspace file");
     }
+    let vfs = analysis.compilation.get_db().get_vfs();
+    files.sort_by_cached_key(|(path, _)| vfs.order_key_for_uri(&file_uri(path)));
     if !input.removed.is_empty() || !input.created.is_empty() || !input.moved.is_empty() {
-        let vfs = analysis.compilation.get_db().get_vfs();
-        files.sort_by_cached_key(|(path, _)| vfs.order_key_for_path(path));
         let vfs = analysis.compilation.get_db_mut().get_vfs_mut();
         for (path, _) in &files {
             vfs.set_file_content(&file_uri(path), None);
@@ -301,7 +301,7 @@ fn build_cold(
             *file = (to.clone(), Some(text.clone()));
         }
         let mut created = input.created.clone();
-        created.sort_by_cached_key(|(path, _)| vfs.order_key_for_path(path));
+        created.sort_by_cached_key(|(path, _)| vfs.order_key_for_uri(&file_uri(path)));
         for (path, text) in created {
             vfs.set_file_content(&file_uri(&path), None);
             files.push((path, Some(text)));
