@@ -213,6 +213,44 @@ mod tests {
         FlowNode { kind, antecedent }
     }
 
+    #[test]
+    fn fingerprint_tracks_condition_info_by_flow_node() {
+        let syntax_tree = LuaParser::parse("if flag then end", ParserConfig::default());
+        let condition = syntax_tree
+            .get_chunk_node()
+            .descendants::<LuaExpr>()
+            .next()
+            .expect("condition")
+            .to_ptr();
+        let start = Some(FlowAntecedent::Single(FlowId(0)));
+        let base = tree(
+            vec![
+                node(FlowNodeKind::Start, None),
+                node(
+                    FlowNodeKind::TrueCondition(condition.clone()),
+                    start.clone(),
+                ),
+                node(FlowNodeKind::FalseCondition(condition), start),
+            ],
+            vec![],
+            vec![],
+        );
+        let fingerprint = |flow_id, may_narrow_realm| {
+            base.clone()
+                .with_condition_info(
+                    vec![ConditionNarrowingInfo {
+                        may_narrow_realm,
+                        ..ConditionNarrowingInfo::default()
+                    }],
+                    vec![(flow_id, 0)],
+                )
+                .content_fingerprint()
+        };
+
+        assert_ne!(fingerprint(FlowId(1), false), fingerprint(FlowId(1), true));
+        assert_ne!(fingerprint(FlowId(1), true), fingerprint(FlowId(2), true));
+    }
+
     fn tree(
         nodes: Vec<FlowNode>,
         branches: Vec<Vec<FlowId>>,
@@ -556,6 +594,8 @@ impl FlowTree {
             unordered_fingerprint(self.branch_label_info.iter().map(|(k, v)| (k, v))),
             unordered_fingerprint(self.condition_label_entries.iter().map(|(k, v)| (k, v))),
             &self.assignment_flow_info,
+            &self.condition_infos,
+            &self.condition_info_index,
             &self.narrowing_capability,
         ))
     }
