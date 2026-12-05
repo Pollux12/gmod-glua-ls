@@ -138,7 +138,6 @@ fn check_call_expr(
     let colon_call = call_expr.is_colon_call();
     let colon_define = func.is_colon_define();
     if matches!((colon_call, colon_define), (false, true)) {
-        // Insert the self parameter
         params.insert(0, ("self".into(), Some(LuaType::SelfInfer)));
     }
 
@@ -160,7 +159,6 @@ fn check_call_expr(
         (true, true) | (false, false) => {}
         (false, true) => {}
         (true, false) => {
-            // Insert the caller type into the call arguments
             let source_type = get_call_source_type(semantic_model, &call_expr)?;
             arg_types.insert(0, source_type);
             arg_ranges.insert(0, call_expr.get_colon_token()?.get_range());

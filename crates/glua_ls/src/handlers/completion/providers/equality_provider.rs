@@ -30,7 +30,6 @@ pub fn add_completion(builder: &mut CompletionBuilder) -> Option<()> {
 }
 
 fn check_can_add_completion(builder: &CompletionBuilder) -> bool {
-    // Allow completion to be triggered by a space character
     if builder.is_space_trigger_character {
         return true;
     }

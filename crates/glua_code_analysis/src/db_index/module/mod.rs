@@ -236,7 +236,6 @@ impl LuaModuleIndex {
 
         let mut parent_node_id = self.module_root_id;
         for part in &module_parts {
-            // I had to struggle with Rust's ownership rules, making the code look like this.
             let child_id = {
                 let parent_node = self.module_nodes.get_mut(&parent_node_id)?;
                 let node_id = parent_node.children.get(*part);
@@ -455,11 +454,9 @@ impl LuaModuleIndex {
         lost
     }
 
-    /// What module lookups (`find_module*`, module nodes, workspace file
-    /// lists, legacy namespaces) observe of one file; `ABSENT` when the file
-    /// contributes nothing.
-    /// Notes a change to what lookups by `file_id`'s module name and legacy
-    /// namespaces observe.
+    /// Notes a change to what module lookups observe of `file_id`: its module
+    /// entry (whose fingerprint is `ABSENT` when the file contributes nothing),
+    /// its module name and path keys, and its legacy namespace keys.
     fn note_lookup_keys(&self, file_id: FileId) {
         if !derivation::recording() {
             return;

@@ -21,13 +21,10 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub enum FindMemberFilter {
-    /// Finds all members
     All,
     /// Members that are not methods: what a structural check compares.
     Fields,
-    /// Finds members by the given key
     ByKey {
-        /// The member key to search for
         member_key: LuaMemberKey,
         /// Whether to find all matching members; when `false`, stops after the first match
         find_all: bool,
@@ -366,7 +363,6 @@ fn find_members_guard(
     }
 }
 
-/// Checks whether a member should be included
 fn should_include_member(key: &LuaMemberKey, filter: &FindMemberFilter) -> bool {
     match filter {
         FindMemberFilter::All | FindMemberFilter::Fields => true,
@@ -374,7 +370,6 @@ fn should_include_member(key: &LuaMemberKey, filter: &FindMemberFilter) -> bool 
     }
 }
 
-/// Checks whether collecting more members should stop
 fn should_stop_collecting(current_count: usize, filter: &FindMemberFilter) -> bool {
     match filter {
         FindMemberFilter::ByKey { find_all, .. } => !find_all && current_count > 0,

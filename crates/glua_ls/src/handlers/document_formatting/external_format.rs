@@ -104,7 +104,6 @@ fn parse_macro_arg(
         if ch == '$' && chars.peek() == Some(&'{') {
             chars.next();
 
-            // collect ${} content
             let mut content = String::new();
             let mut brace_count = 1;
 
@@ -125,7 +124,6 @@ fn parse_macro_arg(
                 }
             }
 
-            // parse content
             let replacement = if content.contains('?') {
                 // handle ${key:value} format
                 let parts: Vec<&str> = content.splitn(2, '?').collect();
@@ -164,13 +162,12 @@ fn parse_macro_arg(
                                 fail_value.to_string()
                             }
                         }
-                        _ => true_value.to_string(), // if not a predefined key, return value
+                        _ => true_value.to_string(),
                     }
                 } else {
                     content.clone()
                 }
             } else {
-                // handle ${variable} format
                 match content.trim() {
                     "file" => file_path.to_string(),
                     "indent_size" => options.indent_size.to_string(),
@@ -213,7 +210,7 @@ fn parse_macro_arg(
     }
 
     if result.is_empty() {
-        return None; // if no content was processed, return None
+        return None;
     }
     Some(result)
 }

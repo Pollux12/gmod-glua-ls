@@ -191,14 +191,12 @@ mod tests {
         vfs.take_staged(&[id]);
         let document = vfs.get_document(&id).unwrap();
 
-        // Slice "Hello" from "Hello, World!"
         let range = TextRange::new(TextSize::from(0), TextSize::from(5));
         assert_eq!(document.get_text_slice(range), "Hello");
     }
 
     #[test]
     fn test_to_lsp_conversions() {
-        // Create a document with three lines.
         let code = "line1\nline2\nline3";
         let mut vfs = create_vfs();
         let vg = VirtualUrlGenerator::new();
@@ -207,14 +205,11 @@ mod tests {
         vfs.take_staged(&[id]);
         let document = vfs.get_document(&id).unwrap();
 
-        // Test conversion of offset to lsp position.
-        // "line1\n" has 6 bytes so offset 6 should be at the start of "line2".
+        // "line1\n" is 6 bytes, so offset 6 starts "line2".
         let lsp_position = document.to_lsp_position(TextSize::from(6)).unwrap();
         assert_eq!(lsp_position.line, 1);
         assert_eq!(lsp_position.character, 0);
 
-        // Test converting a text range (offset from start of "line2" to its end) to an lsp range.
-        // "line2" is 5 characters long, starting at offset 6.
         let range = TextRange::new(TextSize::from(6), TextSize::from(11));
         let lsp_range = document.to_lsp_range(range).unwrap();
         assert_eq!(
@@ -232,7 +227,6 @@ mod tests {
             }
         );
 
-        // Test converting an lsp range back to a rowan range.
         let rowan_range = document.to_rowan_range(lsp_range).unwrap();
         assert_eq!(rowan_range.start(), TextSize::from(6));
         assert_eq!(rowan_range.end(), TextSize::from(11));
@@ -266,7 +260,6 @@ mod tests {
         let document = vfs.get_document(&id).unwrap();
 
         let doc_range = document.get_document_lsp_range();
-        // The document range should start at line 0 and end at line count.
         assert_eq!(
             doc_range.start,
             Position {

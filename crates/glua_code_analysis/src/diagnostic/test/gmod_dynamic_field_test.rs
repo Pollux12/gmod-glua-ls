@@ -2555,7 +2555,6 @@ function UnknownPosition() end"
             vec!["Undefined field `onlyChild`. "]
         );
 
-        // Edit child to remove the dynamic field write.
         warm.def_file("lua/autorun/child.lua", child_without_field);
         let mut cold1 = VirtualWorkspace::new();
         cold1.def_file("lua/autorun/base.lua", base_src);
@@ -2570,7 +2569,6 @@ function UnknownPosition() end"
             2
         );
 
-        // Restore child, then delete child file completely.
         warm.def_file("lua/autorun/child.lua", child_with_field);
         let child_uri = warm.virtual_url_generator.new_uri("lua/autorun/child.lua");
         warm.analysis

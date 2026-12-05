@@ -46,7 +46,7 @@ impl SarifOutputWriter {
             Some(DiagnosticSeverity::INFORMATION) => "note",
             Some(DiagnosticSeverity::HINT) => "note",
             None => "note",
-            _ => "note", // Handle other possible values
+            _ => "note",
         }
     }
 
@@ -69,7 +69,6 @@ impl SarifOutputWriter {
         file_uri: &str,
         diagnostic: &Diagnostic,
     ) -> Value {
-        // Convert LSP Range to SARIF region
         let region = json!({
             "startLine": diagnostic.range.start.line + 1,  // SARIF uses 1-based line numbers
             "startColumn": diagnostic.range.start.character + 1,  // SARIF uses 1-based column numbers
@@ -125,11 +124,9 @@ impl OutputWriter for SarifOutputWriter {
     }
 
     fn finish(&mut self) {
-        // Create the tool object
         let tool_name = self.ensure_tool();
         let tool = self.tools.get(&tool_name).unwrap().clone();
 
-        // Create a single run
         let run = json!({
             "tool": {
                 "driver": tool
@@ -137,7 +134,6 @@ impl OutputWriter for SarifOutputWriter {
             "results": self.current_results
         });
 
-        // Create the complete SARIF document
         let sarif_document = json!({
             "version": "2.1.0",
             "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",

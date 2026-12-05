@@ -40,9 +40,7 @@ fn check_cast_tag(
 
     let doc_ctx = DocTypeInferContext::new(semantic_model.get_db(), semantic_model.get_file_id());
 
-    // Check each cast operation type
     for op_type in cast_tag.get_op_types() {
-        // No check if it has an operator
         if op_type.get_op().is_some() {
             continue;
         }
@@ -75,11 +73,10 @@ fn check_cast_compatibility(
         return Some(());
     }
 
-    // Check whether the original type can be converted to the target type, allowing a parent class to be cast to a child class
+    // A parent class may be cast to a child class.
     let result = match origin_type {
         LuaType::Union(union_type) => {
             for member_type in union_type.types() {
-                // Do not check the nil type
                 if member_type.is_nil() {
                     continue;
                 }
@@ -231,7 +228,6 @@ fn expand_type_recursive(
     }
     visited.insert(typ.clone());
 
-    // Expand the type; if it has several types, return a union where possible
     match get_real_type(db, typ).unwrap_or(typ) {
         LuaType::Ref(id) | LuaType::Def(id) => {
             let type_decl = db.get_type_index().get_type_decl(id)?;
@@ -250,7 +246,6 @@ fn expand_type_recursive(
             return expand_type_recursive(db, &union, visited);
         }
         LuaType::Union(union_type) => {
-            // Recursively expand each type in the union
             let mut expanded_types = HashSet::default();
             let mut has_nil = false;
             for inner_type in union_type.types() {
@@ -261,7 +256,6 @@ fn expand_type_recursive(
                 if let Some(expanded) = expand_type_recursive(db, inner_type, visited) {
                     match expanded {
                         LuaType::Union(inner_union) => {
-                            // If the expansion is still a union, add its member types to the result
                             expanded_types.extend(inner_union.types().cloned());
                         }
                         _ => {

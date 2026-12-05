@@ -132,7 +132,6 @@ pub fn int_token_value(token: &LuaSyntaxToken) -> Result<NumberResult, LuaParseE
         IntegerRepr::Normal
     };
 
-    // 检查是否有无符号后缀并去除后缀
     let mut is_luajit_unsigned = false;
     let mut suffix_count = 0;
     for c in text.chars().rev() {
@@ -148,7 +147,6 @@ pub fn int_token_value(token: &LuaSyntaxToken) -> Result<NumberResult, LuaParseE
 
     let text = &text[..text.len() - suffix_count];
 
-    // 首先尝试解析为有符号整数
     let signed_value = match repr {
         IntegerRepr::Hex => {
             let text = &text[2..];

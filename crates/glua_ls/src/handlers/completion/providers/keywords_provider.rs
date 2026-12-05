@@ -135,7 +135,6 @@ fn add_expr_keyword_completions(builder: &mut CompletionBuilder) -> Option<()> {
 }
 
 fn add_function_keyword_completions(builder: &mut CompletionBuilder) -> Option<()> {
-    // Not added for non-explicit completion
     if !builder.is_invoked() {
         return None;
     }

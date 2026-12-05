@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod test {
     use crate::{LuaAstNode, LuaLanguageLevel, LuaNonStdSymbolSet, LuaParser, ParserConfig};
-    // use std::time::Instant;
     use std::thread;
 
     #[test]

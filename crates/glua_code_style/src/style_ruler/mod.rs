@@ -8,7 +8,6 @@ pub fn apply_styles(formatter: &mut LuaFormatter, styles: &LuaCodeStyle) {
 }
 
 pub trait StyleRuler {
-    /// Apply the style rules to the formatter
     fn apply_style(formatter: &mut LuaFormatter, styles: &LuaCodeStyle);
 }
 

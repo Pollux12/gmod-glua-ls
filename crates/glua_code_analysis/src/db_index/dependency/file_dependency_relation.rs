@@ -83,7 +83,6 @@ impl<'a> FileDependencyRelation<'a> {
             levels[level].push(file_ids[idx]);
             popped += 1;
 
-            // Collect new nodes with in-degree 0
             let mut new_zero: Vec<usize> = Vec::new();
             for &neighbor in &adjacency[idx] {
                 in_degree[neighbor] -= 1;
@@ -94,7 +93,6 @@ impl<'a> FileDependencyRelation<'a> {
                 }
             }
 
-            // Sort by priority as well before adding to the queue
             if new_zero.len() > 1 {
                 new_zero.sort_by(|&a, &b| {
                     let a_is_meta = metas.contains(&file_ids[a]);

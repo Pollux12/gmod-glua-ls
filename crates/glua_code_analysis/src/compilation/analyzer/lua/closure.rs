@@ -2524,7 +2524,7 @@ fn union_return_expr(db: &DbIndex, left: LuaType, right: LuaType) -> LuaType {
                     }
                     LuaType::Variadic(VariadicType::Multi(new_multi).into())
                 }
-                // difficult to merge the type, use let
+                // The Base and Multi variadic shapes cannot be merged; keep the left one.
                 _ => left.clone(),
             }
         }

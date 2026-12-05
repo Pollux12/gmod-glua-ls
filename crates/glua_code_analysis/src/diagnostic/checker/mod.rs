@@ -772,33 +772,27 @@ impl<'a> DiagnosticContext<'a> {
         let file_id = self.get_file_id();
         let db = self.get_db();
         let diagnostic_index = db.get_diagnostic_index();
-        // force enable
         if diagnostic_index.is_file_enabled(&file_id, code) {
             return true;
         }
 
-        // workspace force disabled
         if self.config.workspace_disabled.contains(code) {
             return false;
         }
 
         let module_index = db.get_module_index();
-        // ignore meta file diagnostic
         if module_index.is_meta_file(&file_id) {
             return false;
         }
 
-        // is file disabled this code
         if diagnostic_index.is_file_disabled(&file_id, code) {
             return false;
         }
 
-        // workspace force enabled
         if self.config.workspace_enabled.contains(code) {
             return true;
         }
 
-        // default setting
         is_code_default_enable(code, self.config.level)
     }
 }
@@ -1118,11 +1112,6 @@ pub fn get_return_stats(closure_expr: &LuaClosureExpr) -> impl Iterator<Item = L
 pub fn humanize_lint_type(db: &DbIndex, typ: &LuaType) -> String {
     match typ {
         // TODO: should only strip the namespace
-        // LuaType::Ref(type_decl_id) => type_decl_id.get_simple_name().to_string(),
-        // LuaType::Generic(generic_type) => generic_type
-        //     .get_base_type_id()
-        //     .get_simple_name()
-        //     .to_string(),
         LuaType::IntegerConst(_) => "integer".to_string(),
         LuaType::FloatConst(_) => "number".to_string(),
         LuaType::BooleanConst(_) => "boolean".to_string(),

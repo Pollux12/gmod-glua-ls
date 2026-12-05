@@ -313,7 +313,6 @@ fn try_get_at_gt_or_ge_expr(
             };
 
             if maybe_ref_id != *var_ref_id {
-                // If the reference declaration ID does not match, we cannot narrow it
                 return Ok(ResultTypeOrContinue::Continue);
             }
 
@@ -538,7 +537,6 @@ fn maybe_type_guard_binary(
     };
 
     let Some(maybe_var_ref_id) = get_var_expr_var_ref_id(db, cache, arg.clone()) else {
-        // If we cannot find a reference declaration ID, we cannot narrow it
         return Ok(ResultTypeOrContinue::Continue);
     };
     if let Some((decl_position, name_expr)) = &type_alias
@@ -605,7 +603,6 @@ fn maybe_type_guard_binary(
         _ => {
             let Some(target_type) = resolve_class_name_target_type(db, cache, &literal_string)
             else {
-                // If the type is not recognized, we cannot narrow it
                 return Ok(ResultTypeOrContinue::Continue);
             };
 
@@ -1024,7 +1021,6 @@ fn maybe_var_eq_narrow(
             };
 
             if maybe_ref_id != *var_ref_id {
-                // If the reference declaration ID does not match, we cannot narrow it
                 return Ok(ResultTypeOrContinue::Continue);
             }
 
@@ -1096,7 +1092,6 @@ fn maybe_var_eq_narrow(
             };
 
             if maybe_ref_id != *var_ref_id {
-                // If the reference declaration ID does not match, we cannot narrow it
                 return Ok(ResultTypeOrContinue::Continue);
             }
 
@@ -1131,7 +1126,6 @@ fn maybe_var_eq_narrow(
             };
 
             if maybe_ref_id != *var_ref_id {
-                // If the reference declaration ID does not match, we cannot narrow it
                 return Ok(ResultTypeOrContinue::Continue);
             }
 
@@ -1157,10 +1151,7 @@ fn maybe_var_eq_narrow(
 
             Ok(ResultTypeOrContinue::Continue)
         }
-        _ => {
-            // If the left expression is not a name or call expression, we cannot narrow it
-            Ok(ResultTypeOrContinue::Continue)
-        }
+        _ => Ok(ResultTypeOrContinue::Continue),
     }
 }
 
@@ -1194,7 +1185,6 @@ fn maybe_field_literal_eq_narrow(
     };
 
     let Some(maybe_var_ref_id) = get_var_expr_var_ref_id(db, cache, prefix_expr.clone()) else {
-        // If we cannot find a reference declaration ID, we cannot narrow it
         return Ok(ResultTypeOrContinue::Continue);
     };
 
@@ -1593,7 +1583,6 @@ fn try_get_at_and_expr(
     // - For `ctp`: left_expr is NameExpr("ctp") → narrow it
     // - For `ctp.Disable`: right_expr is IndexExpr("ctp", "Disable") → narrow `ctp`
 
-    // Try to narrow based on left expression
     let left_result = get_type_at_condition_flow(
         db,
         tree,
@@ -1607,7 +1596,6 @@ fn try_get_at_and_expr(
         policy,
     )?;
 
-    // Try to narrow based on right expression
     let right_result = get_type_at_condition_flow(
         db,
         tree,

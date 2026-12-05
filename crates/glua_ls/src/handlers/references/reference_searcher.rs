@@ -290,8 +290,6 @@ fn search_decl_references_with_ctx<'a>(
             let document = semantic_model.get_document_by_file_id(in_filed_syntax_id.file_id)?;
             let location = document.to_lsp_location(in_filed_syntax_id.value.get_range())?;
 
-            // Skip the declaration when include_declaration is false for the
-            // starting symbol.
             if let Some(ref decl_loc) = decl_location {
                 if location.uri == decl_loc.uri && location.range == decl_loc.range {
                     continue;
@@ -395,8 +393,6 @@ fn search_member_references_with_ctx<'a>(
 
             if is_decl {
                 decl_found_in_loop = true;
-                // When include_declaration is false for the starting symbol,
-                // skip the declaration.
                 if !ctx.include_declaration && ctx.is_starting_symbol {
                     continue;
                 }
@@ -413,8 +409,6 @@ fn search_member_references_with_ctx<'a>(
         }
     }
 
-    // If include_declaration is true (or secondary symbol) and the declaration
-    // was not found in the reference loop, add it now.
     if !decl_found_in_loop
         && (ctx.include_declaration || (!ctx.is_starting_symbol && ctx.include_write_references))
     {

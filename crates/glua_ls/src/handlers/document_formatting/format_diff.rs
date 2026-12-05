@@ -1,14 +1,10 @@
 use glua_code_analysis::LuaDocument;
 use lsp_types::{Position, Range, TextEdit};
 
-/// Represents the type of line difference
 #[derive(Debug, Clone)]
 enum LineDiff {
-    /// Line remains unchanged
     Unchanged(usize),
-    /// Line is deleted
     Deleted(usize),
-    /// Line is added
     Added(usize),
 }
 
@@ -18,12 +14,10 @@ fn compute_line_diff_ultra_fast(source_lines: &[&str], formatted_lines: &[&str])
     let n = source_lines.len();
     let m = formatted_lines.len();
 
-    // Early exit: completely identical
     if n == m && source_lines == formatted_lines {
         return (0..n).map(LineDiff::Unchanged).collect();
     }
 
-    // Early exit: one is empty
     if n == 0 {
         return (0..m).map(LineDiff::Added).collect();
     }
@@ -31,16 +25,13 @@ fn compute_line_diff_ultra_fast(source_lines: &[&str], formatted_lines: &[&str])
         return (0..n).map(LineDiff::Deleted).collect();
     }
 
-    // For small files, use a simple but fast algorithm
     if n <= 100 && m <= 100 {
         return simple_line_diff_optimized(source_lines, formatted_lines);
     }
 
-    // For large files, use a heuristic algorithm
     heuristic_line_diff(source_lines, formatted_lines)
 }
 
-/// Simple algorithm optimized for small files
 fn simple_line_diff_optimized(source_lines: &[&str], formatted_lines: &[&str]) -> Vec<LineDiff> {
     let mut diffs = Vec::new();
     let mut i = 0;
@@ -52,14 +43,11 @@ fn simple_line_diff_optimized(source_lines: &[&str], formatted_lines: &[&str]) -
             i += 1;
             j += 1;
         } else {
-            // Use a sliding window to find the nearest match
             let window_size = 5.min(source_lines.len() - i).min(formatted_lines.len() - j);
             let mut found_match = false;
 
-            // Check for deletion
             for di in 1..=window_size {
                 if i + di < source_lines.len() && source_lines[i + di] == formatted_lines[j] {
-                    // Delete lines i..i+di
                     for k in 0..di {
                         diffs.push(LineDiff::Deleted(i + k));
                     }
@@ -70,11 +58,9 @@ fn simple_line_diff_optimized(source_lines: &[&str], formatted_lines: &[&str]) -
             }
 
             if !found_match {
-                // Check for addition
                 for dj in 1..=window_size {
                     if j + dj < formatted_lines.len() && source_lines[i] == formatted_lines[j + dj]
                     {
-                        // Add lines j..j+dj
                         for k in 0..dj {
                             diffs.push(LineDiff::Added(j + k));
                         }
@@ -86,7 +72,6 @@ fn simple_line_diff_optimized(source_lines: &[&str], formatted_lines: &[&str]) -
             }
 
             if !found_match {
-                // No match found, treat as delete + add
                 diffs.push(LineDiff::Deleted(i));
                 diffs.push(LineDiff::Added(j));
                 i += 1;
@@ -95,7 +80,6 @@ fn simple_line_diff_optimized(source_lines: &[&str], formatted_lines: &[&str]) -
         }
     }
 
-    // Handle remaining lines
     while i < source_lines.len() {
         diffs.push(LineDiff::Deleted(i));
         i += 1;
@@ -108,9 +92,7 @@ fn simple_line_diff_optimized(source_lines: &[&str], formatted_lines: &[&str]) -
     diffs
 }
 
-/// Heuristic algorithm for large files
 fn heuristic_line_diff(source_lines: &[&str], formatted_lines: &[&str]) -> Vec<LineDiff> {
-    // For large files, process in chunks and then merge results
     let chunk_size = 200;
     let mut all_diffs = Vec::new();
     let mut source_offset = 0;
@@ -125,7 +107,6 @@ fn heuristic_line_diff(source_lines: &[&str], formatted_lines: &[&str]) -> Vec<L
 
         let chunk_diffs = simple_line_diff_optimized(source_chunk, formatted_chunk);
 
-        // Adjust index offsets
         for diff in chunk_diffs {
             match diff {
                 LineDiff::Unchanged(idx) => {
@@ -143,7 +124,6 @@ fn heuristic_line_diff(source_lines: &[&str], formatted_lines: &[&str]) -> Vec<L
     all_diffs
 }
 
-/// Count the number of changes (excluding unchanged lines)
 fn count_changes(diffs: &[LineDiff]) -> usize {
     diffs
         .iter()
@@ -151,14 +131,12 @@ fn count_changes(diffs: &[LineDiff]) -> usize {
         .count()
 }
 
-/// Generate a list of TextEdit from line diffs (optimized version)
 fn generate_text_edits(
     diffs: &[LineDiff],
     _source_lines: &[&str],
     formatted_lines: &[&str],
     document: &LuaDocument,
 ) -> Vec<TextEdit> {
-    // Pre-allocate capacity to reduce Vec reallocations
     let mut edits = Vec::with_capacity(diffs.len().min(100)); // Limit max pre-allocation to avoid memory waste
 
     // Batch consecutive edit operations to reduce the number of TextEdits
@@ -169,7 +147,6 @@ fn generate_text_edits(
                 i += 1;
             }
             LineDiff::Deleted(_) => {
-                // Find consecutive delete operations
                 let start_idx = i;
                 while i < diffs.len() {
                     if let LineDiff::Deleted(_) = diffs[i] {
@@ -179,10 +156,8 @@ fn generate_text_edits(
                     }
                 }
 
-                // Batch delete: calculate start and end positions
                 if let LineDiff::Deleted(first_line) = diffs[start_idx]
                     && let LineDiff::Deleted(last_line) = diffs[i - 1]
-                    // Get the range from the start of the first line to the end of the last line
                     && let Some(start_range) = document.get_line_range(first_line)
                     && let Some(end_range) = document.get_line_range(last_line)
                 {
@@ -197,7 +172,6 @@ fn generate_text_edits(
                 }
             }
             LineDiff::Added(_) => {
-                // Find consecutive add operations
                 let mut new_text = String::new();
                 let insert_line = match diffs.get(i.saturating_sub(1)) {
                     Some(LineDiff::Unchanged(line)) => line + 1,
@@ -215,7 +189,6 @@ fn generate_text_edits(
                     }
                 }
 
-                // Batch insert
                 let insert_position = Position {
                     line: insert_line as u32,
                     character: 0,
@@ -240,16 +213,13 @@ pub fn format_diff(
     document: &LuaDocument,
     replace_all_limit: usize,
 ) -> Vec<TextEdit> {
-    // Early exit: if texts are identical, return empty edits
     if source_text == formatted_text {
         return Vec::new();
     }
 
-    // Split text by lines
     let source_lines: Vec<&str> = source_text.lines().collect();
     let formatted_lines: Vec<&str> = formatted_text.lines().collect();
 
-    // Early exit: if line count difference is too large, do a global replace
     let line_diff =
         (source_lines.len() as i32 - formatted_lines.len() as i32).unsigned_abs() as usize;
     if line_diff >= replace_all_limit {
@@ -260,13 +230,10 @@ pub fn format_diff(
         }];
     }
 
-    // Use ultra-fast algorithm to compute line-level diffs
     let diffs = compute_line_diff_ultra_fast(&source_lines, &formatted_lines);
 
-    // Count the number of changes
     let change_count = count_changes(&diffs);
 
-    // If the number of changes exceeds the limit, do a global replace
     if change_count >= replace_all_limit {
         let document_range = document.get_document_lsp_range();
         return vec![TextEdit {
@@ -275,7 +242,6 @@ pub fn format_diff(
         }];
     }
 
-    // Otherwise, generate detailed edit operations
     generate_text_edits(&diffs, &source_lines, &formatted_lines, document)
 }
 
@@ -292,7 +258,6 @@ mod tests {
         let formatted_lines: Vec<&str> = formatted.lines().collect();
         let diffs = compute_line_diff_ultra_fast(&source_lines, &formatted_lines);
 
-        // Verify correctness of the result
         let change_count = diffs
             .iter()
             .filter(|d| !matches!(d, LineDiff::Unchanged(_)))

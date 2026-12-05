@@ -3177,8 +3177,6 @@ fn site_sort_key(site: &crate::InFiled<TextRange>) -> (u32, u32, u32) {
     )
 }
 
-// The owner-level sorted member-id cache depends on these file id, position,
-// range end, and kind components remaining immutable for a member's lifetime.
 /// The files other than `member_id`'s own whose positions `key`'s expression
 /// type names.
 fn expr_key_files(key: &LuaMemberKey, member_id: LuaMemberId) -> Vec<FileId> {
@@ -3191,6 +3189,8 @@ fn expr_key_files(key: &LuaMemberKey, member_id: LuaMemberId) -> Vec<FileId> {
         .collect()
 }
 
+// The owner-level sorted member-id cache depends on these file id, position,
+// range end, and kind components remaining immutable for a member's lifetime.
 pub(crate) fn member_id_sort_key(member_id: LuaMemberId) -> (u32, u32, u32, u16, u32) {
     let syntax_id = member_id.get_syntax_id();
     (

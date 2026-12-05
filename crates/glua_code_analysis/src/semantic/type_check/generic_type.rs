@@ -139,7 +139,6 @@ fn check_generic_type_compact_table(
 ) -> TypeCheckResult {
     let member_index = context.db.get_member_index();
 
-    // Build the table member map
     let table_member_map: HashMap<_, _> = member_index
         .get_members(&table_owner)
         .map(|members| {
@@ -150,10 +149,10 @@ fn check_generic_type_compact_table(
         })
         .unwrap_or_default();
 
-    // Get the members of the generic type; find_members also returns inherited members
+    // find_members also returns inherited members
     let source_type = LuaType::Generic(Arc::new(source_generic.clone()));
     let Some(source_type_members) = find_members(context.db, &source_type) else {
-        return Ok(()); // No members, nothing to check
+        return Ok(());
     };
 
     // Compute the next-level check guard in advance

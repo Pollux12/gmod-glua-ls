@@ -39,7 +39,6 @@ type Target = (FileId, LuaSyntaxId);
 /// Every file's contributions, by the entry they contribute to.
 #[derive(Default, Clone)]
 struct Contributions {
-    /// Each folded file's scan and rank.
     files: HashMap<FileId, (Arc<FileHelperScan>, FileRank)>,
     paths: HashMap<String, Vec<(FileRank, FileId)>>,
     net_ops: HashMap<(SmolStr, NetOpDirection), Vec<(FileRank, FileId)>>,

@@ -434,9 +434,7 @@ mod tests {
 
     #[test]
     fn colon_call_colon_define_is_identity() {
-        // ent:NetworkVar("x") on `function Entity:NetworkVar(type, ...)` — the
-        // colon-defined signature omits `self`, so the indices line up again.
-        // This is the case the previous `adjusted_arg_index` got wrong.
+        // ent:NetworkVar("x") on `function Entity:NetworkVar(type, ...)` — the colon-defined signature omits `self`, so the indices line up again.
         assert_eq!(call_arg_to_param_idx(0, true, true), 0);
         assert_eq!(call_arg_to_param_idx(2, true, true), 2);
     }

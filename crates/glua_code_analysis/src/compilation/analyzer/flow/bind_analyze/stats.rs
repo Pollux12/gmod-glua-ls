@@ -83,7 +83,6 @@ pub fn bind_assign_stat(
     mut current: FlowId,
 ) -> FlowId {
     let (vars, values) = assign_stat.get_var_and_expr_list();
-    // First bind the right-hand side expressions
     for expr in &values {
         current = bind_top_level_expr(binder, expr.clone(), current);
     }
@@ -94,7 +93,6 @@ pub fn bind_assign_stat(
         match var {
             LuaVarExpr::NameExpr(name_expr) => {
                 has_name = true;
-                // Record the assigned name as narrowable.
                 match name_expr.get_name_text() {
                     Some(name) => binder.record_narrowable_name(&name),
                     None => binder.mark_opaque_name_target(),
@@ -102,12 +100,10 @@ pub fn bind_assign_stat(
             }
             LuaVarExpr::IndexExpr(index_expr) => {
                 has_index = true;
-                // Record the assigned index path as narrowable. The full path
-                // set is also captured in AssignmentFlowInfo; recording here keeps
-                // the file-wide capability authoritative. A computed/dynamic key
-                // (e.g. `t[expr]`) cannot be reduced to a stable path key that
-                // matches the query side, so mark the index space opaque to stay
-                // sound.
+                // The full path set is also captured in AssignmentFlowInfo; recording here keeps
+                // the file-wide capability authoritative. A computed/dynamic key (e.g. `t[expr]`)
+                // cannot be reduced to a stable path key that matches the query side, so mark the
+                // index space opaque to stay sound.
                 match index_expr.get_access_path() {
                     Some(path) if !index_key_is_dynamic(index_expr) => {
                         binder.record_narrowable_index_path(index_expr, &path)
@@ -270,12 +266,12 @@ pub fn bind_call_expr_stat(
 ) -> FlowId {
     let call_expr = match call_expr_stat.get_call_expr() {
         Some(expr) => expr,
-        None => return current, // If there's no call expression, just return the current flow
+        None => return current,
     };
 
     if call_expr.is_assert() {
         let Some(arg_list) = call_expr.get_args_list() else {
-            return current; // If there's no argument list, just return the current flow
+            return current;
         };
 
         bind_assert_stat(binder, arg_list, current)
@@ -315,7 +311,7 @@ pub fn bind_label_stat(
     current: FlowId,
 ) -> FlowId {
     let Some(label_name_token) = label_stat.get_label_name_token() else {
-        return current; // If there's no label token, just return the current flow
+        return current;
     };
     let label_name = label_name_token.get_name_text();
     let Some(block) = label_stat.get_parent::<LuaBlock>() else {
@@ -340,7 +336,6 @@ pub fn bind_break_stat(
     if let Some(loop_flow) = binder.get_flow(binder.loop_label)
         && loop_flow.kind.is_unreachable()
     {
-        // report a error if we are trying to break outside a loop
         binder.report_error(AnalyzeError::new(
             DiagnosticCode::SyntaxError,
             "Break outside loop",
@@ -365,7 +360,7 @@ pub fn bind_break_stat(
 /// see [`check_goto_label`](super::check_goto_label).
 pub fn bind_goto_stat(binder: &mut FlowBinder, goto_stat: LuaGotoStat, current: FlowId) -> FlowId {
     let Some(label_token) = goto_stat.get_label_name_token() else {
-        return current; // If there's no label token, just return the current flow
+        return current;
     };
 
     let label_name = label_token.get_name_text();
@@ -380,15 +375,12 @@ pub fn bind_return_stat(
     return_stat: LuaReturnStat,
     mut current: FlowId,
 ) -> FlowId {
-    // If there are expressions in the return statement, bind them
     for expr in return_stat.get_expr_list() {
         current = bind_top_level_expr(binder, expr.clone(), current);
     }
 
     binder.bind_syntax_node(return_stat.get_syntax_id(), current);
 
-    // Return statements are typically used to exit a function
-    // We can treat them as a flow node that indicates the end of the current flow
     let return_flow_id = binder.create_return();
     binder.add_antecedent(return_flow_id, current);
 
@@ -421,8 +413,6 @@ fn unwrap_top_level_call_expr(expr: &LuaExpr) -> Option<glua_parser::LuaCallExpr
 }
 
 pub fn bind_do_stat(binder: &mut FlowBinder, do_stat: LuaDoStat, mut current: FlowId) -> FlowId {
-    // Do statements are typically used for blocks of code
-    // We can treat them as a block and bind their contents
     if let Some(do_block) = do_stat.get_block() {
         current = bind_block(binder, do_block, current);
     }
@@ -445,10 +435,8 @@ fn bind_iter_block(
     binder.loop_label = loop_label;
     binder.break_target_label = break_target_label;
     binder.continue_target_label = continue_target_label;
-    // Bind the block of code inside the iterator
     let flow_id = bind_block(binder, iter_block, current);
 
-    // Restore the previous loop labels
     binder.loop_label = old_loop_label;
     binder.break_target_label = old_loop_post_label;
     binder.continue_target_label = old_continue_label;
@@ -481,7 +469,6 @@ pub fn bind_while_stat(
 
     let no_continue_target = binder.unreachable;
     if let Some(iter_block) = while_stat.get_block() {
-        // Bind the block of code inside the while loop
         bind_iter_block(
             binder,
             iter_block,
@@ -511,7 +498,6 @@ pub fn bind_repeat_stat(
     let until_label = binder.create_branch_label();
 
     let mut block_flow_id = pre_repeat_label;
-    // Bind the block of code inside the repeat statement
     if let Some(iter_block) = repeat_stat.get_block() {
         block_flow_id = bind_iter_block(
             binder,
@@ -609,7 +595,6 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
         binder.add_antecedent(post_if_label, block_id);
     } else {
         let then_label = finish_flow_label(binder, then_label, current);
-        // If there's no then block, we still need to add the antecedent
         binder.add_antecedent(post_if_label, then_label);
     }
 
@@ -737,7 +722,6 @@ pub fn bind_for_range_stat(
 
     let no_continue_target = binder.unreachable;
     if let Some(iter_block) = for_range_stat.get_block() {
-        // Bind the block of code inside the for loop
         bind_iter_block(
             binder,
             iter_block,
@@ -765,7 +749,6 @@ pub fn bind_for_stat(binder: &mut FlowBinder, for_stat: LuaForStat, current: Flo
 
     let no_continue_target = binder.unreachable;
     if let Some(iter_block) = for_stat.get_block() {
-        // Bind the block of code inside the for loop
         bind_iter_block(
             binder,
             iter_block,

@@ -87,7 +87,6 @@ pub fn infer_binary_expr(
     let left_type_ref = real_left_type.unwrap_or(&left_type);
     let right_type_ref = real_right_type.unwrap_or(&right_type);
 
-    // Handle special binary operators first
     match op {
         BinaryOperator::OpOr => {
             if let Some(ty) = special_or_rule(db, cache, left_type_ref, right_type_ref, left, right)
@@ -107,7 +106,6 @@ pub fn infer_binary_expr(
         }
     }
 
-    // Use the most specific type references available for inference
     let (left_ty, right_ty) = match (real_left_type.is_some(), real_right_type.is_some()) {
         (true, true) => (left_type_ref.clone(), right_type_ref.clone()),
         (true, false) => (left_type_ref.clone(), right_type),
@@ -314,7 +312,6 @@ fn infer_binary_custom_operator(
         }
     }
 
-    // Then check whether right is a custom type, cloning only when needed
     if right.is_custom_type()
         && !left.is_unknown()
         && let Some(operators) = get_custom_type_operator(db, right.clone(), op)

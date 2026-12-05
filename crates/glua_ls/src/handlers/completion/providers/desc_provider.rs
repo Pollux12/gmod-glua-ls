@@ -68,7 +68,6 @@ pub fn add_completions(builder: &mut CompletionBuilder) -> Option<()> {
 fn add_global_completions(builder: &mut CompletionBuilder) -> Option<()> {
     let mut seen_types = HashSet::new();
 
-    // Children in scope.
     if let Some(scope) = find_comment_scope(
         builder.semantic_model.get_db(),
         builder.semantic_model.get_file_id(),
@@ -86,10 +85,8 @@ fn add_global_completions(builder: &mut CompletionBuilder) -> Option<()> {
         add_completions_for_members(builder, &member_info_map, CompletionTriggerStatus::Dot);
     }
 
-    // Types in namespaces.
     complete_types_by_prefix(builder, "", Some(&seen_types), None);
 
-    // Types in current module.
     if let Some(module) = builder.semantic_model.get_module()
         && let Some(member_info_map) = builder
             .semantic_model
@@ -104,10 +101,8 @@ fn add_global_completions(builder: &mut CompletionBuilder) -> Option<()> {
         add_completions_for_members(builder, &member_info_map, CompletionTriggerStatus::Dot);
     }
 
-    // Globals.
     add_global_env(builder, &mut HashSet::new(), "");
 
-    // Modules.
     add_modules(builder, "", None);
 
     Some(())
@@ -132,7 +127,6 @@ fn add_by_prefix(
         return Some(());
     }
 
-    // 1. Type members.
     let parent_semantic_infos = resolve_ref(
         builder.semantic_model.get_db(),
         builder.semantic_model.get_file_id(),
@@ -154,7 +148,6 @@ fn add_by_prefix(
         }
     }
 
-    // 2. Sub-modules and namespaces.
     's: {
         let Some(name_parts) = path
             .iter()
@@ -165,7 +158,6 @@ fn add_by_prefix(
         };
         let prefix = name_parts.join(".") + ".";
 
-        // Modules.
         add_modules(builder, &prefix, None);
         complete_types_by_prefix(builder, &prefix, Some(&seen_types), None);
     }

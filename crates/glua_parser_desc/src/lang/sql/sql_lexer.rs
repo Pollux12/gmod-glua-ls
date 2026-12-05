@@ -82,7 +82,6 @@ impl<'a> SqlLexer<'a> {
     }
 
     pub fn next_token(&mut self) -> SqlTokenData {
-        // 如果在多行注释状态中，继续处理注释
         if self.state == LexerState::LongComment(0) {
             return self.scan_block_comment_continue();
         }
@@ -181,7 +180,6 @@ impl<'a> SqlLexer<'a> {
     }
 
     fn scan_line_comment(&mut self) -> SqlTokenData {
-        // Skip '--'
         self.reader.bump();
         self.reader.bump();
 
@@ -197,7 +195,6 @@ impl<'a> SqlLexer<'a> {
     }
 
     fn scan_block_comment(&mut self) -> SqlTokenData {
-        // Skip '/*'
         self.reader.bump();
         self.reader.bump();
 
@@ -214,7 +211,6 @@ impl<'a> SqlLexer<'a> {
             self.reader.bump();
         }
 
-        // 如果到达文件末尾而没有找到结束标记，设置状态为多行注释
         self.state = LexerState::LongComment(0);
         SqlTokenData::new(SqlTokenKind::TkBlockComment, self.reader.current_range())
     }
@@ -235,12 +231,10 @@ impl<'a> SqlLexer<'a> {
             self.reader.bump();
         }
 
-        // 仍然在多行注释中
         SqlTokenData::new(SqlTokenKind::TkBlockComment, self.reader.current_range())
     }
 
     fn scan_single_quoted_string(&mut self) -> SqlTokenData {
-        // Skip opening quote
         self.reader.bump();
 
         while !self.reader.is_eof() {
@@ -248,7 +242,6 @@ impl<'a> SqlLexer<'a> {
             self.reader.bump();
 
             if ch == '\'' {
-                // Check for escaped quote
                 if !self.reader.is_eof() && self.reader.current_char() == '\'' {
                     self.reader.bump();
                 } else {
@@ -264,7 +257,6 @@ impl<'a> SqlLexer<'a> {
     }
 
     fn scan_double_quoted_string(&mut self) -> SqlTokenData {
-        // Skip opening quote
         self.reader.bump();
 
         while !self.reader.is_eof() {
@@ -272,7 +264,6 @@ impl<'a> SqlLexer<'a> {
             self.reader.bump();
 
             if ch == '"' {
-                // Check for escaped quote
                 if !self.reader.is_eof() && self.reader.current_char() == '"' {
                     self.reader.bump();
                 } else {
@@ -288,7 +279,6 @@ impl<'a> SqlLexer<'a> {
     }
 
     fn scan_backtick_string(&mut self) -> SqlTokenData {
-        // Skip opening backtick
         self.reader.bump();
 
         while !self.reader.is_eof() {
@@ -307,7 +297,6 @@ impl<'a> SqlLexer<'a> {
         let mut is_float = false;
         let mut is_hex = false;
 
-        // Check for hex number
         if self.reader.current_char() == '0' && matches!(self.reader.next_char(), 'x' | 'X') {
             is_hex = true;
             self.reader.bump();
@@ -322,7 +311,6 @@ impl<'a> SqlLexer<'a> {
                 }
             }
         } else {
-            // Regular number
             while !self.reader.is_eof() {
                 match self.reader.current_char() {
                     '0'..='9' => {
@@ -367,7 +355,6 @@ impl<'a> SqlLexer<'a> {
 
         let text = self.reader.current_text();
         let token_kind = match text.to_uppercase().as_str() {
-            // SQL Keywords
             "SELECT" | "FROM" | "WHERE" | "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "DROP"
             | "ALTER" | "TABLE" | "INDEX" | "VIEW" | "DATABASE" | "SCHEMA" | "CONSTRAINT"
             | "PRIMARY" | "FOREIGN" | "KEY" | "REFERENCES" | "UNIQUE" | "NOT" | "NULL"
@@ -382,7 +369,6 @@ impl<'a> SqlLexer<'a> {
             | "DECLARE" | "SET" | "GET" | "CALL" | "RETURN" | "WHILE" | "FOR" | "LOOP"
             | "BREAK" | "CONTINUE" | "GOTO" | "LABEL" => SqlTokenKind::TkKeyword,
 
-            // Data Types
             "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "DECIMAL" | "NUMERIC"
             | "FLOAT" | "DOUBLE" | "REAL" | "MONEY" | "SMALLMONEY" | "CHAR" | "VARCHAR"
             | "NCHAR" | "NVARCHAR" | "TEXT" | "NTEXT" | "BINARY" | "VARBINARY" | "IMAGE"
@@ -390,7 +376,6 @@ impl<'a> SqlLexer<'a> {
             | "TIMESTAMP" | "YEAR" | "INTERVAL" | "BOOLEAN" | "BIT" | "UUID" | "GUID" | "XML"
             | "JSON" | "GEOMETRY" | "GEOGRAPHY" => SqlTokenKind::TkDataType,
 
-            // Common Functions
             "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "FIRST" | "LAST" | "UPPER" | "LOWER"
             | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "REPLACE" | "CONCAT" | "LENGTH"
             | "LEN" | "CHARINDEX" | "PATINDEX" | "ROUND" | "CEILING" | "FLOOR" | "ABS"
@@ -408,7 +393,6 @@ impl<'a> SqlLexer<'a> {
         let first_char = self.reader.current_char();
         self.reader.bump();
 
-        // Check for two-character operators
         if !self.reader.is_eof() {
             let second_char = self.reader.current_char();
             match (first_char, second_char) {
@@ -437,10 +421,8 @@ impl<'a> SqlLexer<'a> {
     }
 
     fn scan_parameter(&mut self) -> SqlTokenData {
-        // Skip the parameter marker
         self.reader.bump();
 
-        // Scan parameter name/number
         while !self.reader.is_eof() {
             match self.reader.current_char() {
                 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => {
@@ -647,7 +629,6 @@ mod tests {
             }
         }
 
-        // Verify we have the expected tokens
         assert!(tokens.len() > 10);
         assert_eq!(tokens[0].kind, SqlTokenKind::TkKeyword); // SELECT
         assert_eq!(tokens[1].kind, SqlTokenKind::TkIdentifier); // id

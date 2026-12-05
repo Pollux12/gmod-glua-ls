@@ -792,7 +792,6 @@ mod test {
         // This has to be written this way: `A = a` cannot yield the actual type of `a`, `A` is inferred independently and cached before `Test.e` is inferred
         let ty = ws.expr_ty("A");
         let expected_a = ws.ty("string|number");
-        // let expected_a_str = ws.humanize_type(expected_a);
 
         match ty {
             LuaType::Union(union) => {

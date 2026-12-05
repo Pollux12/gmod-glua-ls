@@ -353,17 +353,14 @@ fn object_tpl_pattern_match(
 ) -> TplPatternMatchResult {
     match target {
         LuaType::Object(target_object) => {
-            // Match fields first
             for (k, v) in origin_obj.get_fields().iter().sorted_by_key(|(k, _)| *k) {
                 let target_value = target_object.get_fields().get(k);
                 if let Some(target_value) = target_value {
                     tpl_pattern_match(context, v, target_value)?;
                 }
             }
-            // Then match index access
             let target_index_access = target_object.get_index_access();
             for (origin_key, v) in origin_obj.get_index_access() {
-                // Match the key type first for conversion
                 let target_access = target_index_access.iter().find(|(target_key, _)| {
                     check_type_compact(context.db, origin_key, target_key).is_ok()
                 });
@@ -564,7 +561,7 @@ fn table_generic_tpl_pattern_match(
         }
 
         LuaType::Global | LuaType::Any | LuaType::Table | LuaType::Userdata => {
-            // too many
+            // Too many members to enumerate; bind both templates to Any.
             tpl_pattern_match(context, &table_generic_params[0], &LuaType::Any)?;
             tpl_pattern_match(context, &table_generic_params[1], &LuaType::Any)?;
         }
@@ -574,7 +571,6 @@ fn table_generic_tpl_pattern_match(
     Ok(())
 }
 
-// KV table matches ref/def/tableconst
 fn table_generic_tpl_pattern_member_owner_match(
     context: &mut TplContext,
     table_generic_params: &[LuaType],
@@ -1051,7 +1047,6 @@ fn return_type_pattern_match_target_type(
     target: &LuaType,
 ) -> TplPatternMatchResult {
     match (source, target) {
-        // toooooo complex
         (LuaType::Variadic(variadic_source), LuaType::Variadic(variadic_target)) => {
             match variadic_target.deref() {
                 VariadicType::Base(target_base) => match variadic_source.deref() {
@@ -1351,7 +1346,6 @@ fn try_handle_pairs_metamethod(
         .ok_or(InferFailReason::None)?
         .first()
         .ok_or(InferFailReason::None)?;
-    // Get the iterator function return type
     let meta_return = match &pairs_member.typ {
         LuaType::Signature(signature_id) => context
             .db
@@ -1363,7 +1357,6 @@ fn try_handle_pairs_metamethod(
     }
     .ok_or(InferFailReason::None)?;
 
-    // Resolve the iterator function return type
     let final_return_type = match meta_return {
         LuaType::DocFunction(doc_func) => Some(doc_func.get_ret().clone()),
         LuaType::Signature(signature_id) => context

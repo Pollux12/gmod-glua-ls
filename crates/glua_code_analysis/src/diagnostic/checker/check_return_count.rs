@@ -68,17 +68,14 @@ fn check_missing_return(
     let (is_doc_resolve_return, return_type) =
         get_function_return_info(context, semantic_model, closure_expr)?;
 
-    // Skip the check if the return status is not DocResolve
     if !is_doc_resolve_return {
         return None;
     }
 
-    // Minimum number of return values
     let min_expected_return_count = match &return_type {
         LuaType::Variadic(variadic) => {
             let min_len = variadic.get_min_len()?;
             let mut real_min_len = min_len;
-            // Check in reverse order
             if min_len > 0 {
                 for i in (0..min_len).rev() {
                     if let Some(ty) = variadic.get_type(i) {
@@ -107,7 +104,6 @@ fn check_missing_return(
         );
     }
 
-    // Detecting a missing return statement needs to handle if and while
     if min_expected_return_count > 0 {
         let range = if let Some(block) = closure_expr.get_block() {
             let result = check_return_block(context, semantic_model, block);
@@ -147,12 +143,10 @@ fn check_return_block(
     semantic_model: &SemanticModel,
     block: LuaBlock,
 ) -> Result<(), LuaBlock> {
-    // Check whether a return statement exists
     if block.children::<LuaReturnStat>().count() > 0 {
         return Ok(());
     }
 
-    // Check whether error() is called
     for call_expr_stat in block.children::<LuaCallExprStat>() {
         if let Some(call_expr) = call_expr_stat.get_call_expr()
             && crate::calls_intrinsic_error(context.db, semantic_model.get_file_id(), &call_expr)
@@ -161,7 +155,6 @@ fn check_return_block(
         }
     }
 
-    // Check `if` and `while` statements
     let has_return = check_if_stat(context, semantic_model, &block)?
         | check_while_stat(context, semantic_model, &block)?;
 
@@ -175,7 +168,6 @@ fn check_if_stat(
 ) -> Result<bool, LuaBlock> {
     let mut has_return = false;
     for if_stat in block.children::<LuaIfStat>() {
-        // Check the main block of the `if`
         if let Some(if_block) = if_stat.get_block() {
             if check_return_block(context, semantic_model, if_block.clone()).is_err() {
                 has_return = false;
@@ -184,7 +176,6 @@ fn check_if_stat(
             return Err(block.clone());
         }
 
-        // Check all conditional branches
         for clause in if_stat.get_all_clause() {
             if let Some(clause_block) = clause.get_block() {
                 if check_return_block(context, semantic_model, clause_block.clone()).is_err() {
@@ -229,7 +220,6 @@ fn check_while_stat(
     Ok(has_return)
 }
 
-/// Determines whether the condition expression of a LuaWhileStat is `true`
 fn is_while_condition_true(
     semantic_model: &SemanticModel,
     while_stat: &LuaWhileStat,
@@ -250,7 +240,6 @@ fn is_while_condition_true(
     }
 }
 
-/// Checks the number of return values
 fn check_return_count(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,
@@ -265,7 +254,6 @@ fn check_return_count(
         _ => Some(1),
     };
 
-    // Count the expressions actually returned and record the excess range
     let expr_list = return_stat.get_expr_list().collect::<Vec<_>>();
     let mut total_return_count = 0;
     let mut tail_return_nil = false;
@@ -301,7 +289,6 @@ fn check_return_count(
         return Some(());
     }
 
-    // Check for missing return values
     if total_return_count < min_expected_return_count {
         context.add_diagnostic(
             DiagnosticCode::MissingReturnValue,
@@ -316,7 +303,6 @@ fn check_return_count(
         );
     }
 
-    // Check for excess return values
     for range in redundant_ranges {
         context.add_diagnostic(
             DiagnosticCode::RedundantReturnValue,

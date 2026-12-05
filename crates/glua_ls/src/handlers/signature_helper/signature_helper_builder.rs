@@ -90,7 +90,6 @@ impl<'a> SignatureHelperBuilder<'a> {
             NodeOrToken::Node(prefix_expr.syntax().clone()),
             SemanticDeclLevel::Trace(50),
         );
-        // Infer as the source
         semantic_decl = match semantic_decl {
             Some(LuaSemanticDeclId::Member(member_id)) => find_member_origin_owners(
                 self.compilation,
@@ -154,7 +153,6 @@ impl<'a> SignatureHelperBuilder<'a> {
             LuaSemanticDeclId::Member(member_id) => {
                 let member = db.get_member_index().get_member(member_id)?;
                 let global_name = infer_prefix_global_name(self.semantic_model, member);
-                // Handle the prefix
                 let parent_owner = db.get_member_index().get_current_owner(&member.get_id());
                 if let Some(LuaMemberOwner::Type(ty)) = parent_owner {
                     let mut name = String::new();
@@ -171,7 +169,6 @@ impl<'a> SignatureHelperBuilder<'a> {
             LuaSemanticDeclId::LuaDecl(decl_id) => {
                 let decl = db.get_decl_index().get_decl(decl_id)?;
                 self.function_name = decl.get_name().to_string();
-                // self.set_std_function_description(decl.get_file_id(), decl.get_name(), None);
             }
             _ => {}
         }

@@ -47,7 +47,6 @@ pub const SEMANTIC_TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::REGEXP,
     SemanticTokenType::OPERATOR,
     SemanticTokenType::DECORATOR,
-    // Custom types
     CustomSemanticTokenType::DELIMITER,
     CustomSemanticTokenType::FIELD,
     CustomSemanticTokenType::LABEL,

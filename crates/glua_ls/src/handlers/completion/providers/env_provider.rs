@@ -126,7 +126,6 @@ fn add_local_env(
         if builder.is_cancelled() {
             return None;
         }
-        // Get the variable name and type
         let (name, typ) = {
             let decl = builder
                 .semantic_model
@@ -153,26 +152,6 @@ fn add_local_env(
             duplicated_name.insert(name.clone());
             continue;
         }
-
-        // let flow_id = LuaClosureId::from_node(node.syntax());
-        // let var_ref_id = LuaVarRefId::DeclId(*decl_id);
-        // // Type narrowing
-        // if let Some(chain) = builder
-        //     .semantic_model
-        //     .get_db()
-        //     .get_flow_index()
-        //     .get_flow_chain(file_id, var_ref_id)
-        // {
-        //     let semantic_model = &builder.semantic_model;
-        //     let db = semantic_model.get_db();
-        //     let root = semantic_model.get_root().syntax();
-        //     let config = semantic_model.get_config();
-        //     for type_assert in chain.get_type_asserts(node.get_position(), flow_id) {
-        //         typ = type_assert
-        //             .tighten_type(db, &mut config.borrow_mut(), root, typ)
-        //             .unwrap_or(LuaType::Unknown);
-        //     }
-        // }
 
         duplicated_name.insert(name.clone());
         add_decl_completion(builder, *decl_id, &name, &typ);
@@ -238,8 +217,6 @@ fn env_check_match_word(trigger_text: &str, name: &str) -> bool {
     }
 
     if check_match_word(trigger_text, name) {
-        // If the first letter matches, check that every character of trigger_text exists in name
-
         return true;
     }
 

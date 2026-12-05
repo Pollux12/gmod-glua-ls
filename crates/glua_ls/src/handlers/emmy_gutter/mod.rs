@@ -161,14 +161,11 @@ pub async fn on_emmy_gutter_detail_handler(
     let db = &analysis.compilation.get_db();
     let type_index = db.get_type_index();
 
-    // Find the type declaration
     let type_id = glua_code_analysis::LuaTypeDeclId::global(&type_name);
     type_index.get_type_decl(&type_id)?;
 
-    // Get all subclasses
     let sub_types = type_index.get_all_sub_types(&type_id);
 
-    // Build locations from subclasses
     let mut locations = Vec::new();
     for sub_type in sub_types {
         for location in sub_type.get_locations() {

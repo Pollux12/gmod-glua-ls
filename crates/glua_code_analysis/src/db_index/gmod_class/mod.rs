@@ -931,8 +931,8 @@ impl GmodClassMetadataIndex {
         self.incomplete_vgui_panel_parent_chains = incomplete.into();
     }
 
-    /// The files whose removal is still holding their children's chains
-    /// incomplete.
+    /// The file's GMod scripted-class metadata: its class-defining calls and
+    /// vgui parent calls.
     pub fn get_file_metadata(&self, file_id: &FileId) -> Option<&GmodScriptedClassFileMetadata> {
         derivation::note_read(|| FactKey::GmodClassFile(*file_id));
         self.file_metadata.get(file_id)

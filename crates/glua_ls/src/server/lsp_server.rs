@@ -10,7 +10,6 @@ use super::error::ExitError;
 use super::main_loop::InitResult;
 use super::message_processor::{InitOutcome, ServerMessageProcessor};
 
-/// LSP Server manages the entire server lifecycle
 pub(super) struct LspServer {
     pub(super) connection: AsyncConnection,
     pub(super) server_context: context::ServerContext,
@@ -18,7 +17,6 @@ pub(super) struct LspServer {
 }
 
 impl LspServer {
-    /// Create a new LSP server instance
     pub(super) fn new(
         connection: AsyncConnection,
         params: &InitializeParams,
@@ -39,9 +37,7 @@ impl LspServer {
         }
     }
 
-    /// Run the main server loop
     pub(super) async fn run(mut self) -> Result<(), Box<dyn Error + Sync + Send>> {
-        // First, wait for initialization to complete while handling allowed messages.
         let failure_reason = match self.wait_for_initialization().await? {
             Startup::Ready => None,
             Startup::Failed(reason) => Some(reason),
@@ -81,13 +77,11 @@ impl LspServer {
             return Err(ExitError(failure_reason).into());
         }
 
-        // Process all pending messages after initialization
         let mut exited = self
             .processor
             .process_pending_messages(&mut self.connection, &mut self.server_context)
             .await?;
 
-        // Now focus on normal message processing
         while !exited && let Some(msg) = self.connection.recv().await {
             exited = self
                 .processor
@@ -116,7 +110,6 @@ impl LspServer {
     /// before it did; `Err` for connection-level errors.
     async fn wait_for_initialization(&mut self) -> Result<Startup, Box<dyn Error + Sync + Send>> {
         loop {
-            // Check if initialization is complete
             if let Some(outcome) = self.processor.poll_initialization() {
                 match outcome {
                     InitOutcome::Ready => return Ok(Startup::Ready),
@@ -132,7 +125,6 @@ impl LspServer {
                 }
             }
 
-            // Use a short timeout to check for messages during initialization
             match tokio::time::timeout(
                 tokio::time::Duration::from_millis(50),
                 self.connection.recv(),
@@ -140,7 +132,6 @@ impl LspServer {
             .await
             {
                 Ok(Some(msg)) => {
-                    // Process message if allowed during initialization, otherwise queue it
                     if self.processor.can_process_during_init(&msg) {
                         if self
                             .processor
@@ -165,7 +156,6 @@ impl LspServer {
                 }
                 Ok(None) => return Ok(Startup::Exited),
                 Err(_) => {
-                    // Timeout - continue checking for initialization completion
                     continue;
                 }
             }

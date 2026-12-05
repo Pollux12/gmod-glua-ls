@@ -27,7 +27,6 @@ fn long_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
     let mut i = 0;
     let mut chars = text.char_indices();
 
-    // check first char
     if let Some((_, first_char)) = chars.next() {
         if first_char != '[' {
             return Err(LuaParseError::new(
@@ -48,7 +47,6 @@ fn long_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
     }
 
     for (idx, c) in chars.by_ref() {
-        // calc eq num
         if c == '=' {
             equal_num += 1;
         } else if c == '[' {
@@ -63,7 +61,6 @@ fn long_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
         }
     }
 
-    // check string len is enough
     if text.len() < i + equal_num + 2 {
         return Err(LuaParseError::new(
             LuaParseErrorKind::SyntaxError,

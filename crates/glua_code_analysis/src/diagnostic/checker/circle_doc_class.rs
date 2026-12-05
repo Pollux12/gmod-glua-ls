@@ -12,7 +12,6 @@ pub struct CircleDocClassChecker;
 impl Checker for CircleDocClassChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::CircleDocClass];
 
-    /// Checks classes with circular inheritance
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;

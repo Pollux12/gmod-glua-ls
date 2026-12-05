@@ -5667,9 +5667,6 @@ enum SuperstepMode {
     Workers,
 }
 
-/// `GLUALS_SUPERSTEP`: `off` runs the serial engine; unset or any other value
-/// runs each rank whose work spans files a superstep at a time with the tasks
-/// on worker threads.
 /// Which of `files`' diagnostics read a fact that has moved since.
 pub(crate) fn stale_among(db: &DbIndex, files: Vec<crate::FileId>) -> Vec<crate::FileId> {
     let graph = db.reader_graph();
@@ -5685,6 +5682,9 @@ pub(crate) fn stale_among(db: &DbIndex, files: Vec<crate::FileId>) -> Vec<crate:
         .collect()
 }
 
+/// `GLUALS_SUPERSTEP`: `off` runs the serial engine; unset or any other value
+/// runs each rank whose work spans files a superstep at a time with the tasks
+/// on worker threads.
 fn superstep_mode() -> SuperstepMode {
     static MODE: std::sync::OnceLock<SuperstepMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("GLUALS_SUPERSTEP").as_deref() {

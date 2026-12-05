@@ -1274,7 +1274,6 @@ fn find_best_function_type(
     origin_signature: &LuaSignature,
     origin_sig_id: Option<&LuaSignatureId>,
 ) -> Option<LuaType> {
-    // Find a signature that is not the one itself
     if let Ok(result) = find_decl_function_type(db, cache, prefix_type, index_member_expr) {
         let preserve_implicit_receiver = !origin_signature.is_colon_define
             && origin_signature

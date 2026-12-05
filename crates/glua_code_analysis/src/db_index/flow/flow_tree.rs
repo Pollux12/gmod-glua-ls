@@ -445,7 +445,6 @@ pub struct FlowTree {
     decl_bind_expr_ref: Box<[(LuaDeclId, LuaAstPtr<LuaExpr>)]>,
     flow_nodes: Box<[super::flow_node::PackedFlowNode]>,
     multiple_antecedents: Box<[Box<[FlowId]>]>,
-    // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
     bindings: Box<[(LuaSyntaxId, FlowId)]>,
     /// Per-BranchLabel metadata used to skip redundant merges.
     branch_label_info: Box<[(FlowId, BranchLabelInfo)]>,
@@ -474,7 +473,6 @@ impl FlowTree {
         decl_bind_expr_ref: HashMap<LuaDeclId, LuaAstPtr<LuaExpr>>,
         flow_nodes: Vec<FlowNode>,
         multiple_antecedents: Vec<Vec<FlowId>>,
-        // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
         bindings: HashMap<LuaSyntaxId, FlowId>,
         branch_label_info: HashMap<FlowId, BranchLabelInfo>,
         condition_label_entries: HashMap<FlowId, FlowId>,

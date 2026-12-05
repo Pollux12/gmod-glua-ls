@@ -133,7 +133,6 @@ fn check_call_expr(
     let call_args = call_expr.get_args_list()?.get_args().collect::<Vec<_>>();
     let mut call_args_count = call_args.len();
     let last_arg_is_dots = call_args.last().is_some_and(is_dots_expr);
-    // Adjust the number of call arguments according to colon definition and colon call
     let colon_call = call_expr.is_colon_call();
     let colon_define = func.is_colon_define();
     match (colon_call, colon_define) {
@@ -147,9 +146,7 @@ fn check_call_expr(
         }
     }
 
-    // Check for missing parameters
     if call_args_count < fake_params.len() {
-        // The call arguments contain `...`
         for arg in call_args.iter() {
             if let LuaExpr::LiteralExpr(literal_expr) = arg
                 && let Some(LuaLiteralToken::Dots(_)) = literal_expr.get_literal()
@@ -157,7 +154,6 @@ fn check_call_expr(
                 return Some(());
             }
         }
-        // Special handling for the last call argument
         if let Some(last_arg) = call_args.last()
             && let Ok(last_arg_type) = semantic_model.infer_expr(last_arg.clone())
             && let Some(spread_len) = spread_arg_max_len(&last_arg_type)
@@ -224,9 +220,7 @@ fn check_call_expr(
                 None,
             );
         }
-    }
-    // Check for redundant parameters
-    else {
+    } else {
         let mut min_call_args_count = call_args_count;
         if last_arg_is_dots {
             min_call_args_count = min_call_args_count.saturating_sub(1);
@@ -250,7 +244,6 @@ fn check_call_expr(
             return Some(());
         }
 
-        // The last parameter in the definition is `...`
         if fake_params.last().is_some_and(|(name, typ)| {
             name == "..." || typ.as_ref().is_some_and(|typ| typ.is_variadic())
         }) {
@@ -424,7 +417,6 @@ fn is_tagged_hook(db: &DbIndex, signature_id: LuaSignatureId) -> bool {
 
 fn get_params_len(params: &[(String, Option<LuaType>)]) -> Option<usize> {
     if let Some((name, typ)) = params.last() {
-        // If the last parameter is variadic, return directly without checking
         if name == "..." || typ.as_ref().is_some_and(|typ| typ.is_variadic()) {
             return None;
         }

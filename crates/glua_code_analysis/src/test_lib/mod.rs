@@ -858,7 +858,6 @@ impl VirtualWorkspace {
 
     /// Only runs the checks of the given diagnostic code; the code must be added to `const CODES` in the corresponding `Checker`
     pub fn check_code_for(&mut self, diagnostic_code: DiagnosticCode, block_str: &str) -> bool {
-        // Only enable the given diagnostic
         self.analysis.diagnostic.enable_only(diagnostic_code);
         let file_id = self.def(block_str);
         let result = self

@@ -1550,10 +1550,10 @@ impl EmmyrcGmodScriptedClassScopes {
 
     /// Returns true if the file matches at least one definition's include
     /// patterns without being excluded by that *same* definition's exclude
-    /// patterns.  Unlike the old global exclude check, this prevents a
-    /// sibling definition's exclude (e.g. SWEP's `weapons/gmod_tool/stools/**`)
-    /// from blocking a file that legitimately belongs to another definition
-    /// (e.g. STOOL's `weapons/gmod_tool/stools/**`).
+    /// patterns, so a sibling definition's exclude (e.g. SWEP's
+    /// `weapons/gmod_tool/stools/**`) cannot block a file that legitimately
+    /// belongs to another definition (e.g. STOOL's
+    /// `weapons/gmod_tool/stools/**`).
     pub fn is_file_in_scope(&self, file_path: &Path) -> bool {
         let definitions = self.resolved_definitions_slice();
         if definitions.is_empty() {

@@ -2376,13 +2376,10 @@ fn local_stat_shadows_guarded_expr(
     local_stat: &LuaLocalStat,
     guarded_expr: &LuaExpr,
 ) -> bool {
-    // Extract the root name from the guarded expression.
-    // For `x`, root is `x`. For `t.field`, root is `t`. For `self.x`, root is `self`.
     let Some(root_text) = root_name_text(guarded_expr) else {
         return false;
     };
 
-    // Check if any local name in the declaration matches the root.
     local_stat.get_local_name_list().any(|local_name| {
         local_name.get_name_token().is_some_and(|token| {
             let name = token.get_name_text();
@@ -2675,13 +2672,11 @@ fn assigned_var_referenced_in_expr(
     assigned_expr: &LuaExpr,
     expr: &LuaExpr,
 ) -> bool {
-    // Try to resolve the assigned expression to a var ref id.
     let mut cache = semantic_model.get_cache().borrow_mut();
     let assigned_ref_id =
         get_var_expr_var_ref_id(semantic_model.get_db(), &mut cache, assigned_expr.clone());
     drop(cache);
 
-    // Extract root name text as a fallback for non-resolvable expressions.
     let assigned_expr_text = normalized_expr_text(assigned_expr);
     let assigned_name_text = root_name_text(assigned_expr);
 
@@ -2707,7 +2702,6 @@ fn assigned_var_referenced_in_expr(
                 return true;
             }
             if let Some(ref assigned_ref_id) = assigned_ref_id {
-                // Semantic comparison: resolve the descendant expr and compare ref ids.
                 let mut cache = semantic_model.get_cache().borrow_mut();
                 let descendant_ref_id = get_var_expr_var_ref_id(
                     semantic_model.get_db(),
@@ -2717,7 +2711,6 @@ fn assigned_var_referenced_in_expr(
                 drop(cache);
                 descendant_ref_id.is_some_and(|id| &id == assigned_ref_id)
             } else {
-                // Text fallback: only when semantic resolution fails.
                 let descendant_text = root_name_text(&descendant_expr);
                 assigned_name_text
                     .as_deref()

@@ -834,16 +834,13 @@ fn type_has_self_guard_metadata(semantic_model: &SemanticModel, typ: &LuaType) -
         LuaType::DocFunction(func) => matches!(func.get_ret(), LuaType::TypeGuard(_)),
         LuaType::Signature(signature_id) => {
             let db = semantic_model.get_db();
-            // Check for self_guard standalone attribute.
             if find_signature_attribute_use(db, *signature_id, GMOD_ATTR_SELF_GUARD).is_some() {
                 return true;
             }
-            // Check for TypeGuard return type.
             if let Some(signature) = db.get_signature_index().get(signature_id) {
                 if matches!(signature.get_return_type(), LuaType::TypeGuard(_)) {
                     return true;
                 }
-                // Check for return_cast targeting self.
                 if signature
                     .return_cast
                     .as_ref()
@@ -1042,7 +1039,6 @@ fn check_name_expr(
         return Some(());
     }
 
-    // Check if name exists as a global
     let module_index = db.get_module_index();
     let is_valid_global = if let Some(current_workspace_id) =
         module_index.get_workspace_id(semantic_model.get_file_id())

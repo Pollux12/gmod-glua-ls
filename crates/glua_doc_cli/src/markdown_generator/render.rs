@@ -95,8 +95,8 @@ fn render_doc_function_type(
             result.push_str(param);
             result.push_str(",\n");
         }
-        result.pop(); // Remove the last comma
-        result.pop(); // Remove the last newline
+        result.pop();
+        result.pop();
         result.push('\n');
     } else {
         result.push_str(&params.join(", "));
@@ -165,8 +165,8 @@ fn render_signature_type(
             result.push_str(param);
             result.push_str(",\n");
         }
-        result.pop(); // Remove the last comma
-        result.pop(); // Remove the last newline
+        result.pop();
+        result.pop();
         result.push('\n');
     } else {
         result.push_str(&params.join(", "));

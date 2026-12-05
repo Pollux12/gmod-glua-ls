@@ -93,7 +93,6 @@ impl LuaDescParser for MarkdownParser {
         let desc_end = desc.get_range().end().into();
 
         for range in desc_to_lines(text, desc, self.cursor_position) {
-            // Process line.
             let line = &text[range.start_offset..range.end_offset()];
             self.process_line(&mut Reader::new_with_range(line, range));
         }
@@ -149,9 +148,7 @@ impl MarkdownParser {
     }
 
     fn process_line(&mut self, reader: &mut Reader) {
-        // Check nesting depth to prevent stack overflow
         if self.states.len() >= self.max_nesting_depth {
-            // Skip processing if nesting is too deep
             reader.eat_till_end();
             self.emit(reader, DescItemKind::CodeBlock);
             return;
@@ -306,7 +303,6 @@ impl MarkdownParser {
         // onto the state stack. The final iteration will handle inline content.
         loop {
             if !self.try_start_new_block(reader) {
-                // No more blocks to start.
                 break;
             }
         }
@@ -318,7 +314,6 @@ impl MarkdownParser {
         const NO_MORE_CONTENT: bool = false;
 
         if is_blank(reader.tail_text()) {
-            // Just an empty line, nothing to do here.
             reader.eat_till_end();
             reader.reset_buff();
             return NO_MORE_CONTENT;
@@ -1081,7 +1076,6 @@ impl MarkdownParser {
                     if !Self::eat_inline_code(reader, None) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1103,7 +1097,6 @@ impl MarkdownParser {
                     if !Self::eat_inline_math(reader) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1122,7 +1115,6 @@ impl MarkdownParser {
                     if !Self::eat_link_title(reader) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1132,7 +1124,6 @@ impl MarkdownParser {
                     if reader.current_char() == '(' && !Self::eat_link_url(reader) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1337,23 +1328,19 @@ impl MarkdownParser {
         }
         reader.bump();
 
-        // Expect '@link'
         if !reader.tail_text().starts_with("@link") {
             return false;
         }
 
-        // Consume '@link'
         for _ in 0..5 {
             reader.bump();
         }
 
-        // Consume whitespace after @link
         if !reader.current_char().is_whitespace() {
             return false;
         }
         reader.eat_while(|c| c.is_whitespace());
 
-        // Parse the reference (class#method or class.method)
         while !reader.is_eof() {
             match reader.current_char() {
                 '}' => {
@@ -1379,13 +1366,12 @@ impl MarkdownParser {
         }
         reader.bump();
 
-        // Eat role name (can contain letters, numbers, colon, dash, underscore)
         let role_start = reader.current_range().start_offset;
         reader.eat_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'));
         let role_end = reader.current_range().end_offset();
 
         if role_start == role_end {
-            return false; // No role name found
+            return false;
         }
 
         if reader.current_char() != '}' {
@@ -1397,7 +1383,6 @@ impl MarkdownParser {
             return false;
         }
 
-        // Find the matching closing backtick
         reader.bump();
         while !reader.is_eof() {
             if reader.current_char() == '`' {
@@ -1429,15 +1414,12 @@ impl MarkdownParser {
 
     fn process_myst_inline_role(&mut self, mut reader: Reader) {
         // Process {role}`content` format
-        // Emit opening brace as markup
-        reader.bump(); // consume '{'
+        reader.bump();
         self.emit(&mut reader, DescItemKind::Markup);
 
-        // Emit role name as Arg
         reader.eat_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'));
         let role_text = reader.current_text();
 
-        // Check if this is a lua role
         let is_lua_ref = role_text.starts_with("lua:")
             || (self.primary_domain.as_deref() == Some("lua")
                 && !role_text.contains(":")
@@ -1445,18 +1427,15 @@ impl MarkdownParser {
 
         self.emit(&mut reader, DescItemKind::Arg);
 
-        // Emit closing brace and opening backtick as markup
-        reader.bump(); // consume '}'
-        reader.bump(); // consume '`'
+        reader.bump();
+        reader.bump();
         self.emit(&mut reader, DescItemKind::Markup);
 
-        // Process content until closing backtick
         reader.reset_buff();
 
         if is_lua_ref {
             self.process_myst_lua_content(&mut reader);
         } else {
-            // For non-lua roles, treat as code
             while !reader.is_eof() && reader.current_char() != '`' {
                 if reader.current_char() == '\\' {
                     reader.bump();
@@ -1470,7 +1449,6 @@ impl MarkdownParser {
             self.emit(&mut reader, DescItemKind::Code);
         }
 
-        // Emit closing backtick as markup
         if reader.current_char() == '`' {
             reader.bump();
             self.emit(&mut reader, DescItemKind::Markup);
@@ -1478,9 +1456,7 @@ impl MarkdownParser {
     }
 
     fn process_myst_lua_content(&mut self, reader: &mut Reader) {
-        // Handle special lua reference patterns
         if reader.is_eof() || reader.current_char() == '`' {
-            // Empty content
             self.emit(reader, DescItemKind::Ref);
             return;
         }
@@ -1491,7 +1467,6 @@ impl MarkdownParser {
             self.emit(reader, DescItemKind::Code);
             reader.reset_buff();
 
-            // Rest is reference
             while !reader.is_eof() && reader.current_char() != '`' {
                 reader.bump();
             }
@@ -1508,25 +1483,21 @@ impl MarkdownParser {
                 reader.reset_buff();
             }
 
-            // Reference part
             while !reader.is_eof() && reader.current_char() != '>' && reader.current_char() != '`' {
                 reader.bump();
             }
             self.emit(reader, DescItemKind::Ref);
 
-            // Closing >
             reader.reset_buff();
             if reader.current_char() == '>' {
                 reader.bump();
                 self.emit(reader, DescItemKind::Code);
             }
         } else {
-            // Check for title format by looking ahead
             let mut title_present = false;
             let mut temp_pos = 0;
             let mut temp_reader = reader.clone();
 
-            // Look for " <" pattern
             while !temp_reader.is_eof() && temp_reader.current_char() != '`' {
                 if temp_reader.current_char() == ' ' && temp_reader.next_char() == '<' {
                     title_present = true;
@@ -1541,8 +1512,8 @@ impl MarkdownParser {
                 for _ in 0..temp_pos {
                     reader.bump();
                 }
-                reader.bump(); // space
-                reader.bump(); // <
+                reader.bump();
+                reader.bump();
                 self.emit(reader, DescItemKind::Code);
                 reader.reset_buff();
 
@@ -1552,7 +1523,6 @@ impl MarkdownParser {
                     reader.reset_buff();
                 }
 
-                // Reference
                 while !reader.is_eof()
                     && reader.current_char() != '>'
                     && reader.current_char() != '`'
@@ -1561,14 +1531,12 @@ impl MarkdownParser {
                 }
                 self.emit(reader, DescItemKind::Ref);
 
-                // Closing >
                 reader.reset_buff();
                 if reader.current_char() == '>' {
                     reader.bump();
                     self.emit(reader, DescItemKind::Code);
                 }
             } else {
-                // Plain reference
                 while !reader.is_eof() && reader.current_char() != '`' {
                     reader.bump();
                 }
@@ -1581,26 +1549,22 @@ impl MarkdownParser {
         // Process {@link class#method} or {@link class.method} format
         // The reader should already be positioned at the start of the javadoc link
 
-        // Emit opening brace as markup
-        reader.bump(); // consume '{'
+        reader.bump();
         self.emit(
             &mut reader,
             DescItemKind::CodeBlockHl(CodeBlockHighlightKind::Operators),
         );
 
-        // Emit '@link' as markup
-        reader.bump(); // consume '@'
-        reader.eat_while(|c| c.is_ascii_alphabetic()); // consume 'link'
+        reader.bump();
+        reader.eat_while(|c| c.is_ascii_alphabetic());
         self.emit(
             &mut reader,
             DescItemKind::CodeBlockHl(CodeBlockHighlightKind::Decorator),
         );
 
-        // Skip whitespace and reset buffer for content
         reader.eat_while(|c| c.is_whitespace());
         reader.reset_buff();
 
-        // Process the reference content until closing brace
         while !reader.is_eof() && reader.current_char() != '}' {
             if reader.current_char() == '\\' {
                 reader.bump();
@@ -1612,10 +1576,8 @@ impl MarkdownParser {
             }
         }
 
-        // Emit the link reference content
         self.emit(&mut reader, DescItemKind::JavadocLink);
 
-        // Emit closing brace as markup
         if reader.current_char() == '}' {
             reader.bump();
             self.emit(

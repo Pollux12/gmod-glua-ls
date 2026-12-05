@@ -201,15 +201,6 @@ mod test {
                 a[#a + 1] = 'b'
         "#
         ));
-
-        // assert!(!ws.check_code_for(
-        //     DiagnosticCode::InjectField,
-        //     r#"
-        //         ---@type [ 'a' ]
-        //         local a = { 'a' }
-        //         a[#a + 1] = 'b'
-        // "#
-        // ));
     }
 
     #[test]

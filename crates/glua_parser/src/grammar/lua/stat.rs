@@ -11,7 +11,6 @@ use super::{
     if_token_bump, parse_block,
 };
 
-/// Push expression parsing error with lazy error message generation
 fn push_expr_error_lazy<F>(p: &mut LuaParser, error_msg_fn: F)
 where
     F: FnOnce() -> String,
@@ -23,7 +22,6 @@ where
     ));
 }
 
-/// Generic keyword expectation with error recovery and lazy error message generation
 fn expect_keyword_with_recovery<F>(
     p: &mut LuaParser,
     expected: LuaTokenKind,
@@ -56,15 +54,12 @@ where
         p.bump();
     } else {
         let error_msg = error_msg_fn();
-        // Report error at the start keyword location
         p.push_error(LuaParseError::syntax_error_from(&error_msg, start_range));
 
-        // Try to recover: look for possible 'end' or other structure terminators
         recover_to_block_end(p);
     }
 }
 
-/// Error recovery: skip to block end markers
 fn recover_to_block_end(p: &mut LuaParser) {
     let mut depth = 1;
 
@@ -83,7 +78,7 @@ fn recover_to_block_end(p: &mut LuaParser) {
             LuaTokenKind::TkEnd => {
                 depth -= 1;
                 if depth == 0 {
-                    p.bump(); // Consume the found 'end'
+                    p.bump();
                 }
             }
             // Other possible recovery points
@@ -110,7 +105,6 @@ fn recover_to_block_end(p: &mut LuaParser) {
     }
 }
 
-/// Error recovery: skip to specified keywords
 fn recover_to_keywords(p: &mut LuaParser, keywords: &[LuaTokenKind]) {
     while p.current_token() != LuaTokenKind::TkEof {
         if keywords.contains(&p.current_token()) {
@@ -138,7 +132,6 @@ fn parse_expr_list_impl(p: &mut LuaParser) -> Result<(), &'static str> {
     Ok(())
 }
 
-// Parse a comma-separated list of variable names.
 fn parse_variable_name_list(p: &mut LuaParser, support_attrib: bool) -> ParseResult {
     parse_local_name(p, support_attrib)?;
 
@@ -171,7 +164,6 @@ pub fn parse_stats(p: &mut LuaParser) {
                 }
 
                 let mut can_continue = false;
-                // error recover
                 while p.current_token() != LuaTokenKind::TkEof {
                     if block_follow(p) {
                         break;
@@ -232,20 +224,16 @@ fn parse_stat(p: &mut LuaParser) -> ParseResult {
 fn parse_if(p: &mut LuaParser) -> ParseResult {
     let m = p.mark(LuaSyntaxKind::IfStat);
     let if_start_range = p.current_token_range();
-    p.bump(); // consume 'if'
+    p.bump();
 
-    // Parse condition expression
     if parse_expr(p).is_err() {
         push_expr_error_lazy(p, || "expected condition expression after 'if'".to_string());
-        // 尝试恢复到 'then' 或语句开始
         recover_to_keywords(p, &[LuaTokenKind::TkThen, LuaTokenKind::TkEnd]);
     }
 
-    // Expect 'then'
     if !expect_keyword_with_recovery(p, LuaTokenKind::TkThen, || {
         "expected 'then' after if condition".to_string()
     }) {
-        // 如果没有找到 'then'，尝试恢复
         recover_to_keywords(
             p,
             &[
@@ -272,7 +260,6 @@ fn parse_if(p: &mut LuaParser) -> ParseResult {
         parse_else_clause(p)?;
     }
 
-    // Use new end expectation function to associate error with 'if' keyword
     expect_end_keyword(p, if_start_range, || {
         "expected 'end' to close if statement".to_string()
     });
@@ -311,9 +298,8 @@ fn parse_else_clause(p: &mut LuaParser) -> ParseResult {
 fn parse_while(p: &mut LuaParser) -> ParseResult {
     let m = p.mark(LuaSyntaxKind::WhileStat);
     let while_start_range = p.current_token_range();
-    p.bump(); // consume 'while'
+    p.bump();
 
-    // Parse condition expression
     if parse_expr(p).is_err() {
         push_expr_error_lazy(p, || {
             "expected condition expression after 'while'".to_string()
@@ -321,7 +307,6 @@ fn parse_while(p: &mut LuaParser) -> ParseResult {
         recover_to_keywords(p, &[LuaTokenKind::TkDo, LuaTokenKind::TkEnd]);
     }
 
-    // Expect 'do'
     if !expect_keyword_with_recovery(p, LuaTokenKind::TkDo, || {
         "expected 'do' after while condition".to_string()
     }) {
@@ -333,7 +318,6 @@ fn parse_while(p: &mut LuaParser) -> ParseResult {
         parse_block(p)?;
     }
 
-    // Use new end expectation function to associate error with 'while' keyword
     expect_end_keyword(p, while_start_range, || {
         "expected 'end' to close while statement".to_string()
     });
@@ -360,9 +344,8 @@ fn parse_do(p: &mut LuaParser) -> ParseResult {
 fn parse_for(p: &mut LuaParser) -> ParseResult {
     let mut m = p.mark(LuaSyntaxKind::ForStat);
     let for_start_range = p.current_token_range();
-    p.bump(); // consume 'for'
+    p.bump();
 
-    // Expect variable name
     if p.current_token() == LuaTokenKind::TkName {
         p.bump();
     } else {
@@ -370,7 +353,6 @@ fn parse_for(p: &mut LuaParser) -> ParseResult {
             "expected variable name after 'for'",
             p.current_token_range(),
         ));
-        // Try to recover: skip to '=' or 'in'
         recover_to_keywords(
             p,
             &[
@@ -387,7 +369,6 @@ fn parse_for(p: &mut LuaParser) -> ParseResult {
         LuaTokenKind::TkAssign => {
             // Numeric for loop
             p.bump();
-            // Start value
             if parse_expr(p).is_err() {
                 push_expr_error_lazy(p, || {
                     "expected start value expression in numeric for loop".to_string()
@@ -403,14 +384,12 @@ fn parse_for(p: &mut LuaParser) -> ParseResult {
                 ));
             }
 
-            // End value
             if parse_expr(p).is_err() {
                 push_expr_error_lazy(p, || {
                     "expected end value expression in numeric for loop".to_string()
                 });
             }
 
-            // Optional step value
             if p.current_token() == LuaTokenKind::TkComma {
                 p.bump();
                 if parse_expr(p).is_err() {
@@ -444,7 +423,6 @@ fn parse_for(p: &mut LuaParser) -> ParseResult {
                 ));
             }
 
-            // Iterator expression list
             if parse_expr_list_impl(p).is_err() {
                 push_expr_error_lazy(p, || "expected iterator expression after 'in'".to_string());
             }
@@ -457,7 +435,6 @@ fn parse_for(p: &mut LuaParser) -> ParseResult {
         }
     }
 
-    // Expect 'do'
     if !expect_keyword_with_recovery(p, LuaTokenKind::TkDo, || {
         "expected 'do' in for statement".to_string()
     }) {
@@ -542,7 +519,7 @@ fn parse_func_name(p: &mut LuaParser) -> ParseResult {
 
 fn parse_local(p: &mut LuaParser) -> ParseResult {
     let mut m = p.mark(LuaSyntaxKind::LocalStat);
-    p.bump(); // consume 'local'
+    p.bump();
 
     match p.current_token() {
         LuaTokenKind::TkFunction => {
@@ -572,7 +549,6 @@ fn parse_local(p: &mut LuaParser) -> ParseResult {
         LuaTokenKind::TkName => {
             parse_variable_name_list(p, false)?;
 
-            // 可选的初始化表达式
             if p.current_token().is_assign_op() {
                 p.bump();
                 if parse_expr_list_impl(p).is_err() {
@@ -718,7 +694,6 @@ fn parse_assign_or_expr_or_global_stat(p: &mut LuaParser) -> ParseResult {
     let mut m = p.mark(LuaSyntaxKind::AssignStat);
     let range = p.current_token_range();
 
-    // 解析第一个表达式
     let cm = match parse_expr(p) {
         Ok(cm) => cm,
         Err(err) => {
@@ -730,7 +705,6 @@ fn parse_assign_or_expr_or_global_stat(p: &mut LuaParser) -> ParseResult {
         }
     };
 
-    // 检查是否是函数调用语句
     if matches!(
         cm.kind,
         LuaSyntaxKind::CallExpr
@@ -745,7 +719,6 @@ fn parse_assign_or_expr_or_global_stat(p: &mut LuaParser) -> ParseResult {
         return Ok(m.complete(p));
     }
 
-    // 验证左值
     if !matches!(cm.kind, LuaSyntaxKind::NameExpr | LuaSyntaxKind::IndexExpr) {
         p.push_error(LuaParseError::syntax_error_from(
             "invalid left-hand side in assignment (expected variable or table index)",
@@ -755,7 +728,6 @@ fn parse_assign_or_expr_or_global_stat(p: &mut LuaParser) -> ParseResult {
         return Err(ParseFailReason::UnexpectedToken);
     }
 
-    // 解析更多左值（如果有逗号）
     while p.current_token() == LuaTokenKind::TkComma {
         p.bump();
         match parse_expr(p) {
@@ -780,11 +752,9 @@ fn parse_assign_or_expr_or_global_stat(p: &mut LuaParser) -> ParseResult {
         }
     }
 
-    // 期望赋值操作符
     if p.current_token().is_assign_op() {
         p.bump();
 
-        // 解析右值表达式列表
         if parse_expr_list_impl(p).is_err() {
             push_expr_error_lazy(p, || {
                 "expected expression after '=' in assignment".to_string()

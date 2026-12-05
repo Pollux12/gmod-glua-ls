@@ -114,43 +114,43 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum EmmyrcNonStdSymbol {
     #[serde(rename = "//")]
-    DoubleSlash = 1, // "//"
+    DoubleSlash = 1,
     #[serde(rename = "/**/")]
-    SlashStar, // "/**/"
+    SlashStar,
     #[serde(rename = "`")]
-    Backtick, // "`"
+    Backtick,
     #[serde(rename = "+=")]
-    PlusAssign, // "+="
+    PlusAssign,
     #[serde(rename = "-=")]
-    MinusAssign, // "-="
+    MinusAssign,
     #[serde(rename = "*=")]
-    StarAssign, // "*="
+    StarAssign,
     #[serde(rename = "/=")]
-    SlashAssign, // "/="
+    SlashAssign,
     #[serde(rename = "%=")]
-    PercentAssign, // "%="
+    PercentAssign,
     #[serde(rename = "^=")]
-    CaretAssign, // "^="
+    CaretAssign,
     #[serde(rename = "//=")]
-    DoubleSlashAssign, // "//="
+    DoubleSlashAssign,
     #[serde(rename = "|=")]
-    PipeAssign, // "|="
+    PipeAssign,
     #[serde(rename = "&=")]
-    AmpAssign, // "&="
+    AmpAssign,
     #[serde(rename = "<<=")]
-    ShiftLeftAssign, // "<<="
+    ShiftLeftAssign,
     #[serde(rename = ">>=")]
-    ShiftRightAssign, // ">>="
+    ShiftRightAssign,
     #[serde(rename = "||")]
-    DoublePipe, // "||"
+    DoublePipe,
     #[serde(rename = "&&")]
-    DoubleAmp, // "&&"
+    DoubleAmp,
     #[serde(rename = "!")]
-    Exclamation, // "!"
+    Exclamation,
     #[serde(rename = "!=")]
-    NotEqual, // "!="
+    NotEqual,
     #[serde(rename = "continue")]
-    Continue, // "continue"
+    Continue,
 }
 
 impl From<EmmyrcNonStdSymbol> for LuaNonStdSymbol {
@@ -196,7 +196,6 @@ impl<'de> Deserialize<'de> for EmmyrcSpecialSymbol {
     where
         D: Deserializer<'de>,
     {
-        // Try the default derive implementation first
         let s = String::deserialize(deserializer)?;
         match s.as_str() {
             "none" => Ok(EmmyrcSpecialSymbol::None),
@@ -205,7 +204,6 @@ impl<'de> Deserialize<'de> for EmmyrcSpecialSymbol {
             "assert" => Ok(EmmyrcSpecialSymbol::Assert),
             "type" => Ok(EmmyrcSpecialSymbol::Type),
             "setmetatable" => Ok(EmmyrcSpecialSymbol::Setmetatable),
-            // Return None for any value that does not match
             _ => Ok(EmmyrcSpecialSymbol::None),
         }
     }

@@ -409,7 +409,6 @@ fn build_decl_hover(
         find_decl_origin_owners(builder.compilation, builder.semantic_model, decl_id)
             .get_types(builder.semantic_model);
 
-    // Handle the type signature
     if is_function(&typ) && !builder.type_label().is_inferred() {
         adjust_semantic_decls(
             builder,
@@ -418,9 +417,7 @@ fn build_decl_hover(
             &typ,
         );
 
-        // Handle function types
         build_function_hover(builder, db, &semantic_decls);
-        // hover_function_type(builder, db, &semantic_decls);
 
         if let Some((LuaSemanticDeclId::Member(member_id), _)) = semantic_decls
             .iter()
@@ -467,7 +464,6 @@ fn build_decl_hover(
             builder.set_type_description(builder.format_type_description(description));
         }
 
-        // Add the comment text
         let mut semantic_decl_set = HashSet::new();
         let decl_decl = LuaSemanticDeclId::LuaDecl(decl_id);
         semantic_decl_set.insert(&decl_decl);
@@ -532,13 +528,11 @@ fn resolve_decl_default_display(builder: &HoverBuilder, decl_id: LuaDeclId) -> S
     // and reference sites (NameExpr) uniformly.
     let mut use_flow_id = None;
 
-    // First check if the trigger token itself has a flow binding.
     let token_syntax_id = LuaSyntaxId::from_token(&trigger_token);
     if let Some(flow_id) = flow_tree.get_flow_id(token_syntax_id) {
         use_flow_id = Some(flow_id);
     }
 
-    // Then walk up ancestors.
     if use_flow_id.is_none() {
         let mut current = trigger_token.parent();
         while let Some(node) = current {
@@ -551,7 +545,6 @@ fn resolve_decl_default_display(builder: &HoverBuilder, decl_id: LuaDeclId) -> S
         }
     }
 
-    // Create a temporary cache for flow-validity checking.
     let mut cache = LuaInferCache::new(file_id, Default::default());
 
     // Seed the cache with the use-site realm so that flow-reachability
@@ -562,7 +555,6 @@ fn resolve_decl_default_display(builder: &HoverBuilder, decl_id: LuaDeclId) -> S
         .get_realm_at_offset(&file_id, trigger_token.text_range().start());
     cache.set_query_realm(Some(use_site_realm));
 
-    // 1. Explicit param default from signature metadata.
     if let Some(decl) = db.get_decl_index().get_decl(&decl_id) {
         if let LuaDeclExtra::Param {
             idx, signature_id, ..
@@ -598,7 +590,6 @@ fn resolve_decl_default_display(builder: &HoverBuilder, decl_id: LuaDeclId) -> S
         }
     }
 
-    // 2. Inferred default from `x = x or "literal"` pattern.
     // Only show if we have a flow ID to validate against.
     let Some(use_flow_id) = use_flow_id else {
         return String::new();
@@ -759,7 +750,6 @@ fn build_member_hover(
             builder.set_location_path(Some(member));
         }
 
-        // Add the comment text
         let mut semantic_decl_set = HashSet::new();
         let member_decl = LuaSemanticDeclId::Member(member.get_id());
         semantic_decl_set.insert(&member_decl);
@@ -870,7 +860,6 @@ fn get_gmod_class_description(db: &DbIndex, typ: &LuaType) -> Option<String> {
         });
     }
 
-    // Check scripted entity supers
     let type_id = match typ {
         LuaType::Ref(id) | LuaType::Def(id) => id,
         _ => return None,
@@ -1314,7 +1303,6 @@ fn adjust_semantic_decls(
     // semantic_decls is the result of tracing the original definition and does not include the current content
     let current_len = semantic_decls.len();
     if current_len == 0 {
-        // No original definition, add the original content directly
         semantic_decls.push((current_semantic_decl_id.clone(), current_type.clone()));
         return Some(());
     }

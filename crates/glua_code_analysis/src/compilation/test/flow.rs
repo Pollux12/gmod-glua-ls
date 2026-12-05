@@ -6117,7 +6117,6 @@ _2 = a[1]
             local function RequiresString(str) end
             "#,
         );
-        // Does `return {}` in the if body break the narrowing?
         assert!(ws.check_code_for(
             DiagnosticCode::ParamTypeMismatch,
             r#"

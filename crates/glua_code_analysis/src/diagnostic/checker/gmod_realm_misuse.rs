@@ -134,7 +134,6 @@ impl Checker for GmodRealmMisuseChecker {
         // Clone Arc to shared data upfront to avoid borrow conflicts with context
         let shared_data = context.get_shared_data_arc();
 
-        // Use precomputed workspace data if available, otherwise compute per-file.
         let workspace_id = db
             .get_module_index()
             .get_workspace_id(file_id)
@@ -233,7 +232,6 @@ impl Checker for GmodRealmMisuseChecker {
                 continue;
             }
 
-            // If a function is defined in both client and server realms, treat it as shared
             let has_client = callee_realms.iter().any(|r| r.realm == GmodRealm::Client);
             let has_server = callee_realms.iter().any(|r| r.realm == GmodRealm::Server);
             if has_client && has_server {
@@ -587,14 +585,9 @@ fn resolve_callee_realms(
         }
     }
 
-    // Resolve realms: try precomputed first (O(1) hash lookup), then
-    // fall back to expensive member/global resolution paths.
     let mut realms = Vec::new();
 
-    // Try precomputed callee realms first — this is the authoritative workspace-
-    // scoped answer and avoids expensive type graph traversal.
-    // However, for bare-name global calls we still need to check global name candidates
-    // because globals can be redefined across files with different realms.
+    // The precomputed map is the authoritative workspace-scoped answer.
 
     if let Some(ref decl) = semantic_decl {
         if let Some(precomputed) = precomputed_callee_realms.and_then(|map| map.get(decl)) {
@@ -677,7 +670,6 @@ fn resolve_callee_realms(
         }
     }
 
-    // Cache bare declaration results in file-local cache only.
     if is_bare_name_call && let Some(decl) = semantic_decl {
         callee_realm_cache.insert(decl, realms.clone());
     }
@@ -754,12 +746,11 @@ fn resolve_member_candidate_realms(
     precomputed_callee_realms: Option<&PrecomputedCalleeRealmMap>,
     mut profile: Option<&mut GmodRealmMisuseProfile>,
 ) -> Option<Vec<ResolvedRealm>> {
-    // NOTE: GM method fast-path is already handled in resolve_callee_realms before
-    // this function is called, so we don't need to repeat it here.
+    // GM method fast-path is handled by the caller (resolve_callee_realms).
     let prefix_expr = call_expr.get_prefix_expr()?;
     let index_expr = LuaIndexExpr::cast(prefix_expr.syntax().clone())?;
 
-    // Extract the member key cheaply (no type inference yet).
+    // No type inference needed for the member key.
     let index_key = index_expr.get_index_key()?;
     let member_key = semantic_model.get_member_key(&index_key)?;
     let owner_expr = index_expr.get_prefix_expr()?;
@@ -838,7 +829,6 @@ fn resolve_member_candidate_realms(
         }
     }
 
-    // Store result in member_realms_cache before returning
     member_realms_cache.insert(cache_key, realms.clone());
     Some(realms)
 }
@@ -891,7 +881,6 @@ fn resolve_decl_realm_cached(
     decl_realm_cache: &mut DeclRealmCache,
     precomputed_callee_realms: Option<&PrecomputedCalleeRealmMap>,
 ) -> Option<ResolvedRealm> {
-    // Use entry API to avoid double-lookup: if present return the stored value (Some or None).
     if let Some(cached) = decl_realm_cache.get(semantic_decl) {
         return *cached;
     }
@@ -979,7 +968,6 @@ fn collect_all_member_ids_for_type_key(
     let db = semantic_model.get_db();
     let member_index = db.get_member_index();
 
-    // Resolve the LuaMemberOwner from the type, using cached expansion.
     let owner_cache_key = (owner_type.clone(), include_inherited_members);
     let owners = if let Some(cached) = owner_expansion_cache.get(&owner_cache_key) {
         cached.clone()

@@ -137,7 +137,6 @@ fn resolve_str_default_from_arg(
         return None;
     }
 
-    // Resolve the argument's declaration.
     let name_expr = LuaNameExpr::cast(arg_expr.syntax().clone())?;
     let file_id = cache.get_file_id();
     let range = name_expr.get_range();
@@ -169,7 +168,6 @@ fn resolve_str_default_from_arg_inner(
 ) -> Option<LuaType> {
     let file_id = cache.get_file_id();
 
-    // ── Explicit default precedence ───────────────────────────────────
     // If the variable is a function parameter with an explicit `---@param`
     // default (e.g. `---@param x string = "foo"`), prefer that over any
     // inferred `x = x or "foo"` default — but ONLY when:
@@ -188,7 +186,6 @@ fn resolve_str_default_from_arg_inner(
                 .and_then(|sig| sig.get_param_info_by_id(*param_idx_in_sig))
                 .and_then(|info| info.default_value.as_ref())
             {
-                // Only String defaults participate in string-template binding.
                 if let LuaDocDefaultValue::String(s) = default_val {
                     // Flow-validity: the explicit default must still reach
                     // the use site (not killed by a non-coalescing reassignment).
@@ -220,7 +217,6 @@ fn resolve_str_default_from_arg_inner(
         }
     }
 
-    // Get inferred string default candidates from the side-map.
     let candidates = db
         .get_property_index()
         .get_inferred_string_defaults(&decl_id)?;
@@ -228,15 +224,12 @@ fn resolve_str_default_from_arg_inner(
         return None;
     }
 
-    // Get the flow tree and the flow ID for the argument expression (use site).
-    // Using the arg expression's syntax ID (not the call expression's) is
-    // consistent with how existing narrow-flow querying works in
-    // `semantic/infer/narrow/mod.rs`.
+    // Using the arg expression's syntax ID (not the call expression's) matches how narrow-flow querying works in `semantic/infer/narrow/mod.rs`.
     let flow_tree = db.get_flow_index().get_flow_tree(&file_id)?;
     let use_flow_id = flow_tree.get_flow_id(arg_expr.get_syntax_id())?;
     let root = LuaChunk::cast(arg_expr.get_root())?;
 
-    // Check each candidate for flow-validity.  Exactly one must be valid.
+    // Exactly one candidate must be flow-valid.
     let mut valid_value: Option<SmolStr> = None;
     for candidate in candidates {
         let reaches = inferred_string_default_reaches_flow(
@@ -361,7 +354,6 @@ fn resolve_vgui_panel_ref_from_arg(
         return None;
     }
 
-    // Check that the call parameter has call_arg("gmod.vgui_panel", "reference").
     let prefix_expr = call_expr.get_prefix_expr()?;
     if !check_vgui_panel_ref_role(
         db,
@@ -373,7 +365,6 @@ fn resolve_vgui_panel_ref_from_arg(
         return None;
     }
 
-    // The argument must be a name expression referencing a function parameter.
     let name_expr = LuaNameExpr::cast(arg_expr.syntax().clone())?;
     let file_id = cache.get_file_id();
     let range = name_expr.get_range();
@@ -495,7 +486,6 @@ pub fn instantiate_func_generic_with_bindings(
             // If the generic was forced with `obj:abc--[[@<string>]]("abc")`, apply it directly
             apply_call_generic_type_list(db, file_id, &mut context, &type_list);
         } else {
-            // If no generic is specified, infer it from the call arguments
             infer_generic_types_from_call(
                 db,
                 &mut context,
@@ -704,7 +694,8 @@ fn infer_generic_types_from_call(
         if !func_param_type.is_variadic()
             && check_expr_can_later_infer(context, func_param_type, call_arg_expr)?
         {
-            // If the parameter cannot be inferred later, do not handle it for now
+            // The parameter can be inferred later; defer it until the other
+            // arguments are matched.
             unresolve_tpls.push((func_param_type.clone(), call_arg_expr.clone()));
             continue;
         }

@@ -2891,7 +2891,6 @@ impl Harness<'_> {
         self.check(label, warm, &log, input, edited, reach);
     }
 
-    /// The cold input with each of `targets` edited.
     /// The cold input a `gate` run of `target_file` ends on: the file removed
     /// and created again with its original text.
     fn recreated_input(&self, target_file: &Target) -> ColdInput {
@@ -2903,6 +2902,7 @@ impl Harness<'_> {
         }
     }
 
+    /// The cold input with each of `targets` edited.
     fn edit_input(&self, targets: &[Target]) -> ColdInput {
         ColdInput {
             overrides: targets

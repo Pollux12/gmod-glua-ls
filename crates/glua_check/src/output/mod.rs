@@ -15,7 +15,6 @@ use crate::cmd_args::{OutputDestination, OutputFormat};
 
 use crate::terminal_display::TerminalDisplay;
 
-/// Type alias for diagnostic result channel
 type DiagnosticReceiver = Receiver<(FileId, Option<Vec<Diagnostic>>)>;
 
 #[derive(Debug, Clone)]
@@ -258,7 +257,6 @@ pub async fn output_result(
 
     writer.finish();
 
-    // 只在 Text 格式时显示汇总
     if output_format == OutputFormat::Text {
         terminal_display.print_summary(error_count, warning_count, info_count, hint_count);
     }

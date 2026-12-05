@@ -56,7 +56,6 @@ mod test {
             "#,
         );
 
-        // Without the fix the wrapper is self-recursive and this is `nil`.
         let ty = ws.expr_ty("tonumber('1')");
         assert_eq!(ws.humanize_type(ty), "integer?");
     }
@@ -191,8 +190,6 @@ mod test {
         println!("{:?}", o_ty);
         let a_ty = ws.expr_ty("vim.o.a");
         println!("{:?}", a_ty);
-        // let expected = ws.ty("Subject");
-        // assert_eq!(ty, expected);
     }
 
     /// `SF = {}` lives in a file analysed *after* the one declaring

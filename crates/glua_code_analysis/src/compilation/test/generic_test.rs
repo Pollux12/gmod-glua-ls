@@ -832,7 +832,9 @@ mod test {
             let result_ty = ws.expr_ty("result");
             assert_eq!(result_ty, ws.ty("number"));
         }
-        // Default generic constraints on classes are not supported yet
+        // TODO: support default generic constraints on classes
+        // (`---@class A<T: number>`); the commented block records the
+        // expected result.
         // {
         //     ws.def(
         //         r#"

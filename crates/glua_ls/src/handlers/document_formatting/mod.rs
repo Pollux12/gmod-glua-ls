@@ -69,7 +69,6 @@ pub async fn on_formatting_handler(
         let diff = emmyrc.format.use_diff;
         (text, normalized, opts, ext, diff)
     };
-    // analysis read lock is now dropped
 
     let mut formatted_text = if let Some(external_config) = &external_config {
         external_tool_format(
@@ -100,7 +99,6 @@ pub async fn on_formatting_handler(
             .get_document(&file_id)?;
         format_diff(&text_owned, &formatted_text, &document, replace_all_limit)
     } else {
-        // For replace-all, we just need the document range
         let analysis = context.read_analysis(&cancel_token).await?;
         let file_id = analysis.get_file_id(&uri)?;
         let document = analysis

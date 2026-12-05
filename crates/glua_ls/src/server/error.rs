@@ -1,6 +1,5 @@
 use std::error::Error;
 
-/// Error type for server exit scenarios
 pub struct ExitError(pub String);
 
 impl std::fmt::Debug for ExitError {

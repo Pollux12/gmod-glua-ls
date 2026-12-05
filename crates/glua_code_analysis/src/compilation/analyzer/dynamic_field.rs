@@ -513,11 +513,6 @@ fn reach_target(
     })
 }
 
-/// The type every write through `key` takes its prefix to have: the type
-/// inferred at the first target in tree order the pass collects from whose
-/// prefix names that reference, the target at `at` included, unless that type
-/// says nothing about the value, when this write's own prefix type is used. A
-/// prefix that names no variable is a reference of its own.
 /// The earliest byte offset in `file_id` that can possibly refer to `var_ref`,
 /// when `var_ref` is anchored to a local or parameter binding in `file_id`.
 fn local_binding_start(
@@ -548,6 +543,11 @@ fn local_binding_start(
     (decl.is_local() || decl.is_param()).then_some(decl_id.position)
 }
 
+/// The type every write through `key` takes its prefix to have: the type
+/// inferred at the first target in tree order the pass collects from whose
+/// prefix names that reference, the target at `at` included, unless that type
+/// says nothing about the value, when this write's own prefix type is used. A
+/// prefix that names no variable is a reference of its own.
 fn shared_prefix_type(
     db: &DbIndex,
     cache: &mut crate::LuaInferCache,
