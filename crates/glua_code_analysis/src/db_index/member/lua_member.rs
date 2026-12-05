@@ -1,6 +1,9 @@
 use std::hash::{Hash, Hasher};
 
-use glua_parser::{LuaIndexKey, LuaSyntaxId, LuaSyntaxKind, NumberResult};
+use glua_parser::{
+    LuaAstNode, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaSyntaxId,
+    LuaSyntaxKind, LuaTableField, NumberResult,
+};
 use internment::ArcIntern;
 use rowan::{TextRange, TextSize};
 use serde::{Deserialize, Serialize};
@@ -9,11 +12,59 @@ use smol_str::SmolStr;
 use super::lua_member_feature::LuaMemberFeature;
 use crate::{DbIndex, FileId, GlobalId, InferFailReason, LuaInferCache, LuaType, infer_expr};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LuaMemberSyntaxFlags(u8);
+
+impl LuaMemberSyntaxFlags {
+    const KEY_WRITTEN_LITERALLY: u8 = 1 << 0;
+    const IN_FOR_RANGE_INDEX_WRITE: u8 = 1 << 1;
+
+    pub const DEFAULT: Self = Self(Self::KEY_WRITTEN_LITERALLY);
+
+    pub fn from_index_expr(index_expr: &LuaIndexExpr) -> Self {
+        let mut bits = 0u8;
+        if index_key_is_written_literally(index_expr.get_index_key().as_ref()) {
+            bits |= Self::KEY_WRITTEN_LITERALLY;
+        }
+        if index_expr.ancestors::<LuaForRangeStat>().next().is_some() {
+            bits |= Self::IN_FOR_RANGE_INDEX_WRITE;
+        }
+        Self(bits)
+    }
+
+    pub fn from_table_field(field: &LuaTableField) -> Self {
+        let mut bits = 0u8;
+        if index_key_is_written_literally(field.get_field_key().as_ref()) {
+            bits |= Self::KEY_WRITTEN_LITERALLY;
+        }
+        Self(bits)
+    }
+
+    pub fn key_written_literally(self) -> bool {
+        self.0 & Self::KEY_WRITTEN_LITERALLY != 0
+    }
+
+    pub fn in_for_range_index_write(self) -> bool {
+        self.0 & Self::IN_FOR_RANGE_INDEX_WRITE != 0
+    }
+}
+
+fn index_key_is_written_literally(key: Option<&LuaIndexKey>) -> bool {
+    match key {
+        Some(LuaIndexKey::Name(_) | LuaIndexKey::String(_)) => true,
+        Some(LuaIndexKey::Expr(LuaExpr::LiteralExpr(literal))) => {
+            matches!(literal.get_literal(), Some(LuaLiteralToken::String(_)))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LuaMember {
     member_id: LuaMemberId,
     key: LuaMemberKey,
     feature: LuaMemberFeature,
+    syntax_flags: LuaMemberSyntaxFlags,
     global_id: Option<GlobalId>,
 }
 
@@ -30,8 +81,26 @@ impl LuaMember {
             member_id,
             key,
             feature: decl_feature,
+            syntax_flags: LuaMemberSyntaxFlags::DEFAULT,
             global_id: global_path,
         }
+    }
+
+    pub fn with_syntax_flags(mut self, syntax_flags: LuaMemberSyntaxFlags) -> Self {
+        self.syntax_flags = syntax_flags;
+        self
+    }
+
+    pub fn get_syntax_flags(&self) -> LuaMemberSyntaxFlags {
+        self.syntax_flags
+    }
+
+    pub fn key_written_literally(&self) -> bool {
+        self.syntax_flags.key_written_literally()
+    }
+
+    pub fn in_for_range_index_write(&self) -> bool {
+        self.syntax_flags.in_for_range_index_write()
     }
 
     pub fn get_key(&self) -> &LuaMemberKey {

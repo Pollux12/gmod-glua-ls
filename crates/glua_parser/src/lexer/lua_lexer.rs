@@ -35,7 +35,7 @@ impl<'a> LuaLexer<'a> {
     }
 
     pub fn tokenize(&mut self) -> Vec<LuaTokenData> {
-        let mut tokens = vec![];
+        let mut tokens = Vec::with_capacity((self.reader.tail_range().length / 2).max(16));
 
         if self.state == LexerState::Normal && self.reader.current_char() == '#' {
             self.reader.eat_while(|ch| ch != '\n' && ch != '\r');

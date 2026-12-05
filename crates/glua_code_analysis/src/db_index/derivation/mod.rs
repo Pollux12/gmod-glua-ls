@@ -13,8 +13,9 @@ mod transport;
 
 pub(crate) use transport::query_requires_canonical as worker_requires_canonical;
 pub(crate) use transport::{
-    ReadState, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording, compute_recorded,
-    note_observed_query_read, require_canonical_query, worker_query_readiness,
+    ReadStateRef, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording,
+    clear_slot_cache, compute_recorded, note_observed_query_read, require_canonical_query,
+    worker_query_readiness,
 };
 
 use std::cell::RefCell;
@@ -462,6 +463,8 @@ pub enum FactKey {
     /// A `---` type declaration: its object, alias origin included, and the
     /// flags any of its locations carries, but not where it is declared.
     TypeDecl(LuaTypeDeclId),
+    /// Whether a type declaration has any non-auto-generated declaration site.
+    TypeDeclNonAuto(LuaTypeDeclId),
     /// Where a type declaration is declared: its locations and their flags.
     TypeDeclLocations(LuaTypeDeclId),
     /// The files a type declaration is declared in and the flags each location
@@ -500,6 +503,7 @@ pub enum FactKey {
     DynamicFieldSite(InFiled<TextRange>),
     /// The direct subtypes of a type declaration.
     SubTypes(LuaTypeDeclId),
+    HasSubTypes(LuaTypeDeclId),
     /// The declarations of one file whose stored type names a class.
     BoundDecls(LuaTypeDeclId, FileId),
     /// The positional claim on a local's type.
@@ -532,8 +536,14 @@ pub enum FactKey {
     MemberMarks(CompactMemberId),
     /// The visible members of one owner under one key.
     MemberSlot(Box<(LuaMemberOwner, LuaMemberKey)>),
+    /// The owner-key history of one owner under one key, including owner-only
+    /// writes and displaced members.
+    MemberSlotHistory(Box<(LuaMemberOwner, LuaMemberKey)>),
     /// Every member of one owner.
     MemberOwnerMap(Box<LuaMemberOwner>),
+    /// Every member ever keyed or currently homed under one owner, including
+    /// owner-only writes and displaced history.
+    MemberOwnerHistory(Box<LuaMemberOwner>),
     /// The members of one owner whose key is an expression.
     MemberOwnerExprKeys(Box<LuaMemberOwner>),
     /// The members of one owner that are not methods: what a structural
@@ -706,13 +716,13 @@ pub enum FactKey {
     NetHelperName(FactName),
     /// The names the net operations are declared under.
     NetOperationNames,
-    /// What one call is in the net subsystem: its role, the function body it
-    /// expands into, and whether it can expand into a helper.
-    NetCall(InFiled<TextRange>),
+    /// A file's net call facts: each call's role, the function body it expands
+    /// into, and whether it can expand into a helper.
+    NetCall(FileId),
     /// One function body's net summary, by the body's block.
     NetHelper(InFiled<TextRange>),
-    /// The net flows one call starts, receives or materializes.
-    NetFlows(InFiled<TextRange>),
+    /// The net flows a file's calls start, receive or materialize.
+    NetFlows(FileId),
     /// A file's function-body summaries, from its syntax and local references.
     FunctionSummaries(FileId),
     /// A property (docs, attributes, visibility) of a type declaration.
@@ -870,6 +880,11 @@ impl FactKey {
     }
 
     #[inline]
+    pub fn member_owner_history(owner: LuaMemberOwner) -> Self {
+        Self::MemberOwnerHistory(Box::new(owner))
+    }
+
+    #[inline]
     pub fn member_owner_expr_keys(owner: LuaMemberOwner) -> Self {
         Self::MemberOwnerExprKeys(Box::new(owner))
     }
@@ -924,6 +939,11 @@ impl FactKey {
     #[inline]
     pub fn member_slot(owner: LuaMemberOwner, key: LuaMemberKey) -> Self {
         Self::MemberSlot(Box::new((owner, key)))
+    }
+
+    #[inline]
+    pub fn member_slot_history(owner: LuaMemberOwner, key: LuaMemberKey) -> Self {
+        Self::MemberSlotHistory(Box::new((owner, key)))
     }
 
     #[inline]
@@ -1034,6 +1054,43 @@ pub fn fingerprint_of<T: std::hash::Hash + ?Sized>(value: &T) -> Fingerprint {
     let mut hasher = rustc_hash::FxHasher::default();
     positions::hash_value(value, &mut hasher);
     mix(hasher.finish()).max(1)
+}
+
+pub fn fingerprint_iter<I>(iter: I) -> Fingerprint
+where
+    I: IntoIterator,
+    I::Item: std::hash::Hash,
+{
+    let mut hasher = FingerprintHasher::default();
+    hasher.write_iter(iter);
+    hasher.finish()
+}
+
+#[derive(Default)]
+pub struct FingerprintHasher {
+    hasher: rustc_hash::FxHasher,
+}
+
+impl FingerprintHasher {
+    pub fn write_iter<I>(&mut self, iter: I) -> usize
+    where
+        I: IntoIterator,
+        I::Item: std::hash::Hash,
+    {
+        let mut len = 0usize;
+        for item in iter {
+            positions::hash_value(&item, &mut self.hasher);
+            len += 1;
+        }
+        positions::hash_value(&len, &mut self.hasher);
+        len
+    }
+
+    #[inline]
+    pub fn finish(self) -> Fingerprint {
+        use std::hash::Hasher;
+        mix(self.hasher.finish()).max(1)
+    }
 }
 
 /// MurmurHash3's 64-bit finalizer: a bijection in which every input bit
@@ -1213,7 +1270,9 @@ impl FactKey {
                 | K::MemberTransfer(_)
                 | K::MemberMarks(_)
                 | K::MemberSlot(..)
+                | K::MemberSlotHistory(..)
                 | K::MemberOwnerMap(_)
+                | K::MemberOwnerHistory(_)
                 | K::MemberOwnerExprKeys(_)
                 | K::MemberOwnerFields(_)
                 | K::Contrib(..)
@@ -1245,7 +1304,7 @@ impl FactKey {
     pub fn writer_share(&self, writer: DerivationId) -> Option<FactKey> {
         use FactKey as K;
         match self {
-            K::TypeDecl(_) | K::TypeDeclLocations(_) | K::TypeSupers(_) => {
+            K::TypeDecl(_) | K::TypeDeclNonAuto(_) | K::TypeDeclLocations(_) | K::TypeSupers(_) => {
                 Some(K::type_contrib(writer))
             }
             K::GmodInferScan | K::GmodSystem(..) | K::GmodHookAdds(_) => {
@@ -1269,8 +1328,10 @@ impl FactKey {
         matches!(
             self,
             K::MemberSlot(..)
+                | K::MemberSlotHistory(..)
                 | K::MemberFile(_)
                 | K::MemberOwnerMap(_)
+                | K::MemberOwnerHistory(_)
                 | K::MemberOwnerExprKeys(_)
                 | K::MemberOwnerFields(_)
                 | K::MemberOwnerPresence(_)
@@ -1307,7 +1368,7 @@ impl FactKey {
     /// filed under, which can name other files' table literals.
     pub fn expr_key_type(&self) -> Option<&crate::LuaType> {
         match self {
-            FactKey::MemberSlot(boxed) => match &boxed.1 {
+            FactKey::MemberSlot(boxed) | FactKey::MemberSlotHistory(boxed) => match &boxed.1 {
                 LuaMemberKey::ExprType(typ) => Some(typ),
                 _ => None,
             },
@@ -1417,16 +1478,18 @@ impl FactKey {
             | K::MemberHome(member_id)
             | K::MemberTransfer(member_id)
             | K::MemberMarks(member_id) => Some(member_id.file_id()),
-            K::NetCall(site) | K::NetHelper(site) | K::NetFlows(site) => Some(site.file_id),
+            K::NetHelper(site) => Some(site.file_id),
+            K::NetCall(file_id) | K::NetFlows(file_id) => Some(*file_id),
             K::GmodRealmAt(file_id, _)
             | K::GmodMemberRealmAt(file_id, _)
             | K::GmodRealmInputs(file_id)
             | K::GmodHookEmits(file_id) => Some(*file_id),
-            K::MemberSlot(boxed) => match &boxed.0 {
+            K::MemberSlot(boxed) | K::MemberSlotHistory(boxed) => match &boxed.0 {
                 LuaMemberOwner::Element(site) => Some(site.file_id),
                 _ => None,
             },
             K::MemberOwnerMap(owner)
+            | K::MemberOwnerHistory(owner)
             | K::MemberOwnerExprKeys(owner)
             | K::MemberOwnerFields(owner)
             | K::MemberOwnerPresence(owner) => match owner.as_ref() {
@@ -1510,6 +1573,7 @@ impl FactKey {
                 _ => None,
             },
             K::TypeDecl(_)
+            | K::TypeDeclNonAuto(_)
             | K::TypeDeclLocations(_)
             | K::TypeDeclFiles(_)
             | K::TypeSupers(_)
@@ -1519,6 +1583,7 @@ impl FactKey {
             | K::TypeGenericParams(_)
             | K::SourceTypeDecl(_)
             | K::SubTypes(_)
+            | K::HasSubTypes(_)
             | K::TypeDeclScan
             | K::MemberKey(_)
             | K::GlobalPath(_)
@@ -1907,8 +1972,10 @@ struct SharedTable {
 pub(crate) struct EndedEvaluation {
     pub id: DerivationId,
     log: Vec<KeyIdx>,
-    read: Vec<KeyIdx>,
-    log_handle: std::sync::Arc<frames::LogHandle>,
+    read_start: u32,
+    read_len: u32,
+    log_handle: Option<std::sync::Arc<frames::LogHandle>>,
+    #[cfg(test)]
     stamp: u64,
     outputs: Vec<HashedKey>,
     rare: Option<Box<RareResults>>,
@@ -1917,10 +1984,12 @@ pub(crate) struct EndedEvaluation {
 /// The results of an [`EndedEvaluation`] that are empty for most.
 #[derive(Default)]
 struct RareResults {
+    #[cfg(test)]
     checks: FxHashSet<u64>,
     reads: FxHashSet<HashedKey>,
     viewed: FxHashSet<KeyIdx>,
     moved: FxHashSet<HashedKey>,
+    #[cfg(test)]
     staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
 }
 
@@ -1935,17 +2004,41 @@ impl EndedEvaluation {
         self.rare.iter().flat_map(|rare| rare.moved.iter())
     }
 
+    pub(crate) fn read_range(&self) -> std::ops::Range<usize> {
+        let start = self.read_start as usize;
+        start..start + self.read_len as usize
+    }
+
+    pub(crate) fn read_slots<'a>(&self, read_pool: &'a [KeyIdx]) -> &'a [KeyIdx] {
+        &read_pool[self.read_range()]
+    }
+
+    pub(crate) fn into_recorded_raw(
+        mut self,
+    ) -> (DerivationId, std::ops::Range<usize>, Vec<HashedKey>) {
+        let read_range = self.read_range();
+        if self.outputs.len() > 1 {
+            self.outputs.sort_unstable_by_key(|key| key.hash);
+            self.outputs.dedup();
+        }
+        (self.id, read_range, self.outputs)
+    }
+
     /// The evaluation as it ended, to file.
-    pub(crate) fn into_evaluation(self) -> Evaluation {
+    #[cfg(test)]
+    pub(crate) fn into_evaluation(self, read_pool: &[KeyIdx]) -> Evaluation {
+        let read = self.read_slots(read_pool).to_vec();
         let rare = self.rare.map(|rare| *rare).unwrap_or_default();
         Evaluation {
             id: self.id,
             log: self.log,
-            read: self.read,
+            read,
             frames: Vec::new(),
             unkeyed: Vec::new(),
             checks: rare.checks,
-            log_handle: self.log_handle,
+            log_handle: self
+                .log_handle
+                .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
             stamp: self.stamp,
             reads: rare.reads,
             viewed: rare.viewed,
@@ -1962,41 +2055,62 @@ impl EndedEvaluation {
 
 impl Evaluation {
     /// The evaluation as a task keeps it once it ended: the lookups
-    /// [`end_unfrozen`] took are empty.
-    pub(crate) fn into_ended(self) -> EndedEvaluation {
-        let Self {
-            id,
-            log,
-            read,
-            checks,
-            log_handle,
-            stamp,
-            reads,
-            viewed,
-            outputs,
-            moved,
-            staged,
-            ..
-        } = self;
-        let rare = (!checks.is_empty()
-            || !reads.is_empty()
-            || !viewed.is_empty()
-            || !moved.is_empty()
-            || !staged.is_empty())
-        .then(|| {
+    /// [`end_unfrozen`] took are empty, and buffers not kept are parked on
+    /// this thread for the next evaluation.
+    pub(crate) fn into_ended(
+        mut self,
+        read_start: u32,
+        read_len: u32,
+        keep_log: bool,
+    ) -> EndedEvaluation {
+        let (log, log_handle, recycled_log_handle) = if keep_log {
+            (self.log.clone(), Some(self.log_handle), None)
+        } else {
+            let mut handle = self.log_handle;
+            let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
+            (Vec::new(), None, recycled)
+        };
+        let outputs = if self.outputs.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.outputs)
+        };
+        let has_rare = !self.reads.is_empty()
+            || !self.viewed.is_empty()
+            || !self.moved.is_empty()
+            || cfg!(test) && (!self.checks.is_empty() || !self.staged.is_empty());
+        let rare = has_rare.then(|| {
             Box::new(RareResults {
-                checks,
-                reads,
-                viewed,
-                moved,
-                staged,
+                #[cfg(test)]
+                checks: std::mem::take(&mut self.checks),
+                reads: std::mem::take(&mut self.reads),
+                viewed: std::mem::take(&mut self.viewed),
+                moved: std::mem::take(&mut self.moved),
+                #[cfg(test)]
+                staged: std::mem::take(&mut self.staged),
             })
         });
+        let id = self.id;
+        #[cfg(test)]
+        let stamp = self.stamp;
+        Spare::park_parts(
+            self.checks,
+            self.log,
+            self.read,
+            self.reads,
+            self.viewed,
+            self.outputs,
+            self.moved,
+            self.staged,
+            recycled_log_handle,
+        );
         EndedEvaluation {
             id,
             log,
-            read,
+            read_start,
+            read_len,
             log_handle,
+            #[cfg(test)]
             stamp,
             outputs,
             rare,
@@ -2078,19 +2192,6 @@ impl Evaluation {
             })
             .collect();
         (id, reads, outputs)
-    }
-
-    /// The evaluation's raw interned reads (in the order `seen` parallels) and
-    /// its sorted, deduplicated outputs, parking the evaluation's spare buffers.
-    pub fn into_recorded_raw(mut self) -> (DerivationId, Vec<KeyIdx>, Vec<HashedKey>) {
-        debug_assert!(self.reads.is_empty(), "a task reads through its entries");
-        let read = std::mem::take(&mut self.read);
-        self.outputs.sort_unstable_by_key(|key| key.hash);
-        self.outputs.dedup();
-        let id = self.id;
-        let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
-        (id, read, outputs)
     }
 
     /// The evaluation's interned reads, its reads made while no key table
@@ -2497,7 +2598,9 @@ pub fn begin(id: DerivationId) -> Recording {
         frames: spare.frames,
         unkeyed: spare.unkeyed,
         checks: spare.checks,
-        log_handle: std::sync::Arc::new(frames::LogHandle::default()),
+        log_handle: spare
+            .log_handle
+            .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
         stamp,
         reads: spare.reads,
         viewed: spare.viewed,
@@ -2529,6 +2632,7 @@ struct Spare {
     outputs: Vec<HashedKey>,
     moved: FxHashSet<HashedKey>,
     staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
+    log_handle: Option<std::sync::Arc<frames::LogHandle>>,
 }
 
 /// The most entries a kept buffer may have room for: emptying one costs its
@@ -2553,15 +2657,41 @@ impl Spare {
     /// Takes `evaluation`'s spent result buffers and keeps them like its
     /// lookups.
     fn park(evaluation: &mut Evaluation) {
+        Self::park_parts(
+            std::mem::take(&mut evaluation.checks),
+            std::mem::take(&mut evaluation.log),
+            std::mem::take(&mut evaluation.read),
+            std::mem::take(&mut evaluation.reads),
+            std::mem::take(&mut evaluation.viewed),
+            std::mem::take(&mut evaluation.outputs),
+            std::mem::take(&mut evaluation.moved),
+            std::mem::take(&mut evaluation.staged),
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_parts(
+        checks: FxHashSet<u64>,
+        log: Vec<KeyIdx>,
+        read: Vec<KeyIdx>,
+        reads: FxHashSet<HashedKey>,
+        viewed: FxHashSet<KeyIdx>,
+        outputs: Vec<HashedKey>,
+        moved: FxHashSet<HashedKey>,
+        staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
+        log_handle: Option<std::sync::Arc<frames::LogHandle>>,
+    ) {
         let mut spare = Self {
-            checks: std::mem::take(&mut evaluation.checks),
-            log: std::mem::take(&mut evaluation.log),
-            read: std::mem::take(&mut evaluation.read),
-            reads: std::mem::take(&mut evaluation.reads),
-            viewed: std::mem::take(&mut evaluation.viewed),
-            outputs: std::mem::take(&mut evaluation.outputs),
-            moved: std::mem::take(&mut evaluation.moved),
-            staged: std::mem::take(&mut evaluation.staged),
+            checks,
+            log,
+            read,
+            reads,
+            viewed,
+            outputs,
+            moved,
+            staged,
+            log_handle,
             ..Self::default()
         };
         spare.settle();
@@ -2626,6 +2756,9 @@ impl Spare {
             moved,
             staged
         );
+        if self.log_handle.is_none() {
+            self.log_handle = other.log_handle;
+        }
     }
 }
 
@@ -2705,7 +2838,9 @@ pub fn suspend() -> Evaluation {
 
 pub fn end() -> Evaluation {
     let evaluation = end_unfrozen();
-    evaluation.log_handle.freeze(&evaluation.log);
+    if std::sync::Arc::strong_count(&evaluation.log_handle) > 1 {
+        evaluation.log_handle.freeze(&evaluation.log);
+    }
     evaluation
 }
 
@@ -2981,6 +3116,26 @@ pub fn note_member_slot_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
     };
     note_named_read(u8::MAX - 17, owner_id, name, || {
         FactKey::member_slot(owner.clone(), key.clone())
+    });
+}
+
+pub fn note_member_slot_history_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
+    let name = match key {
+        LuaMemberKey::Name(name) => Some(name.as_str()),
+        LuaMemberKey::None => None,
+        LuaMemberKey::Integer(_) | LuaMemberKey::ExprType(_) => {
+            note_read(|| FactKey::member_slot_history(owner.clone(), key.clone()));
+            return;
+        }
+    };
+    let owner_id = match owner {
+        LuaMemberOwner::Type(id) => owner_identity(1, u128::from(id.interned_address())),
+        LuaMemberOwner::GlobalPath(path) => owner_identity(2, u128::from(path.interned_address())),
+        LuaMemberOwner::Element(site) => owner_identity(3, site_identity(site)),
+        LuaMemberOwner::LocalUnresolve => owner_identity(4, 0),
+    };
+    note_named_read(u8::MAX - 19, owner_id, name, || {
+        FactKey::member_slot_history(owner.clone(), key.clone())
     });
 }
 
@@ -3300,7 +3455,7 @@ impl FactRead {
                         .expect("snapshot hint is live");
                 } else {
                     let key = HashedKey::new(key.take().expect("a key to build")());
-                    if let Some(global) = worker.graph().find_slot(&key) {
+                    if let Some(global) = worker.find_slot_mut(&key) {
                         self.0.store(global, Ordering::Relaxed);
                         worker
                             .record_known(evaluation, global)

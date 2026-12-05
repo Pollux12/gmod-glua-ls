@@ -40,6 +40,7 @@ pub(crate) fn clear_thread_caches() {
     intern::clear_smol_str_intern_cache();
     r#type::clear_type_decl_id_intern_cache();
     global::clear_global_id_intern_cache();
+    derivation::clear_slot_cache();
 }
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -466,11 +467,11 @@ impl DbIndex {
             K::HelperScan(file_id) => self.remove_helper_scan(*file_id),
             K::RoleMentions(file_id) => self.remove_role_mentions(*file_id),
             K::LoadScan(file_id) => self.remove_load_scan(*file_id),
-            K::NetCall(site) => self.reset_net_site(net_site::NetSiteKind::Call, site),
+            K::NetCall(file_id) => self.reset_file_net_calls(*file_id),
             K::NetHelper(site) => self.reset_net_site(net_site::NetSiteKind::Helper, site),
-            K::NetFlows(site) => self
+            K::NetFlows(file_id) => self
                 .get_gmod_network_index_mut()
-                .reset_call_flows(site.file_id, site.value),
+                .reset_file_call_flows(*file_id),
             K::DeclClaim(decl_id) => self.get_type_index_mut().reset_decl_claim(decl_id),
             K::MemberCollection(member_id) => self
                 .get_type_index_mut()
@@ -680,6 +681,7 @@ impl DbIndex {
             | K::TypeFallbacks(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)
+            | K::TypeDeclNonAuto(_)
             | K::TypeDeclLocations(_)
             | K::TypeDeclFiles(_)
             | K::TypeSupers(_)
@@ -689,28 +691,28 @@ impl DbIndex {
             | K::SourceTypeDecl(_)
             | K::TypeContrib(_)
             | K::SubTypes(_)
+            | K::HasSubTypes(_)
             | K::BoundDecls(..)
             | K::DeclClaim(_)
             | K::MemberCollection(_)
             | K::TypeDeclScan
             | K::TypeFile(_)
             | K::TableClass(_) => self.types_index.fact_fingerprint(key),
-            K::TypeSuperRealms(decl_id, file_id) => {
-                let realms = derivation::untracked(|| {
-                    self.types_index
-                        .super_edges_in_file(decl_id, *file_id)
-                        .map(|entry| {
+            K::TypeSuperRealms(decl_id, file_id) => derivation::untracked(|| {
+                let mut hasher = derivation::FingerprintHasher::default();
+                let count =
+                    hasher.write_iter(self.types_index.super_edges_in_file(decl_id, *file_id).map(
+                        |entry| {
                             self.gmod_infer_index
                                 .get_realm_at_offset(file_id, entry.value.source_range.start())
-                        })
-                        .collect::<Vec<_>>()
-                });
-                if realms.is_empty() {
+                        },
+                    ));
+                if count == 0 {
                     derivation::ABSENT
                 } else {
-                    derivation::fingerprint_of(&realms)
+                    hasher.finish()
                 }
-            }
+            }),
             K::Decl(_) | K::DeclTree(_) | K::DeclContrib(_) => {
                 self.decl_index.fact_fingerprint(key)
             }
@@ -720,7 +722,9 @@ impl DbIndex {
             | K::MemberTransfer(_)
             | K::MemberMarks(_)
             | K::MemberSlot(..)
+            | K::MemberSlotHistory(..)
             | K::MemberOwnerMap(_)
+            | K::MemberOwnerHistory(_)
             | K::MemberOwnerExprKeys(_)
             | K::MemberOwnerFields(_)
             | K::MemberOwnerPresence(_)
@@ -822,7 +826,12 @@ impl DbIndex {
                 .get(file_id)
                 .map_or(derivation::ABSENT, stored_fact_fingerprint),
             K::LoadScanFiles => self.load_scan_files.get(),
-            K::NetCall(site) => self.net_site_fingerprint(net_site::NetSiteKind::Call, site),
+            K::NetCall(file_id) => self
+                .net_sites
+                .get(file_id)
+                .map_or(derivation::ABSENT, |sites| {
+                    sites.calls_fingerprint(*file_id)
+                }),
             K::NetHelper(site) => self.net_site_fingerprint(net_site::NetSiteKind::Helper, site),
             K::FunctionSummaries(file_id) => self
                 .function_summaries
@@ -975,14 +984,14 @@ impl DbIndex {
         scans
     }
 
-    /// The net fact of the call at `range` of `file_id`, read as that call's
-    /// fact alone.
+    /// The net fact of the call at `range` of `file_id`, read under the file's
+    /// net-call fact.
     pub(crate) fn get_net_call<T: derivation::DerivedFact>(
         &self,
         file_id: FileId,
         range: rowan::TextRange,
     ) -> Option<NetCallLookup<T>> {
-        derivation::note_read(|| derivation::FactKey::NetCall(crate::InFiled::new(file_id, range)));
+        derivation::note_read(|| derivation::FactKey::NetCall(file_id));
         match self.net_sites.get(&file_id)?.get_call(range)? {
             net_site::StoredNetCall::TargetOnly(target) => {
                 Some(NetCallLookup::TargetOnly(target.clone()))
@@ -1015,6 +1024,63 @@ impl DbIndex {
             .unwrap_or(derivation::ABSENT)
     }
 
+    /// Replaces every net call fact of `file_id` in one write.
+    pub(crate) fn set_file_net_calls<T: derivation::DerivedFact>(
+        &mut self,
+        file_id: FileId,
+        calls: Vec<(rowan::TextRange, NetCallLookup<T>)>,
+    ) {
+        if calls.is_empty() {
+            if self
+                .net_sites
+                .get(&file_id)
+                .is_some_and(|sites| sites.has_calls())
+            {
+                self.reset_file_net_calls(file_id);
+            }
+            return;
+        }
+        derivation::note_write(|| derivation::FactKey::NetCall(file_id));
+        let stored: Vec<(rowan::TextRange, net_site::StoredNetCall)> = calls
+            .into_iter()
+            .map(|(range, entry)| {
+                let stored = match entry {
+                    NetCallLookup::TargetOnly(target) => {
+                        net_site::StoredNetCall::TargetOnly(target)
+                    }
+                    NetCallLookup::Full(fact) => {
+                        let fact: Arc<dyn derivation::DerivedFact> = fact;
+                        let fingerprint =
+                            derivation::in_file(Some(file_id), || fact.fingerprint()).max(1);
+                        net_site::StoredNetCall::Full(Box::new((fact, fingerprint)))
+                    }
+                };
+                (range, stored)
+            })
+            .collect();
+        let sites = Arc::make_mut(self.net_sites.entry(file_id).or_default());
+        let (mut linked, mut unlinked) = (Vec::new(), Vec::new());
+        sites.replace_calls(file_id, stored, &mut linked, &mut unlinked);
+        self.relink_net_sites(file_id, linked, unlinked);
+    }
+
+    fn reset_file_net_calls(&mut self, file_id: FileId) {
+        derivation::note_write(|| derivation::FactKey::NetCall(file_id));
+        let Some(sites) = self.net_sites.get_mut(&file_id) else {
+            return;
+        };
+        if !sites.has_calls() {
+            return;
+        }
+        let mut unlinked = Vec::new();
+        let sites = Arc::make_mut(sites);
+        sites.clear_calls(file_id, &mut unlinked);
+        if sites.is_empty() {
+            self.net_sites.remove(&file_id);
+        }
+        self.relink_net_sites(file_id, Vec::new(), unlinked);
+    }
+
     /// Stores the net fact of a target-only call (no net role, not a helper
     /// candidate) inline with no heap allocation.
     pub(crate) fn set_net_call_target_only(
@@ -1034,16 +1100,6 @@ impl DbIndex {
             &mut unlinked,
         );
         self.relink_net_sites(file_id, linked, unlinked);
-    }
-
-    /// Stores the net fact of the call at `range` of `file_id`.
-    pub(crate) fn set_net_call<T: derivation::DerivedFact>(
-        &mut self,
-        file_id: FileId,
-        range: rowan::TextRange,
-        fact: Arc<T>,
-    ) {
-        self.store_net_call(file_id, range, fact);
     }
 
     /// Stores the net summary of the function body at `range` of `file_id`.
@@ -1123,8 +1179,11 @@ impl DbIndex {
             return;
         };
         if derivation::recording() {
-            for (kind, range) in sites.sorted_keys() {
-                derivation::note_write(|| kind.key(file_id, range));
+            if sites.has_calls() {
+                derivation::note_write(|| derivation::FactKey::NetCall(file_id));
+            }
+            for (range, _) in sites.sorted_helpers() {
+                derivation::note_write(|| net_site::NetSiteKind::Helper.key(file_id, range));
             }
         }
         self.relink_net_sites(file_id, Vec::new(), sites.named_files().collect());
@@ -1166,15 +1225,19 @@ impl DbIndex {
             };
             let mut moved_calls = Vec::new();
             let mut moved_helpers = Vec::new();
+            let mut call_lost = false;
             for (range, call) in sites.sorted_calls() {
                 match call.remap(remap) {
                     crate::Remap::Moved(call) => moved_calls.push((range, call)),
-                    crate::Remap::Lost => lost.push(crate::LostFact::new(
-                        holder,
-                        net_site::NetSiteKind::Call.key(holder, range),
-                    )),
+                    crate::Remap::Lost => call_lost = true,
                     crate::Remap::Unrelated => {}
                 }
+            }
+            if call_lost {
+                lost.push(crate::LostFact::new(
+                    holder,
+                    derivation::FactKey::NetCall(holder),
+                ));
             }
             for (range, (fact, _)) in sites.sorted_helpers() {
                 match fact.remap(remap) {
@@ -1555,6 +1618,38 @@ impl DbIndex {
         static UNFILED: std::sync::LazyLock<DynamicFieldIndex> =
             std::sync::LazyLock::new(DynamicFieldIndex::default);
         if !self.dynamic_field_index.is_empty()
+            && !self.stage_rule_holds(derivation::StageRule::DynamicFieldsFiled)
+        {
+            return &UNFILED;
+        }
+        self.dynamic_field_index.as_ref()
+    }
+
+    pub(crate) fn dynamic_field_index_for_field(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        direct_only: bool,
+    ) -> &DynamicFieldIndex {
+        static UNFILED: std::sync::LazyLock<DynamicFieldIndex> =
+            std::sync::LazyLock::new(DynamicFieldIndex::default);
+        if self
+            .dynamic_field_index
+            .has_field_entry(owner, field_name, direct_only)
+            && !self.stage_rule_holds(derivation::StageRule::DynamicFieldsFiled)
+        {
+            return &UNFILED;
+        }
+        self.dynamic_field_index.as_ref()
+    }
+
+    pub(crate) fn dynamic_field_index_for_owner(
+        &self,
+        owner: &DynamicFieldOwner,
+    ) -> &DynamicFieldIndex {
+        static UNFILED: std::sync::LazyLock<DynamicFieldIndex> =
+            std::sync::LazyLock::new(DynamicFieldIndex::default);
+        if self.dynamic_field_index.has_owner_entries(owner)
             && !self.stage_rule_holds(derivation::StageRule::DynamicFieldsFiled)
         {
             return &UNFILED;

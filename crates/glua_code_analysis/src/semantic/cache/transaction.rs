@@ -9,13 +9,14 @@ use std::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    CacheEntry, FlowEntries, LuaFunctionType, LuaInferCache, LuaSyntaxId, LuaType, Provenance,
-    VarRefCacheKey,
+    CacheEntry, FlowEntries, LuaFunctionType, LuaInferCache, LuaSyntaxId, LuaType, MemberQueryMemo,
+    Provenance, SmallBucket, VarRefCacheKey,
 };
 use std::sync::Arc;
 
 type CallKey = (LuaSyntaxId, Option<usize>);
 type CallBucket = Vec<(LuaType, CacheEntry<Arc<LuaFunctionType>>, Provenance)>;
+type MemberQueryBucket = SmallBucket<MemberQueryMemo>;
 type KeyedFlowKey = (VarRefCacheKey, LuaType);
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -59,6 +60,7 @@ pub(super) fn current() -> Option<u64> {
 pub(super) struct CacheUndo {
     id: u64,
     calls: FxHashMap<CallKey, Option<CallBucket>>,
+    member_queries: FxHashMap<LuaSyntaxId, Option<MemberQueryBucket>>,
     flows: FxHashMap<VarRefCacheKey, Option<FlowEntries>>,
     keyed_flows: FxHashMap<KeyedFlowKey, Option<FlowEntries>>,
     touched_flows: FxHashSet<VarRefCacheKey>,
@@ -111,6 +113,7 @@ impl LuaInferCache {
         self.transaction = Some(Box::new(CacheUndo {
             id,
             calls: FxHashMap::default(),
+            member_queries: FxHashMap::default(),
             flows: FxHashMap::default(),
             keyed_flows: FxHashMap::default(),
             touched_flows: FxHashSet::default(),
@@ -139,6 +142,17 @@ impl LuaInferCache {
     pub(super) fn capture_call(&mut self, key: &CallKey) {
         if let Some(undo) = Self::active_undo(&mut self.transaction) {
             capture(&mut self.call_cache, &mut undo.calls, key, |_| {});
+        }
+    }
+
+    pub(super) fn capture_member_query(&mut self, key: &LuaSyntaxId) {
+        if let Some(undo) = Self::active_undo(&mut self.transaction) {
+            capture(
+                &mut self.member_query_cache,
+                &mut undo.member_queries,
+                key,
+                |_| {},
+            );
         }
     }
 
@@ -188,7 +202,6 @@ impl LuaInferCache {
         }
         finish!(
             expr_cache,
-            member_query_cache,
             call_arg_types_cache,
             condition_flow_cache,
             flow_node_realm_cache,
@@ -202,6 +215,7 @@ impl LuaInferCache {
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,
             dynamic_field_definition_syntax_cache,
+            dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
             owner_raw_member_type_cache,
             gamemode_class_cache
@@ -239,6 +253,7 @@ impl LuaInferCache {
         self.finish_tracked_transaction(true);
         if let Some(undo) = self.transaction.take() {
             restore(&mut self.call_cache, undo.calls);
+            restore(&mut self.member_query_cache, undo.member_queries);
             restore(&mut self.flow_node_cache, undo.flows);
             restore(&mut self.keyed_flow_node_cache, undo.keyed_flows);
         }

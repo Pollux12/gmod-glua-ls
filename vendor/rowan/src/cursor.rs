@@ -1051,6 +1051,26 @@ impl SyntaxNode {
     /// The kind and range of the child [`Self::child_or_token_at_range`]
     /// returns, and whether it is a node, without materialising it. GLuaLS
     /// vendor change.
+    pub fn child_node_at_range_cached(
+        &self,
+        range: TextRange,
+        lookup: impl FnOnce(SyntaxKind, TextRange) -> Option<SyntaxNode>,
+    ) -> Option<(SyntaxKind, TextRange, SyntaxNode, bool)> {
+        let rel_range = range - self.offset();
+        let (index, rel_offset, green) = self.green_ref().child_at_range(rel_range)?;
+        let NodeOrToken::Node(green) = green else {
+            return None;
+        };
+        let kind = green.kind();
+        let child_offset = self.offset() + rel_offset;
+        let child_range = TextRange::at(child_offset, green.text_len());
+        if let Some(cached) = lookup(kind, child_range) {
+            return Some((kind, child_range, cached, false));
+        }
+        let child = SyntaxNode::new_child(green, self.clone(), index as u32, child_offset);
+        Some((kind, child_range, child, true))
+    }
+
     pub fn child_at_range_info(&self, range: TextRange) -> Option<(SyntaxKind, TextRange, bool)> {
         let rel_range = range - self.offset();
         self.green_ref().child_at_range(rel_range).map(|(_, rel_offset, green)| {

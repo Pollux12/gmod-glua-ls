@@ -560,9 +560,163 @@ mod tests {
         index.remove(holder);
         assert!(index.referencing.is_empty());
     }
+
+    #[test]
+    fn merged_same_file_forks_preserve_referencing() {
+        use crate::db_index::cow_shards::TaskFork;
+
+        let (callee, holder) = (FileId::new(1), FileId::new(2));
+        let call_a = TextRange::new(TextSize::new(0), TextSize::new(4));
+        let call_b = TextRange::new(TextSize::new(8), TextSize::new(12));
+
+        let mut base = LuaCallTargetIndex::new();
+        base.set_target(holder, call_a, declared(callee, 10), None);
+        let frozen = base.clone();
+
+        let mut fork_a = frozen.task_fork();
+        fork_a.reset_target(holder, call_a);
+
+        let mut fork_b = frozen.task_fork();
+        fork_b.set_target(holder, call_b, declared(callee, 20), None);
+
+        let mut conflicts = vec![Vec::new(); 2];
+        base.install_tasks_reporting(&frozen, vec![(0, fork_a), (1, fork_b)], &mut conflicts);
+        assert!(conflicts.iter().all(Vec::is_empty));
+        assert!(base.target(holder, call_a).is_none());
+        assert_eq!(base.target(holder, call_b), Some(declared(callee, 20)));
+        assert_referencing_matches_a_scan(&base);
+    }
+}
+
+fn no_overwrite<T>(
+    _: &mut Option<T>,
+    _: Option<&T>,
+    _: Option<&T>,
+) -> crate::db_index::cow_shards::Merged {
+    Err(crate::db_index::cow_shards::Conflict)
+}
+
+fn merge_file_call_targets(
+    current: &mut Option<Arc<FileCallTargets>>,
+    frozen: Option<&Arc<FileCallTargets>>,
+    fork: Option<&Arc<FileCallTargets>>,
+) -> crate::db_index::cow_shards::Merged {
+    let mut held = current.take().map(Arc::unwrap_or_clone);
+    let mut targets = held.as_mut().map(|f| std::mem::take(&mut f.targets));
+    let mut role_targets = held.as_mut().map(|f| std::mem::take(&mut f.role_targets));
+    let mut named = held.as_mut().map(|f| std::mem::take(&mut f.named));
+    let res_t = crate::db_index::cow_shards::merge_map(
+        &mut targets,
+        frozen.map(|f| &f.targets),
+        fork.map(|f| &f.targets),
+        no_overwrite::<StoredCallTarget>,
+    );
+    let res_r = crate::db_index::cow_shards::merge_map(
+        &mut role_targets,
+        frozen.map(|f| &f.role_targets),
+        fork.map(|f| &f.role_targets),
+        no_overwrite::<LuaSignatureId>,
+    );
+    let res_n = crate::db_index::cow_shards::merge_map(
+        &mut named,
+        frozen.map(|f| &f.named),
+        fork.map(|f| &f.named),
+        crate::db_index::cow_shards::merge_sum,
+    );
+    let merged = FileCallTargets {
+        targets: targets.unwrap_or_default(),
+        role_targets: role_targets.unwrap_or_default(),
+        named: named.unwrap_or_default(),
+    };
+    *current =
+        (!merged.targets.is_empty() || !merged.role_targets.is_empty() || !merged.named.is_empty())
+            .then(|| Arc::new(merged));
+    res_t.and(res_r).and(res_n)
+}
+
+impl LuaCallTargetIndex {
+    fn plan_referencing_one(
+        &self,
+        frozen: &Self,
+        fork: &Self,
+    ) -> FxHashMap<FileId, FxHashSet<FileId>> {
+        let mut multi_holders: FxHashMap<FileId, FxHashSet<FileId>> = FxHashMap::default();
+        for holder in CowShards::changed_keys(&frozen.files, &fork.files) {
+            if self.files.get(&holder) != frozen.files.get(&holder) {
+                let entry = multi_holders.entry(holder).or_default();
+                for held in [
+                    frozen.files.get(&holder),
+                    self.files.get(&holder),
+                    fork.files.get(&holder),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    entry.extend(held.named.keys().copied());
+                }
+            }
+        }
+        multi_holders
+    }
+
+    fn plan_referencing_batch(
+        &self,
+        frozen: &Self,
+        forks: &mut [(usize, Self)],
+    ) -> FxHashMap<FileId, FxHashSet<FileId>> {
+        let mut holder_touches: FxHashMap<FileId, usize> = FxHashMap::default();
+        let mut per_fork_holders: Vec<Vec<FileId>> = Vec::with_capacity(forks.len());
+        for (_, fork) in forks.iter() {
+            let changed = CowShards::changed_keys(&frozen.files, &fork.files);
+            for &holder in &changed {
+                *holder_touches.entry(holder).or_default() += 1;
+            }
+            per_fork_holders.push(changed);
+        }
+        let mut multi_holders: FxHashMap<FileId, FxHashSet<FileId>> = FxHashMap::default();
+        for (idx, (_, fork)) in forks.iter().enumerate() {
+            for &holder in &per_fork_holders[idx] {
+                if holder_touches[&holder] > 1
+                    || self.files.get(&holder) != frozen.files.get(&holder)
+                {
+                    let entry = multi_holders.entry(holder).or_default();
+                    if entry.is_empty() {
+                        for held in [frozen.files.get(&holder), self.files.get(&holder)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            entry.extend(held.named.keys().copied());
+                        }
+                    }
+                    if let Some(held) = fork.files.get(&holder) {
+                        entry.extend(held.named.keys().copied());
+                    }
+                }
+            }
+        }
+        multi_holders
+    }
+
+    fn reconcile_referencing(&mut self, multi_holders: FxHashMap<FileId, FxHashSet<FileId>>) {
+        for (holder, callees) in multi_holders {
+            let held = self.files.get(&holder);
+            for callee in callees {
+                let present = held.is_some_and(|h| h.named.contains_key(&callee));
+                if present {
+                    self.referencing.entry(callee).or_default().insert(holder);
+                } else if let Some(holders) = self.referencing.get_mut(&callee) {
+                    holders.remove(&holder);
+                    if holders.is_empty() {
+                        self.referencing.remove(&callee);
+                    }
+                }
+            }
+        }
+    }
 }
 
 crate::db_index::cow_shards::task_fork_fields!(LuaCallTargetIndex {
-    files,
+    files => merge_file_call_targets,
     referencing => crate::db_index::cow_shards::merge_set,
-});
+} prepare plan_referencing_one then reconcile_referencing
+  by_field plan_referencing_batch => reconcile_referencing);

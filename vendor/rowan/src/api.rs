@@ -282,6 +282,20 @@ impl<L: Language> SyntaxNode<L> {
     /// `O(log(N))` where `N = self.children_with_tokens().count()`.
     /// The kind and range of the child [`Self::child_or_token_at_range`]
     /// returns, and whether it is a node, without materialising it.
+    pub fn child_node_at_range_cached(
+        &self,
+        range: TextRange,
+        lookup: impl FnOnce(L::Kind, TextRange) -> Option<SyntaxNode<L>>,
+    ) -> Option<(L::Kind, TextRange, SyntaxNode<L>, bool)> {
+        self.raw
+            .child_node_at_range_cached(range, |kind, child_range| {
+                lookup(L::kind_from_raw(kind), child_range).map(|node| node.raw)
+            })
+            .map(|(kind, child_range, node, created)| {
+                (L::kind_from_raw(kind), child_range, SyntaxNode::from(node), created)
+            })
+    }
+
     pub fn child_at_range_info(&self, range: TextRange) -> Option<(L::Kind, TextRange, bool)> {
         self.raw
             .child_at_range_info(range)

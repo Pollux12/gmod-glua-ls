@@ -552,6 +552,12 @@ pub(crate) trait Recipe: Sync {
 
     /// Drops all cached per-file memos at a stage transition.
     fn release_all_caches(&self) {}
+
+    /// Runs `run` for a worker task operating on `file_id`, letting the recipe
+    /// keep per-file scratch state warm across the task's derivations.
+    fn in_file_task(&self, _file_id: crate::FileId, run: &mut dyn FnMut()) {
+        run();
+    }
 }
 
 #[derive(Default)]
@@ -872,6 +878,14 @@ impl Engine {
         self.touched_keys.take()
     }
 
+    pub(crate) fn overflow_touched_keys(&mut self) {
+        self.touched_keys = None;
+    }
+
+    pub(crate) fn has_edits_to_apply(&self) -> bool {
+        !self.to_follow.is_empty()
+    }
+
     /// Stops a yielding slice between two evaluations while `interrupt` is set.
     pub(crate) fn interrupt_with(
         &mut self,
@@ -1177,7 +1191,6 @@ impl Engine {
         db: &DbIndex,
         keys: impl IntoIterator<Item = &'a HashedKey>,
     ) {
-        const MAX_TRACKED_TOUCHED_KEYS: usize = 32_768;
         let keys = keys.into_iter().collect::<Vec<_>>();
         if db.reader_graph().has_diagnostics() {
             self.diagnostic_writes.extend(keys.iter().filter_map(|key| {
@@ -1186,55 +1199,98 @@ impl Engine {
                     .map(|_| (*key).clone())
             }));
         }
-        let found = self.stale_readers_of(db, &keys);
-        let derived = self.derived_keys_to_check(db, &keys);
+        let graph = db.reader_graph();
+        let resolved: Vec<(&HashedKey, derivation::KeyIdx)> = if keys.len() >= KEYS_PER_JOB {
+            keys.par_iter()
+                .filter_map(|&key| graph.find_slot(key).map(|slot| (key, slot)))
+                .collect()
+        } else {
+            keys.iter()
+                .filter_map(|&key| graph.find_slot(key).map(|slot| (key, slot)))
+                .collect()
+        };
+        self.readers_of_resolved(db, &keys, &resolved);
+    }
+
+    fn readers_of_resolved(
+        &mut self,
+        db: &DbIndex,
+        all_keys: &[&HashedKey],
+        resolved: &[(&HashedKey, derivation::KeyIdx)],
+    ) {
+        const MAX_TRACKED_TOUCHED_KEYS: usize = 32_768;
+        let found = self.stale_readers_of_slots(db, resolved);
+        let derived = self.derived_keys_to_check_slots(db, resolved);
         if let Some(tracked) = &mut self.touched_keys {
             if tracked
                 .len()
-                .saturating_add(keys.len())
+                .saturating_add(all_keys.len())
                 .saturating_add(derived.len())
                 > MAX_TRACKED_TOUCHED_KEYS
             {
                 self.touched_keys = None;
             } else {
-                tracked.extend(keys.iter().map(|key| (*key).clone()));
+                tracked.extend(all_keys.iter().map(|key| (*key).clone()));
                 tracked.extend(derived.iter().cloned());
             }
         }
-        for (key, readers) in keys.into_iter().zip(found) {
+        for ((key, _), readers) in resolved.iter().zip(found) {
             self.queue_readers(db, key, readers);
         }
-        let found = self.stale_readers_of(db, &derived.iter().collect::<Vec<_>>());
-        for (key, readers) in derived.iter().zip(found) {
-            self.queue_readers(db, key, readers);
+        if !derived.is_empty() {
+            let graph = db.reader_graph();
+            let derived_resolved: Vec<(&HashedKey, derivation::KeyIdx)> =
+                if derived.len() >= KEYS_PER_JOB {
+                    derived
+                        .par_iter()
+                        .filter_map(|key| graph.find_slot(key).map(|slot| (key, slot)))
+                        .collect()
+                } else {
+                    derived
+                        .iter()
+                        .filter_map(|key| graph.find_slot(key).map(|slot| (key, slot)))
+                        .collect()
+                };
+            let found = self.stale_readers_of_slots(db, &derived_resolved);
+            for ((key, _), readers) in derived_resolved.into_iter().zip(found) {
+                self.queue_readers(db, key, readers);
+            }
         }
     }
 
-    /// The keys read out of each base among `keys` whose readers have to be
+    /// The keys read out of each base among `resolved` whose readers have to be
     /// checked at the base's current fingerprint, taken on worker threads
     /// while nothing is being recorded.
-    fn derived_keys_to_check(&self, db: &DbIndex, keys: &[&HashedKey]) -> Vec<HashedKey> {
+    fn derived_keys_to_check_slots(
+        &self,
+        db: &DbIndex,
+        resolved: &[(&HashedKey, derivation::KeyIdx)],
+    ) -> Vec<HashedKey> {
         let graph = db.reader_graph();
-        let bases = keys
+        let bases = resolved
             .iter()
-            .filter(|key| key.is_base() && graph.has_derived_keys(key))
+            .copied()
+            .filter(|(key, slot)| key.is_base() && graph.has_derived_keys_slot(*slot))
             .collect::<Vec<_>>();
+        if bases.is_empty() {
+            return Vec::new();
+        }
         let now = if derivation::recording() {
             bases
                 .iter()
-                .map(|key| current_fingerprint(db, key))
+                .map(|(key, _)| current_fingerprint(db, key))
                 .collect::<Vec<_>>()
         } else {
             bases
                 .par_iter()
                 .with_min_len(KEYS_PER_JOB)
-                .map(|key| current_fingerprint(db, key))
+                .map(|(key, _)| current_fingerprint(db, key))
                 .collect()
         };
         bases
             .into_iter()
             .zip(now)
-            .flat_map(|(key, now)| graph.derived_keys_to_check(key, now))
+            .flat_map(|((_, slot), now)| graph.derived_keys_to_check_slot(slot, now))
             .collect()
     }
 
@@ -1251,7 +1307,6 @@ impl Engine {
             return vec![None; keys.len()];
         }
         if !self.edits.is_empty() {
-            // A key that moved fingerprints anew with the edits undone.
             let mut memo = lock(&self.before_edits);
             for key in keys {
                 memo.remove(*key);
@@ -1271,6 +1326,37 @@ impl Engine {
             .collect()
     }
 
+    /// Slot-indexed counterpart of [`Self::stale_readers_of`].
+    fn stale_readers_of_slots(
+        &self,
+        db: &DbIndex,
+        resolved: &[(&HashedKey, derivation::KeyIdx)],
+    ) -> Vec<Option<Vec<(DerivationId, derivation::Fingerprint)>>> {
+        if derivation::recording() {
+            return vec![None; resolved.len()];
+        }
+        if !self.edits.is_empty() {
+            // A key that moved fingerprints anew with the edits undone.
+            let mut memo = lock(&self.before_edits);
+            for (key, _) in resolved {
+                memo.remove(*key);
+            }
+        }
+        let graph = db.reader_graph();
+        let (edits, before_edits) = (&self.edits, &self.before_edits);
+        resolved
+            .par_iter()
+            .with_min_len(KEYS_PER_JOB)
+            .map(|(key, slot)| {
+                (!key.key().is_query_output()).then(|| {
+                    graph
+                        .stale_readers_seen_slot(*slot, holds(db, edits, before_edits, key))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
     /// Queues the readers of `key` whose recorded fingerprint differs from its
     /// current value: `readers`, when they were found already.
     fn queue_readers(
@@ -1283,7 +1369,10 @@ impl Engine {
             && self.loop_focus.is_empty()
             && matches!(
                 key.key(),
-                FactKey::MemberSlot(..) | FactKey::MemberOwnerMap(_)
+                FactKey::MemberSlot(..)
+                    | FactKey::MemberSlotHistory(..)
+                    | FactKey::MemberOwnerMap(_)
+                    | FactKey::MemberOwnerHistory(_)
             )
         {
             self.note_checked(key);
@@ -1686,15 +1775,17 @@ impl Engine {
                     let before = db.analysis_stage();
                     let advanced =
                         crate::profile::phase("engine: stage", || self.advance_stage(db));
-                    if before != AnalysisStage::Closed
-                        && db.analysis_stage() == AnalysisStage::Closed
-                        && self.evaluated.len() >= 64
-                    {
-                        recipe.release_all_caches();
-                        crate::purge_analysis_heap();
-                    } else if advanced {
-                        recipe.release_all_caches();
-                        crate::release_analysis_caches_with(|| {});
+                    if self.loop_focus.is_empty() {
+                        if before != AnalysisStage::Closed
+                            && db.analysis_stage() == AnalysisStage::Closed
+                            && self.evaluated.len() >= 64
+                        {
+                            recipe.release_all_caches();
+                            crate::purge_analysis_heap();
+                        } else if advanced {
+                            recipe.release_all_caches();
+                            crate::release_analysis_caches_with(|| {});
+                        }
                     }
                     if advanced {
                         continue;
@@ -1946,7 +2037,38 @@ impl Engine {
                 }
             }
             if !groups.is_empty() {
-                plans.push(TaskPlan { file_id, groups });
+                let shard_min = if rank == DerivationKind::DynamicFieldWrite.rank() {
+                    Some((32usize, 16usize))
+                } else if rank == DerivationKind::CallTarget.rank() {
+                    Some((192usize, 128usize))
+                } else {
+                    None
+                };
+                if let Some((threshold, min_chunk)) = shard_min
+                    && groups.len() > threshold
+                    && groups
+                        .iter()
+                        .all(|g| g.members.len() == 1 && g.members[0].file_id == file_id)
+                {
+                    let chunk_size = groups.len().div_ceil(8).max(min_chunk);
+                    let mut rest = groups;
+                    while rest.len() > chunk_size {
+                        let tail = rest.split_off(chunk_size);
+                        plans.push(TaskPlan {
+                            file_id,
+                            groups: rest,
+                        });
+                        rest = tail;
+                    }
+                    if !rest.is_empty() {
+                        plans.push(TaskPlan {
+                            file_id,
+                            groups: rest,
+                        });
+                    }
+                } else {
+                    plans.push(TaskPlan { file_id, groups });
+                }
             }
         }
         drop(dispatching);
@@ -2127,13 +2249,14 @@ impl Engine {
         &mut self,
         db: &DbIndex,
         group: &PlannedGroup,
-        moved_in_task: &[Vec<(HashedKey, derivation::Fingerprint)>],
+        moved_in_task: &[(usize, HashedKey, derivation::Fingerprint)],
     ) {
         let (id, reason) = group.entries[0];
         self.trace_evaluation(db, id, reason);
         let group = &group.members;
         let settled = db.analysis_stage() == AnalysisStage::Closed;
-        for (member, moved_in_task) in group.iter().zip(moved_in_task) {
+        let has_moved_from = !self.moved_from.is_empty();
+        for (idx, member) in group.iter().enumerate() {
             if *member != id {
                 self.stats
                     .requeue_cause(*member, "run with a queued co-producer");
@@ -2146,26 +2269,36 @@ impl Engine {
             {
                 self.from_before.insert(*member);
             }
-            let mut moved = self.moved_from.remove(member).unwrap_or_default();
+            let mut moved = if has_moved_from {
+                self.moved_from.remove(member).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if member.kind.is_statement() {
-                for (key, seen) in moved_in_task {
-                    if moved.iter().all(|moved| moved.key != *key) {
-                        moved.push(Moved {
-                            key: key.clone(),
-                            seen: *seen,
-                            settled,
-                        });
+                if !moved_in_task.is_empty() {
+                    for (member_idx, key, seen) in moved_in_task {
+                        if *member_idx == idx && moved.iter().all(|moved| moved.key != *key) {
+                            moved.push(Moved {
+                                key: key.clone(),
+                                seen: *seen,
+                                settled,
+                            });
+                        }
                     }
                 }
                 self.settled_on(*member, moved);
             }
         }
-        self.evaluated
-            .extend(group.iter().map(|member| member.file_id));
-        if group
-            .iter()
-            .any(|member| member.file_id != group[0].file_id)
-        {
+        let first_file = group[0].file_id;
+        self.evaluated.insert(first_file);
+        let mut cross_file = false;
+        for member in &group[1..] {
+            if member.file_id != first_file {
+                cross_file = true;
+                self.evaluated.insert(member.file_id);
+            }
+        }
+        if cross_file {
             self.stats.cross_file_groups += 1;
         }
         for member in group {
@@ -2335,15 +2468,11 @@ impl Engine {
             recordings.push(recording);
             outcomes.push((file_id, groups, touched, reruns));
         }
-        let written = recordings
-            .iter_mut()
-            .flat_map(|recording| recording.take_written())
-            .collect::<Vec<_>>();
-        // The forks install into the index while the reader graph interns the
-        // keys the tasks read first: neither reads what the other writes.
+        // The forks install into the index while the reader graph interns and
+        // canonicalises the tasks' recordings: neither reads what the other writes.
         frozen.release_reader_graph();
         let mut table = db.reader_graph_mut().lend_keys();
-        let (installed, new_slots) = rayon::join(
+        let (installed, filed) = rayon::join(
             || {
                 let installed =
                     crate::profile::phase("install: tasks", || db.install_tasks(&frozen, forks));
@@ -2352,14 +2481,25 @@ impl Engine {
                 installed
             },
             || {
-                crate::profile::phase("records: intern", || {
+                let new_slots = crate::profile::phase("records: intern", || {
                     recordings
                         .iter_mut()
                         .map(|recording| recording.intern(&mut table))
                         .collect::<Vec<_>>()
+                });
+                crate::profile::phase("records: canonicalise", || {
+                    recordings
+                        .into_par_iter()
+                        .zip(new_slots)
+                        .zip(outcomes.par_iter_mut())
+                        .map(|((recording, new_slots), (_, groups, ..))| {
+                            file_task(&table, recording, &new_slots, groups)
+                        })
+                        .collect::<Vec<_>>()
                 })
             },
         );
+        let any_conflict = installed.iter().any(|conflicts| !conflicts.is_empty());
         let mut tasks = Vec::with_capacity(outcomes.len());
         for ((file_id, groups, task_touched, reruns), conflicts) in
             outcomes.into_iter().zip(installed)
@@ -2370,33 +2510,32 @@ impl Engine {
             for field in &conflicts {
                 *self.stats.task_conflicts.entry(field).or_default() += 1;
             }
-            touched.extend(task_touched.iter().cloned());
-            tasks.push((file_id, groups, task_touched, reruns, !conflicts.is_empty()));
+            let kept_touched = if any_conflict {
+                touched.extend(task_touched.iter().cloned());
+                task_touched
+            } else {
+                touched.extend(task_touched);
+                FxHashSet::default()
+            };
+            tasks.push((file_id, groups, kept_touched, reruns, !conflicts.is_empty()));
         }
         drop(installing);
         let filing = crate::profile::PhaseGuard::new("superstep: file records");
-        let canonicalising = crate::profile::PhaseGuard::new("records: canonicalise");
-        let filed = recordings
-            .into_par_iter()
-            .zip(new_slots)
-            .zip(tasks.par_iter_mut())
-            .map(|((recording, new_slots), (_, groups, ..))| {
-                file_task(&table, recording, &new_slots, groups)
-            })
-            .collect::<Vec<_>>();
         db.reader_graph_mut().restore_keys(table);
-        drop(canonicalising);
         let merging = crate::profile::PhaseGuard::new("records: merge filed");
         let mut released = Vec::new();
         let mut on_root = Vec::new();
         let mut unowned = Vec::new();
         let mut records = Vec::with_capacity(filed.iter().map(|task| task.records.len()).sum());
+        let mut written_slots =
+            Vec::with_capacity(filed.iter().map(|task| task.written_slots.len()).sum());
         touched.reserve(filed.iter().map(|task| task.touched.len()).sum());
         for task in filed {
             touched.extend(task.touched);
             on_root.extend(task.on_root);
             unowned.extend(task.unowned);
             records.extend(task.records);
+            written_slots.extend(task.written_slots);
         }
         let ran = tasks
             .iter()
@@ -2404,23 +2543,14 @@ impl Engine {
             .copied()
             .collect::<FxHashSet<_>>();
         drop(merging);
-        let producing = crate::profile::PhaseGuard::new("records: produced before");
-        // What the derivations that ran produced before their records are
-        // replaced: a fact one stops producing still came from it.
-        let produced_before = {
-            let graph = db.reader_graph();
-            let mut produced = FxHashMap::<derivation::KeyIdx, Vec<DerivationId>>::default();
-            for member in &ran {
-                for slot in graph.output_slots_of(*member) {
-                    produced.entry(slot).or_default().push(*member);
-                }
-            }
-            produced
-        };
-        drop(producing);
+        let mut dropped_producers = FxHashMap::<derivation::KeyIdx, Vec<DerivationId>>::default();
         crate::profile::phase("records: replace all kept", || {
-            db.reader_graph_mut()
-                .replace_all_kept(records, &mut released, derivation::new_stamp)
+            db.reader_graph_mut().replace_all_kept_tracking_dropped(
+                records,
+                &mut released,
+                Some(&mut dropped_producers),
+                derivation::new_stamp,
+            )
         });
         if !self.removed_outputs.is_empty() {
             for member in tasks
@@ -2453,20 +2583,48 @@ impl Engine {
             db.reader_graph_mut().restore_keys(table);
         });
         crate::profile::phase("records: mark written", || {
-            db.reader_graph_mut().mark_written(&written)
+            db.reader_graph_mut().mark_written_slots(&mut written_slots)
         });
         drop(filing);
         let checking = crate::profile::PhaseGuard::new("superstep: readers of");
         derivation::dedup_keys(&mut touched);
+        let resolved: Vec<(&HashedKey, derivation::KeyIdx)> = {
+            let graph = db.reader_graph();
+            if touched.len() >= KEYS_PER_JOB {
+                touched
+                    .par_iter()
+                    .filter_map(|key| graph.find_slot(key).map(|slot| (key, slot)))
+                    .collect()
+            } else {
+                touched
+                    .iter()
+                    .filter_map(|key| graph.find_slot(key).map(|slot| (key, slot)))
+                    .collect()
+            }
+        };
         crate::profile::phase("readers: forget installed", || {
-            self.forget_installed(db, &touched, &written)
+            self.forget_installed_resolved(db, &touched, &resolved, &written_slots)
         });
-        db.reader_graph().uncheck_derived(&touched);
         self.queued_while_installing = Some(Vec::new());
-        crate::profile::phase("readers: touched", || self.readers_of(db, touched.iter()));
+        crate::profile::phase("readers: touched", || {
+            if db.reader_graph().has_diagnostics() {
+                self.diagnostic_writes
+                    .extend(touched.iter().filter_map(|key| {
+                        key.owning_file()
+                            .filter(|owner| db.reader_graph().has_file_diagnostics(*owner))
+                            .map(|_| key.clone())
+                    }));
+            }
+            let touched_refs: Vec<&HashedKey> = if self.touched_keys.is_some() {
+                touched.iter().collect()
+            } else {
+                Vec::new()
+            };
+            self.readers_of_resolved(db, &touched_refs, &resolved);
+        });
         let queued = self.queued_while_installing.take().unwrap_or_default();
         crate::profile::phase("readers: note cycles", || {
-            self.note_cycles(db, &ran, &produced_before, queued)
+            self.note_cycles(db, &ran, &dropped_producers, queued)
         });
         drop(checking);
         let _after = crate::profile::PhaseGuard::new("superstep: after");
@@ -2694,8 +2852,37 @@ impl Engine {
             .for_each(|key| graph.forget_fingerprint(key));
         derivation::advance_write_generation();
         let before_edits = self.before_edits_mut();
-        for key in touched.iter().chain(written) {
-            forget_before_edits(before_edits, graph, key);
+        if !before_edits.is_empty() {
+            for key in touched.iter().chain(written) {
+                forget_before_edits(before_edits, graph, key);
+            }
+        }
+    }
+
+    fn forget_installed_resolved(
+        &mut self,
+        db: &DbIndex,
+        touched: &[HashedKey],
+        resolved: &[(&HashedKey, derivation::KeyIdx)],
+        written_slots: &[derivation::KeyIdx],
+    ) {
+        let graph = db.reader_graph();
+        resolved.par_iter().for_each(|&(_, slot)| {
+            graph.forget_fingerprint_slot(slot);
+            graph.uncheck_derived_slot(slot);
+        });
+        derivation::advance_write_generation();
+        let before_edits = self.before_edits_mut();
+        if !before_edits.is_empty() {
+            for key in touched {
+                forget_before_edits(before_edits, graph, key);
+            }
+            for &slot in written_slots {
+                if let Some(key) = graph.live_key(slot) {
+                    let hashed = HashedKey::new(key.clone());
+                    forget_before_edits(before_edits, graph, &hashed);
+                }
+            }
         }
     }
 
@@ -3107,9 +3294,9 @@ impl Engine {
         // `parked_roots` finds no qualifying loop at all, the full workspace
         // search from `self.settled_on` cannot find one containing a parked
         // member either.
-        let has_candidate = {
+        let precheck_loops = {
             let _pre = crate::profile::PhaseGuard::new("release: loops precheck");
-            !db.reader_graph()
+            db.reader_graph()
                 .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
                     lp.iter().any(|member| {
                         !self.cleared.contains(member)
@@ -3117,9 +3304,35 @@ impl Engine {
                             && !pending.contains(member)
                     }) && self.loop_moved_from_outside(db, lp, &parked)
                 })
+                .into_iter()
+                .filter(|lp| lp.iter().any(|member| parked.contains(member)))
+                .collect::<Vec<_>>()
+        };
+        if precheck_loops.is_empty() {
+            return false;
+        }
+        let survives_filter = {
+            let _filter = crate::profile::PhaseGuard::new("release: loops filter");
+            let graph = db.reader_graph();
+            let members = graph
+                .co_producers_of(precheck_loops.iter().flatten().copied())
+                .into_iter()
+                .collect::<FxHashSet<_>>();
+            let sources = self.stale_sources.iter().flat_map(|file_id| {
+                graph
+                    .derivations_of_file(*file_id)
+                    .filter(|id| id.kind == DerivationKind::Source)
+            });
+            let upstream = released
+                .iter()
+                .copied()
+                .filter(|reader| !members.contains(reader))
+                .chain(sources);
+            !graph
+                .filter_loops_not_downstream_of_derivs(upstream, precheck_loops, |_| true)
                 .is_empty()
         };
-        if !has_candidate {
+        if !survives_filter {
             return false;
         }
         // Statements that settled on a moved fact root loops too, so a loop
@@ -4721,39 +4934,36 @@ impl Superstep {
             .iter()
             .map(|plan| plan.file_id)
             .collect::<Vec<_>>();
-        let by_file = self
-            .plans
-            .iter()
-            .map(|plan| (plan.file_id, plan))
-            .collect::<FxHashMap<_, _>>();
-        let longest = std::sync::Mutex::new((std::time::Duration::ZERO, crate::FileId::VIRTUAL));
+        let longest = std::sync::Mutex::new((std::time::Duration::ZERO, 0usize));
         let cost = tasks.cost.take();
         let snapshot = tasks.snapshot.take().expect("a superstep's tasks run once");
         let (frozen, profiling, stop) = (&tasks.frozen, tasks.profiling, &self.stop);
         let started = std::time::Instant::now();
-        let mut outcomes = super::parallel::map_tasks_collect(db, &files, cost, |_, file_id| {
-            let started = std::time::Instant::now();
-            let outcome = run_task_on_worker(
-                frozen,
-                &snapshot,
-                by_file[&file_id],
-                recipe,
-                profiling,
-                stop,
-            );
-            let elapsed = started.elapsed();
-            crate::profile::add_phase("superstep: task cpu", elapsed, 0);
-            let mut longest = lock(&longest);
-            if elapsed > longest.0 {
-                *longest = (elapsed, file_id);
-            }
-            (outcome, elapsed)
-        });
+        let mut outcomes =
+            super::parallel::map_indexed_tasks_collect(db, &files, cost, |_, idx| {
+                let started = std::time::Instant::now();
+                let outcome = run_task_on_worker(
+                    frozen,
+                    &snapshot,
+                    &self.plans[idx],
+                    recipe,
+                    profiling,
+                    stop,
+                );
+                let elapsed = started.elapsed();
+                crate::profile::add_phase("superstep: task cpu", elapsed, 0);
+                let mut longest = lock(&longest);
+                if elapsed > longest.0 {
+                    *longest = (elapsed, idx);
+                }
+                (outcome, elapsed)
+            });
         let wall = started.elapsed();
-        let (longest, longest_file) = *lock(&longest);
+        let (longest, longest_idx) = *lock(&longest);
         crate::profile::add_phase("superstep: longest task", longest, 0);
         if crate::profile::phase_enabled() && longest > std::time::Duration::from_millis(20) {
-            let plan = by_file[&longest_file];
+            let plan = &self.plans[longest_idx];
+            let longest_file = plan.file_id;
             let mut kinds = BTreeMap::<String, usize>::new();
             for group in &plan.groups {
                 for member in &group.members {
@@ -4858,9 +5068,10 @@ enum Dispatched {
 struct GroupRun {
     members: Vec<DerivationId>,
     records: Vec<(usize, Vec<derivation::Fingerprint>)>,
-    /// For each member, the reads of its record from before the superstep
-    /// that an earlier group of the task moved, with what it had seen.
-    moved: Vec<Vec<(HashedKey, derivation::Fingerprint)>>,
+    /// For each member that had moved reads, `(member_idx, key, seen)` for
+    /// reads of its record from before the superstep that an earlier group
+    /// of the task moved. Flat so the common empty case makes zero allocations.
+    moved: Vec<(usize, HashedKey, derivation::Fingerprint)>,
     rerun: bool,
     elapsed: Option<std::time::Duration>,
 }
@@ -4958,6 +5169,7 @@ struct FiledTask {
     /// installed with the task, they belong to no record.
     unowned: Vec<HashedKey>,
     touched: Vec<HashedKey>,
+    written_slots: Vec<derivation::KeyIdx>,
 }
 
 /// Canonicalises a task's `recording` into `table`, its new keys interned at
@@ -4968,17 +5180,55 @@ fn file_task(
     new_slots: &[derivation::KeyIdx],
     groups: &mut [GroupRun],
 ) -> FiledTask {
-    let evaluations = recording
-        .canonicalise_interned(new_slots, table)
+    let (mut evaluations, read_pool, written_slots) = recording
+        .canonicalise_ended(new_slots, table)
         .expect("no slot is released while tasks run");
-    let mut evaluations = evaluations.into_iter().map(Some).collect::<Vec<_>>();
+    let total_records: usize = groups.iter().map(|group| group.records.len()).sum();
     let mut filed = FiledTask {
-        records: Vec::new(),
+        records: Vec::with_capacity(total_records),
         on_root: Vec::new(),
         unowned: Vec::new(),
         touched: Vec::new(),
+        written_slots,
     };
-    let mut kept = Vec::new();
+    if total_records < 128 {
+        for group in groups {
+            if group.records.iter().any(|(at, _)| {
+                evaluations[*at]
+                    .as_ref()
+                    .is_some_and(|(_, canonical)| *canonical)
+            }) {
+                let discarded = group
+                    .records
+                    .iter()
+                    .filter_map(|(at, _)| evaluations[*at].as_ref());
+                let queries = discarded
+                    .clone()
+                    .flat_map(|(evaluation, _)| {
+                        table.read_queries_of(evaluation.read_slots(&read_pool))
+                    })
+                    .collect();
+                filed.unowned.extend(
+                    discarded
+                        .flat_map(|(evaluation, _)| evaluation.outputs())
+                        .filter(|key| key.is_primary())
+                        .cloned(),
+                );
+                filed.on_root.push((group.members.clone(), queries));
+                continue;
+            }
+            for (at, seen) in &mut group.records {
+                let (evaluation, _) = evaluations[*at].take().expect("a record is filed once");
+                filed.touched.extend(evaluation.moved().cloned());
+                let (record, written) =
+                    table.keep_ended_record(evaluation, &read_pool, std::mem::take(seen));
+                filed.records.push(record);
+                filed.touched.extend(written);
+            }
+        }
+        return filed;
+    }
+    let mut kept = Vec::with_capacity(total_records);
     for group in groups {
         if group.records.iter().any(|(at, _)| {
             evaluations[*at]
@@ -4991,7 +5241,9 @@ fn file_task(
                 .filter_map(|(at, _)| evaluations[*at].as_ref());
             let queries = discarded
                 .clone()
-                .flat_map(|(evaluation, _)| table.read_queries(evaluation))
+                .flat_map(|(evaluation, _)| {
+                    table.read_queries_of(evaluation.read_slots(&read_pool))
+                })
                 .collect();
             filed.unowned.extend(
                 discarded
@@ -5010,9 +5262,8 @@ fn file_task(
     }
     let kept = kept
         .into_par_iter()
-        .map(|(evaluation, seen)| table.keep_record(evaluation, seen))
+        .map(|(evaluation, seen)| table.keep_ended_record(evaluation, &read_pool, seen))
         .collect::<Vec<_>>();
-    filed.records.reserve(kept.len());
     for (record, written) in kept {
         filed.records.push(record);
         filed.touched.extend(written);
@@ -5167,25 +5418,29 @@ fn run_task_on_worker(
         return None;
     }
     let mut db = frozen.task_fork();
-    let recorder = derivation::TaskRecorder::start(snapshot);
+    let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
-    let groups = super::parallel::in_task(&plan.files(), || {
-        plan.groups
-            .iter()
-            .enumerate()
-            .take_while(|(at, _)| *at == 0 || !stop.reached())
-            .map(|(_, group)| {
+    let mut groups = Vec::with_capacity(plan.groups.len());
+    super::parallel::in_task(&plan.files(), || {
+        recipe.in_file_task(plan.file_id, &mut || {
+            for (at, group) in plan.groups.iter().enumerate() {
+                if at > 0 && stop.reached() {
+                    break;
+                }
                 stop.progress();
                 let started = profiling.then(std::time::Instant::now);
-                let moved = group
-                    .members
-                    .iter()
-                    .map(|member| moved_in_task(&db, frozen, &touched, *member))
-                    .collect();
+                let mut moved = Vec::new();
+                if !touched.is_empty() {
+                    for (idx, member) in group.members.iter().enumerate() {
+                        for (key, seen) in moved_in_task(&db, frozen, &touched, *member) {
+                            moved.push((idx, key, seen));
+                        }
+                    }
+                }
                 let (records, group_touched) =
                     evaluate_on_worker(&mut db, &recorder, &group.members, recipe);
                 touched.extend(group_touched);
-                GroupRun {
+                groups.push(GroupRun {
                     members: group.members.clone(),
                     records: records
                         .into_iter()
@@ -5194,9 +5449,9 @@ fn run_task_on_worker(
                     moved,
                     rerun: group.rerun,
                     elapsed: started.map(|started| started.elapsed()),
-                }
-            })
-            .collect()
+                });
+            }
+        });
     });
     let reruns = derivation::take_reruns();
     Some(TaskOutcome {
@@ -5294,18 +5549,19 @@ fn evaluate_on_worker(
                 .enumerate()
                 .map(|(position, (at, ended))| {
                     let id = recorder.with_ended(at, |evaluation, _| evaluation.id);
-                    let seen = recorder
-                        .read_states(at, ended, |key| reset_before(&reset, key, position))
-                        .into_iter()
-                        .map(|state| match state {
-                            derivation::ReadState::Unseen => derivation::UNSEEN,
-                            derivation::ReadState::Query(seen) => seen,
-                            derivation::ReadState::Snapshot(slot) => db
+                    let seen = recorder.fingerprint_reads(
+                        at,
+                        ended,
+                        |key| reset_before(&reset, key, position),
+                        |state| match state {
+                            derivation::ReadStateRef::Unseen => derivation::UNSEEN,
+                            derivation::ReadStateRef::Query(seen) => seen,
+                            derivation::ReadStateRef::Snapshot(slot) => db
                                 .reader_graph()
                                 .slot_fingerprint(slot, |key| db.fact_fingerprint(key)),
-                            derivation::ReadState::Fact(key) => db.fact_fingerprint(&key),
-                        })
-                        .collect();
+                            derivation::ReadStateRef::Fact(key) => db.fact_fingerprint(key),
+                        },
+                    );
                     (at, id, seen)
                 })
                 .collect();

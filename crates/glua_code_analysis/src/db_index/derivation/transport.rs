@@ -9,8 +9,8 @@ use super::{Evaluation, HashedKey, KeyIdx, KeyTable, ReaderGraph, frames};
 
 mod worker;
 pub(crate) use worker::{
-    ReadState, RecordingSnapshot, TaskRecorder, TaskRecording, compute_recorded,
-    note_observed_query_read, query_requires_canonical, require_canonical_query,
+    ReadStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_slot_cache,
+    compute_recorded, note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
 pub(super) use worker::{
@@ -105,8 +105,10 @@ pub(crate) struct WorkerKeys {
     entries: Vec<WorkerEntry>,
     new_keys: Vec<HashedKey>,
     known: FxHashMap<KeyIdx, u32>,
-    /// Every entry by its key's hash, as `entries[i].hash` holds them.
+    /// `WorkerKey::New` entries by their key's hash, as `entries[i].hash` holds them.
     lookup: HashTable<u32>,
+    /// Per-worker 2-way front cache for `ReaderGraph::find_slot`.
+    slot_cache: worker::SlotCache,
     /// The entries an evaluation here computes again, each with the stamp it
     /// was written at before; see [`KeyTable::open_window`].
     windows: FxHashMap<u32, u64>,
@@ -122,6 +124,33 @@ pub(crate) struct WorkerKeys {
 }
 
 impl WorkerKeys {
+    pub(super) fn for_snapshot(epoch: u64) -> Self {
+        Self {
+            slot_cache: worker::SlotCache::take(epoch),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn release_slot_cache(&mut self) {
+        self.slot_cache.release();
+    }
+
+    pub(super) fn find_slot_mut(
+        &mut self,
+        snapshot: &ReaderGraph,
+        key: &HashedKey,
+    ) -> Option<KeyIdx> {
+        self.slot_cache.find_or_insert(snapshot, key)
+    }
+
+    pub(super) fn find_slot_readonly(
+        &self,
+        snapshot: &ReaderGraph,
+        key: &HashedKey,
+    ) -> Option<KeyIdx> {
+        self.slot_cache.find_readonly(snapshot, key)
+    }
+
     fn push(&mut self, key: WorkerKey, hash: u64, snapshot: &ReaderGraph) -> u32 {
         let local = u32::try_from(self.entries.len()).expect("fewer than 2^32 fact keys");
         let (index, is_new, stored) = match key {
@@ -129,6 +158,8 @@ impl WorkerKeys {
             WorkerKey::New(index) => (index, true, self.new_keys[index as usize].key()),
         };
         let query = stored.is_query_output();
+        let is_base = stored.is_base();
+        let base_key = stored.base();
         let taints = self.snapshot_taints(key, stored, snapshot);
         let flags = (u8::from(taints) * FLAG_TAINTS)
             | (u8::from(query) * FLAG_QUERY)
@@ -140,20 +171,26 @@ impl WorkerKeys {
             index,
             flags,
         });
-        let entries = &self.entries;
-        self.lookup
-            .insert_unique(hash, local, |local| entries[*local as usize].hash);
-        if !self.awaiting_base.is_empty()
-            && let Some(children) = self.awaiting_base.remove(&HashedKey {
+        if is_new {
+            let entries = &self.entries;
+            self.lookup
+                .insert_unique(hash, local, |local| entries[*local as usize].hash);
+        }
+        if !self.awaiting_base.is_empty() && is_base {
+            let stored = match key {
+                WorkerKey::Known(slot) => snapshot.key(slot),
+                WorkerKey::New(index) => self.new_keys[index as usize].key(),
+            };
+            if let Some(children) = self.awaiting_base.remove(&HashedKey {
                 hash,
                 key: stored.clone(),
-            })
-        {
-            self.derived.entry(local).or_default().extend(children);
+            }) {
+                self.derived.entry(local).or_default().extend(children);
+            }
         }
-        if let Some(base) = stored.base() {
+        if let Some(base) = base_key {
             let base = HashedKey::new(base);
-            match self.find(&base, snapshot) {
+            match self.find_mut(&base, snapshot) {
                 Some(base) => {
                     self.derived.entry(base).or_default().push(local);
                     if self.entries[base as usize].is_windowed() {
@@ -176,12 +213,24 @@ impl WorkerKeys {
         local
     }
 
-    fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
-        if let Some(local) = self.find(&key, snapshot) {
-            return local;
+    fn find_new(&self, key: &HashedKey) -> Option<u32> {
+        if self.lookup.is_empty() {
+            return None;
         }
-        if let Some(slot) = snapshot.find_slot(&key) {
+        self.lookup
+            .find(key.hash, |local| {
+                let entry = self.entries[*local as usize];
+                entry.hash == key.hash && self.new_keys[entry.index as usize].key() == key.key()
+            })
+            .copied()
+    }
+
+    fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
+        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, &key) {
             return self.known(slot, key.hash, snapshot);
+        }
+        if let Some(local) = self.find_new(&key) {
+            return local;
         }
         let index = u32::try_from(self.new_keys.len()).expect("fewer than 2^32 fact keys");
         let hash = key.hash;
@@ -191,9 +240,17 @@ impl WorkerKeys {
 
     /// The entry `key` has here, without adding one.
     fn find(&self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        self.lookup
-            .find(key.hash, |local| self.key(*local, snapshot) == key.key())
-            .copied()
+        if let Some(slot) = self.slot_cache.find_readonly(snapshot, key) {
+            return self.known.get(&slot).copied();
+        }
+        self.find_new(key)
+    }
+
+    fn find_mut(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
+        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, key) {
+            return self.known.get(&slot).copied();
+        }
+        self.find_new(key)
     }
 
     /// The entry a write of `key` marks: one if anything read the key, here
@@ -201,23 +258,18 @@ impl WorkerKeys {
     /// Its derived keys the snapshot has slots for get entries too, so they
     /// are marked with it.
     fn written_entry(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        let slot = match self.find(key, snapshot) {
-            Some(local) => match self.entries[local as usize].key() {
-                WorkerKey::Known(slot) => Some(slot),
-                WorkerKey::New(_) => return Some(local),
-            },
-            None => snapshot.find_slot(key),
-        };
-        let slot = slot?;
-        let local = self.known(slot, key.hash, snapshot);
-        for derived in snapshot.keys().derived_slots(slot) {
-            self.known(
-                *derived,
-                HashedKey::hash_fact(snapshot.key(*derived)),
-                snapshot,
-            );
+        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, key) {
+            let local = self.known(slot, key.hash, snapshot);
+            for derived in snapshot.keys().derived_slots(slot) {
+                self.known(
+                    *derived,
+                    HashedKey::hash_fact(snapshot.key(*derived)),
+                    snapshot,
+                );
+            }
+            return Some(local);
         }
-        Some(local)
+        self.find_new(key)
     }
 
     fn stamp(&mut self, local: u32, now: u64) {
@@ -375,6 +427,7 @@ impl WorkerKeys {
     }
 
     /// Every key written here.
+    #[cfg(test)]
     pub(crate) fn written_keys<'a>(
         &'a self,
         snapshot: &'a ReaderGraph,
@@ -388,6 +441,23 @@ impl WorkerKeys {
             .filter(|local| self.entries[*local as usize].written != 0)
             .map(|local| self.hashed_key(local, snapshot))
             .chain(self.unread_writes.iter().cloned())
+    }
+
+    pub(crate) fn written_slots(&self, slots: &[KeyIdx], table: &KeyTable) -> Vec<KeyIdx> {
+        let mut out = Vec::new();
+        if self.last_written != 0 {
+            for (local, entry) in self.entries.iter().enumerate() {
+                if entry.written != 0 {
+                    out.push(slots[local]);
+                }
+            }
+        }
+        for key in &self.unread_writes {
+            if let Some(slot) = table.find(key) {
+                out.push(slot);
+            }
+        }
+        out
     }
 
     pub(crate) fn key<'a>(&'a self, local: u32, snapshot: &'a ReaderGraph) -> &'a super::FactKey {
@@ -410,6 +480,9 @@ impl WorkerKeys {
         stored: &super::FactKey,
         snapshot: &ReaderGraph,
     ) -> bool {
+        if !snapshot.keys().has_any_tainted() {
+            return false;
+        }
         if let WorkerKey::Known(slot) = key
             && snapshot.keys().taints(slot)
         {
@@ -418,8 +491,9 @@ impl WorkerKeys {
         let mut base = stored.base();
         while let Some(key) = base {
             let key = HashedKey::new(key);
-            if snapshot
-                .find_slot(&key)
+            if self
+                .slot_cache
+                .find_readonly(snapshot, &key)
                 .is_some_and(|slot| snapshot.keys().taints(slot))
             {
                 return true;
@@ -559,6 +633,27 @@ impl WorkerKeys {
 
 /// Rewrites the entries `evaluation` recorded as the slots they canonicalise
 /// to.
+fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
+    debug_assert!(
+        ended
+            .rare
+            .as_ref()
+            .is_none_or(|rare| rare.reads.is_empty() && rare.viewed.is_empty()),
+        "worker reads bypassed its registry"
+    );
+    if let Some(log_handle) = &ended.log_handle
+        && Arc::strong_count(log_handle) > 1
+    {
+        let (start, end) = log_handle.window_bounds(ended.log.len());
+        for slot in &mut ended.log[start..end] {
+            *slot = slots[*slot as usize];
+        }
+        log_handle.freeze_owned(std::mem::take(&mut ended.log));
+    } else {
+        ended.log = Vec::new();
+    }
+}
+
 fn remap(evaluation: &mut Evaluation, slots: &[KeyIdx]) {
     assert!(
         evaluation.frames.is_empty(),

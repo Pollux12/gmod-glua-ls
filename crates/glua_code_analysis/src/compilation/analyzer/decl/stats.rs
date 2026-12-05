@@ -244,7 +244,8 @@ pub fn analyze_assign_stat(analyzer: &mut DeclAnalyzer, stat: LuaAssignStat) -> 
                         file_id,
                     );
                 }
-                let member = LuaMember::new(member_id, key.clone(), decl_feature, global_id);
+                let member = LuaMember::new(member_id, key.clone(), decl_feature, global_id)
+                    .with_syntax_flags(crate::LuaMemberSyntaxFlags::from_index_expr(&index_expr));
 
                 // `t[k] = nil` is a delete, not a member write: the value walk
                 // deliberately skips it, so a record minted here would sit in
@@ -476,7 +477,8 @@ pub fn analyze_func_stat(analyzer: &mut DeclAnalyzer, stat: LuaFuncStat) -> Opti
             } else {
                 None
             };
-            let member = LuaMember::new(member_id, key.clone(), decl_feature, global_id);
+            let member = LuaMember::new(member_id, key.clone(), decl_feature, global_id)
+                .with_syntax_flags(crate::LuaMemberSyntaxFlags::from_index_expr(&index_expr));
             let member_id = analyzer.add_member(owner_id, member);
 
             if let Some(decl_id) = early_owner_decl {

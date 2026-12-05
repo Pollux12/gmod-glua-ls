@@ -1121,6 +1121,11 @@ fn replace_files(
     crate::progress::enter_phase("Reading annotations", total, "files");
     let mut documented_count = 0;
     let mut changed = Vec::new();
+    let mut pending_graph_replaces = Vec::with_capacity(total);
+    let mut pending_outputs_for_touched = Vec::new();
+    let can_prune_touched =
+        before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
+    let mut total_source_outputs = 0usize;
     // Each batch's tails are computed together on the pool, outside every
     // recording evaluation, then published file by file in canonical order.
     let mut declared = declared.into_iter();
@@ -1139,11 +1144,35 @@ fn replace_files(
         });
         documented_count += documented.len();
         for ((file_id, (evaluation, context)), tail) in documented.into_iter().zip(tails) {
-            let (outputs, derivations) = document_source(db, file_id, evaluation, context, tail);
-            touched.extend(outputs);
+            let (moved, output_count, derivations, graph_replace) =
+                document_source(db, file_id, evaluation, context, tail);
+            total_source_outputs += output_count;
+            if can_prune_touched && total_source_outputs > 32_768 {
+                engine.overflow_touched_keys();
+            }
+            touched.extend(moved);
             changed.extend(derivations);
+            pending_outputs_for_touched.push(graph_replace.2.clone());
+            pending_graph_replaces.push(graph_replace);
         }
         crate::progress::advance_current_phase(documented_count, total, "files");
+    }
+    crate::profile::phase("replace: graph batch", || {
+        db.reader_graph_mut().replace_batch(pending_graph_replaces)
+    });
+    if !can_prune_touched || total_source_outputs <= 32_768 {
+        for outputs in pending_outputs_for_touched {
+            touched.extend(outputs);
+        }
+    } else {
+        use rayon::prelude::*;
+        let graph = db.reader_graph();
+        let live_touched: Vec<derivation::HashedKey> = pending_outputs_for_touched
+            .into_par_iter()
+            .flat_map_iter(|outputs| outputs.into_iter())
+            .filter(|key| graph.has_readers_or_derived(key))
+            .collect();
+        touched.extend(live_touched);
     }
     engine.changed_all(changed);
     let edits = engine.edits_to_apply();
@@ -1386,7 +1415,16 @@ fn document_source(
     evaluation: derivation::Evaluation,
     mut context: AnalyzeContext,
     mut tail: SourceTail,
-) -> (Vec<derivation::HashedKey>, Vec<derivation::DerivationId>) {
+) -> (
+    Vec<derivation::HashedKey>,
+    usize,
+    Vec<derivation::DerivationId>,
+    (
+        derivation::DerivationId,
+        Vec<(derivation::HashedKey, derivation::Fingerprint)>,
+        Vec<derivation::HashedKey>,
+    ),
+) {
     let _recording = derivation::resume(evaluation);
     run_analysis::<doc::DocAnalysisPipeline>(db, &mut context);
     let source_root = db
@@ -1463,12 +1501,7 @@ fn document_source(
     let evaluation = derivation::end();
     let moved = evaluation.moved().cloned().collect::<Vec<_>>();
     let (id, reads, outputs) = evaluation.into_parts(|key| db.fact_fingerprint(key));
-    let reads = reads
-        .into_iter()
-        .map(|(key, seen)| (key, Some(seen)))
-        .collect();
-    db.reader_graph_mut()
-        .replace(id, reads, outputs.clone(), |_| derivation::ABSENT);
+    let output_count = outputs.len() + moved.len();
     let root = db
         .get_vfs()
         .get_syntax_tree(&file_id)
@@ -1480,7 +1513,7 @@ fn document_source(
         tail.syntax_derivations,
         &context.inferred_guard_candidates,
     );
-    (outputs.into_iter().chain(moved).collect(), derivations)
+    (moved, output_count, derivations, (id, reads, outputs))
 }
 
 fn assert_send<T: Send>() {}
@@ -1697,6 +1730,32 @@ impl AnalyzeContext {
         context.infer_manager.set_dynamic_fields_visible();
         context.infer_manager.set_call_site_params_visible();
         context
+    }
+
+    /// Reusable single-file context for an active file task. Defers `ModuleMeta`
+    /// lookups to the few derivations that actually consult `is_meta_file`.
+    pub(crate) fn for_file_reusable(
+        db: &DbIndex,
+        file_id: FileId,
+        scopes: &ScriptedScopes,
+    ) -> Self {
+        let mut context = Self::new();
+        context.scripted_scope_files = Some(scopes.files.clone());
+        if let Some(tree) = db.get_vfs().get_syntax_tree(&file_id) {
+            context.add_tree_chunk(InFiled::new(file_id, tree.get_chunk_node()));
+        }
+        context.infer_manager.set_force();
+        context.infer_manager.set_dynamic_fields_visible();
+        context.infer_manager.set_call_site_params_visible();
+        context
+    }
+
+    pub(crate) fn reset_for_next_derivation(&mut self, file_id: FileId) {
+        self.unresolves.clear();
+        self.inferred_guard_candidates.clear();
+        self.early_callable_signatures.clear();
+        self.early_member_owner_candidates.clear();
+        self.infer_manager.clear_for_next_derivation(file_id);
     }
 
     pub fn add_meta(&mut self, file_id: FileId) {

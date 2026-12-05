@@ -31,14 +31,24 @@ pub fn bind_local_stat(
         let name = &local_names[i];
         let value = &values[i];
         let decl_id = LuaDeclId::new(binder.file_id, name.get_position());
+        if matches!(
+            value,
+            LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_)
+        ) {
+            binder.alias_initializers.insert(decl_id, value.clone());
+            if let Some(token) = name.get_name_token() {
+                binder.record_local_alias(token.get_name_text(), value);
+            }
+        }
+        if matches!(value, LuaExpr::CallExpr(_)) {
+            binder.call_initializers.insert(decl_id, value.clone());
+        }
         if !check_local_immutable(binder, decl_id) {
             continue;
         }
         if condition_rereads(value) {
             binder.decl_bind_expr_ref.insert(decl_id, value.to_ptr());
-        }
-        if matches!(value, LuaExpr::CallExpr(_)) {
-            binder.call_initializers.insert(decl_id, value.clone());
+            binder.decl_bind_expr_nodes.insert(decl_id, value.clone());
         }
     }
 

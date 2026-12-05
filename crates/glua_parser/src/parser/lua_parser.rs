@@ -52,9 +52,10 @@ impl<'a> LuaParser<'a> {
             lexer.tokenize()
         };
 
+        let event_capacity = tokens.len().saturating_mul(2);
         let mut parser = LuaParser {
             text,
-            events: Vec::new(),
+            events: Vec::with_capacity(event_capacity),
             tokens,
             token_index: 0,
             current_token: LuaTokenKind::None,
@@ -374,9 +375,10 @@ mod tests {
             }
         }
 
+        let event_capacity = tokens.len().saturating_mul(2);
         let mut parser = LuaParser {
             text,
-            events: Vec::new(),
+            events: Vec::with_capacity(event_capacity),
             tokens,
             token_index: 0,
             current_token: LuaTokenKind::None,

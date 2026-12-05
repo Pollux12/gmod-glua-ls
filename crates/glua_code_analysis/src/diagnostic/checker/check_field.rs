@@ -14,8 +14,8 @@ use crate::{
     LuaInferenceConfidence, LuaMemberKey, LuaMemberOwner, LuaType, LuaTypeDeclId, SemanticModel,
     check_type_compact, enum_variable_is_param, get_keyof_members, get_real_type,
     semantic::{
-        infer_owner_raw_member_type_with_realm, infer_param_is_weak, is_doc_tag_table_const,
-        member_key_matches_type, resolve_decl_backed_global_path_member_type,
+        AccessKeyMatcher, infer_owner_raw_member_type_with_realm, infer_param_is_weak,
+        is_doc_tag_table_const, resolve_decl_backed_global_path_member_type,
     },
 };
 
@@ -1309,6 +1309,7 @@ fn is_valid_member_inner(
         return None;
     }
 
+    let key_matchers: Vec<_> = key_types.iter().map(AccessKeyMatcher::new).collect();
     let prefix_types = get_prefix_types(context, prefix_typ);
     for prefix_type in prefix_types {
         if context.is_cancelled() {
@@ -1319,8 +1320,8 @@ fn is_valid_member_inner(
                 if context.is_cancelled() {
                     return Some(());
                 }
-                for key_type in &key_types {
-                    if member_key_matches_type(semantic_model.get_db(), key_type, &info.key) {
+                for matcher in &key_matchers {
+                    if matcher.matches(semantic_model.get_db(), &info.key) {
                         return Some(());
                     }
                 }
@@ -1370,22 +1371,49 @@ fn any_table_const_component_valid<'a>(
     index_expr: &LuaIndexExpr,
     index_key: &LuaIndexKey,
     code: DiagnosticCode,
+    components: impl Iterator<Item = &'a LuaType>,
+) -> bool {
+    let mut cached_key: Option<Option<LuaMemberKey>> = None;
+    any_table_const_component_valid_with_key(
+        semantic_model,
+        index_expr,
+        index_key,
+        code,
+        components,
+        &mut cached_key,
+    )
+}
+
+fn any_table_const_component_valid_with_key<'a>(
+    semantic_model: &SemanticModel,
+    index_expr: &LuaIndexExpr,
+    index_key: &LuaIndexKey,
+    code: DiagnosticCode,
     mut components: impl Iterator<Item = &'a LuaType>,
+    cached_key: &mut Option<Option<LuaMemberKey>>,
 ) -> bool {
     components.any(|component| match component {
         LuaType::TableConst(id) => matches!(
-            check_table_const_member(semantic_model, index_expr, index_key, code, id),
+            check_table_const_member_with_key(
+                semantic_model,
+                index_expr,
+                index_key,
+                code,
+                id,
+                cached_key,
+            ),
             TableConstMemberCheck::Valid
         ),
         LuaType::Instance(instance)
             if table_const_is_empty(semantic_model.get_db(), instance.get_range()) =>
         {
-            any_table_const_component_valid(
+            any_table_const_component_valid_with_key(
                 semantic_model,
                 index_expr,
                 index_key,
                 code,
                 std::iter::once(instance.get_base()),
+                cached_key,
             )
         }
         _ => false,
@@ -1414,6 +1442,25 @@ fn check_table_const_member(
     code: DiagnosticCode,
     id: &crate::InFiled<rowan::TextRange>,
 ) -> TableConstMemberCheck {
+    let mut cached_key = None;
+    check_table_const_member_with_key(
+        semantic_model,
+        index_expr,
+        index_key,
+        code,
+        id,
+        &mut cached_key,
+    )
+}
+
+fn check_table_const_member_with_key(
+    semantic_model: &SemanticModel,
+    index_expr: &LuaIndexExpr,
+    index_key: &LuaIndexKey,
+    code: DiagnosticCode,
+    id: &crate::InFiled<rowan::TextRange>,
+    cached_key: &mut Option<Option<LuaMemberKey>>,
+) -> TableConstMemberCheck {
     if code == DiagnosticCode::UndefinedField
         && index_key_is_numeric(semantic_model, index_key)
         && !is_table_const_from_doc_tag(semantic_model, id)
@@ -1429,23 +1476,26 @@ fn check_table_const_member(
         return TableConstMemberCheck::Valid;
     }
 
-    let Ok(key) = LuaMemberKey::from_index_key(
-        semantic_model.get_db(),
-        &mut semantic_model.get_cache().borrow_mut(),
-        index_key,
-    ) else {
+    let key = cached_key.get_or_insert_with(|| {
+        LuaMemberKey::from_index_key(
+            semantic_model.get_db(),
+            &mut semantic_model.get_cache().borrow_mut(),
+            index_key,
+        )
+        .ok()
+    });
+    let Some(key) = key.as_ref() else {
         return TableConstMemberCheck::Unresolvable;
     };
     let owner = LuaMemberOwner::Element(id.clone());
-    match infer_owner_raw_member_type_with_realm(
+    match crate::semantic::has_owner_raw_member_with_realm(
         semantic_model.get_db(),
-        owner,
-        &key,
+        &owner,
+        key,
         semantic_model.get_file_id(),
-        Some(index_expr.get_position()),
-        None,
+        index_expr.get_position(),
     ) {
-        Ok(_) => return TableConstMemberCheck::Valid,
+        Ok(()) => return TableConstMemberCheck::Valid,
         Err(InferFailReason::FieldNotFound)
             if code == DiagnosticCode::UndefinedField
                 && is_table_const_from_doc_tag(semantic_model, id) =>
@@ -1462,7 +1512,7 @@ fn check_table_const_member(
         return TableConstMemberCheck::Valid;
     }
 
-    if is_valid_global_path_table_member(semantic_model, index_expr, &key) {
+    if is_valid_global_path_table_member(semantic_model, index_expr, key) {
         return TableConstMemberCheck::Valid;
     }
 

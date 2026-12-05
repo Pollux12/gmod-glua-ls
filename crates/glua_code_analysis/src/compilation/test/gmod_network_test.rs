@@ -668,7 +668,7 @@ end
         expect_that!(
             reads
                 .iter()
-                .any(|key| matches!(key, FactKey::NetCall(site) if site.file_id == helpers)),
+                .any(|key| matches!(key, FactKey::NetCall(file_id) if *file_id == helpers)),
             eq(false)
         );
         expect_that!(reads.contains(&FactKey::FileText(helpers)), eq(false));
@@ -692,7 +692,7 @@ end
 
         let stats = ws.analysis.compilation.last_stats();
         expect_that!(stats.evaluations(DerivationKind::NetHelper), eq(0));
-        expect_that!(stats.evaluations(DerivationKind::NetCall), eq(2));
+        expect_that!(stats.evaluations(DerivationKind::NetCall), eq(1));
         let flows = ws
             .get_db_mut()
             .get_gmod_network_index()

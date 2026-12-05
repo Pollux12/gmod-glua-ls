@@ -113,6 +113,14 @@ impl LuaMemberIndexItem {
         resolve_member_type_at_site(db, self, site)
     }
 
+    pub(crate) fn has_resolved_type_at_site(
+        &self,
+        db: &DbIndex,
+        site: &CallerSite,
+    ) -> Result<(), InferFailReason> {
+        has_resolved_member_type_at_site(db, self, site)
+    }
+
     pub fn resolve_semantic_decl(&self, db: &DbIndex) -> Option<LuaSemanticDeclId> {
         resolve_member_semantic_id(db, self)
     }
@@ -905,11 +913,7 @@ fn resolve_member_type(
                     let mut typ = if all_are_table_merges && !collected_types.is_empty() {
                         crate::merge_table_assignment_types(collected_types)
                     } else {
-                        let mut t = LuaType::Never;
-                        for member_type in collected_types {
-                            t = TypeOps::Union.apply(db, &t, &member_type);
-                        }
-                        t
+                        TypeOps::union_all(db, collected_types)
                     };
 
                     if let Some(adapters) =
@@ -926,14 +930,15 @@ fn resolve_member_type(
                     Ok(typ)
                 }
                 MemberTypeResolveState::Meta => {
-                    let mut typ = LuaType::Never;
                     let meta_decls = members
                         .iter()
                         .copied()
                         .filter(|member| member.get_feature().is_meta_decl());
-                    for (_, member_type_cache) in typed_members(db, meta_decls)? {
-                        typ = TypeOps::Union.apply(db, &typ, member_type_cache.as_type());
-                    }
+                    let collected_types = typed_members(db, meta_decls)?
+                        .into_iter()
+                        .map(|(_, member_type_cache)| member_type_cache.as_type().clone())
+                        .collect();
+                    let mut typ = TypeOps::union_all(db, collected_types);
                     if let Some(adapters) =
                         build_generic_arity_adapters_for_overrides(db, &typ, &members)
                     {
@@ -944,14 +949,15 @@ fn resolve_member_type(
                     Ok(typ)
                 }
                 MemberTypeResolveState::FileDecl => {
-                    let mut typ = LuaType::Never;
                     let file_decls = members.iter().copied().filter(|member| {
                         member.get_feature().is_file_decl()
                             && !member_is_placeholder_decl(db, member)
                     });
-                    for (_, member_type_cache) in typed_members(db, file_decls)? {
-                        typ = TypeOps::Union.apply(db, &typ, member_type_cache.as_type());
-                    }
+                    let collected_types = typed_members(db, file_decls)?
+                        .into_iter()
+                        .map(|(_, member_type_cache)| member_type_cache.as_type().clone())
+                        .collect();
+                    let mut typ = TypeOps::union_all(db, collected_types);
                     if let Some(adapters) =
                         build_generic_arity_adapters_for_overrides(db, &typ, &members)
                     {
@@ -1206,12 +1212,126 @@ fn resolve_member_type_at_site(
     member_item: &LuaMemberIndexItem,
     site: &CallerSite,
 ) -> Result<LuaType, InferFailReason> {
+    if let LuaMemberIndexItem::One(member_id) = member_item {
+        if let Some(visible_member_id) =
+            visible_single_member_id_at_site(db, *member_id, site, site.realm(db))
+        {
+            return match db
+                .get_type_index()
+                .get_type_cache(&visible_member_id.into())
+            {
+                Some(cache) => Ok(cache.as_type().clone()),
+                None => Err(InferFailReason::UnResolveMemberType(visible_member_id)),
+            };
+        }
+    }
     let visible_member_ids = member_item.visible_member_ids_at_site(db, site);
     if visible_member_ids.is_empty() {
         return resolve_member_type(db, &LuaMemberIndexItem::Many(Box::new([])));
     }
 
     resolve_member_type(db, &member_item_from_ids(visible_member_ids))
+}
+
+fn has_typed_members<'a>(
+    db: &'a DbIndex,
+    members: impl IntoIterator<Item = &'a crate::LuaMember>,
+) -> Result<(), InferFailReason> {
+    let mut any_typed = false;
+    let mut untyped = None;
+    for member in members {
+        if db
+            .get_type_index()
+            .get_type_cache(&member.get_id().into())
+            .is_some()
+        {
+            any_typed = true;
+        } else {
+            untyped.get_or_insert(member.get_id());
+        }
+    }
+    match untyped {
+        Some(member_id)
+            if !any_typed
+                || !db.stage_rule_holds(
+                    crate::db_index::derivation::StageRule::SkipUntypedWriters,
+                ) =>
+        {
+            Err(InferFailReason::UnResolveMemberType(member_id))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn has_resolved_member_type_at_site(
+    db: &DbIndex,
+    member_item: &LuaMemberIndexItem,
+    site: &CallerSite,
+) -> Result<(), InferFailReason> {
+    if let LuaMemberIndexItem::One(member_id) = member_item {
+        if let Some(visible_member_id) =
+            visible_single_member_id_at_site(db, *member_id, site, site.realm(db))
+        {
+            return match db
+                .get_type_index()
+                .get_type_cache(&visible_member_id.into())
+            {
+                Some(_) => Ok(()),
+                None => Err(InferFailReason::UnResolveMemberType(visible_member_id)),
+            };
+        }
+    }
+    let visible_member_ids = member_item.visible_member_ids_at_site(db, site);
+    match visible_member_ids.as_slice() {
+        [] => Ok(()),
+        [member_id] => match db.get_type_index().get_type_cache(&(*member_id).into()) {
+            Some(_) => Ok(()),
+            None => Err(InferFailReason::UnResolveMemberType(*member_id)),
+        },
+        member_ids => {
+            let mut members = Vec::with_capacity(member_ids.len());
+            for member_id in member_ids {
+                if let Some(member) = db.get_member_index().get_member(member_id) {
+                    members.push(member);
+                } else {
+                    return Err(InferFailReason::None);
+                }
+            }
+            let mut resolve_state = MemberTypeResolveState::All;
+            for member in &members {
+                if !db
+                    .get_file_emmyrc(member.get_id().file_id)
+                    .strict
+                    .meta_override_file_define
+                {
+                    continue;
+                }
+                let feature = member.get_feature();
+                if feature.is_meta_decl() {
+                    resolve_state = MemberTypeResolveState::Meta;
+                    break;
+                } else if feature.is_file_decl() && !member_is_placeholder_decl(db, member) {
+                    resolve_state = MemberTypeResolveState::FileDecl;
+                }
+            }
+            match resolve_state {
+                MemberTypeResolveState::All => has_typed_members(db, members),
+                MemberTypeResolveState::Meta => has_typed_members(
+                    db,
+                    members
+                        .into_iter()
+                        .filter(|member| member.get_feature().is_meta_decl()),
+                ),
+                MemberTypeResolveState::FileDecl => has_typed_members(
+                    db,
+                    members.into_iter().filter(|member| {
+                        member.get_feature().is_file_decl()
+                            && !member_is_placeholder_decl(db, member)
+                    }),
+                ),
+            }
+        }
+    }
 }
 
 fn resolve_member_semantic_id_with_realm(

@@ -92,6 +92,7 @@ pub(in super::super) struct WorkerContext {
 #[derive(Default)]
 struct TaskLogs {
     evaluations: Vec<(EndedEvaluation, bool)>,
+    read_pool: Vec<KeyIdx>,
     by_log: FxHashMap<usize, usize>,
 }
 
@@ -195,6 +196,14 @@ impl WorkerContext {
         &self.snapshot.graph
     }
 
+    pub(in super::super) fn find_slot_mut(&mut self, key: &HashedKey) -> Option<KeyIdx> {
+        self.keys.find_slot_mut(&self.snapshot.graph, key)
+    }
+
+    pub(in super::super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
+        self.keys.find_slot_readonly(&self.snapshot.graph, key)
+    }
+
     pub(in super::super) fn record(&mut self, evaluation: &mut Evaluation, key: HashedKey) -> u32 {
         self.keys.record(evaluation, key, &self.snapshot.graph)
     }
@@ -281,10 +290,10 @@ impl WorkerContext {
     /// Whether `key` is being computed again, here or in the snapshot.
     pub(in super::super) fn windowed(&self, key: &HashedKey) -> bool {
         self.keys.windowed(key, &self.snapshot.graph)
-            || self
-                .graph()
-                .find_slot(key)
-                .is_some_and(|slot| self.graph().keys().windowed(slot))
+            || (self.graph().keys().has_any_windowed()
+                && self
+                    .find_slot(key)
+                    .is_some_and(|slot| self.graph().keys().windowed(slot)))
     }
 
     /// Whether any of the entries `locals` was written here after `since`.
@@ -306,9 +315,129 @@ impl WorkerContext {
     }
 }
 
+const SLOT_CACHE_SETS: usize = 4096;
+const SLOT_CACHE_MASK: usize = SLOT_CACHE_SETS - 1;
+const ABSENT_SLOT: u32 = u32::MAX;
+
+#[derive(Debug, Default)]
+struct SlotCacheWay {
+    epoch: u64,
+    hash: u64,
+    key: Option<FactKey>,
+    slot: u32,
+}
+
+#[derive(Debug, Default)]
+struct SlotCacheSet {
+    ways: [SlotCacheWay; 2],
+    next_replace: u8,
+}
+
+/// Per-worker 2-way set-associative front cache for `ReaderGraph::find_slot`.
+/// Borrowed from a thread-local pool once per task so lookups inside a task do
+/// zero TLS accesses and zero `RefCell` borrows.
+#[derive(Debug, Default)]
+pub(super) struct SlotCache {
+    sets: Vec<SlotCacheSet>,
+    epoch: u64,
+}
+
+impl SlotCache {
+    pub(super) fn take(epoch: u64) -> Self {
+        if epoch == 0 {
+            return Self::default();
+        }
+        let mut sets = SLOT_CACHE_POOL.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
+        if sets.is_empty() {
+            sets.resize_with(SLOT_CACHE_SETS, SlotCacheSet::default);
+        }
+        Self { sets, epoch }
+    }
+
+    pub(super) fn release(&mut self) {
+        if !self.sets.is_empty() {
+            let sets = std::mem::take(&mut self.sets);
+            SLOT_CACHE_POOL.with(|pool| {
+                *pool.borrow_mut() = sets;
+            });
+        }
+        self.epoch = 0;
+    }
+
+    #[inline]
+    fn set_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & SLOT_CACHE_MASK
+    }
+
+    #[inline]
+    pub(super) fn find_readonly(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<KeyIdx> {
+        if self.epoch == 0 {
+            return snapshot.find_slot(key);
+        }
+        let set = &self.sets[Self::set_index(key.hash)];
+        for way in &set.ways {
+            if way.epoch == self.epoch
+                && way.hash == key.hash
+                && way.key.as_ref() == Some(key.key())
+            {
+                return (way.slot != ABSENT_SLOT).then_some(way.slot);
+            }
+        }
+        snapshot.find_slot(key)
+    }
+
+    #[inline]
+    pub(super) fn find_or_insert(
+        &mut self,
+        snapshot: &ReaderGraph,
+        key: &HashedKey,
+    ) -> Option<KeyIdx> {
+        if self.epoch == 0 {
+            return snapshot.find_slot(key);
+        }
+        let set = &mut self.sets[Self::set_index(key.hash)];
+        if set.ways[0].epoch == self.epoch
+            && set.ways[0].hash == key.hash
+            && set.ways[0].key.as_ref() == Some(key.key())
+        {
+            set.next_replace = 1;
+            let slot = set.ways[0].slot;
+            return (slot != ABSENT_SLOT).then_some(slot);
+        }
+        if set.ways[1].epoch == self.epoch
+            && set.ways[1].hash == key.hash
+            && set.ways[1].key.as_ref() == Some(key.key())
+        {
+            set.next_replace = 0;
+            let slot = set.ways[1].slot;
+            return (slot != ABSENT_SLOT).then_some(slot);
+        }
+        let found = snapshot.find_slot(key);
+        let replace = if set.ways[0].epoch != self.epoch {
+            0
+        } else if set.ways[1].epoch != self.epoch {
+            1
+        } else {
+            (set.next_replace & 1) as usize
+        };
+        set.next_replace = (replace ^ 1) as u8;
+        let way = &mut set.ways[replace];
+        way.epoch = self.epoch;
+        way.hash = key.hash;
+        way.key = Some(key.key().clone());
+        way.slot = found.unwrap_or(ABSENT_SLOT);
+        found
+    }
+}
+
 thread_local! {
     static WORKER: RefCell<Option<WorkerContext>> = const { RefCell::new(None) };
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
+    static SLOT_CACHE_POOL: RefCell<Vec<SlotCacheSet>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_slot_cache() {
+    SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = Vec::new());
 }
 
 struct QueryView {
@@ -459,7 +588,7 @@ impl ComputeInputs {
             let mut base = key.base();
             while let Some(key) = base {
                 let key = HashedKey::new(key);
-                if let Some(slot) = worker.graph().find_slot(&key) {
+                if let Some(slot) = worker.find_slot(&key) {
                     flag_slots.push(slot);
                 } else {
                     absent_bases.insert(key.clone());
@@ -624,7 +753,7 @@ pub(crate) fn compute_recorded<T>(
     WORKER.with(|worker| {
         *worker.borrow_mut() = Some(WorkerContext {
             snapshot: Arc::clone(&snapshot.0),
-            keys: WorkerKeys::default(),
+            keys: WorkerKeys::for_snapshot(snapshot.0.started),
             queries: FxHashMap::default(),
             replayed: FxHashMap::default(),
             replay_counts: ReplayCounts::default(),
@@ -644,7 +773,7 @@ pub(crate) fn compute_recorded<T>(
         "worker computation wrote domain facts"
     );
     assert!(evaluation.stamp > snapshot.0.started);
-    let worker = WORKER
+    let mut worker = WORKER
         .with(|worker| worker.borrow_mut().take())
         .expect("compute_recorded installed the worker context");
     if crate::profile::profiling() {
@@ -652,6 +781,7 @@ pub(crate) fn compute_recorded<T>(
     }
     let mut inputs = ComputeInputs::capture(&worker, fingerprint);
     inputs.complete &= !worker.requires_canonical.load(Ordering::Relaxed);
+    worker.keys.release_slot_cache();
     let evaluation = WorkerEvaluation {
         evaluation,
         keys: worker.keys,
@@ -668,12 +798,12 @@ pub(crate) fn compute_recorded<T>(
 /// answer it took from the snapshot if it is a query output, the snapshot
 /// slot of a fact the task left as the snapshot holds it, or the key of one
 /// it wrote or the snapshot has no slot for.
-#[derive(Debug, Clone)]
-pub(crate) enum ReadState {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReadStateRef<'a> {
     Unseen,
     Query(Fingerprint),
     Snapshot(KeyIdx),
-    Fact(HashedKey),
+    Fact(&'a FactKey),
 }
 
 /// Records the evaluations of one superstep task against a snapshot of the
@@ -690,7 +820,12 @@ pub(crate) struct TaskRecorder {
 }
 
 impl TaskRecorder {
+    #[cfg(test)]
     pub(crate) fn start(snapshot: &RecordingSnapshot) -> Self {
+        Self::start_with_capacity(snapshot, 0)
+    }
+
+    pub(crate) fn start_with_capacity(snapshot: &RecordingSnapshot, capacity: usize) -> Self {
         let saved = SavedRecording::take();
         let requires_canonical = Arc::new(AtomicBool::new(false));
         let query_scope = QueryScope(QUERY_VIEW.with(|view| {
@@ -700,15 +835,24 @@ impl TaskRecorder {
             }))
         }));
         RECORDING_SCOPES.fetch_add(1, Ordering::Relaxed);
+        let task = if capacity > 0 {
+            TaskLogs {
+                evaluations: Vec::with_capacity(capacity),
+                read_pool: Vec::with_capacity(capacity * 4),
+                by_log: FxHashMap::with_capacity_and_hasher(capacity / 2, Default::default()),
+            }
+        } else {
+            TaskLogs::default()
+        };
         WORKER.with(|worker| {
             *worker.borrow_mut() = Some(WorkerContext {
                 snapshot: Arc::clone(&snapshot.0),
-                keys: WorkerKeys::default(),
+                keys: WorkerKeys::for_snapshot(snapshot.0.started),
                 queries: FxHashMap::default(),
                 replayed: FxHashMap::default(),
                 replay_counts: ReplayCounts::default(),
                 requires_canonical,
-                task: Some(TaskLogs::default()),
+                task: Some(task),
             })
         });
         Self {
@@ -734,10 +878,18 @@ impl TaskRecorder {
             let requires_canonical = worker.requires_canonical.load(Ordering::Relaxed);
             let task = worker.task.as_mut().expect("a task records into its logs");
             let at = task.evaluations.len();
-            task.by_log
-                .insert(Arc::as_ptr(&evaluation.log_handle) as usize, at);
-            task.evaluations
-                .push((evaluation.into_ended(), requires_canonical));
+            let read_start = u32::try_from(task.read_pool.len()).expect("fewer than 2^32 reads");
+            let read_len = u32::try_from(evaluation.read.len()).expect("fewer than 2^32 reads");
+            task.read_pool.extend_from_slice(&evaluation.read);
+            let keep_log = cfg!(test) || Arc::strong_count(&evaluation.log_handle) > 1;
+            if keep_log {
+                task.by_log
+                    .insert(Arc::as_ptr(&evaluation.log_handle) as usize, at);
+            }
+            task.evaluations.push((
+                evaluation.into_ended(read_start, read_len, keep_log),
+                requires_canonical,
+            ));
             at
         })
         .expect("the task recorder is installed")
@@ -765,49 +917,49 @@ impl TaskRecorder {
     /// in order: a read of a key another member of its group wrote after it
     /// ended at stamp `ended`, unless `reset_before` accepts the key, is
     /// unseen.
-    pub(crate) fn read_states(
+    pub(crate) fn fingerprint_reads(
         &self,
         at: usize,
         ended: Option<u64>,
         reset_before: impl Fn(&HashedKey) -> bool,
-    ) -> Vec<ReadState> {
+        mut fingerprint: impl FnMut(ReadStateRef<'_>) -> Fingerprint,
+    ) -> Vec<Fingerprint> {
         with_keys(|worker| {
             let task = worker.task.as_ref().expect("a task records into its logs");
             let snapshot = &worker.snapshot;
-            task.evaluations[at]
-                .0
-                .read
-                .iter()
-                .map(|local| {
-                    let key = worker.keys.key(*local, &snapshot.graph);
-                    if ended.is_some_and(|ended| worker.keys.written_after(*local, ended))
-                        && !reset_before(&worker.keys.hashed_key(*local, &snapshot.graph))
-                    {
-                        return ReadState::Unseen;
-                    }
-                    if key.is_query_output() {
-                        return ReadState::Query(
-                            worker
-                                .queries
-                                .get(local)
-                                .map(|witness| witness.seen)
-                                .or_else(|| {
-                                    snapshot
-                                        .queries
-                                        .get(&worker.keys.hashed_key(*local, &snapshot.graph))
-                                        .copied()
-                                })
-                                .unwrap_or(derivation::UNSEEN),
-                        );
-                    }
+            let reads = task.evaluations[at].0.read_slots(&task.read_pool);
+            let mut out = Vec::with_capacity(reads.len());
+            for local in reads {
+                let key = worker.keys.key(*local, &snapshot.graph);
+                let state = if ended.is_some_and(|ended| worker.keys.written_after(*local, ended))
+                    && !reset_before(&worker.keys.hashed_key(*local, &snapshot.graph))
+                {
+                    ReadStateRef::Unseen
+                } else if key.is_query_output() {
+                    ReadStateRef::Query(
+                        worker
+                            .queries
+                            .get(local)
+                            .map(|witness| witness.seen)
+                            .or_else(|| {
+                                snapshot
+                                    .queries
+                                    .get(&worker.keys.hashed_key(*local, &snapshot.graph))
+                                    .copied()
+                            })
+                            .unwrap_or(derivation::UNSEEN),
+                    )
+                } else {
                     match worker.keys.snapshot_slot(*local) {
                         Some(slot) if !worker.keys.written_here_local(*local) => {
-                            ReadState::Snapshot(slot)
+                            ReadStateRef::Snapshot(slot)
                         }
-                        _ => ReadState::Fact(worker.keys.hashed_key(*local, &snapshot.graph)),
+                        _ => ReadStateRef::Fact(key),
                     }
-                })
-                .collect()
+                };
+                out.push(fingerprint(state));
+            }
+            out
         })
         .expect("the task recorder is installed")
     }
@@ -820,19 +972,23 @@ impl TaskRecorder {
 
     /// Stops recording and hands back what the task recorded.
     pub(crate) fn finish(mut self) -> TaskRecording {
-        let worker = WORKER
+        let mut worker = WORKER
             .with(|worker| worker.borrow_mut().take())
             .expect("the task recorder is installed");
         if crate::profile::profiling() {
             worker.replay_counts.publish();
         }
         let task = worker.task.expect("a task records into its logs");
+        #[cfg(test)]
         let written = worker.keys.written_keys(&worker.snapshot.graph).collect();
+        worker.keys.release_slot_cache();
         self.query_scope.take();
         self.saved.take();
         TaskRecording {
             keys: worker.keys,
             evaluations: task.evaluations,
+            read_pool: task.read_pool,
+            #[cfg(test)]
             written,
             stamp: self.stamp,
         }
@@ -842,7 +998,11 @@ impl TaskRecorder {
 impl Drop for TaskRecorder {
     fn drop(&mut self) {
         if self.saved.is_some() {
-            WORKER.with(|worker| worker.borrow_mut().take());
+            WORKER.with(|worker| {
+                if let Some(mut worker) = worker.borrow_mut().take() {
+                    worker.keys.release_slot_cache();
+                }
+            });
         }
     }
 }
@@ -852,12 +1012,15 @@ impl Drop for TaskRecorder {
 pub(crate) struct TaskRecording {
     keys: WorkerKeys,
     evaluations: Vec<(EndedEvaluation, bool)>,
+    read_pool: Vec<KeyIdx>,
+    #[cfg(test)]
     written: Vec<HashedKey>,
     stamp: u64,
 }
 
 impl TaskRecording {
     /// Takes every key the task wrote, each once.
+    #[cfg(test)]
     pub(crate) fn take_written(&mut self) -> Vec<HashedKey> {
         std::mem::take(&mut self.written)
     }
@@ -881,6 +1044,7 @@ impl TaskRecording {
 
     /// [`Self::canonicalise`] once [`Self::intern`] put the new keys at
     /// `new_slots`.
+    #[cfg(test)]
     pub(crate) fn canonicalise_interned(
         self,
         new_slots: &[KeyIdx],
@@ -891,17 +1055,55 @@ impl TaskRecording {
             return None;
         }
         let slots = self.keys.slots(new_slots);
+        let read_pool = self.read_pool;
         Some(
             self.evaluations
                 .into_par_iter()
                 .map(|(ended, requires_canonical)| {
-                    let mut evaluation = ended.into_evaluation();
+                    let mut evaluation = ended.into_evaluation(&read_pool);
                     super::remap(&mut evaluation, &slots);
                     evaluation.log_handle.freeze(&evaluation.log);
                     (evaluation, requires_canonical)
                 })
                 .collect(),
         )
+    }
+
+    pub(crate) fn canonicalise_ended(
+        mut self,
+        new_slots: &[KeyIdx],
+        table: &KeyTable,
+    ) -> Option<(
+        Vec<Option<(EndedEvaluation, bool)>>,
+        Vec<KeyIdx>,
+        Vec<KeyIdx>,
+    )> {
+        use rayon::prelude::*;
+        if !self.keys.known_live(table) {
+            return None;
+        }
+        let slots = self.keys.slots(new_slots);
+        let written_slots = self.keys.written_slots(&slots, table);
+        for slot in &mut self.read_pool {
+            *slot = slots[*slot as usize];
+        }
+        let evaluations = if self.evaluations.len() >= 128 {
+            self.evaluations
+                .into_par_iter()
+                .map(|(mut ended, requires_canonical)| {
+                    super::remap_ended(&mut ended, &slots);
+                    Some((ended, requires_canonical))
+                })
+                .collect()
+        } else {
+            let mut out = Vec::with_capacity(self.evaluations.len());
+            for (mut ended, requires_canonical) in self.evaluations {
+                super::remap_ended(&mut ended, &slots);
+                out.push(Some((ended, requires_canonical)));
+            }
+            out
+        };
+        Some((evaluations, self.read_pool, written_slots))
     }
 }
 
