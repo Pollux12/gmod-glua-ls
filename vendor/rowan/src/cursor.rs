@@ -1048,9 +1048,6 @@ impl SyntaxNode {
         }
     }
 
-    /// The kind and range of the child [`Self::child_or_token_at_range`]
-    /// returns, and whether it is a node, without materialising it. GLuaLS
-    /// vendor change.
     pub fn child_node_at_range_cached(
         &self,
         range: TextRange,
@@ -1064,10 +1061,15 @@ impl SyntaxNode {
         let kind = green.kind();
         let child_offset = self.offset() + rel_offset;
         let child_range = TextRange::at(child_offset, green.text_len());
-        if let Some(cached) = lookup(kind, child_range) {
-            return Some((kind, child_range, cached, false));
+        let index = index as u32;
+        if !self.is_mutable() {
+            if let Some(cached) = lookup(kind, child_range).filter(|cached| {
+                cached.data().parent.get() == Some(self.ptr) && cached.data().index() == index
+            }) {
+                return Some((kind, child_range, cached, false));
+            }
         }
-        let child = SyntaxNode::new_child(green, self.clone(), index as u32, child_offset);
+        let child = SyntaxNode::new_child(green, self.clone(), index, child_offset);
         Some((kind, child_range, child, true))
     }
 
@@ -1832,6 +1834,39 @@ mod pool_tests {
         }
         builder.finish_node();
         builder.finish()
+    }
+
+    #[test]
+    fn cached_child_must_belong_to_the_selected_parent_and_slot() {
+        let green = sample_green(2);
+        let root = SyntaxNode::new_root(green.clone());
+        let other_root = SyntaxNode::new_root(green);
+        let child = root.first_child().unwrap();
+        let range = child.text_range();
+
+        for wrong in [other_root.first_child().unwrap(), root.last_child().unwrap()] {
+            let (_, _, result, created) =
+                root.child_node_at_range_cached(range, |_, _| Some(wrong)).unwrap();
+            assert!(created);
+            assert_eq!(result.data().parent.get(), Some(root.ptr));
+            assert_eq!(result.text_range(), range);
+        }
+
+        let child_ptr = child.ptr;
+        let (_, _, result, created) =
+            root.child_node_at_range_cached(range, |_, _| Some(child)).unwrap();
+        assert!(!created);
+        assert_eq!(result.ptr, child_ptr);
+    }
+
+    #[test]
+    fn cached_lookup_on_mutable_tree_does_not_call_the_callback() {
+        let root = SyntaxNode::new_root_mut(sample_green(2));
+        let range = root.first_child().unwrap().text_range();
+        let (_, _, result, created) =
+            root.child_node_at_range_cached(range, |_, _| panic!("mutable lookup ran")).unwrap();
+        assert!(created);
+        assert_eq!(result.text_range(), range);
     }
 
     #[test]

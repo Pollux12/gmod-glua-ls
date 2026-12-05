@@ -275,13 +275,11 @@ impl<L: Language> SyntaxNode<L> {
         NodeOrToken::from(self.raw.covering_element(range))
     }
 
-    /// Finds a [`SyntaxElement`] which intersects with a given `range`. If
-    /// there are several intersecting elements, any one can be returned.
+    /// Returns the selected child node, its kind and range, and whether it
+    /// was materialised without a cache hit.
     ///
-    /// The method uses binary search internally, so it's complexity is
-    /// `O(log(N))` where `N = self.children_with_tokens().count()`.
-    /// The kind and range of the child [`Self::child_or_token_at_range`]
-    /// returns, and whether it is a node, without materialising it.
+    /// On immutable trees, `lookup` can supply the selected child of this
+    /// parent. Mutable trees skip the callback.
     pub fn child_node_at_range_cached(
         &self,
         range: TextRange,
