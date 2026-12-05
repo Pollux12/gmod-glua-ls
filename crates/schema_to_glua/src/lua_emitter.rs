@@ -13,13 +13,11 @@ impl EmmyLuaEmitter {
         }
     }
 
-    /// Write a raw line.
     pub fn write_line(&mut self, line: &str) {
         self.output.push_str(line);
         self.output.push('\n');
     }
 
-    /// Write an empty line.
     pub fn blank_line(&mut self) {
         self.output.push('\n');
     }
@@ -56,14 +54,12 @@ impl EmmyLuaEmitter {
     /// Write `---@field name type` with description on a separate line above.
     /// If the field name contains special characters (like `$`), wraps it in `["name"]`.
     pub fn write_field(&mut self, name: &str, ty: &str, description: Option<&str>) {
-        // Emit description above the field
         if let Some(desc) = description {
             for line in desc.lines() {
                 let _ = writeln!(self.output, "--- {}", line);
             }
         }
 
-        // Use ["name"] form for field names with special characters
         let formatted_name = if needs_bracket_notation(name) {
             format!("[\"{}\"]", name)
         } else {
@@ -123,11 +119,9 @@ fn needs_bracket_notation(name: &str) -> bool {
     if name.is_empty() {
         return true;
     }
-    // Must start with letter or underscore
     let first = name.chars().next().unwrap();
     if !first.is_ascii_alphabetic() && first != '_' {
         return true;
     }
-    // Remaining must be alphanumeric or underscore
     !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }

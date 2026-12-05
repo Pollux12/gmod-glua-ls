@@ -271,7 +271,7 @@ fn instantiate_unpack_call(db: &DbIndex, operands: &[LuaType]) -> LuaType {
         }
         LuaType::Unknown | LuaType::Any => LuaType::Unknown,
         _ => {
-            // may cost many
+            // This fallback walks the member map; it can be expensive.
             let mut multi_types = vec![];
             let members = match get_member_map(db, need_unpack_type) {
                 Some(members) => members,

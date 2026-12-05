@@ -29,7 +29,6 @@ fn check_require_call_expr(
     let args_list = call_expr.get_args_list()?;
     let arg_expr = args_list.get_args().next()?;
 
-    // Get the module path
     let ty = semantic_model
         .infer_expr(arg_expr.clone())
         .unwrap_or(LuaType::Any);
@@ -38,13 +37,11 @@ fn check_require_call_expr(
         _ => return Some(()),
     };
 
-    // Look up the module info
     let module_info = semantic_model
         .get_db()
         .get_module_index()
         .find_module_for_file(&module_path, semantic_model.get_file_id())?;
 
-    // Check visibility
     if !check_export_visibility(semantic_model, module_info).unwrap_or(false) {
         context.add_diagnostic(
             DiagnosticCode::RequireModuleNotVisible,

@@ -77,7 +77,6 @@ fn build_function_call_hover(
     )
     .ok()?;
 
-    // Determine which semantic_decl matches according to the inferred type
     let mut match_semantic_decl = &semantic_decls.last()?.0;
     for (semantic_decl, typ) in semantic_decls.iter() {
         if let LuaType::DocFunction(f) = typ {
@@ -217,7 +216,6 @@ fn build_function_define_hover(
     // Deduplicate; this is required.
     // Keep the last occurrence for each signature so the active symbol remains the primary entry.
     dedup_function_infos(&mut function_infos, caller_realm);
-    // Cases where overloads need to be shown
     match function_infos.len() {
         0 => {
             return None;
@@ -832,7 +830,6 @@ fn build_function_returns(
     return_docs: Vec<LuaDocReturnInfo>,
 ) -> String {
     let mut result = String::new();
-    // If not completion and a name exists, display on multiple lines
     let has_multiline = !builder.is_completion
         && return_docs
             .iter()
@@ -845,7 +842,6 @@ fn build_function_returns(
         let type_text = build_function_return_type(builder, return_info, i);
 
         if has_multiline {
-            // Use multi-line mode when return value names exist
             let prefix = if i == 0 {
                 result.push('\n');
                 "-> ".to_string()
@@ -865,7 +861,6 @@ fn build_function_returns(
                 type_text,
             ));
         } else {
-            // Use single-line mode when no return value names exist
             if i == 0 {
                 result.push_str(&format!(" -> {}", type_text));
             } else {
@@ -886,7 +881,6 @@ fn build_function_return_type(
     // `type_expansion` may be set in this process
     let type_text = hover_humanize_type(builder, &ret_info.type_ref, Some(RenderLevel::Simple));
     if builder.get_type_expansion_count() > type_expansion_count {
-        // Reset `type_expansion`
         if let Some(pop_type_expansion) =
             builder.pop_type_expansion(type_expansion_count, builder.get_type_expansion_count())
         {

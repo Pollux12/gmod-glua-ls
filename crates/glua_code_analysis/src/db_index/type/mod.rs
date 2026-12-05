@@ -1772,7 +1772,6 @@ impl LuaTypeIndex {
         self.file_using_namespace.get(file_id)
     }
 
-    /// return previous FileId if exist
     fn record_contribution(&mut self, contribution: TypeContribution) {
         let Some(id) = derivation::current() else {
             return;
@@ -2598,8 +2597,7 @@ impl LuaTypeIndex {
             })
     }
 
-    /// Get all direct subclasses of a given type
-    /// Returns a vector of type declarations that directly inherit from the given type
+    /// The direct subclasses of `decl_id`, in deterministic order.
     pub fn get_sub_types(&self, decl_id: &LuaTypeDeclId) -> Vec<&LuaTypeDecl> {
         let mut sub_types = self.direct_sub_types(decl_id).collect::<Vec<_>>();
 
@@ -2608,8 +2606,7 @@ impl LuaTypeIndex {
         sub_types
     }
 
-    /// Get all subclasses (direct and indirect) of a given type recursively
-    /// Returns a vector of type declarations in the inheritance hierarchy
+    /// All subclasses of `decl_id`, direct and indirect.
     pub fn get_all_sub_types(&self, decl_id: &LuaTypeDeclId) -> Vec<&LuaTypeDecl> {
         let mut all_sub_types = Vec::new();
         let mut visited = HashSet::default();
@@ -2620,7 +2617,6 @@ impl LuaTypeIndex {
                 continue;
             }
 
-            // Find direct subclasses of current_id
             let direct_subs = self.get_sub_types(&current_id);
             for sub_decl in direct_subs {
                 let sub_id = sub_decl.get_id();
@@ -4796,7 +4792,6 @@ fn get_real_type_with_depth<'a>(
     }
 }
 
-// Whether the first parameter should not be treated as self
 pub fn first_param_may_not_self(typ: &LuaType) -> bool {
     if typ.is_table()
         || matches!(

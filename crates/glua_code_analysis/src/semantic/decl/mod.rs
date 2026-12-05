@@ -105,7 +105,6 @@ fn find_enum_origin(
     }
 }
 
-/// Parses a require call expression and gets the module info
 pub fn parse_require_module_info<'a>(
     semantic_model: &'a SemanticModel,
     decl: &LuaDecl,

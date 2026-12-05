@@ -20,13 +20,10 @@ pub(super) async fn main_loop(
     params: InitializeParams,
     cmd_args: CmdArgs,
 ) -> Result<(), Box<dyn Error + Sync + Send>> {
-    // Setup initialization completion signal. Carries the init task outcome.
     let (init_tx, init_rx) = oneshot::channel::<InitResult>();
 
-    // Create and configure server instance
     let server = LspServer::new(connection, &params, init_rx);
 
-    // Start initialization process
     let server_context_snapshot = server.server_context.snapshot();
     tokio::spawn(async move {
         let result = initialized_handler(server_context_snapshot, params, cmd_args).await;
@@ -36,6 +33,5 @@ pub(super) async fn main_loop(
         let _ = init_tx.send(result);
     });
 
-    // Run the server
     server.run().await
 }

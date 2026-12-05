@@ -1493,9 +1493,6 @@ fn named_class_type_id(
     type_decl.is_class().then(|| type_decl.get_id())
 }
 
-/// The function a local that `name_expr` reads was declared with and still holds;
-/// `Some(None)` for a local holding something else or reassigned, and `None` for a
-/// global name.
 /// The accessor generator a call of `func_name` through `prefix_expr`
 /// reaches: a name a local binds reaches only the generator that local holds,
 /// any other the first registered under the name.
@@ -1518,6 +1515,9 @@ pub(in crate::compilation::analyzer) fn accessor_generator<'a>(
         })
 }
 
+/// The function a local that `name_expr` reads was declared with and still holds;
+/// `Some(None)` for a local holding something else or reassigned, and `None` for a
+/// global name.
 fn local_callee_signature(
     db: &DbIndex,
     file_id: FileId,

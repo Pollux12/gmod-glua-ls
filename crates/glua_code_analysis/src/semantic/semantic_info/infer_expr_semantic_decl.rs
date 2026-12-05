@@ -152,7 +152,6 @@ fn infer_name_expr_semantic_decl(
                 ) else {
                     return Ok(None);
                 };
-                // second infer
                 let Some(value_expr) = LuaExpr::cast(node) else {
                     return Ok(None);
                 };

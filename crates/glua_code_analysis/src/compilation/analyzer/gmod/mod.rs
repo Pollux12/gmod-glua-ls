@@ -3752,7 +3752,6 @@ pub(crate) fn ensure_scoped_class_type_decl_for_file(
     file_id: FileId,
     range: rowan::TextRange,
 ) -> Option<LuaTypeDeclId> {
-    // Use cached info if available, otherwise detect from path
     let (class_name, global_name, super_types) =
         if let Some(info) = db.get_gmod_infer_index().get_scoped_class_info(&file_id) {
             (
@@ -3796,9 +3795,7 @@ fn resolve_getmember_network_var_delegations(
     scripted_scope_files: &HashSet<FileId>,
     context: &AnalyzeContext,
 ) {
-    // Collect files to process: only scripted scope files whose source
-    // contains "scripted_ents.GetMember".  Collect into owned structures
-    // so we can drop the immutable VFS borrow before mutable db access.
+    // Collect into owned structures so the immutable VFS borrow is dropped before mutable db access.
     let candidate_files: Vec<(FileId, LuaChunk, LuaTypeDeclId)> = {
         let vfs = db.get_vfs();
         context
@@ -3881,8 +3878,7 @@ fn find_and_resolve_getmember_delegations(
     chunk: &LuaChunk,
     class_file_map: &HashMap<String, Vec<FileId>>,
 ) {
-    // Collect local variable names assigned from scripted_ents.GetMember calls.
-    // Map: local_name -> (target_class_name, target_method_name)
+    // local_name -> (target_class_name, target_method_name)
     let mut getmember_locals: HashMap<String, (String, String)> = HashMap::default();
 
     for node in chunk.syntax().descendants() {
@@ -3931,7 +3927,6 @@ fn find_and_resolve_getmember_delegations(
                 continue;
             }
 
-            // Verify the first argument is "self"
             let Some(args_list) = call_expr.get_args_list() else {
                 continue;
             };
@@ -3943,12 +3938,8 @@ fn find_and_resolve_getmember_delegations(
                 continue;
             };
 
-            // Also check as a statement: f(self) as a statement
-            // Actually the descendant walk will hit both LuaCallExpr and
-            // LuaCallExprStat, and the LuaCallExpr inside a LuaCallExprStat
-            // will match either way.
+            // No separate statement check is needed: the LuaCallExpr inside a LuaCallExprStat is hit by the descendant walk too.
 
-            // Look up the target class
             if let Some(target_file_ids) = class_file_map.get(target_class) {
                 copy_network_var_calls_from(
                     db,
@@ -4025,7 +4016,6 @@ fn extract_getmember_call(
         _ => return None,
     };
 
-    // Check the index key is "GetMember"
     let key_match = match index_expr.get_index_key() {
         Some(LuaIndexKey::Name(name_token)) => name_token.get_name_text() == "GetMember",
         Some(LuaIndexKey::String(string_token)) => string_token.get_value() == "GetMember",
@@ -4035,7 +4025,6 @@ fn extract_getmember_call(
         return None;
     }
 
-    // Check the prefix is "scripted_ents"
     let prefix_match = match index_expr.get_prefix_expr() {
         Some(LuaExpr::NameExpr(name_expr)) => {
             name_expr.get_name_text().as_deref() == Some("scripted_ents")
@@ -4046,7 +4035,6 @@ fn extract_getmember_call(
         return None;
     }
 
-    // Extract string literal arguments
     let args_list = call_expr.get_args_list()?;
     let args: Vec<LuaExpr> = args_list.get_args().collect();
     let class_name = extract_string_literal(args.first()?)?;
@@ -5285,7 +5273,6 @@ fn synthesize_network_var_wrappers(
     let class_decl_id =
         get_scripted_class_type_decl_id(&scope_match.global_name, &scope_match.class_name);
 
-    // Find calls to these wrappers and synthesize members
     for call_expr in root.descendants::<LuaCallExpr>() {
         let (method_name, is_local_call) = match call_expr.get_prefix_expr() {
             Some(LuaExpr::IndexExpr(index_expr)) => {
@@ -5328,7 +5315,6 @@ fn collect_network_var_wrappers(root: &LuaChunk, global_name: &str) -> Vec<Netwo
                 continue;
             };
 
-            // Check the prefix is the entity global name
             let Some(LuaExpr::NameExpr(prefix_name)) = index_expr.get_prefix_expr() else {
                 continue;
             };
@@ -5353,10 +5339,8 @@ fn collect_network_var_wrappers(root: &LuaChunk, global_name: &str) -> Vec<Netwo
                 continue;
             };
 
-            // Collect parameter names for mapping
             let param_names: Vec<String> = get_closure_param_names(&closure);
 
-            // Walk the closure body looking for NetworkVar/NetworkVarElement calls
             if let Some(wrapper) = find_networkvar_in_closure(&closure, &method_name, &param_names)
             {
                 wrappers.push(wrapper);
@@ -5437,8 +5421,6 @@ fn find_networkvar_in_closure(
             _ => continue,
         };
 
-        // Found a NetworkVar/NetworkVarElement call inside the wrapper.
-        // Collect the arguments and map them.
         let Some(args_list) = call_expr.get_args_list() else {
             continue;
         };
@@ -5470,7 +5452,6 @@ fn find_networkvar_in_closure(
             }
         }
 
-        // Must have either a fixed name or a parameter mapping for the name
         if fixed_name.is_none() && name_param_index.is_none() {
             continue;
         }
@@ -5538,7 +5519,6 @@ fn synthesize_from_wrapper_call(
     };
     let call_args: Vec<LuaExpr> = args_list.get_args().collect();
 
-    // Resolve the type name
     let type_name = if let Some(ref fixed) = wrapper.fixed_type {
         fixed.clone()
     } else if let Some(idx) = wrapper.type_param_index {
@@ -5556,7 +5536,6 @@ fn synthesize_from_wrapper_call(
         return;
     };
 
-    // Resolve the property name
     let (prop_name, prop_name_expr) = if let Some(ref fixed) = wrapper.fixed_name {
         (fixed.clone(), None)
     } else if let Some(idx) = wrapper.name_param_index {
@@ -5585,8 +5564,6 @@ fn synthesize_from_wrapper_call(
     };
     let owner = LuaMemberOwner::Type(class_decl_id.clone());
 
-    // Use the name expression's syntax id for the getter if available,
-    // otherwise use the call expression's syntax id.
     let getter_syntax_id = prop_name_expr
         .as_ref()
         .map(|e| e.get_syntax_id())
@@ -5610,7 +5587,6 @@ fn synthesize_from_wrapper_call(
         TypeCacheWriteMode::InsertOnly,
     );
 
-    // Setter
     let setter_syntax_id = call_expr.get_syntax_id();
     let setter_name = format!("Set{prop_name}");
     let setter_func = LuaFunctionType::new(
@@ -5920,7 +5896,6 @@ fn synthesize_accessor_func(
     let setter_input_type = resolve_accessor_setter_input_type(force_type);
     let owner = LuaMemberOwner::Type(class_decl_id.clone());
 
-    // Synthesize the backing field if var_key is present
     if let Some(ref var_key_name) = var_key {
         if let Some(field_syntax_id) = call.args.get(1).map(|a| a.syntax_id) {
             let member_id = LuaMemberId::new(field_syntax_id, file_id);
@@ -6062,7 +6037,6 @@ fn synthesize_network_var(
     }
     let owner = LuaMemberOwner::Type(class_decl_id.clone());
 
-    // Synthesize getter: GetPropName(self: Class): valueType
     if let Some(getter_syntax_id) = call.args.get(prop_name_arg_idx).map(|a| a.syntax_id) {
         let getter_name = format!("Get{prop_name}");
         let getter_func =
@@ -6083,7 +6057,6 @@ fn synthesize_network_var(
         );
     }
 
-    // Synthesize setter: SetPropName(self: Class, value: valueType)
     let setter_syntax_id = call.syntax_id;
     let setter_name = format!("Set{prop_name}");
     let setter_func = LuaFunctionType::new(
@@ -6254,7 +6227,6 @@ fn synthesize_network_var_element(
     let value_type = LuaType::Number;
     let owner = LuaMemberOwner::Type(class_decl_id.clone());
 
-    // Synthesize getter: GetPropName(self: Class): number
     if let Some(getter_syntax_id) = call.args.get(prop_name_arg_idx).map(|a| a.syntax_id) {
         let getter_name = format!("Get{prop_name}");
         let getter_func =
@@ -6275,7 +6247,6 @@ fn synthesize_network_var_element(
         );
     }
 
-    // Synthesize setter: SetPropName(self: Class, value: number)
     let setter_syntax_id = call.syntax_id;
     let setter_name = format!("Set{prop_name}");
     let setter_func = LuaFunctionType::new(
@@ -6700,7 +6671,6 @@ fn register_global_panel(
     let class_decl_id = LuaTypeDeclId::global(panel_name);
     let call_range = call.syntax_id.get_range();
 
-    // Create a global declaration for the panel name
     let global_decl = LuaDecl::new(
         panel_name,
         file_id,
@@ -6715,12 +6685,10 @@ fn register_global_panel(
 
     db.get_decl_index_mut().add_derived_decl(global_decl);
 
-    // Register the global in the global index
     let file_order_key = db.get_vfs().file_order_key(&decl_id.file_id);
     db.get_global_index_mut()
         .add_global_decl(panel_name, decl_id, file_order_key);
 
-    // Bind the panel class type to the global declaration
     write_type_cache(
         db,
         decl_id.into(),
@@ -6801,8 +6769,6 @@ fn find_registered_table_expr_at_write_position(
     let tree = db.get_vfs().get_syntax_tree(&file_id)?;
     let chunk = tree.get_chunk_node();
 
-    // Find the name node at the write position, then walk up to its enclosing
-    // statement and select the RHS expression at the matching variable index.
     let name_token = chunk
         .syntax()
         .token_at_offset(write_position)
@@ -6911,7 +6877,6 @@ fn synthesize_panel_class_with_id(
         );
     }
 
-    // Set super type from base panel
     if let Some(base_name) = base_panel.filter(|_| bind) {
         let super_type = LuaType::Ref(LuaTypeDeclId::global(base_name));
         db.get_type_index_mut().add_super_type(
@@ -6952,7 +6917,6 @@ fn synthesize_panel_class_with_id(
         let class_type = LuaType::Def(class_decl_id.clone());
         let latest_write_position = Some(region_start);
 
-        // Resolve the concrete `{}` table literal backing this registration.
         let registered_table = cached_registered_table_expr(cache, db, file_id, region_start);
 
         if let Some(table_expr) = registered_table.as_ref().filter(|_| bind) {
@@ -10653,14 +10617,12 @@ fn collect_if_realm_ranges(if_stat: &LuaIfStat, ranges: &mut Vec<GmodRealmRange>
             });
         }
 
-        // Identify the complementary realm for else block
         let complement = match realm {
             GmodRealm::Client => Some(GmodRealm::Server),
             GmodRealm::Server => Some(GmodRealm::Client),
             _ => None,
         };
 
-        // Handle elseif/else clauses
         let mut has_elseif = false;
         for clause in if_stat.get_all_clause() {
             match &clause {
@@ -10764,13 +10726,11 @@ fn get_original_realm_from_complement(complement: GmodRealm) -> Option<GmodRealm
 fn is_early_return_block(block: &LuaBlock) -> bool {
     let mut stats = block.get_stats().peekable();
 
-    // Check if there's exactly one statement
     let first_stat = stats.next();
     if first_stat.is_none() || stats.peek().is_some() {
         return false;
     }
 
-    // Check if that statement is a return statement
     matches!(first_stat, Some(LuaStat::ReturnStat(_)))
 }
 
@@ -10790,7 +10750,6 @@ fn find_parent_block(node: &LuaSyntaxNode) -> Option<LuaBlock> {
 /// Handles: `CLIENT`, `SERVER`, `not CLIENT`, `not SERVER`, `(CLIENT)`, `(SERVER)`
 pub(crate) fn realm_from_condition(expr: &LuaExpr) -> Option<GmodRealm> {
     match expr {
-        // Handle parentheses: extract inner expression and recurse
         LuaExpr::ParenExpr(paren_expr) => paren_expr
             .get_expr()
             .as_ref()
@@ -14134,7 +14093,6 @@ fn infer_realm_from_filename(db: &DbIndex, file_id: FileId) -> Option<GmodRealm>
         .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
         .collect::<Vec<_>>();
 
-    // Try to find /lua/ anchor first
     let search_str = if let Some(idx) = path_str.rfind("/lua/") {
         path_str[idx..].to_string()
     } else {

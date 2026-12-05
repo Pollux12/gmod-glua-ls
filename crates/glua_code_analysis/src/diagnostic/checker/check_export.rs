@@ -143,7 +143,6 @@ fn check_export_index_expr(
     if !decl.is_local() {
         return Some(());
     }
-    // and the declaration is marked `export`
     let property = semantic_model
         .get_db()
         .get_property_index()
@@ -423,7 +422,6 @@ fn check_require_table_const_with_export<'a>(
         .get_local_reference(&semantic_model.get_file_id())
         .and_then(|file_ref| file_ref.get_decl_id(&name_expr.get_range()))?;
 
-    // Get the declaration
     let decl = semantic_model
         .get_db()
         .get_decl_index()

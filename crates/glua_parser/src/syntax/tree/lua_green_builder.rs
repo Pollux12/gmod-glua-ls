@@ -17,7 +17,6 @@ enum LuaGreenElement {
         range: SourceRange,
     },
 }
-/// A builder for a green tree.
 #[derive(Default, Debug)]
 pub struct LuaGreenNodeBuilder<'cache> {
     parents: Vec<(LuaSyntaxKind, usize)>,

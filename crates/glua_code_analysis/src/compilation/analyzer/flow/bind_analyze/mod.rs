@@ -72,7 +72,6 @@ fn bind_node(binder: &mut FlowBinder, node: LuaAst, current: FlowId) -> FlowId {
     }
     match node {
         LuaAst::LuaBlock(block) => bind_block(binder, block, current),
-        // stat
         LuaAst::LuaAssignStat(assign_stat) => bind_assign_stat(binder, assign_stat, current),
         LuaAst::LuaLocalStat(local_stat) => bind_local_stat(binder, local_stat, current),
         LuaAst::LuaCallExprStat(call_expr_stat) => {
@@ -94,10 +93,7 @@ fn bind_node(binder: &mut FlowBinder, node: LuaAst, current: FlowId) -> FlowId {
         LuaAst::LuaLocalFuncStat(local_func_stat) => {
             bind_local_func_stat(binder, local_func_stat, current)
         }
-        // LuaAst::LuaElseIfClauseStat(else_if_clause_stat) => todo!(),
-        // LuaAst::LuaElseClauseStat(else_clause_stat) => todo!(),
 
-        // exprs
         LuaAst::LuaNameExpr(_)
         | LuaAst::LuaIndexExpr(_)
         | LuaAst::LuaTableExpr(_)
@@ -133,8 +129,7 @@ fn finish_flow_label(binder: &mut FlowBinder, label: FlowId, default: FlowId) ->
             return default;
         }
     } else {
-        // This should not happen, but if it does, we can safely ignore it.
-        // It means that the label was never used.
+        // The label was never used, so the unreachable node is a safe result.
         return binder.unreachable;
     }
     label

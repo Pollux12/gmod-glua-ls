@@ -86,7 +86,6 @@ fn check_doc(
         .map(|return_doc| return_doc.get_types().count())
         .sum();
 
-    // Skip the check if the doc has no parameter or return annotations and the function is not global
     if doc_param_names.is_empty() && doc_return_len == 0 && !is_global {
         return Some(());
     }

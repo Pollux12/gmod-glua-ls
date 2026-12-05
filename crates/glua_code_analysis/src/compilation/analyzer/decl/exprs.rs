@@ -27,13 +27,11 @@ pub fn analyze_name_expr(analyzer: &mut DeclAnalyzer, expr: LuaNameExpr) -> Opti
         (Some(decl_id), decl.is_local())
     } else if let Some(decl) = analyzer.find_decl(name, position) {
         if decl.is_local() {
-            // reference local variable
             (Some(decl.get_id()), true)
         } else {
             if decl.get_position() == position {
                 return Some(());
             }
-            // reference in filed global variable
             (Some(decl.get_id()), false)
         }
     } else {

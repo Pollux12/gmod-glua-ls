@@ -98,7 +98,6 @@ mod tests {
 
     #[test]
     fn test_file_id_deserialization_error() {
-        // Provide an invalid JSON value for FileId to trigger an error.
         let json_invalid = "[42]";
         let result: Result<FileId, _> = serde_json::from_str(json_invalid);
         assert!(result.is_err());

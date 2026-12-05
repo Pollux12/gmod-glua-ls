@@ -822,7 +822,6 @@ fn apply_index_expr_member_owner_with_guarded(
     Some(())
 }
 
-// assign stat is toooooooooo complex
 /// Records where a call or index initializer's value came from, when the
 /// declaration holds exactly that value.
 fn publish_initializer_fact(analyzer: &mut LuaAnalyzer, decl_id: LuaDeclId, expr: &LuaExpr) {
@@ -2516,7 +2515,6 @@ fn bind_table_field_value_type(
     Some(())
 }
 
-/// Extract a string literal value from an expression, if it is a literal string.
 fn extract_string_literal_from_expr(expr: &LuaExpr) -> Option<String> {
     match expr {
         LuaExpr::LiteralExpr(literal_expr) => match literal_expr.get_literal()? {
@@ -2559,10 +2557,6 @@ fn special_assign_pattern(
             }
 
             // Register inferred string default for `x = x or "literal"`.
-            // This is a SIBLING branch to the table-guard path: only fires
-            // when the RHS is NOT a TableExpr and IS a string literal,
-            // and the type_owner is a plain Decl. Completely disjoint from
-            // the table-guard path.
             if !guarded_table_expr {
                 if let LuaTypeOwner::Decl(decl_id) = &type_owner {
                     if let Some(string_value) = extract_string_literal_from_expr(&right) {
@@ -2695,7 +2689,6 @@ pub(super) fn is_local_mutable(analyzer: &LuaAnalyzer, decl_id: LuaDeclId) -> bo
         .unwrap_or(false)
 }
 
-// Get the declaration id of the deferred definition
 fn get_delayed_definition_decl_id(
     analyzer: &LuaAnalyzer,
     name_expr: &LuaNameExpr,

@@ -134,7 +134,6 @@ fn check_decl_duplicate_field(
         if context.is_cancelled() {
             return Some(());
         }
-        // Filter out signatures defined by meta
         if member.get_feature() == LuaMemberFeature::MetaMethodDecl {
             continue;
         }
@@ -178,7 +177,6 @@ fn check_decl_duplicate_field(
             });
         }
 
-        // 1. Check signature
         let signatures = member_infos.iter().filter(|info| {
             matches!(info.typ, LuaType::Signature(_)) && !info.member.is_assignment_define()
         });
@@ -199,19 +197,15 @@ fn check_decl_duplicate_field(
             }
         }
 
-        // 2. Check ---@field members
         let field_decls = member_infos
             .iter()
             .filter(|info| info.feature.is_field_decl() && is_doc_field_tag(info.member))
             .collect::<Vec<_>>();
-        // If there is more than one field_decl, check further
         if field_decls.len() > 1 {
-            // Check whether all field_decls are DocFunction
             let all_doc_functions = field_decls
                 .iter()
                 .all(|info| matches!(info.typ, LuaType::DocFunction(_)));
 
-            // If not all are DocFunction, report an error
             if !all_doc_functions {
                 for field_decl in &field_decls {
                     if context.is_cancelled() {
@@ -261,7 +255,6 @@ fn check_one_member(
     let key = member.get_key();
     let member_id = member.get_id();
     let typ = semantic_model.get_type(member.get_id().into());
-    // No check needed if it is not a signature
     if !matches!(typ, LuaType::Signature(_)) {
         return None;
     }
@@ -276,11 +269,9 @@ fn check_one_member(
         if context.is_cancelled() {
             return Some(());
         }
-        // Do not check across different files
         if in_filed.file_id != context.file_id {
             continue;
         }
-        // No need to check itself
         if in_filed.value == member_id.get_syntax_id() {
             continue;
         }
@@ -294,7 +285,6 @@ fn check_one_member(
             continue;
         }
 
-        // No check needed if it is not an assignment
         if check_function_member_is_set(semantic_model, &node, is_require).is_none() {
             continue;
         }
@@ -323,14 +313,12 @@ fn check_function_member_is_set(
             if let LuaType::Def(_) = prefix_type {
                 return None;
             }
-            // Look upwards for the stat node
             let stat = expr.ancestors::<LuaStat>().next()?;
             match stat {
                 LuaStat::FuncStat(_) => {
                     return Some(());
                 }
                 LuaStat::AssignStat(assign_stat) => {
-                    // Determine whether it is on the left side
                     let (vars, exprs) = assign_stat.get_var_and_expr_list();
                     for (i, var) in vars.iter().enumerate() {
                         if var
@@ -342,7 +330,6 @@ fn check_function_member_is_set(
                             if is_require {
                                 return Some(());
                             }
-                            // Determine whether the right-hand expression is a signature
                             if let Some(expr) = exprs.get(i) {
                                 let expr_type = semantic_model.infer_expr(expr.clone()).ok()?;
                                 if matches!(expr_type, LuaType::Signature(_)) {

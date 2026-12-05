@@ -43,7 +43,6 @@ impl TerminalDisplay {
         let text = document.get_text();
         let text_lines = text.lines().collect::<Vec<&str>>();
 
-        // Group statistics by severity level
         let mut error_count = 0;
         let mut warning_count = 0;
         let mut info_count = 0;
@@ -59,7 +58,6 @@ impl TerminalDisplay {
             }
         }
 
-        // Print file header information
         self.print_file_header(
             &file_path,
             error_count,
@@ -68,12 +66,11 @@ impl TerminalDisplay {
             hint_count,
         );
 
-        // Display each diagnostic individually
         for diagnostic in diagnostics {
             self.display_single_diagnostic(&file_path, &document, &text_lines, diagnostic);
         }
 
-        println!(); // Add blank line separator
+        println!();
     }
 
     fn get_relative_path(&self, db: &DbIndex, file_id: FileId) -> String {
@@ -161,7 +158,6 @@ impl TerminalDisplay {
         diagnostic: Diagnostic,
     ) {
         let range = diagnostic.range;
-        // Get severity level colors and symbols
         let (level_color, level_symbol, _level_name) = match diagnostic.severity {
             Some(DiagnosticSeverity::ERROR) => (Color::Red, "error", "error"),
             Some(DiagnosticSeverity::WARNING) => (Color::Yellow, "warning", "warning"),
@@ -170,7 +166,6 @@ impl TerminalDisplay {
             _ => (Color::Red, "error", "error"),
         };
 
-        // Get diagnostic code
         let code = match diagnostic.code {
             Some(code) => match code {
                 lsp_types::NumberOrString::Number(code) => format!("[{}]", code),
@@ -179,7 +174,6 @@ impl TerminalDisplay {
             _ => String::new(),
         };
 
-        // Calculate line and column numbers
         let start_line = range.start.line as usize;
         let start_character = range.start.character as usize;
         let Some(start_col) = document.get_col_offset_at_line(start_line, start_character) else {
@@ -197,7 +191,6 @@ impl TerminalDisplay {
             return;
         }
 
-        // Print diagnostic header
         if self.supports_color {
             print!("{}: ", level_color.bold().paint(level_symbol));
             print!("{}", Style::new().bold().paint(&diagnostic.message));
@@ -212,7 +205,6 @@ impl TerminalDisplay {
         }
         println!();
 
-        // Print location information
         if self.supports_color {
             println!(
                 "  {}: {}:{}:{}",
@@ -230,17 +222,14 @@ impl TerminalDisplay {
             );
         }
 
-        // Calculate context range to display (one line before and after for context)
         let context_start = if start_line > 0 { start_line - 1 } else { 0 };
         let context_end = std::cmp::min(end_line + 1, lines.len() - 1);
 
-        // Calculate maximum line number width for alignment
         let max_line_num = context_end + 1;
         let line_num_width = max_line_num.to_string().len();
 
-        println!(); // Empty line separator
+        println!();
 
-        // Display code lines
         for (i, line_text) in lines
             .iter()
             .enumerate()
@@ -259,9 +248,7 @@ impl TerminalDisplay {
             }
 
             if i >= start_line && i <= end_line {
-                // This is an error line, needs highlighting
                 if i == start_line && i == end_line {
-                    // Single line error
                     let prefix = &line_text[..std::cmp::min(start_col, line_text.len())];
                     let error_part = if start_col < line_text.len() && end_col <= line_text.len() {
                         &line_text[start_col..end_col]
@@ -288,7 +275,6 @@ impl TerminalDisplay {
                     }
                     println!("{}", suffix);
                 } else {
-                    // Start or end line of multi-line error
                     if self.supports_color {
                         let mut style = level_color.bold();
                         if self.supports_underline {
@@ -300,12 +286,11 @@ impl TerminalDisplay {
                     }
                 }
             } else {
-                // Context line
                 println!("{}", line_text);
             }
         }
 
-        println!(); // Ending empty line
+        println!();
     }
 
     pub fn print_summary(
@@ -379,7 +364,6 @@ impl TerminalDisplay {
             }
         }
 
-        // Final status
         if total_errors > 0 {
             if self.supports_color {
                 println!("\n{}", Color::Red.bold().paint("Check failed"));

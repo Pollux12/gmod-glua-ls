@@ -129,14 +129,12 @@ pub fn find_member_origin_owners(
         );
     }
 
-    // If there are multiple members with the same name, return all of them
     if let Some(same_named_members) =
         find_all_same_named_members(semantic_model, &final_owner, usage_position)
         && same_named_members.len() > 1
     {
         return DeclOriginResult::Multiple(same_named_members);
     }
-    // Otherwise return the single member
     DeclOriginResult::Single(final_owner.unwrap_or_else(|| LuaSemanticDeclId::Member(member_id)))
 }
 
@@ -355,13 +353,11 @@ fn resolve_member_owner(
         LuaSyntaxKind::TableFieldAssign => {
             if LuaTableField::can_cast(current_node.kind().into()) {
                 let table_field = LuaTableField::cast(current_node.clone())?;
-                // If the table is a class, get the owner through type inference
                 if let Some(owner_id) =
                     resolve_table_field_through_type_inference(semantic_model, &table_field)
                 {
                     return Some(owner_id);
                 }
-                // Not a class, so infer through the right value
                 let value_expr = table_field.get_value_expr()?;
                 let value_node = value_expr.get_syntax_id().to_node_from_root(root)?;
                 semantic_model.find_decl(value_node.into(), SemanticDeclLevel::default())
@@ -404,7 +400,6 @@ fn resolve_member_owner(
     }
 }
 
-// Determine whether `table` is a class
 fn table_is_class(table_type: &LuaType, depth: usize) -> bool {
     if depth > 10 {
         return false;
@@ -427,7 +422,6 @@ fn resolve_table_field_through_type_inference(
     let table_expr = LuaTableExpr::cast(parent)?;
     let table_type = semantic_model.infer_table_should_be(table_expr)?;
 
-    // Only search members if it is a class
     if !table_is_class(&table_type, 0) {
         return None;
     }

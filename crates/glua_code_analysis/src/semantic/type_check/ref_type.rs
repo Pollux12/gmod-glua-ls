@@ -44,7 +44,6 @@ fn is_gmod_null_family_type(
     if type_id.get_simple_name() == GMOD_NULL_TYPE_NAME {
         return true;
     }
-    // Check if type_id is a subtype of any of NULL's parent classes.
     // NULL is declared as `---@class NULL : Entity`, so its supers include Entity.
     let type_index = db.get_type_index();
     if let Some(supers) = type_index.get_super_types(null_id) {
@@ -80,7 +79,6 @@ pub fn check_ref_type_compact(
             .db
             .get_type_index()
             .get_type_decl(source_id)
-            // unreachable!
             .ok_or(if context.detail {
                 TypeCheckFailReason::TypeNotMatchWithReason(
                     format!("type `{name}` not found.", name = source_id.get_name()).to_string(),
@@ -132,7 +130,6 @@ fn check_ref_enum(
     check_guard: TypeCheckGuard,
     type_decl: &LuaTypeDecl,
 ) -> TypeCheckResult {
-    // Match identical types directly
     if matches!(compact_type, LuaType::Def(id) | LuaType::Ref(id) if id == source_id) {
         return Ok(());
     }
@@ -257,7 +254,6 @@ fn check_ref_class(
                 return Ok(());
             }
 
-            // Extra handling when `compact` is an enum
             if let Some(compact_decl) = context.db.get_type_index().get_type_decl(id)
                 && compact_decl.is_enum()
                 && let Some(LuaType::Union(enum_fields)) =
@@ -432,7 +428,7 @@ fn check_ref_type_compact_table(
     let source_type = LuaType::Ref(source_type_id.clone());
     let source_type_members = find_structural_members(context.db, &source_type);
     let Some(source_type_members) = source_type_members else {
-        return Ok(()); // empty member donot need check
+        return Ok(());
     };
 
     let mut checked_keys = HashSet::default();
@@ -652,7 +648,6 @@ fn check_ref_type_compact_tuple(
                 )?;
             }
             LuaMemberKey::ExprType(typ) if matches!(typ.as_ref(), LuaType::Integer) => {
-                // Walk the tuple to check that all elements match
                 for tuple_type in tuple_types {
                     check_general_type_compact(
                         context,

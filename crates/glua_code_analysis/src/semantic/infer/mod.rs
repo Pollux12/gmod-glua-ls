@@ -670,7 +670,6 @@ pub fn infer_bind_value_type(
         }
         LuaAst::LuaCallArgList(call_arg_list) => {
             let call_expr = call_arg_list.get_parent::<LuaCallExpr>()?;
-            // Get the call position
             let mut param_pos = 0;
             for (idx, arg) in call_arg_list.get_args().enumerate() {
                 if arg == expr {

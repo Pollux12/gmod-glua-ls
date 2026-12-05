@@ -520,7 +520,6 @@ fn pre_write_index_expr_type(
         return None;
     };
 
-    // Get the table literal's AST node from the source range.
     let root = semantic_model
         .get_db()
         .get_vfs()
@@ -546,8 +545,6 @@ fn pre_write_index_expr_type(
     )
     .ok()?;
 
-    // Find the field matching the key and infer its value type directly
-    // from the literal AST — this is the pre-write type.
     for field in table_expr.get_fields() {
         let field_key = field.get_field_key()?;
         let field_member_key = semantic_model.get_member_key(&field_key)?;
@@ -1004,7 +1001,6 @@ pub fn check_table_expr(
     table_expr: &LuaExpr,
     table_type: Option<&LuaType>, // Recorded type
 ) -> Option<bool> {
-    // Check whether metadata is attached to skip the diagnostic
     if let Some(semantic_decl) = semantic_model.find_decl(decl_node, SemanticDeclLevel::default()) {
         if let Some(property) = semantic_model
             .get_db()
@@ -1099,7 +1095,6 @@ fn check_table_expr_content(
             && should_check_nested_table_fields(&source_type)
             && let Some(table_expr) = LuaTableExpr::cast(value_expr.syntax().clone())
         {
-            // Check the sub-table
             if let Some(result) =
                 check_table_expr_content(context, semantic_model, &source_type, &table_expr)
             {
@@ -1199,7 +1194,6 @@ fn check_assign_type_mismatch(
     source_is_direct_target: bool,
 ) -> Option<bool> {
     let source_type = source_type.unwrap_or(&LuaType::Any);
-    // If identical, skip the type check
     if source_type == value_type {
         return Some(false);
     }
@@ -1224,7 +1218,6 @@ fn check_assign_type_mismatch(
     }
 
     match (&source_type, &value_type) {
-        // If the source type is a definition type, only check when the target type is a definition or reference type
         (LuaType::Def(_), LuaType::Def(_) | LuaType::Ref(_)) => {}
         (LuaType::Def(_), _) => return Some(false),
         // The check is left to table_field here

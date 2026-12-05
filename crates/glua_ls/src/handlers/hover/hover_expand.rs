@@ -31,14 +31,11 @@ pub async fn on_hover_expand_handler(
         return None;
     }
 
-    // Compute max level for the symbol at this position.
     let max_level = compute_max_level_at_position(&semantic_model, position);
 
-    // Map verbosity level to a display count and create the render level.
     let display_count = level_to_display_count(level);
     let render_level = RenderLevel::DetailedCount(display_count);
 
-    // Reuse the existing hover pipeline with a custom render level.
     let hover = super::hover(&analysis, file_id, position, Some(render_level))?;
 
     Some(HoverExpandResponse {

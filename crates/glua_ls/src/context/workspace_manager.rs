@@ -407,7 +407,6 @@ fn is_workspace_file_inner(
         .max_by_key(|(workspace, _)| workspace.root.as_os_str().len());
 
     let Some((workspace, relative)) = best else {
-        // File is not under any workspace root.
         return false;
     };
 
@@ -616,15 +615,12 @@ fn merge_client_config(client_config: &ClientConfig, emmyrc: &mut Emmyrc) -> Opt
 ///   2. Client/CLI `gmod_annotations_path` (non-empty)
 ///   3. none
 fn resolve_gmod_annotations_path(client_config: &ClientConfig, emmyrc: &Emmyrc) -> Option<String> {
-    // Check if explicitly disabled in .emmyrc (auto_load_annotations: false)
     if matches!(emmyrc.gmod.auto_load_annotations, Some(false)) {
         log::info!("GMod annotations auto-load explicitly disabled in .emmyrc");
         return None;
     }
 
-    // Determine which path to use (precedence: .gluarc.json > CLI > VSCode extension)
     if let Some(explicit_path) = &emmyrc.gmod.annotations_path {
-        // User specified explicit path in .gluarc.json/.emmyrc - use that (highest priority)
         if explicit_path.is_empty() {
             log::info!(
                 "GMod annotations_path is empty in config; falling back to client configuration"
@@ -648,7 +644,6 @@ fn resolve_gmod_annotations_path(client_config: &ClientConfig, emmyrc: &Emmyrc) 
         return Some(cli_path.clone());
     }
 
-    // No path provided by config or client - skip injection
     log::info!("No GMod annotations path available");
     None
 }
@@ -1367,7 +1362,6 @@ mod tests {
         let cli_annotations_dir = create_temp_dir();
         touch(&workspace.join(".emmyrc.json"));
 
-        // Write explicit annotations path to config
         fs::write(
             workspace.join(".emmyrc.json"),
             format!(
@@ -1377,7 +1371,6 @@ mod tests {
         )
         .expect("failed to write config");
 
-        // CLI provides a different path
         let client_config = ClientConfig {
             gmod_annotations_path: Some(cli_annotations_dir.to_string_lossy().to_string()),
             ..Default::default()
@@ -1393,7 +1386,6 @@ mod tests {
             .map(|item| PathBuf::from(item.get_path()))
             .collect();
 
-        // Config path should win over CLI path
         assert!(
             library_paths.iter().any(|p| {
                 p.canonicalize().unwrap_or_else(|_| p.clone())
@@ -1426,14 +1418,12 @@ mod tests {
         let cli_annotations_dir = create_temp_dir();
         touch(&workspace.join(".emmyrc.json"));
 
-        // Disable auto-loading in config
         fs::write(
             workspace.join(".emmyrc.json"),
             r#"{ "gmod": { "autoLoadAnnotations": false } }"#,
         )
         .expect("failed to write config");
 
-        // CLI provides a path, but should be ignored due to auto_load_annotations: false
         let client_config = ClientConfig {
             gmod_annotations_path: Some(cli_annotations_dir.to_string_lossy().to_string()),
             ..Default::default()
@@ -1985,10 +1975,8 @@ mod tests {
         let config_names = [".emmyrc.json", ".luarc.json", ".emmyrc.lua", ".gluarc.json"];
 
         for name in &config_names {
-            // Construct a URI for a non-existent path — simulating a deleted file.
             let fake_path = std::path::PathBuf::from("/workspace").join(name);
             let uri_str = format!("file:///workspace/{}", name.trim_start_matches('/'));
-            // Validate the URI parses and the path component matches our name.
             let uri = lsp_types::Uri::from_str(&uri_str)
                 .unwrap_or_else(|_| panic!("URI should parse for {}", name));
             let resolved = glua_code_analysis::uri_to_file_path(&uri);
@@ -2000,12 +1988,11 @@ mod tests {
                 "uri_to_file_path should resolve file_name for {}",
                 name
             );
-            // The fake_path variable is unused if we skip disk checks — that's fine.
             drop(fake_path);
         }
     }
 
-    // ---- Phase 0: LS startup annotation guard ----
+    // ---- LS startup annotation guard ----
 
     /// Helper: build an `Emmyrc` with the given GMod annotations path and
     /// auto-load setting. `gmod.enabled` is left at its default (true) unless
@@ -2318,7 +2305,6 @@ mod tests {
         let dir = create_temp_dir();
         fs::write(dir.join("meta.lua"), "-- annotation").expect("write lua");
 
-        // No config path; client provides a valid populated directory.
         let emmyrc = emmyrc_with_annotations(None, None, None);
         let client =
             client_config_with_annotations_path(Some(dir.to_str().expect("path is utf-8")));

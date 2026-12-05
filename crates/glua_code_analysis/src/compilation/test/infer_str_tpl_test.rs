@@ -2088,7 +2088,6 @@ mod test {
 
     // ── VGUI panel reference inference tests ──────────────────────────
 
-    /// Unwrap `Instance(...)` wrappers to get the base type.
     fn unwrap_instance(typ: &LuaType) -> &LuaType {
         match typ {
             LuaType::Instance(inst) => unwrap_instance(inst.get_base()),

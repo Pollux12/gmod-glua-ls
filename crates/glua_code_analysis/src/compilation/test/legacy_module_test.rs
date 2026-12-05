@@ -491,7 +491,6 @@ config = { enabled = true }
             .get_semantic_model(consumer_file)
             .expect("expected semantic model");
 
-        // "class" as a NameExpr in consumer.lua – must NOT render as `{ class }`
         let token = semantic_model
             .get_root()
             .descendants::<LuaNameExpr>()
@@ -578,7 +577,6 @@ config = { enabled = true }
             decl.is_some(),
             "goto-definition for mymod.File must resolve to a declaration"
         );
-        // Must be a real declaration or member, not a type-decl placeholder
         assert!(
             matches!(
                 decl,
@@ -802,7 +800,6 @@ local _ = tc
             .get_decl(&decl_id)
             .expect("expected decl");
 
-        // The decl range should start at the beginning of the file (module call).
         assert_eq!(
             u32::from(decl.get_range().start()),
             0,
@@ -853,7 +850,6 @@ local _ = tc
             "#,
         );
 
-        // Baseline: member resolution must work after initial load.
         assert!(
             index_expr_type_by_text(&mut ws, consumer_file, "mymod.Foo").is_function(),
             "baseline: mymod.Foo must resolve to a function before reparse"
@@ -866,8 +862,6 @@ local _ = tc
             .map(|(id, _)| id)
             .expect("reparse must succeed");
 
-        // After reparse the alias entry must have been cleaned up and re-created
-        // cleanly — member resolution must still work, not return stale/None.
         assert!(
             index_expr_type_by_text(&mut ws, consumer_file, "mymod.Foo").is_function(),
             "after reparse: mymod.Foo must still resolve to a function (no stale alias)"
@@ -900,7 +894,6 @@ local _ = tc
             "#,
         );
 
-        // Test: token-level (what hover uses) should also return Some
         let info = index_expr_name_token_semantic_info(&mut ws, consumer_file, "includes.File");
         assert!(
             info.is_some(),

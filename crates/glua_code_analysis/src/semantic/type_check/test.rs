@@ -79,7 +79,6 @@ mod test {
     fn test_object_types() {
         let mut ws = VirtualWorkspace::new();
 
-        // case 1
         {
             let object_ty = ws.ty("{ x: number, y: string }");
             let matched_object_ty2 = ws.ty("{ x: 1, y: 'test' }");

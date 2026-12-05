@@ -17,7 +17,7 @@ impl LineIndex {
         let mut is_line_only_ascii = true;
         for (i, c) in text.char_indices() {
             if c == '\n' {
-                offset = i + 1; // 记录每行的字节偏移量
+                offset = i + 1;
                 line_offsets.push(TextSize::from(offset as u32));
                 line_only_ascii_vec.push(is_line_only_ascii);
                 is_line_only_ascii = true;

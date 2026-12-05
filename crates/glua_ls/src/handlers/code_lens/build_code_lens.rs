@@ -266,7 +266,6 @@ fn find_gmod_class_from_type_id(
 ) -> Option<GmodClassInfo> {
     let type_name = type_id.get_simple_name().to_string();
 
-    // Check VGUI panels first
     if let Some(base_name) = semantic_model
         .get_db()
         .get_gmod_class_metadata_index()

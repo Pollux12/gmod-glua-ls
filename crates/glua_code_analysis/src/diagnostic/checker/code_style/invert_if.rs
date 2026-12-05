@@ -43,12 +43,10 @@ impl Checker for InvertIfChecker {
 /// -- more code follows
 /// ```
 fn check_early_return_pattern(context: &mut DiagnosticContext, if_statement: &LuaIfStat) {
-    // Only check if statements that have an else clause
     let Some(else_clause) = if_statement.get_else_clause() else {
         return;
     };
 
-    // Don't suggest inversion for if-elseif-else chains
     if if_statement.get_else_if_clause_list().next().is_some() {
         return;
     }
@@ -60,10 +58,8 @@ fn check_early_return_pattern(context: &mut DiagnosticContext, if_statement: &Lu
         return;
     };
 
-    // Check if this if statement is in a loop - if so, be more careful about break suggestions
     let in_loop = is_in_loop(if_statement);
 
-    // The else block should be a simple early-exit (return or break in loops)
     let else_exit_type = get_early_exit_type(&else_block);
     if else_exit_type == EarlyExitType::None {
         return;
@@ -90,7 +86,6 @@ fn check_early_return_pattern(context: &mut DiagnosticContext, if_statement: &Lu
         return;
     }
 
-    // All conditions met - suggest inversion
     if let Some(if_token) = if_statement.token_by_kind(LuaTokenKind::TkIf) {
         context.add_diagnostic(
             DiagnosticCode::InvertIf,
@@ -112,7 +107,6 @@ enum EarlyExitType {
 fn get_early_exit_type(block: &LuaBlock) -> EarlyExitType {
     let stats: Vec<_> = block.get_stats().collect();
 
-    // Should only have one statement
     if stats.len() != 1 {
         return EarlyExitType::None;
     }
@@ -132,7 +126,6 @@ fn get_early_exit_type(block: &LuaBlock) -> EarlyExitType {
     }
 }
 
-/// Check if a block ends with a return or break statement
 fn block_ends_with_exit(block: &LuaBlock) -> bool {
     let stats: Vec<_> = block.get_stats().collect();
     if let Some(last) = stats.last() {
@@ -142,7 +135,6 @@ fn block_ends_with_exit(block: &LuaBlock) -> bool {
     }
 }
 
-/// Count meaningful statements (excluding empty statements)
 fn count_meaningful_statements(block: &LuaBlock) -> usize {
     block
         .get_stats()
@@ -150,7 +142,6 @@ fn count_meaningful_statements(block: &LuaBlock) -> usize {
         .count()
 }
 
-/// Check if this if statement is inside a loop
 fn is_in_loop(if_statement: &LuaIfStat) -> bool {
     for ancestor in if_statement.syntax().ancestors() {
         let kind: LuaSyntaxKind = ancestor.kind().into();
@@ -162,7 +153,6 @@ fn is_in_loop(if_statement: &LuaIfStat) -> bool {
             | LuaSyntaxKind::Chunk => {
                 return false;
             }
-            // Found a loop
             LuaSyntaxKind::WhileStat
             | LuaSyntaxKind::RepeatStat
             | LuaSyntaxKind::ForStat
@@ -175,13 +165,10 @@ fn is_in_loop(if_statement: &LuaIfStat) -> bool {
     false
 }
 
-/// Check if there's meaningful code after this if statement in the same block
 fn has_code_after_if(if_statement: &LuaIfStat) -> bool {
-    // Get the next sibling that is a statement
     let mut next = if_statement.syntax().next_sibling();
     while let Some(sibling) = next {
         if let Some(stat) = LuaStat::cast(sibling.clone()) {
-            // Check if it's a meaningful statement (not just empty)
             if !matches!(stat, LuaStat::EmptyStat(_)) {
                 return true;
             }

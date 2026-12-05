@@ -192,10 +192,12 @@ fn check_last(last_type: &LuaType) -> bool {
 #[allow(unused)]
 fn check_last_expr(semantic_model: &SemanticModel, last_expr: &LuaExpr) -> Option<bool> {
     match last_expr {
-        // TODO: establish a separate rule for signature
+        // TODO: consult the callee's signature (return arity) instead of skipping
+        // the check for every call expression
         LuaExpr::CallExpr(call_expr) => {
             Some(true)
-            // For now only pcall and xpcall may disable the check; perhaps the check should be disabled for all function calls?
+            // The check is disabled for all function calls; the commented block
+            // below is the old pcall/xpcall-only variant.
             // let decl_id = semantic_model.find_decl(
             //     call_expr.get_prefix_expr()?.syntax().clone().into(),
             //     SemanticDeclLevel::Trace(50),

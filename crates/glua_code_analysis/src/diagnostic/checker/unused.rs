@@ -61,16 +61,6 @@ impl Checker for UnusedChecker {
                         ).to_string(),
                         None)
                     }
-                    // UnusedCheckResult::AssignedButNotRead(range) => {
-                    //     context.add_diagnostic(
-                    //         DiagnosticCode::Unused,
-                    //         range,
-                    //         t!(
-                    //             "Variable '%{name}' is assigned a value but this value is never read, use _%{name} to indicate this is intentional",
-                    //             name = name
-                    //         ).to_string(),
-                    //         None)
-                    // }
                     UnusedCheckResult::UnusedSelf(range) => {
                         context.add_diagnostic(
                             DiagnosticCode::UnusedSelf,
@@ -87,7 +77,6 @@ impl Checker for UnusedChecker {
 
 enum UnusedCheckResult {
     Unused(TextRange),
-    // AssignedButNotRead(TextRange),
     UnusedSelf(TextRange),
 }
 
@@ -111,20 +100,6 @@ fn get_unused_check_result(
     if decl_ref.cells.is_empty() {
         return Err(UnusedCheckResult::Unused(decl_range));
     }
-
-    // if decl_ref.mutable {
-    //     let last_ref_cell = decl_ref
-    //         .cells
-    //         .last()
-    //         .ok_or(UnusedCheckResult::Unused(decl_range))?;
-
-    //     if last_ref_cell.is_write
-    //         && let Some(result) =
-    //             check_last_mutable_is_read(decl_range.start(), decl_ref, last_ref_cell.range, root)
-    //     {
-    //         return Err(result);
-    //     }
-    // }
 
     Ok(())
 }

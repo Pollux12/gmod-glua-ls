@@ -62,7 +62,6 @@ fn check_attribute_use(
     Some(())
 }
 
-/// Checks whether the number of parameters matches
 fn check_param_count(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,
@@ -71,7 +70,6 @@ fn check_param_count(
     args: &[LuaLiteralExpr],
 ) -> Option<()> {
     let call_args_count = args.len();
-    // Fewer call arguments than defined parameters; nullable parameters must be considered
     if call_args_count < def_params.len() {
         for def_param in def_params[call_args_count..].iter() {
             if def_param.0 == "..." {
@@ -99,10 +97,7 @@ fn check_param_count(
                 None,
             );
         }
-    }
-    // More call arguments than defined parameters; variadic parameters must be considered
-    else if call_args_count > def_params.len() {
-        // The last parameter in the definition is `...`
+    } else if call_args_count > def_params.len() {
         if def_params.last().is_some_and(|(name, typ)| {
             name == "..." || typ.as_ref().is_some_and(|typ| typ.is_variadic())
         }) {
@@ -126,7 +121,6 @@ fn check_param_count(
     Some(())
 }
 
-/// Checks whether the parameters match
 fn check_param(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,

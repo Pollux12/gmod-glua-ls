@@ -411,7 +411,6 @@ fn check_doc_func_type_compact_for_signature(
                 return Ok(());
             }
             Err(e) if e.is_type_not_match() => {
-                // continue to check next overload
                 continue;
             }
             Err(e) => {

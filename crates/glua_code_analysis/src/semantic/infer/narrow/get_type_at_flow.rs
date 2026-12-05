@@ -142,8 +142,6 @@ pub fn get_type_at_flow_with_origin(
         }
         _ => {}
     }
-    // Reuse allocations across queries, including nested walks through merge
-    // points.
     crate::profile::work::computed(crate::profile::work::Work::Flow, || {
         (
             cache.get_file_id(),
@@ -154,6 +152,8 @@ pub fn get_type_at_flow_with_origin(
             cache.keyed_origin(&cache_key),
         )
     });
+    // Reuse allocations across queries, including nested walks through merge
+    // points.
     let mut visited_flow_ids = cache.take_flow_walk_scratch();
     let frame = crate::db_index::derivation::open_frame_absorbing(LuaInferCache::flow_context_key(
         &cache_key,
@@ -2408,7 +2408,6 @@ fn get_type_at_assign_stat(
             return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
         }
 
-        // Check if there's an explicit type annotation (not just inferred type)
         let type_owner = match &var {
             LuaVarExpr::NameExpr(name_expr) => {
                 Some(LuaDeclId::new(cache.get_file_id(), name_expr.get_position()).into())
@@ -4355,7 +4354,6 @@ fn explicit_default_reaches_inner(
     flow_id: FlowId,
     visited: &mut HashSet<FlowId>,
 ) -> bool {
-    // Guard against infinite loops in cyclic flow graphs.
     if !visited.insert(flow_id) {
         return false;
     }
@@ -4372,7 +4370,6 @@ fn explicit_default_reaches_inner(
             {
                 true
             } else {
-                // DeclPosition for another variable — walk past it.
                 walk_antecedents_for_explicit_default(
                     db, tree, cache, root, var_ref_id, flow_node, visited,
                 )
@@ -4382,7 +4379,6 @@ fn explicit_default_reaches_inner(
         // reaching Start without encountering a killing assignment proves
         // the explicit default is still live.
         FlowNodeKind::Start => true,
-        // Dead paths.
         FlowNodeKind::Unreachable | FlowNodeKind::Return | FlowNodeKind::Break => false,
         FlowNodeKind::Assignment(assign_ptr, assign_hint) => {
             let can_match = matches!(
@@ -4455,7 +4451,6 @@ fn walk_antecedents_for_explicit_default(
                         .get_realm_at_offset(&cache.get_file_id(), var_ref_id.get_position())
                 });
 
-                // First pass: realm-filtered.
                 let base_visited = visited.clone();
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
@@ -4492,8 +4487,6 @@ fn walk_antecedents_for_explicit_default(
                     return true;
                 }
 
-                // Fallback: no live antecedents after realm filtering —
-                // retry without realm checks for conservative behaviour.
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
                     let Some(ref ante_node) = tree.get_flow_node(antecedent_id) else {
@@ -4565,7 +4558,6 @@ fn inferred_string_default_reaches_inner(
     default_source_range: rowan::TextRange,
     visited: &mut HashSet<FlowId>,
 ) -> bool {
-    // Guard against infinite loops in cyclic flow graphs.
     if !visited.insert(flow_id) {
         return false;
     }
@@ -4672,7 +4664,6 @@ fn walk_antecedents_for_default(
                         .get_realm_at_offset(&cache.get_file_id(), var_ref_id.get_position())
                 });
 
-                // First pass: realm-filtered.
                 let base_visited = visited.clone();
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
@@ -4710,8 +4701,6 @@ fn walk_antecedents_for_default(
                     return true;
                 }
 
-                // Fallback: no live antecedents after realm filtering —
-                // retry without realm checks for conservative behaviour.
                 let mut any_live = false;
                 for &antecedent_id in antecedents {
                     let Some(ref ante_node) = tree.get_flow_node(antecedent_id) else {

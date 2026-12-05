@@ -185,13 +185,10 @@ pub fn collect_workspace_files(
         // Build exclude_dirs for this workspace by finding child workspaces
         let mut workspace_exclude_dir = exclude_dir.clone();
 
-        // Find all other workspaces that are children of current workspace
         for (other_idx, other_workspace) in workspaces.iter().enumerate() {
             if idx != other_idx {
-                // Check if other_workspace is a child of current workspace
                 if let Ok(relative) = other_workspace.root.strip_prefix(&workspace.root) {
                     if relative.components().count() > 0 {
-                        // other_workspace is a child, add it to exclude_dir
                         workspace_exclude_dir.push(other_workspace.root.clone());
                         log::debug!(
                             "Excluding child workspace {:?} from parent {:?}",
@@ -207,7 +204,6 @@ pub fn collect_workspace_files(
             WorkspaceImport::All => {
                 let loaded = if workspace.is_library {
                     let (lib_exclude, lib_exclude_dir) = find_library_exclude(workspace, emmyrc);
-                    // Merge library exclude with workspace exclude
                     let mut merged_exclude = exclude.clone();
                     merged_exclude.extend(lib_exclude);
                     merged_exclude.sort();
@@ -250,7 +246,6 @@ pub fn collect_workspace_files(
                     let loaded = if workspace.is_library {
                         let (lib_exclude, lib_exclude_dir) =
                             find_library_exclude(workspace, emmyrc);
-                        // Merge library exclude with workspace exclude
                         let mut merged_exclude = exclude.clone();
                         merged_exclude.extend(lib_exclude);
                         merged_exclude.sort();
@@ -325,18 +320,16 @@ pub fn calculate_include_and_exclude(emmyrc: &Emmyrc) -> (Vec<String>, Vec<Strin
         exclude_dirs.push(PathBuf::from(dir));
     }
 
-    // Merge default ignore globs if enabled (use_default_ignores defaults to true)
+    // use_default_ignores defaults to true
     if emmyrc.workspace.use_default_ignores {
         for glob_pattern in emmyrc.workspace.resolve_ignore_dir_defaults() {
             exclude.push(glob_pattern);
         }
     }
 
-    // remove duplicate
     include.sort();
     include.dedup();
 
-    // remove duplicate
     exclude.sort();
     exclude.dedup();
 

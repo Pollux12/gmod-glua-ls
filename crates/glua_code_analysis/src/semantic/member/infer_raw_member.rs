@@ -133,7 +133,6 @@ fn infer_raw_member_type_guard(
         LuaType::TableOf(inner) => {
             infer_raw_member_type_guard(db, cache, inner, member_key, file_id, infer_guard)
         }
-        // other do not support now
         _ => Err(InferFailReason::None),
     }
 }

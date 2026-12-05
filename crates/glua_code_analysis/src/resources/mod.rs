@@ -11,16 +11,13 @@ static RESOURCE_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/resources");
 /// needs to be an absolute path so that [`crate::file_path_to_uri`] produces
 /// valid `file://` URIs.
 fn virtual_resources_dir() -> PathBuf {
-    // Match the platform layout the old `get_best_resources_dir()` would
-    // return so downstream VFS registration is unchanged.
+    // Keep the platform layout stable so downstream VFS registration is unchanged.
     #[cfg(target_os = "windows")]
     {
         std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
-                // `C:` is drive-relative (not absolute); `C:\\` is absolute.
-                // Use current_exe parent as a more robust fallback when the
-                // env var is unset; fall back to an absolute drive root.
+                // `C:` is drive-relative, not absolute; `C:\\` is.
                 std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -156,7 +153,6 @@ mod tests {
         let mut analysis = crate::EmmyLuaAnalysis::new();
         analysis.init_std_lib();
 
-        // Find the builtin.lua file in the VFS and verify it's classified as STD.
         let vfs = analysis.compilation.get_db().get_vfs();
         let module_index = analysis.compilation.get_db().get_module_index();
 
@@ -175,7 +171,6 @@ mod tests {
 
     #[gtest]
     fn normalize_workspace_root_preserves_absolute_paths() {
-        // Use a platform-appropriate absolute path.
         let root = if cfg!(windows) {
             PathBuf::from("C:/some/absolute/path")
         } else {

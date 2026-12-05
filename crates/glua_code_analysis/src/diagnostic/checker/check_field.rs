@@ -672,7 +672,6 @@ fn is_invalid_prefix_type(typ: &LuaType) -> bool {
     }
 }
 
-/// Check if this is a colon method call on a `tableof(T)` type.
 fn is_tableof_colon_access(prefix_typ: &LuaType, index_expr: &LuaIndexExpr) -> bool {
     let is_tableof = match prefix_typ {
         LuaType::TableOf(_) => true,
@@ -988,12 +987,10 @@ fn is_valid_member_inner(
                 return Some(());
             }
             // For arrays with a known element type, any numeric index is valid.
-            // Integer literals and Idx keys are always fine.
             if matches!(index_key, LuaIndexKey::Integer(_) | LuaIndexKey::Idx(_)) {
                 return Some(());
             }
-            // Expression keys: accept integer/number types (Lua 5.1/GLua uses
-            // `number` for all numeric values, including integer indices).
+            // Lua 5.1/GLua uses `number` for all numeric values, including integer indices.
             if let LuaIndexKey::Expr(expr) = index_key {
                 match semantic_model.infer_expr(expr.clone()) {
                     Ok(key_type)
@@ -1119,7 +1116,6 @@ fn is_valid_member_inner(
                     {
                         return Some(());
                     }
-                    // Also check parent types (e.g. Player inherits from Entity)
                     let mut supers = Vec::new();
                     id.collect_super_types(db, &mut supers);
                     for st in &supers {
@@ -1290,7 +1286,6 @@ fn is_valid_member_inner(
         return None;
     };
 
-    // Some type combinations need special handling
     if let (LuaType::Ref(id) | LuaType::Def(id), _) = (prefix_typ, &key_type)
         && let Some(decl) = semantic_model.get_db().get_type_index().get_type_decl(id)
         && decl.is_class()
@@ -1332,7 +1327,6 @@ fn is_valid_member_inner(
                 }
             }
             if members.is_empty() {
-                // When there is no member info and the type is an enum, check whether the parameter is itself
                 if check_enum_self_reference(semantic_model, &prefix_type, &key_types).is_some() {
                     return Some(());
                 }
@@ -1636,7 +1630,6 @@ fn is_table_const_from_doc_tag(
     is_doc_tag_table_const(&tree.get_red_root(), id.value)
 }
 
-/// Checks self-reference of an enum type
 fn check_enum_self_reference(
     semantic_model: &SemanticModel,
     prefix_type: &LuaType,
@@ -1727,25 +1720,9 @@ fn get_key_types(context: &DiagnosticContext, db: &DbIndex, typ: &LuaType) -> Ha
     type_set
 }
 
-/// Determines whether the given AST node is inside the condition expression of a conditional statement
-///
-/// This function checks whether the node is in the condition part of the following statements:
-/// - the condition expression of an if statement
-/// - the condition expression of a while loop
-/// - the iterator expression of a for loop
-/// - the condition expression of a repeat loop
-/// - the condition expression of an elseif clause
-///
-/// # Parameters
-/// * `node` - the AST node to check
-///
-/// # Returns
-/// * `true` - the node is in the condition expression of a conditional statement
-/// * `false` - the node is not in the condition expression of a conditional statement
 fn in_conditional_statement<T: LuaAstNode>(node: &T) -> bool {
     let node_range = node.get_range();
 
-    // Walk all ancestor nodes looking for conditional statements
     for ancestor in node.syntax().ancestors() {
         match ancestor.kind().into() {
             LuaSyntaxKind::IfStat => {
@@ -1828,7 +1805,6 @@ fn is_nil_safe_expr_context<T: LuaAstNode>(semantic_model: &SemanticModel, node:
                                     .children_with_tokens()
                                     .any(|child| child.kind() == LuaTokenKind::TkAnd.into());
                                 if has_and {
-                                    // Check that the call is the right operand (guarded side)
                                     if let Some((_, right)) = binary.get_exprs() {
                                         let call_range = call_expr.syntax().text_range();
                                         if right.syntax().text_range() == call_range {
@@ -1875,8 +1851,7 @@ fn is_nil_safe_expr_context<T: LuaAstNode>(semantic_model: &SemanticModel, node:
 
 /// Returns `true` when `node_range` falls inside an argument of `call_expr`
 /// whose resolved callee carries `call_arg("gmod.member_guard", ...)` metadata
-/// on the matching parameter. This replaces the previous hardcoded
-/// member-guard name check so any annotated guard predicate suppresses
+/// on the matching parameter, so any annotated guard predicate suppresses
 /// undefined-field diagnostics for its member-guard arguments.
 fn is_member_guard_call_argument(
     semantic_model: &SemanticModel,
@@ -1891,7 +1866,6 @@ fn is_member_guard_call_argument(
         return false;
     };
 
-    // Find which argument position the node falls in.
     let mut arg_idx: Option<usize> = None;
     for (idx, arg) in args_list.get_args().enumerate() {
         if arg.get_range().contains_range(node_range) {
@@ -1903,8 +1877,6 @@ fn is_member_guard_call_argument(
         return false;
     };
 
-    // Resolve the callee to a signature and check for member_guard metadata
-    // on the matching parameter.
     let Ok(callee_type) = semantic_model.infer_expr(prefix_expr) else {
         return false;
     };
@@ -2191,7 +2163,6 @@ fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bo
                             .get_block()
                             .is_some_and(|block| block.get_range().contains_range(node_range))
                         {
-                            // Field is in the guarded block — check if the condition guards it.
                             if condition_nil_guards_field(&condition_expr, &normalized_target) {
                                 if let Some(root_name) = target_root_name
                                     && has_root_reassignment_before_usage(index_expr, root_name)
@@ -2233,7 +2204,6 @@ fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bo
                         .children_with_tokens()
                         .any(|child| child.kind() == LuaTokenKind::TkOr.into());
                     if has_or {
-                        // Check if the field is on the left side of `or`
                         let exprs: Vec<LuaExpr> = binary
                             .syntax()
                             .children()
@@ -2452,7 +2422,6 @@ fn is_truthy_check_in_condition(condition: &LuaExpr, field_text: &str) -> bool {
                     }
                 }
             }
-            // Also handle comparison: field ~= nil, field == nil
             let has_eq_ne = binary.syntax().children_with_tokens().any(|child| {
                 let kind = child.kind();
                 kind == LuaTokenKind::TkEq.into() || kind == LuaTokenKind::TkNe.into()
@@ -2501,7 +2470,6 @@ fn is_truthy_check_in_condition(condition: &LuaExpr, field_text: &str) -> bool {
             }
         }
         LuaExpr::CallExpr(call) => {
-            // Handle predicate guard calls with field arguments.
             if let Some(args) = call.get_args_list() {
                 for arg in args.get_args() {
                     if is_truthy_check_in_condition(&arg, field_text) {
@@ -2596,7 +2564,6 @@ fn condition_nil_guards_field(condition: &LuaExpr, field_text: &str) -> bool {
             }
         }
         LuaExpr::CallExpr(call) => {
-            // Handle predicate guard calls with member arguments.
             if let Some(args) = call.get_args_list() {
                 for arg in args.get_args() {
                     if condition_nil_guards_field(&arg, field_text) {
@@ -2626,7 +2593,6 @@ fn condition_nil_guards_field(condition: &LuaExpr, field_text: &str) -> bool {
 /// variable is nil-checked in a following sibling statement.
 /// e.g., `local x = obj.field; if x then ...` or `local x = obj.field; if not x then return end`
 fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bool {
-    // Walk up to find the parent LocalStat
     let local_stat = match index_expr.syntax().ancestors().find_map(LuaLocalStat::cast) {
         Some(s) => s,
         None => return false,
@@ -2660,7 +2626,6 @@ fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool
     };
     let var_name = var_name.get_name_text();
 
-    // Look at following sibling statements (up to 5) for a nil-check of the variable
     let local_stat_node = local_stat.syntax().clone();
     let parent = match local_stat_node.parent() {
         Some(p) => p,
@@ -2686,7 +2651,6 @@ fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool
         }
 
         if kind == LuaSyntaxKind::IfStat {
-            // Check if the if-condition references the variable
             if let Some(if_stat) = LuaIfStat::cast(sibling.clone()) {
                 if let Some(cond) = if_stat.get_condition_expr() {
                     if condition_references_var(&cond, var_name) {
@@ -2707,7 +2671,6 @@ fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool
 /// Check if there is a preceding if-statement with an early return that guards the field.
 /// e.g., `if not obj.field then return end; ... obj.field`
 fn is_guarded_by_early_return(index_expr: &LuaIndexExpr, field_text: &str) -> bool {
-    // Find the statement containing the field access
     let containing_stat = match index_expr.syntax().ancestors().find(|n| {
         let k: LuaSyntaxKind = n.kind().into();
         matches!(
@@ -2729,9 +2692,7 @@ fn is_guarded_by_early_return(index_expr: &LuaIndexExpr, field_text: &str) -> bo
     };
     let stat_range = containing_stat.text_range();
 
-    // Look at preceding siblings for early-return guards
     for sibling in parent.children() {
-        // Only look at siblings BEFORE the containing statement
         if sibling.text_range().start() >= stat_range.start() {
             break;
         }
@@ -2742,14 +2703,12 @@ fn is_guarded_by_early_return(index_expr: &LuaIndexExpr, field_text: &str) -> bo
         }
 
         if let Some(if_stat) = LuaIfStat::cast(sibling) {
-            // Check if the condition references our field
             if let Some(cond) = if_stat.get_condition_expr() {
                 let cond_text_normalized =
                     normalize_colon_access(&cond.syntax().text().to_string());
                 if !cond_text_contains_field_exact(&cond_text_normalized, field_text) {
                     continue;
                 }
-                // Check if the if-body contains a return statement (early return pattern)
                 if if_body_has_return(&if_stat) {
                     return true;
                 }
@@ -2771,12 +2730,10 @@ fn cond_text_contains_field_exact(cond_text: &str, field_text: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = cond_text[start..].find(field_text) {
         let abs_pos = start + pos;
-        // Check boundary before the match
         let before_ok = abs_pos == 0 || {
             let c = bytes[abs_pos - 1] as char;
             !c.is_alphanumeric() && c != '_'
         };
-        // Check boundary after the match
         let after_ok = abs_pos + field_len >= bytes.len() || {
             let c = bytes[abs_pos + field_len] as char;
             !c.is_alphanumeric() && c != '_'
@@ -2799,7 +2756,6 @@ fn condition_references_var(condition: &LuaExpr, var_name: &str) -> bool {
     })
 }
 
-/// Check if the body of an if-statement contains a return statement.
 fn if_body_has_return(if_stat: &LuaIfStat) -> bool {
     if let Some(block) = if_stat.get_block() {
         for child in block.syntax().children() {
@@ -2869,8 +2825,8 @@ fn is_dynamic_field(
     has_dynamic_field_for_type(db, index, prefix_typ, field_name)
 }
 
-/// Check if a type is an enum type. Enum members are finite and known,
-/// so nil-guard suppression should not apply to them.
+/// Enum members are finite and known, so nil-guard suppression should not
+/// apply to them.
 fn is_enum_type(db: &DbIndex, typ: &LuaType) -> bool {
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => db

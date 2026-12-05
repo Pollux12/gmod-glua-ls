@@ -18,12 +18,7 @@ mod test {
             "#,
         );
         let ty = ws.expr_ty("Def");
-        // We expect Union(Def(MyDefClass), Nil) or similar.
-        // If it's Union(Ref(MyDefClass), Nil), the modifier was ignored.
-        // Since we can't easily inspect the structure, we can check behavior.
-        // If it's Ref, Def.name works (instance field).
-        // If it's Def, Def.name works (class field/static).
-        // Let's add a static field.
+        // The (definition) modifier must yield Def, not Ref: with Def the member is a class/static field other instances see; with Ref it is an instance field.
 
         ws.def(
              r#"
@@ -38,16 +33,11 @@ mod test {
             "#,
         );
 
-        // If Def is Ref, newMethod adds to instance.
-        // If Def is Def, newMethod adds to class.
-
-        // Check if another instance sees it.
         ws.def(
             r#"
                 local inst = {} ---@type MyDefClass2
                 local _ = inst.newMethod -- Should be defined if Def worked
             "#
         );
-        // But we can't run this.
     }
 }

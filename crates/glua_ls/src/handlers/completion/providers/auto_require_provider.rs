@@ -77,7 +77,6 @@ fn add_module_completion_item(
 
     let completion_name = module_name_convert(module_info, file_conversion);
     if !completion_name.to_lowercase().starts_with(prefix) {
-        // If the module name does not match, add completion items according to the export type
         add_completion_item_by_type(
             builder,
             prefix,

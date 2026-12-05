@@ -364,7 +364,6 @@ fn add_completions_for_members_with_gmod_owner(
     completion_status: CompletionTriggerStatus,
     gmod_fallback_owner: Option<HookOwnerGroup>,
 ) -> Option<()> {
-    // Sort
     let mut sorted_entries: Vec<_> = members.iter().collect();
     sorted_entries.sort_unstable_by_key(|(name, _)| *name);
 
@@ -545,12 +544,10 @@ fn filter_member_infos<'a>(
     let mut all_doc_function = true;
     let mut overload_count = 0;
 
-    // Collect all info in a single pass
     for member_info in member_infos {
         let owner_id = get_owner_type_id(semantic_model.get_db(), member_info);
         member_with_owners.push((member_info, owner_id.clone()));
 
-        // Use the first file_decl as the reference, or the first member if there is none
         if file_decl_member.is_none()
             && let Some(feature) = member_info.feature
             && feature.is_file_decl()
@@ -566,7 +563,6 @@ fn filter_member_infos<'a>(
             gmod_meta_member = Some(member_info);
         }
 
-        // Check whether all are DocFunction while counting overloads
         match &member_info.typ {
             LuaType::DocFunction(_) => {
                 overload_count += 1;
@@ -584,7 +580,6 @@ fn filter_member_infos<'a>(
         }
     }
 
-    // Determine the reference owner to use
     let final_reference_owner = if let Some(meta_member_info) = gmod_meta_member {
         get_owner_type_id(semantic_model.get_db(), meta_member_info)
     } else if let Some(file_decl_member_info) = file_decl_member {
@@ -601,13 +596,11 @@ fn filter_member_infos<'a>(
             get_owner_type_id(semantic_model.get_db(), file_decl_member_info)
         }
     } else {
-        // No file_decl found, use the first member as the reference
         member_with_owners
             .first()
             .and_then(|(_, owner)| owner.clone())
     };
 
-    // Filter members with the same owner_type_id
     let mut filtered_member_infos: Vec<&LuaMemberInfo> = member_with_owners
         .into_iter()
         .filter_map(|(member_info, owner_id)| {
@@ -619,7 +612,6 @@ fn filter_member_infos<'a>(
         })
         .collect();
 
-    // Handle overload counting
     let final_overload_count = if overload_count >= 1 {
         let count = overload_count - 1;
         if count == 0 { None } else { Some(count) }
@@ -627,7 +619,6 @@ fn filter_member_infos<'a>(
         None
     };
 
-    // If all are DocFunction, keep only the first
     if all_doc_function && !filtered_member_infos.is_empty() {
         filtered_member_infos.truncate(1);
     }

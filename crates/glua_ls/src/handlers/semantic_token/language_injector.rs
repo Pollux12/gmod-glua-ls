@@ -15,7 +15,6 @@ pub fn inject_language(
     lang_name: &str,
     comment: LuaComment,
 ) -> Option<()> {
-    // Implementation for injecting the language
     let owner = comment.get_owner()?;
     let lang = CodeBlockLang::try_parse(lang_name)?;
     for literal in owner.descendants::<LuaLiteralExpr>() {
@@ -63,7 +62,7 @@ pub fn process_inject_lang_string_token(
                 CodeBlockHighlightKind::Property => SemanticTokenType::PROPERTY,
                 CodeBlockHighlightKind::Decorator => SemanticTokenType::DECORATOR,
                 CodeBlockHighlightKind::Operators => SemanticTokenType::OPERATOR,
-                _ => continue, // Fallback for other kinds
+                _ => continue,
             };
 
             let sub_token_range = TextRange::new(

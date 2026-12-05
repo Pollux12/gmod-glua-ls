@@ -740,7 +740,6 @@ pub fn try_extract_signature_id_from_field(
     db: &DbIndex,
     member: &LuaMember,
 ) -> Option<LuaSignatureId> {
-    // Check whether it is a field definition
     if !member.is_field() {
         return None;
     }
@@ -749,10 +748,8 @@ pub fn try_extract_signature_id_from_field(
         .get_vfs()
         .syntax_node_around(&member.get_file_id(), member.get_syntax_id())?;
 
-    // Try converting to LuaDocTagField
     let field_tag = LuaDocTagField::cast(field_node)?;
 
-    // Get the type definition
     let type_node = field_tag.get_type()?;
 
     match &type_node {

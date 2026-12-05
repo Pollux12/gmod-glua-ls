@@ -187,17 +187,15 @@ impl<'a> ProtobufLexer<'a> {
     }
 
     fn lex_comment_or_slash(&mut self) -> ProtobufTokenKind {
-        self.reader.bump(); // consume '/'
+        self.reader.bump();
 
         match self.reader.current_char() {
             '/' => {
-                // Line comment
                 self.reader.bump();
                 self.reader.eat_while(|ch| ch != '\n' && ch != '\r');
                 ProtobufTokenKind::TkLineComment
             }
             '*' => {
-                // Block comment
                 self.reader.bump();
                 while !self.reader.is_eof() {
                     if self.reader.current_char() == '*' {
@@ -223,9 +221,9 @@ impl<'a> ProtobufLexer<'a> {
                 break;
             }
             if ch == '\\' {
-                self.reader.bump(); // consume backslash
+                self.reader.bump();
                 if !self.reader.is_eof() {
-                    self.reader.bump(); // consume escaped character
+                    self.reader.bump();
                 }
             } else {
                 self.reader.bump();
@@ -244,10 +242,9 @@ impl<'a> ProtobufLexer<'a> {
         self.reader.eat_while(|ch| ch.is_ascii_digit());
 
         if self.reader.current_char() == '.' && self.reader.next_char().is_ascii_digit() {
-            self.reader.bump(); // consume '.'
+            self.reader.bump();
             self.reader.eat_while(|ch| ch.is_ascii_digit());
 
-            // Handle scientific notation
             if matches!(self.reader.current_char(), 'e' | 'E') {
                 self.reader.bump();
                 if matches!(self.reader.current_char(), '+' | '-') {
@@ -266,7 +263,6 @@ impl<'a> ProtobufLexer<'a> {
         self.reader.eat_while(is_identifier_continue);
         let text = self.reader.current_text();
 
-        // Check if it's a keyword
         match text {
             "syntax" | "package" | "import" | "option" | "message" | "service" | "rpc" | "enum"
             | "oneof" | "repeated" | "optional" | "required" | "reserved" | "extensions"
@@ -274,7 +270,6 @@ impl<'a> ProtobufLexer<'a> {
                 ProtobufTokenKind::TkKeyword
             }
 
-            // Built-in types
             "double" | "float" | "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64"
             | "fixed32" | "fixed64" | "sfixed32" | "sfixed64" | "bool" | "string" | "bytes" => {
                 ProtobufTokenKind::TkType
@@ -314,7 +309,6 @@ message Person {
         // Just check that we can tokenize without panicking
         assert!(!tokens.is_empty());
 
-        // Check some specific tokens
         let keyword_tokens: Vec<_> = tokens
             .iter()
             .filter(|t| t.kind == ProtobufTokenKind::TkKeyword)
@@ -408,28 +402,24 @@ message CreateUserRequest {
         let mut lexer = ProtobufLexer::new_with_state(reader, LexerState::Normal);
         let tokens = lexer.tokenize();
 
-        // Check we have keywords
         let keyword_count = tokens
             .iter()
             .filter(|t| t.kind == ProtobufTokenKind::TkKeyword)
             .count();
         assert!(keyword_count > 10); // Many keywords in this example
 
-        // Check we have types
         let type_count = tokens
             .iter()
             .filter(|t| t.kind == ProtobufTokenKind::TkType)
             .count();
         assert!(type_count > 5); // Several built-in types
 
-        // Check we have identifiers
         let identifier_count = tokens
             .iter()
             .filter(|t| t.kind == ProtobufTokenKind::TkIdentifier)
             .count();
         assert!(identifier_count > 15); // User-defined names
 
-        // Check we have numbers
         let number_count = tokens
             .iter()
             .filter(|t| {
@@ -441,7 +431,6 @@ message CreateUserRequest {
             .count();
         assert!(number_count >= 8); // Field numbers
 
-        // Check we have strings
         let string_count = tokens
             .iter()
             .filter(|t| t.kind == ProtobufTokenKind::TkString)

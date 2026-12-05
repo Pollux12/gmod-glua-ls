@@ -937,13 +937,11 @@ fn build_index_expr_hint(
         return Some(());
     }
 
-    // Only handle integer indices
     let index_key = index_expr.get_index_key()?;
     if !matches!(index_key, LuaIndexKey::Integer(_)) {
         return Some(());
     }
 
-    // Get the type info of the prefix expression
     let prefix_expr = index_expr.get_prefix_expr()?;
     let prefix_type = semantic_model.infer_expr(prefix_expr).ok()?;
     let member_key = semantic_model.get_member_key(&index_key)?;
@@ -955,9 +953,7 @@ fn build_index_expr_hint(
         index_expr.syntax().text_range().start(),
     )?;
     let member_info = member_infos.first()?;
-    // Try to extract an alias
     let alias = get_index_alias_name(semantic_model, member_info)?;
-    // Create the hint
     let document = semantic_model.get_document();
     let position = {
         let index_token = index_expr.get_index_name_token()?;
@@ -1047,10 +1043,8 @@ fn process_enum_hint_for_arg(
         return None;
     }
 
-    // Infer the parameter type
     let arg_type = semantic_model.infer_expr(arg.clone()).ok()?;
 
-    // Find the corresponding enum member
     let member_decl = find_matching_enum_member(semantic_model, type_decl, &arg_type)?;
     let member_name = member_decl.get_key().to_path();
 
@@ -1190,7 +1184,6 @@ fn get_scripted_entity_suffix(
         _ => return None,
     };
 
-    // Check VGUI panels first
     let member_type = LuaType::Ref(type_id.clone());
     let resolved = resolve_alias_type(semantic_model.get_db(), &member_type);
     let type_id = match &resolved.typ {
@@ -1209,7 +1202,6 @@ fn get_scripted_entity_suffix(
         });
     }
 
-    // Check scripted entity types
     let supers = semantic_model
         .get_db()
         .get_type_index()
@@ -1267,7 +1259,6 @@ fn build_func_stat_closing_end_hint(
                 .get_prefix_expr()
                 .map(|p| p.syntax().text().to_string());
             let separator = if index_expr.get_index_name_token().is_some() {
-                // Check if it uses : or .
                 index_expr
                     .syntax()
                     .children_with_tokens()
@@ -1289,7 +1280,6 @@ fn build_func_stat_closing_end_hint(
 
             let location = Location::new(document.get_uri(), name_range);
 
-            // Check for scripted entity suffix
             let file_id = semantic_model.get_file_id();
             let member_id = LuaMemberId::new(index_expr.get_syntax_id(), file_id);
             let suffix = semantic_model

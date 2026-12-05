@@ -57,7 +57,6 @@ pub fn analyze_type(analyzer: &mut DocAnalyzer, tag: LuaDocTagType) -> Option<()
         type_list.push(type_ref);
     }
 
-    // bind ref type
     bind_type_to_owner(analyzer, &tag, &type_list, description);
     Some(())
 }
@@ -92,7 +91,6 @@ fn bind_type_to_owner(
                             TypeCacheWriteMode::InsertOnly,
                         );
 
-                        // bind description
                         if let Some(ref desc) = description
                             && !desc.is_empty()
                         {
@@ -113,7 +111,6 @@ fn bind_type_to_owner(
                             TypeCacheWriteMode::InsertOnly,
                         );
 
-                        // bind description
                         if let Some(ref desc) = description
                             && !desc.is_empty()
                         {
@@ -145,7 +142,6 @@ fn bind_type_to_owner(
                     TypeCacheWriteMode::InsertOnly,
                 );
 
-                // bind description
                 if let Some(ref desc) = description
                     && !desc.is_empty()
                 {
@@ -168,7 +164,6 @@ fn bind_type_to_owner(
                     TypeCacheWriteMode::InsertOnly,
                 );
 
-                // bind description
                 if let Some(ref desc) = description
                     && !desc.is_empty()
                 {
@@ -222,7 +217,6 @@ pub fn analyze_param(analyzer: &mut DocAnalyzer, tag: LuaDocTagParam) -> Option<
     // bind type ref to signature and param
     if let Some(closure) = find_owner_closure(analyzer) {
         let id = LuaSignatureId::from_closure(analyzer.file_id, &closure);
-        // Bind the `attribute` tag
         let attributes =
             find_attach_attribute(LuaAst::LuaDocTagParam(tag)).and_then(|tag_attribute_uses| {
                 let result: Vec<LuaAttributeUse> = tag_attribute_uses

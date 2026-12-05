@@ -63,7 +63,6 @@ fn handle_decl_definition(
     property_owner: &LuaSemanticDeclId,
     decl_id: &LuaDeclId,
 ) -> Option<GotoDefinitionResponse> {
-    // Try to find the original definition of the function call
     if let Some(match_semantic_decl) =
         find_function_call_origin(semantic_model, compilation, trigger_token, property_owner)
         && let LuaSemanticDeclId::LuaDecl(matched_decl_id) = match_semantic_decl
@@ -87,7 +86,6 @@ fn handle_decl_definition(
         return Some(GotoDefinitionResponse::Scalar(location));
     }
 
-    // Return the declaration position
     if let Some(location) = get_decl_location(semantic_model, decl_id) {
         return Some(GotoDefinitionResponse::Scalar(location));
     }
@@ -169,7 +167,6 @@ fn handle_member_definition(
 
     let mut locations: Vec<Location> = Vec::new();
 
-    // Try to find the best-matching definition for a function call
     if let Some(match_members) = find_matching_function_definitions(
         semantic_model,
         compilation,
@@ -188,7 +185,6 @@ fn handle_member_definition(
         && trigger_token
             .parent()
             .is_some_and(|node| LuaIndexExpr::can_cast(node.kind().into()));
-    // Add the position of the original member
     for member in same_named_members {
         if let LuaSemanticDeclId::Member(candidate_member_id) = member
             && let Some(location) = get_member_location(semantic_model, &candidate_member_id)
@@ -197,7 +193,6 @@ fn handle_member_definition(
                 continue;
             }
 
-            // Try to add the accessor position
             try_set_accessor_locations(
                 semantic_model,
                 &member,
@@ -208,13 +203,8 @@ fn handle_member_definition(
         }
     }
 
-    // Handle instance table members
     locations.extend(instance_table_locations);
 
-    // Add origin owner locations so that usage-site members on typed/ref
-    // instances can still navigate to the defining @field or class-level
-    // assignment, even when the usage-site member's owner differs from the
-    // origin type.
     add_member_origin_locations(semantic_model, compilation, member_id, &mut locations);
 
     if !locations.is_empty() {
@@ -255,7 +245,6 @@ fn process_matched_members(
         match member {
             LuaSemanticDeclId::Member(member_id) => {
                 if should_trace_member(semantic_model, member_id).unwrap_or(false) {
-                    // Try to find the original definition of this member
                     match find_member_origin_owners(
                         compilation,
                         semantic_model,
@@ -446,14 +435,12 @@ pub fn goto_str_tpl_ref_definition(
         }
         _ => params.get(string_token_idx),
     }?;
-    // Try matching the StrTplRef type directly first
     if let Some(locations) =
         try_extract_str_tpl_ref_locations(semantic_model, &target_param.1, &name)
     {
         return Some(GotoDefinitionResponse::Array(locations));
     }
 
-    // If the parameter type is a union, try extracting the StrTplRef type from it
     if let Some(LuaType::Union(union_type)) = target_param.1.clone() {
         for union_member in union_type.types() {
             if let Some(locations) = try_extract_str_tpl_ref_locations(
@@ -549,7 +536,6 @@ fn find_member_in_table_const(
     )
 }
 
-/// Whether to start tracing for a member
 fn should_trace_member(semantic_model: &SemanticModel, member_id: &LuaMemberId) -> Option<bool> {
     let root = semantic_model
         .get_db()
@@ -642,9 +628,9 @@ fn try_set_accessor_locations(
 ) -> Option<()> {
     #[derive(Clone, Copy)]
     enum AccessorCaseConvention {
-        CamelCase,  // camelCase
-        SnakeCase,  // snake_case
-        PascalCase, // PascalCase
+        CamelCase,
+        SnakeCase,
+        PascalCase,
     }
 
     impl AccessorCaseConvention {
@@ -709,8 +695,6 @@ fn try_set_accessor_locations(
     if has_getter && has_setter {
         return Some(());
     }
-    // Handle by rule
-    // "camelCase"|"PascalCase"|"snake_case"
     let convention = {
         if let Some(LuaType::DocStringConst(convention)) =
             attribute_use.get_param_by_name("convention")
@@ -763,7 +747,6 @@ fn try_set_accessor_locations(
     Some(())
 }
 
-/// Tries to add the accessor position to the location list
 fn try_add_accessor_location(
     semantic_model: &SemanticModel,
     prefix_type: &LuaType,

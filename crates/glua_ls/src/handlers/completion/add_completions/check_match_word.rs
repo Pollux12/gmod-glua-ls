@@ -8,18 +8,15 @@ pub fn check_match_word(key: &str, candidate_key: &str) -> bool {
         return false;
     }
 
-    // Get the first character of the key and convert it to lowercase
     let key_first_char = key.chars().next().unwrap().to_lowercase().next().unwrap();
 
-    // Special case: when the search keyword is an underscore
     if key_first_char == '_' && candidate_key.starts_with('_') {
         return true;
     }
 
-    let mut prev_char = '\0'; // Used to track the previous character
+    let mut prev_char = '\0';
 
     for (i, curr_char) in candidate_key.chars().enumerate() {
-        // Determine if the current character is the start of a word
         let is_word_start = (i == 0 && curr_char != '_') ||
             // Character after an underscore
             (prev_char == '_') ||
@@ -28,7 +25,6 @@ pub fn check_match_word(key: &str, candidate_key: &str) -> bool {
             // Boundary between ASCII and non-ASCII characters, Chinese and English
             (curr_char.is_ascii_alphabetic() != prev_char.is_ascii_alphabetic() && i > 0);
 
-        // If the current character is the start of a word, check if it matches
         if is_word_start {
             let curr_lowercase = curr_char.to_lowercase().next().unwrap();
             if curr_lowercase == key_first_char {
@@ -47,7 +43,7 @@ pub fn check_match_word(key: &str, candidate_key: &str) -> bool {
         prev_char = curr_char;
     }
 
-    false // No match found
+    false
 }
 
 #[cfg(test)]

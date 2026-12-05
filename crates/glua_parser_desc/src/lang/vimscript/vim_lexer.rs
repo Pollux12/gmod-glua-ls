@@ -162,7 +162,6 @@ impl<'a> VimscriptLexer<'a> {
 
     fn name_to_kind(&self, name: &str) -> VimTokenKind {
         match name {
-            // Vim keywords
             "if" | "then" | "else" | "elseif" | "endif" | "while" | "endwhile" | "for"
             | "endfor" | "in" | "function" | "endfunction" | "return" | "try" | "catch"
             | "finally" | "endtry" | "throw" | "let" | "const" | "unlet" | "echo" | "echom"
@@ -469,7 +468,6 @@ endfunction
         let mut lexer = VimscriptLexer::new_with_state(reader, LexerState::Normal);
         let tokens = lexer.tokenize();
 
-        // Count different token types
         let mut keyword_count = 0;
         let mut string_count = 0;
         let mut comment_count = 0;

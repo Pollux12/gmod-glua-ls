@@ -332,7 +332,6 @@ pub fn check_simple_type_compact(
         _ => {}
     }
 
-    // complex infer
     Err(TypeCheckFailReason::TypeNotMatch)
 }
 

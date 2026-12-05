@@ -288,7 +288,6 @@ fn infer_param_list(
         .filter(|it| !it.is_empty())
         .collect::<Vec<_>>();
 
-    // names minus those already in params
     names.retain(|name| !params.contains(name));
     if names.len() > 1 {
         builder.add_completion_item(CompletionItem {
@@ -348,7 +347,7 @@ fn infer_call_arg_list(
         substitutor,
         &mut types,
     );
-    Some(types.into_iter().unique().collect()) // Needs deduplication
+    Some(types.into_iter().unique().collect())
 }
 
 fn resolve_param_type(
@@ -426,7 +425,6 @@ fn push_function_overloads_param(
         SemanticDeclLevel::default(),
     )?;
 
-    // Collect function types
     let functions = match semantic_decl {
         LuaSemanticDeclId::Member(member_id) => {
             let member = member_index.get_member(&member_id)?;
@@ -468,7 +466,6 @@ fn push_function_overloads_param(
         _ => None,
     }?;
 
-    // Get the list of overloaded functions
     let signature_index = builder.semantic_model.get_db().get_signature_index();
     let mut overloads = Vec::new();
     for function in functions {
@@ -485,23 +482,19 @@ fn push_function_overloads_param(
         }
     }
 
-    // Filter the matching parameter types and add them to the result
     for overload in overloads.iter() {
         let overload_params = overload.get_params();
 
-        // Check whether the preceding parameters match
         if !params_match_prefix(call_params, overload_params, param_idx) {
             continue;
         }
 
-        // Add the matching parameter types
         if let Some(param_type) = overload_params.get(param_idx).and_then(|p| p.1.clone()) {
             let param_type = resolve_param_type(builder, param_type, substitutor);
             types.push(param_type);
         }
     }
 
-    /// Filters out members of function type
     fn filter_function_members(
         db: &DbIndex,
         members: Vec<&LuaMember>,
@@ -523,7 +516,6 @@ fn push_function_overloads_param(
         result_members
     }
 
-    /// Determines whether the preceding parameters match
     fn params_match_prefix(
         call_params: &[(String, Option<LuaType>)],
         overload_params: &[(String, Option<LuaType>)],
@@ -651,7 +643,6 @@ fn add_enum_members_completion(
         .sorted_by(|a, b| a.0.cmp(&b.0))
         .collect::<Vec<_>>();
 
-    // Determine whether it was triggered by a string literal
     let is_string_literal_trigger = builder.get_trigger_text() == "\"\""
         && builder
             .trigger_token
@@ -662,10 +653,8 @@ fn add_enum_members_completion(
 
     let file_id = builder.semantic_model.get_file_id();
     let is_same_file = locations.iter().all(|it| it.file_id == file_id);
-    // Possible local variable name
     let variable_name = get_enum_decl_variable_name(builder, locations, is_same_file);
 
-    // Walk the members and generate completion items
     for (key, typ, description) in members {
         // The value a member stands for stays visible beside its name, matching
         // how declarations and members present literals elsewhere. Not under a
@@ -697,7 +686,7 @@ fn add_enum_members_completion(
             match key {
                 LuaMemberKey::Name(str) => format!("{}.{}", var_name, str),
                 LuaMemberKey::Integer(i) => format!("{}[{}]", var_name, i),
-                _ => continue, // Skip unsupported key types
+                _ => continue,
             }
         } else {
             humanize_type(builder.semantic_model.get_db(), &typ, RenderLevel::Minimal)
@@ -810,22 +799,18 @@ fn add_str_tpl_ref_completion(
     let module_index = db.get_module_index();
     let types = db.get_type_index().get_all_types();
     let tpl_id = str_tpl.get_tpl_id();
-    // Generic constraint
     let extend_type = get_tpl_ref_extend_type(builder, &tpl_id).unwrap_or(LuaType::Any);
 
     let mut completion_items: Vec<_> = types
         .into_iter()
-        // Filter out non-classes
         .filter(|type_decl| type_decl.is_class())
         .filter(|type_decl| {
-            // Filter out the standard library
             !type_decl
                 .get_locations()
                 .iter()
                 .any(|loc| module_index.is_std(&loc.file_id))
         })
         .filter(|type_decl| {
-            // Check whether the name matches
             let name = type_decl.get_full_name();
             let prefix = str_tpl.get_prefix();
             let suffix = str_tpl.get_suffix();
@@ -834,7 +819,6 @@ fn add_str_tpl_ref_completion(
                 && (suffix.is_empty() || name.ends_with(suffix))
         })
         .filter(|type_decl| {
-            // Check the generic constraint
             let current_type = LuaType::Ref(type_decl.get_id());
             builder
                 .semantic_model
@@ -868,7 +852,6 @@ fn add_const_tpl_ref_completion(
     tpl_id: &GenericTplId,
     infer_guard: &InferGuardRef,
 ) -> Option<()> {
-    // Generic constraint
     let extend_type = get_tpl_ref_extend_type(builder, tpl_id)?;
     dispatch_type(builder, extend_type, infer_guard);
 

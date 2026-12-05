@@ -151,7 +151,6 @@ fn handle_signature_match(
     }
 }
 
-/// Extracts the semantic ID of the definition from a function signature
 pub fn extract_semantic_decl_from_signature(
     compilation: &LuaCompilation,
     signature_id: &LuaSignatureId,
@@ -218,7 +217,6 @@ fn check_params_count_is_match(
                 return Some(true);
             }
         }
-        // Special handling for the last call argument
         if let Some(last_arg) = call_args.last()
             && let Ok(LuaType::Variadic(variadic)) = semantic_model.infer_expr(last_arg.clone())
         {
@@ -248,7 +246,6 @@ fn check_params_count_is_match(
             }
         }
     } else if call_args_count > fake_params.len() {
-        // The last parameter in the definition is `...`
         if fake_params.last().is_some_and(|(name, typ)| {
             name == "..."
                 || if let Some(typ) = typ {

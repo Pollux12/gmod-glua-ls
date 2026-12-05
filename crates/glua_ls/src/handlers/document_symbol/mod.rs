@@ -44,7 +44,6 @@ pub async fn on_document_symbol(
     let file_id = analysis.get_file_id(&uri)?;
     let semantic_model = analysis.compilation.get_semantic_model(file_id)?;
     let document_symbol_root = build_document_symbol(&semantic_model, &cancel_token)?;
-    // remove root file symbol
     let children = document_symbol_root.children?;
     let response = DocumentSymbolResponse::Nested(children);
     Some(response)

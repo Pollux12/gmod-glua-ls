@@ -7,20 +7,16 @@ use std::hash::{Hash, Hasher};
 
 use crate::db_index::derivation::hash_local;
 
-/// Unique identifier for flow nodes
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FlowId(pub u32);
 
-/// Represents how flow nodes are connected
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FlowAntecedent {
-    /// Single predecessor node
     Single(FlowId),
     /// Multiple predecessor nodes (stored externally by index)
     Multiple(u32),
 }
 
-/// Main flow node structure containing all flow analysis information
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FlowNode {
     pub kind: FlowNodeKind,
@@ -229,12 +225,9 @@ pub enum AssignVarHint {
     Mixed,
 }
 
-/// Different types of flow nodes in the control flow graph
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlowNodeKind {
-    /// Entry point of the flow
     Start,
-    /// Unreachable code
     Unreachable,
     /// Label for branching (if/else, switch cases)
     BranchLabel,
@@ -242,12 +235,10 @@ pub enum FlowNodeKind {
     LoopLabel,
     /// Named label (goto target)
     NamedLabel,
-    /// Declaration position
     DeclPosition(TextSize),
     /// Entry to a deferred closure body. Its antecedent preserves persistent
     /// creation-time flow, while semantic narrowing ignores outer conditions.
     ClosureEntry(TextSize),
-    /// Variable assignment with a hint about what kinds of LHS variables it contains
     Assignment(LuaAstPtr<LuaAssignStat>, AssignVarHint),
     /// Function call expression that may introduce flow-scoped side effects
     Call(LuaAstPtr<LuaCallExpr>),
@@ -255,15 +246,11 @@ pub enum FlowNodeKind {
     TrueCondition(LuaAstPtr<LuaExpr>),
     /// Conditional flow (type guards, existence checks)
     FalseCondition(LuaAstPtr<LuaExpr>),
-    /// impl function
     ImplFunc(LuaAstPtr<LuaFuncStat>),
     /// For loop initialization
     ForIStat(LuaAstPtr<LuaForStat>),
-    /// Tag cast comment
     TagCast(LuaAstPtr<LuaDocTagCast>),
-    /// Break statement
     Break,
-    /// Return statement
     Return,
 }
 

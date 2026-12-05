@@ -283,7 +283,6 @@ impl ServerContext {
             renamed_uris: Default::default(),
         });
 
-        // Create the didChange coalescer with a snapshot of the inner state
         let did_change_coalescer =
             DidChangeCoalescer::new(ServerContextSnapshot::new(inner.clone()));
 

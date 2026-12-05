@@ -8997,7 +8997,7 @@ mod test {
         );
     }
 
-    /// R4 branch 2: a method with ONLY `---@return_cast self Entity` (no `self_guard`
+    /// A method with ONLY `---@return_cast self Entity` (no `self_guard`
     /// attribute, no `TypeGuard` return) should also suppress `NeedCheckNil` on the
     /// receiver after a `if not ent:Method() then return end` guard.
     #[gtest]
@@ -9042,7 +9042,7 @@ mod test {
         );
     }
 
-    /// R4 branch 3: a method returning `TypeGuard<Entity>` as a colon-call should
+    /// A method returning `TypeGuard<Entity>` as a colon-call should
     /// suppress `NeedCheckNil` on the receiver after a guard clause.
     #[gtest]
     fn test_colon_call_typeguard_return_suppresses_nil_diagnostic() {

@@ -65,7 +65,6 @@ pub fn find_index_operations_guard(
 fn find_index_table(db: &DbIndex, table_range: &InFiled<TextRange>) -> FindMembersResult {
     let mut members = Vec::new();
 
-    // Check for metatable __index operators
     let metatable = db.get_metatable_index().get(table_range);
     if let Some(metatable) = metatable {
         let meta_owner = LuaOperatorOwner::Table(metatable.clone());
@@ -89,7 +88,6 @@ fn find_index_table(db: &DbIndex, table_range: &InFiled<TextRange>) -> FindMembe
             }
         }
     } else {
-        // Check for direct table members
         let member_owner = LuaMemberOwner::Element(table_range.clone());
         if let Some(table_members) = db.get_member_index().get_members(&member_owner) {
             for member in table_members {
@@ -140,7 +138,6 @@ fn find_index_custom_type(
 
     let mut members = Vec::new();
 
-    // Check for __index operators
     if let Some(index_operator_ids) = db
         .get_operator_index()
         .get_operators(&prefix_type_id.clone().into(), LuaOperatorMetaMethod::Index)
@@ -161,7 +158,6 @@ fn find_index_custom_type(
         }
     }
 
-    // Find index operations in super types
     if type_decl.is_class()
         && let Some(super_types) = type_index.get_super_types(prefix_type_id)
     {
@@ -190,7 +186,6 @@ fn find_index_array(db: &DbIndex, file_id: Option<FileId>, base: &LuaType) -> Fi
         base.clone()
     };
 
-    // Array accepts integer indices
     members.push(LuaMemberInfo {
         property_owner_id: None,
         key: LuaMemberKey::ExprType(Box::new(LuaType::Integer)),
@@ -199,7 +194,7 @@ fn find_index_array(db: &DbIndex, file_id: Option<FileId>, base: &LuaType) -> Fi
         overload_index: None,
     });
 
-    // Array accepts number indices (for compatibility)
+    // Also indexed by `number`, for compatibility.
     members.push(LuaMemberInfo {
         property_owner_id: None,
         key: LuaMemberKey::ExprType(Box::new(LuaType::Number)),
@@ -362,7 +357,6 @@ fn find_index_generic(
 
     let mut members = Vec::new();
 
-    // Check for __index operators with generic substitution
     let operator_index = db.get_operator_index();
     if let Some(index_operator_ids) =
         operator_index.get_operators(&type_decl_id.clone().into(), LuaOperatorMetaMethod::Index)
@@ -388,7 +382,6 @@ fn find_index_generic(
         }
     }
 
-    // Find index operations in super types
     if let Some(supers) = type_index.get_super_types(&type_decl_id) {
         for super_type in supers {
             let instantiated_super = instantiate_type_generic(db, &super_type, &substitutor);

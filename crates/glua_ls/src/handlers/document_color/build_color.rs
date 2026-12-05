@@ -40,7 +40,6 @@ pub fn build_colors(
 ) -> Vec<ColorInformation> {
     let mut result = vec![];
 
-    // Scan for hex colors embedded in string literals.
     let string_tokens = root
         .descendants_with_tokens()
         .filter_map(|it| it.into_token())
@@ -53,7 +52,6 @@ pub fn build_colors(
         try_build_color_information(token, document, &mut result);
     }
 
-    // Scan for GMod Color(r, g, b[, a]) constructor calls or tuple arguments.
     for call_expr in root.descendants_of::<LuaCallExpr>() {
         if try_build_gmod_color_call(call_expr.clone(), document, &mut result).is_some() {
             continue;
@@ -291,7 +289,6 @@ pub(crate) fn gmod_color_from_call_expr(call_expr: &LuaCallExpr) -> Option<GmodC
 }
 
 fn gmod_color_call_info(call_expr: &LuaCallExpr) -> Option<(GmodColor, Vec<LuaExpr>)> {
-    // Prefix must be a bare name expression "Color".
     let prefix = call_expr.get_prefix_expr()?;
     let LuaExpr::NameExpr(name_expr) = &prefix else {
         return None;

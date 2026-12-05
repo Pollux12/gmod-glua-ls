@@ -688,7 +688,6 @@ fn instantiate_conditional(
     )
 }
 
-// Walk the type tree to check whether any ConditionalInfer placeholder remains
 fn contains_conditional_infer(ty: &LuaType) -> bool {
     let mut found = false;
     ty.visit_type(&mut |inner| {
@@ -730,7 +729,6 @@ fn collect_infer_assignments(
         LuaType::DocFunction(pattern_func) => {
             match source {
                 LuaType::DocFunction(source_func) => {
-                    // Match function parameters
                     let pattern_params = pattern_func.get_params();
                     let source_params = source_func.get_params();
                     let has_variadic = pattern_params.last().is_some_and(|(name, ty)| {
@@ -827,7 +825,6 @@ fn collect_infer_assignments(
                         }
                     }
 
-                    // Match function return values
                     let pattern_ret = pattern_func.get_ret();
                     if contains_conditional_infer(pattern_ret) {
                         // If the return value also contains infer, keep matching against the source return value
@@ -1108,7 +1105,6 @@ fn instantiate_mapped_value(
     let mut local_substitutor = substitutor.clone();
     local_substitutor.insert_type(tpl_id, replacement.clone(), true);
     let mut result = instantiate_type_generic(db, &mapped.value, &local_substitutor);
-    // Handle according to the readonly and optional attributes
     if mapped.is_optional {
         result = TypeOps::Union.apply(db, &result, &LuaType::Nil);
     }

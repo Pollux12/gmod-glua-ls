@@ -59,23 +59,6 @@ mod tests {
     #[gtest]
     fn test_right_to_left() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
-        // check!(ws.check_hover(
-        //     r#"
-        //         ---@class H4
-        //         local m = {
-        //             x = 1
-        //         }
-
-        //         ---@type H4
-        //         local m1
-
-        //         m1.x = {}
-        //         m1.<??>x = {}
-        //     "#,
-        //     VirtualHoverResult {
-        //         value: "```lua\n(field) x: integer = 1\n```".to_string(),
-        //     },
-        // ));
 
         check!(ws.check_hover(
             r#"

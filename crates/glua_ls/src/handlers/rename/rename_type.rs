@@ -59,7 +59,6 @@ pub fn rename_type_references(
             document_cache.get(&in_filed_reference_range.file_id)?
         };
 
-        // Use the short or full name depending on the namespace context of the referencing file
         let actual_new_name = determine_type_name_for_file(
             semantic_model,
             in_filed_reference_range.file_id,

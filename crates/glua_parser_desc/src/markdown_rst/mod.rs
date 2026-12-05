@@ -156,10 +156,7 @@ impl MarkdownRstParser {
 
         match res {
             Ok(end) => (end, LineEnding::Normal),
-            Err(_) => {
-                // Paragraph.
-                self.process_paragraph(lines, start)
-            }
+            Err(_) => self.process_paragraph(lines, start),
         }
     }
 
@@ -725,7 +722,6 @@ impl MarkdownRstParser {
         while end < lines.len() && !is_blank(lines[end].tail_text()) {
             end += 1;
 
-            // Detect titles.
             let len = end - start;
             if len >= 3
                 && Self::is_title_mark(lines[start].tail_text())
@@ -954,7 +950,6 @@ impl MarkdownRstParser {
                     {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -971,7 +966,6 @@ impl MarkdownRstParser {
                     if !self.try_handle_role_body(reader, true, is_lua_ref, self.cursor_position) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     };
 
@@ -995,7 +989,6 @@ impl MarkdownRstParser {
                     if !Self::is_start_string(prev, next) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1004,7 +997,6 @@ impl MarkdownRstParser {
                     if !self.try_handle_inline_code(reader) {
                         bt.rollback(self, reader);
                         reader.eat_when('`');
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1040,7 +1032,6 @@ impl MarkdownRstParser {
                     ) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     };
 
@@ -1060,7 +1051,6 @@ impl MarkdownRstParser {
                         } else {
                             bt.rollback(self, reader);
                             reader.eat_when('_');
-                            // guard.backtrack(reader);
                             continue;
                         }
                     }
@@ -1077,7 +1067,6 @@ impl MarkdownRstParser {
                         bt.rollback(self, reader);
                         reader.bump();
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1087,7 +1076,6 @@ impl MarkdownRstParser {
                         bt.rollback(self, reader);
                         reader.bump();
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1109,7 +1097,6 @@ impl MarkdownRstParser {
                     if !self.try_handle_subst(reader) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1131,7 +1118,6 @@ impl MarkdownRstParser {
                     if !self.try_handle_footnote(reader) {
                         bt.rollback(self, reader);
                         reader.bump();
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1158,7 +1144,6 @@ impl MarkdownRstParser {
                     if !Self::is_start_string(prev, next) {
                         bt.rollback(self, reader);
                         reader.eat_when('*');
-                        // guard.backtrack(reader);
                         continue;
                     }
 
@@ -1167,7 +1152,6 @@ impl MarkdownRstParser {
                     if !self.try_handle_em(reader, is_strong) {
                         bt.rollback(self, reader);
                         reader.eat_when('*');
-                        // guard.backtrack(reader);
                         continue;
                     }
 

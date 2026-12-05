@@ -100,28 +100,6 @@ mod tests {
         ));
     }
 
-    // #[test]
-    // fn test_3() {
-    //     let mut ws = VirtualWorkspace::new();
-    //     assert!(ws.check_code_for_namespace(
-    //         DiagnosticCode::AssignTypeMismatch,
-    //         r#"
-    //             ---@param s    string
-    //             ---@param i?   integer
-    //             ---@param j?   integer
-    //             ---@param lax? boolean
-    //             ---@return integer?
-    //             ---@return integer? errpos
-    //             ---@nodiscard
-    //             local function get_len(s, i, j, lax) end
-
-    //             local len = 0
-    //             ---@diagnostic disable-next-line: need-check-nil
-    //             len = len + get_len("", 1, 1, true)
-    //         "#
-    //     ));
-    // }
-
     #[test]
     fn test_enum() {
         let mut ws = VirtualWorkspace::new();
@@ -369,12 +347,14 @@ mod tests {
         ));
     }
 
-    /// Tests that cannot be solved yet
+    /// Disabled test recording an unsolved inference anomaly: assigning a variable
+    /// `{}` in one branch and `nil` in another, then storing it in a table field,
+    /// makes the commented-out assertion below fail; re-enable it once inference
+    /// handles the case.
     #[test]
     fn test_error() {
         // let mut ws = VirtualWorkspace::new();
 
-        // Inference anomaly
         // assert!(ws.check_code_for_namespace(
         //     DiagnosticCode::AssignTypeMismatch,
         //     r#"
@@ -397,7 +377,6 @@ mod tests {
     fn test_valid_cases() {
         let mut ws = VirtualWorkspace::new();
 
-        // Test cases that should pass (no type mismatch)
         assert!(ws.check_code_for_namespace(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -420,7 +399,6 @@ t.x = {}
             "#
         ));
 
-        // Test cases that should fail (type mismatch)
         assert!(!ws.check_code_for_namespace(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -605,7 +583,6 @@ t[#t+1] = x
             "#
         ));
 
-        // Additional test cases
         assert!(ws.check_code_for_namespace(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -676,7 +653,6 @@ local b = setmetatable({}, a)
             "#
         ));
 
-        // Continue with more test cases as needed
         assert!(ws.check_code_for_namespace(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -782,7 +758,7 @@ return t
         ));
     }
 
-    // May need handling
+    // Lenient allowances the checker makes on purpose; may need stricter handling later
     #[test]
     fn test_pending() {
         let mut ws = VirtualWorkspace::new();
@@ -1458,7 +1434,6 @@ return t
     fn test_colon_method_dot_assign_with_explicit_self() {
         let mut ws = VirtualWorkspace::new();
 
-        // panel.Paint = function(self, w, h) should NOT trigger assign-type-mismatch
         assert!(ws.check_code_for_namespace(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -1478,9 +1453,7 @@ return t
         ));
     }
 
-    // Assigning to a field of a nil-typed variable used to produce an AssignTypeMismatch for
-    // `never` (the result of indexing nil). Now that `never` suppresses the diagnostic, no
-    // assign-type-mismatch is reported — the inject-field checker handles the nil case instead.
+    // Field writes through a nil-typed variable index as `never`, which suppresses assign-type-mismatch; the inject-field checker reports the nil case instead.
     #[test]
     fn test_nil_field_assign_produces_never_diagnostic() {
         let mut ws = VirtualWorkspace::new();
@@ -1500,7 +1473,6 @@ return t
     fn test_rc2_find_meta_table_get_table() {
         let mut ws = VirtualWorkspace::new();
 
-        // Pattern: local getTable = FindMetaTable("Entity").GetTable; local selfTbl = getTable(self)
         ws.def(
             r#"
             ---@class RC2Entity
@@ -1629,7 +1601,6 @@ return t
             "#,
         );
 
-        // getTable declared at module level, used inside function
         assert!(ws.check_code_for(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -1685,8 +1656,6 @@ return t
         ));
     }
 
-    // Debug test: verify what type `result` gets when fn() is called with fn: any
-    // (This is a documentation test - confirms any() → Unknown, not Nil or Never)
     #[test]
     fn test_any_call_expr_type_is_unknown() {
         // Calling a value typed as `any` returns Unknown (not Nil/Never).
@@ -1753,9 +1722,7 @@ return t
         ));
     }
 
-    // RC-2 fix: local var (no init) used as upvalue in closure, assigned in different function.
-    // Before fix: active bound to Nil → active.fade = Never → "Cannot assign integer to never"
-    // After fix:  active (mutable) not bound to Nil → infer returns Err → no diagnostic
+    // A local first assigned after the closure is declared must not be treated as nil inside it; binding it to nil made `active.fade` resolve to `never` and report a false mismatch.
     #[test]
     fn test_rc2_upvalue_assigned_after_closure_decl() {
         let mut ws = VirtualWorkspace::new();
@@ -1773,7 +1740,7 @@ return t
         ));
     }
 
-    // RC-2 fix: mutable local with nil used in closure hook pattern (mirrors notify.lua)
+    // Mutable nil local captured by a closure hook pattern (mirrors notify.lua)
     #[test]
     fn test_rc2_mutable_upvalue_hook_pattern() {
         let mut ws = VirtualWorkspace::new();
@@ -1942,8 +1909,6 @@ return t
     #[test]
     fn test_global_inferred_type_tonumber_no_false_positive() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        // value is a global inferred as `string`; reassigning via tonumber() returns `number?`.
-        // This should NOT produce a diagnostic — the type was inferred, not explicitly annotated.
         assert!(ws.check_code_for(
             DiagnosticCode::AssignTypeMismatch,
             r#"
@@ -1954,11 +1919,9 @@ return t
     }
 
     // Annotated global (---@type string) SHOULD still produce a diagnostic on type mismatch.
-    // This confirms the fix does not regress the annotated-global case.
     #[test]
     fn test_global_annotated_type_tonumber_still_errors() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        // value is explicitly annotated as `string`; reassigning to `number?` SHOULD error.
         assert!(!ws.check_code_for(
             DiagnosticCode::AssignTypeMismatch,
             r#"

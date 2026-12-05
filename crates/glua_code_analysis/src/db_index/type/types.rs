@@ -130,7 +130,7 @@ impl PartialEq for LuaType {
             (LuaType::ConditionalInfer(a), LuaType::ConditionalInfer(b)) => a == b,
             (LuaType::Mapped(a), LuaType::Mapped(b)) => a == b,
             (LuaType::TableOf(a), LuaType::TableOf(b)) => a == b,
-            _ => false, // Different variants are never equal
+            _ => false,
         }
     }
 }
@@ -992,7 +992,6 @@ impl LuaFunctionType {
                     }
                     match owner_type {
                         Some(owner_type) => {
-                            // Some types should not be treated as methods
                             if matches!(owner_type, LuaType::Ref(_) | LuaType::Def(_))
                                 && first_param_may_not_self(t)
                             {
@@ -1190,9 +1189,7 @@ impl LuaUnionType {
             Self::Nullable(LuaType::Unknown)
         } else {
             let mut types: Vec<LuaType> = set.into_iter().collect();
-            // Deterministic ordering using discriminant-based sort key.
-            // This avoids the expensive `format!("{ty:?}")` allocation that was
-            // previously used, while preserving stable ordering across runs.
+            // Deterministic ordering using a discriminant-based sort key, stable across runs without a `format!` allocation per member.
             types.sort_by_cached_key(lua_type_sort_key);
             Self::Multi(types)
         }

@@ -523,7 +523,6 @@ pub fn try_resolve_module(
         _ => expr_type,
     };
 
-    // Compute semantic_id for the exported expression using the shared helper
     let semantic_id = compute_module_semantic_id(db, module.file_id, &module.expr);
 
     let changed = db
@@ -2727,7 +2726,6 @@ fn set_signature_to_default_call(
     let Some(LuaSemanticDeclId::Member(member_id)) = member_info.property_owner_id else {
         return None;
     };
-    // We still need another check to confirm the origin is a `Def` type
     let index_expr = LuaIndexExpr::cast(
         db.get_vfs()
             .syntax_node_around(&member_id.file_id, member_id.get_syntax_id())?,
@@ -2737,7 +2735,6 @@ fn set_signature_to_default_call(
     let LuaType::Def(decl_id) = prefix_type else {
         return None;
     };
-    // Do not add if an explicit `__call` definition already exists
     let call = db.get_operator_index().get_operators(
         &LuaOperatorOwner::Type(decl_id.clone()),
         LuaOperatorMetaMethod::Call,

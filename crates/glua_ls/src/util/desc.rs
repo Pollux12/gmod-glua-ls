@@ -205,7 +205,6 @@ pub fn find_comment_scope(
 ) -> Option<LuaTypeDeclId> {
     let parent = LuaComment::cast(desc.parent()?.parent()?)?;
 
-    // 1. Try doc tags.
     for tag in parent.get_doc_tags() {
         let name_tag = match tag {
             LuaDocTag::Class(def) => def.get_name_token()?,
@@ -221,7 +220,6 @@ pub fn find_comment_scope(
         );
     }
 
-    // Try comment owner.
     let owner = parent.get_owner()?;
     let owner_syntax_id = match owner {
         LuaAst::LuaAssignStat(stat) => {

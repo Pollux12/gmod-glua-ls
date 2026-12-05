@@ -49,7 +49,7 @@ impl From<u8> for GutterKind {
             3 => GutterKind::Method,
             4 => GutterKind::Module,
             5 => GutterKind::Override,
-            _ => GutterKind::Class, // default case
+            _ => GutterKind::Class,
         }
     }
 }

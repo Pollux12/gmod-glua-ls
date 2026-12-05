@@ -119,13 +119,11 @@ impl<'a> LuaParser<'a> {
             return SourceRange::EMPTY;
         }
 
-        // Find the previous non-trivia token
         let mut prev_index = self.token_index - 1;
         while prev_index > 0 && is_trivia_kind(self.tokens[prev_index].kind) {
             prev_index -= 1;
         }
 
-        // If we found a non-trivia token or reached the first token
         if prev_index < self.tokens.len() && !is_trivia_kind(self.tokens[prev_index].kind) {
             self.tokens[prev_index].range
         } else if prev_index == 0 {
@@ -290,7 +288,6 @@ impl<'a> LuaParser<'a> {
         }
 
         let mut trivia_token_start = comment_tokens.len();
-        // Reverse iterate over comment_tokens, removing whitespace and end-of-line tokens
         for i in (0..comment_tokens.len()).rev() {
             if matches!(
                 comment_tokens[i].kind,

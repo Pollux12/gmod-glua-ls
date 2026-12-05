@@ -3281,7 +3281,6 @@ mod test {
             "#
         ));
 
-        // Test generics
         assert!(ws.check_code_for(
             DiagnosticCode::ParamTypeMismatch,
             r#"
@@ -5162,7 +5161,6 @@ mod test {
     #[test]
     fn test_simple_type_mismatch() {
         let mut ws = VirtualWorkspace::new();
-        // Verify basic type checking works
         assert!(!ws.check_code_for(
             DiagnosticCode::ParamTypeMismatch,
             r#"

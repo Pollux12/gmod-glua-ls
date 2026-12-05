@@ -273,7 +273,6 @@ fn parse_base_field(input: &str) -> Option<String> {
 
     // Skip the root key (the gamemode name).
     let _root_key = tokens.next_token()?;
-    // Open brace.
     let open = tokens.next_token()?;
     if open != Token::Open {
         return None;
@@ -395,7 +394,7 @@ impl<'a> Tokenizer<'a> {
                 }
                 let raw = &self.bytes[start..self.pos.min(self.bytes.len())];
                 if self.pos < self.bytes.len() {
-                    self.pos += 1; // consume closing quote
+                    self.pos += 1;
                 }
                 Some(Token::Word(String::from_utf8_lossy(raw).into_owned()))
             }

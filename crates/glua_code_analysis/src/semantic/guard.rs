@@ -26,7 +26,6 @@ pub struct InferGuard {
     /// Current level's visited types (lazily allocated)
     /// Only created when we need to add a new type not in parent chain
     current: RefCell<Option<HashSet<LuaTypeDeclId>>>,
-    /// Parent guard (shared reference)
     parent: Option<Rc<InferGuard>>,
 }
 
@@ -43,19 +42,17 @@ impl InferGuard {
     /// Zero-cost operation: no HashSet allocation until first write
     pub fn fork(self: &Rc<Self>) -> Rc<Self> {
         Rc::new(Self {
-            current: RefCell::new(None), // Lazy allocation
+            current: RefCell::new(None),
             parent: Some(Rc::clone(self)),
         })
     }
 
     /// Check if a type has been visited in current branch or any parent
     pub fn check(&self, type_id: &LuaTypeDeclId) -> Result<(), InferFailReason> {
-        // Check in all parent levels first
         if self.contains_in_parents(type_id) {
             return Err(InferFailReason::RecursiveInfer);
         }
 
-        // Check in current level (if exists)
         let mut current_opt = self.current.borrow_mut();
 
         // Lazy allocation: create HashSet only when needed
@@ -65,7 +62,6 @@ impl InferGuard {
             return Err(InferFailReason::RecursiveInfer);
         }
 
-        // Mark as visited in current level
         current.insert(type_id.clone());
         Ok(())
     }
@@ -86,13 +82,11 @@ impl InferGuard {
 
     /// Check if a type has been visited (without modifying the guard)
     pub fn contains(&self, type_id: &LuaTypeDeclId) -> bool {
-        // Check current level
         if let Some(ref set) = *self.current.borrow() {
             if set.contains(type_id) {
                 return true;
             }
         }
-        // Check parents
         self.contains_in_parents(type_id)
     }
 
@@ -124,7 +118,6 @@ impl InferGuard {
     }
 
     /// Check if current level has allocated memory
-    /// Useful for debugging and performance analysis
     #[cfg(test)]
     pub fn has_allocated(&self) -> bool {
         self.current.borrow().is_some()

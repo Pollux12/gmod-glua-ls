@@ -57,7 +57,6 @@ pub fn build_signature_helper(
     };
 
     if let Some(mut help) = help {
-        // Put signatures whose parameters are all identical first
         process_best_call_params_info(&builder, &mut help.signatures);
         Some(help)
     } else {
@@ -136,7 +135,6 @@ fn build_doc_function_signature_help(
     let db = semantic_model.get_db();
     let mut current_idx = current_idx;
     let params = func_type.get_params().to_vec();
-    // Parameter info
     let mut param_infos = vec![];
     for param in params.iter() {
         let param_label = generate_param_label(db, param.clone());
@@ -225,7 +223,6 @@ fn build_sig_id_signature_help(
     if is_call_operator && !params.is_empty() && !colon_define {
         params.remove(0);
     }
-    // Parameter info
     let mut param_infos = vec![];
     for param in params.iter() {
         let param_label = generate_param_label(db, param.clone());
@@ -577,7 +574,6 @@ fn process_best_call_params_info(
         return;
     }
 
-    // Put the best parameter info first
     let mut matched = Vec::new();
     let mut unmatched = Vec::new();
 
@@ -593,7 +589,6 @@ fn process_best_call_params_info(
         }
     }
 
-    // Put matching signatures first and non-matching ones last
     signatures.extend(matched);
     signatures.extend(unmatched);
 }

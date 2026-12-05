@@ -22,5 +22,4 @@ pub fn reformat_node(node: &LuaAst, styles: &LuaCodeStyle) -> String {
     formatter.get_formatted_text()
 }
 
-// Re-export commonly used types for consumers/binaries
 pub use styles::LuaCodeStyle;

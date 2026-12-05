@@ -84,7 +84,6 @@ pub fn humanize_type(db: &DbIndex, ty: &LuaType, level: RenderLevel) -> String {
         LuaType::IntegerConst(i) => i.to_string(),
         LuaType::FloatConst(f) => {
             let s = f.to_string();
-            // If the string has no decimal point, append ".0"
             if !s.contains('.') {
                 format!("{}.0", s)
             } else {
@@ -647,7 +646,6 @@ fn humanize_table_const_type_detail_and_simple(
     let layout = TableLayout::from_level(level)?;
     let members = db.sorted_members(&member_owned)?;
 
-    // Use the custom count from DetailedCount, or the compact default for Detailed.
     let detailed_max = match level {
         RenderLevel::DetailedCount(n) => n,
         _ => DEFAULT_DETAIL_MEMBER_DISPLAY_COUNT,
@@ -690,7 +688,7 @@ fn humanize_table_const_type_detail_and_simple(
                 let member_string_len = member_string.chars().count();
                 if total_length != 0 {
                     members_string.push_str(", ");
-                    total_length += 2; // account for ", "
+                    total_length += 2;
                 }
 
                 total_length += member_string_len;

@@ -231,7 +231,6 @@ impl<'a> ShellLexer<'a> {
             }
 
             if ch == '\\' && quote != '\'' {
-                // Handle escape sequences (except in single quotes)
                 self.reader.bump();
                 if !self.reader.is_eof() {
                     self.reader.bump();
@@ -252,13 +251,11 @@ impl<'a> ShellLexer<'a> {
     fn lex_number(&mut self) -> ShellTokenKind {
         self.reader.eat_while(|c| c.is_ascii_digit());
 
-        // Check for decimal numbers
         if self.reader.current_char() == '.' && self.reader.next_char().is_ascii_digit() {
-            self.reader.bump(); // consume '.'
+            self.reader.bump();
             self.reader.eat_while(|c| c.is_ascii_digit());
         }
 
-        // Check for scientific notation
         if self.reader.current_char() == 'e' || self.reader.current_char() == 'E' {
             self.reader.bump();
             if self.reader.current_char() == '+' || self.reader.current_char() == '-' {
@@ -275,7 +272,6 @@ impl<'a> ShellLexer<'a> {
             .eat_while(|c| c.is_alphanumeric() || c == '_' || c == '-');
         let text = self.reader.current_text();
 
-        // Check if it's a shell keyword
         match text {
             "if" | "then" | "else" | "elif" | "fi" | "case" | "esac" | "for" | "while"
             | "until" | "do" | "done" | "function" | "select" | "time" | "in" | "export"
@@ -288,7 +284,6 @@ impl<'a> ShellLexer<'a> {
                 ShellTokenKind::TkKeyword
             }
 
-            // Common shell builtins
             "echo" | "printf" | "test" | "true" | "false" | "cd" | "pwd" | "ls" | "cat"
             | "grep" | "awk" | "sed" | "sort" | "uniq" | "cut" | "tr" | "head" | "tail" | "wc"
             | "find" | "xargs" | "ps" | "killall" | "top" | "htop" | "df" | "du" | "mount"
@@ -306,7 +301,6 @@ impl<'a> ShellLexer<'a> {
         if self.reader.current_char() == '$' {
             self.reader.bump();
 
-            // Handle special variable forms
             match self.reader.current_char() {
                 '{' => {
                     // ${variable} form
@@ -345,11 +339,9 @@ impl<'a> ShellLexer<'a> {
                     self.reader.bump();
                 }
                 'a'..='z' | 'A'..='Z' | '_' => {
-                    // Regular variable name
                     self.reader.eat_while(|c| c.is_alphanumeric() || c == '_');
                 }
                 _ => {
-                    // Just a $ symbol
                     return ShellTokenKind::TkDollar;
                 }
             }
@@ -388,7 +380,6 @@ fi"#;
         let mut lexer = ShellLexer::new_with_state(reader, LexerState::Normal);
         let tokens = lexer.tokenize();
 
-        // Count different token types
         let mut keyword_count = 0;
         let mut builtin_count = 0;
         let mut string_count = 0;
@@ -622,7 +613,6 @@ wait $PID"#;
         let mut lexer = ShellLexer::new_with_state(reader, LexerState::Normal);
         let tokens = lexer.tokenize();
 
-        // Count different token types
         let mut keyword_count = 0;
         let mut builtin_count = 0;
         let mut variable_count = 0;
@@ -644,7 +634,6 @@ wait $PID"#;
         println!("  Variables: {}", variable_count);
         println!("  Comments: {}", comment_count);
 
-        // Basic assertions
         assert!(keyword_count > 5, "Should find multiple keywords");
         assert!(builtin_count > 3, "Should find multiple builtins");
         assert!(variable_count >= 3, "Should find multiple variables");

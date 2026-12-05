@@ -124,31 +124,6 @@ pub(crate) fn table_backing_range_from_expr(
     }
 }
 
-// wrong implementation, should be removed
-// fn meta_type_contain_table(
-//     db: &DbIndex,
-//     cache: &mut LuaInferCache,
-//     meta_type: LuaType,
-//     table_expr: LuaTableExpr,
-// ) -> Option<LuaType> {
-//     let meta_members =
-//         find_members_with_key(db, &meta_type, LuaMemberKey::name("__index"), true)?;
-//     for member in meta_members {
-//         let index_members = find_members(db, &member.typ)?;
-//         let table_type = infer_expr(db, cache, LuaExpr::TableExpr(table_expr.clone())).ok()?;
-//         let table_members = find_members(db, &table_type)?;
-//         // If index_members contains all members of table_members, return meta_type
-//         if table_members.iter().all(|table_member| {
-//             index_members
-//                 .iter()
-//                 .any(|index_member| index_member.key.to_path() == table_member.key.to_path())
-//         }) {
-//             return Some(meta_type);
-//         }
-//     }
-//     None
-// }
-
 /// Outcome of looking for a metatable's `__index`.
 enum MetatableIndex {
     /// `__index` resolved to this type.

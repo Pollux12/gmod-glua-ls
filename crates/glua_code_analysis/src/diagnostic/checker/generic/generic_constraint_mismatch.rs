@@ -236,7 +236,8 @@ fn check_param(
     substitutor: &TypeSubstitutor,
 ) -> ParamVerdict {
     let mut findings = Findings::default();
-    // Should first be constrained to a single type through generic gymnastics before checking
+    // TODO: resolve generic/template param types to a single concrete type via the
+    // substitutor before checking, instead of matching each template kind's constraint separately
     match param_type {
         LuaType::StrTplRef(str_tpl_ref) => {
             let extend_type = str_tpl_ref.get_constraint().cloned().map(|ty| {

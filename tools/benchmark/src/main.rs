@@ -668,7 +668,6 @@ async fn run() {
         load_configs(config_files, None)
     };
 
-    // Ensure GMod is enabled and annotations are loaded
     emmyrc.gmod.enabled = true;
     emmyrc.pre_process_emmyrc(&large_path);
     results.push(BenchmarkResult {
@@ -704,7 +703,6 @@ async fn run() {
     analysis.update_config(Arc::new(emmyrc.clone()));
     analysis.init_std_lib();
 
-    // Add annotations as library workspace
     analysis.add_library_workspace(annotations_path.clone());
 
     // The server resolves the gamemode base and loads it as a library, so a
@@ -735,7 +733,6 @@ async fn run() {
         analysis.add_library_workspace(library.clone());
     }
 
-    // Add main workspace
     let main_folders = scope_workspace_folder(
         &WorkspaceFolder::new(large_path.clone(), false),
         &emmyrc.gmod,
@@ -761,7 +758,6 @@ async fn run() {
     );
     workspace_folders.extend(main_folders);
 
-    // Add library paths from config
     for lib in &emmyrc.workspace.library {
         let path = PathBuf::from(lib.get_path().clone());
         if path != annotations_path {
@@ -1097,7 +1093,6 @@ async fn run() {
         }
     }
 
-    // Output results
     eprintln!();
     eprintln!("========================================");
     eprintln!("BENCHMARK RESULTS");

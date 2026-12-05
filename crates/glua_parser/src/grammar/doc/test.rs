@@ -2102,14 +2102,12 @@ Syntax(Chunk)@0..88
         let tree = LuaParser::parse(code, ParserConfig::default());
         let result = format!("{:#?}", tree.get_red_root());
 
-        // Verify that we have the correct nested structure
         assert!(result.contains("IndexExpr"));
         assert!(result.contains("NameExpr"));
         assert!(result.contains("TkDot"));
         assert!(result.contains("obj"));
         assert!(result.contains("string"));
 
-        // Print the actual result for debugging
         println!("Actual AST structure:\n{}", result);
     }
 
@@ -3138,11 +3136,6 @@ Syntax(Chunk)@0..137
         ---@attribute check_point(x: string, y: number)
         ---@[Skip, check_point("a", 0)]
         "#;
-        // print_ast(code);
-        // print_ast(r#"
-        // ---@alias a fun(x: string, y: number)
-        // check_point("a", 0)
-        // "#);
         let result = r#"
 Syntax(Chunk)@0..105
   Syntax(Block)@0..105
@@ -3422,7 +3415,6 @@ Syntax(Chunk)@0..102
         ---  readonly [P in K]+?: T[P];
         ---}
         "#;
-        // print_ast(code);
         let result = r#"
 Syntax(Chunk)@0..110
   Syntax(Block)@0..110

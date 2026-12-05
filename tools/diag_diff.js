@@ -4,7 +4,7 @@ const fs = require('fs');
 function load(p) {
   const arr = JSON.parse(fs.readFileSync(p, 'utf8'));
   // arr: [{ uri?, diagnostics: [...] }, ...]  (per-file)
-  const set = new Map(); // key -> count
+  const set = new Map();
   let total = 0;
   for (const file of arr) {
     const uri = file.uri || file.path || file.file || '';

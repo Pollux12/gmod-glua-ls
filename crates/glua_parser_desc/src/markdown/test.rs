@@ -266,7 +266,6 @@ mod tests {
 --- <Scope><Link>[link]</Link><Markup>:</Markup> <Link>https://example.com</Link></Scope>
 "#;
 
-        // print_result(&code, Box::new(MdParser::new(None)));
         test(&code, Box::new(MarkdownParser::new(None)), &expected).or_fail()?;
         Ok(())
     }
