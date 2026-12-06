@@ -6,10 +6,10 @@ use glua_parser::{
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
-    DbIndex, FileId, FuncGenericBinding, FuncGenericBindingState, GenericTplId, InferFailReason,
-    LuaAliasCallKind, LuaAliasCallType, LuaDeclId, LuaInferCache, LuaMemberId, LuaMemberInfo,
-    LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod, LuaSemanticDeclId, LuaType,
-    LuaTypeCache, TplContext, TypeOps, TypeSubstitutor, VariadicType,
+    DbIndex, FileId, FuncGenericBinding, FuncGenericBindingState, GenericTplId, InFiled,
+    InferFailReason, LuaAliasCallKind, LuaAliasCallType, LuaDeclId, LuaInferCache, LuaMemberId,
+    LuaMemberInfo, LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod,
+    LuaSemanticDeclId, LuaType, LuaTypeCache, TplContext, TypeOps, TypeSubstitutor, VariadicType,
     compilation::analyzer::{
         common::TypeCacheWriteMode, dynamic_field::for_range_pairs_source_for_var,
         is_provably_builtin_iterator_call, writes_own_pairs_key,
@@ -89,8 +89,7 @@ pub fn analyze_for_range_stat(
 }
 
 /// Whether this loop's variable types come from enumerating a table's
-/// member map, the union [`try_infer_pairs_iter_types_from_table_members`]
-/// builds.
+/// member map, the union [`try_infer_pairs_iter_types_from_call`] builds.
 pub fn iterates_table_member_map(
     db: &DbIndex,
     file_id: FileId,
@@ -100,6 +99,7 @@ pub fn iterates_table_member_map(
         return false;
     };
     is_global_pairs_call(db, file_id, &call_expr)
+        && !pairs_call_has_explicit_type(db, file_id, &call_expr)
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +472,9 @@ fn try_infer_pairs_iter_types_from_call(
     cache: &mut LuaInferCache,
     call_expr: &glua_parser::LuaCallExpr,
 ) -> Result<Option<VariadicType>, InferFailReason> {
+    if pairs_call_has_explicit_type(db, cache.get_file_id(), call_expr) {
+        return Ok(None);
+    }
     let Some(args_list) = call_expr.get_args_list() else {
         return Ok(None);
     };
@@ -959,6 +962,16 @@ fn member_key_stable_key(key: &LuaMemberKey) -> (u8, String) {
         LuaMemberKey::Name(name) => (2, name.to_string()),
         LuaMemberKey::ExprType(typ) => (3, format!("{typ:?}")),
     }
+}
+
+fn pairs_call_has_explicit_type(
+    db: &DbIndex,
+    file_id: FileId,
+    call_expr: &glua_parser::LuaCallExpr,
+) -> bool {
+    db.get_type_index()
+        .get_type_cache(&InFiled::new(file_id, call_expr.get_syntax_id()).into())
+        .is_some_and(LuaTypeCache::is_doc)
 }
 
 fn is_global_pairs_call(

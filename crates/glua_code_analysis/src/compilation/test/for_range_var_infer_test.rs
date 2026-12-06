@@ -334,6 +334,35 @@ mod test {
     }
 
     #[test]
+    fn pairs_call_as_annotation_owns_the_loop_var_types() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+
+        ws.def(
+            r#"
+            local t = { x = 1 }
+
+            for k, v in pairs(t) --[[@as fun(): integer, string]] do
+                annotated_key = k
+                annotated_value = v
+            end
+
+            for k, v in (pairs(t) --[[@as fun(): integer, string]]) do
+                parenthesized_value = v
+            end
+
+            for k, v in pairs(t) do
+                plain_value = v
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("annotated_key"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("annotated_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("parenthesized_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("plain_value"), LuaType::IntegerConst(1));
+    }
+
+    #[test]
     fn test_issue_291() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 
