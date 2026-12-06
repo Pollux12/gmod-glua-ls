@@ -3298,7 +3298,7 @@ impl Engine {
         // `parked_roots` finds no qualifying loop at all, the full workspace
         // search from `self.settled_on` cannot find one containing a parked
         // member either.
-        let precheck_loops = {
+        let has_parked_loop = {
             let _pre = crate::profile::PhaseGuard::new("release: loops precheck");
             db.reader_graph()
                 .read_loops(parked_roots, DerivationKind::closes_loops, |lp| {
@@ -3309,34 +3309,9 @@ impl Engine {
                     }) && self.loop_moved_from_outside(db, lp, &parked)
                 })
                 .into_iter()
-                .filter(|lp| lp.iter().any(|member| parked.contains(member)))
-                .collect::<Vec<_>>()
+                .any(|lp| lp.iter().any(|member| parked.contains(member)))
         };
-        if precheck_loops.is_empty() {
-            return false;
-        }
-        let survives_filter = {
-            let _filter = crate::profile::PhaseGuard::new("release: loops filter");
-            let graph = db.reader_graph();
-            let members = graph
-                .co_producers_of(precheck_loops.iter().flatten().copied())
-                .into_iter()
-                .collect::<FxHashSet<_>>();
-            let sources = self.stale_sources.iter().flat_map(|file_id| {
-                graph
-                    .derivations_of_file(*file_id)
-                    .filter(|id| id.kind == DerivationKind::Source)
-            });
-            let upstream = released
-                .iter()
-                .copied()
-                .filter(|reader| !members.contains(reader))
-                .chain(sources);
-            !graph
-                .filter_loops_not_downstream_of_derivs(upstream, precheck_loops, |_| true)
-                .is_empty()
-        };
-        if !survives_filter {
+        if !has_parked_loop {
             return false;
         }
         // Statements that settled on a moved fact root loops too, so a loop
@@ -6658,6 +6633,102 @@ print(tuned{index})"
         engine.commit_group(db, &group, &moved);
 
         assert_eq!(settled_reads(&engine), expected);
+    }
+
+    #[test]
+    fn a_parked_loop_through_a_nonclosing_co_producer_is_cleared_before_the_release() {
+        let mut ws = VirtualWorkspace::new();
+        let db = ws.get_db_mut();
+        let first = statement(0);
+        let second = statement(10);
+        let reader = statement(20);
+        let pass = DerivationId::new(
+            DerivationKind::AccessorFunc,
+            FileId::new(FILE),
+            LuaSyntaxId::new(
+                LuaSyntaxKind::Block.into(),
+                TextRange::at(TextSize::new(40), TextSize::new(1)),
+            ),
+        );
+        let outside = statement(50);
+        let shared = moved_key(100);
+        let looped = moved_key(101);
+        let read = moved_key(102);
+        let passed = moved_key(103);
+        let upstream = moved_key(104);
+        {
+            let graph = db.reader_graph_mut();
+            graph.replace(
+                first,
+                vec![(looped.clone(), Some(0)), (passed.clone(), Some(0))],
+                vec![shared.clone()],
+                |_| 0,
+            );
+            graph.replace(
+                second,
+                vec![(shared.clone(), Some(0)), (upstream.clone(), Some(0))],
+                vec![looped.clone()],
+                |_| 0,
+            );
+            graph.replace(
+                reader,
+                vec![(shared.clone(), Some(0))],
+                vec![read.clone()],
+                |_| 0,
+            );
+            graph.replace(
+                pass,
+                vec![(read.clone(), Some(0))],
+                vec![shared.clone(), passed.clone()],
+                |_| 0,
+            );
+            graph.replace(outside, Vec::new(), vec![upstream.clone()], |_| 0);
+        }
+        let released = vec![first, second, reader];
+        let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
+        // What two members settled on before the release: `passed` is only the
+        // nonclosing pass's, `upstream` is from outside the loop.
+        engine.settled_on.insert(
+            first,
+            vec![Moved {
+                key: passed.clone(),
+                seen: 1,
+                settled: false,
+            }],
+        );
+        engine.settled_on.insert(
+            second,
+            vec![Moved {
+                key: upstream.clone(),
+                seen: 1,
+                settled: false,
+            }],
+        );
+
+        let mut early = vec![first, second];
+        early.sort();
+        let mut full = vec![first, second, reader, pass];
+        full.sort();
+        assert_eq!(
+            db.reader_graph().read_loops(
+                released.iter().copied(),
+                DerivationKind::closes_loops,
+                |_| true
+            ),
+            [early]
+        );
+        assert_eq!(
+            db.reader_graph().read_loops(
+                with_co_producers(db, released.iter().copied()),
+                DerivationKind::closes_loops,
+                |_| true
+            ),
+            [full]
+        );
+        assert!(
+            engine.clear_parked_loops(db, &released),
+            "the release-time search skipped a loop the full search clears"
+        );
     }
 
     #[test]
