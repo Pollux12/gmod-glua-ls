@@ -2256,6 +2256,7 @@ impl Engine {
         let group = &group.members;
         let settled = db.analysis_stage() == AnalysisStage::Closed;
         let has_moved_from = !self.moved_from.is_empty();
+        let mut task_moved = moved_in_task.iter().peekable();
         for (idx, member) in group.iter().enumerate() {
             if *member != id {
                 self.stats
@@ -2274,18 +2275,21 @@ impl Engine {
             } else {
                 Vec::new()
             };
-            if member.kind.is_statement() {
-                if !moved_in_task.is_empty() {
-                    for (member_idx, key, seen) in moved_in_task {
-                        if *member_idx == idx && moved.iter().all(|moved| moved.key != *key) {
-                            moved.push(Moved {
-                                key: key.clone(),
-                                seen: *seen,
-                                settled,
-                            });
-                        }
-                    }
+            let statement = member.kind.is_statement();
+            while let Some((member_idx, key, seen)) = task_moved.peek() {
+                if *member_idx != idx {
+                    break;
                 }
+                if statement && moved.iter().all(|held| held.key != *key) {
+                    moved.push(Moved {
+                        key: key.clone(),
+                        seen: *seen,
+                        settled,
+                    });
+                }
+                task_moved.next();
+            }
+            if statement {
                 self.settled_on(*member, moved);
             }
         }
@@ -5070,7 +5074,8 @@ struct GroupRun {
     records: Vec<(usize, Vec<derivation::Fingerprint>)>,
     /// For each member that had moved reads, `(member_idx, key, seen)` for
     /// reads of its record from before the superstep that an earlier group
-    /// of the task moved. Flat so the common empty case makes zero allocations.
+    /// of the task moved, listed by member index in group order. Flat so the
+    /// common empty case makes zero allocations.
     moved: Vec<(usize, HashedKey, derivation::Fingerprint)>,
     rerun: bool,
     elapsed: Option<std::time::Duration>,
@@ -6573,6 +6578,86 @@ print(tuned{index})"
         let settled = settle(db, &mut engine, &trio, &[WRITER, THIRD]);
 
         assert_eq!((settled, copied(db)), (true, Some(LuaType::String)));
+    }
+
+    fn moved_key(position: u32) -> HashedKey {
+        HashedKey::new(FactKey::type_cache(&owner(position)))
+    }
+
+    fn settled_reads(engine: &Engine) -> Vec<(DerivationId, Vec<(HashedKey, u64, bool)>)> {
+        let mut members = engine
+            .settled_on
+            .iter()
+            .map(|(member, moved)| {
+                let moved = moved
+                    .iter()
+                    .map(|moved| (moved.key.clone(), moved.seen, moved.settled))
+                    .collect::<Vec<_>>();
+                (*member, moved)
+            })
+            .collect::<Vec<_>>();
+        members.sort_by_key(|(member, _)| *member);
+        members
+    }
+
+    #[test]
+    fn a_group_takes_its_moved_reads_by_member_and_keeps_the_earlier_sights() {
+        let mut ws = VirtualWorkspace::new();
+        let db = ws.get_db_mut();
+        let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
+        let first = statement(0);
+        let second = statement(10);
+        let source = DerivationId::new(
+            DerivationKind::Source,
+            FileId::new(FILE),
+            LuaSyntaxId::new(
+                LuaSyntaxKind::Block.into(),
+                TextRange::at(TextSize::new(0), TextSize::new(1)),
+            ),
+        );
+        let third = statement(20);
+        let mut group = PlannedGroup {
+            members: vec![first, second, source, third],
+            rerun: false,
+            entries: vec![(first, Reason::Changed)],
+        };
+        engine.moved_from.insert(
+            second,
+            vec![Moved {
+                key: moved_key(1),
+                seen: 7,
+                settled: false,
+            }],
+        );
+        let mut moved = vec![
+            (0, moved_key(0), 1),
+            (1, moved_key(1), 2),
+            (1, moved_key(2), 3),
+            (1, moved_key(2), 4),
+            (2, moved_key(3), 5),
+            (3, moved_key(4), 6),
+        ];
+        let settled = db.analysis_stage() == AnalysisStage::Closed;
+        let mut expected = vec![
+            (first, vec![(moved_key(0), 1, settled)]),
+            (
+                second,
+                vec![(moved_key(1), 7, false), (moved_key(2), 3, settled)],
+            ),
+            (third, vec![(moved_key(4), 6, settled)]),
+        ];
+        for idx in 4..512 {
+            let position = idx as u32 * 10;
+            let member = statement(position);
+            let key = moved_key(position);
+            group.members.push(member);
+            moved.push((idx, key.clone(), 1));
+            expected.push((member, vec![(key, 1, settled)]));
+        }
+
+        engine.commit_group(db, &group, &moved);
+
+        assert_eq!(settled_reads(&engine), expected);
     }
 
     #[test]
