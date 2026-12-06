@@ -2677,35 +2677,16 @@ fn infer_custom_type_member(
         {
             return Ok(member_type);
         }
-        if let Some(member_item) = db.get_member_index().get_member_item(&global_owner, &key) {
-            let resolved = member_item.resolve_type_with_realm_at_offset(
-                db,
-                &cache.get_file_id(),
-                access_position,
-            );
-            let decl_backed_type = resolve_decl_backed_global_path_member_type(
-                db,
-                member_item,
-                &cache.get_file_id(),
-                key.clone(),
-                Some(access_position),
-            );
-            if let Some(module_decl_type) = decl_backed_type.clone()
-                && resolved
-                    .as_ref()
-                    .is_ok_and(|resolved_type| resolved_type.is_table())
-            {
-                return Ok(module_decl_type);
-            }
-            if resolved.is_ok() {
-                return resolved;
-            }
-
-            if let Some(module_decl_type) = decl_backed_type {
-                return Ok(module_decl_type);
-            }
-
-            return resolved;
+        match resolve_global_path_member(
+            db,
+            &global_owner,
+            &key,
+            cache.get_file_id(),
+            access_position,
+            None,
+        ) {
+            Err(InferFailReason::FieldNotFound) => {}
+            result => return result,
         }
     }
     let local_class_member_ids =
@@ -3698,23 +3679,37 @@ fn infer_global_path_member(
     };
 
     let owner = LuaMemberOwner::GlobalPath(GlobalId::new(&prefix_path));
-    let Some(member_item) = db.get_member_index().get_member_item(&owner, &member_key) else {
+    resolve_global_path_member(
+        db,
+        &owner,
+        &member_key,
+        cache.get_file_id(),
+        index_expr.get_position(),
+        source_min_position.as_ref(),
+    )
+}
+
+fn resolve_global_path_member(
+    db: &DbIndex,
+    owner: &LuaMemberOwner,
+    member_key: &LuaMemberKey,
+    file_id: FileId,
+    access_position: TextSize,
+    source_min_position: Option<&InFiled<TextSize>>,
+) -> InferResult {
+    let Some(member_item) = db.get_member_index().get_member_item(owner, member_key) else {
         return Err(InferFailReason::FieldNotFound);
     };
 
-    let access_position = index_expr.get_position();
-    let mut visible_member_ids = member_item.visible_member_ids_with_realm_at_offset(
-        db,
-        &cache.get_file_id(),
-        access_position,
-    );
+    let mut visible_member_ids =
+        member_item.visible_member_ids_with_realm_at_offset(db, &file_id, access_position);
     if let Some(source_min_position) = source_min_position {
         visible_member_ids.retain(|member_id| {
             source_survives_table_generation_cutoff(
                 db,
                 member_id.file_id,
                 member_id.get_position(),
-                &source_min_position,
+                source_min_position,
             )
         });
     }
@@ -3727,7 +3722,7 @@ fn infer_global_path_member(
     let decl_backed_type = resolve_decl_backed_global_path_member_type(
         db,
         &visible_item,
-        &cache.get_file_id(),
+        &file_id,
         member_key.clone(),
         Some(access_position),
     );
@@ -4764,6 +4759,27 @@ mod union_member_tests {
             finish_union_member_inference(Vec::new(), false, Some(reason.clone())),
             Err(reason)
         );
+    }
+
+    #[test]
+    fn an_unfinished_member_write_can_read_the_inherited_value() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def_file(
+            "lua/autorun/client/counter.lua",
+            r#"
+            ---@class BaseCounter
+            ---@field Remaining integer
+            local BaseCounter = {}
+
+            ---@class Counter: BaseCounter
+            Counter = {}
+
+            Counter.Remaining = Counter.Remaining - 1
+            local remaining = Counter.Remaining
+            "#,
+        );
+
+        assert_eq!(ws.local_ty(file_id, "remaining"), LuaType::Integer);
     }
 
     #[test]
