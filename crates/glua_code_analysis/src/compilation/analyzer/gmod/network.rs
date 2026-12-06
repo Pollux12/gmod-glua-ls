@@ -1540,6 +1540,34 @@ impl NetCollectCtx<'_> {
         let db = self.site.db;
         composed(&mut self.compositions.ops, id, || helper_walk(db, id))
     }
+
+    /// Whether expanding `id` never reaches a helper already being expanded.
+    /// Such an expansion leaves nothing out for any root, so its registrations
+    /// answer for every caller; one that can re-enter a helper registers
+    /// whatever that helper's position in the root's expansion lets it.
+    fn cut_free(&mut self, id: &HelperId) -> bool {
+        self.cut_free_walk(id, &mut Vec::new())
+    }
+
+    fn cut_free_walk(&mut self, id: &HelperId, path: &mut Vec<HelperId>) -> bool {
+        if let Some(&known) = self.memo.cut_free.get(id) {
+            return known;
+        }
+        if path.contains(id) {
+            return false;
+        }
+        let helper = self.helper(id);
+        path.push(id.clone());
+        let cut_free = helper
+            .calls
+            .iter()
+            .filter(|call| !call.nested() && call.role.is_none())
+            .filter_map(|call| call.target.as_ref())
+            .all(|target| !self.reach(target).receive || self.cut_free_walk(target, path));
+        path.pop();
+        self.memo.cut_free.insert(id.clone(), cut_free);
+        cut_free
+    }
 }
 
 /// A file's compositions of the helpers its calls expand into that depend on
@@ -1613,15 +1641,17 @@ struct CachedReceiveBody {
 
 /// One evaluation's compositions under the caller's bindings, which can
 /// depend on the literals the caller binds, so each key carries the
-/// bindings. Only answers that assumed nothing about a helper still open on
-/// the composition stack are stored, so a recursion cycle is never answered
-/// from a pruned expansion.
+/// bindings. A receive body is stored only for a helper whose expansion
+/// cannot re-enter one already being expanded: where it can, what the
+/// expansion leaves out depends on which helpers the root had open, so
+/// another root cannot answer with it.
 #[derive(Default)]
 struct HelperMemo {
     /// The consensus `net.Start` message.
     start_message: HashMap<HelperBindingsKey, Option<String>>,
     send_body: HashMap<HelperBoundKey, Vec<CachedSendBody>>,
     receive_body: HashMap<HelperBoundKey, Vec<CachedReceiveBody>>,
+    cut_free: HashMap<HelperId, bool>,
 }
 
 /// The transaction written at `call_expr`, a statement of `block`: the
@@ -2570,8 +2600,8 @@ fn helper_receive_body(
     for (cid, scc) in sccs.iter().enumerate() {
         if scc.len() == 1 {
             let v = scc[0];
-            let bodies = if let Some(memo) = &nodes[v].from_memo {
-                memo.clone()
+            let bodies = if let Some(memo) = nodes[v].from_memo.take() {
+                memo
             } else {
                 let mut out = nodes[v].direct.clone();
                 for &w in &nodes[v].edges {
@@ -2579,11 +2609,13 @@ fn helper_receive_body(
                         out.extend(results[w].iter().cloned());
                     }
                 }
+                if ctx.cut_free(&nodes[v].key.0) {
+                    ctx.memo
+                        .receive_body
+                        .insert(nodes[v].key.clone(), out.clone());
+                }
                 out
             };
-            ctx.memo
-                .receive_body
-                .insert(nodes[v].key.clone(), bodies.clone());
             results[v] = bodies;
         } else {
             // Cyclic SCC: each member contributes its direct registrations and
@@ -2600,9 +2632,6 @@ fn helper_receive_body(
                 }
             }
             for &v in &ordered {
-                ctx.memo
-                    .receive_body
-                    .insert(nodes[v].key.clone(), combined.clone());
                 results[v] = combined.clone();
             }
         }
