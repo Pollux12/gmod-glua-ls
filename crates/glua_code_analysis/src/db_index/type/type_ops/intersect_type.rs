@@ -111,7 +111,7 @@ fn intersect_type_ref(db: &DbIndex, source: &LuaType, target: &LuaType) -> LuaTy
             }
         }
         // union ∩ union: (A | B) ∩ (C | D) = (A ∩ C) | (A ∩ D) | (B ∩ C) | (B ∩ D)
-        (LuaType::Union(left), LuaType::Union(right)) => intersect_unions(db, source, left, right),
+        (LuaType::Union(left), LuaType::Union(right)) => intersect_unions(db, left, right),
         // same type
         (left, right) if left == right => source.clone(),
         _ => LuaType::Never,
@@ -140,14 +140,13 @@ fn can_short_circuit_same_union(db: &DbIndex, u: &LuaUnionType) -> bool {
     })
 }
 
-fn intersect_unions(
-    db: &DbIndex,
-    source: &LuaType,
-    left: &Arc<LuaUnionType>,
-    right: &Arc<LuaUnionType>,
-) -> LuaType {
+fn intersect_unions(db: &DbIndex, left: &Arc<LuaUnionType>, right: &Arc<LuaUnionType>) -> LuaType {
+    if left.is_empty() || right.is_empty() {
+        return LuaType::Never;
+    }
+
     if (Arc::ptr_eq(left, right) || left == right) && can_short_circuit_same_union(db, left) {
-        return source.clone();
+        return LuaType::Union(left.clone());
     }
 
     let left_len = union_len(left);
@@ -203,7 +202,9 @@ fn intersect_unions(
             }
             LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) => {
                 right_int_consts.push(r);
-                right_numbers.push(r);
+                if r.is_number() {
+                    right_numbers.push(r);
+                }
             }
             LuaType::FloatConst(_) => {
                 right_numbers.push(r);
@@ -269,7 +270,7 @@ fn intersect_unions(
                 if right_has_integer {
                     push_non_never(LuaType::IntegerConst(*i));
                 }
-                if right_has_number {
+                if right_has_number && real_l.is_number() {
                     push_non_never(LuaType::Number);
                 }
                 if right_exact.contains(real_l) {
@@ -393,6 +394,106 @@ mod tests {
             LuaType::Never
         } else {
             LuaType::from_vec(result_types)
+        }
+    }
+
+    fn union(types: Vec<LuaType>) -> LuaType {
+        LuaType::Union(LuaUnionType::from_vec(types).into())
+    }
+
+    #[test]
+    fn intersecting_empty_unions_is_never() {
+        let db = DbIndex::new();
+        let empty = union(Vec::new());
+        assert!(matches!(&empty, LuaType::Union(u) if u.is_empty()));
+
+        assert_eq!(
+            intersect_type(&db, empty.clone(), empty.clone()),
+            LuaType::Never
+        );
+        assert_eq!(
+            intersect_type(&db, empty.clone(), LuaType::String),
+            LuaType::Never
+        );
+        assert_eq!(intersect_type(&db, LuaType::String, empty), LuaType::Never);
+    }
+
+    #[test]
+    fn nullable_alias_intersection_returns_the_nullable_union() {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def_file("nullable_alias.lua", "---@alias MaybeName string?");
+        let db = ws.analysis.compilation.get_db();
+        let alias = LuaType::Ref(
+            db.get_type_index()
+                .find_type_decl(file, "MaybeName")
+                .expect("the alias is declared")
+                .get_id(),
+        );
+        let nullable = get_real_type(db, &alias)
+            .expect("the alias resolves")
+            .clone();
+        assert_eq!(nullable, union(vec![LuaType::String, LuaType::Nil]));
+
+        let alias_with_union = intersect_type(db, alias, nullable.clone());
+        assert_eq!(alias_with_union, nullable);
+        assert!(alias_with_union.is_nullable());
+
+        let union_with_union = intersect_type(db, nullable.clone(), nullable.clone());
+        assert_eq!(union_with_union, nullable);
+        assert!(union_with_union.is_nullable());
+    }
+
+    #[test]
+    fn doc_integer_literals_intersect_number_as_never() {
+        let db = DbIndex::new();
+        let literal = LuaType::DocIntegerConst(4);
+
+        assert_eq!(
+            intersect_type(&db, LuaType::Number, literal.clone()),
+            LuaType::Never
+        );
+        assert_eq!(
+            intersect_type(&db, literal.clone(), LuaType::Number),
+            LuaType::Never
+        );
+
+        let padded = |ty: LuaType| {
+            union(vec![
+                ty,
+                LuaType::Table,
+                LuaType::Function,
+                LuaType::Nil,
+                LuaType::Boolean,
+            ])
+        };
+        let tail = |ty: LuaType| union(vec![ty, LuaType::String, LuaType::Thread, LuaType::Never]);
+
+        for (left, right, expected) in [
+            (
+                padded(LuaType::Number),
+                tail(literal.clone()),
+                LuaType::Never,
+            ),
+            (
+                padded(literal.clone()),
+                tail(LuaType::Number),
+                LuaType::Never,
+            ),
+            (
+                padded(LuaType::Integer),
+                tail(literal.clone()),
+                LuaType::IntegerConst(4),
+            ),
+        ] {
+            let (LuaType::Union(left_members), LuaType::Union(right_members)) = (&left, &right)
+            else {
+                panic!("expected unions");
+            };
+            assert!(
+                union_len(left_members) * union_len(right_members) > 16,
+                "the intersection has to take the bucketed path"
+            );
+            assert_eq!(intersect_type(&db, left, right), expected);
         }
     }
 
