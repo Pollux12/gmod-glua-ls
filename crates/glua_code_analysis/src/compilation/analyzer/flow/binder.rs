@@ -738,11 +738,14 @@ impl<'a> FlowBinder<'a> {
             }
         }
         if !self.name_aliases.is_empty() {
+            let mut seen = None;
             let mut i = 0;
             while i < names.len() {
                 if let Some(aliases) = self.name_aliases.get(&names[i]) {
+                    let seen =
+                        seen.get_or_insert_with(|| names.iter().cloned().collect::<FxHashSet<_>>());
                     for alias in aliases {
-                        if !names.contains(alias) {
+                        if seen.insert(alias.clone()) {
                             names.push(alias.clone());
                         }
                     }
@@ -789,10 +792,10 @@ impl<'a> FlowBinder<'a> {
 }
 
 fn expr_may_narrow_realm(expr: &LuaExpr) -> bool {
-    if crate::compilation::analyzer::gmod::realm_from_condition(expr).is_some() {
-        return true;
-    }
     match expr {
+        LuaExpr::NameExpr(_) => {
+            crate::compilation::analyzer::gmod::realm_from_condition(expr).is_some()
+        }
         LuaExpr::ParenExpr(p) => p
             .get_expr()
             .is_some_and(|inner| expr_may_narrow_realm(&inner)),
