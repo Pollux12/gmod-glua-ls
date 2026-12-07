@@ -4909,7 +4909,7 @@ fn synthesize_scripted_class_registration(
 }
 
 /// The base a registration call gives the table: its `Base`, the last
-/// `DEFINE_BASECLASS` before the call, or the default of its kind (a weapon's
+/// valid `DEFINE_BASECLASS` before the call, or the default of its kind (a weapon's
 /// `weapon_base`, an entity's base by its `Type`).
 fn resolve_registered_class_base(
     db: &DbIndex,
@@ -4928,8 +4928,8 @@ fn resolve_registered_class_base(
         .define_baseclass_calls
         .iter()
         .rev()
-        .find(|call| call.syntax_id.get_range().start() < register_position)
-        .and_then(
+        .filter(|call| call.syntax_id.get_range().start() < register_position)
+        .find_map(
             |call| match call.literal_args.get(call.inheritance_name_arg_idx()) {
                 Some(Some(GmodClassCallLiteral::String(name))) if !name.is_empty() => {
                     Some((name.clone(), call.syntax_id.get_range()))

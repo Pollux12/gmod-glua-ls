@@ -78,6 +78,18 @@ impl Default for LogHandle {
 }
 
 impl LogHandle {
+    pub(super) fn try_reset(handle: &mut Arc<Self>) -> bool {
+        let Some(inner) = Arc::get_mut(handle) else {
+            return false;
+        };
+        if inner.window.get().is_some() {
+            return false;
+        }
+        *inner.start.get_mut() = u32::MAX;
+        *inner.end.get_mut() = 0;
+        true
+    }
+
     /// Widens the window to cover a memo computed from `start..end`. Only the
     /// thread recording the evaluation calls it, before the log is frozen.
     fn cover(&self, start: u32, end: u32) {
@@ -89,6 +101,16 @@ impl LogHandle {
         }
         if end > self.end.load(Ordering::Relaxed) {
             self.end.store(end, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn window_bounds(&self, len: usize) -> (usize, usize) {
+        let start = self.start.load(Ordering::Relaxed);
+        let end = self.end.load(Ordering::Relaxed);
+        if start <= end {
+            ((start as usize).min(len), (end as usize).min(len))
+        } else {
+            (0, 0)
         }
     }
 
@@ -104,7 +126,33 @@ impl LogHandle {
             u32::try_from(log.len()).expect("fewer than 2^32 reads"),
             Ordering::Relaxed,
         );
-        let _ = self.window.set(log[start as usize..end as usize].into());
+        let boxed: Box<[KeyIdx]> = if start == end {
+            Box::new([])
+        } else {
+            log[start as usize..end as usize].into()
+        };
+        let _ = self.window.set(boxed);
+    }
+
+    pub(super) fn freeze_owned(&self, mut log: Vec<KeyIdx>) {
+        if self.window.get().is_some() {
+            return;
+        }
+        let start = self.start.load(Ordering::Relaxed);
+        let end = self.end.load(Ordering::Relaxed);
+        let (start, end) = if start <= end { (start, end) } else { (0, 0) };
+        let len = u32::try_from(log.len()).expect("fewer than 2^32 reads");
+        self.start.store(start, Ordering::Relaxed);
+        self.end.store(len, Ordering::Relaxed);
+        let boxed: Box<[KeyIdx]> = if start == end {
+            Box::new([])
+        } else if start == 0 && end <= len && log.capacity() - (end as usize) <= 8 {
+            log.truncate(end as usize);
+            log.into_boxed_slice()
+        } else {
+            log[start as usize..end as usize].into()
+        };
+        let _ = self.window.set(boxed);
     }
 
     /// The reads `start..end` of the frozen log, as slicing the whole log

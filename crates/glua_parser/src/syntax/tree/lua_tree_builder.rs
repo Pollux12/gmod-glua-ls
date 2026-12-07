@@ -21,16 +21,17 @@ impl<'a> LuaTreeBuilder<'a> {
         events: Vec<MarkEvent>,
         node_cache: Option<&'a mut NodeCache>,
     ) -> Self {
+        let event_count = events.len();
         match node_cache {
             Some(cache) => LuaTreeBuilder {
                 text,
                 events,
-                green_builder: LuaGreenNodeBuilder::with_cache(cache),
+                green_builder: LuaGreenNodeBuilder::with_cache_and_capacity(cache, event_count),
             },
             None => LuaTreeBuilder {
                 text,
                 events,
-                green_builder: LuaGreenNodeBuilder::new(),
+                green_builder: LuaGreenNodeBuilder::with_capacity(event_count),
             },
         }
     }

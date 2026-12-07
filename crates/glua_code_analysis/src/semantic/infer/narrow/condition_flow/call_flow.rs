@@ -1463,7 +1463,7 @@ fn typed_literal_field_has_writes(
             })
             || crate::dynamic_field_owner_of(db, owner).is_some_and(|owner| match &member_key {
                 LuaMemberKey::Name(name) => db
-                    .get_dynamic_field_index()
+                    .dynamic_field_index_for_field(&owner, name.as_str(), false)
                     .field_definitions(&owner, name.as_str())
                     .iter()
                     .any(|definition| {

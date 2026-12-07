@@ -367,56 +367,78 @@ fn pick_preferred_index_expr_member_owner<'a>(
     types: impl Iterator<Item = &'a LuaType>,
     preferred_file_id: Option<FileId>,
 ) -> Option<(LuaMemberOwner, bool)> {
-    // Guarded bootstraps of one property (`x.y = x.y or {}` spelled in several
-    // files) all initialise the same table: the `or {}` branch only fires when
-    // the property is still nil, so whichever file runs first creates it and
-    // the rest reuse it. Homing a member on whichever literal the writing file
-    // prefers makes the owner — and, through `is_guarded_table_bootstrap_branch`
-    // pruning the memberless literals, the slot's surviving `TableConst` arm —
-    // a function of file order. When every owner-bearing arm of the union is
-    // such a bootstrap, elect the lowest-sorting literal instead — the same
-    // writer `canonical_guarded_table_bootstrap_type` settles the slot's type
-    // on — so the attachment and the surviving arm agree and neither moves
-    // with the batch. Every other shape keeps the legacy preference below.
-    let candidates: Vec<_> = types
-        .into_iter()
-        .filter_map(|typ| {
-            let owner_info = resolve_index_expr_member_owner_for_file(db, typ, preferred_file_id)?;
-            Some((typ, owner_info))
-        })
-        .collect();
-
-    if candidates.len() >= 2 {
-        let all_guarded_bootstraps = candidates.iter().all(|(typ, _)| match typ {
-            LuaType::TableConst(range) => {
-                crate::compilation::analyzer::is_guarded_table_definition_site(db, range)
-            }
-            _ => false,
-        });
-        if all_guarded_bootstraps {
-            let canonical = candidates
-                .iter()
-                .filter_map(|(typ, _)| match typ {
-                    LuaType::TableConst(range) => Some(range),
-                    _ => None,
-                })
-                .min_by_key(|range| {
-                    (
-                        range.file_id.id,
-                        u32::from(range.value.start()),
-                        u32::from(range.value.end()),
-                    )
-                })
-                .map(|range| (*range).clone());
-            return canonical.map(|range| (LuaMemberOwner::Element(range), false));
-        }
-    }
-
+    let range_key = |range: &InFiled<rowan::TextRange>| {
+        (
+            range.file_id.id,
+            u32::from(range.value.start()),
+            u32::from(range.value.end()),
+        )
+    };
+    let mut count = 0usize;
+    let mut all_guarded_bootstraps = true;
+    let mut first_table_const: Option<&InFiled<rowan::TextRange>> = None;
+    let mut min_guarded_range: Option<&InFiled<rowan::TextRange>> = None;
+    let mut preferred_non_instance = None;
+    let mut preferred_instance_owner = None;
     let mut exact_type_owner = None;
     let mut fallback_owner = None;
-    for (_, owner_info) in candidates {
+
+    for typ in types {
+        let Some(owner_info) = resolve_index_expr_member_owner_for_file(db, typ, preferred_file_id)
+        else {
+            continue;
+        };
+        count += 1;
+        if all_guarded_bootstraps {
+            match typ {
+                LuaType::TableConst(range) => {
+                    if count == 1 {
+                        first_table_const = Some(range);
+                    } else {
+                        if count == 2 {
+                            if let Some(first) = first_table_const
+                                && crate::compilation::analyzer::is_guarded_table_definition_site(
+                                    db, first,
+                                )
+                            {
+                                min_guarded_range = Some(first);
+                            } else {
+                                all_guarded_bootstraps = false;
+                            }
+                        }
+                        if all_guarded_bootstraps {
+                            if crate::compilation::analyzer::is_guarded_table_definition_site(
+                                db, range,
+                            ) {
+                                if min_guarded_range
+                                    .is_none_or(|best| range_key(range) < range_key(best))
+                                {
+                                    min_guarded_range = Some(range);
+                                }
+                            } else {
+                                all_guarded_bootstraps = false;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    all_guarded_bootstraps = false;
+                }
+            }
+        }
+
         if owner_matches_preferred_file(&owner_info.0, preferred_file_id) {
-            return Some(owner_info);
+            if !matches!(typ, LuaType::Instance(_)) {
+                if preferred_non_instance.is_none() {
+                    preferred_non_instance = Some(owner_info);
+                }
+                if !all_guarded_bootstraps {
+                    break;
+                }
+            } else if preferred_instance_owner.is_none() {
+                preferred_instance_owner = Some(owner_info);
+            }
+            continue;
         }
 
         if matches!(&owner_info.0, LuaMemberOwner::Type(_)) && !owner_info.1 {
@@ -431,7 +453,14 @@ fn pick_preferred_index_expr_member_owner<'a>(
         }
     }
 
-    exact_type_owner.or(fallback_owner)
+    if count >= 2 && all_guarded_bootstraps {
+        return min_guarded_range.map(|range| (LuaMemberOwner::Element(range.clone()), false));
+    }
+
+    preferred_non_instance
+        .or(preferred_instance_owner)
+        .or(exact_type_owner)
+        .or(fallback_owner)
 }
 
 pub(in crate::compilation::analyzer::lua) fn owner_matches_preferred_file(

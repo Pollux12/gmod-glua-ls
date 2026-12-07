@@ -167,6 +167,13 @@ pub struct BranchLabelInfo {
     pub written_capability: FileNarrowingCapability,
 }
 
+#[derive(Debug, Clone, Default, Hash)]
+pub struct ConditionNarrowingInfo {
+    pub capability: FileNarrowingCapability,
+    pub may_narrow_realm: bool,
+    pub may_narrow_never: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AssignmentFlowInfo {
     pub name_targets: Vec<AssignmentNameTarget>,
@@ -204,6 +211,44 @@ mod tests {
 
     fn node(kind: FlowNodeKind, antecedent: Option<FlowAntecedent>) -> FlowNode {
         FlowNode { kind, antecedent }
+    }
+
+    #[test]
+    fn fingerprint_tracks_condition_info_by_flow_node() {
+        let syntax_tree = LuaParser::parse("if flag then end", ParserConfig::default());
+        let condition = syntax_tree
+            .get_chunk_node()
+            .descendants::<LuaExpr>()
+            .next()
+            .expect("condition")
+            .to_ptr();
+        let start = Some(FlowAntecedent::Single(FlowId(0)));
+        let base = tree(
+            vec![
+                node(FlowNodeKind::Start, None),
+                node(
+                    FlowNodeKind::TrueCondition(condition.clone()),
+                    start.clone(),
+                ),
+                node(FlowNodeKind::FalseCondition(condition), start),
+            ],
+            vec![],
+            vec![],
+        );
+        let fingerprint = |flow_id, may_narrow_realm| {
+            base.clone()
+                .with_condition_info(
+                    vec![ConditionNarrowingInfo {
+                        may_narrow_realm,
+                        ..ConditionNarrowingInfo::default()
+                    }],
+                    vec![(flow_id, 0)],
+                )
+                .content_fingerprint()
+        };
+
+        assert_ne!(fingerprint(FlowId(1), false), fingerprint(FlowId(1), true));
+        assert_ne!(fingerprint(FlowId(1), true), fingerprint(FlowId(2), true));
     }
 
     fn tree(
@@ -453,6 +498,8 @@ pub struct FlowTree {
     condition_label_entries: Box<[(FlowId, FlowId)]>,
     /// Sparse sorted `(FlowId, AssignmentFlowInfo)` entries (non-empty only).
     assignment_flow_info: Box<[(FlowId, AssignmentFlowInfo)]>,
+    condition_infos: Box<[ConditionNarrowingInfo]>,
+    condition_info_index: Box<[(FlowId, u32)]>,
     narrowing_capability: FileNarrowingCapability,
 }
 
@@ -511,8 +558,21 @@ impl FlowTree {
             branch_label_info: branch_label_info.into_boxed_slice(),
             condition_label_entries: condition_label_entries.into_boxed_slice(),
             assignment_flow_info,
+            condition_infos: Box::new([]),
+            condition_info_index: Box::new([]),
             narrowing_capability,
         }
+    }
+
+    pub fn with_condition_info(
+        mut self,
+        condition_infos: Vec<ConditionNarrowingInfo>,
+        mut condition_info_index: Vec<(FlowId, u32)>,
+    ) -> Self {
+        condition_info_index.sort_unstable_by_key(|(id, _)| id.0);
+        self.condition_infos = condition_infos.into_boxed_slice();
+        self.condition_info_index = condition_info_index.into_boxed_slice();
+        self
     }
 
     /// Content hash of everything the tree's accessors can observe, with its
@@ -534,6 +594,8 @@ impl FlowTree {
             unordered_fingerprint(self.branch_label_info.iter().map(|(k, v)| (k, v))),
             unordered_fingerprint(self.condition_label_entries.iter().map(|(k, v)| (k, v))),
             &self.assignment_flow_info,
+            &self.condition_infos,
+            &self.condition_info_index,
             &self.narrowing_capability,
         ))
     }
@@ -598,6 +660,15 @@ impl FlowTree {
             .binary_search_by_key(&flow_id.0, |(id, _)| id.0)
             .ok()?;
         Some(&self.assignment_flow_info[idx].1)
+    }
+
+    pub fn get_condition_info(&self, flow_id: FlowId) -> Option<&ConditionNarrowingInfo> {
+        let idx = self
+            .condition_info_index
+            .binary_search_by_key(&flow_id.0, |(id, _)| id.0)
+            .ok()?;
+        self.condition_infos
+            .get(self.condition_info_index[idx].1 as usize)
     }
 
     /// Whether every live path back from `flow_id` meets a node that `settle`

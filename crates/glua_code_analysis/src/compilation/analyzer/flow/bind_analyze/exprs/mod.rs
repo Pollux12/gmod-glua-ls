@@ -56,6 +56,8 @@ pub fn bind_condition_expr(
             binder.create_node(FlowNodeKind::FalseCondition(condition_expr.to_ptr()));
         binder.add_antecedent(false_condition, current);
         binder.add_antecedent(false_target, false_condition);
+
+        binder.record_condition_info(&condition_expr, true_condition, false_condition);
     }
 }
 

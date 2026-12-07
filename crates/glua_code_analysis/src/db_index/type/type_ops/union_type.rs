@@ -275,7 +275,14 @@ pub fn union_all(db: &DbIndex, types: Vec<LuaType>) -> LuaType {
         // `Never | t` is `t` via the `Never` collapse arm, with no
         // dereference in play (`Never` is not a `Ref`).
         1 => return types.into_iter().next().unwrap_or(LuaType::Never),
-        _ => {}
+        _ => {
+            let first = &types[0];
+            if !matches!(first, LuaType::Ref(_))
+                && types[1..].iter().all(|t| same_type_fast(first, t))
+            {
+                return types.into_iter().next().unwrap_or(LuaType::Never);
+            }
+        }
     }
 
     if can_use_db_aware_structural_union(db, &types) {
@@ -298,6 +305,14 @@ pub fn union_all(db: &DbIndex, types: Vec<LuaType>) -> LuaType {
     types
         .into_iter()
         .fold(LuaType::Never, |acc, ty| union_type(db, acc, ty))
+}
+
+#[inline]
+fn same_type_fast(left: &LuaType, right: &LuaType) -> bool {
+    match (left, right) {
+        (LuaType::Union(a), LuaType::Union(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+        _ => left == right,
+    }
 }
 
 /// Whether `typ` is an alias `Ref`, or a union that joining can expose as one.

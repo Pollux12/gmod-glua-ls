@@ -5,12 +5,12 @@ use crate::{
     text::SourceRange,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum LuaGreenElement {
-    None,
     Node {
         kind: LuaSyntaxKind,
-        children: Vec<usize>,
+        children_start: u32,
+        children_len: u32,
     },
     Token {
         kind: LuaTokenKind,
@@ -21,20 +21,31 @@ enum LuaGreenElement {
 pub struct LuaGreenNodeBuilder<'cache> {
     parents: Vec<(LuaSyntaxKind, usize)>,
     children: Vec<usize>, /*index for elements*/
+    child_pool: Vec<usize>,
     elements: Vec<LuaGreenElement>,
     builder: rowan::GreenNodeBuilder<'cache>,
 }
 
 impl LuaGreenNodeBuilder<'_> {
-    pub fn new() -> LuaGreenNodeBuilder<'static> {
-        LuaGreenNodeBuilder::default()
+    pub fn with_capacity(event_count: usize) -> LuaGreenNodeBuilder<'static> {
+        LuaGreenNodeBuilder {
+            parents: Vec::with_capacity(32),
+            children: Vec::with_capacity(64),
+            child_pool: Vec::with_capacity(event_count),
+            elements: Vec::with_capacity(event_count),
+            builder: rowan::GreenNodeBuilder::new(),
+        }
     }
 
-    pub fn with_cache(cache: &mut NodeCache) -> LuaGreenNodeBuilder<'_> {
+    pub fn with_cache_and_capacity(
+        cache: &mut NodeCache,
+        event_count: usize,
+    ) -> LuaGreenNodeBuilder<'_> {
         LuaGreenNodeBuilder {
-            parents: Vec::new(),
-            children: Vec::new(),
-            elements: Vec::new(),
+            parents: Vec::with_capacity(32),
+            children: Vec::with_capacity(64),
+            child_pool: Vec::with_capacity(event_count),
+            elements: Vec::with_capacity(event_count),
             builder: rowan::GreenNodeBuilder::with_cache(cache),
         }
     }
@@ -75,11 +86,14 @@ impl LuaGreenNodeBuilder<'_> {
                     first_start = child_start;
                 }
 
-                let children = self.children.drain(first_start..).collect::<Vec<_>>();
+                let children_start = self.child_pool.len() as u32;
+                self.child_pool.extend(self.children.drain(first_start..));
+                let children_len = self.child_pool.len() as u32 - children_start;
 
                 LuaGreenElement::Node {
                     kind: parent_kind,
-                    children,
+                    children_start,
+                    children_len,
                 }
             }
             LuaSyntaxKind::Comment | LuaSyntaxKind::TypeMultiLineUnion => {
@@ -98,13 +112,14 @@ impl LuaGreenNodeBuilder<'_> {
                     }
                 }
 
-                let children = self
-                    .children
-                    .drain(child_start..=child_end)
-                    .collect::<Vec<_>>();
+                let children_start = self.child_pool.len() as u32;
+                self.child_pool
+                    .extend(self.children.drain(child_start..=child_end));
+                let children_len = self.child_pool.len() as u32 - children_start;
                 LuaGreenElement::Node {
                     kind: parent_kind,
-                    children,
+                    children_start,
+                    children_len,
                 }
             }
             _ => {
@@ -123,13 +138,14 @@ impl LuaGreenNodeBuilder<'_> {
                     }
                 }
 
-                let children = self
-                    .children
-                    .drain(child_start..=child_end)
-                    .collect::<Vec<_>>();
+                let children_start = self.child_pool.len() as u32;
+                self.child_pool
+                    .extend(self.children.drain(child_start..=child_end));
+                let children_len = self.child_pool.len() as u32 - children_start;
                 LuaGreenElement::Node {
                     kind: parent_kind,
-                    children,
+                    children_start,
+                    children_len,
                 }
             }
         };
@@ -192,18 +208,24 @@ impl LuaGreenNodeBuilder<'_> {
                 continue;
             }
 
-            let element = std::mem::replace(&mut self.elements[item.index], LuaGreenElement::None);
+            let element = self.elements[item.index];
             match element {
-                LuaGreenElement::Node { kind, children } => {
+                LuaGreenElement::Node {
+                    kind,
+                    children_start,
+                    children_len,
+                } => {
                     self.builder.start_node(kind.into());
                     stack.push(StackItem {
                         index: item.index,
                         is_close: true,
                     });
 
-                    for child in children.iter().rev() {
+                    let start = children_start as usize;
+                    let end = start + children_len as usize;
+                    for &child in self.child_pool[start..end].iter().rev() {
                         stack.push(StackItem {
-                            index: *child,
+                            index: child,
                             is_close: false,
                         });
                     }
@@ -214,7 +236,6 @@ impl LuaGreenNodeBuilder<'_> {
                     let token_text = &text[start..end];
                     self.builder.token(kind.into(), token_text);
                 }
-                _ => {}
             }
         }
     }

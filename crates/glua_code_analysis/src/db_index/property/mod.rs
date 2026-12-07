@@ -2,11 +2,11 @@ mod decl_feature;
 #[allow(clippy::module_inception)]
 mod property;
 
-use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards};
+use crate::db_index::cow_shards::{CowFileMap, CowShards};
 use std::collections::{BTreeMap, hash_map::Entry};
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashSet as HashSet;
 
 pub use decl_feature::{DeclFeatureFlag, PropertyDeclFeature};
 use glua_parser::{LuaAstNode, LuaDocTagField, LuaDocType, LuaVersionCondition, VisibilityKind};
@@ -99,9 +99,8 @@ pub struct LuaPropertyIndex {
     /// `TypeDecl` properties are keyed by class name alone, so several files can document one
     /// class. Only those properties get per-file contributions; everything else stays sole.
     sole_contributor: CowShards<LuaPropertyId, FileId>,
-    contributions:
-        CowCell<HashMap<LuaPropertyId, BTreeMap<PropertyContributorKey, LuaCommonProperty>>>,
-    file_merge_order: CowCell<HashMap<FileId, (u8, Arc<str>)>>,
+    contributions: CowShards<LuaPropertyId, BTreeMap<PropertyContributorKey, LuaCommonProperty>>,
+    file_merge_order: CowShards<FileId, (u8, Arc<str>)>,
 
     id_count: u32,
     in_filed_owner: CowFileMap<HashSet<LuaSemanticDeclId>>,

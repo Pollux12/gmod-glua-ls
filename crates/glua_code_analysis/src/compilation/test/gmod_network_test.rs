@@ -668,7 +668,7 @@ end
         expect_that!(
             reads
                 .iter()
-                .any(|key| matches!(key, FactKey::NetCall(site) if site.file_id == helpers)),
+                .any(|key| matches!(key, FactKey::NetCall(file_id) if *file_id == helpers)),
             eq(false)
         );
         expect_that!(reads.contains(&FactKey::FileText(helpers)), eq(false));
@@ -692,7 +692,7 @@ end
 
         let stats = ws.analysis.compilation.last_stats();
         expect_that!(stats.evaluations(DerivationKind::NetHelper), eq(0));
-        expect_that!(stats.evaluations(DerivationKind::NetCall), eq(2));
+        expect_that!(stats.evaluations(DerivationKind::NetCall), eq(1));
         let flows = ws
             .get_db_mut()
             .get_gmod_network_index()
@@ -745,5 +745,61 @@ net.Send(ply)
             send_op_kinds(&flows[0]),
             eq(&vec!["string".to_string(), "string".to_string()])
         );
+    }
+
+    /// The call sites that register `message` in `text`, by source.
+    fn receive_call_origins(ws: &VirtualWorkspace, text: &str, message: &str) -> Vec<String> {
+        ws.analysis
+            .compilation
+            .get_db()
+            .get_gmod_network_index()
+            .get_receive_flows_for_message(message)
+            .into_iter()
+            .map(|(_, flow)| {
+                let range = flow.receive_range;
+                text[range.start().into()..range.end().into()].to_string()
+            })
+            .collect()
+    }
+
+    /// Each message stays at its own call site in either call order: entering
+    /// `ReceiveB` from `ReceiveA` stops at the `ReceiveA` already open, while
+    /// `ReceiveB` as a root closes the state cycle, so neither root's expansion
+    /// answers for the other.
+    #[gtest]
+    fn a_recursive_receiver_pair_keeps_each_message_at_its_own_call_site() {
+        const RECEIVERS: &str = "\
+local function ReceiveA(name, forwarded)
+    net.Receive(name, function() end)
+    ReceiveB(forwarded)
+end
+
+function ReceiveB(forwarded)
+    ReceiveA(forwarded, forwarded)
+end
+
+";
+
+        let registrations = |calls: &str| {
+            let mut ws = VirtualWorkspace::new();
+            set_gmod_enabled(&mut ws);
+            let text = [RECEIVERS, calls].concat();
+            ws.def_file(
+                "addons/mytest/lua/autorun/server/recursive_receive.lua",
+                &text,
+            );
+            ["TriageA", "TriageB"].map(|message| receive_call_origins(&ws, &text, message))
+        };
+
+        let expected = [
+            vec!["ReceiveA('TriageA', 'TriageB')".to_string()],
+            vec!["ReceiveB('TriageB')".to_string()],
+        ];
+        for calls in [
+            "ReceiveA('TriageA', 'TriageB')\nReceiveB('TriageB')\n",
+            "ReceiveB('TriageB')\nReceiveA('TriageA', 'TriageB')\n",
+        ] {
+            assert_eq!(registrations(calls), expected, "call order {calls:?}");
+        }
     }
 }

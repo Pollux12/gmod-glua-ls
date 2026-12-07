@@ -460,7 +460,7 @@ end
             ),
         );
 
-        assert_eq!(workspace.evaluations(DerivationKind::NetFlows), 3);
+        assert_eq!(workspace.evaluations(DerivationKind::NetFlows), 1);
     }
 
     #[test]
@@ -522,8 +522,7 @@ end
         analysed_after.ws.def_file(CONFIGURATION, &shifted);
         analysed_after.ws.def_file(CALLER, CALLER_TEXT);
 
-        let call = rowan::TextRange::up_to(rowan::TextSize::of(CALLER_TEXT.trim_end()));
-        let key = crate::db_index::derivation::FactKey::NetCall(crate::InFiled::new(caller, call));
+        let key = crate::db_index::derivation::FactKey::NetCall(caller);
         assert_eq!(
             edited.fingerprint(key.clone()),
             analysed_after.fingerprint(key)

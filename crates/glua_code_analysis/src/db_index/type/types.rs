@@ -174,7 +174,10 @@ impl LuaType {
             LuaType::BooleanConst(a) => (14, a).hash(state),
             LuaType::StringConst(a) => (15, a.as_str()).hash(state),
             LuaType::IntegerConst(a) => (16, a).hash(state),
-            LuaType::FloatConst(a) => (17, a.to_bits()).hash(state),
+            LuaType::FloatConst(a) => {
+                let bits = if *a == 0.0 { 0 } else { a.to_bits() };
+                (17, bits).hash(state);
+            }
             LuaType::TableConst(a) => (18, a).hash(state),
             LuaType::Ref(a) => (19, a).hash(state),
             LuaType::Def(a) => (20, a).hash(state),
@@ -232,6 +235,7 @@ impl LuaType {
     fn hash_content<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
+            LuaType::FloatConst(value) => (17, value.to_bits()).hash(state),
             LuaType::Object(object) => {
                 for (key, value) in &object.fields {
                     key.hash(state);
@@ -2351,6 +2355,18 @@ mod tests {
         let mut hasher = DefaultHasher::new();
         ty.hash(&mut hasher);
         hasher.finish()
+    }
+
+    #[test]
+    fn signed_float_zeros_hash_equal_but_keep_distinct_fingerprints() {
+        let positive = LuaType::FloatConst(0.0);
+        let negative = LuaType::FloatConst(-0.0);
+        assert_eq!(positive, negative);
+        assert_eq!(hash_of(&positive), hash_of(&negative));
+        assert_ne!(
+            crate::db_index::derivation::fingerprint_of(&positive),
+            crate::db_index::derivation::fingerprint_of(&negative)
+        );
     }
 
     fn union_of(members: impl IntoIterator<Item = LuaType>) -> LuaUnionType {

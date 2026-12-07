@@ -1,5 +1,7 @@
 /target
 /target-det/
+/vendor/rowan/target/
+/vendor/rowan/Cargo.lock
 .omp/
 .idea/
 .cursor/

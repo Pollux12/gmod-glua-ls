@@ -152,13 +152,14 @@ pub(crate) fn apply_pre(
         }
         None => Vec::new(),
     };
+    let is_meta = context.metas.contains(&file_id) || db.get_module_index().is_meta_file(&file_id);
     db.get_gmod_infer_index_mut().set_realm_inputs(
         file_id,
         GmodRealmInputs {
             branch_realm_ranges: branch_ranges,
             annotation_realm,
         },
-        context.metas.contains(&file_id),
+        is_meta,
     );
     db.get_gmod_infer_index_mut()
         .set_member_realm_ranges(file_id, member_ranges);

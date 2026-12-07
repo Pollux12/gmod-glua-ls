@@ -128,7 +128,17 @@ pub fn get_type_at_flow_with_origin(
             return Ok(narrow_type);
         }
         Some(CacheEntry::Error(reason)) => {
-            return Err(InferFailReason::clone(reason));
+            if !crate::db_index::derivation::recording()
+                && let InferFailReason::UnResolveDeclType(decl_id) = &**reason
+                && db
+                    .get_type_index()
+                    .get_type_cache(&(*decl_id).into())
+                    .is_some()
+            {
+                // Stale error outside a tracked derivation run: fall through to re-walk.
+            } else {
+                return Err(InferFailReason::clone(reason));
+            }
         }
         _ => {}
     }
@@ -148,6 +158,9 @@ pub fn get_type_at_flow_with_origin(
     let frame = crate::db_index::derivation::open_frame_absorbing(LuaInferCache::flow_context_key(
         &cache_key,
     ));
+    if policy.is_normal() {
+        cache.begin_normal_flow_walk(cache_key.clone(), query_realm, policy.origin);
+    }
     let result = get_type_at_flow_walk(
         db,
         tree,
@@ -161,10 +174,8 @@ pub fn get_type_at_flow_with_origin(
         policy.clone(),
         true,
     );
-    for visited in &visited_flow_ids {
-        cache
-            .normal_flow_in_progress
-            .remove(&(cache_key.clone(), (*visited, query_realm, policy.origin)));
+    if policy.is_normal() {
+        cache.end_normal_flow_walk();
     }
     let provenance = cache.close_frame(frame);
     // RecursiveInfer errors are transient (cycle detection) and must NOT be
@@ -188,25 +199,16 @@ pub fn get_type_at_flow_with_origin(
             // Don't cache — this is a transient cycle-detection signal.
         }
         Err(reason) => {
-            let should_cache = match reason {
-                InferFailReason::UnResolveDeclType(_) => {
-                    cache.get_config().analysis_phase.is_diagnostics()
-                }
-                _ => true,
-            };
-
-            if should_cache {
-                let entry = CacheEntry::error(reason.clone());
-                cache.set_flow_cache_batch_with_origin_by_key(
-                    &cache_key,
-                    &visited_flow_ids,
-                    flow_id,
-                    query_realm,
-                    policy.origin,
-                    entry,
-                    provenance,
-                );
-            }
+            let entry = CacheEntry::error(reason.clone());
+            cache.set_flow_cache_batch_with_origin_by_key(
+                &cache_key,
+                &visited_flow_ids,
+                flow_id,
+                query_realm,
+                policy.origin,
+                entry,
+                provenance,
+            );
         }
     }
 
@@ -255,9 +257,9 @@ pub(super) fn get_type_at_flow_in_mode(
                 cache.resume_baseline(suspended);
                 return result;
             }
-            if let Some(narrow_type) = cache.baseline_flow_memo.get(&memo_key) {
+            if let Some(cached) = cache.baseline_flow_memo.get(&memo_key) {
                 crate::db_index::derivation::consult_scope(cache.baseline_scope);
-                return Ok(narrow_type.clone());
+                return cached.clone();
             }
 
             #[cfg(test)]
@@ -282,10 +284,8 @@ pub(super) fn get_type_at_flow_in_mode(
                 policy,
                 false,
             );
-            if let Ok(narrow_type) = &result {
-                cache
-                    .baseline_flow_memo
-                    .insert(memo_key, narrow_type.clone());
+            if !matches!(&result, Err(InferFailReason::RecursiveInfer)) {
+                cache.baseline_flow_memo.insert(memo_key, result.clone());
             }
             cache.baseline_flow_depth -= 1;
             if cache.baseline_flow_depth == 0 {
@@ -474,15 +474,24 @@ fn get_type_at_flow_walk(
                 Some(CacheEntry::Cache(cached_type)) => {
                     return Ok(cached_type.as_ref().clone());
                 }
-                Some(CacheEntry::Error(reason)) => return Err(InferFailReason::clone(reason)),
+                Some(CacheEntry::Error(reason)) => {
+                    if !crate::db_index::derivation::recording()
+                        && let InferFailReason::UnResolveDeclType(decl_id) = &**reason
+                        && db
+                            .get_type_index()
+                            .get_type_cache(&(*decl_id).into())
+                            .is_some()
+                    {
+                        // Stale error outside a tracked derivation run: continue walking.
+                    } else {
+                        return Err(InferFailReason::clone(reason));
+                    }
+                }
                 _ => {}
             }
         }
         if policy.is_normal() {
-            if !cache.normal_flow_in_progress.insert((
-                cache_key.clone(),
-                (antecedent_flow_id, query_realm, policy.origin),
-            )) {
+            if !cache.mark_normal_flow_visited(antecedent_flow_id) {
                 crate::db_index::derivation::taint();
                 return Err(InferFailReason::RecursiveInfer);
             }
@@ -892,6 +901,26 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::TrueCondition(condition_ptr) => {
+                let cond_info = tree.get_condition_info(antecedent_flow_id);
+                let can_narrow_var = cond_info.is_none_or(|info| {
+                    info.may_narrow_never || condition_can_narrow_var_ref(db, info, var_ref_id)
+                });
+                if !can_narrow_var && cond_info.is_some_and(|info| !info.may_narrow_realm) {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
+                }
                 let condition = condition_ptr.to_node(root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
@@ -906,6 +935,22 @@ fn get_type_at_flow_walk(
                     policy,
                 ) {
                     return realm_type;
+                }
+                if !can_narrow_var {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
                 }
                 if policy.is_closure_baseline() {
                     if let Some(condition) = condition
@@ -979,6 +1024,26 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::FalseCondition(condition_ptr) => {
+                let cond_info = tree.get_condition_info(antecedent_flow_id);
+                let can_narrow_var = cond_info.is_none_or(|info| {
+                    info.may_narrow_never || condition_can_narrow_var_ref(db, info, var_ref_id)
+                });
+                if !can_narrow_var && cond_info.is_some_and(|info| !info.may_narrow_realm) {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
+                }
                 let condition = condition_ptr.to_node(root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
@@ -993,6 +1058,22 @@ fn get_type_at_flow_walk(
                     policy,
                 ) {
                     return realm_type;
+                }
+                if !can_narrow_var {
+                    if let Some(merged_type) = try_get_multi_antecedent_type(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        antecedent_flow_id,
+                        flow_node,
+                        policy,
+                    )? {
+                        return Ok(merged_type);
+                    }
+                    antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
+                    continue;
                 }
                 if policy.is_closure_baseline() {
                     if let Some(condition) = condition
@@ -1612,20 +1693,15 @@ fn merge_flow_branch_types(
         return LuaType::Never;
     }
 
-    if !var_ref_has_explicit_any(db, var_ref_id)
+    if branch_types.len() > 1
+        && branch_types.iter().any(is_bare_any_branch)
+        && !var_ref_has_explicit_any(db, var_ref_id)
         && branch_types.iter().any(is_table_shape_type)
         && branch_types
             .iter()
             .all(is_inferred_any_or_table_shape_branch)
     {
-        let concrete_types = branch_types
-            .iter()
-            .filter(|typ| !is_bare_any_branch(typ))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !concrete_types.is_empty() {
-            branch_types = concrete_types;
-        }
+        branch_types.retain(|typ| !is_bare_any_branch(typ));
     }
 
     TypeOps::union_all(db, branch_types)
@@ -1898,6 +1974,40 @@ fn branch_can_narrow_var_ref(
     var_ref_id: &VarRefId,
 ) -> bool {
     branch_capability_reaches_var_ref(db, info, &info.narrowing_capability, var_ref_id)
+}
+
+fn condition_can_narrow_var_ref(
+    db: &DbIndex,
+    info: &crate::ConditionNarrowingInfo,
+    var_ref_id: &VarRefId,
+) -> bool {
+    match var_ref_id {
+        VarRefId::VarRef(decl_id) => {
+            let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
+                return true;
+            };
+            info.capability.name_str_can_be_narrowed(decl.get_name())
+        }
+        VarRefId::SelfRef(_) => info.capability.name_str_can_be_narrowed("self"),
+        VarRefId::GlobalName(name, _) => info.capability.name_can_be_narrowed(name),
+        VarRefId::IndexRef(root, path) => {
+            info.capability.index_path_can_be_narrowed(path)
+                || match root {
+                    crate::VarRefRootId::Decl(decl_id) => {
+                        db.get_decl_index().get_decl(decl_id).is_none_or(|decl| {
+                            info.capability.name_str_can_be_narrowed(decl.get_name())
+                        })
+                    }
+                    crate::VarRefRootId::SelfRef(_) => {
+                        info.capability.name_str_can_be_narrowed("self")
+                    }
+                    crate::VarRefRootId::Member(_) => path
+                        .split('.')
+                        .next()
+                        .is_none_or(|head| info.capability.name_str_can_be_narrowed(head)),
+                }
+        }
+    }
 }
 
 fn branch_can_write_var_ref(
@@ -3111,6 +3221,9 @@ fn numeric_table_index_query(
     var_ref_id: &VarRefId,
     cache_key: &VarRefCacheKey,
 ) -> Option<NumericTableIndexQuery> {
+    if !matches!(var_ref_id, VarRefId::IndexRef(..)) && var_ref_id.get_decl_id_ref().is_none() {
+        return None;
+    }
     // Reuse the query shape across walks in the same realm.
     let memo_key = (cache_key.clone(), cache.query_realm());
     if let Some(cached) = cache.tracked_get(
@@ -3394,10 +3507,11 @@ fn file_decl_name_index<'a>(
     db: &DbIndex,
     cache: &'a mut LuaInferCache,
 ) -> Option<&'a FxHashMap<SmolStr, Vec<LuaDeclId>>> {
+    let file_id = cache.get_file_id();
+    let tree = db.get_decl_index().get_decl_tree(&file_id);
     if cache.decl_name_index.is_none() {
-        let file_id = cache.get_file_id();
         let mut index: FxHashMap<SmolStr, Vec<LuaDeclId>> = FxHashMap::default();
-        if let Some(tree) = db.get_decl_index().get_decl_tree(&file_id) {
+        if let Some(tree) = tree {
             for decl in tree.get_decls().values() {
                 index
                     .entry(SmolStr::new(decl.get_name()))

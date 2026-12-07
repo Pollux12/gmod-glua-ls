@@ -3871,6 +3871,35 @@ end
         );
     }
 
+    #[gtest]
+    fn registered_entity_keeps_its_base_while_typing_an_empty_define_baseclass() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        ws.def("---@class audit_parent\nlocal Parent = {}");
+        let path = "lua/autorun/register_entity.lua";
+        let uri = ws.virtual_url_generator.new_uri(path);
+        let base = "DEFINE_BASECLASS(\"audit_parent\")\n";
+        let registration =
+            "local ENT = {Type = \"anim\"}\nscripted_ents.Register(ENT, \"audit_child\")\n";
+        let class = LuaTypeDeclId::global("audit_child");
+        let expected = Some(vec![global_ref("audit_parent")]);
+
+        for call in ["", "DEFINE_BASECLASS()\n", ""] {
+            ws.def_file(path, &format!("{base}{call}{registration}"));
+            assert_eq!(
+                ws.get_db_mut().get_type_index().get_super_types(&class),
+                expected
+            );
+        }
+
+        ws.analysis.remove_file_by_uri(&uri);
+        ws.def_file(path, &format!("{base}DEFINE_BASECLASS()\n{registration}"));
+        assert_eq!(
+            ws.get_db_mut().get_type_index().get_super_types(&class),
+            expected
+        );
+    }
+
     /// Verifies that `ENT.Type = "nextbot"` in a `scripted_ents.Register` table
     /// literal also injects `NextBot` as a super-type. Uses a non-scoped path so
     /// the `scripted_ents.Register` synthesis path runs (scoped `ENT` tables

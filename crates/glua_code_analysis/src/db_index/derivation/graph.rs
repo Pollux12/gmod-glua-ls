@@ -915,6 +915,73 @@ impl CompactGroup {
         })
     }
 
+    fn extend_sorted_after_last(&mut self, sorted: &[DerivIdx]) {
+        if sorted.is_empty() {
+            return;
+        }
+        let count = self.count();
+        let mut prev = if count == 0 { 0 } else { self.last() };
+        debug_assert!(count == 0 || sorted[0] > prev);
+        with_encode_buf(|bytes| {
+            for &v in sorted {
+                debug_assert!(v > prev || (count == 0 && bytes.is_empty()));
+                encode_varint(v - prev, bytes);
+                prev = v;
+            }
+            let old_len = self.byte_len();
+            let extra_len = u32::try_from(bytes.len()).expect("CompactGroup len fits in u32");
+            let new_len = old_len + extra_len;
+            let new_count = count + sorted.len() as u32;
+            self.ensure_cap(new_len, new_count);
+            // SAFETY: `new_len <= cap` bytes follow the header.
+            unsafe {
+                let dst = self.data_ptr().add(old_len as usize);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            }
+            self.set_meta(new_len, new_count, Some(prev));
+        });
+    }
+
+    fn merge_sorted(&self, seen: Fingerprint, new_sorted: &[DerivIdx]) -> Self {
+        with_encode_buf(|bytes| {
+            let mut existing = self.iter();
+            let mut cur_a = existing.next();
+            let mut idx_b = 0usize;
+            let mut prev = 0u32;
+            let mut count = 0u32;
+            loop {
+                let v = match (cur_a, new_sorted.get(idx_b).copied()) {
+                    (Some(a), Some(b)) => {
+                        if a < b {
+                            cur_a = existing.next();
+                            a
+                        } else if b < a {
+                            idx_b += 1;
+                            b
+                        } else {
+                            cur_a = existing.next();
+                            idx_b += 1;
+                            a
+                        }
+                    }
+                    (Some(a), None) => {
+                        cur_a = existing.next();
+                        a
+                    }
+                    (None, Some(b)) => {
+                        idx_b += 1;
+                        b
+                    }
+                    (None, None) => break,
+                };
+                encode_varint(v - prev, bytes);
+                prev = v;
+                count += 1;
+            }
+            Self::alloc_raw(seen, prev, count, bytes)
+        })
+    }
+
     fn ensure_cap(&mut self, needed: u32, next_count: u32) {
         if self.is_small() {
             let h = self.small_header();
@@ -1508,9 +1575,7 @@ impl Readers {
                             }));
                             buf.sort_unstable();
                             buf.dedup();
-                            for &deriv in buf.iter() {
-                                group.insert(deriv);
-                            }
+                            group.extend_sorted_after_last(buf);
                         });
                     } else if non_append <= 2 && ops.len() <= 8 {
                         for &(_, op) in ops {
@@ -1520,15 +1585,13 @@ impl Readers {
                         }
                     } else {
                         *group = with_reader_scratch(|buf| {
-                            buf.reserve(group.len() + ops.len());
-                            buf.extend(group.iter());
                             buf.extend(ops.iter().map(|(_, op)| match *op {
                                 ReaderOp::Insert(deriv, _) => deriv,
                                 _ => unreachable!(),
                             }));
                             buf.sort_unstable();
                             buf.dedup();
-                            CompactGroup::from_sorted(target_seen, buf)
+                            group.merge_sorted(target_seen, buf)
                         });
                     }
                     return;
@@ -2216,23 +2279,39 @@ impl KeyTable {
         mut dirty_positional: Option<&mut FxHashSet<FileId>>,
     ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
-        if let Some(slot) = self.find(&key) {
-            return (slot, None);
-        }
-        let slot = match self.free_keys.pop() {
-            Some(slot) => {
-                self.marks[slot as usize] = NO_PRODUCER;
-                slot
-            }
-            None => {
-                let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
-                    .expect("fewer than 2^32 fact keys");
-                self.marks.push(NO_PRODUCER);
-                idx
+        let half = FiledKey::half(&key);
+        let hash = FiledKey::index_hash(half);
+        let slot = {
+            let keys = &self.keys;
+            match self.key_slots.entry(
+                hash,
+                |filed| {
+                    filed.hash == half && keys[filed.slot as usize].key.as_ref() == Some(key.key())
+                },
+                |filed| FiledKey::index_hash(filed.hash),
+            ) {
+                hashbrown::hash_table::Entry::Occupied(entry) => {
+                    return (entry.get().slot, None);
+                }
+                hashbrown::hash_table::Entry::Vacant(vacant) => {
+                    let slot = match self.free_keys.pop() {
+                        Some(slot) => {
+                            self.marks[slot as usize] = NO_PRODUCER;
+                            slot
+                        }
+                        None => {
+                            let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
+                                .expect("fewer than 2^32 fact keys");
+                            self.marks.push(NO_PRODUCER);
+                            idx
+                        }
+                    };
+                    vacant.insert(FiledKey { slot, hash: half });
+                    slot
+                }
             }
         };
         let base = key.base();
-        let half = FiledKey::half(&key);
         let entry = &mut self.keys[slot as usize];
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
@@ -2262,11 +2341,6 @@ impl KeyTable {
                 fp.generation.store(NO_GENERATION, Ordering::Relaxed);
             }
         }
-        self.key_slots.insert_unique(
-            FiledKey::index_hash(half),
-            FiledKey { slot, hash: half },
-            |filed| FiledKey::index_hash(filed.hash),
-        );
         let base = base.map(|base| {
             let base = self
                 .intern_created_inner(HashedKey::new(base), now, dirty_positional)
@@ -2602,6 +2676,14 @@ impl KeyTable {
         self.slot_marked(slot, WINDOWED | HELD)
     }
 
+    pub(super) fn has_any_tainted(&self) -> bool {
+        !self.windows.is_empty() || !self.held.is_empty()
+    }
+
+    pub(super) fn has_any_windowed(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
     /// Whether a slot was written or released after stamp `stamp`.
     pub(super) fn written_after(&self, stamp: u64) -> bool {
         self.last_written > stamp
@@ -2895,6 +2977,47 @@ impl ReaderGraph {
         self.table.mark_slots_written(&mut slots, now);
     }
 
+    pub(crate) fn mark_written_slots(&mut self, written_slots: &mut Vec<KeyIdx>) {
+        use rayon::prelude::*;
+        if written_slots.is_empty() {
+            return;
+        }
+        let now = super::new_stamp();
+        if written_slots.len() > 256 {
+            written_slots.par_sort_unstable();
+        } else {
+            written_slots.sort_unstable();
+        }
+        written_slots.dedup();
+        let table = &self.table;
+        let mut slots = if written_slots.len() >= 256 {
+            written_slots
+                .par_iter()
+                .copied()
+                .filter(|&slot| table.live_key(slot).is_some())
+                .flat_map_iter(|slot| {
+                    std::iter::once(slot).chain(table.derived_slots(slot).iter().copied())
+                })
+                .inspect(|&slot| self.forget_slot_fingerprint(slot))
+                .collect::<Vec<_>>()
+        } else {
+            let mut out = Vec::with_capacity(written_slots.len());
+            for &slot in written_slots.iter() {
+                if table.live_key(slot).is_none() {
+                    continue;
+                }
+                self.forget_slot_fingerprint(slot);
+                out.push(slot);
+                for &derived in table.derived_slots(slot) {
+                    self.forget_slot_fingerprint(derived);
+                    out.push(derived);
+                }
+            }
+            out
+        };
+        self.table.mark_slots_written(&mut slots, now);
+    }
+
     /// Holds `keys` written until [`Self::release_held`]; see
     /// [`KeyTable::hold_window`].
     pub fn hold_windows<'a>(&mut self, keys: impl IntoIterator<Item = &'a HashedKey>) {
@@ -2949,10 +3072,16 @@ impl ReaderGraph {
             return;
         }
         if let Some(slot) = self.table.find(key) {
-            for slot in std::iter::once(slot).chain(self.table.derived_slots(slot).iter().copied())
-            {
-                self.forget_slot_fingerprint(slot);
-            }
+            self.forget_fingerprint_slot(slot);
+        }
+    }
+
+    pub fn forget_fingerprint_slot(&self, slot: KeyIdx) {
+        if self.table.fp_cache.is_empty() {
+            return;
+        }
+        for slot in std::iter::once(slot).chain(self.table.derived_slots(slot).iter().copied()) {
+            self.forget_slot_fingerprint(slot);
         }
     }
 
@@ -2973,22 +3102,24 @@ impl ReaderGraph {
             .collect()
     }
 
-    /// Whether any key read out of `key` was ever interned.
-    pub fn has_derived_keys(&self, key: &HashedKey) -> bool {
-        self.table
-            .find(key)
-            .is_some_and(|slot| self.table.derived.contains_key(&slot))
+    /// Whether any key read out of `slot` was ever interned.
+    pub fn has_derived_keys_slot(&self, slot: KeyIdx) -> bool {
+        self.table.derived.contains_key(&slot)
     }
 
-    /// The keys read out of `key` whose readers have to be checked now that
-    /// `key` fingerprints as `now`: none when they were last checked at that
+    /// Whether `key` has any recorded readers or derived keys in the graph.
+    pub fn has_readers_or_derived(&self, key: &HashedKey) -> bool {
+        self.table.find(key).is_some_and(|slot| {
+            !self.table.keys[slot as usize].readers.is_empty()
+                || self.table.derived.contains_key(&slot)
+        })
+    }
+
+    /// The keys read out of `slot` whose readers have to be checked now that
+    /// `slot` fingerprints as `now`: none when they were last checked at that
     /// value, since each is a function of it.
-    pub fn derived_keys_to_check(&self, key: &HashedKey, now: Fingerprint) -> Vec<HashedKey> {
-        let Some(derived) = self
-            .table
-            .find(key)
-            .and_then(|slot| self.table.derived.get(&slot))
-        else {
+    pub fn derived_keys_to_check_slot(&self, slot: KeyIdx, now: Fingerprint) -> Vec<HashedKey> {
+        let Some(derived) = self.table.derived.get(&slot) else {
             return Vec::new();
         };
         if derived.checked_at.swap(now, Ordering::Relaxed) == now {
@@ -3014,22 +3145,12 @@ impl ReaderGraph {
         ids
     }
 
-    /// Has the next [`Self::derived_keys_to_check`] of each of `keys` check
+    /// Has the next [`Self::derived_keys_to_check_slot`] of `slot` check
     /// its derived keys whatever the base's fingerprint.
-    pub(crate) fn uncheck_derived<'a>(
-        &self,
-        keys: impl rayon::iter::IntoParallelIterator<Item = &'a HashedKey>,
-    ) {
-        use rayon::prelude::*;
-        keys.into_par_iter().for_each(|key| {
-            if let Some(derived) = self
-                .table
-                .find(key)
-                .and_then(|slot| self.table.derived.get(&slot))
-            {
-                derived.checked_at.store(UNCHECKED, Ordering::Relaxed);
-            }
-        });
+    pub(crate) fn uncheck_derived_slot(&self, slot: KeyIdx) {
+        if let Some(derived) = self.table.derived.get(&slot) {
+            derived.checked_at.store(UNCHECKED, Ordering::Relaxed);
+        }
     }
 
     /// Forgets every cached fingerprint.
@@ -3053,6 +3174,7 @@ impl ReaderGraph {
     /// Replaces `id`'s record with the reads and outputs of its latest
     /// evaluation. Returns the outputs the previous evaluation produced and
     /// this one did not.
+    #[cfg(test)]
     pub fn replace(
         &mut self,
         id: DerivationId,
@@ -3208,7 +3330,7 @@ impl ReaderGraph {
             self.derivations[deriv as usize].record.as_ref(),
             Some(&self.table),
         );
-        let (dropped, ops) = self.finish_kept(diffed, released, None);
+        let (dropped, ops) = self.finish_kept(diffed, released, None, true, None);
         for (slot, op) in ops {
             op.apply(&mut self.table.keys[slot as usize].readers);
         }
@@ -3220,10 +3342,76 @@ impl ReaderGraph {
     /// on worker threads, unless the batch files one derivation twice, and
     /// the readers of the keys they read are updated a page of slots at a
     /// time on worker threads.
+    /// Replaces many derivations' records in one batched graph update.
+    pub fn replace_batch(
+        &mut self,
+        batch: Vec<(DerivationId, Vec<(HashedKey, Fingerprint)>, Vec<HashedKey>)>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let now = super::new_stamp();
+        let mut kept = Vec::with_capacity(batch.len());
+        for (id, reads, outputs) in batch {
+            let mut out_slots = Vec::with_capacity(outputs.len());
+            for key in outputs {
+                out_slots.push(self.intern_key(key, now));
+            }
+            if out_slots.len() > 1 {
+                out_slots.sort_unstable();
+                out_slots.dedup();
+            }
+            let mut read_slots = Vec::with_capacity(reads.len());
+            let mut dropped_reads = Vec::new();
+            for (key, fp) in reads {
+                let slot = self.intern_key(key, now);
+                let is_out = !out_slots.is_empty()
+                    && if out_slots.len() <= 8 {
+                        out_slots.contains(&slot)
+                    } else {
+                        out_slots.binary_search(&slot).is_ok()
+                    };
+                if super::records_read(id, self.key(slot), |_| is_out) {
+                    read_slots.push((slot, fp));
+                } else {
+                    dropped_reads.push(slot);
+                }
+            }
+            if read_slots.len() > 1 {
+                read_slots.sort_unstable_by_key(|(slot, _)| *slot);
+                read_slots.dedup_by_key(|(slot, _)| *slot);
+            }
+            if dropped_reads.len() > 1 {
+                dropped_reads.sort_unstable();
+                dropped_reads.dedup();
+            }
+            kept.push(KeptRecord {
+                id,
+                reads: read_slots,
+                dropped_reads,
+                outputs: out_slots,
+                new_outputs: Vec::new(),
+            });
+        }
+        let mut released = Vec::new();
+        self.replace_all_kept(kept, &mut released, super::new_stamp);
+        self.release_keys(released);
+    }
+
     pub fn replace_all_kept(
         &mut self,
         records: Vec<KeptRecord>,
         released: &mut Vec<KeyIdx>,
+        stamp: impl FnMut() -> u64,
+    ) {
+        self.replace_all_kept_tracking_dropped(records, released, None, stamp);
+    }
+
+    pub fn replace_all_kept_tracking_dropped(
+        &mut self,
+        records: Vec<KeptRecord>,
+        released: &mut Vec<KeyIdx>,
+        mut dropped_producers: Option<&mut FxHashMap<KeyIdx, Vec<DerivationId>>>,
         mut stamp: impl FnMut() -> u64,
     ) {
         use rayon::prelude::*;
@@ -3263,8 +3451,14 @@ impl ReaderGraph {
             crate::profile::phase("records: kept finish", || {
                 for diffed in diffed {
                     ops.push(
-                        self.finish_kept(diffed, released, Some(&mut unsorted_files))
-                            .1,
+                        self.finish_kept(
+                            diffed,
+                            released,
+                            Some(&mut unsorted_files),
+                            false,
+                            dropped_producers.as_deref_mut(),
+                        )
+                        .1,
                     );
                 }
             });
@@ -3277,8 +3471,14 @@ impl ReaderGraph {
                 let prepared = self.prepare_kept(record, deriv, now);
                 let diffed = prepared.diff(self.derivations[deriv as usize].record.as_ref(), None);
                 ops.push(
-                    self.finish_kept(diffed, released, Some(&mut unsorted_files))
-                        .1,
+                    self.finish_kept(
+                        diffed,
+                        released,
+                        Some(&mut unsorted_files),
+                        false,
+                        dropped_producers.as_deref_mut(),
+                    )
+                    .1,
                 );
             }
         }
@@ -3324,6 +3524,8 @@ impl ReaderGraph {
         diffed: DiffedRecord,
         released: &mut Vec<KeyIdx>,
         unsorted_files: Option<&mut FxHashSet<FileId>>,
+        collect_dropped: bool,
+        mut dropped_producers: Option<&mut FxHashMap<KeyIdx, Vec<DerivationId>>>,
     ) -> (Vec<HashedKey>, Vec<(KeyIdx, ReaderOp)>) {
         let DiffedRecord {
             id,
@@ -3338,15 +3540,29 @@ impl ReaderGraph {
         for key in added {
             self.produce(key, deriv, id.file_id);
         }
-        let dropped = dropped
-            .into_iter()
-            .map(|key| {
-                let fact = HashedKey::new(self.key(key).clone());
+        let dropped = if collect_dropped {
+            dropped
+                .into_iter()
+                .map(|key| {
+                    if let Some(map) = dropped_producers.as_deref_mut() {
+                        map.entry(key).or_default().push(id);
+                    }
+                    let fact = HashedKey::new(self.key(key).clone());
+                    self.unproduce(key, deriv, id.file_id);
+                    released.push(key);
+                    fact
+                })
+                .collect()
+        } else {
+            for key in dropped {
+                if let Some(map) = dropped_producers.as_deref_mut() {
+                    map.entry(key).or_default().push(id);
+                }
                 self.unproduce(key, deriv, id.file_id);
                 released.push(key);
-                fact
-            })
-            .collect();
+            }
+            Vec::new()
+        };
         // Only now: a key this evaluation stopped reading may be one it
         // started producing.
         released.extend(unread);
@@ -3460,9 +3676,20 @@ impl ReaderGraph {
     ) -> impl Iterator<Item = (DerivationId, Fingerprint)> + 'a {
         self.table
             .find(key)
-            .map(|slot| self.table.keys[slot as usize].readers.groups())
+            .map(|slot| self.stale_readers_seen_slot(slot, holds))
             .into_iter()
             .flatten()
+    }
+
+    /// Slot-indexed counterpart of [`Self::stale_readers_seen`].
+    pub fn stale_readers_seen_slot<'a>(
+        &'a self,
+        slot: KeyIdx,
+        holds: impl Fn(Fingerprint) -> bool + 'a,
+    ) -> impl Iterator<Item = (DerivationId, Fingerprint)> + 'a {
+        self.table.keys[slot as usize]
+            .readers
+            .groups()
             .filter(move |(seen, _)| !holds(*seen))
             .flat_map(|(seen, derivs)| derivs.iter().map(move |deriv| (deriv, seen)))
             .map(|(deriv, seen)| (self.derivations[deriv as usize].id, seen))
@@ -3471,14 +3698,26 @@ impl ReaderGraph {
     /// Takes, on worker threads, the fingerprint of every key the records of
     /// `ids` read, so the checks that follow find each cached. Query outputs
     /// are left to the checks, as taking one may compute the query.
+    #[inline]
+    fn has_cached_fingerprint(&self, slot: KeyIdx) -> bool {
+        self.table
+            .fp_cache
+            .get_existing(slot as usize)
+            .is_some_and(|fp| fp.generation.load(Ordering::Acquire) == self.generation)
+    }
+
     pub fn warm_reads(
         &self,
         ids: impl Iterator<Item = DerivationId>,
         fingerprint: impl Fn(&FactKey) -> Fingerprint + Sync,
     ) {
+        if !self.table.fp_cache_enabled {
+            return;
+        }
         let slots = ids
             .filter_map(|id| self.record(id))
             .flat_map(|(_, record)| record.reads())
+            .filter(|&slot| !self.table.is_query(slot) && !self.has_cached_fingerprint(slot))
             .collect();
         self.warm_slots(slots, fingerprint);
     }
@@ -3489,7 +3728,9 @@ impl ReaderGraph {
         fingerprint: impl Fn(&FactKey) -> Fingerprint + Sync,
     ) {
         use rayon::prelude::*;
-        slots.retain(|slot| !self.table.is_query(*slot));
+        if slots.is_empty() {
+            return;
+        }
         slots.sort_unstable();
         slots.dedup();
         slots.par_iter().for_each(|slot| {
@@ -4032,9 +4273,9 @@ impl ReaderGraph {
         mut selects: impl FnMut(&[DerivationId]) -> bool,
     ) -> Vec<Vec<DerivationId>> {
         // Tarjan's algorithm along reads, from each root not yet visited,
-        // restricted to derivations downstream of `roots` so incremental
-        // checks allocate in proportion to the reachable subgraph rather than
-        // the whole workspace.
+        // restricted to derivations downstream of `roots`. Forward BFS uses
+        // compact bitsets and Tarjan reads producers directly from the key
+        // table, assigning dense local indices only to visited derivations.
         struct Visit {
             local: u32,
             start: usize,
@@ -4047,56 +4288,34 @@ impl ReaderGraph {
         if roots.is_empty() {
             return Vec::new();
         }
-        // A loop through a root, and whatever lies between two such loops,
-        // is downstream of a root: the search keeps to what is.
-        const UNSEEN: u32 = u32::MAX;
-        let mut local_of = vec![UNSEEN; self.derivations.len()];
-        let mut local_to_deriv = Vec::<DerivIdx>::with_capacity(roots.len());
-        let mut root_locals = Vec::<u32>::with_capacity(roots.len());
-        let mut pending = Vec::<(DerivIdx, u32)>::with_capacity(roots.len());
-        for root in roots {
-            let slot = &mut local_of[root as usize];
-            let local = if *slot == UNSEEN {
-                let idx = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
-                *slot = idx;
-                local_to_deriv.push(root);
-                pending.push((root, idx));
-                idx
-            } else {
-                *slot
-            };
-            root_locals.push(local);
+        let mut downstream_derivs = vec![0u64; self.derivations.len().div_ceil(64)];
+        let mut pending = Vec::<DerivIdx>::with_capacity(roots.len());
+        let mut reachable_count = 0usize;
+        for &root in &roots {
+            let word = &mut downstream_derivs[root as usize >> 6];
+            let mask = 1u64 << (root & 63);
+            if *word & mask == 0 {
+                *word |= mask;
+                reachable_count += 1;
+                pending.push(root);
+            }
         }
-        // Output slot -> local indices of derivations in `local_to_deriv` that
-        // produce it, built during the BFS so each slot's readers are scanned
-        // once and Tarjan never probes `local_of` or `table.find(base)`.
-        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
-        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
-        while let Some((deriv, deriv_local)) = pending.pop() {
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        while let Some(deriv) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
-                let first_time = match slot_producers.entry(output) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(deriv_local);
-                        false
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(SmallSlots::One([deriv_local]));
-                        true
-                    }
-                };
-                if !first_time {
+                let word = &mut seen_slots[output as usize >> 6];
+                let mask = 1u64 << (output & 63);
+                if *word & mask != 0 {
                     continue;
                 }
-                interesting[output as usize >> 6] |= 1u64 << (output & 63);
-                let derived = self
-                    .table
-                    .derived
-                    .get(&output)
-                    .map_or(&[][..], |derived| derived.slots.as_slice());
+                *word |= mask;
+                interesting[output as usize >> 6] |= mask;
+                let derived = self.table.derived_slots(output);
                 for &d in derived {
                     interesting[d as usize >> 6] |= 1u64 << (d & 63);
                     derived_to_base.insert(d, output);
@@ -4104,89 +4323,89 @@ impl ReaderGraph {
                 for &slot in std::iter::once(&output).chain(derived) {
                     for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                         for reader in readers.iter() {
-                            if local_of[reader as usize] == UNSEEN
-                                && follows(self.derivations[reader as usize].id.kind)
-                            {
-                                let idx = u32::try_from(local_to_deriv.len())
-                                    .expect("fewer than 2^32 derivations");
-                                local_of[reader as usize] = idx;
-                                local_to_deriv.push(reader);
-                                pending.push((reader, idx));
+                            let w = &mut downstream_derivs[reader as usize >> 6];
+                            let m = 1u64 << (reader & 63);
+                            if *w & m == 0 && follows(self.derivations[reader as usize].id.kind) {
+                                *w |= m;
+                                reachable_count += 1;
+                                pending.push(reader);
                             }
                         }
                     }
                 }
             }
         }
-        drop(local_of);
-        let count = local_to_deriv.len();
-        if count < 2 {
+        if reachable_count < 2 {
             return Vec::new();
         }
-        let producers_read_by = |deriv_local: u32, producers: &mut Vec<u32>| {
-            let deriv = local_to_deriv[deriv_local as usize];
+        let producers_read_by = |deriv: DerivIdx, producers: &mut Vec<DerivIdx>| {
             producers.clear();
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 return;
             };
+            let has_derived = !derived_to_base.is_empty();
             for slot in record.reads() {
-                if interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
+                let word_idx = slot as usize >> 6;
+                let mask = 1u64 << (slot & 63);
+                if interesting[word_idx] & mask == 0 {
                     continue;
                 }
-                if let Some(prods) = slot_producers.get(&slot) {
-                    producers.extend(
-                        prods
-                            .as_slice()
-                            .iter()
-                            .copied()
-                            .filter(|&p| p != deriv_local),
-                    );
+                if seen_slots[word_idx] & mask != 0 {
+                    for p in self.table.producers(slot) {
+                        if p != deriv
+                            && (downstream_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0
+                        {
+                            producers.push(p);
+                        }
+                    }
                 }
-                if let Some(&base) = derived_to_base.get(&slot)
-                    && let Some(prods) = slot_producers.get(&base)
-                {
-                    producers.extend(
-                        prods
-                            .as_slice()
-                            .iter()
-                            .copied()
-                            .filter(|&p| p != deriv_local),
-                    );
+                if has_derived && let Some(&base) = derived_to_base.get(&slot) {
+                    for p in self.table.producers(base) {
+                        if p != deriv
+                            && (downstream_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0
+                        {
+                            producers.push(p);
+                        }
+                    }
                 }
             }
             producers.sort_unstable();
             producers.dedup();
         };
-        const UNVISITED: u32 = u32::MAX;
-        // Each visited derivation's index and lowest reachable index.
-        let mut order = vec![(UNVISITED, UNVISITED); count];
-        let mut next_index = 0;
-        let mut stack = Vec::new();
-        let mut on_stack = vec![false; count];
+        let mut tarjan_id = FxHashMap::<DerivIdx, u32>::default();
+        let mut local_to_deriv = Vec::<DerivIdx>::new();
+        let mut order = Vec::<(u32, u32)>::new();
+        let mut next_index = 0u32;
+        let mut stack = Vec::<u32>::new();
+        let mut on_stack = Vec::<bool>::new();
         let mut loops = Vec::new();
-        // Each finished derivation's component, and whether a selected loop
-        // is in or upstream of it. A component finishes after every one it
-        // reads from, so theirs are known by then: a derivation that reads
-        // from a finished component one is in or below is marked when it
-        // does.
-        let mut component_of = vec![usize::MAX; count];
+        let mut component_of = Vec::<usize>::new();
         let mut downstream = Vec::<bool>::new();
-        let mut reads_selected = vec![false; count];
+        let mut reads_selected = Vec::<bool>::new();
         let mut calls = Vec::new();
         let mut members = Vec::new();
         let mut producers = Vec::new();
-        let mut producer_stack = Vec::new();
-        let mut visit = |local: u32,
-                         order: &mut [(u32, u32)],
+        let mut producer_stack = Vec::<DerivIdx>::new();
+        let mut visit = |deriv: DerivIdx,
+                         tarjan_id: &mut FxHashMap<DerivIdx, u32>,
+                         local_to_deriv: &mut Vec<DerivIdx>,
+                         order: &mut Vec<(u32, u32)>,
                          next_index: &mut u32,
                          stack: &mut Vec<u32>,
-                         on_stack: &mut [bool],
-                         producer_stack: &mut Vec<u32>| {
-            order[local as usize] = (*next_index, *next_index);
+                         on_stack: &mut Vec<bool>,
+                         component_of: &mut Vec<usize>,
+                         reads_selected: &mut Vec<bool>,
+                         producer_stack: &mut Vec<DerivIdx>| {
+            let local = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
+            tarjan_id.insert(deriv, local);
+            local_to_deriv.push(deriv);
+            order.push((*next_index, *next_index));
             *next_index += 1;
             stack.push(local);
-            on_stack[local as usize] = true;
-            producers_read_by(local, &mut producers);
+            on_stack.push(true);
+            component_of.push(usize::MAX);
+            reads_selected.push(false);
+            producers_read_by(deriv, &mut producers);
             let start = producer_stack.len();
             producer_stack.extend_from_slice(&producers);
             Visit {
@@ -4195,37 +4414,47 @@ impl ReaderGraph {
                 next: start,
             }
         };
-        for root in root_locals {
-            if order[root as usize].0 != UNVISITED {
+        for root in roots {
+            if tarjan_id.contains_key(&root) {
                 continue;
             }
             calls.push(visit(
                 root,
+                &mut tarjan_id,
+                &mut local_to_deriv,
                 &mut order,
                 &mut next_index,
                 &mut stack,
                 &mut on_stack,
+                &mut component_of,
+                &mut reads_selected,
                 &mut producer_stack,
             ));
             while let Some(top) = calls.last_mut() {
                 if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
                     let reader = top.local as usize;
-                    let producer_index = producer as usize;
-                    if order[producer_index].0 == UNVISITED {
+                    if let Some(&producer_local) = tarjan_id.get(&producer) {
+                        let producer_index = producer_local as usize;
+                        if on_stack[producer_index] {
+                            order[reader].1 = order[reader].1.min(order[producer_index].0);
+                        } else if downstream[component_of[producer_index]] {
+                            reads_selected[reader] = true;
+                        }
+                    } else {
                         let call = visit(
                             producer,
+                            &mut tarjan_id,
+                            &mut local_to_deriv,
                             &mut order,
                             &mut next_index,
                             &mut stack,
                             &mut on_stack,
+                            &mut component_of,
+                            &mut reads_selected,
                             &mut producer_stack,
                         );
                         calls.push(call);
-                    } else if on_stack[producer_index] {
-                        order[reader].1 = order[reader].1.min(order[producer_index].0);
-                    } else if downstream[component_of[producer_index]] {
-                        reads_selected[reader] = true;
                     }
                     continue;
                 }
@@ -4296,58 +4525,49 @@ impl ReaderGraph {
         if loops.len() < 2 {
             return vec![None; loops.len()];
         }
-        let moved = moved
-            .iter()
-            .filter_map(|key| self.table.find(key))
-            .collect::<FxHashSet<_>>();
-        // Each loop is one node, numbered by its position; each derivation
-        // its moved outputs reach is another, numbered after them.
-        const UNSEEN: u32 = u32::MAX;
-        let mut node_of = vec![UNSEEN; self.derivations.len()];
-        let mut derivs_of = Vec::<Vec<DerivIdx>>::with_capacity(loops.len());
-        for (lp, _) in loops {
-            let node = u32::try_from(derivs_of.len()).expect("fewer than 2^32 loops");
+        let mut moved_bits = vec![0u64; self.table.keys.len().div_ceil(64)];
+        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
+        for key in moved {
+            let Some(slot) = self.table.find(key) else {
+                continue;
+            };
+            moved_bits[slot as usize >> 6] |= 1u64 << (slot & 63);
+            if let Some(base_key) = key.key().base()
+                && let Some(base_slot) = self.table.find(&HashedKey::new(base_key))
+            {
+                derived_to_base.insert(slot, base_slot);
+            }
+        }
+        // Each loop is one node, numbered `0..loops.len()`; each other
+        // derivation Tarjan visits gets an index starting at `loops.len()`.
+        let mut reachable_derivs = vec![0u64; self.derivations.len().div_ceil(64)];
+        let mut loop_of = FxHashMap::<DerivIdx, u32>::default();
+        let mut loop_members = Vec::<Vec<DerivIdx>>::with_capacity(loops.len());
+        let mut pending = Vec::<DerivIdx>::new();
+        for (node_idx, (lp, _)) in loops.iter().enumerate() {
+            let node = u32::try_from(node_idx).expect("fewer than 2^32 loops");
             let members = lp
                 .iter()
                 .filter_map(|id| self.deriv_slot(id))
                 .collect::<Vec<_>>();
-            for member in &members {
-                node_of[*member as usize] = node;
+            for &member in &members {
+                loop_of.insert(member, node);
+                let w = &mut reachable_derivs[member as usize >> 6];
+                let m = 1u64 << (member & 63);
+                if *w & m == 0 {
+                    *w |= m;
+                    pending.push(member);
+                }
             }
-            derivs_of.push(members);
+            loop_members.push(members);
         }
-        let mut pending = derivs_of
-            .iter()
-            .enumerate()
-            .flat_map(|(node, members)| members.iter().map(move |&deriv| (deriv, node as u32)))
-            .collect::<Vec<_>>();
         let mut seen_bfs_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
-        let mut slot_producers = FxHashMap::<KeyIdx, SmallSlots>::default();
-        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
-        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
-        while let Some((deriv, node)) = pending.pop() {
+        while let Some(deriv) = pending.pop() {
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
             for output in record.outputs() {
-                let first_produced = match slot_producers.entry(output) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(node);
-                        false
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(SmallSlots::One([node]));
-                        true
-                    }
-                };
-                if first_produced {
-                    interesting[output as usize >> 6] |= 1u64 << (output & 63);
-                    for &d in self.table.derived_slots(output) {
-                        interesting[d as usize >> 6] |= 1u64 << (d & 63);
-                        derived_to_base.insert(d, output);
-                    }
-                }
-                if !moved.contains(&output) {
+                if moved_bits[output as usize >> 6] & (1u64 << (output & 63)) == 0 {
                     continue;
                 }
                 let word = &mut seen_bfs_slots[output as usize >> 6];
@@ -4359,91 +4579,127 @@ impl ReaderGraph {
                 for &slot in std::iter::once(&output).chain(self.table.derived_slots(output)) {
                     for (_, readers) in self.table.keys[slot as usize].readers.groups() {
                         for reader in readers.iter() {
-                            if node_of[reader as usize] != UNSEEN
-                                || !follows(self.derivations[reader as usize].id.kind)
-                            {
-                                continue;
+                            let w = &mut reachable_derivs[reader as usize >> 6];
+                            let m = 1u64 << (reader & 63);
+                            if *w & m == 0 && follows(self.derivations[reader as usize].id.kind) {
+                                *w |= m;
+                                pending.push(reader);
                             }
-                            let next_node =
-                                u32::try_from(derivs_of.len()).expect("fewer than 2^32 nodes");
-                            node_of[reader as usize] = next_node;
-                            derivs_of.push(vec![reader]);
-                            pending.push((reader, next_node));
                         }
                     }
                 }
             }
         }
-        drop(node_of);
-        let producers_read_by = |node: u32| {
-            let mut producers = Vec::new();
-            for deriv in &derivs_of[node as usize] {
-                let Some(record) = self.derivations[*deriv as usize].record.as_ref() else {
-                    continue;
-                };
-                for slot in record.reads() {
-                    if !moved.contains(&slot)
-                        || interesting[slot as usize >> 6] & (1u64 << (slot & 63)) == 0
-                    {
-                        continue;
-                    }
-                    if let Some(prods) = slot_producers.get(&slot) {
-                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
-                    }
-                    if let Some(&base) = derived_to_base.get(&slot)
-                        && let Some(prods) = slot_producers.get(&base)
-                    {
-                        producers.extend(prods.as_slice().iter().copied().filter(|&p| p != node));
-                    }
-                }
-            }
-            producers.sort_unstable();
-            producers.dedup();
-            producers
-        };
         // Tarjan's algorithm along reads from each loop, as in
         // [`Self::read_loops`]: each component carries the latest stamp of the
         // loops in or upstream of it, and each loop the latest its component
         // reads from another.
         struct Visit {
             node: u32,
-            producers: Vec<u32>,
+            start: usize,
             next: usize,
         }
         const UNVISITED: u32 = u32::MAX;
-        let count = derivs_of.len();
-        let mut order = vec![(UNVISITED, UNVISITED); count];
-        let mut next_index = 0;
-        let mut stack = Vec::new();
-        let mut on_stack = vec![false; count];
-        let mut component_of = vec![usize::MAX; count];
+        let loop_count = loops.len();
+        let mut extra_node_of = FxHashMap::<DerivIdx, u32>::default();
+        let mut extra_derivs = Vec::<DerivIdx>::new();
+        let mut order = vec![(UNVISITED, UNVISITED); loop_count];
+        let mut next_index = 0u32;
+        let mut stack = Vec::<u32>::new();
+        let mut on_stack = vec![false; loop_count];
+        let mut component_of = vec![usize::MAX; loop_count];
         let mut latest = Vec::<Option<usize>>::new();
-        let mut reads_latest = vec![None::<usize>; count];
-        let mut upstream = vec![None; loops.len()];
-        let mut visit = |node: u32, order: &mut [(u32, u32)], stack: &mut Vec<u32>| {
-            order[node as usize] = (next_index, next_index);
-            next_index += 1;
-            stack.push(node);
-            Visit {
-                node,
-                producers: producers_read_by(node),
-                next: 0,
-            }
-        };
-        for root in 0..u32::try_from(loops.len()).expect("fewer than 2^32 loops") {
+        let mut reads_latest = vec![None::<usize>; loop_count];
+        let mut upstream = vec![None; loop_count];
+        let mut calls = Vec::new();
+        let mut members = Vec::new();
+        let mut producers = Vec::<u32>::new();
+        let mut producer_stack = Vec::<u32>::new();
+        let has_derived = !derived_to_base.is_empty();
+
+        macro_rules! push_producer {
+            ($p:expr, $node:expr, $producers:expr) => {{
+                let p: DerivIdx = $p;
+                if (reachable_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0 {
+                    let p_node = if let Some(&ln) = loop_of.get(&p) {
+                        ln
+                    } else if let Some(&en) = extra_node_of.get(&p) {
+                        en
+                    } else {
+                        let next_node = u32::try_from(loop_count + extra_derivs.len())
+                            .expect("fewer than 2^32 nodes");
+                        extra_derivs.push(p);
+                        extra_node_of.insert(p, next_node);
+                        order.push((UNVISITED, UNVISITED));
+                        on_stack.push(false);
+                        component_of.push(usize::MAX);
+                        reads_latest.push(None);
+                        next_node
+                    };
+                    if p_node != $node {
+                        $producers.push(p_node);
+                    }
+                }
+            }};
+        }
+
+        macro_rules! visit_node {
+            ($node:expr) => {{
+                let node: u32 = $node;
+                order[node as usize] = (next_index, next_index);
+                next_index += 1;
+                stack.push(node);
+                on_stack[node as usize] = true;
+                producers.clear();
+                let single;
+                let derivs: &[DerivIdx] = if (node as usize) < loop_count {
+                    &loop_members[node as usize]
+                } else {
+                    single = [extra_derivs[node as usize - loop_count]];
+                    &single
+                };
+                for &deriv in derivs {
+                    let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+                        continue;
+                    };
+                    for slot in record.reads() {
+                        if moved_bits[slot as usize >> 6] & (1u64 << (slot & 63)) == 0 {
+                            continue;
+                        }
+                        for p in self.table.producers(slot) {
+                            push_producer!(p, node, producers);
+                        }
+                        if has_derived && let Some(&base) = derived_to_base.get(&slot) {
+                            for p in self.table.producers(base) {
+                                push_producer!(p, node, producers);
+                            }
+                        }
+                    }
+                }
+                producers.sort_unstable();
+                producers.dedup();
+                let start = producer_stack.len();
+                producer_stack.extend_from_slice(&producers);
+                Visit {
+                    node,
+                    start,
+                    next: start,
+                }
+            }};
+        }
+
+        for root in 0..u32::try_from(loop_count).expect("fewer than 2^32 loops") {
             if order[root as usize].0 != UNVISITED {
                 continue;
             }
-            on_stack[root as usize] = true;
-            let mut calls = vec![visit(root, &mut order, &mut stack)];
+            calls.push(visit_node!(root));
             while let Some(top) = calls.last_mut() {
-                if let Some(producer) = top.producers.get(top.next).copied() {
+                if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
                     let reader = top.node as usize;
                     let at = producer as usize;
                     if order[at].0 == UNVISITED {
-                        on_stack[at] = true;
-                        let call = visit(producer, &mut order, &mut stack);
+                        let call = visit_node!(producer);
                         calls.push(call);
                     } else if on_stack[at] {
                         order[reader].1 = order[reader].1.min(order[at].0);
@@ -4453,6 +4709,7 @@ impl ReaderGraph {
                     continue;
                 }
                 let finished = calls.pop().expect("a call");
+                producer_stack.truncate(finished.start);
                 let (index, low) = order[finished.node as usize];
                 if let Some(parent) = calls.last() {
                     let parent_low = &mut order[parent.node as usize].1;
@@ -4461,7 +4718,7 @@ impl ReaderGraph {
                 if index != low {
                     continue;
                 }
-                let mut members = Vec::new();
+                members.clear();
                 loop {
                     let member = stack.pop().expect("on the stack");
                     on_stack[member as usize] = false;
@@ -4482,7 +4739,7 @@ impl ReaderGraph {
                 let mut reached = read;
                 for member in members
                     .iter()
-                    .filter(|member| (**member as usize) < loops.len())
+                    .filter(|member| (**member as usize) < loop_count)
                 {
                     upstream[*member as usize] = read;
                     reached = reached.max(Some(loops[*member as usize].1));
@@ -4506,12 +4763,6 @@ impl ReaderGraph {
             .into_iter()
             .flat_map(|(_, record)| record.outputs())
             .map(|key| self.key(key))
-    }
-
-    pub(crate) fn output_slots_of(&self, id: DerivationId) -> impl Iterator<Item = KeyIdx> + '_ {
-        self.record(id)
-            .into_iter()
-            .flat_map(|(_, record)| record.outputs())
     }
 
     pub fn producers(&self, key: &HashedKey) -> impl Iterator<Item = DerivationId> + '_ {
@@ -4578,6 +4829,10 @@ impl ReaderGraph {
     /// The key table, for checking memoised values against it.
     pub(super) fn keys(&self) -> &KeyTable {
         &self.table
+    }
+
+    pub(crate) fn live_key(&self, slot: KeyIdx) -> Option<&FactKey> {
+        self.table.live_key(slot)
     }
 
     pub(super) fn key(&self, slot: KeyIdx) -> &FactKey {
@@ -4974,82 +5229,154 @@ impl KeyTable {
             }
             return;
         }
-        let num_pages = self.keys.pages().len();
-        let pages_per_bucket = num_pages.div_ceil(rayon::current_num_threads() * 4).max(1);
-        let bucket_stride = pages_per_bucket * PAGE;
-        let buckets = num_pages.div_ceil(pages_per_bucket);
+        const SUB_PAGE: usize = 2048;
+        const SUB_PAGE_SHIFT: usize = 11;
+        const CHUNKS_PER_PAGE: usize = PAGE / SUB_PAGE;
+        const _: () = assert!(1 << SUB_PAGE_SHIFT == SUB_PAGE);
+        const _: () = assert!(PAGE == CHUNKS_PER_PAGE * SUB_PAGE);
+
+        struct ChunkBuckets {
+            data: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>,
+            offsets: Vec<usize>,
+        }
+        impl ChunkBuckets {
+            #[inline]
+            fn chunk(&self, chunk: usize) -> &[(KeyIdx, ReaderOp)] {
+                let start = self.offsets[chunk];
+                let end = self.offsets[chunk + 1];
+                // SAFETY: Every slot in `0..offsets[num_chunks]` was initialized during scatter.
+                unsafe {
+                    std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start)
+                }
+            }
+        }
+        let num_chunks = self.keys.pages().len() * CHUNKS_PER_PAGE;
         let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
         let runs = ops
             .par_chunks(records_per_run)
             .map(|records| {
-                let mut counts = vec![0usize; buckets];
+                let mut counts = vec![0usize; num_chunks];
                 for &(slot, _) in records.iter().flatten() {
-                    counts[slot as usize / bucket_stride] += 1;
+                    counts[(slot as usize) >> SUB_PAGE_SHIFT] += 1;
                 }
-                let mut by_bucket = counts
-                    .into_iter()
-                    .map(Vec::with_capacity)
-                    .collect::<Vec<_>>();
+                let mut offsets = Vec::with_capacity(num_chunks + 1);
+                let mut total = 0usize;
+                for &c in &counts {
+                    offsets.push(total);
+                    total += c;
+                }
+                offsets.push(total);
+                let mut write_pos = counts;
+                write_pos.copy_from_slice(&offsets[..num_chunks]);
+                let mut data =
+                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
+                #[allow(clippy::uninit_vec)]
+                // SAFETY: Every slot in `0..total` is written once in the scatter loop below.
+                unsafe {
+                    data.set_len(total);
+                }
                 for &(slot, op) in records.iter().flatten() {
-                    by_bucket[slot as usize / bucket_stride].push((slot, op));
+                    let chunk = (slot as usize) >> SUB_PAGE_SHIFT;
+                    let idx = write_pos[chunk];
+                    write_pos[chunk] = idx + 1;
+                    data[idx].write((slot, op));
                 }
-                by_bucket
+                ChunkBuckets { data, offsets }
             })
             .collect::<Vec<_>>();
         let reached = self
             .keys
             .pages_mut()
-            .chunks_mut(pages_per_bucket)
+            .iter_mut()
             .enumerate()
-            .filter(|(index, _)| runs.iter().any(|run| !run[*index].is_empty()))
+            .flat_map(|(page, page_slots)| {
+                let base_chunk = page * CHUNKS_PER_PAGE;
+                page_slots
+                    .chunks_mut(SUB_PAGE)
+                    .enumerate()
+                    .map(move |(sub, slots)| (base_chunk + sub, slots))
+            })
+            .filter(|(chunk, _)| runs.iter().any(|run| !run.chunk(*chunk).is_empty()))
             .collect::<Vec<_>>();
-        reached.into_par_iter().for_each(|(index, pages)| {
-            let cap: usize = runs.iter().map(|run| run[index].len()).sum();
-            let mut ops = Vec::with_capacity(cap);
-            for run in &runs {
-                ops.extend_from_slice(&run[index]);
-            }
-            if cap > READER_CHUNK {
-                ops.par_sort_by_key(|(slot, _)| *slot);
-            } else {
-                ops.sort_by_key(|(slot, _)| *slot);
-            }
-            apply_bucket_ops(&ops, index * bucket_stride, pages);
-        });
+        reached.into_par_iter().for_each_init(
+            || {
+                (
+                    Vec::<(KeyIdx, ReaderOp)>::new(),
+                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
+                )
+            },
+            |(small_ops, buf), (chunk, chunk_slots)| {
+                let cap: usize = runs.iter().map(|run| run.chunk(chunk).len()).sum();
+                let chunk_at = chunk << SUB_PAGE_SHIFT;
+                if cap <= 512 {
+                    small_ops.clear();
+                    small_ops.reserve(cap);
+                    for run in &runs {
+                        small_ops.extend_from_slice(run.chunk(chunk));
+                    }
+                    small_ops.sort_by_key(|(slot, _)| *slot);
+                    apply_page_ops(small_ops, chunk_at, chunk_slots);
+                    return;
+                }
+                let mut counts = [0u32; SUB_PAGE];
+                for run in &runs {
+                    for &(slot, _) in run.chunk(chunk) {
+                        counts[slot as usize - chunk_at] += 1;
+                    }
+                }
+                let mut pos = [0usize; SUB_PAGE];
+                let mut sum = 0usize;
+                for i in 0..SUB_PAGE {
+                    pos[i] = sum;
+                    sum += counts[i] as usize;
+                }
+                buf.clear();
+                buf.reserve(cap);
+                #[allow(clippy::uninit_vec)]
+                // SAFETY: Every slot in `0..cap` is written once in the scatter loop below.
+                unsafe {
+                    buf.set_len(cap);
+                }
+                for run in &runs {
+                    for &(slot, op) in run.chunk(chunk) {
+                        let off = slot as usize - chunk_at;
+                        let dst = pos[off];
+                        pos[off] = dst + 1;
+                        buf[dst].write((slot, op));
+                    }
+                }
+                let chunk_ops: &[(KeyIdx, ReaderOp)] =
+                    // SAFETY: Every slot in `0..cap` was initialized above.
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), cap) };
+                apply_page_ops(chunk_ops, chunk_at, chunk_slots);
+            },
+        );
     }
 }
 
-/// Splits a hot page across workers while keeping all operations for each
-/// slot on one worker, in record order.
-fn apply_bucket_ops(ops: &[(KeyIdx, ReaderOp)], first: usize, pages: &mut [Vec<KeySlot>]) {
+fn apply_page_ops(page_ops: &[(KeyIdx, ReaderOp)], page_at: usize, page_slots: &mut [KeySlot]) {
     use rayon::prelude::*;
-    for (page, page_slots) in pages.iter_mut().enumerate() {
-        let page_at = first + page * PAGE;
-        let start = ops.partition_point(|(slot, _)| (*slot as usize) < page_at);
-        let end = ops.partition_point(|(slot, _)| (*slot as usize) < page_at + PAGE);
-        let page_ops = &ops[start..end];
-        if page_ops.is_empty() {
-            continue;
-        }
-        let lo = page_ops[0].0 as usize - page_at;
-        let hi = page_ops[page_ops.len() - 1].0 as usize - page_at + 1;
-        let slots = &mut page_slots[lo..hi];
-        if page_ops.len() <= READER_CHUNK {
-            apply_slot_ops(page_ops, page_at + lo, slots);
-            continue;
-        }
-        let chunks = page_ops.len().div_ceil(READER_CHUNK);
-        let stride = slots.len().div_ceil(chunks).max(1);
-        slots
-            .par_chunks_mut(stride)
-            .enumerate()
-            .for_each(|(chunk, slots)| {
-                let at = page_at + lo + chunk * stride;
-                let start = page_ops.partition_point(|(slot, _)| (*slot as usize) < at);
-                let end = page_ops.partition_point(|(slot, _)| (*slot as usize) < at + slots.len());
-                apply_slot_ops(&page_ops[start..end], at, slots);
-            });
+    if page_ops.is_empty() {
+        return;
     }
+    let lo = page_ops[0].0 as usize - page_at;
+    let hi = page_ops[page_ops.len() - 1].0 as usize - page_at + 1;
+    let slots = &mut page_slots[lo..hi];
+    if page_ops.len() <= READER_CHUNK {
+        apply_slot_ops(page_ops, page_at + lo, slots);
+        return;
+    }
+    let chunks = page_ops.len().div_ceil(READER_CHUNK);
+    let stride = slots.len().div_ceil(chunks).max(1);
+    slots
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(chunk, slots)| {
+            let at = page_at + lo + chunk * stride;
+            let start = page_ops.partition_point(|(slot, _)| (*slot as usize) < at);
+            let end = page_ops.partition_point(|(slot, _)| (*slot as usize) < at + slots.len());
+            apply_slot_ops(&page_ops[start..end], at, slots);
+        });
 }
 
 fn apply_slot_ops(ops: &[(KeyIdx, ReaderOp)], at: usize, slots: &mut [KeySlot]) {
@@ -5073,11 +5400,8 @@ pub struct KeptRecord {
 }
 
 impl KeyTable {
-    /// The query outputs `evaluation`, canonicalised into this table, read.
-    pub fn read_queries(&self, evaluation: &super::Evaluation) -> Vec<HashedKey> {
-        evaluation
-            .read
-            .iter()
+    pub fn read_queries_of(&self, read: &[KeyIdx]) -> Vec<HashedKey> {
+        read.iter()
             .filter(|slot| self.is_query(**slot))
             .map(|slot| HashedKey::new(self.key(*slot).clone()))
             .collect()
@@ -5096,34 +5420,15 @@ impl KeyTable {
         }
     }
 
-    /// The record of a task's `evaluation`, whose reads were canonicalised
-    /// into this table, each with the fingerprint in `seen` at its position,
-    /// and the keys the evaluation wrote.
-    pub fn keep_record(
+    pub(crate) fn keep_ended_record(
         &self,
-        evaluation: super::Evaluation,
+        evaluation: super::EndedEvaluation,
+        read_pool: &[KeyIdx],
         seen: Vec<Fingerprint>,
     ) -> (KeptRecord, Vec<HashedKey>) {
-        let (id, raw_reads, written) = evaluation.into_recorded_raw();
+        let (id, read_range, written) = evaluation.into_recorded_raw();
+        let raw_reads = &read_pool[read_range];
         debug_assert_eq!(raw_reads.len(), seen.len());
-        let is_output = |key: &FactKey| {
-            !written.is_empty() && super::contains_fact(&written, key, HashedKey::hash_fact(key))
-        };
-        let mut reads = Vec::with_capacity(raw_reads.len());
-        let mut dropped_reads = Vec::new();
-        for (slot, fp) in raw_reads.into_iter().zip(seen) {
-            if super::records_read(id, self.key(slot), is_output) {
-                reads.push((slot, fp));
-            } else {
-                dropped_reads.push(slot);
-            }
-        }
-        reads.sort_unstable_by_key(|(slot, _)| *slot);
-        reads.dedup_by_key(|(slot, _)| *slot);
-        if dropped_reads.len() > 1 {
-            dropped_reads.sort_unstable();
-            dropped_reads.dedup();
-        }
         let mut outputs = Vec::with_capacity(written.len());
         let mut new_outputs = Vec::new();
         for key in &written {
@@ -5132,8 +5437,33 @@ impl KeyTable {
                 None => new_outputs.push(key.clone()),
             }
         }
-        outputs.sort_unstable();
-        outputs.dedup();
+        if outputs.len() > 1 {
+            outputs.sort_unstable();
+            outputs.dedup();
+        }
+        let mut reads = Vec::with_capacity(raw_reads.len());
+        let mut dropped_reads = Vec::new();
+        for (&slot, fp) in raw_reads.iter().zip(seen) {
+            let is_out = !outputs.is_empty()
+                && if outputs.len() <= 8 {
+                    outputs.contains(&slot)
+                } else {
+                    outputs.binary_search(&slot).is_ok()
+                };
+            if super::records_read(id, self.key(slot), |_| is_out) {
+                reads.push((slot, fp));
+            } else {
+                dropped_reads.push(slot);
+            }
+        }
+        if reads.len() > 1 {
+            reads.sort_unstable_by_key(|(slot, _)| *slot);
+            reads.dedup_by_key(|(slot, _)| *slot);
+        }
+        if dropped_reads.len() > 1 {
+            dropped_reads.sort_unstable();
+            dropped_reads.dedup();
+        }
         let record = KeptRecord {
             id,
             reads,

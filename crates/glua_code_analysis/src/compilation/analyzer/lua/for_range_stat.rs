@@ -6,10 +6,10 @@ use glua_parser::{
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
-    DbIndex, FileId, FuncGenericBinding, FuncGenericBindingState, GenericTplId, InferFailReason,
-    LuaAliasCallKind, LuaAliasCallType, LuaDeclId, LuaInferCache, LuaMemberId, LuaMemberInfo,
-    LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod, LuaSemanticDeclId, LuaType,
-    LuaTypeCache, TplContext, TypeOps, TypeSubstitutor, VariadicType,
+    DbIndex, FileId, FuncGenericBinding, FuncGenericBindingState, GenericTplId, InFiled,
+    InferFailReason, LuaAliasCallKind, LuaAliasCallType, LuaDeclId, LuaInferCache, LuaMemberId,
+    LuaMemberInfo, LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod,
+    LuaSemanticDeclId, LuaType, LuaTypeCache, TplContext, TypeOps, TypeSubstitutor, VariadicType,
     compilation::analyzer::{
         common::TypeCacheWriteMode, dynamic_field::for_range_pairs_source_for_var,
         is_provably_builtin_iterator_call, writes_own_pairs_key,
@@ -89,8 +89,7 @@ pub fn analyze_for_range_stat(
 }
 
 /// Whether this loop's variable types come from enumerating a table's
-/// member map, the union [`try_infer_pairs_iter_types_from_table_members`]
-/// builds.
+/// member map, the union [`try_infer_pairs_iter_types_from_call`] builds.
 pub fn iterates_table_member_map(
     db: &DbIndex,
     file_id: FileId,
@@ -100,6 +99,7 @@ pub fn iterates_table_member_map(
         return false;
     };
     is_global_pairs_call(db, file_id, &call_expr)
+        && !pairs_call_has_explicit_type(db, file_id, &call_expr)
 }
 
 #[derive(Debug, Clone)]
@@ -134,10 +134,27 @@ pub fn infer_for_range_iter_expr_func(
         status_param = Some(infer_expr(db, cache, status_param_expr)?);
     }
 
+    let mut tried_pairs = false;
+    if let LuaExpr::CallExpr(call_expr) = &iter_exprs[0]
+        && global_pairs_returns_variadic(db, cache, call_expr)
+    {
+        tried_pairs = true;
+        if let Some(iter_types) = try_infer_pairs_iter_types_from_call(db, cache, call_expr)? {
+            return Ok(IterVarInference {
+                types: iter_types,
+                settled_overrides: Vec::new(),
+                degraded_unbound_tpl: false,
+            });
+        }
+    }
+
     let iter_func_expr = iter_exprs[0].clone();
     let first_expr_type = infer_expr(db, cache, iter_func_expr)?;
-    if let Some(iter_types) =
-        try_infer_pairs_iter_types_from_table_members(db, cache, &iter_exprs[0], &first_expr_type)?
+    if !tried_pairs
+        && matches!(first_expr_type, LuaType::Variadic(_))
+        && let LuaExpr::CallExpr(call_expr) = &iter_exprs[0]
+        && is_global_pairs_call(db, cache.get_file_id(), call_expr)
+        && let Some(iter_types) = try_infer_pairs_iter_types_from_call(db, cache, call_expr)?
     {
         return Ok(IterVarInference {
             types: iter_types,
@@ -413,23 +430,51 @@ fn find_tpl_id_in_type(typ: &LuaType) -> Option<GenericTplId> {
     }
 }
 
-fn try_infer_pairs_iter_types_from_table_members(
+fn callable_returns_variadic(db: &DbIndex, typ: &LuaType) -> bool {
+    match typ {
+        LuaType::Signature(sig_id) => {
+            let Some(sig) = db.get_signature_index().get(sig_id) else {
+                return false;
+            };
+            sig.is_resolve_return()
+                && sig.overloads().is_empty()
+                && matches!(sig.get_return_type(), LuaType::Variadic(_))
+        }
+        LuaType::DocFunction(func) => matches!(func.get_ret(), LuaType::Variadic(_)),
+        _ => false,
+    }
+}
+
+fn global_pairs_returns_variadic(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    iter_expr: &LuaExpr,
-    first_expr_type: &LuaType,
-) -> Result<Option<VariadicType>, InferFailReason> {
-    if !matches!(first_expr_type, LuaType::Variadic(_)) {
-        return Ok(None);
-    }
-
-    let LuaExpr::CallExpr(call_expr) = iter_expr else {
-        return Ok(None);
-    };
+    call_expr: &glua_parser::LuaCallExpr,
+) -> bool {
     if !is_global_pairs_call(db, cache.get_file_id(), call_expr) {
+        return false;
+    }
+    let Some(prefix_expr) = call_expr.get_prefix_expr() else {
+        return false;
+    };
+    let Ok(prefix_type) = infer_expr(db, cache, prefix_expr) else {
+        return false;
+    };
+    match &prefix_type {
+        LuaType::Union(union) => {
+            !union.is_empty() && union.types().all(|arm| callable_returns_variadic(db, arm))
+        }
+        other => callable_returns_variadic(db, other),
+    }
+}
+
+fn try_infer_pairs_iter_types_from_call(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &glua_parser::LuaCallExpr,
+) -> Result<Option<VariadicType>, InferFailReason> {
+    if pairs_call_has_explicit_type(db, cache.get_file_id(), call_expr) {
         return Ok(None);
     }
-
     let Some(args_list) = call_expr.get_args_list() else {
         return Ok(None);
     };
@@ -650,6 +695,16 @@ fn writes_back_loop_value(db: &DbIndex, member_id: &LuaMemberId) -> bool {
 
 fn written_index_expr(db: &DbIndex, member_id: &LuaMemberId) -> Option<LuaIndexExpr> {
     let syntax_id = member_id.get_syntax_id();
+    if syntax_id.get_kind() != glua_parser::LuaSyntaxKind::IndexExpr {
+        return None;
+    }
+    if !db
+        .get_member_index()
+        .get_member(member_id)
+        .is_some_and(crate::LuaMember::in_for_range_index_write)
+    {
+        return None;
+    }
     db.get_vfs()
         .syntax_tree_around(&member_id.file_id, syntax_id.get_range())
         .and_then(|tree| syntax_id.to_node_from_root(&tree.get_red_root()))
@@ -907,6 +962,16 @@ fn member_key_stable_key(key: &LuaMemberKey) -> (u8, String) {
         LuaMemberKey::Name(name) => (2, name.to_string()),
         LuaMemberKey::ExprType(typ) => (3, format!("{typ:?}")),
     }
+}
+
+fn pairs_call_has_explicit_type(
+    db: &DbIndex,
+    file_id: FileId,
+    call_expr: &glua_parser::LuaCallExpr,
+) -> bool {
+    db.get_type_index()
+        .get_type_cache(&InFiled::new(file_id, call_expr.get_syntax_id()).into())
+        .is_some_and(LuaTypeCache::is_doc)
 }
 
 fn is_global_pairs_call(

@@ -21,7 +21,7 @@ use crate::{FileId, GlobalId, db_index::member::lua_owner_members::LuaOwnerMembe
 use function_scopes::FunctionScopes;
 use slot_ids::SlotIds;
 
-pub use lua_member::{LuaMember, LuaMemberId, LuaMemberKey};
+pub use lua_member::{LuaMember, LuaMemberId, LuaMemberKey, LuaMemberSyntaxFlags};
 pub use lua_member_feature::LuaMemberFeature;
 pub(crate) use lua_member_item::CallerSite;
 pub use lua_member_item::LuaMemberIndexItem;
@@ -147,6 +147,7 @@ fn member_object(member: &LuaMember) -> impl std::hash::Hash + '_ {
     (
         member.get_key(),
         member.get_feature(),
+        member.get_syntax_flags(),
         member.get_global_id(),
     )
 }
@@ -155,12 +156,40 @@ fn note_slot_write(owner: &LuaMemberOwner, key: &LuaMemberKey) {
     derivation::note_write(|| FactKey::member_slot(owner.clone(), key.clone()));
 }
 
+fn note_slot_history_write(owner: &LuaMemberOwner, key: &LuaMemberKey) {
+    derivation::note_write(|| FactKey::member_slot_history(owner.clone(), key.clone()));
+}
+
+fn note_owner_history_write(owner: &LuaMemberOwner) {
+    derivation::note_write(|| FactKey::member_owner_history(owner.clone()));
+}
+
+fn note_owner_member_write(owner: &LuaMemberOwner, key: &LuaMemberKey, is_field: bool) {
+    derivation::note_write(|| FactKey::member_owner_map(owner.clone()));
+    if key.is_expr() {
+        derivation::note_write(|| FactKey::member_owner_expr_keys(owner.clone()));
+    }
+    if is_field {
+        derivation::note_write(|| FactKey::member_owner_fields(owner.clone()));
+    }
+}
+
 /// Notes a change to `owner`'s members. Whether it has a member map at all
 /// moves only where the map appears or goes ([`note_owner_presence_write`]).
 fn note_owner_map_write(owner: &LuaMemberOwner) {
     derivation::note_write(|| FactKey::member_owner_map(owner.clone()));
+    derivation::note_write(|| FactKey::member_owner_history(owner.clone()));
     derivation::note_write(|| FactKey::member_owner_expr_keys(owner.clone()));
     derivation::note_write(|| FactKey::member_owner_fields(owner.clone()));
+}
+
+fn note_owner_presence_write_for_member(owner: &LuaMemberOwner, key: &LuaMemberKey) {
+    derivation::note_write(|| FactKey::member_owner_map(owner.clone()));
+    derivation::note_write(|| FactKey::member_owner_fields(owner.clone()));
+    if key.is_expr() {
+        derivation::note_write(|| FactKey::member_owner_expr_keys(owner.clone()));
+    }
+    derivation::note_write(|| FactKey::member_owner_presence(owner.clone()));
 }
 
 /// Notes that `owner`'s member map appeared or went, or that the owner a
@@ -178,8 +207,16 @@ fn note_slot_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
     derivation::note_member_slot_read(owner, key);
 }
 
+fn note_slot_history_read(owner: &LuaMemberOwner, key: &LuaMemberKey) {
+    derivation::note_member_slot_history_read(owner, key);
+}
+
 fn note_owner_map_read(owner: &LuaMemberOwner) {
     derivation::note_read(|| FactKey::member_owner_map(owner.clone()));
+}
+
+fn note_owner_history_read(owner: &LuaMemberOwner) {
+    derivation::note_read(|| FactKey::member_owner_history(owner.clone()));
 }
 
 /// A member as the source layer left it, kept while a derivation has changed
@@ -417,7 +454,12 @@ impl LuaMemberIndex {
                 }
                 fingerprint_of(&(provenance, flags, scope))
             }
-            FactKey::MemberSlot(boxed) => self.slot_fingerprint(&boxed.0, &boxed.1),
+            FactKey::MemberSlot(boxed) => derivation::fingerprint_opt(
+                self.owner_members
+                    .get(&boxed.0)
+                    .and_then(|members| members.get_member(&boxed.1)),
+            ),
+            FactKey::MemberSlotHistory(boxed) => self.slot_history_fingerprint(&boxed.0, &boxed.1),
             FactKey::FunctionScope(site) => fingerprint_of(&crate::InFiled::new(
                 site.file_id,
                 self.innermost_function_scope(site.file_id, site.value),
@@ -433,23 +475,29 @@ impl LuaMemberIndex {
                 .owner_members
                 .get(owner.as_ref())
                 .map_or(ABSENT, |members| {
-                    fingerprint_of(&self.field_member_ids(members).collect::<Vec<_>>())
+                    derivation::fingerprint_iter(self.field_member_ids(members))
                 }),
-            FactKey::MemberOwnerExprKeys(owner) => self
-                .owner_members
-                .get(owner.as_ref())
-                .map_or(ABSENT, |members| {
-                    fingerprint_of(&members.sorted_expr_key_member_ids())
-                }),
+            FactKey::MemberOwnerExprKeys(owner) => {
+                self.owner_members
+                    .get(owner.as_ref())
+                    .map_or(ABSENT, |members| {
+                        let ids = members.sorted_expr_key_member_ids();
+                        if ids.is_empty() {
+                            ABSENT
+                        } else {
+                            fingerprint_of(&ids)
+                        }
+                    })
+            }
             FactKey::MemberOwnerMap(owner) => {
                 let owner = owner.as_ref();
-                let items = self.owner_members.get(owner).map_or(ABSENT, |members| {
+                self.owner_members.get(owner).map_or(ABSENT, |members| {
                     members
                         .fingerprint()
                         .wrapping_add(fingerprint_of("owner-present"))
-                });
-                items.wrapping_add(self.owner_history_fingerprint(owner))
+                })
             }
+            FactKey::MemberOwnerHistory(owner) => self.owner_history_fingerprint(owner.as_ref()),
             FactKey::MemberKey(key) if derivation::mapping_back() => self
                 .current_members_by_key
                 .get(key.as_ref())
@@ -587,30 +635,25 @@ impl LuaMemberIndex {
 
     /// The item listed under `(owner, key)` and both owner-key index slots in
     /// order, each id with whether it is still homed there under `key`.
-    fn slot_fingerprint(&self, owner: &LuaMemberOwner, key: &LuaMemberKey) -> Fingerprint {
-        let item = self
-            .owner_members
-            .get(owner)
-            .and_then(|members| members.get_member(key));
+    fn slot_history_fingerprint(&self, owner: &LuaMemberOwner, key: &LuaMemberKey) -> Fingerprint {
         let visible = self
             .member_owner_key_index
             .get(owner)
             .and_then(|slots| slots.get(key));
         let history = self.history_slot_ids(owner, key);
-        if item.is_none() && visible.is_none() && history.is_empty() {
+        if visible.is_none() && history.is_empty() {
             return ABSENT;
         }
-        let entries = [visible.map_or(&[][..], SlotIds::as_slice), &history].map(|ids| {
-            ids.iter()
-                .map(|id| {
-                    let homed = self.member_current_owner.get(id) == Some(owner);
-                    let key_matches =
-                        homed.then(|| self.members.get(id).map(|member| member.get_key() == key));
-                    (id, homed, key_matches)
-                })
-                .collect::<Vec<_>>()
-        });
-        fingerprint_of(&(item, entries))
+        let mut hasher = derivation::FingerprintHasher::default();
+        for ids in [visible.map_or(&[][..], SlotIds::as_slice), &history] {
+            hasher.write_iter(ids.iter().map(|id| {
+                let homed = self.member_current_owner.get(id) == Some(owner);
+                let key_matches =
+                    homed.then(|| self.members.get(id).map(|member| member.get_key() == key));
+                (id, homed, key_matches)
+            }));
+        }
+        hasher.finish()
     }
 
     /// Notes every fact naming `id`'s current home: the member object, its
@@ -634,9 +677,9 @@ impl LuaMemberIndex {
             derivation::note_write(|| FactKey::member_key(key.clone()));
         }
         if let Some(owner) = self.member_current_owner.get(&id) {
-            note_owner_map_write(owner);
+            note_owner_history_write(owner);
             if let Some(key) = key {
-                note_slot_write(owner, key);
+                note_slot_history_write(owner, key);
             }
         }
     }
@@ -710,7 +753,7 @@ impl LuaMemberIndex {
         element: Fingerprint,
         add: bool,
     ) {
-        note_owner_map_write(owner);
+        note_owner_history_write(owner);
         fold_fingerprint(
             &mut self.owner_history_fingerprints,
             owner.clone(),
@@ -787,9 +830,8 @@ impl LuaMemberIndex {
         fn take_in<K: ShardKey + Clone + Send + Sync + 'static>(
             installed: &mut CowShards<K, Fingerprint>,
             frozen: &CowShards<K, Fingerprint>,
-            forked: &mut CowShards<K, Fingerprint>,
+            forked: CowShards<K, Fingerprint>,
         ) {
-            let forked = std::mem::replace(forked, frozen.clone());
             let conflicted = crate::db_index::cow_shards::MergeFork::install_merging(
                 installed,
                 frozen,
@@ -798,32 +840,94 @@ impl LuaMemberIndex {
             );
             debug_assert!(!conflicted, "a rebuilt fingerprint never conflicts");
         }
-        let mut rebuild = FingerprintsToRebuild::default();
-        for (_, fork) in forks {
-            let planned = self.fingerprints_to_rebuild(frozen, fork);
-            rebuild.owners.extend(planned.owners);
-            rebuild.keys.extend(planned.keys);
-            rebuild.files.extend(planned.files);
-            take_in(
-                &mut self.owner_history_fingerprints,
-                &frozen.owner_history_fingerprints,
-                &mut fork.owner_history_fingerprints,
-            );
-            take_in(
-                &mut self.key_fingerprints,
-                &frozen.key_fingerprints,
-                &mut fork.key_fingerprints,
-            );
-            take_in(
-                &mut self.file_fingerprints,
-                &frozen.file_fingerprints,
-                &mut fork.file_fingerprints,
-            );
+        let owner_forks: Vec<_> = forks
+            .iter_mut()
+            .filter_map(|(_, fork)| {
+                crate::db_index::cow_shards::TaskFork::wrote(
+                    &fork.owner_history_fingerprints,
+                    &frozen.owner_history_fingerprints,
+                )
+                .then(|| {
+                    std::mem::replace(
+                        &mut fork.owner_history_fingerprints,
+                        frozen.owner_history_fingerprints.clone(),
+                    )
+                })
+            })
+            .collect();
+        let key_forks: Vec<_> = forks
+            .iter_mut()
+            .filter_map(|(_, fork)| {
+                crate::db_index::cow_shards::TaskFork::wrote(
+                    &fork.key_fingerprints,
+                    &frozen.key_fingerprints,
+                )
+                .then(|| {
+                    std::mem::replace(&mut fork.key_fingerprints, frozen.key_fingerprints.clone())
+                })
+            })
+            .collect();
+        let file_forks: Vec<_> = forks
+            .iter_mut()
+            .filter_map(|(_, fork)| {
+                crate::db_index::cow_shards::TaskFork::wrote(
+                    &fork.file_fingerprints,
+                    &frozen.file_fingerprints,
+                )
+                .then(|| {
+                    std::mem::replace(
+                        &mut fork.file_fingerprints,
+                        frozen.file_fingerprints.clone(),
+                    )
+                })
+            })
+            .collect();
+        let mut owners = Vec::new();
+        let mut keys = Vec::new();
+        let mut files = Vec::new();
+        let dst_owners = &mut self.owner_history_fingerprints;
+        let dst_keys = &mut self.key_fingerprints;
+        let dst_files = &mut self.file_fingerprints;
+        rayon::scope(|s| {
+            if !owner_forks.is_empty() {
+                s.spawn(|_| {
+                    for forked in owner_forks {
+                        owners.extend(
+                            dst_owners
+                                .both_changed_keys(&frozen.owner_history_fingerprints, &forked),
+                        );
+                        take_in(dst_owners, &frozen.owner_history_fingerprints, forked);
+                    }
+                });
+            }
+            if !key_forks.is_empty() {
+                s.spawn(|_| {
+                    for forked in key_forks {
+                        keys.extend(dst_keys.both_changed_keys(&frozen.key_fingerprints, &forked));
+                        take_in(dst_keys, &frozen.key_fingerprints, forked);
+                    }
+                });
+            }
+            if !file_forks.is_empty() {
+                s.spawn(|_| {
+                    for forked in file_forks {
+                        files.extend(
+                            dst_files.both_changed_keys(&frozen.file_fingerprints, &forked),
+                        );
+                        take_in(dst_files, &frozen.file_fingerprints, forked);
+                    }
+                });
+            }
+        });
+        FingerprintsToRebuild {
+            owners,
+            keys,
+            files,
         }
-        rebuild
     }
 
     fn rebuild_fingerprints(&mut self, rebuild: FingerprintsToRebuild) {
+        use rayon::prelude::*;
         fn store<K: ShardKey + Clone>(
             sums: &mut CowShards<K, Fingerprint>,
             key: K,
@@ -835,16 +939,92 @@ impl LuaMemberIndex {
                 sums.insert(key, sum);
             }
         }
-        for owner in rebuild.owners.into_iter().collect::<HashSet<_>>() {
-            let sum = self.recomputed_owner_history_fingerprint(&owner);
+        let owners: Vec<_> = rebuild
+            .owners
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let keys: Vec<_> = rebuild
+            .keys
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let files: Vec<_> = rebuild
+            .files
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let (owner_sums, (key_sums, file_sums)) = rayon::join(
+            || {
+                if owners.len() > 16 {
+                    owners
+                        .into_par_iter()
+                        .map(|owner| {
+                            let sum = self.recomputed_owner_history_fingerprint(&owner);
+                            (owner, sum)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    owners
+                        .into_iter()
+                        .map(|owner| {
+                            let sum = self.recomputed_owner_history_fingerprint(&owner);
+                            (owner, sum)
+                        })
+                        .collect()
+                }
+            },
+            || {
+                rayon::join(
+                    || {
+                        if keys.len() > 16 {
+                            keys.into_par_iter()
+                                .map(|key| {
+                                    let sum = self.recomputed_key_fingerprint(&key);
+                                    (key, sum)
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            keys.into_iter()
+                                .map(|key| {
+                                    let sum = self.recomputed_key_fingerprint(&key);
+                                    (key, sum)
+                                })
+                                .collect()
+                        }
+                    },
+                    || {
+                        if files.len() > 16 {
+                            files
+                                .into_par_iter()
+                                .map(|file_id| {
+                                    let sum = self.recomputed_file_fingerprint(file_id);
+                                    (file_id, sum)
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            files
+                                .into_iter()
+                                .map(|file_id| {
+                                    let sum = self.recomputed_file_fingerprint(file_id);
+                                    (file_id, sum)
+                                })
+                                .collect()
+                        }
+                    },
+                )
+            },
+        );
+        for (owner, sum) in owner_sums {
             store(&mut self.owner_history_fingerprints, owner, sum);
         }
-        for key in rebuild.keys.into_iter().collect::<HashSet<_>>() {
-            let sum = self.recomputed_key_fingerprint(&key);
+        for (key, sum) in key_sums {
             store(&mut self.key_fingerprints, key, sum);
         }
-        for file_id in rebuild.files.into_iter().collect::<HashSet<_>>() {
-            let sum = self.recomputed_file_fingerprint(file_id);
+        for (file_id, sum) in file_sums {
             store(&mut self.file_fingerprints, file_id, sum);
         }
     }
@@ -857,7 +1037,12 @@ impl LuaMemberIndex {
     /// Removes `owner`'s member map, keeping the fingerprints that name it.
     fn remove_owner_entry(&mut self, owner: &LuaMemberOwner) -> Option<LuaOwnerMembers> {
         let removed = self.owner_members.remove(owner)?;
-        note_owner_presence_write(owner);
+        derivation::note_write(|| FactKey::member_owner_map(owner.clone()));
+        derivation::note_write(|| FactKey::member_owner_fields(owner.clone()));
+        if !removed.sorted_expr_key_member_ids().is_empty() {
+            derivation::note_write(|| FactKey::member_owner_expr_keys(owner.clone()));
+        }
+        derivation::note_write(|| FactKey::member_owner_presence(owner.clone()));
         if derivation::recording() {
             for key in removed.get_member_keys() {
                 note_slot_write(owner, key);
@@ -899,14 +1084,14 @@ impl LuaMemberIndex {
             &self.member_owner_key_displaced,
         ] {
             for (owner, slots) in index {
-                note_owner_map_write(owner);
+                note_owner_history_write(owner);
                 for key in slots.keys() {
-                    note_slot_write(owner, key);
+                    note_slot_history_write(owner, key);
                 }
             }
         }
         for owner in self.current_owner_member_history.keys() {
-            note_owner_map_write(owner);
+            note_owner_history_write(owner);
         }
         for key in self.current_members_by_key.keys() {
             derivation::note_write(|| FactKey::member_key(key.clone()));
@@ -1073,9 +1258,14 @@ impl LuaMemberIndex {
             // Where the member is filed is the index's own placement: a later
             // class binding or site registration re-homes it, so what the
             // writer produced does not depend on the placement state it saw.
-            if !owner.is_unknown() {
+            if !owner.is_unknown() && !is_owner_only {
                 note_slot_write(&owner, member.get_key());
-                note_owner_map_write(&owner);
+                note_slot_history_write(&owner, member.get_key());
+                note_owner_member_write(
+                    &owner,
+                    member.get_key(),
+                    !member.get_feature().is_method_decl(),
+                );
             }
             let id = member.get_id();
             derivation::untracked(|| {
@@ -1192,7 +1382,12 @@ impl LuaMemberIndex {
     /// the re-file path in `add_member_with_owner_only`: both move a member
     /// whose stored key still names the slot being vacated.
     fn remove_member_from_owner_slot(&mut self, owner: &LuaMemberOwner, id: LuaMemberId) {
-        let Some(key) = self.get_member(&id).map(|member| member.get_key().clone()) else {
+        let Some((key, is_field)) = self.get_member(&id).map(|member| {
+            (
+                member.get_key().clone(),
+                !member.get_feature().is_method_decl(),
+            )
+        }) else {
             return;
         };
         self.remove_member_from_all_owner_key_indexes(owner, id);
@@ -1201,7 +1396,7 @@ impl LuaMemberIndex {
             && owner_members.remove_id(&key, id)
         {
             note_slot_write(owner, &key);
-            note_owner_map_write(owner);
+            note_owner_member_write(owner, &key, is_field);
         }
     }
 
@@ -1483,7 +1678,12 @@ impl LuaMemberIndex {
     fn detach_filed_member(&mut self, owner: &LuaMemberOwner, id: LuaMemberId) {
         self.snapshot_member(id);
         let owner = &self.canonical(owner).clone();
-        let Some(key) = self.get_member(&id).map(|member| member.get_key().clone()) else {
+        let Some((key, is_field)) = self.get_member(&id).map(|member| {
+            (
+                member.get_key().clone(),
+                !member.get_feature().is_method_decl(),
+            )
+        }) else {
             return;
         };
         self.drop_member_path_provenance_on_detach(owner, id);
@@ -1495,7 +1695,7 @@ impl LuaMemberIndex {
         };
         if owner_members.remove_id(&key, id) {
             note_slot_write(owner, &key);
-            note_owner_map_write(owner);
+            note_owner_member_write(owner, &key, is_field);
         }
         if owner_members.is_empty() {
             self.remove_owner_entry(owner);
@@ -1537,12 +1737,16 @@ impl LuaMemberIndex {
         key: LuaMemberKey,
         id: LuaMemberId,
     ) {
+        let is_field = self
+            .members
+            .get(&id)
+            .is_none_or(|member| !member.get_feature().is_method_decl());
         note_slot_write(&owner, &key);
         let creates_map = !self.owner_members.contains_key(&owner);
         if creates_map {
-            note_owner_presence_write(&owner);
+            note_owner_presence_write_for_member(&owner, &key);
         } else {
-            note_owner_map_write(&owner);
+            note_owner_member_write(&owner, &key, is_field);
         }
         if creates_map && let LuaMemberOwner::Element(range) = &owner {
             self.fold_file_fingerprint(range.file_id, file_element_owner_element(range), true);
@@ -1619,7 +1823,7 @@ impl LuaMemberIndex {
             self.fold_history_fingerprint(&owner, history_element(&key, id), true);
         }
         if visible_changed {
-            note_slot_write(&owner, &key);
+            note_slot_history_write(&owner, &key);
         }
     }
 
@@ -1635,7 +1839,7 @@ impl LuaMemberIndex {
         };
 
         self.record_owner_key_index_owner(id.file_id, &owner);
-        note_slot_write(&owner, &key);
+        note_slot_history_write(&owner, &key);
         let visible_changed = push_owner_key_id_unique(
             &mut self.member_owner_key_index,
             owner.clone(),
@@ -1676,7 +1880,7 @@ impl LuaMemberIndex {
                 key.clone(),
                 id,
             );
-            note_slot_write(owner, &key);
+            note_slot_history_write(owner, &key);
         }
     }
 
@@ -1694,7 +1898,7 @@ impl LuaMemberIndex {
             remove_owner_key_id(&mut self.member_owner_key_displaced, owner, &key, id);
         if visible_changed || displaced_changed {
             self.fold_history_fingerprint(owner, history_element(&key, id), false);
-            note_slot_write(owner, &key);
+            note_slot_history_write(owner, &key);
         }
         self.prune_reconciled_slot(owner, &key);
     }
@@ -1717,7 +1921,7 @@ impl LuaMemberIndex {
         );
         if displaced.is_empty() {
             for (owner, key, id) in &visible {
-                note_slot_write(owner, key);
+                note_slot_history_write(owner, key);
                 self.fold_history_fingerprint(owner, history_element(key, *id), false);
                 self.prune_reconciled_slot(owner, key);
             }
@@ -1728,7 +1932,7 @@ impl LuaMemberIndex {
             );
             for (owner, key, id) in visible.into_iter().chain(displaced) {
                 if seen.insert((owner.clone(), key.clone(), id)) {
-                    note_slot_write(&owner, &key);
+                    note_slot_history_write(&owner, &key);
                     self.fold_history_fingerprint(&owner, history_element(&key, id), false);
                     self.prune_reconciled_slot(&owner, &key);
                 }
@@ -2382,7 +2586,12 @@ impl LuaMemberIndex {
     /// owner once its map is empty, without touching the owner-key indexes or
     /// the member itself.
     fn remove_member_from_owner_item(&mut self, owner: &LuaMemberOwner, id: LuaMemberId) {
-        let Some(key) = self.get_member(&id).map(|member| member.get_key().clone()) else {
+        let Some((key, is_field)) = self.get_member(&id).map(|member| {
+            (
+                member.get_key().clone(),
+                !member.get_feature().is_method_decl(),
+            )
+        }) else {
             return;
         };
         let Some(owner_members) = self.owner_members.get_mut(owner) else {
@@ -2390,7 +2599,7 @@ impl LuaMemberIndex {
         };
         if owner_members.remove_id(&key, id) {
             note_slot_write(owner, &key);
-            note_owner_map_write(owner);
+            note_owner_member_write(owner, &key, is_field);
         }
         if owner_members.is_empty() {
             self.remove_owner_entry(owner);
@@ -2551,13 +2760,20 @@ impl LuaMemberIndex {
         let owner = self.canonical(owner);
         derivation::note_read(|| FactKey::member_owner_expr_keys(owner.clone()));
         let owner_members = self.owner_members.get(owner)?;
+        let ids = owner_members.sorted_expr_key_member_ids();
+        if ids.is_empty() {
+            return None;
+        }
         Some(
-            owner_members
-                .sorted_expr_key_member_ids()
-                .iter()
+            ids.iter()
                 .filter_map(|member_id| self.get_member(member_id))
                 .collect(),
         )
+    }
+
+    pub fn note_member_slot_read(&self, owner: &LuaMemberOwner, key: &LuaMemberKey) {
+        let owner = self.canonical(owner);
+        note_slot_read(owner, key);
     }
 
     /// The owner's members under one key, in the same order
@@ -2675,7 +2891,7 @@ impl LuaMemberIndex {
         key: &LuaMemberKey,
     ) -> usize {
         let owner = self.canonical(owner);
-        note_slot_read(owner, key);
+        note_slot_history_read(owner, key);
         self.member_owner_key_index
             .get(owner)
             .and_then(|owner_items| owner_items.get(key))
@@ -2690,7 +2906,7 @@ impl LuaMemberIndex {
         excluded_member_id: LuaMemberId,
     ) -> bool {
         let owner = self.canonical(owner);
-        note_slot_read(owner, key);
+        note_slot_history_read(owner, key);
         let Some(member_ids) = self
             .member_owner_key_index
             .get(owner)
@@ -2712,7 +2928,7 @@ impl LuaMemberIndex {
         key: &LuaMemberKey,
     ) -> Vec<&LuaMember> {
         let owner = self.canonical(owner);
-        note_slot_read(owner, key);
+        note_slot_history_read(owner, key);
         let Some(owner_items) = self.member_owner_key_index.get(owner) else {
             return Vec::new();
         };
@@ -2741,7 +2957,7 @@ impl LuaMemberIndex {
         key: &LuaMemberKey,
     ) -> usize {
         let owner = self.canonical(owner);
-        note_slot_read(owner, key);
+        note_slot_history_read(owner, key);
         let Some(member_ids) = self
             .member_owner_key_index
             .get(owner)
@@ -2764,7 +2980,7 @@ impl LuaMemberIndex {
     /// latest-assignment view and ones since re-homed to a concrete owner.
     pub fn get_member_history(&self, owner: &LuaMemberOwner) -> Vec<&LuaMember> {
         let owner = self.canonical(owner);
-        note_owner_map_read(owner);
+        note_owner_history_read(owner);
         let visible = self.member_owner_key_index.get(owner);
         let displaced = self.member_owner_key_displaced.get(owner);
         if visible.is_none() && displaced.is_none() {
@@ -2798,7 +3014,7 @@ impl LuaMemberIndex {
         // member the owner has ever held, once per resolution event, against
         // paths that gain a member per assignment.
         if !self.has_owner_history(owner) {
-            note_owner_map_read(owner);
+            note_owner_history_read(owner);
             return Vec::new();
         }
         let name = global_id.get_name();
@@ -2814,7 +3030,7 @@ impl LuaMemberIndex {
 
         let mut matched = Vec::new();
         let collect = |key: &LuaMemberKey, matched: &mut Vec<LuaMemberId>| {
-            note_slot_read(owner, key);
+            note_slot_history_read(owner, key);
             let member_ids = self.history_slot_ids(owner, key);
             if member_ids.is_empty() {
                 return;
@@ -3010,7 +3226,7 @@ impl LuaMemberIndex {
         key: &LuaMemberKey,
     ) -> Vec<LuaMemberId> {
         let owner = self.canonical(owner);
-        note_slot_read(owner, key);
+        note_slot_history_read(owner, key);
         let member_ids = self.history_slot_ids(owner, key);
         if member_ids.is_empty() {
             return Vec::new();
@@ -3038,7 +3254,7 @@ impl LuaMemberIndex {
     /// `get_members`, which applies runtime overwrite visibility.
     pub fn get_current_owner_member_history(&self, owner: &LuaMemberOwner) -> Vec<&LuaMember> {
         let owner = self.canonical(owner);
-        note_owner_map_read(owner);
+        note_owner_history_read(owner);
         let Some(member_ids) = self.current_owner_member_history.get(owner) else {
             return Vec::new();
         };
@@ -3627,7 +3843,7 @@ impl LuaMemberIndex {
                     .chain(displaced.iter())
                     .flat_map(HashMap::keys)
                 {
-                    note_slot_write(&owner, key);
+                    note_slot_history_write(&owner, key);
                 }
             }
             for key in visible
@@ -3638,7 +3854,7 @@ impl LuaMemberIndex {
                 self.preserved_co_writer_reconciled
                     .remove(&(owner.clone(), key.clone()));
             }
-            note_owner_map_write(&owner);
+            note_owner_history_write(&owner);
             self.owner_history_fingerprints.remove(&owner);
             self.remove_owner_from_files(&owner, held);
         }
