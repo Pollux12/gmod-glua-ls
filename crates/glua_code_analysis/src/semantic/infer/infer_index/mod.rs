@@ -3923,20 +3923,19 @@ fn infer_instance_member(
         );
     }
     table_member_lookup_guard.open_table_walk();
-    let entered = table_member_lookup_guard.insert_instance(context.clone());
+    if !table_member_lookup_guard.insert_instance(context.clone()) {
+        table_member_lookup_guard.table_walks.pop();
+        return Err(InferFailReason::FieldNotFound);
+    }
     let prev_saw_cycle = std::mem::replace(&mut table_member_lookup_guard.saw_cycle, false);
-    let result = if entered {
-        infer_instance_member_walk(
-            db,
-            cache,
-            inst,
-            index_expr,
-            infer_guard,
-            table_member_lookup_guard,
-        )
-    } else {
-        Err(InferFailReason::FieldNotFound)
-    };
+    let result = infer_instance_member_walk(
+        db,
+        cache,
+        inst,
+        index_expr,
+        infer_guard,
+        table_member_lookup_guard,
+    );
     let saw_recursive_class = table_member_lookup_guard.saw_cycle;
     table_member_lookup_guard.saw_cycle = prev_saw_cycle || saw_recursive_class;
     let walk = table_member_lookup_guard
