@@ -6304,6 +6304,28 @@ local other_probe = deep.bar
     }
 
     #[test]
+    fn operator_structure_cache_replays_the_repeated_arm() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local x, y = {}, {}
+            setmetatable(x, { __index = y })
+            setmetatable(y, { __index = x })
+            local u = math.random() > 0.5 and x or y
+            local a = setmetatable({ a_own = 1 }, { __index = u })
+            local b = setmetatable({ b_own = 1 }, { __index = u })
+            local top = math.random() > 0.5 and a or b
+            local probe = top.foo
+            local control = u.foo
+            "#,
+        );
+        let repeated = member_read(&ws, file, "top.foo");
+        assert_eq!(repeated, member_read(&ws, file, "u.foo"));
+        assert_eq!(repeated, Err(InferFailReason::FieldNotFound));
+    }
+
+    #[test]
     fn instance_index_read_resolves_the_own_member() {
         let mut ws = VirtualWorkspace::new();
         let file = def(
