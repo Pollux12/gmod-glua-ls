@@ -6134,6 +6134,10 @@ local other_probe = deep.bar
                         walked.2
                     );
                 }
+                eprintln!(
+                    "cyclic {cyclic}, layers {layers}: {} shared, {} walked",
+                    shared.2, walked.2
+                );
             }
         }
     }
