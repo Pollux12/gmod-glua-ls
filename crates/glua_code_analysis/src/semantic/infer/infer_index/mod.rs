@@ -1452,12 +1452,12 @@ fn infer_table_member(
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
     let has_metatable = db.get_metatable_index().get(&inst).is_some();
-    if has_metatable {
-        let context = table_member_lookup_guard.member_context(&inst);
+    let context = has_metatable.then(|| table_member_lookup_guard.member_context(&inst));
+    if let Some(context) = context.as_ref() {
         if !table_member_lookup_guard.tables.contains(&inst)
             && !shared_reads_off()
             && let Some(result) =
-                table_member_lookup_guard.replay_settled_answer(&context, infer_guard)
+                table_member_lookup_guard.replay_settled_answer(context, infer_guard)
         {
             return result;
         }
@@ -1467,7 +1467,6 @@ fn infer_table_member(
         table_member_lookup_guard.table_walks.pop();
         return Err(InferFailReason::FieldNotFound);
     }
-    let context = table_member_lookup_guard.member_context(&inst);
 
     let prev_saw_cycle = std::mem::replace(&mut table_member_lookup_guard.saw_cycle, false);
     let result = infer_table_member_owner(
@@ -1483,7 +1482,7 @@ fn infer_table_member(
         .table_walks
         .pop()
         .expect("table member walk");
-    if has_metatable {
+    if let Some(context) = context {
         table_member_lookup_guard.settle_table_answer(
             context,
             walk,
