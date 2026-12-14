@@ -39,6 +39,8 @@ Install the extension from the [VS Code Marketplace](https://marketplace.visuals
 
 ---
 
+![Hook completion](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/hooks.gif)
+
 ## Features
 
 * Completion, hover docs, diagnostics, go to definition, find references, rename and formatting
