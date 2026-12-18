@@ -152,7 +152,7 @@ Documentation is available at: https://gluals.arnux.net/
 
 ## Troubleshooting
 
-This extension uses the dedicated `glua` language mode. Make sure this is set for any Garry's Mod Lua files in the bottom right of VSCode (language selection). The extension will offer to do this if it detects a Garry's Mod file open without it being set to `glua`.
+This extension adds a dedicated `glua` language. Make sure this is set for any Garry's Mod Lua files in the bottom right of VSCode (language selection). The extension will offer to do this if it detects a Garry's Mod file open without it being set to `glua`. The extension "GLua Enhanced" will conflict due to it also adding this language.
 
 The debugger is only designed to be used on local development servers, please do not install the binary module on production servers. `gm_rdb` only accepts localhost connections by default. If you need remote attach, start Garry's Mod or SRCDS with `-rdb_allow_remote`. `rdb.activate(...)` keeps the server running by default. If you want it to pause on the next hook event instead, add `-rdb_pause_on_activate`. This extension has only been tested with VSCode and may not work with forks.
 
@@ -182,7 +182,11 @@ Binary location: `target/release/glua_ls` (or `glua_ls.exe` on Windows)
 
 You can also point the EmmyLua vscode extension at the `glua_ls` binary if you only want the language server portion, although this is not recommended.
 
-On its own, you will need to pass things like annotations manually to the language server, as they are currently managed by the extension. [GMod annotations](https://github.com/Pollux12/annotations-gmod-glua-ls/tree/gluals-annotations)
+Download and extract the GMod annotations branch that matches your GLuaLS release: [stable](https://github.com/Pollux12/annotations-gmod-glua-ls/tree/gluals-annotations) or [pre-release](https://github.com/Pollux12/annotations-gmod-glua-ls/tree/gluals-annotations-prerelease). Then configure your editor to launch the server with:
+
+```sh
+glua_ls --gmod-annotations-path "/path/to/annotations"
+```
 
 ---
 
