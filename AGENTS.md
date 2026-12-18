@@ -45,6 +45,9 @@
 
 ## Testing and Performance
 
+- Batch related tests together. Avoid repeating suites already covered by validation.
+- Let the first validation tier build release tools. Reuse its absolute release directory via `VALIDATE_BIN` across tiers only while sources, lockfile, toolchain, features and build flags match.
+- Check the runner exit and `summary.json`. Exit 0 passes, 1 fails, and 2 requires review of diagnostic differences against the reference.
 - Use `VirtualWorkspace` with realistic addon/gamemode paths; prefer existing GMod fixtures. Call-role tests must load relevant builtins.
 - Tests: `cargo test -p glua_code_analysis <filter>` | `cargo test -p glua_code_analysis` | `cargo test`.
 - Validation tiers: `tools/validate.sh change|step|phase` (env `GLUALS_ANNOTATIONS`, `GLUALS_VB`, `GLUALS_CITYRP`, `GLUALS_GAMEMODES`; `VALIDATE_REF` holds `vb.json`/`cityrp.json` references; `CHECK_CACHE=1` adds cache check mode for cache/TSC changes). While coding run targeted tests only; run `change` (vehicle base, ~2-3 min) before each commit that touches analysis, `step` (CityRP, ~6-8 min) at the end of a task, `phase` at a phase exit. Don't run CityRP or sweep stages per change.
