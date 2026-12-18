@@ -74,7 +74,29 @@
 
 ## Core language server
 
-Full documentation, signatures, realm, and other important information for all Garry's mod functions, including your own code (even if not annotated). Diagnostics flag any potential mistakes, helping catch errors sooner. Go to definition, find references, rename, formatting and inlay hints work the way you would expect from any language server.
+Contains everything you'd expect from a language server.
+
+- Completion
+- Signature help
+- Hover documentation
+- Type inference
+- Diagnostics
+- Quick fixes
+- Go to Definition
+- Go to Implementation
+- Find References
+- Call hierarchy
+- Document symbols
+- Workspace symbol search
+- Document links
+- Symbol rename
+- Document and range formatting
+- Code folding
+- Selection ranges
+- Semantic highlighting
+- Symbol highlighting
+- Inlay hints
+- Code Lens
 
 ![Completion and hover](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/completion-hover.gif)
 
@@ -82,21 +104,37 @@ Full documentation, signatures, realm, and other important information for all G
 
 ## Realm awareness
 
-The extension knows whether each file and function is server, client or shared, gives you relevant warnings when using the wrong realm, and only shows valid suggestions for your current realm.
+GLuaLS automatically detects realms for files and scopes.
+
+- Per-file and per-scope realm inference
+- Wrong-realm diagnostics
+- Realm badges on all functions
+- `@realm` overrides
 
 ![Realm awareness](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/realm-check.gif)
 
 ## Network validation
 
-The code that sends a net message and the code that receives it usually live in different files. The extension links them, warns when the two sides disagree, and helps you easily write them via autocomplete.
+GLuaLS links the code that sends and receives each network message.
+
+- Net message completion and hover (names and send/receive pairs)
+- Net send/receive type detection
+- Net diagnostics for incorrect usage and mismatched senders and receivers
+- Cross-file message references
+- `net` wrapper detection
 
 ![Net message validation](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/net-messages.gif)
 
 ![Net read completion](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/net-read-completion.png)
 
-## Hooks
+## Hooks and plugins
 
-The language server detects hooks, including your own custom hooks, to provide full information such as callers, autocomplete, annotations and more. Includes support for plugin hooks such as those in Helix.
+GLuaLS automatically detects hooks, including plugin hooks in gamemodes such as Helix.
+
+- Hook completion and hover
+- Callback parameter inference
+- `@hook` annotations
+- Helix-style and custom plugin support
 
 ![Hook completion](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/hooks.gif)
 
@@ -106,7 +144,20 @@ The language server detects hooks, including your own custom hooks, to provide f
 
 ## Scripted classes and references
 
-Entities, weapons, tools, plugins (such as in Helix), VGUI panels and other scripted classes are recognised from your folder layout. What `NetworkVar` and `AccessorFunc` create gets completion and find references like any other member. The class explorer lists your classes, materials and sounds, and templates create new ones.
+GLuaLS detects entities and other scripted classes, including custom classes, from folder layouts or registration functions.
+
+For example, if your gamemode defines items in specific folders, GLuaLS can recognise those files as classes.
+
+- Scripted class detection (including inheritance)
+- Metatable detection
+- VGUI detection
+- Dynamic entity, class and metatable fields
+- `NetworkVar` member inference
+- `AccessorFunc` member inference
+- Generated member completion
+- Generated member references
+- Class Explorer
+- Class templates
 
 ![Class explorer](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/scripted-classes.gif)
 
@@ -116,15 +167,32 @@ Entities, weapons, tools, plugins (such as in Helix), VGUI panels and other scri
 
 ## Advanced Debugger
 
-Debug a local SRCDS server (and/or gmod client) from VS Code instead of adding print statements. Set breakpoints, step through code and inspect variables, or run Lua and console commands on the server or client without leaving the editor.
+The integrated debugger supports both server and client. Set breakpoints to pause execution, then inspect or edit variables.
+
+- Server and client debugging
+- Debugger setup wizard
+- Conditional breakpoints
+- Breakpoint hit counts
+- Stepping
+- Variable editing
+- Server logpoints
+- Lua execution
+- Console commands
+- Server-side Lua reload
 
 ![Debugger](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/debugger.gif)
 
-The entity explorer lists every entity in the game with its values and NetworkVars, and lets you edit them live.
+- Entity Explorer
+- Entity search and filters
+- Entity tables and NetworkVars
+- Entity value editing
 
 ![Entity explorer](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/entity-explorer.gif)
 
-Runtime Lua errors from the game are collected in one place, and each one links to its source.
+- Runtime error history
+- Error grouping and counts
+- Stack trace navigation
+- Pause on error
 
 ![Runtime errors](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/runtime-errors.gif)
 
@@ -132,11 +200,29 @@ Runtime Lua errors from the game are collected in one place, and each one links 
 
 ## AI agents (MCP)
 
-Turn on the optional MCP server (off by default) and AI agents such as Claude Code, Codex, GitHub Copilot and Cursor can work with your GMod server through the debugger. They can run Lua and see what it returned, read the console and Lua errors, set breakpoints and logpoints, step through code and read locals, and check code with GLuaLS diagnostics. Run **GLuaLS: Set Up AI Agent (MCP)** to connect an agent. It covers the server realm and pairs well with a clientside MCP such as [gmcl_mcp](https://github.com/TomDotBat/gmcl_mcp). See the [AI agents guide](https://gluals.arnux.net/debugger/ai-agents).
+The extension exposes language server and debugger tools to AI agents via MCP. The integration requires the extension and debugger, works server-side, and can run alongside a client-side MCP server.
+
+- Opt-in localhost MCP
+- [MCP setup command](https://gluals.arnux.net/debugger/ai-agents)
+- Server debugger auto-attach
+- Breakpoint and stepping tools
+- Logpoints and function traces
+- Lua execution
+- Console commands
+- Code execution toggle
+- Console and error logs
+- Diagnostics and symbol lookup
 
 ## Configuration and formatting
 
-A settings panel lets you adjust or turn off any diagnostic that doesn't suit your codebase, without editing JSON. The built-in formatter has presets such as CFC, with the individual options available.
+- Settings panel
+- Shared `.gluarc.json`
+- Diagnostic severity overrides
+- Formatting presets (such as CFC)
+- EditorConfig support
+- External formatters
+- Selection formatting
+- Minimal-diff formatting
 
 ![Settings panel](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/settings-panel.png)
 
@@ -144,7 +230,18 @@ A settings panel lets you adjust or turn off any diagnostic that doesn't suit yo
 
 ## Workspace support
 
-Setup is automatic for most codebases. Addon and gamemode layouts are detected, and annotations and the debugger are installed and kept up to date for you. It is built for large codebases and [multi-root workspaces](https://code.visualstudio.com/docs/editing/workspaces/multi-root-workspaces), such as a gamemode open alongside its addons.
+- Addon and gamemode detection
+- Base gamemode detection
+- Active gamemode selection
+- Multi-root workspaces
+- Layered settings
+- External libraries
+- Workspace exclusions
+- Lua path completion
+- File-move path updates
+- Annotation and debugger updater
+
+
 
 Documentation is available at: https://gluals.arnux.net/
 
