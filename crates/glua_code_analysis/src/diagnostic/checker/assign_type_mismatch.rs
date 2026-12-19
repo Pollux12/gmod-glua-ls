@@ -856,7 +856,7 @@ fn is_inferred_collection_member_type(db: &DbIndex, typ: &LuaType) -> bool {
     match typ {
         LuaType::Array(_) => true,
         LuaType::Tuple(tuple) => tuple.is_infer_resolve(),
-        LuaType::TableConst(range) => crate::table_const_array_base(db, range).is_some(),
+        LuaType::TableConst(range) => crate::has_table_const_array_base(db, range),
         LuaType::TypeGuard(inner) => is_inferred_collection_member_type(db, inner),
         LuaType::Union(union) => {
             union.types().next().is_some()
@@ -903,7 +903,7 @@ fn is_lenient_inferred_member_type(db: &DbIndex, typ: &LuaType) -> bool {
         // Shaped sequential literals infer as TableConst and are mutable dynamic
         // tables, so later modification must not be flagged. Object/keyed
         // TableConst literals are excluded so their fields stay strictly checked.
-        LuaType::TableConst(range) => crate::table_const_array_base(db, range).is_some(),
+        LuaType::TableConst(range) => crate::has_table_const_array_base(db, range),
         LuaType::TypeGuard(inner) => is_lenient_inferred_member_type(db, inner),
         LuaType::Union(union) => {
             union.types().next().is_some()
