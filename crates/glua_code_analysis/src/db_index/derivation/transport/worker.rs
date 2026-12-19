@@ -80,6 +80,10 @@ pub(in super::super) struct WorkerContext {
     snapshot: Arc<SnapshotData>,
     keys: WorkerKeys,
     queries: FxHashMap<u32, QueryWitness>,
+    /// The snapshot fingerprint of each query local observed ready, resolved
+    /// once per task: a later observation of the same local cannot change
+    /// its witness, whose first fingerprint never changes.
+    ready_queries: FxHashMap<u32, Fingerprint>,
     replayed: FxHashMap<usize, (Provenance, u64)>,
     replay_counts: ReplayCounts,
     requires_canonical: Arc<AtomicBool>,
@@ -150,17 +154,10 @@ impl WorkerContext {
             if !has_query {
                 self.keys.replay_reads_no_query(evaluation, reads);
             } else {
-                let graph = &self.snapshot.graph;
-                for &local in reads {
-                    self.keys.log(evaluation, local, graph);
-                    if self.keys.is_query(local) {
-                        let key = self.keys.hashed_key(local, graph);
-                        let seen = self.snapshot.queries[&key];
-                        self.queries
-                            .entry(local)
-                            .and_modify(|witness| witness.mixed |= witness.seen != seen)
-                            .or_insert(QueryWitness { seen, mixed: false });
-                    }
+                let locals = reads.to_vec();
+                for local in locals {
+                    self.keys.log(evaluation, local, &self.snapshot.graph);
+                    self.observe_ready(local);
                 }
             }
         }
@@ -307,11 +304,50 @@ impl WorkerContext {
     }
 
     pub(in super::super) fn observe_ready(&mut self, local: u32) {
-        if self.keys.is_query(local) {
+        if self.keys.is_query(local) && !self.ready_queries.contains_key(&local) {
             let key = self.keys.hashed_key(local, self.graph());
             let seen = self.snapshot.queries[&key];
+            self.ready_queries.insert(local, seen);
             self.observe(local, seen);
         }
+    }
+
+    /// Replays the locals at `range` of `evaluation`'s own log into it, in
+    /// batch: hoisted stamps, one taint application, and each query witness
+    /// resolved once per task by [`Self::observe_ready`].
+    pub(in super::super) fn replay_log_range(
+        &mut self,
+        evaluation: &mut Evaluation,
+        range: std::ops::Range<usize>,
+        has_query: bool,
+    ) {
+        let frame_stamp = evaluation.frame_stamp();
+        let eval_stamp = evaluation.stamp;
+        let mut read_query = false;
+        let mut tainted = false;
+        for at in range {
+            let local = evaluation.log[at];
+            let (is_query, taints) =
+                self.keys
+                    .log_replayed(evaluation, local, frame_stamp, eval_stamp);
+            read_query |= is_query;
+            tainted |= taints;
+            if has_query {
+                self.observe_ready(local);
+            }
+        }
+        finish_replay(evaluation, read_query, tainted);
+    }
+}
+
+/// Applies in batch what logging a replayed read applies one at a time: the
+/// innermost frame read a query, and it is tainted.
+fn finish_replay(evaluation: &mut Evaluation, has_query: bool, tainted: bool) {
+    if has_query && let Some(frame) = evaluation.frames.last_mut() {
+        frame.has_query = true;
+    }
+    if tainted {
+        derivation::frames::taint_evaluation(evaluation);
     }
 }
 
@@ -755,6 +791,7 @@ pub(crate) fn compute_recorded<T>(
             snapshot: Arc::clone(&snapshot.0),
             keys: WorkerKeys::for_snapshot(snapshot.0.started),
             queries: FxHashMap::default(),
+            ready_queries: FxHashMap::default(),
             replayed: FxHashMap::default(),
             replay_counts: ReplayCounts::default(),
             requires_canonical,
@@ -849,6 +886,7 @@ impl TaskRecorder {
                 snapshot: Arc::clone(&snapshot.0),
                 keys: WorkerKeys::for_snapshot(snapshot.0.started),
                 queries: FxHashMap::default(),
+                ready_queries: FxHashMap::default(),
                 replayed: FxHashMap::default(),
                 replay_counts: ReplayCounts::default(),
                 requires_canonical,
