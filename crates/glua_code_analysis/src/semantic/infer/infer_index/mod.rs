@@ -75,11 +75,70 @@ struct HoistedIndexAccess {
     site_realm: Option<crate::GmodRealm>,
 }
 
-/// the lookup is reading through, and whether it reached the current class
-/// from one of its subclasses.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TableMemberContext {
+    table: InFiled<TextRange>,
+    instance_read: Option<Arc<LuaInstanceType>>,
+    instance: Option<Arc<LuaInstanceType>>,
+    inherited: bool,
+}
+
+struct TableMemberAnswer {
+    result: InferResult,
+    saw_recursive_class: bool,
+    entered: std::ops::Range<usize>,
+    cut: Vec<InFiled<TextRange>>,
+    instance_entered: std::ops::Range<usize>,
+    instance_cut: Vec<TableMemberContext>,
+    class_checked: Vec<LuaTypeDeclId>,
+    class_refused: Vec<LuaTypeDeclId>,
+    witnesses: Vec<AnswerWitness>,
+}
+
+struct AnswerWitness {
+    answer: Arc<TableMemberAnswer>,
+    entry_refused: Vec<LuaTypeDeclId>,
+}
+
+#[derive(Default)]
+struct ConsumingReads {
+    tables: Vec<std::ops::Range<usize>>,
+    instances: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Default)]
+struct ReadNeeds {
+    cuts: Vec<InFiled<TextRange>>,
+    instance_cuts: Vec<TableMemberContext>,
+}
+
+struct ValidatedRead {
+    answer: *const TableMemberAnswer,
+    refused_on_entry: Vec<LuaTypeDeclId>,
+    uncovered_cuts: Vec<InFiled<TextRange>>,
+    uncovered_instance_cuts: Vec<TableMemberContext>,
+}
+
+struct ActiveTableWalk {
+    entered_start: usize,
+    stack_base: usize,
+    cut: Vec<InFiled<TextRange>>,
+    instance_entered_start: usize,
+    instance_cut: Vec<TableMemberContext>,
+    class_checked: Vec<LuaTypeDeclId>,
+    class_refused: Vec<LuaTypeDeclId>,
+    witnesses: Vec<AnswerWitness>,
+}
+
 #[derive(Default)]
 struct TableMemberLookupGuard {
     tables: FxHashSet<InFiled<TextRange>>,
+    active: Vec<InFiled<TextRange>>,
+    active_positions: rustc_hash::FxHashMap<InFiled<TextRange>, usize>,
+    insert_journal: Vec<InFiled<TextRange>>,
+    instance_reads: FxHashSet<TableMemberContext>,
+    instance_journal: Vec<TableMemberContext>,
+    instance_positions: rustc_hash::FxHashMap<TableMemberContext, usize>,
     instance: Option<Arc<LuaInstanceType>>,
     inherited: bool,
     /// Per-union memo of `infer_inherited_member` results by supertype id,
@@ -91,15 +150,353 @@ struct TableMemberLookupGuard {
     /// current `infer_inherited_member` call so cycle-dependent results are
     /// never cached across sibling arms.
     saw_cycle: bool,
+    table_answers: rustc_hash::FxHashMap<TableMemberContext, Vec<Arc<TableMemberAnswer>>>,
+    table_walks: Vec<ActiveTableWalk>,
+    consuming_scratch: ConsumingReads,
+    validated_scratch: Vec<ValidatedRead>,
+    #[cfg(test)]
+    test_walks: usize,
+}
+
+#[cfg(test)]
+fn shared_reads_off() -> bool {
+    SHARED_READS_OFF.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn shared_reads_off() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static TABLE_WALK_COUNTS: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+    pub(super) static SHARED_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl TableMemberLookupGuard {
+    fn open_table_walk(&mut self) {
+        self.table_walks.push(ActiveTableWalk {
+            entered_start: self.insert_journal.len(),
+            stack_base: self.active.len(),
+            cut: Vec::new(),
+            instance_entered_start: self.instance_journal.len(),
+            instance_cut: Vec::new(),
+            class_checked: Vec::new(),
+            class_refused: Vec::new(),
+            witnesses: Vec::new(),
+        });
+        #[cfg(test)]
+        self.note_walk();
+    }
+
+    #[cfg(test)]
+    fn note_walk(&mut self) {
+        self.test_walks += 1;
+        TABLE_WALK_COUNTS.with(|counts| {
+            let (most, fired, refused) = counts.get();
+            counts.set((most.max(self.test_walks), fired, refused));
+        });
+    }
+
     fn insert(&mut self, table: InFiled<TextRange>) -> bool {
-        self.tables.insert(table)
+        if !self.tables.insert(table.clone()) {
+            let position = self.active_positions[&table];
+            for walk in &mut self.table_walks {
+                if position < walk.stack_base && !walk.cut.contains(&table) {
+                    walk.cut.push(table.clone());
+                }
+            }
+            return false;
+        }
+        self.active_positions
+            .insert(table.clone(), self.active.len());
+        self.active.push(table.clone());
+        self.insert_journal.push(table);
+        true
     }
 
     fn remove(&mut self, table: &InFiled<TextRange>) {
         self.tables.remove(table);
+        self.active_positions.remove(table);
+        debug_assert_eq!(self.active.last(), Some(table));
+        self.active.pop();
+    }
+
+    fn insert_instance(&mut self, context: TableMemberContext) -> bool {
+        if !self.instance_reads.insert(context.clone()) {
+            let position = self.instance_positions[&context];
+            for walk in self.table_walks.iter_mut().skip(position + 1) {
+                if !walk.instance_cut.contains(&context) {
+                    walk.instance_cut.push(context.clone());
+                }
+            }
+            return false;
+        }
+        self.instance_positions
+            .insert(context.clone(), self.table_walks.len() - 1);
+        self.instance_journal.push(context);
+        true
+    }
+
+    fn remove_instance(&mut self, context: &TableMemberContext) {
+        self.instance_reads.remove(context);
+        self.instance_positions.remove(context);
+    }
+
+    fn record_class_check(&mut self, type_id: &LuaTypeDeclId, refused: bool) {
+        for walk in &mut self.table_walks {
+            if refused {
+                if !walk.class_checked.contains(type_id) && !walk.class_refused.contains(type_id) {
+                    walk.class_refused.push(type_id.clone());
+                }
+            } else if !walk.class_checked.contains(type_id) {
+                walk.class_checked.push(type_id.clone());
+            }
+        }
+    }
+
+    fn member_context(&self, table: &InFiled<TextRange>) -> TableMemberContext {
+        TableMemberContext {
+            table: table.clone(),
+            instance_read: None,
+            instance: self.instance.clone(),
+            inherited: self.inherited,
+        }
+    }
+
+    fn instance_context(&self, inst: &Arc<LuaInstanceType>) -> TableMemberContext {
+        TableMemberContext {
+            table: inst.get_range().clone(),
+            instance_read: Some(Arc::clone(inst)),
+            instance: self.instance.clone(),
+            inherited: self.inherited,
+        }
+    }
+
+    fn replay_settled_answer(
+        &mut self,
+        context: &TableMemberContext,
+        infer_guard: &InferGuardRef,
+    ) -> Option<InferResult> {
+        let answers = self.table_answers.get(context)?;
+        let mut consuming = std::mem::take(&mut self.consuming_scratch);
+        let mut validated = std::mem::take(&mut self.validated_scratch);
+        consuming.tables.clear();
+        consuming.instances.clear();
+        validated.clear();
+        let held = answers.iter().find(|answer| {
+            consuming.tables.clear();
+            consuming.instances.clear();
+            validated.clear();
+            self.answer_needs(
+                answer,
+                infer_guard,
+                &mut consuming,
+                &answer.class_refused,
+                &mut validated,
+            )
+            .is_some()
+        });
+        self.consuming_scratch = consuming;
+        self.validated_scratch = validated;
+        let Some(answer) = held else {
+            #[cfg(test)]
+            TABLE_WALK_COUNTS.with(|counts| {
+                let (walks, fired, refused) = counts.get();
+                counts.set((walks, fired, refused + 1));
+            });
+            return None;
+        };
+        let answer = Arc::clone(answer);
+        #[cfg(test)]
+        TABLE_WALK_COUNTS.with(|counts| {
+            let (walks, fired, refused) = counts.get();
+            counts.set((walks, fired + 1, refused));
+        });
+        if let Some(walk) = self.table_walks.last_mut() {
+            let witness = AnswerWitness {
+                answer: Arc::clone(&answer),
+                entry_refused: answer
+                    .class_refused
+                    .iter()
+                    .filter(|type_id| !walk.class_checked.contains(*type_id))
+                    .cloned()
+                    .collect(),
+            };
+            let seen = walk.witnesses.iter().any(|recorded| {
+                Arc::ptr_eq(&recorded.answer, &answer)
+                    && recorded.entry_refused == witness.entry_refused
+            });
+            if !seen {
+                walk.witnesses.push(witness);
+            }
+        }
+        let result = answer.result.clone();
+        if answer.saw_recursive_class {
+            self.saw_cycle = true;
+        }
+        Some(result)
+    }
+
+    fn entered_during<T: PartialEq>(
+        consuming: &[std::ops::Range<usize>],
+        journal: &[T],
+        cut: &T,
+    ) -> bool {
+        consuming
+            .iter()
+            .any(|entered| journal[entered.clone()].contains(cut))
+    }
+
+    fn answer_needs(
+        &self,
+        answer: &Arc<TableMemberAnswer>,
+        infer_guard: &InferGuardRef,
+        consuming: &mut ConsumingReads,
+        refused_on_entry: &[LuaTypeDeclId],
+        validated: &mut Vec<ValidatedRead>,
+    ) -> Option<ReadNeeds> {
+        let tables = &self.tables;
+        let journal = &self.insert_journal;
+        let instance_reads = &self.instance_reads;
+        let instance_journal = &self.instance_journal;
+        if !journal[answer.entered.clone()]
+            .iter()
+            .all(|table| !tables.contains(table))
+            || !instance_journal[answer.instance_entered.clone()]
+                .iter()
+                .all(|read| !instance_reads.contains(read))
+            || !answer
+                .class_checked
+                .iter()
+                .all(|type_id| !infer_guard.contains(type_id))
+            || !refused_on_entry
+                .iter()
+                .all(|type_id| infer_guard.contains(type_id))
+        {
+            return None;
+        }
+        if let Some(read) = validated.iter().find(|read| {
+            std::ptr::eq(read.answer, Arc::as_ptr(answer))
+                && read.refused_on_entry == refused_on_entry
+        }) {
+            let covered =
+                read.uncovered_cuts
+                    .iter()
+                    .all(|cut| Self::entered_during(&consuming.tables, journal, cut))
+                    && read.uncovered_instance_cuts.iter().all(|cut| {
+                        Self::entered_during(&consuming.instances, instance_journal, cut)
+                    });
+            return covered.then(|| ReadNeeds {
+                cuts: read.uncovered_cuts.clone(),
+                instance_cuts: read.uncovered_instance_cuts.clone(),
+            });
+        }
+        let mut needs = ReadNeeds::default();
+        for cut in &answer.cut {
+            if tables.contains(cut) {
+                continue;
+            }
+            if !Self::entered_during(&consuming.tables, journal, cut) {
+                return None;
+            }
+            needs.cuts.push(cut.clone());
+        }
+        for cut in &answer.instance_cut {
+            if instance_reads.contains(cut) {
+                continue;
+            }
+            if !Self::entered_during(&consuming.instances, instance_journal, cut) {
+                return None;
+            }
+            needs.instance_cuts.push(cut.clone());
+        }
+        for witness in &answer.witnesses {
+            consuming.tables.push(answer.entered.clone());
+            consuming.instances.push(answer.instance_entered.clone());
+            let needed = self.answer_needs(
+                &witness.answer,
+                infer_guard,
+                consuming,
+                &witness.entry_refused,
+                validated,
+            );
+            consuming.tables.pop();
+            consuming.instances.pop();
+            let needed = needed?;
+            for cut in needed.cuts {
+                if !journal[answer.entered.clone()].contains(&cut) && !needs.cuts.contains(&cut) {
+                    needs.cuts.push(cut);
+                }
+            }
+            for cut in needed.instance_cuts {
+                if !instance_journal[answer.instance_entered.clone()].contains(&cut)
+                    && !needs.instance_cuts.contains(&cut)
+                {
+                    needs.instance_cuts.push(cut);
+                }
+            }
+        }
+        validated.push(ValidatedRead {
+            answer: Arc::as_ptr(answer),
+            refused_on_entry: refused_on_entry.to_vec(),
+            uncovered_cuts: needs.cuts.clone(),
+            uncovered_instance_cuts: needs.instance_cuts.clone(),
+        });
+        Some(needs)
+    }
+
+    fn settle_table_answer(
+        &mut self,
+        context: TableMemberContext,
+        walk: ActiveTableWalk,
+        result: InferResult,
+        saw_recursive_class: bool,
+    ) {
+        let ActiveTableWalk {
+            entered_start,
+            cut,
+            instance_entered_start,
+            instance_cut,
+            class_checked,
+            mut class_refused,
+            witnesses,
+            ..
+        } = walk;
+        class_refused.retain(|type_id| !class_checked.contains(type_id));
+        let answer = Arc::new(TableMemberAnswer {
+            result,
+            saw_recursive_class,
+            entered: entered_start..self.insert_journal.len(),
+            cut,
+            instance_entered: instance_entered_start..self.instance_journal.len(),
+            instance_cut,
+            class_checked,
+            class_refused,
+            witnesses,
+        });
+        let answers = self.table_answers.entry(context).or_default();
+        let same = answers.iter().any(|kept| {
+            kept.result == answer.result
+                && kept.cut == answer.cut
+                && kept.instance_cut == answer.instance_cut
+                && kept.class_checked == answer.class_checked
+                && kept.class_refused == answer.class_refused
+                && kept.witnesses.len() == answer.witnesses.len()
+                && kept
+                    .witnesses
+                    .iter()
+                    .zip(answer.witnesses.iter())
+                    .all(|(kept, new)| {
+                        Arc::ptr_eq(&kept.answer, &new.answer)
+                            && kept.entry_refused == new.entry_refused
+                    })
+        });
+        if !same {
+            answers.push(answer);
+        }
     }
 
     fn resolve_index_key(&self, index_expr: &LuaIndexMemberExpr) -> Option<LuaIndexKey> {
@@ -806,9 +1203,14 @@ fn infer_member_by_member_key_with_table_guard(
         LuaType::Any => Ok(LuaType::Any),
         LuaType::Unknown => Err(InferFailReason::FieldNotFound),
         LuaType::Nil => Ok(LuaType::Never),
-        LuaType::TableConst(id) => {
-            infer_table_member(db, cache, id.clone(), index_expr, table_member_lookup_guard)
-        }
+        LuaType::TableConst(id) => infer_table_member(
+            db,
+            cache,
+            id.clone(),
+            index_expr,
+            infer_guard,
+            table_member_lookup_guard,
+        ),
         LuaType::String
         | LuaType::Io
         | LuaType::StringConst(_)
@@ -1046,12 +1448,27 @@ fn infer_table_member(
     cache: &mut LuaInferCache,
     inst: InFiled<TextRange>,
     index_expr: LuaIndexMemberExpr,
+    infer_guard: &InferGuardRef,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
+    let has_metatable = db.get_metatable_index().get(&inst).is_some();
+    let context = has_metatable.then(|| table_member_lookup_guard.member_context(&inst));
+    if let Some(context) = context.as_ref() {
+        if !table_member_lookup_guard.tables.contains(&inst)
+            && !shared_reads_off()
+            && let Some(result) =
+                table_member_lookup_guard.replay_settled_answer(context, infer_guard)
+        {
+            return result;
+        }
+    }
+    table_member_lookup_guard.open_table_walk();
     if !table_member_lookup_guard.insert(inst.clone()) {
+        table_member_lookup_guard.table_walks.pop();
         return Err(InferFailReason::FieldNotFound);
     }
 
+    let prev_saw_cycle = std::mem::replace(&mut table_member_lookup_guard.saw_cycle, false);
     let result = infer_table_member_owner(
         db,
         cache,
@@ -1059,6 +1476,20 @@ fn infer_table_member(
         index_expr,
         table_member_lookup_guard,
     );
+    let saw_recursive_class = table_member_lookup_guard.saw_cycle;
+    table_member_lookup_guard.saw_cycle = prev_saw_cycle || saw_recursive_class;
+    let walk = table_member_lookup_guard
+        .table_walks
+        .pop()
+        .expect("table member walk");
+    if let Some(context) = context {
+        table_member_lookup_guard.settle_table_answer(
+            context,
+            walk,
+            result.clone(),
+            saw_recursive_class,
+        );
+    }
     table_member_lookup_guard.remove(&inst);
     result
 }
@@ -2599,7 +3030,9 @@ fn infer_custom_type_member(
     infer_guard: &InferGuardRef,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
-    infer_guard.check(&prefix_type_id)?;
+    let checked = infer_guard.check(&prefix_type_id);
+    table_member_lookup_guard.record_class_check(&prefix_type_id, checked.is_err());
+    checked?;
     let index_key = table_member_lookup_guard
         .resolve_index_key(&index_expr)
         .ok_or(InferFailReason::None)?;
@@ -3228,6 +3661,7 @@ fn infer_union_member(
                 cache,
                 inst.clone(),
                 index_expr.clone(),
+                infer_guard,
                 table_member_lookup_guard,
             )
         } else {
@@ -3465,13 +3899,71 @@ fn infer_generic_member(
 fn infer_instance_member(
     db: &DbIndex,
     cache: &mut LuaInferCache,
+    inst: &Arc<LuaInstanceType>,
+    index_expr: LuaIndexMemberExpr,
+    infer_guard: &InferGuardRef,
+    table_member_lookup_guard: &mut TableMemberLookupGuard,
+) -> InferResult {
+    let shared = shared_instance(inst) && !shared_reads_off();
+    let context = table_member_lookup_guard.instance_context(inst);
+    if shared
+        && let Some(result) = table_member_lookup_guard.replay_settled_answer(&context, infer_guard)
+    {
+        return result;
+    }
+    if !shared {
+        return infer_instance_member_walk(
+            db,
+            cache,
+            inst,
+            index_expr,
+            infer_guard,
+            table_member_lookup_guard,
+        );
+    }
+    table_member_lookup_guard.open_table_walk();
+    if !table_member_lookup_guard.insert_instance(context.clone()) {
+        table_member_lookup_guard.table_walks.pop();
+        return Err(InferFailReason::FieldNotFound);
+    }
+    let prev_saw_cycle = std::mem::replace(&mut table_member_lookup_guard.saw_cycle, false);
+    let result = infer_instance_member_walk(
+        db,
+        cache,
+        inst,
+        index_expr,
+        infer_guard,
+        table_member_lookup_guard,
+    );
+    let saw_recursive_class = table_member_lookup_guard.saw_cycle;
+    table_member_lookup_guard.saw_cycle = prev_saw_cycle || saw_recursive_class;
+    let walk = table_member_lookup_guard
+        .table_walks
+        .pop()
+        .expect("instance member walk");
+    table_member_lookup_guard.remove_instance(&context);
+    table_member_lookup_guard.settle_table_answer(
+        context,
+        walk,
+        result.clone(),
+        saw_recursive_class,
+    );
+    result
+}
+
+fn shared_instance(inst: &LuaInstanceType) -> bool {
+    matches!(inst.get_base(), LuaType::Union(_) | LuaType::Instance(_))
+}
+
+fn infer_instance_member_walk(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
     inst: &LuaInstanceType,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
     let range = inst.get_range();
-
     let origin_type = inst.get_base();
     let previous_instance = (inst.get_kind() != crate::LuaInstanceKind::Shared).then(|| {
         table_member_lookup_guard
@@ -3490,26 +3982,35 @@ fn infer_instance_member(
         table_member_lookup_guard.instance = previous;
     }
     match base_result {
-        Ok(typ) => match infer_table_member(
-            db,
-            cache,
-            range.clone(),
-            index_expr.clone(),
-            table_member_lookup_guard,
-        ) {
-            Ok(table_type) => {
-                return Ok(match TypeOps::Intersect.apply(db, &typ, &table_type) {
-                    LuaType::Never if table_type.is_nullable() => {
-                        let present = TypeOps::Remove.apply(db, &table_type, &LuaType::Nil);
-                        TypeOps::Union.apply(db, &present, &typ)
-                    }
-                    LuaType::Never => table_type,
-                    intersected => intersected,
-                });
+        Ok(typ) => {
+            let own_result = if table_member_lookup_guard.insert(range.clone()) {
+                let res = infer_table_member_owner(
+                    db,
+                    cache,
+                    range.clone(),
+                    index_expr.clone(),
+                    table_member_lookup_guard,
+                );
+                table_member_lookup_guard.remove(range);
+                res
+            } else {
+                Err(InferFailReason::FieldNotFound)
+            };
+            match own_result {
+                Ok(table_type) => {
+                    return Ok(match TypeOps::Intersect.apply(db, &typ, &table_type) {
+                        LuaType::Never if table_type.is_nullable() => {
+                            let present = TypeOps::Remove.apply(db, &table_type, &LuaType::Nil);
+                            TypeOps::Union.apply(db, &present, &typ)
+                        }
+                        LuaType::Never => table_type,
+                        intersected => intersected,
+                    });
+                }
+                Err(InferFailReason::FieldNotFound) => return Ok(typ),
+                Err(err) => return Err(err),
             }
-            Err(InferFailReason::FieldNotFound) => return Ok(typ),
-            Err(err) => return Err(err),
-        },
+        }
         Err(InferFailReason::FieldNotFound) => {}
         Err(err) => return Err(err),
     }
@@ -3519,6 +4020,7 @@ fn infer_instance_member(
         cache,
         range.clone(),
         index_expr.clone(),
+        infer_guard,
         table_member_lookup_guard,
     )
 }
@@ -3526,6 +4028,7 @@ fn infer_instance_member(
 #[derive(Default)]
 struct OperatorLookupContext {
     custom_type_cache: Option<rustc_hash::FxHashMap<LuaTypeDeclId, InferResult>>,
+    structure_cache: Option<rustc_hash::FxHashMap<LuaType, InferResult>>,
     saw_cycle: bool,
     table_key_cache: Option<Result<(LuaType, Option<LuaMemberKey>), InferFailReason>>,
 }
@@ -3549,6 +4052,23 @@ fn infer_member_by_operator_with_ctx(
     infer_guard: &InferGuardRef,
     ctx: &mut OperatorLookupContext,
 ) -> InferResult {
+    let shareable = infer_guard.total_depth() == 0;
+    let nested_structure = match prefix_type {
+        LuaType::Union(union) => union.types().any(is_nested_structure),
+        LuaType::Instance(inst) => is_nested_structure(inst.get_base()),
+        _ => false,
+    };
+    if shareable && nested_structure && ctx.structure_cache.is_none() {
+        ctx.structure_cache = Some(rustc_hash::FxHashMap::default());
+    }
+    if shareable
+        && let Some(cached) = ctx
+            .structure_cache
+            .as_ref()
+            .and_then(|cache| cache.get(prefix_type))
+    {
+        return cached.clone();
+    }
     let member_type = match &prefix_type {
         LuaType::Table => Ok(LuaType::Unknown),
         LuaType::TableConst(in_filed) => {
@@ -3614,7 +4134,27 @@ fn infer_member_by_operator_with_ctx(
         }
         _ => Err(InferFailReason::FieldNotFound),
     };
-    member_type.map(|member_type| substitute_member_self_type(db, member_type, prefix_type))
+    let member_type =
+        member_type.map(|member_type| substitute_member_self_type(db, member_type, prefix_type));
+    if shareable
+        && matches!(prefix_type, LuaType::Union(_) | LuaType::Instance(_))
+        && let Some(cache) = ctx.structure_cache.as_mut()
+    {
+        cache.insert(prefix_type.clone(), member_type.clone());
+    }
+    member_type
+}
+
+fn is_nested_structure(typ: &LuaType) -> bool {
+    match typ {
+        LuaType::Union(union) => union
+            .types()
+            .any(|member| matches!(member, LuaType::Union(_) | LuaType::Instance(_))),
+        LuaType::Instance(inst) => {
+            matches!(inst.get_base(), LuaType::Union(_) | LuaType::Instance(_))
+        }
+        _ => false,
+    }
 }
 
 fn infer_member_by_index_merged_table(
@@ -5365,5 +5905,732 @@ mod numeric_population_origin_tests {
                 "{setup}: {typ:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod table_member_lookup_tests {
+    use super::*;
+    use crate::VirtualWorkspace;
+    use glua_parser::{LuaAstNode, LuaIndexExpr};
+
+    fn table(id: u32) -> InFiled<TextRange> {
+        let offset = TextSize::new(id);
+        InFiled::new(FileId::new(0), TextRange::new(offset, offset))
+    }
+
+    fn member_read(ws: &VirtualWorkspace, file: FileId, text: &str) -> InferResult {
+        let model = ws.analysis.compilation.get_semantic_model(file).unwrap();
+        let texts = model
+            .get_root()
+            .descendants::<LuaIndexExpr>()
+            .map(|index| index.syntax().text().to_string())
+            .collect::<Vec<_>>();
+        let read = model
+            .get_root()
+            .descendants::<LuaIndexExpr>()
+            .find(|index| index.syntax().text() == text)
+            .unwrap_or_else(|| panic!("no index expression {text:?} in {texts:?}"));
+        infer_index_expr(
+            model.get_db(),
+            &mut model.get_cache().borrow_mut(),
+            read,
+            false,
+        )
+    }
+
+    fn def(ws: &mut VirtualWorkspace, source: &str) -> FileId {
+        ws.def_file("lua/autorun/client/table_member_lookup.lua", source)
+    }
+
+    fn layered_fixture_source(layers: usize, cyclic: bool) -> String {
+        let mut lines = vec![
+            "---@class MetaRequired".to_string(),
+            "---@field foo string".to_string(),
+            String::new(),
+            "---@param value MetaRequired".to_string(),
+            "local function consume(value) end".to_string(),
+            String::new(),
+            "local fallback0 = {}".to_string(),
+        ];
+        if !cyclic {
+            lines.push(r#"setmetatable(fallback0, { __index = { foo = "yes" } })"#.to_string());
+        }
+        for level in 1..=layers {
+            lines.push(format!("local left{level}, right{level} = {{}}, {{}}"));
+            lines.push(format!(
+                "setmetatable(left{level}, {{ __index = fallback{} }})",
+                level - 1
+            ));
+            lines.push(format!(
+                "setmetatable(right{level}, {{ __index = fallback{} }})",
+                level - 1
+            ));
+            lines.push(format!(
+                "local fallback{level} = math.random() > 0.5 and left{level} or right{level}"
+            ));
+        }
+        if cyclic {
+            lines.push(format!(
+                "setmetatable(fallback0, {{ __index = fallback{layers} }})"
+            ));
+        }
+        lines.push("local value = {}".to_string());
+        lines.push(format!(
+            "setmetatable(value, {{ __index = fallback{layers} }})"
+        ));
+        lines.push("local probe = value.foo".to_string());
+        lines.push("consume(value)".to_string());
+        lines.join("\n")
+    }
+
+    fn layered_fixture_answers(
+        layers: usize,
+        cyclic: bool,
+        shared_reads: bool,
+    ) -> (Vec<String>, LuaType, usize) {
+        SHARED_READS_OFF.with(|off| off.set(!shared_reads));
+        TABLE_WALK_COUNTS.with(|counts| counts.set((0, 0, 0)));
+        let mut ws = VirtualWorkspace::new();
+        let file = def(&mut ws, &layered_fixture_source(layers, cyclic));
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap_or_default();
+        let walks = TABLE_WALK_COUNTS.with(|counts| counts.get().0);
+        SHARED_READS_OFF.with(|off| off.set(false));
+        let mut messages: Vec<String> = diagnostics
+            .iter()
+            .map(|diagnostic| format!("{:?}: {}", diagnostic.code, diagnostic.message))
+            .collect();
+        messages.sort();
+        let ty = ws.local_ty(file, "probe");
+        (messages, ty, walks)
+    }
+
+    #[test]
+    fn layered_fixture_reads_scale_with_tables_not_paths() {
+        for cyclic in [false, true] {
+            let mut previous: Option<(usize, usize)> = None;
+            for layers in [2, 6, 12, 24] {
+                let (diagnostics, ty, walks) = layered_fixture_answers(layers, cyclic, true);
+                eprintln!(
+                    "cyclic {cyclic}, layers {layers}: walks {walks}, {} diagnostics, probe {ty:?}",
+                    diagnostics.len()
+                );
+                let per_level = if cyclic { 300 } else { 8 };
+                assert!(
+                    walks <= per_level * (layers + 2),
+                    "cyclic {cyclic}, layers {layers}: {walks} table walks in one lookup"
+                );
+                if let Some((from_layers, from_walks)) = previous {
+                    let added = layers - from_layers;
+                    assert!(
+                        walks <= from_walks + per_level * added,
+                        "cyclic {cyclic}: walks grew by more than the {added} added levels: {from_walks} to {walks}"
+                    );
+                }
+                previous = Some((layers, walks));
+                if cyclic {
+                    assert_eq!(ty, LuaType::Nil);
+                } else {
+                    assert_eq!(
+                        ty,
+                        LuaType::StringConst(smol_str::SmolStr::new("yes").into())
+                    );
+                }
+            }
+        }
+    }
+
+    fn probe_answers(source: &str, shared_reads: bool) -> (Vec<String>, LuaType) {
+        SHARED_READS_OFF.with(|off| off.set(!shared_reads));
+        TABLE_WALK_COUNTS.with(|counts| counts.set((0, 0, 0)));
+        let mut ws = VirtualWorkspace::new();
+        let file = def(&mut ws, source);
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap_or_default();
+        SHARED_READS_OFF.with(|off| off.set(false));
+        let mut messages: Vec<String> = diagnostics
+            .iter()
+            .map(|diagnostic| format!("{:?}: {}", diagnostic.code, diagnostic.message))
+            .collect();
+        messages.sort();
+        (messages, ws.local_ty(file, "probe"))
+    }
+
+    #[test]
+    fn shared_reads_answer_like_walks_on_cut_and_read_through_shapes() {
+        let shapes = [
+            r#"
+local shared = { foo = 1 }
+local a, b = {}, {}
+setmetatable(b, { __index = a })
+setmetatable(a, { __index = math.random() > 0.5 and shared or b })
+local root = {}
+setmetatable(root, { __index = math.random() > 0.5 and a or b })
+local probe = root.foo
+"#,
+            r#"
+---@return integer?
+local function maybe() end
+local middle = setmetatable({ foo = maybe() }, { __index = { bar = 1 } })
+local value = {}
+setmetatable(value, { __index = middle })
+local probe = value.foo
+"#,
+            r#"
+local mt = { __index = function(_, k) return 1 end }
+local l, r = setmetatable({}, mt), setmetatable({}, mt)
+local u = math.random() > 0.5 and l or r
+local v = setmetatable({}, { __index = u })
+local probe = v.foo
+"#,
+            r#"
+local one, other = { foo = "one" }, { bar = "two" }
+local pick = math.random() > 0.5 and one or other
+local layer = {}
+setmetatable(layer, { __index = pick })
+local deep = {}
+setmetatable(deep, { __index = math.random() > 0.5 and layer or one })
+local probe = deep.foo
+local other_probe = deep.bar
+"#,
+        ];
+        for (index, source) in shapes.iter().enumerate() {
+            let walked = probe_answers(source, false);
+            let shared = probe_answers(source, true);
+            assert_eq!(walked.0, shared.0, "shape {index}: diagnostics differ");
+            assert_eq!(walked.1, shared.1, "shape {index}: probe differs");
+            eprintln!(
+                "shape {index}: probe {:?}, {} diagnostics",
+                shared.1,
+                shared.0.len()
+            );
+        }
+    }
+
+    #[test]
+    fn layered_fixture_shared_reads_answer_like_walks() {
+        for cyclic in [false, true] {
+            for layers in [1, 2, 3, 4] {
+                let walked = layered_fixture_answers(layers, cyclic, false);
+                let shared = layered_fixture_answers(layers, cyclic, true);
+                assert_eq!(
+                    walked.0, shared.0,
+                    "cyclic {cyclic}, layers {layers}: diagnostics differ"
+                );
+                assert_eq!(
+                    walked.1, shared.1,
+                    "cyclic {cyclic}, layers {layers}: probe differs"
+                );
+                if layers >= 3 {
+                    assert!(
+                        shared.2 < walked.2,
+                        "cyclic {cyclic}, layers {layers}: {} walks shared, {} walked",
+                        shared.2,
+                        walked.2
+                    );
+                }
+                eprintln!(
+                    "cyclic {cyclic}, layers {layers}: {} shared, {} walked",
+                    shared.2, walked.2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn own_member_shadows_metatable_fallback() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local own_src = { foo = 1 }
+            local value = setmetatable({ foo = 1 }, { __index = { foo = {} } })
+            local probe1 = value.foo
+            local probe2 = own_src.foo
+            "#,
+        );
+        let result = member_read(&ws, file, "value.foo");
+        assert_eq!(result, member_read(&ws, file, "own_src.foo"));
+        assert!(result.is_ok_and(|typ| !typ.is_nullable()));
+    }
+
+    #[test]
+    fn shared_fallback_tail_answers_every_union_arm() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local shared = { foo = 1 }
+            local left, right = {}, {}
+            setmetatable(left, { __index = shared })
+            setmetatable(right, { __index = shared })
+            local branch = math.random() > 0.5 and left or right
+            local value = {}
+            setmetatable(value, { __index = branch })
+            local probe1 = value.foo
+            local probe2 = shared.foo
+            "#,
+        );
+        let result = member_read(&ws, file, "value.foo");
+        assert_eq!(result, member_read(&ws, file, "shared.foo"));
+        assert!(result.is_ok_and(|typ| !typ.is_nullable()));
+    }
+
+    #[test]
+    fn cycle_cut_keeps_the_union_missing_arm_nil() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local shared = { foo = 1 }
+            local a, b = {}, {}
+            setmetatable(b, { __index = a })
+            setmetatable(a, { __index = math.random() > 0.5 and shared or b })
+            local probe1 = a.foo
+            local probe2 = b.foo
+            local probe3 = shared.foo
+            "#,
+        );
+        let shared = member_read(&ws, file, "shared.foo").unwrap();
+        let nilable = Ok(LuaType::from_vec(vec![shared, LuaType::Nil]));
+        assert_eq!(member_read(&ws, file, "a.foo"), nilable);
+        assert_eq!(member_read(&ws, file, "b.foo"), nilable);
+    }
+
+    #[test]
+    fn self_pointing_union_index_answers_missing() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local shared = { foo = 1 }
+            local a = {}
+            setmetatable(a, { __index = math.random() > 0.5 and shared or a })
+            local probe1 = a.foo
+            local probe2 = shared.foo
+            "#,
+        );
+        assert_eq!(
+            member_read(&ws, file, "a.foo"),
+            Err(InferFailReason::FieldNotFound)
+        );
+    }
+
+    #[test]
+    fn cyclic_diamond_keeps_present_and_missing_arms() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local value = {}
+            local left = {}
+            local right = { foo = 1 }
+            setmetatable(left, { __index = value })
+            setmetatable(right, { __index = left })
+            setmetatable(value, { __index = math.random() > 0.5 and left or right })
+            local probe1 = value.foo
+            local probe2 = right.foo
+            "#,
+        );
+        let right_foo = member_read(&ws, file, "right.foo").unwrap();
+        assert_eq!(
+            member_read(&ws, file, "value.foo"),
+            Ok(LuaType::from_vec(vec![right_foo, LuaType::Nil]))
+        );
+    }
+
+    #[test]
+    fn acyclic_ladder_inherits_the_shared_member_without_nil() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local leaf = { foo = 1 }
+            local fallback0 = {}
+            setmetatable(fallback0, { __index = leaf })
+            local left1, right1 = {}, {}
+            setmetatable(left1, { __index = fallback0 })
+            setmetatable(right1, { __index = fallback0 })
+            local fallback1 = math.random() > 0.5 and left1 or right1
+            local left2, right2 = {}, {}
+            setmetatable(left2, { __index = fallback1 })
+            setmetatable(right2, { __index = fallback1 })
+            local fallback2 = math.random() > 0.5 and left2 or right2
+            local left3, right3 = {}, {}
+            setmetatable(left3, { __index = fallback2 })
+            setmetatable(right3, { __index = fallback2 })
+            local fallback3 = math.random() > 0.5 and left3 or right3
+            local value = {}
+            setmetatable(value, { __index = fallback3 })
+            local probe1 = value.foo
+            local probe2 = leaf.foo
+            "#,
+        );
+        let result = member_read(&ws, file, "value.foo");
+        assert_eq!(result, member_read(&ws, file, "leaf.foo"));
+        assert!(result.is_ok_and(|typ| !typ.is_nullable()));
+    }
+
+    #[test]
+    fn cyclic_ladder_where_every_arm_misses_stays_missing() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local fallback0 = {}
+            local left1, right1 = {}, {}
+            setmetatable(left1, { __index = fallback0 })
+            setmetatable(right1, { __index = fallback0 })
+            local fallback1 = math.random() > 0.5 and left1 or right1
+            local left2, right2 = {}, {}
+            setmetatable(left2, { __index = fallback1 })
+            setmetatable(right2, { __index = fallback1 })
+            local fallback2 = math.random() > 0.5 and left2 or right2
+            local left3, right3 = {}, {}
+            setmetatable(left3, { __index = fallback2 })
+            setmetatable(right3, { __index = fallback2 })
+            local fallback3 = math.random() > 0.5 and left3 or right3
+            setmetatable(fallback0, { __index = fallback3 })
+            local value = {}
+            setmetatable(value, { __index = fallback3 })
+            local probe1 = value.foo
+            "#,
+        );
+        assert_eq!(
+            member_read(&ws, file, "value.foo"),
+            Err(InferFailReason::FieldNotFound)
+        );
+    }
+
+    #[test]
+    fn operator_structure_cache_replays_the_repeated_arm() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local x, y = {}, {}
+            setmetatable(x, { __index = y })
+            setmetatable(y, { __index = x })
+            local u = math.random() > 0.5 and x or y
+            local a = setmetatable({ a_own = 1 }, { __index = u })
+            local b = setmetatable({ b_own = 1 }, { __index = u })
+            local top = math.random() > 0.5 and a or b
+            local probe = top.foo
+            local control = u.foo
+            "#,
+        );
+        let repeated = member_read(&ws, file, "top.foo");
+        assert_eq!(repeated, member_read(&ws, file, "u.foo"));
+        assert_eq!(repeated, Err(InferFailReason::FieldNotFound));
+    }
+
+    #[test]
+    fn instance_index_read_resolves_the_own_member() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local fallback = setmetatable({ foo = 1 }, { __index = { bar = 1 } })
+            local value = {}
+            setmetatable(value, { __index = fallback })
+            local probe1 = value.foo
+            local probe2 = fallback.foo
+            "#,
+        );
+        let result = member_read(&ws, file, "value.foo");
+        assert_eq!(result, member_read(&ws, file, "fallback.foo"));
+        assert!(result.is_ok_and(|typ| !typ.is_nullable()));
+    }
+
+    #[test]
+    fn nullable_own_keeps_its_nil_when_the_fallback_misses() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            ---@return integer?
+            local function maybe() end
+            local middle = setmetatable({ foo = maybe() }, { __index = { bar = 1 } })
+            local value = {}
+            setmetatable(value, { __index = middle })
+            ---@type integer?
+            local expected
+            local probe1 = value.foo
+            "#,
+        );
+        let result = member_read(&ws, file, "value.foo");
+        assert_eq!(result, Ok(ws.local_ty(file, "expected")));
+        assert!(result.is_ok_and(|typ| typ.is_nullable()));
+    }
+
+    #[test]
+    fn different_ancestor_contexts_answer_independently() {
+        let mut ws = VirtualWorkspace::new();
+        let file = def(
+            &mut ws,
+            r#"
+            local shared = { foo = 1 }
+            local a, b = {}, {}
+            setmetatable(b, { __index = a })
+            setmetatable(a, { __index = math.random() > 0.5 and shared or b })
+            local root = {}
+            setmetatable(root, { __index = math.random() > 0.5 and a or b })
+            local probe = root.foo
+            local probe2 = shared.foo
+            "#,
+        );
+        let shared = member_read(&ws, file, "shared.foo").unwrap();
+        assert_eq!(
+            member_read(&ws, file, "root.foo"),
+            Ok(LuaType::from_vec(vec![shared, LuaType::Nil]))
+        );
+    }
+
+    #[test]
+    fn settled_answer_holds_where_the_path_still_agrees() {
+        let mut guard = TableMemberLookupGuard::default();
+        let infer_guard = InferGuard::new();
+        assert!(guard.insert(table(0)));
+        guard.open_table_walk();
+        assert!(guard.insert(table(1)));
+        assert!(!guard.insert(table(1)));
+        assert!(!guard.insert(table(0)));
+        let walk = guard.table_walks.pop().unwrap();
+        let context = guard.member_context(&table(1));
+        guard.settle_table_answer(context.clone(), walk, Ok(LuaType::Integer), false);
+
+        fn set_path(guard: &mut TableMemberLookupGuard, ids: &[u32]) {
+            while let Some(table) = guard.active.last().cloned() {
+                guard.remove(&table);
+            }
+            for id in ids {
+                guard.insert(table(*id));
+            }
+        }
+
+        set_path(&mut guard, &[0]);
+        assert!(
+            guard
+                .replay_settled_answer(&context, &infer_guard)
+                .is_some()
+        );
+        set_path(&mut guard, &[1]);
+        assert!(
+            guard
+                .replay_settled_answer(&context, &infer_guard)
+                .is_none()
+        );
+        set_path(&mut guard, &[]);
+        assert!(
+            guard
+                .replay_settled_answer(&context, &infer_guard)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_walk_cuts_only_the_ancestors_above_it() {
+        let mut guard = TableMemberLookupGuard::default();
+        assert!(guard.insert(table(0)));
+        guard.open_table_walk();
+        assert!(guard.insert(table(1)));
+        assert!(!guard.insert(table(1)));
+        assert!(!guard.insert(table(0)));
+        let walk = guard.table_walks.pop().unwrap();
+        assert_eq!(walk.entered_start, 1);
+        assert_eq!(walk.stack_base, 1);
+        assert_eq!(walk.cut, vec![table(0)]);
+        guard.settle_table_answer(
+            guard.member_context(&table(1)),
+            walk,
+            Ok(LuaType::Integer),
+            false,
+        );
+        let answer = guard
+            .table_answers
+            .get(&guard.member_context(&table(1)))
+            .unwrap()[0]
+            .clone();
+        assert_eq!(answer.entered, 1..2);
+        assert_eq!(answer.cut, vec![table(0)]);
+    }
+
+    #[test]
+    fn class_checks_gate_the_replay_on_the_entry_chain() {
+        let mut guard = TableMemberLookupGuard::default();
+        let class = LuaTypeDeclId::global("TableMemberLookupCheckedClass");
+        let context = guard.member_context(&table(0));
+        guard.open_table_walk();
+        guard.record_class_check(&class, false);
+        let walk = guard.table_walks.pop().unwrap();
+        guard.settle_table_answer(context.clone(), walk, Ok(LuaType::Integer), false);
+        assert!(
+            guard
+                .replay_settled_answer(&context, &InferGuard::new())
+                .is_some()
+        );
+        let loaded = InferGuard::new();
+        loaded.check(&class).unwrap();
+        assert!(guard.replay_settled_answer(&context, &loaded).is_none());
+    }
+
+    #[test]
+    fn class_cuts_must_return_on_the_entry_chain() {
+        let mut guard = TableMemberLookupGuard::default();
+        let class = LuaTypeDeclId::global("TableMemberLookupCutClass");
+        let context = guard.member_context(&table(0));
+        guard.open_table_walk();
+        guard.record_class_check(&class, true);
+        let walk = guard.table_walks.pop().unwrap();
+        guard.settle_table_answer(context.clone(), walk, Ok(LuaType::Nil), false);
+        assert!(
+            guard
+                .replay_settled_answer(&context, &InferGuard::new())
+                .is_none()
+        );
+        let loaded = InferGuard::new();
+        loaded.check(&class).unwrap();
+        assert!(guard.replay_settled_answer(&context, &loaded).is_some());
+    }
+
+    #[test]
+    fn a_class_cut_after_its_check_needs_no_entry_chain() {
+        let mut guard = TableMemberLookupGuard::default();
+        let class = LuaTypeDeclId::global("TableMemberLookupRecheckedClass");
+        let context = guard.member_context(&table(0));
+        guard.open_table_walk();
+        guard.record_class_check(&class, true);
+        guard.record_class_check(&class, false);
+        let walk = guard.table_walks.pop().unwrap();
+        guard.settle_table_answer(context.clone(), walk, Ok(LuaType::Integer), false);
+        assert!(
+            guard
+                .replay_settled_answer(&context, &InferGuard::new())
+                .is_some()
+        );
+        let loaded = InferGuard::new();
+        loaded.check(&class).unwrap();
+        assert!(guard.replay_settled_answer(&context, &loaded).is_none());
+    }
+
+    #[test]
+    fn witness_cut_constrains_the_consuming_answer() {
+        let mut guard = TableMemberLookupGuard::default();
+        let infer_guard = InferGuard::new();
+        assert!(guard.insert(table(0)));
+        guard.open_table_walk();
+        assert!(guard.insert(table(1)));
+        assert!(!guard.insert(table(0)));
+        let walk = guard.table_walks.pop().unwrap();
+        let r = guard.member_context(&table(1));
+        guard.settle_table_answer(r.clone(), walk, Ok(LuaType::Nil), false);
+        guard.remove(&table(1));
+        guard.open_table_walk();
+        assert!(guard.insert(table(2)));
+        assert!(guard.replay_settled_answer(&r, &infer_guard).is_some());
+        let walk = guard.table_walks.pop().unwrap();
+        let w = guard.member_context(&table(2));
+        guard.settle_table_answer(w.clone(), walk, Ok(LuaType::Nil), false);
+        guard.remove(&table(2));
+        guard.remove(&table(0));
+        assert!(guard.replay_settled_answer(&r, &infer_guard).is_none());
+        assert!(guard.replay_settled_answer(&w, &infer_guard).is_none());
+        assert!(guard.insert(table(0)));
+        assert!(guard.replay_settled_answer(&r, &infer_guard).is_some());
+        assert!(guard.replay_settled_answer(&w, &infer_guard).is_some());
+    }
+
+    #[test]
+    fn witness_entered_tables_constrain_the_consuming_answer() {
+        let mut guard = TableMemberLookupGuard::default();
+        let infer_guard = InferGuard::new();
+        guard.open_table_walk();
+        assert!(guard.insert(table(1)));
+        assert!(guard.insert(table(3)));
+        guard.remove(&table(3));
+        let walk = guard.table_walks.pop().unwrap();
+        let r = guard.member_context(&table(1));
+        guard.settle_table_answer(r.clone(), walk, Ok(LuaType::Integer), false);
+        guard.remove(&table(1));
+        guard.open_table_walk();
+        assert!(guard.insert(table(2)));
+        assert!(guard.replay_settled_answer(&r, &infer_guard).is_some());
+        let walk = guard.table_walks.pop().unwrap();
+        let w = guard.member_context(&table(2));
+        guard.settle_table_answer(w.clone(), walk, Ok(LuaType::Integer), false);
+        guard.remove(&table(2));
+        assert!(guard.insert(table(3)));
+        assert!(guard.replay_settled_answer(&w, &infer_guard).is_none());
+        guard.remove(&table(3));
+        assert!(guard.replay_settled_answer(&w, &infer_guard).is_some());
+    }
+
+    #[test]
+    fn witness_class_checks_constrain_the_consuming_answer() {
+        let mut guard = TableMemberLookupGuard::default();
+        let fresh = InferGuard::new();
+        let class = LuaTypeDeclId::global("WitnessCheckedClass");
+        guard.open_table_walk();
+        guard.record_class_check(&class, false);
+        let walk = guard.table_walks.pop().unwrap();
+        let r = guard.member_context(&table(1));
+        guard.settle_table_answer(r.clone(), walk, Ok(LuaType::Integer), false);
+        guard.open_table_walk();
+        assert!(guard.replay_settled_answer(&r, &fresh).is_some());
+        let walk = guard.table_walks.pop().unwrap();
+        let w = guard.member_context(&table(2));
+        guard.settle_table_answer(w.clone(), walk, Ok(LuaType::Integer), false);
+        let loaded = InferGuard::new();
+        loaded.check(&class).unwrap();
+        assert!(guard.replay_settled_answer(&w, &loaded).is_none());
+        assert!(guard.replay_settled_answer(&w, &fresh).is_some());
+    }
+
+    #[test]
+    fn witness_refusal_from_the_entry_chain_constrains_the_consumer() {
+        let mut guard = TableMemberLookupGuard::default();
+        let loaded = InferGuard::new();
+        let class = LuaTypeDeclId::global("WitnessRefusedClass");
+        loaded.check(&class).unwrap();
+        guard.open_table_walk();
+        guard.record_class_check(&class, true);
+        let walk = guard.table_walks.pop().unwrap();
+        let r = guard.member_context(&table(1));
+        guard.settle_table_answer(r.clone(), walk, Ok(LuaType::Nil), false);
+        guard.open_table_walk();
+        assert!(guard.replay_settled_answer(&r, &loaded).is_some());
+        let walk = guard.table_walks.pop().unwrap();
+        let w = guard.member_context(&table(2));
+        guard.settle_table_answer(w.clone(), walk, Ok(LuaType::Nil), false);
+        let fresh = InferGuard::new();
+        assert!(guard.replay_settled_answer(&w, &fresh).is_none());
+        assert!(guard.replay_settled_answer(&w, &loaded).is_some());
+    }
+
+    #[test]
+    fn witness_refusal_readded_by_the_consuming_walk_stays_free() {
+        let mut guard = TableMemberLookupGuard::default();
+        let class = LuaTypeDeclId::global("WitnessReaddedClass");
+        guard.open_table_walk();
+        guard.record_class_check(&class, true);
+        let walk = guard.table_walks.pop().unwrap();
+        let r = guard.member_context(&table(1));
+        guard.settle_table_answer(r.clone(), walk, Ok(LuaType::Nil), false);
+        let added = InferGuard::new();
+        added.check(&class).unwrap();
+        guard.open_table_walk();
+        guard.record_class_check(&class, false);
+        assert!(guard.replay_settled_answer(&r, &added).is_some());
+        let walk = guard.table_walks.pop().unwrap();
+        let w = guard.member_context(&table(2));
+        guard.settle_table_answer(w.clone(), walk, Ok(LuaType::Nil), false);
+        let fresh = InferGuard::new();
+        assert!(guard.replay_settled_answer(&r, &fresh).is_none());
+        assert!(guard.replay_settled_answer(&w, &fresh).is_some());
     }
 }
