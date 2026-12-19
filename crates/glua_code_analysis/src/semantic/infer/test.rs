@@ -1620,9 +1620,11 @@ mod test {
     }
 
     /// `table_const_array_base` should only return `Some` for true shaped
-    /// sequential literals (all integer-keyed, no named fields). Mixed tables
-    /// with named fields, sparse numeric keys or keyed fields must return
-    /// `None`, and `has_table_const_array_base` must agree with it everywhere.
+    /// sequential literals (no explicit keys). Mixed tables with named fields,
+    /// numeric-keyed tables (even without named fields), keyed fields and the
+    /// empty table must return `None`; shaped literals keep their base after
+    /// appended row writes. `has_table_const_array_base` must agree with it
+    /// everywhere.
     #[test]
     fn test_table_const_array_base_only_matches_shaped_sequential_literals() {
         let mut ws = VirtualWorkspace::new();
@@ -1633,8 +1635,11 @@ mod test {
             local empty = {}
             local mixed = { { id = 1 }, kind = "metadata" }
             local numeric_object = { [100] = { id = 1 }, name = "x" }
+            local numeric_only = { [1] = { id = 1 }, [2] = { id = 2 } }
             local keyed = { first = { id = 1 }, second = { id = 2 } }
-            print(shaped, empty_rows, empty, mixed, numeric_object, keyed)
+            local appended = { { id = 1 } }
+            appended[#appended + 1] = { id = 2 }
+            print(shaped, empty_rows, empty, mixed, numeric_object, numeric_only, keyed, appended)
             "#,
         );
 
@@ -1646,7 +1651,9 @@ mod test {
             ("empty", false),
             ("mixed", false),
             ("numeric_object", false),
+            ("numeric_only", false),
             ("keyed", false),
+            ("appended", true),
         ] {
             let ty = infer_last_name_expr_type_in_file(&ws, file_id, name);
             let LuaType::TableConst(range) = ty else {
