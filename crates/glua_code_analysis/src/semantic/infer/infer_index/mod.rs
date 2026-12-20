@@ -174,6 +174,7 @@ thread_local! {
     static TABLE_WALK_COUNTS: std::cell::Cell<(usize, usize, usize)> =
         const { std::cell::Cell::new((0, 0, 0)) };
     pub(super) static SHARED_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TABLE_COVERAGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TableMemberLookupGuard {
@@ -301,7 +302,9 @@ impl TableMemberLookupGuard {
         }
     }
 
-    fn walk_covers_answer(&self, walk: &ActiveTableWalk, answer: &Arc<TableMemberAnswer>) -> bool {
+    fn walk_covers_direct(&self, walk: &ActiveTableWalk, answer: &TableMemberAnswer) -> bool {
+        #[cfg(test)]
+        TABLE_COVERAGE_CHECKS.with(|checks| checks.set(checks.get() + 1));
         if answer.saw_recursive_class
             || answer.entered.start < walk.entered_start
             || answer.instance_entered.start < walk.instance_entered_start
@@ -328,13 +331,43 @@ impl TableMemberLookupGuard {
                 return false;
             }
         }
-        for witness in &answer.witnesses {
-            if !witness.entry_refused.is_empty() || !self.walk_covers_answer(walk, &witness.answer)
-            {
+        true
+    }
+
+    fn walk_covers_answer(&self, walk: &ActiveTableWalk, mut answer: &TableMemberAnswer) -> bool {
+        loop {
+            if !self.walk_covers_direct(walk, answer) {
                 return false;
             }
+            match answer.witnesses.as_slice() {
+                [] => return true,
+                [only] if only.entry_refused.is_empty() => answer = &only.answer,
+                [_] => return false,
+                fork => {
+                    // Answers share immutable predecessors. For this fixed
+                    // consuming walk, each predecessor's direct checks depend
+                    // on the walk, not on which path reached it. Refusals
+                    // belong to edges and must still be checked on every edge.
+                    //
+                    // Keep the common leaf and linear chain allocation-free.
+                    let mut pending: Vec<_> = fork.iter().rev().collect();
+                    let mut visited = FxHashSet::default();
+                    while let Some(witness) = pending.pop() {
+                        if !witness.entry_refused.is_empty() {
+                            return false;
+                        }
+                        let answer = witness.answer.as_ref();
+                        if visited.insert(std::ptr::from_ref(answer)) {
+                            if !self.walk_covers_direct(walk, answer) {
+                                return false;
+                            }
+                            pending.extend(answer.witnesses.iter().rev());
+                        }
+                    }
+                    return true;
+                }
+            }
         }
-        true
     }
 
     fn record_witness_unless_covered(&mut self, answer: &Arc<TableMemberAnswer>) {
@@ -6106,6 +6139,76 @@ mod table_member_lookup_tests {
         messages.sort();
         let ty = ws.local_ty(file, "probe");
         (messages, ty, walks)
+    }
+
+    fn coverage_answer(predecessors: &[Arc<TableMemberAnswer>]) -> Arc<TableMemberAnswer> {
+        Arc::new(TableMemberAnswer {
+            result: Err(InferFailReason::FieldNotFound),
+            saw_recursive_class: false,
+            entered: 0..0,
+            cut: Vec::new(),
+            instance_entered: 0..0,
+            instance_cut: Vec::new(),
+            class_checked: Vec::new(),
+            class_refused: Vec::new(),
+            witnesses: predecessors
+                .iter()
+                .map(|answer| AnswerWitness {
+                    answer: Arc::clone(answer),
+                    entry_refused: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn shared_absent_coverage_visits_answers_not_paths() {
+        let mut guard = TableMemberLookupGuard::default();
+        guard.open_table_walk();
+        let walk = guard.table_walks.last().unwrap();
+        for layers in [2, 6, 12, 24, 96] {
+            let mut nodes = vec![coverage_answer(&[])];
+            nodes.push(coverage_answer(&nodes));
+            for i in 2..=layers {
+                nodes.push(coverage_answer(&nodes[i - 2..i]));
+            }
+            let outer = coverage_answer(&nodes);
+            TABLE_COVERAGE_CHECKS.with(|checks| checks.set(0));
+            assert!(guard.walk_covers_answer(walk, &outer));
+            assert_eq!(
+                TABLE_COVERAGE_CHECKS.with(|checks| checks.get()),
+                nodes.len() + 1
+            );
+        }
+    }
+
+    #[test]
+    fn shared_coverage_preserves_edge_refusals_and_walk_boundaries() {
+        let class = LuaTypeDeclId::global("CoverageWitnessClass");
+        let mut leaf = coverage_answer(&[]);
+        let leaf_data = Arc::get_mut(&mut leaf).unwrap();
+        leaf_data.cut = vec![table(10)];
+        leaf_data.class_checked = vec![class.clone()];
+        let clean = coverage_answer(&[Arc::clone(&leaf)]);
+        let mut refused = coverage_answer(&[Arc::clone(&leaf)]);
+        Arc::get_mut(&mut refused).unwrap().witnesses[0].entry_refused = vec![class.clone()];
+        let allowed = coverage_answer(&[Arc::clone(&clean), Arc::clone(&leaf)]);
+        let wrong_edge = coverage_answer(&[clean, refused]);
+        let mut guard = TableMemberLookupGuard::default();
+        guard.open_table_walk();
+        assert!(guard.insert(table(10)));
+        guard.record_class_check(&class, false);
+        let covered = guard.table_walks.pop().unwrap();
+        assert!(guard.walk_covers_answer(&covered, &allowed));
+        assert!(!guard.walk_covers_answer(&covered, &wrong_edge));
+        // The same answers and keys are insufficient in a new walk, whose
+        // journal window and class coverage start later.
+        guard.open_table_walk();
+        let later = guard.table_walks.pop().unwrap();
+        assert!(!guard.walk_covers_answer(&later, &allowed));
+        let mut cycle = coverage_answer(&[leaf]);
+        Arc::get_mut(&mut cycle).unwrap().saw_recursive_class = true;
+        assert!(!guard.walk_covers_answer(&covered, &cycle));
     }
 
     #[test]
