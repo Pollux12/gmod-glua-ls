@@ -382,12 +382,12 @@ mod tests {
         let file_id = FileId { id: 50 };
         m.add_module_by_path(
             file_id,
-            "c:\\users\\username\\appdata\\roaming\\annotations\\global.lua",
+            "c:\\users\\username\\appdata\\roaming\\annotations\\SomeDir\\Global.lua",
         );
 
         let module_info = m.get_module(file_id).unwrap();
         assert_eq!(module_info.workspace_id, workspace_lib);
-        assert_eq!(module_info.name, "global");
+        assert_eq!(module_info.full_module_name, "SomeDir.Global");
     }
 
     #[test]
