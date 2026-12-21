@@ -1490,8 +1490,8 @@ fn infer_instance_made_by(
     use crate::db_index::LuaInstanceMetatable;
 
     let alias = signature.instance_return_alias()?;
-    let (named, alias, signature_id) = match &alias.metatable {
-        LuaInstanceMetatable::Param(param) => (arg(*param)?, alias, signature_id),
+    let (named, alias, signature_id, positional_params) = match &alias.metatable {
+        LuaInstanceMetatable::Param(param) => (arg(*param)?, alias, signature_id, usize::MAX),
         LuaInstanceMetatable::Upvalue {
             table_offset,
             table_len,
@@ -1500,12 +1500,13 @@ fn infer_instance_made_by(
             if !is_per_call_copy_of(db, cache, signature_id, *table_offset, *table_len, &through) {
                 return None;
             }
-            (through, alias, signature_id)
+            (through, alias, signature_id, usize::MAX)
         }
         LuaInstanceMetatable::MadeBy {
             param,
             method,
             is_colon,
+            positional_params,
         } => {
             let receiver = arg(*param)?;
             let receiver_ty = infer_expr(db, cache, receiver.clone()).ok()?;
@@ -1533,7 +1534,7 @@ fn infer_instance_made_by(
             if !makes_receiver {
                 return None;
             }
-            (receiver, callee_alias, callee_id)
+            (receiver, callee_alias, callee_id, *positional_params)
         }
     };
     let index = if alias.index_is_metatable_field {
@@ -1553,7 +1554,11 @@ fn infer_instance_made_by(
         call_expr,
         index,
         table,
-        !alias.field_params.is_empty(),
+        !alias.field_params.is_empty()
+            && alias
+                .field_params
+                .iter()
+                .all(|(_, param)| *param < positional_params),
     )
 }
 

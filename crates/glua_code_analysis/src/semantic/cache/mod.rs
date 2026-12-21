@@ -133,6 +133,8 @@ pub enum FlowOrigin {
     #[default]
     Real,
     NilCounterfactual,
+    /// A table's shape before the call, without an earlier statement binding.
+    WithoutStatementMetatable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

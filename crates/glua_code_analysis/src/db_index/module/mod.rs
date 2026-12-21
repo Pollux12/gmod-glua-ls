@@ -1216,15 +1216,28 @@ impl LuaModuleIndex {
         let normalized_path = path.replace('\\', "/");
         let normalized_path = normalized_path.trim_end_matches('/');
         let mut matched_module_path: Option<(String, WorkspaceId)> = None;
+        // Windows filesystems are case-insensitive; match roots case-insensitively
+        // so editor-supplied paths with different casing than VFS paths still match.
+        let eq = |a: &str, b: &str| {
+            if cfg!(windows) {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
         for workspace in &self.workspaces {
             let workspace_root = workspace.root.to_string_lossy().replace('\\', "/");
             let workspace_root = workspace_root.trim_end_matches('/');
-            let relative_path_str = if normalized_path == workspace_root {
+            let relative_path_str = if eq(normalized_path, workspace_root) {
                 ""
-            } else if let Some(relative) =
-                normalized_path.strip_prefix(&format!("{workspace_root}/"))
-            {
-                relative
+            } else if let Some(prefix) = normalized_path.get(..workspace_root.len()) {
+                if eq(prefix, workspace_root)
+                    && normalized_path.as_bytes().get(workspace_root.len()) == Some(&b'/')
+                {
+                    &normalized_path[workspace_root.len() + 1..]
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };
