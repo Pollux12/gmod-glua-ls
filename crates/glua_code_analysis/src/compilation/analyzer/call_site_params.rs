@@ -2862,7 +2862,8 @@ fn signature_ids_from_call_prefix(
                     installer_signature_ids: None,
                 };
             }
-            let include = include_returned_members(db, cache, scope, file_id, name_expr, call_position);
+            let include =
+                include_returned_members(db, cache, scope, file_id, name_expr, call_position);
             if include.reachable.is_empty()
                 && is_local_callee
                 && is_unwritten_alias(db, file_id, name_expr, call_position)
@@ -3067,26 +3068,28 @@ fn include_returned_members(
     else {
         return IncludeReturnedMembers::default();
     };
-    let reassigned = file_refs.get_decl_references(&decl_id).is_some_and(|references| {
-        let mut replacements = references.cells.iter().filter(|cell| {
-            cell.is_write
-                && cell.range.start() >= index_expr.get_range().end()
-                && cell.range.start() < call_position
-                && !write_only_replaces_absent_callback(&root, cell.range, name_expr)
+    let reassigned = file_refs
+        .get_decl_references(&decl_id)
+        .is_some_and(|references| {
+            let mut replacements = references.cells.iter().filter(|cell| {
+                cell.is_write
+                    && cell.range.start() >= index_expr.get_range().end()
+                    && cell.range.start() < call_position
+                    && !write_only_replaces_absent_callback(&root, cell.range, name_expr)
+            });
+            replacements.next().is_some_and(|write| {
+                replacements.next().is_some()
+                    || !optional_callback_write_keeps_initializer(
+                        db,
+                        cache,
+                        name_expr,
+                        decl_id,
+                        &root,
+                        write.range,
+                        call_position,
+                    )
+            })
         });
-        replacements.next().is_some_and(|write| {
-            replacements.next().is_some()
-                || !optional_callback_write_keeps_initializer(
-                    db,
-                    cache,
-                    name_expr,
-                    decl_id,
-                    &root,
-                    write.range,
-                    call_position,
-                )
-        })
-    });
     let Some(index_key) = index_expr.get_index_key() else {
         return IncludeReturnedMembers::default();
     };
@@ -3107,7 +3110,7 @@ fn include_returned_members(
         return IncludeReturnedMembers::default();
     };
     let mut visited = HashSet::default();
-    let target_file_ids =
+    let mut target_file_ids =
         include_targets_from_member(db, cache, file_id, call_position, member_id, &mut visited);
     let mut members = IncludeReturnedMembers::default();
     if reassigned {
@@ -3141,10 +3144,22 @@ fn include_returned_members(
             );
         }
     }
-    if target_file_ids.len() != 1
-        && !exact_if_else_load_targets(db, cache, file_id, member_id, &target_file_ids)
-    {
-        return members;
+    if target_file_ids.len() != 1 {
+        match exact_if_else_load_targets(db, cache, file_id, member_id, &target_file_ids) {
+            Some(IfElseLoadTargets::Both) => {}
+            Some(IfElseLoadTargets::Known { selected, rejected }) => {
+                if let Some(returned_table) = returned_table_info(db, scope, rejected) {
+                    members.unreachable.extend(
+                        returned_table
+                            .member_signatures
+                            .iter()
+                            .map(|member| member.signature_id),
+                    );
+                }
+                target_file_ids.retain(|id| *id == selected);
+            }
+            None => return members,
+        }
     }
     members.concrete = concrete_key.as_ref().map(|_| Vec::new());
     for target_file_id in target_file_ids {
@@ -3173,24 +3188,26 @@ fn include_returned_members(
     members
 }
 
-/// Prove that two distinct load sites are the only writes to the same field,
-/// and that an untouched, truthiness-unknown parameter selects between them.
-/// Keep other multi-target assignments conservative, including computed paths.
+enum IfElseLoadTargets {
+    Both,
+    Known { selected: FileId, rejected: FileId },
+}
+
+/// Prove that two distinct load sites are the only writes to the same
+/// field. Keep computed paths and other multi-target assignments conservative.
 fn exact_if_else_load_targets(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     file_id: FileId,
     member_id: LuaMemberId,
     targets: &[FileId],
-) -> bool {
+) -> Option<IfElseLoadTargets> {
     let [first, second] = targets else {
-        return false;
+        return None;
     };
-    let Some(history) = member_history_item(db, member_id) else {
-        return false;
-    };
+    let history = member_history_item(db, member_id)?;
     let [lhs, rhs] = history.member_ids_slice() else {
-        return false;
+        return None;
     };
     let load_write = |id: LuaMemberId| {
         if id.file_id != file_id {
@@ -3204,33 +3221,79 @@ fn exact_if_else_load_targets(
         let branch = assignment.ancestors::<LuaIfStat>().next()?;
         Some((target, assignment.get_range(), branch))
     };
-    let (Some((left, left_range, branch)), Some((right, right_range, other_branch))) =
-        (load_write(*lhs), load_write(*rhs))
-    else {
-        return false;
-    };
+    let (left, left_range, branch) = load_write(*lhs)?;
+    let (right, right_range, other_branch) = load_write(*rhs)?;
     if branch != other_branch
         || !((left == *first && right == *second) || (left == *second && right == *first))
         || branch.get_else_if_clause_list().next().is_some()
     {
-        return false;
+        return None;
     }
-    let single_assignment = |block: glua_parser::LuaBlock| {
-        let mut stats = block.get_stats();
-        let position = stats.next()?.get_range();
-        stats.next().is_none().then_some(position)
-    };
-    let then_range = branch.get_block().and_then(single_assignment);
-    let else_range = branch
-        .get_else_clause()
-        .and_then(|alternative| alternative.get_block())
-        .and_then(single_assignment);
-    if !((then_range == Some(left_range) && else_range == Some(right_range))
-        || (then_range == Some(right_range) && else_range == Some(left_range)))
+    let then_block = branch.get_block()?;
+    let else_block = branch.get_else_clause()?.get_block()?;
+    let (then_file, else_file) = if is_only_statement(&then_block, left_range)
+        && is_only_statement(&else_block, right_range)
     {
-        return false;
+        (left, right)
+    } else if is_only_statement(&then_block, right_range)
+        && is_only_statement(&else_block, left_range)
+    {
+        (right, left)
+    } else {
+        return None;
+    };
+    match exact_straight_line_condition(db, file_id, &branch) {
+        Some(true) => Some(IfElseLoadTargets::Known {
+            selected: then_file,
+            rejected: else_file,
+        }),
+        Some(false) => Some(IfElseLoadTargets::Known {
+            selected: else_file,
+            rejected: then_file,
+        }),
+        None => is_unmodified_unknown_parameter_test(db, cache, file_id, &branch)
+            .then_some(IfElseLoadTargets::Both),
     }
-    is_unmodified_unknown_parameter_test(db, cache, file_id, &branch)
+}
+
+/// Trust a literal guard or an immediate, plain assignment to that exact
+/// local. A guessed type or an earlier conditional assignment isn't proof.
+fn exact_straight_line_condition(
+    db: &DbIndex,
+    file_id: FileId,
+    branch: &LuaIfStat,
+) -> Option<bool> {
+    let condition = branch.get_condition_expr()?;
+    let literal = match condition {
+        LuaExpr::LiteralExpr(literal) => literal,
+        LuaExpr::NameExpr(name) => {
+            let previous = branch
+                .syntax()
+                .prev_sibling()
+                .and_then(LuaAssignStat::cast)?;
+            if previous.get_assign_op()?.get_token_kind() != glua_parser::LuaTokenKind::TkAssign {
+                return None;
+            }
+            let (vars, exprs) = previous.get_var_and_expr_list();
+            let ([LuaVarExpr::NameExpr(target)], [LuaExpr::LiteralExpr(literal)]) =
+                (vars.as_slice(), exprs.as_slice())
+            else {
+                return None;
+            };
+            let refs = db.get_reference_index().get_local_reference(&file_id)?;
+            let condition_decl = refs.get_decl_id(&name.get_range())?;
+            if refs.get_decl_id(&target.get_range()) != Some(condition_decl) {
+                return None;
+            }
+            literal.clone()
+        }
+        _ => return None,
+    };
+    match literal.get_literal()? {
+        LuaLiteralToken::Bool(value) => Some(value.is_true()),
+        LuaLiteralToken::Nil(_) => Some(false),
+        _ => None,
+    }
 }
 
 fn is_unmodified_unknown_parameter_test(
