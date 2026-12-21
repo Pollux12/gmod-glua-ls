@@ -2976,20 +2976,30 @@ impl LuaTypeIndex {
         } else {
             derivation::note_type_cache_read(owner);
         }
-        match self.statement_type(owner).filter(|_| {
-            stored.map_or_else(
-                || derivation::recomputes(FactKey::type_cache(owner)),
-                |stored| stored.read.recomputes(owner),
-            )
+        let statement = self.statement_type(owner);
+        let recomputes = stored.map_or_else(
+            || derivation::recomputes(FactKey::type_cache(owner)),
+            |stored| stored.read.recomputes(owner),
+        );
+        let statement = statement.filter(|_| recomputes);
+        let metadata = match statement {
+            Some(statement) => statement.metadata.as_ref(),
+            None if WITH_METADATA => self.fact_metadata.get(&key),
+            None => None,
+        };
+        if metadata.is_some_and(|metadata| {
+            metadata
+                .provenance
+                .iter()
+                .any(|step| step.event.kind == LuaInferenceProvenanceKind::ContextualUnknown)
         }) {
-            Some(statement) => (statement.cache.as_ref(), statement.metadata.as_ref()),
+            derivation::note_fallback_read();
+        }
+        match statement {
+            Some(statement) => (statement.cache.as_ref(), metadata),
             None => (
                 stored.map(|stored| &stored.cache),
-                if WITH_METADATA {
-                    self.fact_metadata.get(&key)
-                } else {
-                    None
-                },
+                if WITH_METADATA { metadata } else { None },
             ),
         }
     }
@@ -2999,6 +3009,10 @@ impl LuaTypeIndex {
     fn statement_type(&self, owner: &LuaTypeOwner) -> Option<&StatementType> {
         let key = CompactTypeOwner::from_owner(owner);
         self.fallbacks.get(&owner.get_file_id())?.get(&key)
+    }
+
+    pub(crate) fn has_fallback_cover(&self, owner: &LuaTypeOwner) -> bool {
+        self.statement_type(owner).is_some()
     }
 
     /// Lands a write of `owner`'s type under the fallback covering it, unless
@@ -3104,6 +3118,39 @@ impl LuaTypeIndex {
                 statement.cache.map(|cache| (cache, statement.metadata)),
             );
         }
+    }
+
+    /// Keeps a declaration write that reproduced a contextual fallback from
+    /// becoming independent statement evidence when the fallback resets.
+    pub fn preserve_contextual_fallback(
+        &mut self,
+        owner: LuaTypeOwner,
+        cache: LuaTypeCache,
+    ) -> bool {
+        derivation::note_read(|| FactKey::TypeFallbacks(owner.get_file_id()));
+        derivation::note_type_cache_read(&owner);
+        let key = CompactTypeOwner::from_owner(&owner);
+        if self.statement_type(&owner).is_none() {
+            return false;
+        }
+        let Some(stored) = self.types.get(&key) else {
+            return false;
+        };
+        if stored.cache.as_type() != cache.as_type() {
+            return false;
+        }
+        let Some(metadata) = self.fact_metadata.get(&key).cloned() else {
+            return false;
+        };
+        if !metadata
+            .provenance
+            .iter()
+            .any(|step| step.event.kind == LuaInferenceProvenanceKind::ContextualUnknown)
+        {
+            return false;
+        }
+        self.force_bind_type_fact_unchecked(owner, cache, metadata);
+        true
     }
 
     pub(crate) fn force_bind_type_fact_unchecked(

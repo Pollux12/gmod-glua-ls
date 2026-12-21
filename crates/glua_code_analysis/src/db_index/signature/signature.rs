@@ -14,7 +14,7 @@ use crate::db_index::signature::async_state::AsyncState;
 use crate::{DbIndex, LuaAttributeUse, SemanticModel, VariadicType, first_param_may_not_self};
 use crate::{
     FileId,
-    db_index::{LuaFunctionType, LuaType},
+    db_index::{LuaFunctionType, LuaMemberKey, LuaType},
 };
 
 pub const ADDS_FIELD_ATTRIBUTE: &str = "adds_field";
@@ -130,12 +130,78 @@ struct SignatureFacts {
     class_name_param_return_alias: Option<LuaClassNameReturnAlias>,
     /// Every return is the colon receiver `self`, never reassigned.
     returns_receiver: bool,
+    instance_return_alias: Option<LuaInstanceReturnAlias>,
+    index_function_summary: Option<IndexFunctionSummary>,
     falsy_param_nil_free_return_slots: Vec<LuaFalsyParamNilFreeReturnSlot>,
     falsy_param_return_aliases: Vec<LuaFalsyParamReturnAlias>,
     /// The table constructors and calls whose value the function returns and
     /// which each call of it evaluates anew, relative to the function's start
     /// so a shift of its file leaves the fact unchanged.
     fresh_returned_values: Vec<TextRange>,
+}
+
+/// A function whose every return is a table given the metatable `metatable`
+/// names: each call returns an instance of that call's metatable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LuaInstanceReturnAlias {
+    pub metatable: LuaInstanceMetatable,
+    /// Whether the metatable is the literal `{ __index = X }` around what
+    /// `metatable` names, which instances then read through directly.
+    pub index_is_metatable_field: bool,
+    /// The table constructor every call makes anew for the instance, relative
+    /// to the function's start so a shift of its file leaves the fact unchanged.
+    pub table: Option<TextRange>,
+    /// Table-literal fields in `table` initialized directly from a never-reassigned
+    /// parameter of this constructor, counting a method's `self` as parameter 0.
+    pub field_params: Vec<(LuaMemberKey, usize)>,
+}
+
+/// Where a call of a function with a [`LuaInstanceReturnAlias`] takes the
+/// metatable of the instance it returns from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LuaInstanceMetatable {
+    /// Its parameter, counting a method's `self` as parameter 0.
+    Param(usize),
+    /// A table the enclosing factory constructs in the same file, stored as
+    /// signed byte offset from this closure's start and length so a file shift
+    /// leaves the fact unchanged and lookup needs no syntax tree.
+    Upvalue { table_offset: i64, table_len: u32 },
+    /// Its parameter `param`, when it returns `param:method(...)` or
+    /// `param.method(...)` and that method makes an instance of `param`.
+    MadeBy {
+        param: usize,
+        method: SmolStr,
+        is_colon: bool,
+    },
+}
+
+/// Summary of an `__index(self, key)` function's body, precomputed once during
+/// closure analysis so member reads never open foreign syntax trees or allocate
+/// a fresh `LuaInferCache`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexFunctionSummary {
+    pub sources: Vec<IndexLookupSource>,
+    pub parent_walks: Vec<IndexParentWalk>,
+    pub has_other_returns: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexParentWalk {
+    pub start: IndexLookupSource,
+    pub parent_field: SmolStr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexLookupSource {
+    pub root: IndexSourceRoot,
+    pub fields: Vec<SmolStr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IndexSourceRoot {
+    SelfParam,
+    Global(SmolStr),
+    LocalDecl { offset: i64 },
 }
 
 /// A call whose result the function returns and which is handed some of the
@@ -243,6 +309,8 @@ impl Hash for LuaSignature {
         self.direct_param_return_alias().hash(state);
         self.class_name_param_return_alias().hash(state);
         self.returns_receiver().hash(state);
+        self.instance_return_alias().hash(state);
+        self.index_function_summary().hash(state);
         self.falsy_param_nil_free_return_slots().hash(state);
         self.falsy_param_return_aliases().hash(state);
         self.fresh_returned_values().hash(state);
@@ -432,6 +500,22 @@ impl LuaSignature {
         self.facts
             .as_ref()
             .is_some_and(|facts| facts.returns_receiver)
+    }
+
+    pub fn set_instance_return_alias(&mut self, alias: LuaInstanceReturnAlias) {
+        self.facts_mut().instance_return_alias = Some(alias);
+    }
+
+    pub fn instance_return_alias(&self) -> Option<&LuaInstanceReturnAlias> {
+        self.facts.as_ref()?.instance_return_alias.as_ref()
+    }
+
+    pub fn set_index_function_summary(&mut self, summary: IndexFunctionSummary) {
+        self.facts_mut().index_function_summary = Some(summary);
+    }
+
+    pub fn index_function_summary(&self) -> Option<&IndexFunctionSummary> {
+        self.facts.as_ref()?.index_function_summary.as_ref()
     }
 
     pub fn require_guard_param(&self) -> Option<usize> {

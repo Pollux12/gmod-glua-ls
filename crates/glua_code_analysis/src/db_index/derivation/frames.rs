@@ -47,6 +47,8 @@ pub(super) struct Frame {
     /// evaluation's log of them; see [`consult_unkeyed`].
     unkeyed: u32,
     pub(super) has_query: bool,
+    /// Whether this frame read a contextual local fallback.
+    fallback_read: bool,
 }
 
 /// An open frame, to hand back to [`close_frame`].
@@ -201,6 +203,8 @@ struct Computed {
     /// only while none of them does.
     unkeyed: Option<Box<[u64]>>,
     has_query: bool,
+    /// Whether the value read a contextual local fallback.
+    fallback_read: bool,
     /// Computed without a lent table or a recording worker, by an evaluation
     /// viewing the reader graph: it holds only within that evaluation, whose
     /// reads hold its own.
@@ -502,6 +506,12 @@ fn with_evaluation<T>(f: impl FnOnce(&mut Evaluation, &mut KeyTable) -> T) -> Op
     })
 }
 
+pub(super) fn note_fallback_read(evaluation: &mut Evaluation) {
+    for frame in &mut evaluation.frames {
+        frame.fallback_read = true;
+    }
+}
+
 fn with_innermost(f: impl FnOnce(u32, &mut Frame)) {
     CURRENT.with(|current| {
         if let Some(evaluation) = current.borrow_mut().as_mut() {
@@ -549,6 +559,7 @@ fn push_frame(evaluation: &mut Evaluation, absorbs: u64) -> OpenFrame {
         absorbs,
         unkeyed: u32::try_from(evaluation.unkeyed.len()).expect("fewer than 2^32 context reads"),
         has_query: false,
+        fallback_read: false,
     });
     OpenFrame(depth)
 }
@@ -585,6 +596,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             }
             parent.gates |= closed.gates;
             parent.has_query |= closed.has_query;
+            parent.fallback_read |= closed.fallback_read;
             if let Some((realm, base)) = closed.realm
                 && base <= parent_depth
             {
@@ -616,6 +628,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             replayed_into: AtomicU64::new(0),
             unkeyed,
             has_query: closed.has_query,
+            fallback_read: closed.fallback_read,
             viewed: !super::transport::active() && KEYS.with(|keys| keys.borrow().is_none()),
         })))
     })
@@ -803,7 +816,26 @@ pub fn reuse(
     keyed: &[u64],
     realm: Option<(GmodRealm, u32)>,
 ) -> Reuse {
-    let caller = std::panic::Location::caller();
+    let result = reuse_at(
+        std::panic::Location::caller(),
+        provenance,
+        view,
+        keyed,
+        realm,
+    );
+    if result == Reuse::Held && provenance.0.fallback_read {
+        super::note_fallback_read();
+    }
+    result
+}
+
+fn reuse_at(
+    caller: &'static std::panic::Location,
+    provenance: &Provenance,
+    view: Gates,
+    keyed: &[u64],
+    realm: Option<(GmodRealm, u32)>,
+) -> Reuse {
     let inherited = realm.map(|(realm, _)| realm);
     if view & provenance.0.gates != provenance.0.view
         || provenance

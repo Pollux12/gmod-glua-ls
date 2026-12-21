@@ -18,6 +18,16 @@ fn is_class_def(db: &DbIndex, declared_type: &LuaType) -> bool {
     }
 }
 
+/// A union `source` that holds `target` as one of its arms can produce exactly
+/// the target, so a narrow toward the target keeps it. An instance arm
+/// otherwise narrows through its base table and cannot match itself.
+fn union_source_contains(db: &DbIndex, source: &LuaType, target: &LuaType) -> bool {
+    get_real_type(db, source).is_some_and(|real| match real {
+        LuaType::Union(union) => union.types().any(|arm| arm == target),
+        _ => false,
+    })
+}
+
 // need to be optimized
 // `source` is the current/antecedent type, `target` is the narrowing candidate (e.g. assignment RHS).
 pub fn narrow_down_type(
@@ -214,7 +224,10 @@ pub fn narrow_down_type(
             _ => {}
         },
         LuaType::Instance(base) => {
-            return narrow_down_type(db, source, base.get_base().clone(), declared);
+            return match narrow_down_type(db, source.clone(), base.get_base().clone(), declared) {
+                Some(narrowed) => Some(narrowed),
+                None => union_source_contains(db, &source, &target).then(|| target.clone()),
+            };
         }
         LuaType::BooleanConst(b) => {
             if real_source_ref.is_boolean() {
@@ -230,8 +243,13 @@ pub fn narrow_down_type(
                 .into_vec()
                 .into_iter()
                 .filter_map(|t| {
-                    narrow_down_type(db, real_source_ref.clone(), t.clone(), declared.clone())
-                        .or_else(|| keeps_unmatched_arms.then_some(t))
+                    if let Some(narrowed) =
+                        narrow_down_type(db, real_source_ref.clone(), t.clone(), declared.clone())
+                    {
+                        return Some(narrowed);
+                    }
+                    (keeps_unmatched_arms || union_source_contains(db, real_source_ref, &t))
+                        .then_some(t)
                 })
                 .collect::<Vec<_>>();
 

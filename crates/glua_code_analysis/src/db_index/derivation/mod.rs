@@ -2421,6 +2421,42 @@ thread_local! {
     static SPARE: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
     /// The evaluations to run again; see [`rerun_current`].
     static RERUNS: RefCell<Vec<DerivationId>> = const { RefCell::new(Vec::new()) };
+    /// Whether the right-hand side being evaluated read a local fallback.
+    static RHS_READ_FALLBACK: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Starts tracking fallback reads for one right-hand side.
+pub fn set_rhs_read_fallback() -> RhsReadFallbackGuard {
+    RhsReadFallbackGuard(RHS_READ_FALLBACK.with(|flag| flag.replace(Some(false))))
+}
+
+/// Notes that the right-hand side being evaluated read a local fallback.
+pub fn note_fallback_read() {
+    RHS_READ_FALLBACK.with(|flag| {
+        if flag.get().is_some() {
+            flag.set(Some(true));
+        }
+    });
+    CURRENT.with(|current| {
+        if let Some(evaluation) = current.borrow_mut().as_mut() {
+            frames::note_fallback_read(evaluation);
+        }
+    });
+}
+
+/// Whether the right-hand side being evaluated read a local fallback.
+pub fn rhs_read_fallback() -> bool {
+    RHS_READ_FALLBACK.with(|flag| flag.get().unwrap_or(false))
+}
+
+/// Restores the previous right-hand-side fallback-read state on drop.
+pub struct RhsReadFallbackGuard(Option<bool>);
+
+impl Drop for RhsReadFallbackGuard {
+    fn drop(&mut self) {
+        RHS_READ_FALLBACK.with(|flag| flag.set(self.0));
+    }
 }
 
 /// Lets evaluations on this thread reuse memoised values against `graph`

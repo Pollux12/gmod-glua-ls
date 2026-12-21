@@ -131,6 +131,8 @@ pub(in crate::compilation::analyzer) enum SignatureChange {
     /// by class name, or has overloads.
     ClassNameParamReturnAlias(LuaClassNameReturnAlias),
     ReturnsReceiver,
+    InstanceReturnAlias(crate::db_index::LuaInstanceReturnAlias),
+    IndexFunctionSummary(crate::db_index::IndexFunctionSummary),
     /// Constructors and calls whose value the function returns and that every
     /// call of it evaluates anew, relative to the function's start.
     FreshReturnedValues(Vec<rowan::TextRange>),
@@ -169,6 +171,22 @@ impl SignatureChange {
                 }
             }
             SignatureChange::ReturnsReceiver => signature.set_returns_receiver(),
+            SignatureChange::InstanceReturnAlias(alias) => {
+                signature.set_instance_return_alias(alias.clone());
+                if let Some(rel_table) = alias.table
+                    && !alias.field_params.is_empty()
+                {
+                    let abs_table = rel_table + signature_id.get_position();
+                    db.get_signature_index_mut().register_table_constructor(
+                        signature_id.get_file_id(),
+                        abs_table,
+                        signature_id,
+                    );
+                }
+            }
+            SignatureChange::IndexFunctionSummary(summary) => {
+                signature.set_index_function_summary(summary.clone());
+            }
             SignatureChange::FreshReturnedValues(tables) => {
                 signature.set_fresh_returned_values(tables.clone())
             }
@@ -234,12 +252,15 @@ pub(in crate::compilation::analyzer) enum StatementWrite {
         decl_id: LuaDeclId,
         cache: LuaTypeCache,
         write: DeclWrite,
+        /// Whether the right-hand side read a local fallback.
+        read_fallback: bool,
     },
     /// Publishes an initializer's inference fact for its declaration when the
     /// declaration's stored type is the fact's type.
     PublishInitializerFact {
         decl_id: LuaDeclId,
         fact: LuaTypeFact,
+        read_fallback: bool,
     },
     HomeMember(MemberHoming),
     /// Binds the value an assignment gives its member, reconciled with the
@@ -317,20 +338,32 @@ impl StatementWrite {
                 decl_id,
                 cache,
                 write,
+                read_fallback,
             } => {
-                bind_decl_write(db, *decl_id, cache.clone(), *write);
+                bind_decl_write(db, *decl_id, cache.clone(), *write, *read_fallback);
             }
-            StatementWrite::PublishInitializerFact { decl_id, fact } => {
+            StatementWrite::PublishInitializerFact {
+                decl_id,
+                fact,
+                read_fallback,
+            } => {
                 let owner = LuaTypeOwner::Decl(*decl_id);
                 if db
                     .get_type_index()
                     .get_type_cache(&owner)
                     .is_some_and(|cache| !cache.is_doc() && cache.as_type() == fact.typ())
                 {
-                    db.publish_inference_facts(vec![(
-                        LuaInferenceNodeId::TypeOwner(owner),
-                        fact.clone(),
-                    )]);
+                    let preserved = *read_fallback
+                        && db.get_type_index_mut().preserve_contextual_fallback(
+                            owner.clone(),
+                            LuaTypeCache::InferType(fact.typ().clone()),
+                        );
+                    if !preserved {
+                        db.publish_inference_facts(vec![(
+                            LuaInferenceNodeId::TypeOwner(owner),
+                            fact.clone(),
+                        )]);
+                    }
                 }
             }
             StatementWrite::HomeMember(homing) => homing.apply(db),
