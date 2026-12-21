@@ -12,9 +12,10 @@ use crate::{
     infer_expr, infer_expr_semantic_decl,
 };
 use glua_parser::{
-    LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaFuncStat,
-    LuaIfStat, LuaIndexKey, LuaLocalFuncStat, LuaNameExpr, LuaReturnStat, LuaTableExpr,
-    LuaTableField, LuaVarExpr, PathTrait,
+    LuaAssignStat, LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaCallExprStat, LuaClosureExpr,
+    LuaExpr, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat,
+    LuaLocalStat, LuaNameExpr, LuaReturnStat, LuaStat, LuaTableExpr, LuaTableField, LuaVarExpr,
+    PathTrait,
 };
 use rowan::{TextRange, TextSize};
 
@@ -46,6 +47,15 @@ struct IncludeReturnedMembers {
 #[derive(Debug)]
 struct ReturnedTableInfo {
     member_signatures: Vec<ReturnedMemberSignature>,
+}
+
+/// The signatures a member dispatch reaches through an included table, and the
+/// ones it no longer reaches because a later write replaced the include or the
+/// member.
+#[derive(Debug, Default)]
+struct IncludeReturnedMembers {
+    reachable: Vec<LuaSignatureId>,
+    unreachable: Vec<LuaSignatureId>,
 }
 
 #[derive(Debug)]
@@ -1555,14 +1565,9 @@ fn signature_ids_from_call_prefix(
         return (vec![signature_id], SignatureLookupKind::Direct);
     }
     let included = match prefix_expr {
-        LuaExpr::NameExpr(name_expr) => signature_ids_from_include_returned_table_member(
-            db,
-            cache,
-            scope,
-            file_id,
-            name_expr,
-            call_position,
-        ),
+        LuaExpr::NameExpr(name_expr) => {
+            include_returned_members(db, cache, scope, file_id, name_expr, call_position)
+        }
         _ => IncludeReturnedMembers::default(),
     };
     if !included.reachable.is_empty() {
@@ -1584,8 +1589,8 @@ fn signature_ids_from_call_prefix(
     let mut signature_ids = super::call_target::call_target_of(db, file_id, call_expr)
         .map(|target| target.inferred)
         .unwrap_or_default();
-    let lookup_kind = SignatureLookupKind::InferredCallable;
     signature_ids.retain(|signature_id| !included.unreachable.contains(signature_id));
+    let lookup_kind = SignatureLookupKind::InferredCallable;
     signature_ids.sort_unstable_by_key(|signature_id| {
         (signature_id.get_file_id().id, signature_id.get_position())
     });
@@ -1637,7 +1642,7 @@ fn is_unwritten_alias(
             })
 }
 
-fn signature_ids_from_include_returned_table_member(
+fn include_returned_members(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     scope: &mut CallScope,
@@ -1671,16 +1676,26 @@ fn signature_ids_from_include_returned_table_member(
     else {
         return IncludeReturnedMembers::default();
     };
-    let reassigned = file_refs
-        .get_decl_references(&decl_id)
-        .is_some_and(|references| {
-            references.cells.iter().any(|cell| {
-                cell.is_write
-                    && cell.range.start() >= index_expr.get_range().end()
-                    && cell.range.start() < call_position
-                    && !write_only_replaces_absent_callback(&root, cell.range, name_expr)
-            })
+    let reassigned = file_refs.get_decl_references(&decl_id).is_some_and(|references| {
+        let mut replacements = references.cells.iter().filter(|cell| {
+            cell.is_write
+                && cell.range.start() >= index_expr.get_range().end()
+                && cell.range.start() < call_position
+                && !write_only_replaces_absent_callback(&root, cell.range, name_expr)
         });
+        replacements.next().is_some_and(|write| {
+            replacements.next().is_some()
+                || !optional_callback_write_keeps_initializer(
+                    db,
+                    cache,
+                    name_expr,
+                    decl_id,
+                    &root,
+                    write.range,
+                    call_position,
+                )
+        })
+    });
     if !matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_))) {
         return IncludeReturnedMembers::default();
     }
@@ -1726,11 +1741,15 @@ fn signature_ids_from_include_returned_table_member(
             );
         }
     }
-    let [target_file_id] = target_file_ids.as_slice() else {
+    if target_file_ids.len() != 1
+        && !exact_if_else_load_targets(db, cache, file_id, member_id, &target_file_ids)
+    {
         return members;
-    };
-
-    if let Some(returned_table) = returned_table_info(db, scope, *target_file_id) {
+    }
+    for target_file_id in target_file_ids {
+        let Some(returned_table) = returned_table_info(db, scope, target_file_id) else {
+            continue;
+        };
         for member in &returned_table.member_signatures {
             let visible =
                 stable_visible_member_id_from_history(db, &member.history, file_id, call_position)
@@ -1743,6 +1762,369 @@ fn signature_ids_from_include_returned_table_member(
         }
     }
     members
+}
+
+/// Prove that two distinct load sites are the only writes to the same field,
+/// and that an untouched, truthiness-unknown parameter selects between them.
+/// Keep other multi-target assignments conservative, including computed paths.
+fn exact_if_else_load_targets(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    member_id: LuaMemberId,
+    targets: &[FileId],
+) -> bool {
+    let [first, second] = targets else {
+        return false;
+    };
+    let Some(history) = member_history_item(db, member_id) else {
+        return false;
+    };
+    let [lhs, rhs] = history.member_ids_slice() else {
+        return false;
+    };
+    let load_write = |id: LuaMemberId| {
+        if id.file_id != file_id {
+            return None;
+        }
+        let LuaExpr::CallExpr(call) = get_member_value_expr(db, id)? else {
+            return None;
+        };
+        let target = dependency_target_from_value_call(db, file_id, &call)?;
+        let assignment = call.ancestors::<LuaAssignStat>().next()?;
+        let branch = assignment.ancestors::<LuaIfStat>().next()?;
+        Some((target, assignment.get_range(), branch))
+    };
+    let (Some((left, left_range, branch)), Some((right, right_range, other_branch))) =
+        (load_write(*lhs), load_write(*rhs))
+    else {
+        return false;
+    };
+    if branch != other_branch
+        || !((left == *first && right == *second) || (left == *second && right == *first))
+        || branch.get_else_if_clause_list().next().is_some()
+    {
+        return false;
+    }
+    let single_assignment = |block: glua_parser::LuaBlock| {
+        let mut stats = block.get_stats();
+        let position = stats.next()?.get_range();
+        stats.next().is_none().then_some(position)
+    };
+    let then_range = branch.get_block().and_then(single_assignment);
+    let else_range = branch
+        .get_else_clause()
+        .and_then(|alternative| alternative.get_block())
+        .and_then(single_assignment);
+    if !((then_range == Some(left_range) && else_range == Some(right_range))
+        || (then_range == Some(right_range) && else_range == Some(left_range)))
+    {
+        return false;
+    }
+    is_unmodified_unknown_parameter_test(db, cache, file_id, &branch)
+}
+
+fn is_unmodified_unknown_parameter_test(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    branch: &LuaIfStat,
+) -> bool {
+    unknown_parameter_test_owner(db, cache, file_id, branch).is_some()
+}
+
+fn unknown_parameter_test_owner(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    branch: &LuaIfStat,
+) -> Option<LuaSignatureId> {
+    let LuaExpr::NameExpr(condition) = branch.get_condition_expr()? else {
+        return None;
+    };
+    let owner = unmodified_parameter_signature(db, file_id, &condition)?;
+    matches!(
+        infer_expr(db, cache, LuaExpr::NameExpr(condition)),
+        Ok(LuaType::Unknown | LuaType::Any | LuaType::Boolean)
+    )
+    .then_some(owner)
+}
+
+fn unmodified_parameter_signature(
+    db: &DbIndex,
+    file_id: FileId,
+    name: &LuaNameExpr,
+) -> Option<LuaSignatureId> {
+    let refs = db.get_reference_index().get_local_reference(&file_id)?;
+    let decl_id = refs.get_decl_id(&name.get_range())?;
+    let decl = db.get_decl_index().get_decl(&decl_id)?;
+    let LuaDeclExtra::Param { signature_id, .. } = decl.extra else {
+        return None;
+    };
+    (!refs
+        .get_decl_references(&decl_id)
+        .is_some_and(|references| {
+            references
+                .cells
+                .iter()
+                .any(|cell| cell.is_write && cell.range.start() > decl.get_position())
+        }))
+    .then_some(signature_id)
+}
+
+/// Require both a syntactic proof of an optional replacement and the
+/// initializer's reaching definition at this exact call site.
+fn optional_callback_write_keeps_initializer(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    callback: &LuaNameExpr,
+    decl_id: LuaDeclId,
+    root: &glua_parser::LuaSyntaxNode,
+    write_range: TextRange,
+    call_position: TextSize,
+) -> bool {
+    let Some(write) = root
+        .covering_element(write_range)
+        .ancestors()
+        .find_map(LuaNameExpr::cast)
+        .filter(|name| name.get_range() == write_range)
+    else {
+        return false;
+    };
+    let (Some(assignment), Some(closure)) = (
+        write.ancestors::<LuaAssignStat>().next(),
+        callback.ancestors::<LuaClosureExpr>().next(),
+    ) else {
+        return false;
+    };
+    let Some(body) = closure.get_block() else {
+        return false;
+    };
+    let may_skip_write = if let Some(branch) = assignment.ancestors::<LuaIfStat>().next() {
+        branch.get_range().end() <= call_position
+            && branch.get_else_clause().is_none()
+            && branch.get_else_if_clause_list().next().is_none()
+            && body
+                .get_stats()
+                .any(|stat| stat.get_range() == branch.get_range())
+            && branch
+                .get_block()
+                .is_some_and(|block| is_only_statement(&block, assignment.get_range()))
+            && is_unmodified_unknown_parameter_test(db, cache, decl_id.file_id, &branch)
+    } else if let Some(loop_stat) = assignment.ancestors::<LuaForStat>().next() {
+        numeric_for_may_skip_callback_write(
+            db,
+            cache,
+            decl_id,
+            &closure,
+            &body,
+            &loop_stat,
+            &assignment,
+            callback,
+        )
+    } else {
+        optional_local_callback_writer(db, cache, decl_id, &closure, &body, &assignment, callback)
+    };
+    if !may_skip_write {
+        return false;
+    }
+    let Some(tree) = db.get_flow_index().get_flow_tree(&decl_id.file_id) else {
+        return false;
+    };
+    let Some(flow) = tree.get_flow_id(callback.get_syntax_id()) else {
+        return false;
+    };
+    tree.reaching_definitions(decl_id, flow)
+        .contains(&crate::LuaDefinitionId::Declaration(decl_id))
+}
+
+fn is_only_statement(block: &LuaBlock, range: TextRange) -> bool {
+    let mut stats = block.get_stats();
+    stats.next().is_some_and(|stat| stat.get_range() == range) && stats.next().is_none()
+}
+
+/// A default-step numeric loop starting at 1 skips its body for a zero limit.
+/// The flow binder does not prove a numeric loop runs at least once; require
+/// this small setup/loop/call shape independently, with no earlier guards.
+fn numeric_for_may_skip_callback_write(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    decl_id: LuaDeclId,
+    closure: &LuaClosureExpr,
+    body: &LuaBlock,
+    loop_stat: &LuaForStat,
+    assignment: &LuaAssignStat,
+    callback: &LuaNameExpr,
+) -> bool {
+    let mut stats = body.get_stats();
+    let (
+        Some(LuaStat::LocalStat(setup)),
+        Some(LuaStat::ForStat(body_loop)),
+        Some(LuaStat::CallExprStat(invoke)),
+    ) = (stats.next(), stats.next(), stats.next())
+    else {
+        return false;
+    };
+    if stats.next().is_some()
+        || !is_single_callback_initializer(&setup, decl_id)
+        || body_loop.get_range() != loop_stat.get_range()
+        || !is_direct_self_dispatch(&invoke, callback)
+        || !loop_stat
+            .get_block()
+            .is_some_and(|block| is_only_statement(&block, assignment.get_range()))
+    {
+        return false;
+    }
+
+    let mut bounds = loop_stat.get_iter_expr();
+    let (Some(start), Some(limit)) = (bounds.next(), bounds.next()) else {
+        return false;
+    };
+    let is_literal = |expr: &LuaExpr, text: &str| {
+        matches!(expr, LuaExpr::LiteralExpr(literal)
+            if matches!(literal.get_literal(), Some(LuaLiteralToken::Number(token))
+                if token.is_int() && token.syntax().text() == text))
+    };
+    if bounds.next().is_some() || !is_literal(&start, "1") {
+        return false;
+    }
+    if is_literal(&limit, "0") {
+        return true;
+    }
+
+    let LuaExpr::NameExpr(name) = &limit else {
+        return false;
+    };
+    let file_id = decl_id.file_id;
+    unmodified_parameter_signature(db, file_id, name)
+        == Some(LuaSignatureId::from_closure(file_id, closure))
+        && matches!(
+            infer_expr(db, cache, limit),
+            Ok(LuaType::Unknown | LuaType::Any | LuaType::Integer | LuaType::Number)
+        )
+}
+
+fn is_single_callback_initializer(setup: &LuaLocalStat, decl_id: LuaDeclId) -> bool {
+    let mut names = setup.get_local_name_list();
+    let mut values = setup.get_value_exprs();
+    names
+        .next()
+        .is_some_and(|name| name.get_position() == decl_id.position)
+        && names.next().is_none()
+        && values.next().is_some()
+        && values.next().is_none()
+}
+
+fn is_direct_self_dispatch(invoke: &LuaCallExprStat, callback: &LuaNameExpr) -> bool {
+    let Some(call) = invoke.get_call_expr() else {
+        return false;
+    };
+    call.get_prefix_expr()
+        .is_some_and(|prefix| prefix.get_range() == callback.get_range())
+        && call.get_args_list().is_some_and(|args| {
+            let mut args = args.get_args();
+            matches!(args.next(), Some(LuaExpr::NameExpr(receiver))
+                if receiver.get_name_text().as_deref() == Some("self"))
+                && args.next().is_none()
+        })
+}
+
+/// The caller can skip a local helper that alone replaces its callback.
+/// Prove the helper's unique direct invocation using its lexical binding;
+/// the ordinary flow graph does not model general captured-write effects.
+fn optional_local_callback_writer(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    decl_id: LuaDeclId,
+    caller: &LuaClosureExpr,
+    body: &LuaBlock,
+    assignment: &LuaAssignStat,
+    callback: &LuaNameExpr,
+) -> bool {
+    let mut stats = body.get_stats();
+    let (
+        Some(LuaStat::LocalStat(setup)),
+        Some(LuaStat::LocalFuncStat(helper)),
+        Some(LuaStat::IfStat(guard)),
+        Some(LuaStat::CallExprStat(dispatch)),
+    ) = (stats.next(), stats.next(), stats.next(), stats.next())
+    else {
+        return false;
+    };
+    if stats.next().is_some()
+        || !is_single_callback_initializer(&setup, decl_id)
+        || !is_direct_self_dispatch(&dispatch, callback)
+        || guard.get_else_clause().is_some()
+        || guard.get_else_if_clause_list().next().is_some()
+    {
+        return false;
+    }
+
+    let (Some(helper_name), Some(helper_closure), Some(guard_body)) = (
+        helper.get_local_name(),
+        helper.get_closure(),
+        guard.get_block(),
+    ) else {
+        return false;
+    };
+    if !helper_closure
+        .get_params_list()
+        .is_some_and(|params| params.get_params().next().is_none())
+        || !helper_closure
+            .get_block()
+            .is_some_and(|block| is_only_statement(&block, assignment.get_range()))
+    {
+        return false;
+    }
+
+    let (vars, values) = assignment.get_var_and_expr_list();
+    let ([LuaVarExpr::NameExpr(captured)], [LuaExpr::ClosureExpr(_)]) =
+        (vars.as_slice(), values.as_slice())
+    else {
+        return false;
+    };
+    let mut guard_stats = guard_body.get_stats();
+    let (Some(LuaStat::CallExprStat(invoke)), None) = (guard_stats.next(), guard_stats.next())
+    else {
+        return false;
+    };
+    let Some(call) = invoke.get_call_expr() else {
+        return false;
+    };
+    let Some(LuaExpr::NameExpr(callee)) = call.get_prefix_expr() else {
+        return false;
+    };
+    if !call
+        .get_args_list()
+        .is_some_and(|args| !args.is_single_arg_no_parens() && args.get_args().next().is_none())
+    {
+        return false;
+    }
+
+    let file_id = decl_id.file_id;
+    let helper_id = LuaDeclId::new(file_id, helper_name.get_position());
+    let Some(refs) = db.get_reference_index().get_local_reference(&file_id) else {
+        return false;
+    };
+    if refs.get_decl_id(&captured.get_range()) != Some(decl_id)
+        || refs.get_decl_id(&callee.get_range()) != Some(helper_id)
+    {
+        return false;
+    }
+    let Some(uses) = refs.get_decl_references(&helper_id) else {
+        return false;
+    };
+    let mut sites = uses.cells.iter();
+    if !sites
+        .next()
+        .is_some_and(|site| !site.is_write && site.range == callee.get_range())
+        || sites.next().is_some()
+    {
+        return false;
+    }
+
+    unknown_parameter_test_owner(db, cache, file_id, &guard)
+        == Some(LuaSignatureId::from_closure(file_id, caller))
 }
 
 /// The files the include writes of `member_id` load whose value a later write

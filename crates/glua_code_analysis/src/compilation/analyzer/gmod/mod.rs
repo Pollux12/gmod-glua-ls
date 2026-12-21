@@ -5497,6 +5497,7 @@ fn synthesize_vgui_registrations(
                 } else {
                     synthesize_vgui_register(
                         db,
+                        context.infer_manager.get_infer_cache(file_id),
                         &mut synthesis_cache,
                         file_id,
                         call,
@@ -5576,6 +5577,7 @@ fn synthesize_vgui_registrations(
             }
             synthesize_vgui_register_table(
                 db,
+                context.infer_manager.get_infer_cache(file_id),
                 &mut synthesis_cache,
                 file_id,
                 call,
@@ -5616,6 +5618,7 @@ fn synthesize_vgui_registrations(
                 }
                 synthesize_derma_define_control(
                     db,
+                    context.infer_manager.get_infer_cache(file_id),
                     &mut synthesis_cache,
                     file_id,
                     call,
@@ -5735,6 +5738,60 @@ fn flush_vgui_table_const_replacements(db: &mut DbIndex, cache: &mut VguiSynthes
     }
 }
 
+fn resolve_vgui_arg_type(
+    db: &DbIndex,
+    infer_cache: &mut LuaInferCache,
+    file_id: FileId,
+    call: &GmodScriptedClassCallMetadata,
+    source: &GmodClassCallArgSource,
+) -> Option<LuaType> {
+    let syntax_id = if !source.is_derived() {
+        call.args.get(source.arg_idx)?.syntax_id
+    } else {
+        call.field_args
+            .iter()
+            .find(|arg| &arg.source == source)?
+            .syntax_id
+    };
+    let root = db.get_vfs().get_syntax_tree(&file_id)?.get_red_root();
+    let mut expr = syntax_id.to_node_from_root(&root).and_then(LuaExpr::cast)?;
+    let mut visited = HashSet::default();
+    loop {
+        if let Ok(typ) = infer_expr(db, infer_cache, expr.clone())
+            && matches!(
+                typ,
+                LuaType::StringConst(_)
+                    | LuaType::DocStringConst(_)
+                    | LuaType::Nil
+                    | LuaType::BooleanConst(false)
+            )
+        {
+            return Some(typ);
+        }
+        let LuaExpr::NameExpr(name_expr) = expr else {
+            return None;
+        };
+        let var_name = name_expr.get_name_text()?;
+        let decl_id =
+            resolve_local_decl_id_at_position(db, file_id, &var_name, name_expr.get_position())?;
+        if !visited.insert(decl_id) {
+            return None;
+        }
+        let latest_write =
+            find_latest_decl_write_before_position(db, file_id, decl_id, name_expr.get_position());
+        if latest_write.is_some_and(|pos| pos != decl_id.position) {
+            return None;
+        }
+        let value_syntax_id = db
+            .get_decl_index()
+            .get_decl(&decl_id)?
+            .get_value_syntax_id()?;
+        expr = value_syntax_id
+            .to_node_from_root(&root)
+            .and_then(LuaExpr::cast)?;
+    }
+}
+
 fn resolve_vgui_registration_name(
     db: &DbIndex,
     infer_cache: &mut LuaInferCache,
@@ -5746,17 +5803,7 @@ fn resolve_vgui_registration_name(
         return (!name.is_empty()).then(|| name.clone());
     }
 
-    let syntax_id = if !source.is_derived() {
-        call.args.get(source.arg_idx)?.syntax_id
-    } else {
-        call.field_args
-            .iter()
-            .find(|arg| &arg.source == source)?
-            .syntax_id
-    };
-    let root = db.get_vfs().get_syntax_tree(&file_id)?.get_red_root();
-    let expr = syntax_id.to_node_from_root(&root).and_then(LuaExpr::cast)?;
-    match infer_expr(db, infer_cache, expr).ok()? {
+    match resolve_vgui_arg_type(db, infer_cache, file_id, call, source)? {
         LuaType::StringConst(name) if !name.is_empty() => Some(name.to_string()),
         _ => None,
     }
@@ -7350,30 +7397,39 @@ fn synthesize_network_var_element(
 /// The base a vgui registration gives its table: the literal it passes, or
 /// `Panel` when it passes none, as GMod's `base or "Panel"` defaults it.
 fn registered_panel_base(
+    db: &DbIndex,
+    infer_cache: &mut LuaInferCache,
+    file_id: FileId,
     call: &GmodScriptedClassCallMetadata,
     base_source: Option<&GmodClassCallArgSource>,
 ) -> Option<String> {
-    let argument = base_source.and_then(|source| {
-        if source.is_derived() {
-            call.field_args
-                .iter()
-                .find(|arg| &arg.source == source)
-                .map(|arg| arg.value.as_ref())
-        } else {
-            call.args.get(source.arg_idx).map(|arg| arg.value.as_ref())
-        }
-    });
+    let Some(source) = base_source else {
+        return Some("Panel".to_string());
+    };
+    let argument = if source.is_derived() {
+        call.field_args
+            .iter()
+            .find(|arg| &arg.source == source)
+            .map(|arg| arg.value.as_ref())
+    } else {
+        call.args.get(source.arg_idx).map(|arg| arg.value.as_ref())
+    };
     match argument {
         None
         | Some(Some(GmodClassCallLiteral::Nil))
         | Some(Some(GmodClassCallLiteral::Boolean(false))) => Some("Panel".to_string()),
         Some(Some(GmodClassCallLiteral::String(name))) if !name.is_empty() => Some(name.clone()),
-        Some(_) => None,
+        Some(_) => match resolve_vgui_arg_type(db, infer_cache, file_id, call, source)? {
+            LuaType::StringConst(name) if !name.is_empty() => Some(name.to_string()),
+            LuaType::Nil | LuaType::BooleanConst(false) => Some("Panel".to_string()),
+            _ => None,
+        },
     }
 }
 
 fn synthesize_vgui_register(
     db: &mut DbIndex,
+    infer_cache: &mut LuaInferCache,
     cache: &mut VguiSynthesisCache,
     file_id: FileId,
     call: &GmodScriptedClassCallMetadata,
@@ -7393,7 +7449,7 @@ fn synthesize_vgui_register(
         _ => None,
     };
 
-    let base_panel = registered_panel_base(call, base_source.as_ref());
+    let base_panel = registered_panel_base(db, infer_cache, file_id, call, base_source.as_ref());
 
     synthesize_panel_class(
         db,
@@ -7439,6 +7495,7 @@ fn synthesize_metatable_register(
 
 fn synthesize_derma_define_control(
     db: &mut DbIndex,
+    infer_cache: &mut LuaInferCache,
     cache: &mut VguiSynthesisCache,
     file_id: FileId,
     call: &GmodScriptedClassCallMetadata,
@@ -7459,7 +7516,7 @@ fn synthesize_derma_define_control(
         _ => None,
     };
 
-    let base_panel = registered_panel_base(call, base_source.as_ref());
+    let base_panel = registered_panel_base(db, infer_cache, file_id, call, base_source.as_ref());
 
     synthesize_panel_class(
         db,
@@ -7481,6 +7538,7 @@ fn synthesize_derma_define_control(
 
 fn synthesize_vgui_register_table(
     db: &mut DbIndex,
+    infer_cache: &mut LuaInferCache,
     cache: &mut VguiSynthesisCache,
     file_id: FileId,
     call: &GmodScriptedClassCallMetadata,
@@ -7498,7 +7556,7 @@ fn synthesize_vgui_register_table(
         _ => None,
     };
 
-    let base_panel = registered_panel_base(call, base_source.as_ref());
+    let base_panel = registered_panel_base(db, infer_cache, file_id, call, base_source.as_ref());
 
     let class_decl_id = vgui_register_table_type_decl_id(file_id, call);
     synthesize_panel_class_with_id(
