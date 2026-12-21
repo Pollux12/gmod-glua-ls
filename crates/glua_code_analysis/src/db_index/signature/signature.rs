@@ -172,6 +172,8 @@ pub enum LuaInstanceMetatable {
         param: usize,
         method: SmolStr,
         is_colon: bool,
+        /// Leading argument slots forwarded without changing their positions.
+        positional_params: usize,
     },
 }
 
@@ -189,12 +191,14 @@ pub struct IndexFunctionSummary {
 pub struct IndexParentWalk {
     pub start: IndexLookupSource,
     pub parent_field: SmolStr,
+    pub raw_parent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IndexLookupSource {
     pub root: IndexSourceRoot,
     pub fields: Vec<SmolStr>,
+    pub raw_index: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
