@@ -646,10 +646,11 @@ fn resolve_documented_global_params(
     let contract = Arc::new(contract_outside_signature(db, documented, LuaType::Unknown));
     // Inherit the result's value type, not a promise about the argument. The
     // replacement can still narrow through its own annotation or body.
-    let documented_return = match documented.get_return_type() {
-        LuaType::TypeGuard(_) => LuaType::Boolean,
-        return_type => return_type,
-    };
+    let documented_return =
+        match instantiate_outside_signature(db, documented, &documented.get_return_type()) {
+            LuaType::TypeGuard(_) => LuaType::Boolean,
+            return_type => return_type,
+        };
     let signature_id = closure_params.signature_id;
     defer_resolve_doc_function(
         db,
@@ -1238,13 +1239,16 @@ fn contract_outside_signature(db: &DbIndex, sig: &LuaSignature, ret: LuaType) ->
         .overloads()
         .iter()
         .map(|overload| {
-            Arc::new(LuaFunctionType::new(
-                overload.get_async_state(),
-                overload.is_colon_define(),
-                overload.is_variadic(),
-                instantiate_params(overload.get_params()),
-                LuaType::Unknown,
-            ))
+            Arc::new(
+                LuaFunctionType::new(
+                    overload.get_async_state(),
+                    overload.is_colon_define(),
+                    overload.is_variadic(),
+                    instantiate_params(overload.get_params()),
+                    LuaType::Unknown,
+                )
+                .with_optional_params(overload.get_optional_params().to_vec()),
+            )
         })
         .collect();
     let main_params = sig.get_type_params();
@@ -1255,10 +1259,22 @@ fn contract_outside_signature(db: &DbIndex, sig: &LuaSignature, ret: LuaType) ->
         &overloads,
         ParamMerge::Agreement,
     );
-    // A param only an overload has is one the main form is called without.
+    // Accept omissions permitted by any documented form, including a
+    // shorter overload. Positions are aligned to the main colon convention.
     let mut optional_params = sig.get_param_optional_flags();
     optional_params.resize(main_params.len(), false);
     optional_params.resize(params.len(), true);
+    for overload in &overloads {
+        let flags = optional_params_for(overload, sig.is_colon_define);
+        let count = match (overload.is_colon_define(), sig.is_colon_define) {
+            (true, false) => overload.get_params().len() + 1,
+            (false, true) => overload.get_params().len().saturating_sub(1),
+            _ => overload.get_params().len(),
+        };
+        for (idx, optional) in optional_params.iter_mut().enumerate() {
+            *optional |= idx >= count || flags.get(idx).copied().unwrap_or_default();
+        }
+    }
     LuaFunctionType::new(
         sig.async_state,
         sig.is_colon_define,

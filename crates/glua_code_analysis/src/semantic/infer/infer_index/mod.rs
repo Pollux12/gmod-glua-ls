@@ -5,8 +5,8 @@ pub(crate) use function_index::{code_index_function, index_function_is_open};
 pub(crate) use infer_array::{check_index_in_range, check_iter_var_range};
 
 use glua_parser::{
-    LuaAstNode, LuaCallExpr, LuaExpr, LuaForStat, LuaIndexExpr, LuaIndexKey, LuaIndexMemberExpr,
-    LuaLocalStat, LuaNameExpr, NumberResult, PathTrait,
+    LuaAstNode, LuaBlock, LuaCallExpr, LuaChunk, LuaClosureExpr, LuaExpr, LuaForStat, LuaIndexExpr,
+    LuaIndexKey, LuaIndexMemberExpr, LuaLocalStat, LuaNameExpr, LuaStat, NumberResult, PathTrait,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -5649,8 +5649,8 @@ fn is_inferred_index_member_key(key: &LuaMemberKey) -> bool {
 }
 
 /// Whether every write of `key` on `owner` is a table constructor field keyed
-/// by the same local the read uses, which no later write changes: the table
-/// holds that key from the start.
+/// by the same local the read uses, with no reassignment that can precede
+/// either access: the table holds that key from the start.
 fn constructed_under_the_reads_key(
     db: &DbIndex,
     file_id: FileId,
@@ -5667,12 +5667,62 @@ fn constructed_under_the_reads_key(
     let Some(decl_id) = file_refs.get_decl_id(&read_key.get_range()) else {
         return false;
     };
-    if file_refs
-        .get_decl_references(&decl_id)
-        .is_none_or(|refs| refs.is_written_after_declaration(decl_id.position))
-    {
+    let Some(refs) = file_refs.get_decl_references(&decl_id) else {
         return false;
-    }
+    };
+    let straight_line = if refs.is_written_after_declaration(decl_id.position) {
+        let Some(read_stat) = read_key.ancestors::<LuaStat>().next() else {
+            return false;
+        };
+        let Some(block) = read_stat.syntax().parent().and_then(LuaBlock::cast) else {
+            return false;
+        };
+        let read = read_stat.get_range();
+        let writes = || {
+            refs.cells
+                .iter()
+                .filter(|cell| cell.is_write && cell.range.start() != decl_id.position)
+        };
+        // Lexically later writes are not generally later executions. Only
+        // relax the immutable rule for plain siblings in one invocation
+        // block, with the binding declared in that block and no jumps.
+        if writes().any(|cell| cell.range.start() < read.end())
+            || !block.syntax().parent().is_some_and(|parent| {
+                LuaChunk::can_cast(parent.kind().into())
+                    || LuaClosureExpr::can_cast(parent.kind().into())
+            })
+        {
+            return false;
+        }
+        // We inspect other statements in this file only for the mutable-key
+        // case. Record text so an introduced jump cannot keep the old proof.
+        if db.get_vfs().get_syntax_tree(&file_id).is_none()
+            || block
+                .syntax()
+                .descendants()
+                .filter_map(LuaStat::cast)
+                .any(|stat| matches!(stat, LuaStat::GotoStat(_) | LuaStat::LabelStat(_)))
+            || !block.get_stats().any(|stat| {
+                matches!(stat, LuaStat::LocalStat(local)
+                    if local.get_range().end() <= read.start()
+                        && local.get_range().contains(decl_id.position))
+            })
+            || writes().any(|cell| {
+                !block.get_stats().any(|stat| {
+                    matches!(stat, LuaStat::AssignStat(assign)
+                    if assign.get_range().start() >= read.end()
+                        && assign.get_var_and_expr_list().0.iter().any(|var|
+                            matches!(var, glua_parser::LuaVarExpr::NameExpr(name)
+                                if name.get_range() == cell.range)))
+                })
+            })
+        {
+            return false;
+        }
+        Some((block.get_range(), read.start()))
+    } else {
+        None
+    };
     let Some(item) = db.get_member_index().get_member_item(owner, key) else {
         return false;
     };
@@ -5690,11 +5740,21 @@ fn constructed_under_the_reads_key(
             .get_syntax_id()
             .to_node_from_root(&root.get_red_root())
             .and_then(glua_parser::LuaTableField::cast)
-            .and_then(|field| match field.get_field_key()? {
-                LuaIndexKey::Expr(LuaExpr::NameExpr(name)) => {
-                    file_refs.get_decl_id(&name.get_range())
+            .and_then(|field| {
+                if let Some((block, read_start)) = straight_line {
+                    let stat = field.ancestors::<LuaStat>().next()?;
+                    if stat.get_range().end() > read_start
+                        || stat.syntax().parent().and_then(LuaBlock::cast)?.get_range() != block
+                    {
+                        return None;
+                    }
                 }
-                _ => None,
+                match field.get_field_key()? {
+                    LuaIndexKey::Expr(LuaExpr::NameExpr(name)) => {
+                        file_refs.get_decl_id(&name.get_range())
+                    }
+                    _ => None,
+                }
             })
             == Some(decl_id)
     })

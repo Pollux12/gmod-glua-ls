@@ -423,6 +423,19 @@ impl<'a> DeclAnalyzer<'a> {
     /// `local string = string` does, and is never assigned again: what is
     /// written through it is written to the global.
     pub fn localises_global_of_its_name(&self, decl: &LuaDecl) -> bool {
+        self.initialises_from_same_global(decl) && !self.is_assigned_in_its_block(decl)
+    }
+
+    /// Only for a direct module statement of the chunk. The walk has already
+    /// recorded writes to this exact local binding before the call.
+    pub fn localises_global_at_module_call(&self, decl: &LuaDecl, position: TextSize) -> bool {
+        self.initialises_from_same_global(decl)
+            && !self
+                .references
+                .has_decl_write_before(decl.get_id(), position)
+    }
+
+    fn initialises_from_same_global(&self, decl: &LuaDecl) -> bool {
         let (LuaDeclExtra::Local { .. }, Some(initializer)) = (&decl.extra, decl.get_initializer())
         else {
             return false;
@@ -443,7 +456,6 @@ impl<'a> DeclAnalyzer<'a> {
                 .get_decl_id(&value.get_range())
                 .and_then(|source| self.decl.get_decl(&source))
                 .is_none_or(|source| source.is_global())
-            && !self.is_assigned_in_its_block(decl)
     }
 
     /// Whether `decl`'s name is assigned after it anywhere in the block that

@@ -2307,6 +2307,79 @@ mod test {
         assert!(!ws.check_type(&ty, &LuaType::String), "{ty:?}");
     }
 
+    #[test]
+    fn review121_inherited_generic_return_uses_its_bound_not_a_free_template() {
+        let mut ws = workspace_with_documented_is_valid(
+            r#"
+            ---@generic T: table
+            ---@param input T
+            ---@return T
+            function Wrap(input) end
+
+            ---@generic U: table
+            ---@param input U
+            ---@return U
+            function WrapKnown(input) end
+        "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_replacements.lua",
+            r#"
+            function Wrap(input) return UnknownResult end
+            function WrapKnown(input) return 7 end
+        "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_caller.lua",
+            "bound_result = Wrap({}); body_result = WrapKnown({})",
+        );
+        assert_eq!(ws.expr_ty("bound_result"), LuaType::Table);
+        assert!(matches!(
+            ws.expr_ty("body_result"),
+            LuaType::Integer | LuaType::IntegerConst(7)
+        ));
+    }
+
+    #[test]
+    fn review121_based_enums_and_shared_aliases_keep_proven_truthiness() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@enum Mask : number
+            Mask = { Zero = 0, One = 1 }
+            ---@enum Toggle : boolean
+            Toggle = { Off = false, On = true }
+            ---@alias TruthA Mask | string
+            ---@alias TruthB TruthA | number
+            ---@alias TruthC TruthA | TruthB
+            ---@alias MaybeTruth TruthC | nil
+            local function wrap(value)
+                if not value then return end
+                return {valid = true}
+            end
+            ---@param numeric Mask
+            ---@param bool Toggle
+            ---@param aliases TruthC
+            ---@param optional MaybeTruth
+            local function check(numeric, bool, aliases, optional)
+                local numeric_result = wrap(numeric)
+                local bool_result = wrap(bool)
+                local shared_result = wrap(aliases)
+                local optional_result = wrap(optional)
+                return numeric_result, bool_result, shared_result, optional_result
+            end
+        "#,
+        );
+        for name in ["numeric_result", "shared_result"] {
+            let typ = ws.local_ty(file, name);
+            assert!(!typ.is_nullable() && !typ.is_unknown(), "{name}: {typ:?}");
+        }
+        for name in ["bool_result", "optional_result"] {
+            let typ = ws.local_ty(file, name);
+            assert!(typ.is_nullable(), "{name}: {typ:?}");
+        }
+    }
+
     /// A replacement whose own return says nothing, such as one returning
     /// `func(object)` for an `any` object, returns what the global it replaces
     /// documents.
