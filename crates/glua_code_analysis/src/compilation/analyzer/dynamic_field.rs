@@ -1776,6 +1776,7 @@ fn infer_integer_const(
 pub(crate) struct ForRangePairsSource {
     pub(crate) iter_decl_id: LuaDeclId,
     pub(crate) source_expr: LuaExpr,
+    for_range: LuaForRangeStat,
 }
 
 pub(crate) fn for_range_pairs_source_for_var(
@@ -1824,6 +1825,7 @@ pub(crate) fn for_range_pairs_source_for_var(
     Some(ForRangePairsSource {
         iter_decl_id,
         source_expr,
+        for_range,
     })
 }
 
@@ -1836,6 +1838,53 @@ pub(crate) fn writes_own_pairs_key(
     index_expr: &glua_parser::LuaIndexExpr,
 ) -> Option<ForRangePairsSource> {
     let file_id = cache.get_file_id();
+    let member_index = db.get_member_index();
+    let target = member_index
+        .get_member_owner(&LuaMemberId::new(index_expr.get_syntax_id(), file_id))
+        .cloned()?;
+    let target = member_index.canonical_owner(target);
+    own_pairs_key(db, cache, target, index_expr)
+}
+
+/// Whether a read `t[k]` uses the unreassigned key variable of a builtin
+/// `pairs(t)` loop, with no write to `t` earlier in that loop body.
+pub(crate) fn reads_own_pairs_key(
+    db: &DbIndex,
+    cache: &mut crate::LuaInferCache,
+    owner: &LuaMemberOwner,
+    index_expr: &glua_parser::LuaIndexMemberExpr,
+) -> bool {
+    let Some(index_expr) = index_expr.get_index_expr() else {
+        return false;
+    };
+    let member_index = db.get_member_index();
+    let target = member_index.canonical_owner(owner.clone());
+    let Some(key) = own_pairs_key(db, cache, target.clone(), &index_expr) else {
+        return false;
+    };
+    let Some(block) = key.for_range.get_block() else {
+        return false;
+    };
+    let block_start = block.get_range().start();
+    let read_position = index_expr.get_position();
+    !member_index.get_members(&target).is_some_and(|members| {
+        members.into_iter().any(|member| {
+            let position = member.get_id().get_position();
+            member.get_file_id() == cache.get_file_id()
+                && member.is_assignment_define()
+                && position >= block_start
+                && position < read_position
+        })
+    })
+}
+
+fn own_pairs_key(
+    db: &DbIndex,
+    cache: &mut crate::LuaInferCache,
+    target: LuaMemberOwner,
+    index_expr: &glua_parser::LuaIndexExpr,
+) -> Option<ForRangePairsSource> {
+    let file_id = cache.get_file_id();
     let Some(LuaIndexKey::Expr(LuaExpr::NameExpr(key_name))) = index_expr.get_index_key() else {
         return None;
     };
@@ -1844,10 +1893,6 @@ pub(crate) fn writes_own_pairs_key(
         return None;
     }
     let member_index = db.get_member_index();
-    let target = member_index
-        .get_member_owner(&LuaMemberId::new(index_expr.get_syntax_id(), file_id))
-        .cloned()?;
-    let target = member_index.canonical_owner(target);
     let source_type = infer_expr(db, cache, key.source_expr.clone()).ok()?;
     let mut sources = Vec::new();
     (collect_pairs_source_owners(&source_type, &mut sources)
@@ -1904,6 +1949,7 @@ fn field_names_from_for_range_pairs_key(
     let ForRangePairsSource {
         iter_decl_id,
         source_expr,
+        ..
     } = for_range_pairs_source_for_var(db, cache.get_file_id(), &name_expr, 0)?;
 
     let (mut names, may_have_other_string_names) = match source_expr {
