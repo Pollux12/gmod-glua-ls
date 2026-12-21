@@ -252,6 +252,7 @@ impl EditMaps {
             K::DynamicFieldSite(site) => K::DynamicFieldSite(self.site(site)?),
             K::InstalledSite(site) => K::InstalledSite(self.site(site)?),
             K::NetHelper(site) => K::NetHelper(self.site(site)?),
+            K::NetReadSite(site) => K::NetReadSite(self.site(site)?),
             K::NetDefinitionUses(site) => K::NetDefinitionUses(self.site(site)?),
             K::Syntax(site) => K::Syntax(self.site(site)?),
             K::FunctionScope(site) => K::FunctionScope(InFiled::new(

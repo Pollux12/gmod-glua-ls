@@ -716,6 +716,14 @@ pub enum FactKey {
     NetSends(FactName),
     /// The network flows received under one message name.
     NetReceives(FactName),
+    /// The receive flows that consume the call at this read site.
+    NetReadSite(InFiled<TextRange>),
+    /// Whether a client-reaching transaction has an unknown message name.
+    NetDynamicClientSend,
+    /// Whether a wire format's canonical reader returns a primitive.
+    NetPrimitiveRead(FactName),
+    /// Whether a member name belongs to an annotated net operation.
+    NetOperationName(FactName),
     /// Whether flows elsewhere materialize the net send defined at a site,
     /// which then stands for them.
     NetDefinitionUses(InFiled<TextRange>),
@@ -1315,6 +1323,10 @@ impl FactKey {
                 | K::NetworkScan
                 | K::NetSends(_)
                 | K::NetReceives(_)
+                | K::NetReadSite(_)
+                | K::NetDynamicClientSend
+                | K::NetPrimitiveRead(_)
+                | K::NetOperationName(_)
                 | K::NetDefinitionUses(_)
                 | K::GmodRealm(_)
                 | K::GmodLoadFile(_)
@@ -1389,7 +1401,7 @@ impl FactKey {
             FactKey::PropertyDecl(id) => Some(id.file_id),
             FactKey::PropertySignature(id) => Some(id.get_file_id()),
             FactKey::PropertyTypeDecl(_) => None,
-            FactKey::NetDefinitionUses(site) => Some(site.file_id),
+            FactKey::NetDefinitionUses(site) | FactKey::NetReadSite(site) => Some(site.file_id),
             _ => self.owning_file(),
         }
     }
@@ -1648,6 +1660,10 @@ impl FactKey {
             | K::NetworkScan
             | K::NetSends(_)
             | K::NetReceives(_)
+            | K::NetReadSite(_)
+            | K::NetDynamicClientSend
+            | K::NetPrimitiveRead(_)
+            | K::NetOperationName(_)
             | K::NetDefinitionUses(_)
             | K::HelperRegistry
             | K::HelperScanFiles

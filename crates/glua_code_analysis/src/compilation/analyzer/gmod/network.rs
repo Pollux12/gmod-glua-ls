@@ -24,6 +24,7 @@ use std::sync::Arc;
 use super::*;
 use crate::db_index::{
     derivation::{self, Provenance, Reuse},
+    gmod_network::NetReadOwner,
     intern_smol_str,
 };
 use internment::ArcIntern;
@@ -698,9 +699,15 @@ fn net_call_fact(
     helper_registry: &HelperRegistry,
     syntax: &FileNetSyntax,
 ) -> Option<NetCallFact> {
-    let signature_id = super::super::call_target::call_target_of(db, file_id, call_expr)
-        .and_then(|target| target.signature_id());
-    let role = signature_id.and_then(|signature_id| net_call_role(db, call_expr, signature_id));
+    let call_target = super::super::call_target::call_target_of(db, file_id, call_expr);
+    let signature_id = call_target
+        .as_ref()
+        .and_then(crate::LuaCallTarget::signature_id);
+    let role = call_target.as_ref().and_then(|target| {
+        target
+            .unique_then_declared()
+            .find_map(|signature| Some((signature, net_call_role(db, call_expr, signature)?)))
+    });
     let target = resolve_call_to_function_block(
         file_id,
         call_expr,
@@ -712,14 +719,12 @@ fn net_call_fact(
     if role.is_none() && target.is_none() {
         return None;
     }
-    let bits_param_idx = match (&role, signature_id) {
-        (Some(NetCallRole::Payload(_)), Some(signature_id)) => {
-            bits_param_idx(db, call_expr, signature_id)
-        }
+    let bits_param_idx = match &role {
+        Some((signature, NetCallRole::Payload(_))) => bits_param_idx(db, call_expr, *signature),
         _ => None,
     };
     Some(NetCallFact {
-        role,
+        role: role.map(|(_, role)| role),
         target,
         bits_param_idx,
         candidate: is_net_helper_call(db, file_id, call_expr, syntax),
@@ -1423,6 +1428,7 @@ pub(crate) fn evaluate_net_flows(
     id: crate::db_index::derivation::DerivationId,
     syntax: &FileNetSyntax,
     compositions: &mut NetCompositions,
+    mut infer_write: impl FnMut(&DbIndex, LuaExpr) -> Option<LuaType>,
 ) {
     if !db.get_emmyrc().gmod.enabled {
         return;
@@ -1442,10 +1448,65 @@ pub(crate) fn evaluate_net_flows(
             memo: HelperMemo::default(),
             compositions,
         };
+        let mut snapshots = rustc_hash::FxHashMap::default();
         for call_expr in root.descendants::<LuaCallExpr>() {
-            let flows = collect_call_flows(&mut ctx, &call_expr);
+            let fact = match ctx.site.call(&call_expr) {
+                Some(crate::db_index::NetCallLookup::Full(fact)) => Some(fact),
+                _ => None,
+            };
+            let role = fact.as_ref().and_then(|fact| fact.role.as_ref());
+            let candidate = fact.as_ref().is_some_and(|fact| fact.candidate);
+            let mut flows = collect_call_flows(&mut ctx, &call_expr, role, candidate);
+            match role {
+                Some(NetCallRole::Payload(op))
+                    if op.is_write()
+                        && !db
+                            .get_gmod_network_index()
+                            .has_primitive_read(&op.wire_format) =>
+                {
+                    flows.write_value_type = call_expr
+                        .get_args_list()
+                        .and_then(|args| args.get_args().next())
+                        .and_then(|value| infer_write(db, value))
+                        .filter(|typ| !typ.is_unknown() && !typ.is_any() && !typ.is_never())
+                        .map(|typ| {
+                            let typ = crate::db_index::widen_literal_type_for_assignment(&typ);
+                            snapshot_payload_type(db, &typ, &mut snapshots)
+                        });
+                }
+                Some(NetCallRole::Receive {
+                    callback_idx: Some(idx),
+                    ..
+                }) => {
+                    if let Some(arg) = call_expr
+                        .get_args_list()
+                        .and_then(|args| args.get_args().nth(*idx))
+                    {
+                        file_flows
+                            .entry(arg.get_range())
+                            .or_insert_with(CallFlows::default)
+                            .read_owner = Some(NetReadOwner::Registration(InFiled::new(
+                            file_id,
+                            call_expr.get_range(),
+                        )));
+                    }
+                }
+                None if candidate => {
+                    if let Some(prefix) = call_expr.get_prefix_expr()
+                        && let Some(owner) = net_read_owner(db, file_id, &call_expr)
+                    {
+                        file_flows
+                            .entry(prefix.get_range())
+                            .or_insert_with(CallFlows::default)
+                            .read_owner = Some(owner);
+                    }
+                }
+                _ => {}
+            }
             if !flows.is_empty() {
-                file_flows.insert(call_expr.get_range(), flows);
+                let slot = file_flows.entry(call_expr.get_range()).or_default();
+                flows.read_owner = slot.read_owner.take();
+                *slot = flows;
             }
         }
     }
@@ -1453,22 +1514,109 @@ pub(crate) fn evaluate_net_flows(
         .set_file_call_flows(file_id, file_flows);
 }
 
+pub(crate) fn net_read_owner(
+    db: &DbIndex,
+    file_id: FileId,
+    call: &LuaCallExpr,
+) -> Option<NetReadOwner> {
+    let closure = call.syntax().ancestors().find_map(LuaClosureExpr::cast)?;
+    let parent = closure.syntax().parent()?;
+    if let Some(args) = glua_parser::LuaCallArgList::cast(parent.clone()) {
+        let registration = args.get_parent::<LuaCallExpr>()?;
+        return Some(NetReadOwner::Registration(InFiled::new(
+            file_id,
+            registration.get_range(),
+        )));
+    }
+    if let Some(decl) = closure_local_decl_id(file_id, &closure) {
+        return Some(NetReadOwner::Local(decl));
+    }
+    let var = LuaFuncStat::cast(parent)?.get_func_name()?;
+    let (name, global) = match &var {
+        LuaVarExpr::NameExpr(expr) => {
+            if db
+                .get_reference_index()
+                .get_var_reference_decl(&file_id, expr.get_range())
+                .and_then(|id| db.get_decl_index().get_decl(&id))
+                .is_some_and(|decl| decl.is_local())
+            {
+                return None;
+            }
+            (expr.get_name_text()?, true)
+        }
+        LuaVarExpr::IndexExpr(expr) => (
+            SmolStr::new(expr.get_name_token()?.get_name_text()),
+            matches!(expr.get_prefix_expr(), Some(LuaExpr::NameExpr(prefix)) if prefix.get_name_text().as_deref() == Some("_G")),
+        ),
+    };
+    Some(NetReadOwner::Named {
+        definition: InFiled::new(file_id, var.get_range()),
+        name,
+        global,
+    })
+}
+
+fn snapshot_payload_type(
+    db: &DbIndex,
+    typ: &LuaType,
+    memo: &mut rustc_hash::FxHashMap<LuaType, LuaType>,
+) -> LuaType {
+    match typ {
+        LuaType::Union(union) => LuaType::from_inferred_vec(
+            union
+                .types()
+                .map(|member| snapshot_payload_type(db, member, memo))
+                .collect(),
+        ),
+        LuaType::TableConst(_) => {
+            if let Some(snapshot) = memo.get(typ) {
+                return snapshot.clone();
+            }
+            // A cyclic table cannot be copied over the wire.
+            memo.insert(typ.clone(), LuaType::Table);
+            let Some(members) = crate::get_member_map(db, typ) else {
+                return LuaType::Table;
+            };
+            let mut members: Vec<_> = members.into_iter().collect();
+            members.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            let mut fields = std::collections::BTreeMap::new();
+            let mut index_access = Vec::new();
+            for (key, members) in members {
+                let field = LuaType::from_inferred_vec(
+                    members.into_iter().map(|member| member.typ).collect(),
+                );
+                if field.is_never() {
+                    continue;
+                }
+                let field = snapshot_payload_type(db, &field, memo);
+                match key {
+                    LuaMemberKey::ExprType(key) => index_access.push((*key, field)),
+                    key => {
+                        fields.insert(key, field);
+                    }
+                }
+            }
+            let snapshot =
+                LuaType::from(crate::LuaObjectType::new_with_fields(fields, index_access));
+            memo.insert(typ.clone(), snapshot.clone());
+            snapshot
+        }
+        _ => typ.clone(),
+    }
+}
+
 /// The flows `call_expr` starts, receives or materializes: the receive it
 /// registers, the send written at it, the send of a wrapper that holds it, and
 /// the sends of the helper it calls.
-fn collect_call_flows(ctx: &mut NetCollectCtx<'_>, call_expr: &LuaCallExpr) -> CallFlows {
+fn collect_call_flows(
+    ctx: &mut NetCollectCtx<'_>,
+    call_expr: &LuaCallExpr,
+    role: Option<&NetCallRole>,
+    candidate: bool,
+) -> CallFlows {
     let mut flows = CallFlows::default();
     let has_literal = call_has_literal_string_arg(call_expr);
-    let may_be_candidate =
-        is_net_helper_call(ctx.site.db, ctx.site.file_id, call_expr, ctx.site.syntax);
-    if !has_literal && !may_be_candidate {
-        return flows;
-    }
-    let candidate = may_be_candidate
-        && matches!(
-            ctx.site.call(call_expr),
-            Some(crate::db_index::NetCallLookup::Full(fact)) if fact.candidate
-        );
+    let is_start = matches!(role, Some(NetCallRole::Start { .. }));
     if candidate {
         let receive_flows = collect_net_receive_flows(ctx, call_expr);
         if !receive_flows.is_empty() {
@@ -1478,11 +1626,21 @@ fn collect_call_flows(ctx: &mut NetCollectCtx<'_>, call_expr: &LuaCallExpr) -> C
         }
     }
     let mut send_flows = Vec::new();
-    if has_literal && let Some((block, stat)) = call_stat_in_block(call_expr) {
-        send_flows.extend(collect_net_send_flows(ctx, &block, &stat, call_expr));
-        send_flows.extend(collect_wrapped_net_send_flows(
-            ctx, &block, &stat, call_expr,
+    if (has_literal || is_start)
+        && let Some((block, stat)) = call_stat_in_block(call_expr)
+    {
+        send_flows.extend(collect_net_send_flows(
+            ctx,
+            &block,
+            &stat,
+            call_expr,
+            &mut flows.dynamic_client_send,
         ));
+        if has_literal {
+            send_flows.extend(collect_wrapped_net_send_flows(
+                ctx, &block, &stat, call_expr,
+            ));
+        }
     }
     if candidate {
         send_flows.extend(collect_unannotated_net_wrapper_send_flows(ctx, call_expr));
@@ -1663,8 +1821,10 @@ fn collect_net_send_flows(
     block: &LuaBlock,
     stat: &LuaStat,
     call_expr: &LuaCallExpr,
+    dynamic_client_send: &mut bool,
 ) -> Vec<NetSendFlow> {
-    let message_names = match ctx.site.role(call_expr) {
+    let role = ctx.site.role(call_expr);
+    let message_names = match role {
         Some(NetCallRole::Start { message_idx }) => {
             extract_static_string_arg_values(call_expr, message_idx)
         }
@@ -1673,10 +1833,21 @@ fn collect_net_send_flows(
             .into_iter()
             .collect(),
     };
-    if message_names.is_empty() {
+    let dynamic = message_names.is_empty()
+        && matches!(role, Some(NetCallRole::Start { message_idx })
+        if call_expr.get_args_list().and_then(|args| args.get_args().nth(message_idx))
+            .is_some_and(|arg| static_string_values(&arg).is_none()));
+    if message_names.is_empty() && !dynamic {
         return Vec::new();
     }
 
+    let dynamic_client = dynamic
+        && ctx
+            .site
+            .db
+            .get_gmod_infer_index()
+            .get_realm_at_offset(&ctx.site.file_id, call_expr.get_position())
+            != GmodRealm::Client;
     let mut writes = Vec::new();
     // A start or send helper's own writes, around the start or send it makes,
     // are not composed: one that can write leaves the payload unknown.
@@ -1687,7 +1858,7 @@ fn collect_net_send_flows(
         let TransactionScan { end, replaced } =
             transaction_end(&next_stat, |call| helper_transaction_end(ctx, call));
         match end {
-            Some(TransactionEnd::Start) => break,
+            Some(TransactionEnd::Start) => return Vec::new(),
             Some(TransactionEnd::Send { call, answer }) => {
                 // A send helper's own writes are not composed: one that can
                 // write leaves the payload unknown.
@@ -1726,8 +1897,13 @@ fn collect_net_send_flows(
     }
 
     let Some((send_range, send_kind, send_target, send_display_name)) = send else {
+        *dynamic_client_send = dynamic_client;
         return Vec::new();
     };
+    if dynamic {
+        *dynamic_client_send = dynamic_client && send_kind.receiver_realm != GmodRealm::Server;
+        return Vec::new();
+    }
     send_flow_per_name(
         message_names,
         NetSendFlow {

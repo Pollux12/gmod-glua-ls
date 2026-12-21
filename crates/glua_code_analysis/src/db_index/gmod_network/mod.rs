@@ -8,13 +8,17 @@ use std::sync::Arc;
 use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
-use super::{LuaDeclId, LuaIndex};
+use super::{LuaDeclId, LuaIndex, LuaType};
 use crate::{
-    FileId, FileRemap, GmodRealm, Remap,
+    FileId, FileRemap, GmodRealm, InFiled, Remap,
     db_index::derivation::{self, FactKey, Fingerprint},
 };
 
 mod pair;
+
+pub(crate) fn is_primitive_payload(typ: &LuaType) -> bool {
+    typ.is_string() || typ.is_number() || typ.is_boolean()
+}
 
 pub use pair::{
     flows_can_match, is_opposite_strict_realm_pair, is_strict_realm, pair_senders_for_receive,
@@ -67,6 +71,7 @@ pub struct NetOpDescriptor {
 pub struct CanonicalNetOp {
     pub name: String,
     pub has_bits_param: bool,
+    pub(crate) primitive_return: bool,
 }
 
 impl NetOpDescriptor {
@@ -337,10 +342,23 @@ impl Hash for NetReceiveFlow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum NetReadOwner {
+    Registration(InFiled<TextRange>),
+    Local(LuaDeclId),
+    Named {
+        definition: InFiled<TextRange>,
+        name: SmolStr,
+        global: bool,
+    },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FileNetworkData {
     pub send_flows: Vec<NetSendFlow>,
     pub receive_flows: Vec<NetReceiveFlow>,
+    payload_type_files: Vec<FileId>,
+    has_dynamic_client_send: bool,
 }
 
 /// The flows one call starts, receives or materializes.
@@ -348,11 +366,18 @@ pub struct FileNetworkData {
 pub struct CallFlows {
     pub send_flows: Vec<NetSendFlow>,
     pub receive_flows: Vec<NetReceiveFlow>,
+    pub(crate) write_value_type: Option<LuaType>,
+    pub(crate) read_owner: Option<NetReadOwner>,
+    pub(crate) dynamic_client_send: bool,
 }
 
 impl CallFlows {
     pub fn is_empty(&self) -> bool {
-        self.send_flows.is_empty() && self.receive_flows.is_empty()
+        self.send_flows.is_empty()
+            && self.receive_flows.is_empty()
+            && self.write_value_type.is_none()
+            && self.read_owner.is_none()
+            && !self.dynamic_client_send
     }
 }
 
@@ -376,7 +401,7 @@ fn assemble_file_data(calls: &FxHashMap<TextRange, CallFlows>) -> FileNetworkDat
     calls.sort_unstable_by_key(|(call, _)| (call.start(), call.end()));
     let mut send_flows = Vec::new();
     let mut receive_flows = Vec::new();
-    for (call, flows) in calls {
+    for (call, flows) in &calls {
         let origin = (call.end(), call.start());
         for (idx, flow) in flows.send_flows.iter().enumerate() {
             send_flows.push((
@@ -390,7 +415,16 @@ fn assemble_file_data(calls: &FxHashMap<TextRange, CallFlows>) -> FileNetworkDat
     }
     send_flows.sort_by_key(|(key, _)| *key);
     receive_flows.sort_by_key(|(key, _)| *key);
+    let mut payload_type_files: Vec<_> = calls
+        .iter()
+        .filter_map(|(_, flows)| flows.write_value_type.as_ref())
+        .flat_map(super::r#type::type_referenced_files)
+        .collect();
+    payload_type_files.sort_unstable();
+    payload_type_files.dedup();
     FileNetworkData {
+        payload_type_files,
+        has_dynamic_client_send: calls.iter().any(|(_, flows)| flows.dynamic_client_send),
         send_flows: send_flows
             .into_iter()
             .map(|(_, flow)| flow.clone())
@@ -420,6 +454,8 @@ pub struct GmodNetworkIndex {
     file_data: CowShards<FileId, FileNetworkData>,
     send_flows_by_message: CowShards<String, Vec<(FileId, usize)>>,
     receive_flows_by_message: CowShards<String, Vec<(FileId, usize)>>,
+    receive_flows_by_read: CowShards<InFiled<TextRange>, Vec<(FileId, usize, usize)>>,
+    dynamic_client_send_files: u32,
     /// Each message's sum of its send flows' fingerprints, without edits
     /// mapped back: what [`messages_fingerprint`] adds up.
     send_fingerprints: CowShards<String, Fingerprint>,
@@ -439,6 +475,7 @@ pub struct GmodNetworkIndex {
     helper_names: Arc<FxHashSet<SmolStr>>,
     /// The names the net operations are declared under.
     op_names: Arc<FxHashSet<SmolStr>>,
+    canonical_op_names: Arc<FxHashSet<SmolStr>>,
     /// Incremental multiset fingerprint of every live file's network data.
     flows_fingerprint: Fingerprint,
     /// Fingerprint of `canonical_ops`, taken when the table is replaced.
@@ -492,6 +529,21 @@ fn shift_message_sum(
     }
 }
 
+fn note_operation_name_changes(
+    old: &FxHashSet<SmolStr>,
+    new: &FxHashSet<SmolStr>,
+    other: &FxHashSet<SmolStr>,
+) {
+    if derivation::recording() {
+        for name in old
+            .symmetric_difference(new)
+            .filter(|name| !other.contains(*name))
+        {
+            derivation::note_write(|| FactKey::NetOperationName(name.as_str().into()));
+        }
+    }
+}
+
 fn note_definition_uses_write(file_id: FileId, start_range: TextRange) {
     derivation::note_write(|| {
         FactKey::NetDefinitionUses(crate::InFiled::new(file_id, start_range))
@@ -524,6 +576,7 @@ fn named_files(file_id: FileId, data: &FileNetworkData) -> FxHashSet<FileId> {
                 .map(|origin| origin.file_id),
         )
         .collect::<FxHashSet<_>>();
+    files.extend(data.payload_type_files.iter().copied());
     files.remove(&file_id);
     files
 }
@@ -575,6 +628,14 @@ impl RemapOutcome {
 fn remap_call_flows(data: &CallFlows, remap: &FileRemap) -> Remap<CallFlows> {
     let mut data = data.clone();
     let mut outcome = RemapOutcome::default();
+    if let Some(typ) = &data.write_value_type {
+        let result = super::remap_identities_in_type(typ, remap);
+        outcome.lost |= result.lost;
+        if let Some(typ) = result.typ {
+            data.write_value_type = Some(typ);
+            outcome.moved = true;
+        }
+    }
     for flow in &mut data.send_flows {
         for entry in &mut flow.writes {
             outcome.entry(remap, entry);
@@ -610,6 +671,8 @@ impl GmodNetworkIndex {
             file_data: Default::default(),
             send_flows_by_message: Default::default(),
             receive_flows_by_message: Default::default(),
+            receive_flows_by_read: Default::default(),
+            dynamic_client_send_files: 0,
             send_fingerprints: Default::default(),
             receive_fingerprints: Default::default(),
             materialized_definition_counts: Default::default(),
@@ -617,6 +680,7 @@ impl GmodNetworkIndex {
             canonical_ops: Default::default(),
             helper_names: Default::default(),
             op_names: Default::default(),
+            canonical_op_names: Default::default(),
             flows_fingerprint: 0,
             canonical_ops_fingerprint: 0,
         }
@@ -634,7 +698,11 @@ impl GmodNetworkIndex {
                         let mut sorted = calls.iter().collect::<Vec<_>>();
                         sorted.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
                         derivation::in_file(Some(*file_id), || {
-                            derivation::fingerprint_of(&(file_id, sorted))
+                            derivation::fingerprint_iter(
+                                sorted
+                                    .into_iter()
+                                    .map(|(range, flows)| (InFiled::new(*file_id, *range), flows)),
+                            )
                         })
                     })
             }
@@ -642,6 +710,11 @@ impl GmodNetworkIndex {
                 let mut names = self.op_names.iter().collect::<Vec<_>>();
                 names.sort_unstable();
                 derivation::fingerprint_of(&names)
+            }
+            FactKey::NetOperationName(name) => {
+                (self.op_names.contains(name.as_str())
+                    || self.canonical_op_names.contains(name.as_str()))
+                    as Fingerprint
             }
             FactKey::NetHelperName(name) => {
                 if self.helper_names.contains(name.as_str()) {
@@ -682,6 +755,27 @@ impl GmodNetworkIndex {
                     .copied()
                     .unwrap_or_default(),
             ),
+            FactKey::NetReadSite(site) => self
+                .receive_flows_by_read
+                .get(site)
+                .into_iter()
+                .flatten()
+                .fold(derivation::ABSENT, |sum, &(file_id, flow, place)| {
+                    let receive = &self
+                        .file_data
+                        .get(&file_id)
+                        .expect("indexed receiver")
+                        .receive_flows[flow];
+                    sum.wrapping_add(derivation::fingerprint_of(&(
+                        InFiled::new(file_id, receive.receive_range),
+                        &receive.message_name,
+                        place,
+                    )))
+                }),
+            FactKey::NetDynamicClientSend => self.has_dynamic_client_send() as Fingerprint,
+            FactKey::NetPrimitiveRead(wire) => {
+                self.has_primitive_read(wire.as_str()) as Fingerprint
+            }
             FactKey::NetDefinitionUses(site) => {
                 if self
                     .materialized_definition_counts
@@ -703,6 +797,7 @@ impl GmodNetworkIndex {
     pub(crate) fn set_op_names(&mut self, names: FxHashSet<SmolStr>) {
         if *self.op_names != names {
             derivation::note_write(|| FactKey::NetOperationNames);
+            note_operation_name_changes(&self.op_names, &names, &self.canonical_op_names);
             self.op_names = Arc::new(names);
         }
     }
@@ -711,6 +806,11 @@ impl GmodNetworkIndex {
     pub(crate) fn op_names(&self) -> Arc<FxHashSet<SmolStr>> {
         derivation::note_read(|| FactKey::NetOperationNames);
         Arc::clone(&self.op_names)
+    }
+
+    pub(crate) fn is_operation_name(&self, name: &str) -> bool {
+        derivation::note_read(|| FactKey::NetOperationName(name.into()));
+        self.op_names.contains(name) || self.canonical_op_names.contains(name)
     }
 
     /// Replaces the net-helper names, writing each name that joined or left.
@@ -736,9 +836,30 @@ impl GmodNetworkIndex {
         canonical_ops: FxHashMap<(SmolStr, NetOpDirection), CanonicalNetOp>,
     ) {
         derivation::note_write(|| FactKey::NetworkScan);
+        if derivation::recording() {
+            for (key, op) in self.canonical_ops.iter().chain(canonical_ops.iter()) {
+                if op.primitive_return
+                    && self
+                        .canonical_ops
+                        .get(key)
+                        .is_some_and(|op| op.primitive_return)
+                        != canonical_ops.get(key).is_some_and(|op| op.primitive_return)
+                {
+                    derivation::note_write(|| FactKey::NetPrimitiveRead(key.0.as_str().into()));
+                }
+            }
+        }
         self.canonical_ops_fingerprint = canonical_ops.iter().fold(0, |sum: Fingerprint, entry| {
             sum.wrapping_add(derivation::fingerprint_of(&entry))
         });
+        let names = canonical_ops
+            .values()
+            .map(|op| SmolStr::new(op.name.rsplit('.').next().unwrap_or(&op.name)))
+            .collect::<FxHashSet<_>>();
+        if *self.canonical_op_names != names {
+            note_operation_name_changes(&self.canonical_op_names, &names, &self.op_names);
+            self.canonical_op_names = Arc::new(names);
+        }
         self.canonical_ops = canonical_ops.into();
     }
 
@@ -849,6 +970,92 @@ impl GmodNetworkIndex {
         let data = assemble_file_data(calls);
         self.index_file_data(file_id, &data);
         self.file_data.insert(file_id, data);
+    }
+
+    pub(crate) fn client_payload_senders(
+        &self,
+        realms: &super::GmodInferIndex,
+        receive_file: FileId,
+        receive: &NetReceiveFlow,
+    ) -> Option<Vec<&NetSendFlow>> {
+        if receive.reads_opaque
+            || realms.get_realm_at_offset(&receive_file, receive.receive_range.start())
+                != GmodRealm::Client
+        {
+            return None;
+        }
+        let mut senders = Vec::new();
+        for (file_id, sender) in self.get_send_flows_for_message(&receive.message_name) {
+            if sender.send_kind.receiver_realm == GmodRealm::Server {
+                continue;
+            }
+            let realm = realms.get_realm_at_offset(&file_id, sender.start_range.start());
+            if realm == GmodRealm::Client && !sender.is_wrapped {
+                continue;
+            }
+            if !sender.payload_known()
+                || !pair::sender_matches_receive(sender, realm, receive, GmodRealm::Client)
+            {
+                return None;
+            }
+            senders.push(sender);
+        }
+        (!senders.is_empty()).then_some(senders)
+    }
+
+    pub(crate) fn has_primitive_read(&self, wire: &str) -> bool {
+        derivation::note_read(|| FactKey::NetPrimitiveRead(wire.into()));
+        self.canonical_ops
+            .get(&(SmolStr::new(wire), NetOpDirection::Read))
+            .is_some_and(|op| op.primitive_return)
+    }
+
+    pub(crate) fn has_dynamic_client_send(&self) -> bool {
+        derivation::note_read(|| FactKey::NetDynamicClientSend);
+        self.dynamic_client_send_files != 0
+    }
+
+    pub(crate) fn write_value_type(&self, write: &NetOpEntry) -> Option<&LuaType> {
+        derivation::note_read(|| FactKey::NetFlows(write.file_id));
+        self.call_flows
+            .get(&write.file_id)?
+            .get(&write.range)?
+            .write_value_type
+            .as_ref()
+    }
+
+    pub(crate) fn read_owner(&self, site: &InFiled<TextRange>) -> Option<&NetReadOwner> {
+        derivation::note_read(|| FactKey::NetFlows(site.file_id));
+        self.call_flows
+            .get(&site.file_id)?
+            .get(&site.value)?
+            .read_owner
+            .as_ref()
+    }
+
+    pub(crate) fn receive_flows_reading(
+        &self,
+        site: &InFiled<TextRange>,
+    ) -> Vec<(FileId, &NetReceiveFlow, usize)> {
+        derivation::note_read(|| FactKey::NetReadSite(site.clone()));
+        let Some(indexed) = self.receive_flows_by_read.get(site) else {
+            return Vec::new();
+        };
+        let mut indexed = indexed.clone();
+        indexed.sort_unstable();
+        indexed
+            .into_iter()
+            .map(|(file_id, flow, place)| {
+                (
+                    file_id,
+                    &self
+                        .get_file_data(file_id)
+                        .expect("indexed receiver")
+                        .receive_flows[flow],
+                    place,
+                )
+            })
+            .collect()
     }
 
     pub fn get_file_data(&self, file_id: FileId) -> Option<&FileNetworkData> {
@@ -1019,6 +1226,17 @@ impl GmodNetworkIndex {
             for name in self.receive_flows_by_message.keys() {
                 note_receives_write(name);
             }
+            for site in self.receive_flows_by_read.keys() {
+                derivation::note_write(|| FactKey::NetReadSite(site.clone()));
+            }
+            if self.dynamic_client_send_files != 0 {
+                derivation::note_write(|| FactKey::NetDynamicClientSend);
+            }
+            for (key, op) in self.canonical_ops.iter() {
+                if op.primitive_return {
+                    derivation::note_write(|| FactKey::NetPrimitiveRead(key.0.as_str().into()));
+                }
+            }
             for (file_id, start_range) in self.materialized_definition_counts.keys() {
                 note_definition_uses_write(*file_id, *start_range);
             }
@@ -1030,6 +1248,8 @@ impl GmodNetworkIndex {
         self.file_data.clear();
         self.send_flows_by_message.clear();
         self.receive_flows_by_message.clear();
+        self.receive_flows_by_read.clear();
+        self.dynamic_client_send_files = 0;
         self.send_fingerprints.clear();
         self.receive_fingerprints.clear();
         self.materialized_definition_counts.clear();
@@ -1041,10 +1261,13 @@ impl GmodNetworkIndex {
             }
         }
         self.helper_names = Arc::default();
-        if !self.op_names.is_empty() {
-            derivation::note_write(|| FactKey::NetOperationNames);
-        }
-        self.op_names = Arc::default();
+        self.set_op_names(FxHashSet::default());
+        note_operation_name_changes(
+            &self.canonical_op_names,
+            &FxHashSet::default(),
+            &self.op_names,
+        );
+        self.canonical_op_names = Arc::default();
     }
 
     fn index_file_data(&mut self, file_id: FileId, data: &FileNetworkData) {
@@ -1079,7 +1302,19 @@ impl GmodNetworkIndex {
             }
         }
 
+        if data.has_dynamic_client_send {
+            derivation::note_write(|| FactKey::NetDynamicClientSend);
+            self.dynamic_client_send_files += 1;
+        }
         for (flow_idx, receive_flow) in data.receive_flows.iter().enumerate() {
+            for (place, read) in receive_flow.reads.iter().enumerate() {
+                let site = InFiled::new(read.file_id, read.range);
+                derivation::note_write(|| FactKey::NetReadSite(site.clone()));
+                self.receive_flows_by_read
+                    .entry(site)
+                    .or_default()
+                    .push((file_id, flow_idx, place));
+            }
             note_receives_write(&receive_flow.message_name);
             let term = flow_fingerprint(file_id, receive_flow);
             shift_message_sum(
@@ -1136,7 +1371,21 @@ impl GmodNetworkIndex {
             }
         }
 
+        if data.has_dynamic_client_send {
+            derivation::note_write(|| FactKey::NetDynamicClientSend);
+            self.dynamic_client_send_files -= 1;
+        }
         for receive_flow in &data.receive_flows {
+            for read in &receive_flow.reads {
+                let site = InFiled::new(read.file_id, read.range);
+                derivation::note_write(|| FactKey::NetReadSite(site.clone()));
+                if let Some(indexed) = self.receive_flows_by_read.get_mut(&site) {
+                    indexed.retain(|(owner, _, _)| *owner != file_id);
+                    if indexed.is_empty() {
+                        self.receive_flows_by_read.remove(&site);
+                    }
+                }
+            }
             note_receives_write(&receive_flow.message_name);
             let term = flow_fingerprint(file_id, receive_flow);
             shift_message_sum(
@@ -1284,6 +1533,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("Shared", 1)],
                 receive_flows: vec![receive_flow("Shared", 5)],
+                ..FileNetworkData::default()
             },
         );
         let frozen = base.task_fork();
@@ -1295,6 +1545,7 @@ mod tests {
                     FileNetworkData {
                         send_flows: vec![send_flow("Shared", file * 10)],
                         receive_flows: vec![receive_flow("Other", file * 10 + 5)],
+                        ..FileNetworkData::default()
                     },
                 );
                 fork
@@ -1329,6 +1580,7 @@ mod tests {
                 FileNetworkData {
                     send_flows: vec![send_flow("Shared", file), send_flow("Own", file * 20)],
                     receive_flows: vec![receive_flow("Shared", file * 10 + 5)],
+                    ..FileNetworkData::default()
                 },
             );
         }
@@ -1342,6 +1594,7 @@ mod tests {
                     FileNetworkData {
                         send_flows: vec![send_flow("Shared", file * 10)],
                         receive_flows: vec![receive_flow("Other", file * 10 + 5)],
+                        ..FileNetworkData::default()
                     },
                 );
                 fork
@@ -1393,6 +1646,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("OldMessage", 1)],
                 receive_flows: Vec::new(),
+                ..FileNetworkData::default()
             },
         );
 
@@ -1403,6 +1657,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("NewMessage", 20)],
                 receive_flows: Vec::new(),
+                ..FileNetworkData::default()
             },
         );
 
@@ -1419,6 +1674,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("CleanupSend", 1)],
                 receive_flows: vec![receive_flow("CleanupReceive", 2)],
+                ..FileNetworkData::default()
             },
         );
 
@@ -1455,6 +1711,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("WrappedMessage", 10)],
                 receive_flows: Vec::new(),
+                ..FileNetworkData::default()
             },
         );
         index.add_file_data(
@@ -1462,6 +1719,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![materialized],
                 receive_flows: Vec::new(),
+                ..FileNetworkData::default()
             },
         );
 
@@ -1483,6 +1741,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("SharedMessage", 1)],
                 receive_flows: Vec::new(),
+                ..FileNetworkData::default()
             },
         );
         index.add_file_data(
@@ -1490,6 +1749,7 @@ mod tests {
             FileNetworkData {
                 send_flows: vec![send_flow("SharedMessage", 3)],
                 receive_flows: Vec::new(),
+                ..FileNetworkData::default()
             },
         );
 
@@ -1503,6 +1763,8 @@ crate::db_index::cow_shards::task_fork_fields!(GmodNetworkIndex {
     file_data,
     send_flows_by_message => crate::db_index::cow_shards::merge_list,
     receive_flows_by_message => crate::db_index::cow_shards::merge_list,
+    receive_flows_by_read => crate::db_index::cow_shards::merge_list,
+    dynamic_client_send_files => crate::db_index::cow_shards::merge_sum,
     send_fingerprints => crate::db_index::cow_shards::merge_sum,
     receive_fingerprints => crate::db_index::cow_shards::merge_sum,
     materialized_definition_counts => crate::db_index::cow_shards::merge_sum,
@@ -1510,6 +1772,7 @@ crate::db_index::cow_shards::task_fork_fields!(GmodNetworkIndex {
     canonical_ops,
     helper_names,
     op_names,
+    canonical_op_names,
     flows_fingerprint => crate::db_index::cow_shards::merge_sum,
     canonical_ops_fingerprint,
 } by_field);

@@ -13,7 +13,7 @@ mod global;
 mod gmod_class;
 mod gmod_infer;
 mod gmod_load;
-mod gmod_network;
+pub(crate) mod gmod_network;
 mod intern;
 mod member;
 mod metatable;
@@ -805,6 +805,10 @@ impl DbIndex {
             | K::NetworkScan
             | K::NetSends(_)
             | K::NetReceives(_)
+            | K::NetReadSite(_)
+            | K::NetDynamicClientSend
+            | K::NetPrimitiveRead(_)
+            | K::NetOperationName(_)
             | K::NetDefinitionUses(_)
             | K::NetHelperName(_)
             | K::NetOperationNames => self.gmod_network_index.fact_fingerprint(key),

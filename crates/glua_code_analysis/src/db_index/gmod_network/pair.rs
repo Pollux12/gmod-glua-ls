@@ -121,27 +121,21 @@ pub fn pair_senders_for_receive<'a>(
     candidates
         .into_iter()
         .filter(|(send_file_id, send_flow)| {
-            if send_flow.is_wrapped {
-                return false;
-            }
             let sender_realm =
                 infer_index.get_realm_at_offset(send_file_id, send_flow.start_range.start());
-            if !is_strict_realm(sender_realm) {
-                return false;
-            }
-            if send_flow.send_kind.receiver_realm != receive_realm {
-                return false;
-            }
-            if !is_opposite_strict_realm_pair(sender_realm, receive_realm) {
-                return false;
-            }
-            // Pattern check is best-effort: when the receiver is opaque we
-            // can't inspect its reads, so we accept all realm-matched
-            // candidates rather than dropping all of them.
-            if receive_flow.reads_opaque || send_flow.writes_opaque {
-                return true;
-            }
-            flows_can_match(send_flow, receive_flow)
+            sender_matches_receive(send_flow, sender_realm, receive_flow, receive_realm)
         })
         .collect()
+}
+
+pub(super) fn sender_matches_receive(
+    sender: &NetSendFlow,
+    sender_realm: GmodRealm,
+    receive: &NetReceiveFlow,
+    receive_realm: GmodRealm,
+) -> bool {
+    !sender.is_wrapped
+        && sender.send_kind.receiver_realm == receive_realm
+        && is_opposite_strict_realm_pair(sender_realm, receive_realm)
+        && (receive.reads_opaque || sender.writes_opaque || flows_can_match(sender, receive))
 }
