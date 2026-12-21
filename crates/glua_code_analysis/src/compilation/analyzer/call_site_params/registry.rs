@@ -1,7 +1,7 @@
 use super::{
     Contribution, anchored_arg_contribution, argument_type_is_usable, call_arg_to_param_index,
-    callback_array_input, callback_realm, formal_actual_expr, is_filled_param, is_installer_param,
-    is_param_mutated, unparenthesized_expr,
+    call_is_unreachable, callback_array_input, callback_realm, formal_actual_expr, is_filled_param,
+    is_installer_param, is_param_mutated, unparenthesized_expr,
 };
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclExtra, LuaInferCache, LuaInferenceProvenanceKind,
@@ -51,7 +51,13 @@ pub(super) fn collect_dispatch(
         exact_protected_call(db, file, id)?;
     }
     let (id, idx, key_slot) = param_stored_in(db, cache, field)?;
-    if !same_realm(db, file, call.get_position(), id) {
+    if !same_realm(db, file, call.get_position(), id)
+        || call_is_unreachable(
+            db.get_flow_index().get_flow_tree(&file),
+            call,
+            prefix.get_syntax_id(),
+        )
+    {
         return None;
     }
     // Infer from literals and independent declared inputs, not from the

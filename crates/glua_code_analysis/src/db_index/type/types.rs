@@ -1991,14 +1991,22 @@ impl TypeVisitTrait for LuaArrayType {
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum LuaArrayLen {
     None,
-    /// A callback contract describes provided elements, not the sequence length.
-    MaybeEmpty,
+    /// A callback's proven minimum length; elements beyond it can be absent.
+    CallbackMin(i64),
     Max(i64),
 }
 
 impl LuaArrayType {
     pub fn new(base: LuaType, len: LuaArrayLen) -> Self {
         Self { base, len }
+    }
+
+    pub(crate) fn with_min_len(&self, min: i64) -> Self {
+        let len = match self.len {
+            LuaArrayLen::CallbackMin(previous) => LuaArrayLen::CallbackMin(previous.max(min)),
+            _ => LuaArrayLen::Max(min),
+        };
+        Self::new(self.base.clone(), len)
     }
 
     pub fn from_base_type(base: LuaType) -> Self {

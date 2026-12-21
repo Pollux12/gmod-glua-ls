@@ -2566,6 +2566,193 @@ mod test {
     }
 
     #[test]
+    fn caller_evidence_ignores_unreachable_ordinary_calls_and_named_registrations() {
+        let mut ws = VirtualWorkspace::new();
+        let caller = "lua/autorun/sh_reachability_callers.lua";
+        let source = r#"
+            Accept(1)
+            RegisterText(Handle)
+            if false then
+                Accept("inactive")
+                RegisterFlag(Handle)
+            end
+            local function Unreachable()
+                do return end
+                Accept("after return")
+                RegisterFlag(Handle)
+            end
+        "#;
+        let target_path = "lua/autorun/sh_reachability_targets.lua";
+        ws.def_files(vec![
+            (
+                target_path,
+                r#"
+                    function Accept(value) local accepted = value end
+                    function Handle(value) local handled = value end
+                    ---@param callback fun(payload: string)
+                    function RegisterText(callback) end
+                    ---@param callback fun(payload: boolean)
+                    function RegisterFlag(callback) end
+                "#,
+            ),
+            (caller, source),
+        ]);
+        let targets = fixture_file(&ws, target_path);
+        assert_eq!(ws.local_ty(targets, "accepted"), LuaType::Integer);
+        assert_eq!(ws.local_ty(targets, "handled"), LuaType::String);
+        ws.def_file(caller, &source.replace("if false", "if true"));
+        assert_eq!(
+            ws.local_ty(targets, "accepted"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        assert_eq!(
+            ws.local_ty(targets, "handled"),
+            LuaType::from_inferred_vec(vec![LuaType::String, LuaType::Boolean])
+        );
+        ws.def_file(caller, source);
+        assert_eq!(ws.local_ty(targets, "accepted"), LuaType::Integer);
+        assert_eq!(ws.local_ty(targets, "handled"), LuaType::String);
+    }
+
+    #[test]
+    fn caller_evidence_ignores_unreachable_registry_dispatches() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let dispatch = "lua/autorun/sh_registry_dispatch.lua";
+        let source = r#"
+            ---@param name string
+            function Dispatch(name)
+                Handlers[name](42)
+                if false then pcall(Handlers[name], "inactive") end
+                do return end
+                Handlers[name]("after return")
+            end
+        "#;
+        let register_path = "lua/autorun/sh_registry_register.lua";
+        ws.def_files(vec![
+            (
+                register_path,
+                r#"
+                    Handlers = {}
+                    ---@param name string
+                    function Register(name, callback) Handlers[name] = callback end
+                    Register("one", function(value) local payload = value end)
+                "#,
+            ),
+            (dispatch, source),
+        ]);
+        let register = fixture_file(&ws, register_path);
+        assert_eq!(ws.local_ty(register, "payload"), LuaType::Integer);
+        ws.def_file(dispatch, &source.replace("if false", "if true"));
+        assert_eq!(
+            ws.local_ty(register, "payload"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        ws.def_file(dispatch, source);
+        assert_eq!(ws.local_ty(register, "payload"), LuaType::Integer);
+    }
+
+    #[test]
+    fn caller_evidence_rejects_rebound_local_callback_parameters() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                local function Redirect(cb)
+                    cb = function() end
+                    cb(1)
+                end
+                Redirect(function(value) local redirected = value end)
+
+                local function Deliver(cb)
+                    do
+                        local cb
+                        cb = function() end
+                        cb("not the parameter")
+                    end
+                    cb(1)
+                end
+                Deliver(function(value) local delivered = value end)
+            "#,
+        );
+        assert!(ws.local_ty(id, "redirected").is_unknown());
+        assert_eq!(ws.local_ty(id, "delivered"), LuaType::Integer);
+    }
+
+    #[test]
+    fn caller_evidence_preserves_callback_array_optionality_through_length_guards() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                ---@param callback fun(args: string[])
+                function Register(callback) end
+                function Handler(args)
+                    ---@type 2
+                    local second = 2
+                    if #args >= 1 then
+                        local checked_first = args[1]
+                        local unchecked_second = args[2]
+                        local unchecked_expression = args[second]
+                    end
+                    if #args == 2 then
+                        local checked_second = args[2]
+                        local unchecked_third = args[3]
+                    end
+                    for i = 1, #args do
+                        if i == 1 then
+                            local checked_loop_index = args[i]
+                        end
+                    end
+                end
+                Register(Handler)
+
+                ---@param ordinary string[]
+                function NonCallback(ordinary)
+                    if #ordinary >= 1 then
+                        local ordinary_second = ordinary[2]
+                    end
+                end
+            "#,
+        );
+        for variable in [
+            "checked_first",
+            "checked_second",
+            "ordinary_second",
+            "checked_loop_index",
+        ] {
+            assert_eq!(ws.local_ty(id, variable), LuaType::String, "{variable}");
+        }
+        for variable in [
+            "unchecked_second",
+            "unchecked_third",
+            "unchecked_expression",
+        ] {
+            assert_eq!(
+                ws.humanize_type(ws.local_ty(id, variable)),
+                "string?",
+                "{variable}"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_evidence_preserves_optionality_in_direct_callback_array_unions() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                ---@param callback fun(args: string[]|integer[])
+                function Register(callback) end
+                function Handler(args)
+                    local union_item = args[1]
+                end
+                Register(Handler)
+            "#,
+        );
+        assert_eq!(
+            ws.local_ty(id, "union_item"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String, LuaType::Nil])
+        );
+    }
+
+    #[test]
     fn a_named_callback_vararg_contract_does_not_publish_unbounded_any() {
         let mut ws = VirtualWorkspace::new();
         let files = ws.def_files(vec![

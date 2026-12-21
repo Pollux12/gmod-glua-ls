@@ -44,7 +44,7 @@ fn bind_block(binder: &mut FlowBinder, block: LuaBlock, current: FlowId) -> Flow
 
         if let Some(flow_node) = binder.get_flow(return_flow_id) {
             match &flow_node.kind {
-                FlowNodeKind::Return | FlowNodeKind::Break => {
+                FlowNodeKind::Return | FlowNodeKind::Break | FlowNodeKind::Unreachable => {
                     return_flow_id = binder.unreachable;
                     can_change_flow = false;
                 }

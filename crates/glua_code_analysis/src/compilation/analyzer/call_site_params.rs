@@ -762,6 +762,7 @@ fn collect_ordinary_params(
         _ => return,
     }
     let installer = function_summary::installer_summary(db, id);
+    let mut unreachable = None;
     for (idx, name) in signature.params.iter().enumerate() {
         // The installer owns the precise value of a write projected from
         // this actual. Ordinary body evidence would widen the same write
@@ -786,6 +787,15 @@ fn collect_ordinary_params(
             || is_param_mutated(db, id, idx)
         {
             continue;
+        }
+        if *unreachable.get_or_insert_with(|| {
+            call_is_unreachable(
+                db.get_flow_index().get_flow_tree(&file),
+                call,
+                prefix.get_syntax_id(),
+            )
+        }) {
+            return;
         }
         let arg_idx =
             idx + usize::from(signature.is_colon_define) - usize::from(call.is_colon_call());
@@ -2386,7 +2396,12 @@ fn collect_documented_named_callback_params(
             )
             .is_none()
                 && call.get_prefix_expr().is_some_and(|prefix| {
-                    matches!(infer_expr(db, cache, prefix), Ok(LuaType::Signature(id)) if id == callee_id)
+                    !call_is_unreachable(
+                        db.get_flow_index().get_flow_tree(&file),
+                        call,
+                        prefix.get_syntax_id(),
+                    )
+                        && matches!(infer_expr(db, cache, prefix), Ok(LuaType::Signature(id)) if id == callee_id)
                 })
         }) {
             return;
@@ -2444,11 +2459,26 @@ fn collect_documented_named_callback_params(
 }
 
 fn callback_array_input(typ: LuaType) -> LuaType {
+    fn array_arm(typ: LuaType) -> LuaType {
+        match typ {
+            LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None) => {
+                LuaType::Array(
+                    LuaArrayType::new(array.get_base().clone(), LuaArrayLen::CallbackMin(0)).into(),
+                )
+            }
+            _ => typ,
+        }
+    }
+
     match typ {
-        LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None) => LuaType::Array(
-            LuaArrayType::new(array.get_base().clone(), LuaArrayLen::MaybeEmpty).into(),
-        ),
-        _ => typ,
+        LuaType::Union(ref union)
+            if union.types().any(|arm| {
+                matches!(arm, LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None))
+            }) =>
+        {
+            LuaType::from_vec(union.types().cloned().map(array_arm).collect())
+        }
+        typ => array_arm(typ),
     }
 }
 
@@ -2641,7 +2671,18 @@ pub(super) fn callback_realm(
     }
 }
 
-fn callback_call_in_dead_block(call: &LuaCallExpr) -> bool {
+fn call_is_unreachable(
+    flow: Option<&crate::FlowTree>,
+    call: &LuaCallExpr,
+    callee: LuaSyntaxId,
+) -> bool {
+    // Statement calls bind their callee, not necessarily the call node itself.
+    flow.and_then(|flow| flow.get_flow_node(flow.get_flow_id(callee)?))
+        .is_some_and(|node| node.kind.is_unreachable())
+        || call_in_dead_block(call)
+}
+
+fn call_in_dead_block(call: &LuaCallExpr) -> bool {
     let truth = |cond: Option<LuaExpr>| cond.as_ref().and_then(static_truthiness);
     for block in call.ancestors::<LuaBlock>() {
         let Some(parent) = block.syntax().parent() else {
@@ -2709,6 +2750,9 @@ fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<Callb
         let Some(references) = source_refs.get_decl_references(&decl) else {
             continue;
         };
+        if references.is_written_after_declaration(decl.position) {
+            continue;
+        }
         let mut calls = Vec::new();
         for cell in references.cells.iter().filter(|cell| !cell.is_write) {
             let Some(name) = source_root
@@ -2730,11 +2774,7 @@ fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<Callb
             else {
                 continue;
             };
-            if flow
-                .and_then(|flow| flow.get_flow_node(flow.get_flow_id(name.get_syntax_id())?))
-                .is_some_and(|node| node.kind.is_unreachable())
-                || callback_call_in_dead_block(&call)
-            {
+            if call_is_unreachable(flow, &call, name.get_syntax_id()) {
                 continue;
             }
             let Some(realm) = callback_realm(db, file, call.get_position()) else {
