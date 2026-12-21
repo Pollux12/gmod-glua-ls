@@ -2984,7 +2984,9 @@ impl LuaTypeIndex {
         let statement = statement.filter(|_| recomputes);
         let metadata = match statement {
             Some(statement) => statement.metadata.as_ref(),
-            None if WITH_METADATA => self.fact_metadata.get(&key),
+            None if WITH_METADATA || (stored.is_some() && derivation::tracks_fallback_reads()) => {
+                self.fact_metadata.get(&key)
+            }
             None => None,
         };
         if metadata.is_some_and(|metadata| {
@@ -5527,6 +5529,28 @@ mod batch_removal_tests {
             LuaTypeFact::certain(LuaType::Number),
         );
         index
+    }
+
+    #[test]
+    fn contextual_fallback_is_recorded_by_a_plain_type_cache_read() {
+        let file = file_id(1);
+        let contextual_owner = owner(file, 10);
+        let plain_owner = owner(file, 15);
+        let mut index = LuaTypeIndex::new();
+        index.force_bind_type_fact(
+            contextual_owner.clone(),
+            LuaTypeCache::InferType(LuaType::String),
+            metadata(contextual_owner.clone(), file, file),
+        );
+        index.force_bind_type(
+            plain_owner.clone(),
+            LuaTypeCache::InferType(LuaType::String),
+        );
+        let _rhs = derivation::set_rhs_read_fallback();
+        assert!(index.get_type_cache(&plain_owner).is_some());
+        assert!(!derivation::rhs_read_fallback());
+        assert!(index.get_type_cache(&contextual_owner).is_some());
+        assert!(derivation::rhs_read_fallback());
     }
 
     #[test]
