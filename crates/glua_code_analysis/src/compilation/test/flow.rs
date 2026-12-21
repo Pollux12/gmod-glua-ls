@@ -3923,6 +3923,65 @@ _2 = a[1]
         assert_eq!(narrowed, ("Entity?".to_string(), "Entity".to_string()));
     }
 
+    /// Read the source and the copy on the same path after the helper returns.
+    fn asserted_alias_pair(statements: &str) -> (String, String) {
+        pair_types(
+            ASSERT_VALID,
+            &format!(
+                "local alias = x\n{statements}\nlocal first, second = x, alias\nprint(first, second)"
+            ),
+        )
+    }
+
+    #[gtest]
+    fn test_asserting_call_narrows_an_unchanged_local_alias() {
+        assert_eq!(
+            asserted_alias_pair("AssertValid(x)"),
+            ("Entity".to_string(), "Entity".to_string())
+        );
+    }
+
+    #[gtest]
+    fn test_asserting_call_does_not_narrow_an_alias_of_a_changed_binding() {
+        // Direct reassignments have their own flow rules. Check only the copy here.
+        for (statements, expected_alias) in [
+            ("x = find()\nAssertValid(x)", "Entity?"),
+            ("alias = find()\nAssertValid(x)", "Entity?"),
+            ("AssertValid(x)\nalias = find()", "Entity?"),
+        ] {
+            assert_eq!(
+                asserted_alias_pair(statements).1,
+                expected_alias,
+                "{statements}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn test_asserting_call_does_not_narrow_alias_after_loop_backedge_reassignment() {
+        for assigned in ["x", "alias"] {
+            assert_eq!(
+                pair_types(ASSERT_VALID, &format!(
+                    "local alias = x\nwhile y do\nAssertValid(x)\nlocal first, second = x, alias\nprint(first, second)\n{assigned} = find()\nend",
+                )).1,
+                "Entity?",
+                "{assigned}",
+            );
+        }
+    }
+
+    #[gtest]
+    fn test_asserting_call_joins_alias_narrowing_only_when_every_arm_checks_it() {
+        assert_eq!(
+            asserted_alias_pair("if y then AssertValid(x) else AssertValid(x) end"),
+            ("Entity".to_string(), "Entity".to_string())
+        );
+        assert_eq!(
+            asserted_alias_pair("if y then AssertValid(x) end"),
+            ("Entity?".to_string(), "Entity?".to_string())
+        );
+    }
+
     #[gtest]
     fn test_helper_that_asserts_several_arguments_narrows_each() {
         let narrowed = asserted_pair(

@@ -6,9 +6,9 @@ use rowan::TextSize;
 use smol_str::SmolStr;
 
 use crate::{
-    AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, ConditionNarrowingInfo,
-    DbIndex, FileId, FileNarrowingCapability, FlowAntecedent, FlowId, FlowNode, FlowNodeKind,
-    FlowTree, LuaDeclId,
+    AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, CompactNameSet,
+    ConditionNarrowingInfo, DbIndex, FileId, FileNarrowingCapability, FlowAntecedent, FlowId,
+    FlowNode, FlowNodeKind, FlowTree, LuaDeclId,
 };
 
 /// Snapshot of the modification counters, used to detect what was created
@@ -369,7 +369,7 @@ impl<'a> FlowBinder<'a> {
             has_opaque_index,
         )
         .with_call_arguments(
-            crate::db_index::CompactNameSet::from_vec(call_argument_names),
+            call_argument_names_with_aliases(&self.name_aliases, call_argument_names),
             crate::db_index::CompactNameSet::from_vec(call_argument_paths),
         )
     }
@@ -858,7 +858,7 @@ impl<'a> FlowBinder<'a> {
             self.has_opaque_index_target,
         )
         .with_call_arguments(
-            crate::db_index::CompactNameSet::from_iter(self.call_argument_names),
+            call_argument_names_with_aliases(&self.name_aliases, self.call_argument_names),
             crate::db_index::CompactNameSet::from_iter(self.call_argument_paths),
         );
         let flow_tree = FlowTree::new(
@@ -874,6 +874,25 @@ impl<'a> FlowBinder<'a> {
         .with_condition_info(self.condition_infos, self.condition_info_index);
         (flow_tree, self.errors)
     }
+}
+
+// These spellings only keep candidate calls visible to the flow walk. The
+// call still has to prove that the aliases refer to the same unchanged value.
+fn call_argument_names_with_aliases(
+    name_aliases: &FxHashMap<ArcIntern<SmolStr>, Vec<ArcIntern<SmolStr>>>,
+    names: impl IntoIterator<Item = ArcIntern<SmolStr>>,
+) -> CompactNameSet {
+    if name_aliases.is_empty() {
+        return names.into_iter().collect();
+    }
+
+    names
+        .into_iter()
+        .flat_map(|name| {
+            let aliases = name_aliases.get(&name).into_iter().flatten().cloned();
+            std::iter::once(name).chain(aliases)
+        })
+        .collect()
 }
 
 fn expr_may_narrow_realm(expr: &LuaExpr) -> bool {

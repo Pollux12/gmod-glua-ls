@@ -1,8 +1,8 @@
 use std::{ops::Deref, sync::Arc};
 
 use glua_parser::{
-    LuaAstNode, LuaCallExpr, LuaChunk, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaIndexMemberExpr,
-    LuaLiteralToken, LuaTableExpr, LuaTableField,
+    LuaAstNode, LuaCallExpr, LuaChunk, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaIndexKey,
+    LuaIndexMemberExpr, LuaLiteralToken, LuaTableExpr, LuaTableField,
 };
 
 use crate::{
@@ -568,7 +568,14 @@ pub(in crate::semantic::infer::narrow) fn asserted_call_type(
         .get_args()
         .map(crate::semantic::without_parens)
         .filter(|argument| names_entry || !matches!(argument, LuaExpr::CallExpr(_)))
-        .any(|argument| get_var_expr_var_ref_id(db, cache, argument).as_ref() == Some(var_ref_id));
+        .any(|argument| {
+            get_var_expr_var_ref_id(db, cache, argument.clone()).is_some_and(|id| {
+                id == *var_ref_id
+                    || asserting_call_names_unchanged_alias(
+                        db, cache, root, var_ref_id, &id, &argument,
+                    )
+            })
+        });
     if !passes_var {
         return None;
     }
@@ -591,6 +598,42 @@ pub(in crate::semantic::infer::narrow) fn asserted_call_type(
         narrowed_type = TypeOps::Union.apply(db, &narrowed_type, &typ);
     }
     Some(narrowed_type)
+}
+
+/// Only open the fast path for a stable local name copy in this closure.
+/// The existing alias proof also checks that the original has not changed
+/// since the copy, including a write on a loop's back edge.
+fn asserting_call_names_unchanged_alias(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    root: &LuaChunk,
+    alias: &VarRefId,
+    source: &VarRefId,
+    argument: &LuaExpr,
+) -> bool {
+    let (VarRefId::VarRef(decl_id), LuaExpr::NameExpr(_)) = (alias, argument) else {
+        return false;
+    };
+    let file_id = cache.get_file_id();
+    if decl_id.file_id != file_id
+        || db
+            .get_reference_index()
+            .get_decl_references(&file_id, decl_id)
+            .is_some_and(|refs| refs.mutable)
+    {
+        return false;
+    }
+    let Some(initializer) = db
+        .get_decl_index()
+        .get_decl(decl_id)
+        .and_then(|decl| decl.get_value_syntax_id())
+        .and_then(|id| id.to_node_from_root(root.syntax()))
+    else {
+        return false;
+    };
+    initializer.ancestors().find_map(LuaClosureExpr::cast)
+        == argument.syntax().ancestors().find_map(LuaClosureExpr::cast)
+        && can_narrow_type_guard_through_decl_alias(db, cache, root, alias, source, argument)
 }
 
 /// Whether `call_expr` spells the name of some definition whose body asserts
