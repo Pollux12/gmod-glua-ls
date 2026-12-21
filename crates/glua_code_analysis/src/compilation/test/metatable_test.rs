@@ -2298,8 +2298,8 @@ mod test {
     #[test]
     fn test_statement_setmetatable_respects_realm() {
         let mut ws = VirtualWorkspace::new();
-        ws.def_file(
-            "lua/autorun/sv_realm_proto.lua",
+        let server_file = ws.def_file(
+            "lua/autorun/server/realm_proto.lua",
             r#"
             ServerRealmProto = {}
             function ServerRealmProto:Ping() return 7 end
@@ -2312,8 +2312,8 @@ mod test {
             function SharedRealmProto:Ping() return 9 end
             "#,
         );
-        ws.def_file(
-            "lua/autorun/cl_realm_probe.lua",
+        let client_file = ws.def_file(
+            "lua/autorun/client/realm_probe.lua",
             r#"
             local function from_server(tbl)
                 setmetatable(tbl, { __index = ServerRealmProto })
@@ -2327,10 +2327,19 @@ mod test {
             cl_shared_res = from_shared({})
             "#,
         );
+        let realms = ws.analysis.compilation.get_db().get_gmod_infer_index();
+        assert_eq!(
+            realms.get_realm_at_offset(&server_file, 100.into()),
+            crate::GmodRealm::Server
+        );
+        assert_eq!(
+            realms.get_realm_at_offset(&client_file, 100.into()),
+            crate::GmodRealm::Client
+        );
         assert_eq!(humanized_expr(&mut ws, "cl_shared_res"), "9");
         assert_ne!(
             humanized_expr(&mut ws, "cl_server_res"),
-            "9",
+            "7",
             "a client read must not inherit a server-only method"
         );
     }
@@ -5355,6 +5364,298 @@ mod test {
         );
         assert_eq!(humanized_expr(&mut ws, "captured_own"), "17");
         assert_eq!(humanized_expr(&mut ws, "captured_remove"), "43");
+    }
+
+    #[test]
+    fn review_116_reassigned_constructor_table_does_not_keep_discarded_fields() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Box = {}
+            Box.__index = Box
+            function Box:new(label)
+                local t = { label = label }
+                t = { retained = true }
+                return setmetatable(t, self)
+            end
+            local object = Box:new("discarded")
+            discarded_label = object.label
+        "#,
+        );
+        assert_ne!(humanized_expr(&mut ws, "discarded_label"), "\"discarded\"");
+    }
+
+    #[test]
+    fn review_116_constructor_field_overwrite_does_not_use_original_argument() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Box = {}
+            Box.__index = Box
+            function Box:new(label)
+                local t = { label = label }
+                t.label = 42
+                return setmetatable(t, self)
+            end
+            local object = Box:new("discarded")
+            overwritten_label = object.label
+        "#,
+        );
+        assert!(!humanized_expr(&mut ws, "overwritten_label").contains("discarded"));
+    }
+
+    #[test]
+    fn review_116_constructor_uses_default_for_missing_or_nil_argument() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+            local Methods = { label = "default" }
+            local Box = { __index = Methods }
+            function Box:new(label)
+                return setmetatable({ label = label }, self)
+            end
+            local omitted = Box:new()
+            local nil_arg = Box:new(nil)
+            local false_arg = Box:new(false)
+            local omitted_label = omitted.label
+            local explicit_nil_label = nil_arg.label
+            local explicit_false_label = false_arg.label
+        "#,
+        );
+        for field in ["omitted_label", "explicit_nil_label"] {
+            let ty = ws.local_ty(file_id, field);
+            let string = |ty: &LuaType| matches!(ty, LuaType::String | LuaType::StringConst(_));
+            let has_default =
+                string(&ty) || matches!(&ty, LuaType::Union(union) if union.types().any(string));
+            assert!(has_default && !ty.is_nullable(), "{field}: {ty:?}");
+        }
+        assert_eq!(
+            ws.humanize_type(ws.local_ty(file_id, "explicit_false_label")),
+            "false"
+        );
+    }
+
+    #[test]
+    fn review_116_callable_constructor_skips_the_implicit_receiver_only_when_called_as_a_table() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Box = {
+                __call = function(class, label)
+                    return setmetatable({ label = label }, class)
+                end,
+            }
+            Box.__index = Box
+            setmetatable(Box, Box)
+            local implicit = Box("implicit")
+            local direct = Box.__call(Box, "direct")
+            implicit_label = implicit.label
+            direct_label = direct.label
+        "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "implicit_label"), "\"implicit\"");
+        assert_eq!(humanized_expr(&mut ws, "direct_label"), "\"direct\"");
+    }
+
+    #[test]
+    fn review_116_constructor_wrapper_does_not_mistake_wrapper_argument_for_forwarded_one() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Box = {}
+            Box.__index = Box
+            function Box:new(label)
+                return setmetatable({ label = label }, self)
+            end
+            function Box:make(unused, label)
+                return self:new(label)
+            end
+            local object = Box:make(123, "wrapped")
+            wrapper_label = object.label
+        "#,
+        );
+        assert_ne!(humanized_expr(&mut ws, "wrapper_label"), "123");
+    }
+
+    #[test]
+    fn review_116_function_index_claims_absence_only_for_complete_sources() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(r#"
+            local methods = { known = true }
+            local backed = setmetatable({}, { __index = function(_, k) return methods[k] end })
+            local function extra() return { fallback = 3 } end
+            local mixed = setmetatable({}, { __index = function(_, k) return methods[k] or extra()[k] end })
+            local delegated = setmetatable({}, { __index = function(_, k) return backed[k] end })
+            ---@type table<string, integer>
+            local dictionary = { }
+            local keyed = setmetatable({}, { __index = function(_, k) return dictionary[k] end })
+            local finite = setmetatable({}, { __index = function(_, k) return methods[k] end })
+            delegated_known = delegated.known
+            dictionary_known = keyed.anything
+            partly_known = mixed.fallback
+            finite_missing = finite.nonexistent
+        "#);
+        let diags = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default();
+        let field_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                d.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::UndefinedField.get_name().into(),
+                    ))
+            })
+            .collect();
+        assert!(
+            field_diags
+                .iter()
+                .all(|diag| diag.message.contains("nonexistent")),
+            "{field_diags:?}"
+        );
+        assert_ne!(humanized_expr(&mut ws, "finite_missing"), "boolean");
+        assert_eq!(humanized_expr(&mut ws, "delegated_known"), "boolean");
+        assert_eq!(humanized_expr(&mut ws, "dictionary_known"), "integer");
+    }
+
+    #[test]
+    fn review_116_function_index_does_not_prove_absence_with_a_rebound_or_shadowed_key() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+            local methods = { known = 1 }
+            local rebound = setmetatable({}, { __index = function(_, k)
+                k = "known"
+                return methods[k]
+            end })
+            local shadowed = setmetatable({}, { __index = function(_, k)
+                local k = "known"
+                return methods[k]
+            end })
+            rebound_result = rebound.other
+            shadowed_result = shadowed.other
+        "#,
+        );
+        let signatures = table_field_closure_signatures(&ws, file_id, "__index");
+        let index = ws.analysis.compilation.get_db().get_signature_index();
+        assert_eq!(signatures.len(), 2);
+        for signature in signatures {
+            assert!(
+                index
+                    .get(&signature)
+                    .expect("index closure signature")
+                    .index_function_summary()
+                    .is_none_or(|summary| summary.sources.is_empty())
+            );
+        }
+        let diags = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default();
+        assert!(
+            !diags.iter().any(|d| {
+                d.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::UndefinedField.get_name().into(),
+                    ))
+            }),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn review_116_function_index_rawget_does_not_inherit_and_plain_lookup_does() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local base = { inherited = 42 }
+            local methods = { present = "yes" }
+            setmetatable(methods, { __index = base })
+            local raw = setmetatable({}, { __index = function(_, k) return rawget(methods, k) end })
+            local regular = setmetatable({}, { __index = function(_, k) return methods[k] end })
+            raw_own = raw.present
+            raw_inherited = raw.inherited
+            regular_inherited = regular.inherited
+        "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "raw_own"), "string");
+        assert_ne!(humanized_expr(&mut ws, "raw_inherited"), "integer");
+        assert_eq!(humanized_expr(&mut ws, "regular_inherited"), "integer");
+    }
+
+    #[test]
+    fn review_116_parent_walk_ignores_assignment_in_nested_closure() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Parent = { bogus = 42 }
+            local Start = { Parent = Parent, own = true }
+            local object = setmetatable({}, { __index = function(_, k)
+                local node = Start
+                local function unused() node = node.Parent end
+                return node[k]
+            end })
+            unreachable_parent_field = object.bogus
+        "#,
+        );
+        assert_ne!(
+            humanized_expr(&mut ws, "unreachable_parent_field"),
+            "integer"
+        );
+    }
+
+    #[test]
+    fn review_116_removing_metatable_preserves_the_assigned_table_shape() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local proto = { inherited = 2 }
+            ---@param t table
+            local function change(t)
+                t = { present = 1 }
+                setmetatable(t, { __index = proto })
+                before_removal = t.inherited
+                setmetatable(t, nil)
+                kept = t.present
+                removed = t.inherited
+            end
+            change({})
+        "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "before_removal"), "2");
+        assert_eq!(humanized_expr(&mut ws, "kept"), "1");
+        assert_ne!(humanized_expr(&mut ws, "removed"), "2");
+    }
+
+    #[test]
+    fn review_116_structural_check_keeps_inherited_and_own_fields() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+            local proto = { inherited = 1, shadowed = 2 }
+            local value = setmetatable({ own = true, shadowed = false }, { __index = proto })
+            ---@param object { inherited: integer, own: boolean, shadowed: boolean }
+            local function consume(object) end
+            consume(value)
+            consume({ own = true, shadowed = false })
+        "#,
+        );
+        let diags = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default();
+        let checks: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                d.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::ParamTypeMismatch.get_name().into(),
+                    ))
+            })
+            .collect();
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].range.start.line, 6, "{checks:?}");
     }
 
     fn humanized_expr(ws: &mut VirtualWorkspace, expr: &str) -> String {
