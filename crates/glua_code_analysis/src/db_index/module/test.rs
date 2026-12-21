@@ -367,6 +367,29 @@ mod tests {
         assert_eq!(module_info.name, "globals");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn test_extract_module_path_matches_case_insensitively_on_windows() {
+        let mut m = create_module();
+        let workspace_lib = WorkspaceId { id: 3 };
+
+        m.add_workspace_root_with_kind(
+            Path::new("C:/Users/username/AppData/Roaming/annotations").into(),
+            workspace_lib,
+            WorkspaceKind::Library,
+        );
+
+        let file_id = FileId { id: 50 };
+        m.add_module_by_path(
+            file_id,
+            "c:\\users\\username\\appdata\\roaming\\annotations\\SomeDir\\Global.lua",
+        );
+
+        let module_info = m.get_module(file_id).unwrap();
+        assert_eq!(module_info.workspace_id, workspace_lib);
+        assert_eq!(module_info.full_module_name, "SomeDir.Global");
+    }
+
     #[test]
     fn test_get_main_workspace_roots_returns_only_main_workspaces() {
         let mut m = create_module();
