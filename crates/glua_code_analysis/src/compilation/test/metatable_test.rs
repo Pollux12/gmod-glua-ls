@@ -4170,6 +4170,34 @@ mod test {
         assert_ne!(humanized_expr(&mut ws, "not_on_receiver"), "22");
     }
 
+    #[test]
+    fn test_metatable_review_captured_constructor_survives_unrelated_branch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local Constructor = {
+                __index = { Remove = function() return 43 end },
+                __call = function(t)
+                    return setmetatable({ Own = 17 }, t)
+                end,
+            }
+            setmetatable(Constructor, Constructor)
+
+            local function construct(toggle)
+                local value
+                if toggle then value = 1 else value = 2 end
+                local made = Constructor()
+                return made
+            end
+            local item = construct(false)
+            captured_own = item.Own
+            captured_remove = item:Remove()
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "captured_own"), "17");
+        assert_eq!(humanized_expr(&mut ws, "captured_remove"), "43");
+    }
+
     fn humanized_expr(ws: &mut VirtualWorkspace, expr: &str) -> String {
         let ty = ws.expr_ty(expr);
         ws.humanize_type(ty)

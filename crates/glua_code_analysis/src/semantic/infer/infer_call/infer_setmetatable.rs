@@ -364,6 +364,14 @@ pub(crate) fn local_metatable_at_use(
     if table.value != literal.get_range() {
         return None;
     }
+    // A captured table's enclosing scope and its deferred use do not share
+    // a source-time order. In particular, a branch in the inner function
+    // does not make the outer constructor's metatable ambiguous.
+    let creator = literal.ancestors::<LuaClosureExpr>().next();
+    let reader = name.ancestors::<LuaClosureExpr>().next();
+    if creator != reader {
+        return None;
+    }
     let declared_at = literal
         .syntax()
         .ancestors()
