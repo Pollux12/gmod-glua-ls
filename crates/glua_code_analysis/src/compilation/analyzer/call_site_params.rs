@@ -2443,7 +2443,7 @@ fn collect_documented_named_callback_params(
             {
                 continue;
             }
-            let typ = callback_array_input(typ.clone());
+            let typ = callback_array_input(db, typ.clone());
             if let Some(mut evidence) = anchored_arg_contribution(
                 id,
                 idx,
@@ -2458,28 +2458,44 @@ fn collect_documented_named_callback_params(
     }
 }
 
-fn callback_array_input(typ: LuaType) -> LuaType {
-    fn array_arm(typ: LuaType) -> LuaType {
-        match typ {
-            LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None) => {
-                LuaType::Array(
-                    LuaArrayType::new(array.get_base().clone(), LuaArrayLen::CallbackMin(0)).into(),
-                )
-            }
-            _ => typ,
-        }
-    }
+fn callback_array_input(db: &DbIndex, typ: LuaType) -> LuaType {
+    let array_arm = |typ: &LuaType| {
+        let resolved;
+        let typ = if matches!(typ, LuaType::Ref(_)) {
+            resolved = crate::resolve_alias_type(db, typ).typ;
+            &resolved
+        } else {
+            typ
+        };
+        let LuaType::Array(array) = typ else {
+            return None;
+        };
+        matches!(array.get_len(), LuaArrayLen::None).then(|| {
+            LuaType::Array(
+                LuaArrayType::new(array.get_base().clone(), LuaArrayLen::CallbackMin(0)).into(),
+            )
+        })
+    };
 
-    match typ {
-        LuaType::Union(ref union)
-            if union.types().any(|arm| {
-                matches!(arm, LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None))
-            }) =>
-        {
-            LuaType::from_vec(union.types().cloned().map(array_arm).collect())
-        }
-        typ => array_arm(typ),
-    }
+    let LuaType::Union(ref union) = typ else {
+        return array_arm(&typ).unwrap_or(typ);
+    };
+    // Retain the original union unless at least one array arm changes.
+    let mut members = union.types().enumerate();
+    let Some((first_idx, first)) =
+        members.find_map(|(idx, arm)| array_arm(arm).map(|array| (idx, array)))
+    else {
+        return typ;
+    };
+    LuaType::from_vec(
+        union
+            .types()
+            .take(first_idx)
+            .cloned()
+            .chain(std::iter::once(first))
+            .chain(members.map(|(_, arm)| array_arm(arm).unwrap_or_else(|| arm.clone())))
+            .collect(),
+    )
 }
 
 fn collect_direct_callback_param_types(

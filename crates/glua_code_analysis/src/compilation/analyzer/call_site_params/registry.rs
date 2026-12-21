@@ -160,6 +160,11 @@ pub(super) fn collect_registration(
         };
         if !*exact.get_or_insert_with(|| {
             same_realm(db, file, call.get_position(), id)
+                && !call_is_unreachable(
+                    db.get_flow_index().get_flow_tree(&file),
+                    call,
+                    prefix.get_syntax_id(),
+                )
                 && matches!(infer_expr(db, cache, prefix.clone()), Ok(LuaType::Signature(resolved)) if resolved == id)
                 && super::super::call_target::ambiguous_declared_member_signature_ids(db, file, call.get_position(), id).is_none()
         }) {
@@ -283,7 +288,7 @@ fn payload_type(db: &DbIndex, cache: &mut LuaInferCache, arg: &LuaExpr) -> Optio
             {
                 return None;
             }
-            Some(callback_array_input(ty.clone()))
+            Some(callback_array_input(db, ty.clone()))
         }
         _ => None,
     }

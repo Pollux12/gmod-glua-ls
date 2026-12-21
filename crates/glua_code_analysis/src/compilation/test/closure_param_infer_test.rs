@@ -2753,6 +2753,83 @@ mod test {
     }
 
     #[test]
+    fn caller_evidence_normalizes_callback_array_aliases_without_changing_other_aliases() {
+        let mut ws = VirtualWorkspace::new();
+        let aliases = "lua/autorun/sh_callback_aliases.lua";
+        let callers = "lua/autorun/sh_callback_aliases_callers.lua";
+        let definitions =
+            "---@alias WordList string[]\n---@alias CommandArgs WordList\n---@alias Word string";
+        ws.def_files(vec![
+            (aliases, definitions),
+            (
+                callers,
+                r#"
+                    ---@param callback fun(args: CommandArgs, choices: CommandArgs|integer[], word: Word)
+                    function Register(callback) end
+                    function Handler(args, choices, word)
+                        local maybe_arg = args[1]
+                        local maybe_choice = choices[1]
+                        local scalar = word
+                    end
+                    Register(Handler)
+
+                    ---@param args CommandArgs
+                    function Ordinary(args) local ordinary_arg = args[1] end
+                "#,
+            ),
+        ]);
+        let id = fixture_file(&ws, callers);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "maybe_arg")), "string?");
+        assert_eq!(
+            ws.local_ty(id, "maybe_choice"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String, LuaType::Nil])
+        );
+        assert_eq!(ws.local_ty(id, "scalar"), ws.ty("Word"));
+        assert_eq!(ws.local_ty(id, "ordinary_arg"), LuaType::String);
+        ws.def_file(aliases, &definitions.replace("string[]", "integer[]"));
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "maybe_arg")), "integer?");
+        ws.def_file(aliases, definitions);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "maybe_arg")), "string?");
+    }
+
+    #[test]
+    fn caller_evidence_only_types_reachable_registry_registrations() {
+        let mut ws = VirtualWorkspace::new();
+        let registrations = "lua/autorun/sh_registry_array_callbacks.lua";
+        let source = r#"
+            Register("one", function(value) local live_word = value[1] end)
+            if false then
+                Register("one", function(value)
+                    local gated_value = value
+                    local gated_word = value[1]
+                end)
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_registry_array_api.lua",
+                r#"
+                    ---@alias RegistryWords string[]
+                    Handlers = {}
+                    ---@param name string
+                    function Register(name, callback) Handlers[name] = callback end
+                    ---@param name string
+                    ---@param words RegistryWords
+                    function Dispatch(name, words) Handlers[name](words) end
+                "#,
+            ),
+            (registrations, source),
+        ]);
+        let id = fixture_file(&ws, registrations);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "live_word")), "string?");
+        assert!(ws.local_ty(id, "gated_value").is_unknown());
+        ws.def_file(registrations, &source.replace("if false", "if true"));
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "gated_word")), "string?");
+        ws.def_file(registrations, source);
+        assert!(ws.local_ty(id, "gated_value").is_unknown());
+    }
+
+    #[test]
     fn a_named_callback_vararg_contract_does_not_publish_unbounded_any() {
         let mut ws = VirtualWorkspace::new();
         let files = ws.def_files(vec![
