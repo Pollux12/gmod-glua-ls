@@ -943,35 +943,24 @@ mod tests {
 
     #[test]
     fn a_reassigned_compilefile_branch_guard_keeps_the_unreachable_target_uninferred() {
-        let mut ws = gmod_workspace();
-        let _file_ids = ws.def_files(vec![
+        for (flag, chosen, rejected) in [
             (
-                "lua/mixins/compiled_first.lua",
-                r#"
-                local MIXIN = {}
-                function MIXIN:Run()
-                    self:ProvidedByReceiver()
-                end
-                return MIXIN
-                "#,
-            ),
-            (
+                "false",
                 "lua/mixins/compiled_second.lua",
-                r#"
-                local MIXIN = {}
-                function MIXIN:Run()
-                    self:ProvidedByReceiver()
-                end
-                return MIXIN
-                "#,
+                "lua/mixins/compiled_first.lua",
             ),
             (
-                "lua/autorun/compiled_ambiguous_consumer.lua",
+                "true",
+                "lua/mixins/compiled_first.lua",
+                "lua/mixins/compiled_second.lua",
+            ),
+        ] {
+            let consumer = format!(
                 r#"
-                local PANEL = {}
+                local PANEL = {{}}
                 function PANEL:ProvidedByReceiver() end
                 function PANEL:Load(useFirst)
-                    useFirst = false
+                    useFirst = {flag}
                     if useFirst then
                         self.Mixin = CompileFile("mixins/compiled_first.lua")()
                     else
@@ -982,15 +971,42 @@ mod tests {
                     local callback = self.Mixin[name]
                     callback(self)
                 end
+                "#
+            );
+            let mut ws = gmod_workspace();
+            let _file_ids = ws.def_files(vec![
+                (
+                    "lua/mixins/compiled_first.lua",
+                    r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
                 "#,
-            ),
-        ]);
+                ),
+                (
+                    "lua/mixins/compiled_second.lua",
+                    r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+                ),
+                ("lua/autorun/compiled_ambiguous_consumer.lua", &consumer),
+            ]);
 
-        assert!(!has_inferred_receiver(
-            &ws,
-            file_id(&ws, "lua/mixins/compiled_first.lua"),
-            "MIXIN.Run"
-        ));
+            assert!(
+                has_inferred_receiver(&ws, file_id(&ws, chosen), "MIXIN.Run"),
+                "{flag}: {chosen}"
+            );
+            assert!(
+                !has_inferred_receiver(&ws, file_id(&ws, rejected), "MIXIN.Run"),
+                "{flag}: {rejected}"
+            );
+        }
     }
 
     #[test]
