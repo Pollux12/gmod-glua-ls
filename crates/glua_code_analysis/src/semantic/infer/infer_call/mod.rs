@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use glua_parser::{BinaryOperator, LuaAstNode, LuaCallExpr, LuaExpr, LuaSyntaxKind};
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
 
 use super::infer_name::type_decl_is_vgui_panel;
@@ -43,11 +43,14 @@ use infer_require::{
     loaded_file_of_call,
 };
 pub(crate) use infer_setmetatable::{
-    MetatableIndexCandidate, StatementMetatableType, classify_metatable_index_candidate,
-    infer_setmetatable_statement_type, table_backing_range_from_expr,
+    LocalMetatable, MetatableIndexCandidate, StatementMetatableType,
+    classify_metatable_index_candidate, infer_setmetatable_statement_type, local_metatable_at_use,
+    raw_metatable_member, table_backing_range_from_expr,
 };
 use infer_setmetatable::{infer_getmetatable_call, infer_newproxy_call};
-use infer_setmetatable::{infer_instance_on_index, infer_metatable_index_of, infer_setmetatable_call};
+use infer_setmetatable::{
+    infer_instance_on_index, infer_metatable_index_of, infer_setmetatable_call,
+};
 
 mod infer_gmod_table_inherit;
 mod infer_require;
@@ -2008,8 +2011,12 @@ fn infer_type_doc_function(
     let Some(operator_ids) =
         operator_index.get_operators(&type_id.clone().into(), LuaOperatorMetaMethod::Call)
     else {
-        return infer_owner_call_metamethod_func(db, &LuaMemberOwner::Type(type_id.clone()))
-            .unwrap_or(Err(InferFailReason::UnResolveOperatorCall));
+        return infer_owner_call_metamethod_func(
+            db,
+            &LuaMemberOwner::Type(type_id.clone()),
+            Some(InFiled::new(cache.get_file_id(), call_expr.get_position())),
+        )
+        .unwrap_or(Err(InferFailReason::UnResolveOperatorCall));
     };
     let mut overloads = Vec::new();
     for overload_id in operator_ids {
@@ -2187,112 +2194,112 @@ fn infer_table_type_call_func_inner(
     mut call_ctx: Option<(&mut LuaInferCache, &LuaCallExpr)>,
     table: InFiled<TextRange>,
 ) -> InferCallFuncResult {
-    let meta_table = db
-        .get_metatable_index()
-        .get(&table)
-        .ok_or(InferFailReason::None)?;
+    let site = call_ctx
+        .as_ref()
+        .map(|(cache, call)| InFiled::new(cache.get_file_id(), call.get_position()));
+    let selected = call_ctx.as_ref().and_then(|(cache, call)| {
+        local_metatable_at_use(db, cache.get_file_id(), &call.get_prefix_expr()?, &table)
+    });
+    let meta_table = match selected {
+        Some(LocalMetatable::Table(mt)) => mt,
+        Some(LocalMetatable::Absent | LocalMetatable::Unknown) => {
+            return Err(InferFailReason::None);
+        }
+        None => db
+            .get_metatable_index()
+            .get(&table)
+            .cloned()
+            .ok_or(InferFailReason::None)?,
+    };
+    let member_owner = crate::semantic::metatable_member_owner(db, &meta_table);
+    let key = crate::LuaMemberKey::name("__call");
+    match raw_metatable_member(db, &member_owner, &key, site) {
+        Ok(func) => {
+            return call_metamethod_type_to_func(db, func, call_ctx)
+                .unwrap_or(Err(InferFailReason::None));
+        }
+        Err(InferFailReason::FieldNotFound) => {}
+        Err(reason) => return Err(reason),
+    }
 
-    let meta_table_owner = LuaOperatorOwner::Table(meta_table.clone());
-
-    if let Some(call_operators) = db
-        .get_operator_index()
-        .get_operators(&meta_table_owner, LuaOperatorMetaMethod::Call)
-    {
-        // only first one is valid
-        for operator_id in call_operators {
-            let operator = db
-                .get_operator_index()
-                .get_operator(operator_id)
-                .ok_or(InferFailReason::None)?;
-            let func = operator.get_operator_func(db);
-            match func {
-                LuaType::DocFunction(func) => {
-                    return Ok(normalize_call_operator_doc_function(func.as_ref()));
-                }
-                LuaType::Signature(signature_id) => {
-                    let signature = db
-                        .get_signature_index()
-                        .get(&signature_id)
-                        .ok_or(InferFailReason::None)?;
-                    if !signature.is_resolve_return() {
-                        return Err(InferFailReason::UnResolveSignatureReturn(signature_id));
-                    }
-
-                    let base = apply_signature_return_kinds_to_function(
-                        signature,
-                        signature.to_call_operator_func_type().as_ref(),
-                    );
-                    if let Some((cache, call_expr)) = call_ctx.as_mut() {
-                        let args = call_expr
-                            .get_args_list()
-                            .map(|args| args.get_args().collect::<Vec<_>>())
-                            .unwrap_or_default();
-                        if let Some(instance) = infer_instance_made_by(
-                            db,
-                            cache,
-                            signature_id,
-                            signature,
-                            call_expr,
-                            |param| match param.checked_sub(1) {
-                                Some(idx) => args.get(idx).cloned(),
-                                None => call_expr.get_prefix_expr(),
-                            },
-                        ) {
-                            return Ok(Arc::new(
-                                LuaFunctionType::new(
-                                    base.get_async_state(),
-                                    base.is_colon_define(),
-                                    base.is_variadic(),
-                                    base.get_params().to_vec(),
-                                    instance,
-                                )
-                                .with_optional_params(base.get_optional_params().to_vec()),
-                            ));
-                        }
-                    }
-                    return Ok(base);
-                }
-                _ => {}
+    // Keep explicit operator declarations that have no ordinary member.
+    if let Some(operators) = db.get_operator_index().get_operators(
+        &LuaOperatorOwner::Table(meta_table),
+        LuaOperatorMetaMethod::Call,
+    ) {
+        for operator in operators {
+            let Some(operator) = db.get_operator_index().get_operator(operator) else {
+                continue;
+            };
+            let ctx = call_ctx.as_mut().map(|(cache, call)| (&mut **cache, *call));
+            if let Some(result) =
+                call_metamethod_type_to_func(db, operator.get_operator_func(db), ctx)
+            {
+                return result;
             }
         }
     }
-
-    let member_owner = crate::semantic::metatable_member_owner(db, &meta_table);
-    infer_owner_call_metamethod_func(db, &member_owner).unwrap_or(Err(InferFailReason::None))
+    Err(InferFailReason::None)
 }
 
 fn infer_owner_call_metamethod_func(
     db: &DbIndex,
     owner: &LuaMemberOwner,
+    site: Option<InFiled<TextSize>>,
 ) -> Option<InferCallFuncResult> {
-    let member = db
-        .get_member_index()
-        .get_current_owner_members_for_key(owner, &crate::LuaMemberKey::name("__call"))
-        .into_iter()
-        .next()?;
-    let func_type = db
-        .get_type_index()
-        .get_type_cache(&member.get_id().into())?
-        .as_type()
-        .clone();
-    call_metamethod_type_to_func(db, func_type)
+    let func = raw_metatable_member(db, owner, &crate::LuaMemberKey::name("__call"), site).ok()?;
+    call_metamethod_type_to_func(db, func, None)
 }
 
-fn call_metamethod_type_to_func(db: &DbIndex, func: LuaType) -> Option<InferCallFuncResult> {
+fn call_metamethod_type_to_func(
+    db: &DbIndex,
+    func: LuaType,
+    call_ctx: Option<(&mut LuaInferCache, &LuaCallExpr)>,
+) -> Option<InferCallFuncResult> {
     match func {
-        LuaType::DocFunction(func) => Some(Ok(normalize_call_operator_doc_function(func.as_ref()))),
+        LuaType::DocFunction(func) => {
+            return Some(Ok(normalize_call_operator_doc_function(func.as_ref())));
+        }
         LuaType::Signature(signature_id) => {
             let signature = db.get_signature_index().get(&signature_id)?;
             if !signature.is_resolve_return() {
                 return Some(Err(InferFailReason::UnResolveSignatureReturn(signature_id)));
             }
-            Some(Ok(apply_signature_return_kinds_to_function(
+
+            let base = apply_signature_return_kinds_to_function(
                 signature,
                 signature.to_call_operator_func_type().as_ref(),
-            )))
+            );
+            if let Some((cache, call_expr)) = call_ctx {
+                let args = call_expr
+                    .get_args_list()
+                    .map(|args| args.get_args().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if let Some(instance) =
+                    infer_instance_made_by(db, cache, signature_id, signature, call_expr, |param| {
+                        match param.checked_sub(1) {
+                            Some(idx) => args.get(idx).cloned(),
+                            None => call_expr.get_prefix_expr(),
+                        }
+                    })
+                {
+                    return Some(Ok(Arc::new(
+                        LuaFunctionType::new(
+                            base.get_async_state(),
+                            base.is_colon_define(),
+                            base.is_variadic(),
+                            base.get_params().to_vec(),
+                            instance,
+                        )
+                        .with_optional_params(base.get_optional_params().to_vec()),
+                    )));
+                }
+            }
+            return Some(Ok(base));
         }
-        _ => None,
+        _ => {}
     }
+    None
 }
 
 pub(crate) fn normalize_call_operator_doc_function(func: &LuaFunctionType) -> Arc<LuaFunctionType> {
