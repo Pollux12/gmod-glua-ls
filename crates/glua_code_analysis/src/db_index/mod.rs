@@ -759,6 +759,7 @@ impl DbIndex {
             | K::ReceiverOutParam(_) => self.signature_index.fact_fingerprint(key),
             K::OrdinaryParam(..)
             | K::CallbackParam(..)
+            | K::RegistryPayload(..)
             | K::Contrib(..)
             | K::CallSiteFile(_)
             | K::CallSiteParam(_)

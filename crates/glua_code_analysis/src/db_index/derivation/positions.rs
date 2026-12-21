@@ -267,6 +267,7 @@ impl EditMaps {
             K::InferredGuard(id) => K::InferredGuard(self.signature_id(*id)?),
             K::OrdinaryParam(id, idx) => K::OrdinaryParam(self.signature_id(*id)?, *idx),
             K::CallbackParam(id, idx) => K::CallbackParam(self.signature_id(*id)?, *idx),
+            K::RegistryPayload(id, idx) => K::RegistryPayload(self.signature_id(*id)?, *idx),
             K::Contrib(id, idx) => K::Contrib(self.signature_id(*id)?, *idx),
             K::ReceiverAuthority(id) => K::ReceiverAuthority(self.signature_id(*id)?),
             K::CallbackParams(id) => K::CallbackParams(self.signature_id(*id)?),

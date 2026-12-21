@@ -812,6 +812,7 @@ pub enum FactKey {
     CallbackParams(LuaSignatureId),
     OrdinaryParam(LuaSignatureId, u32),
     CallbackParam(LuaSignatureId, u32),
+    RegistryPayload(LuaSignatureId, u32),
 }
 
 const _: () = assert!(std::mem::size_of::<FactKey>() == 16);
@@ -1318,6 +1319,7 @@ impl FactKey {
                 | K::Contrib(..)
                 | K::OrdinaryParam(..)
                 | K::CallbackParam(..)
+                | K::RegistryPayload(..)
                 | K::CallSiteFile(_)
                 | K::CallSiteParam(_)
                 | K::CallSiteCallbacks(_)
@@ -1388,6 +1390,7 @@ impl FactKey {
                 | K::Contrib(..)
                 | K::OrdinaryParam(..)
                 | K::CallbackParam(..)
+                | K::RegistryPayload(..)
                 | K::CallRole(_)
                 | K::GmodRealm(_)
                 | K::GmodLoadFile(_)
@@ -1562,6 +1565,7 @@ impl FactKey {
             | K::Contrib(signature_id, _)
             | K::OrdinaryParam(signature_id, _)
             | K::CallbackParam(signature_id, _)
+            | K::RegistryPayload(signature_id, _)
             | K::ReceiverAuthority(signature_id)
             | K::CallbackParams(signature_id)
             | K::InstallerSummary(signature_id) => Some(signature_id.get_file_id()),

@@ -20,6 +20,7 @@ pub(crate) enum CallSiteParamRole {
     Legacy,
     Ordinary,
     Callback,
+    RegistryPayload,
 }
 
 #[derive(Debug, Clone, PartialEq, Hash)]
@@ -122,6 +123,7 @@ impl ParamKey {
             CallSiteParamRole::Legacy => FactKey::contrib(id, self.idx),
             CallSiteParamRole::Ordinary => FactKey::OrdinaryParam(id, index),
             CallSiteParamRole::Callback => FactKey::CallbackParam(id, index),
+            CallSiteParamRole::RegistryPayload => FactKey::RegistryPayload(id, index),
         }
     }
 }
@@ -632,6 +634,15 @@ impl CallSiteParamIndex {
         self.inferred_param(&id, key).map(LuaTypeFact::typ)
     }
 
+    pub(crate) fn registry_payload(&self, id: LuaSignatureId, idx: usize) -> Option<&LuaType> {
+        let key = ParamKey {
+            idx,
+            role: CallSiteParamRole::RegistryPayload,
+        };
+        derivation::note_read(|| key.fact(id));
+        self.inferred_param(&id, key).map(LuaTypeFact::typ)
+    }
+
     fn inferred_param(
         &self,
         signature_id: &LuaSignatureId,
@@ -655,6 +666,10 @@ impl CallSiteParamIndex {
         };
         for contribution in held.sources.values().flatten() {
             let (id, key) = contribution.slot();
+            // A dispatch shape is not the type of the registrar's callback slot.
+            if key.role == CallSiteParamRole::RegistryPayload {
+                continue;
+            }
             derivation::note_read(|| key.fact(id));
             let Some(fact) = self.inferred_param(&id, key) else {
                 continue;
@@ -702,11 +717,13 @@ impl CallSiteParamIndex {
 
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
         match key {
-            FactKey::OrdinaryParam(id, idx) | FactKey::CallbackParam(id, idx) => {
-                let role = if matches!(key, FactKey::CallbackParam(..)) {
-                    CallSiteParamRole::Callback
-                } else {
-                    CallSiteParamRole::Ordinary
+            FactKey::OrdinaryParam(id, idx)
+            | FactKey::CallbackParam(id, idx)
+            | FactKey::RegistryPayload(id, idx) => {
+                let role = match key {
+                    FactKey::OrdinaryParam(..) => CallSiteParamRole::Ordinary,
+                    FactKey::CallbackParam(..) => CallSiteParamRole::Callback,
+                    _ => CallSiteParamRole::RegistryPayload,
                 };
                 derivation::fingerprint_opt(
                     self.inferred_param(

@@ -2777,7 +2777,7 @@ mod test {
             T.foo(42)
         "#,
         );
-        assert_eq!(ws.local_ty(file, "outer"), LuaType::IntegerConst(42));
+        assert_eq!(ws.local_ty(file, "outer"), LuaType::Integer);
         assert!(ws.check_type(&LuaType::String, &ws.local_ty(file, "inner")));
     }
 
@@ -2920,5 +2920,295 @@ mod test {
         ws.analysis.update_file_by_uri(&uri, None);
         let reopened = ws.def_file(api, plain);
         assert_eq!(ws.local_ty(reopened, "saved"), LuaType::BooleanConst(true));
+    }
+
+    fn registry_fixture_file(ws: &VirtualWorkspace, path: &str) -> crate::FileId {
+        ws.analysis
+            .get_file_id(&ws.virtual_url_generator.new_uri(path))
+            .expect("registry fixture path must be loaded")
+    }
+
+    fn assert_registry_payload_writer(ws: &VirtualWorkspace, path: &str) {
+        use crate::db_index::derivation::FactKey;
+        let file = registry_fixture_file(ws, path);
+        let db = ws.analysis.compilation.get_db();
+        let graph = db.reader_graph();
+        assert!(
+            graph.derivations_of_file(file).any(|id| graph
+                .outputs_of(id)
+                .any(|key| matches!(key, FactKey::RegistryPayload(..)))),
+            "dispatch did not publish a registry payload: {path}"
+        );
+    }
+
+    #[test]
+    fn registry_dispatch_callback_payload_retracts_and_preserves_independent_scopes() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let register = r#"
+            Registered = {}
+            Others = {}
+            ---@param name string
+            function Register(name, callback) Registered[name] = callback end
+            ---@param name string
+            function RegisterOther(name, callback) Others[name] = callback end
+        "#;
+        let direct = r#"
+            ---@param name string
+            function DeliverByName(name) Registered[name](42, 'ok') end
+        "#;
+        let dispatch = "registry_dispatch.lua";
+        ws.def_files(vec![
+            ("registry_register.lua", register),
+            (dispatch, direct),
+            (
+                "registry_consumer.lua",
+                r#"
+                Register("one", function(a, b)
+                    local value = a
+                    local label = b
+                end)
+                RegisterOther("one", function(a)
+                    local unrelated = a
+                end)
+            "#,
+            ),
+        ]);
+        let consumer = registry_fixture_file(&ws, "registry_consumer.lua");
+        assert_registry_payload_writer(&ws, dispatch);
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(consumer, "label"), LuaType::String);
+        assert!(ws.local_ty(consumer, "unrelated").is_unknown());
+        ws.def_file(
+            "registry_second_dispatch.lua",
+            r#"
+            ---@param name string
+            function AlsoByName(name) Registered[name](10) end
+        "#,
+        );
+        assert_eq!(ws.humanize_type(ws.local_ty(consumer, "label")), "string?");
+        ws.def_file(dispatch, "");
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert!(ws.local_ty(consumer, "label").is_nil());
+        ws.def_file("registry_second_dispatch.lua", "");
+        assert!(ws.local_ty(consumer, "value").is_unknown());
+        ws.def_file(dispatch, direct);
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(consumer, "label"), LuaType::String);
+        ws.def_file(
+            dispatch,
+            r#"
+            ---@param name string
+            function DeliverByName(name, ...) Registered[name](42, ...) end
+        "#,
+        );
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert!(ws.local_ty(consumer, "label").is_unknown());
+    }
+
+    #[test]
+    fn protected_registry_dispatch_uses_the_exact_stored_callback_and_payload() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let dispatcher = r#"
+            ---@param name string
+            ---@param sender RegistrySender
+            ---@param args string[]
+            function DispatchRegistry(name, sender, args)
+                pcall(RegistryCallbacks[name].callback, sender, args)
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "registry_declare.lua",
+                r#"
+                ---@class RegistrySender
+                ---@field label string
+                RegistryCallbacks = {}
+                ---@param name string
+                function AddRegistryCallback(name, fn)
+                    RegistryCallbacks[name] = { callback = fn, other = function(...) end }
+                end
+            "#,
+            ),
+            ("registry_protected.lua", dispatcher),
+            (
+                "registry_handle.lua",
+                r#"
+                AddRegistryCallback("go", function(sender, args)
+                    local delivered = sender
+                    local tokens = args
+                end)
+            "#,
+            ),
+        ]);
+        let handler = registry_fixture_file(&ws, "registry_handle.lua");
+        assert_registry_payload_writer(&ws, "registry_protected.lua");
+        assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
+        assert_eq!(ws.humanize_type(ws.local_ty(handler, "tokens")), "string[]");
+        ws.def_file(
+            "registry_protected.lua",
+            &format!("local function pcall(handler, ...) end\n{dispatcher}"),
+        );
+        assert!(ws.local_ty(handler, "delivered").is_unknown());
+        ws.def_file("registry_protected.lua", dispatcher);
+        assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
+
+        // The editor selects the real GMod meta declaration ahead of Lua std.
+        // The same declaration from a library not selected as the annotation
+        // source is not a trusted runtime override.
+        let library = ws
+            .virtual_url_generator
+            .new_path("__test_registry_engine_meta");
+        ws.analysis.add_library_workspace(library.clone());
+        ws.analysis.update_files_by_path(vec![(
+            library.join("global.lua"),
+            Some(
+                r#"---@meta
+---@generic T, R, R1
+---@param f sync fun(...: T...): R1, R...
+---@param ... T...
+---@return boolean, R1|string, R...
+function _G.pcall(f, ...) end"#
+                    .to_owned(),
+            ),
+        )]);
+        assert!(ws.local_ty(handler, "delivered").is_unknown());
+        let mut config = ws.get_emmyrc();
+        config.prioritize_gmod_annotations_library(library.to_string_lossy().into_owned());
+        ws.update_emmyrc(config);
+        assert_registry_payload_writer(&ws, "registry_protected.lua");
+        assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
+    }
+
+    #[test]
+    fn registry_callback_payload_does_not_cross_realms() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        ws.def_files(vec![
+            (
+                "lua/autorun/server/sv_reg.lua",
+                r#"
+                RegistryRealm = {}
+                ---@param name string
+                function RegisterRealm(name, handler) RegistryRealm[name] = handler end
+            "#,
+            ),
+            (
+                "lua/autorun/client/cl_emit.lua",
+                r#"
+                ---@param name string
+                function EmitOtherRealm(name) RegistryRealm[name]("wrong") end
+            "#,
+            ),
+            (
+                "lua/autorun/server/sv_handle.lua",
+                r#"
+                RegisterRealm("go", function(arg) local captured = arg end)
+            "#,
+            ),
+        ]);
+        let handler = registry_fixture_file(&ws, "lua/autorun/server/sv_handle.lua");
+        assert!(ws.local_ty(handler, "captured").is_unknown());
+        ws.def_file(
+            "lua/autorun/server/sv_emit.lua",
+            r#"
+            ---@param name string
+            function EmitMyRealm(name) RegistryRealm[name](9) end
+        "#,
+        );
+        assert_registry_payload_writer(&ws, "lua/autorun/server/sv_emit.lua");
+        assert_eq!(ws.local_ty(handler, "captured"), LuaType::Integer);
+    }
+
+    #[test]
+    fn registry_dispatch_respects_explicit_member_realms_in_shared_files() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_registry_realm.lua",
+                r#"
+                RegistrySides = {}
+                ---@realm server
+                ---@param name string
+                function RegisterSide(name, handler) RegistrySides[name] = handler end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_registry_cross.lua",
+                r#"
+                ---@realm client
+                ---@param name string
+                function CrossRealm(name) RegistrySides[name]("wrong") end
+            "#,
+            ),
+            (
+                "lua/autorun/server/sv_registry_consumer.lua",
+                r#"
+                RegisterSide("go", function(arg) local observed = arg end)
+            "#,
+            ),
+        ]);
+        let consumer = registry_fixture_file(&ws, "lua/autorun/server/sv_registry_consumer.lua");
+        assert!(ws.local_ty(consumer, "observed").is_unknown());
+        ws.def_file(
+            "lua/autorun/sh_registry_ok.lua",
+            r#"
+            ---@realm server
+            ---@param name string
+            function CorrectRealm(name) RegistrySides[name](9) end
+        "#,
+        );
+        assert_registry_payload_writer(&ws, "lua/autorun/sh_registry_ok.lua");
+        assert_eq!(ws.local_ty(consumer, "observed"), LuaType::Integer);
+    }
+
+    #[test]
+    fn protected_registry_subset_does_not_type_an_unrelated_key() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "registry_subset_source.lua",
+                r#"
+                RegistrySubset = {}
+                ---@param name string
+                function StoreSubset(name, callback)
+                    RegistrySubset[name] = { callback = callback }
+                end
+            "#,
+            ),
+            (
+                "registry_subset_dispatch.lua",
+                r#"
+                ---@param name string
+                function DispatchSubset(name)
+                    if name == "selected" then
+                        pcall(RegistrySubset[name].callback, 42)
+                    end
+                end
+            "#,
+            ),
+            (
+                "registry_subset_handlers.lua",
+                r#"
+                StoreSubset("other", function(value) local unrelated_value = value end)
+            "#,
+            ),
+        ]);
+        let file = registry_fixture_file(&ws, "registry_subset_handlers.lua");
+        assert!(ws.local_ty(file, "unrelated_value").is_unknown());
+        ws.def_file(
+            "registry_subset_dispatch.lua",
+            r#"
+            ---@param name string
+            function DispatchSubset(name)
+                pcall(RegistrySubset[name].callback, 42)
+            end
+        "#,
+        );
+        assert_eq!(ws.local_ty(file, "unrelated_value"), LuaType::Integer);
     }
 }

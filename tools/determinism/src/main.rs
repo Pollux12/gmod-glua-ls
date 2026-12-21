@@ -183,7 +183,7 @@ struct ColdInput {
 }
 
 /// The codebase's configuration, as the server loads it.
-fn workspace_config(codebase: &Path) -> Emmyrc {
+fn workspace_config(codebase: &Path, annotations: &Path) -> Emmyrc {
     let config_files = discover_config_files(codebase);
     let mut emmyrc = if config_files.is_empty() {
         Emmyrc::default()
@@ -191,6 +191,7 @@ fn workspace_config(codebase: &Path) -> Emmyrc {
         load_configs(config_files, None)
     };
     emmyrc.gmod.enabled = true;
+    emmyrc.gmod.annotations_path = Some(annotations.to_string_lossy().into_owned());
     emmyrc.pre_process_emmyrc(codebase);
     emmyrc
 }
@@ -249,7 +250,7 @@ fn build_cold(
     batches: usize,
     schedule: Schedule,
 ) -> EmmyLuaAnalysis {
-    let mut emmyrc = workspace_config(codebase);
+    let mut emmyrc = workspace_config(codebase, annotations);
     if input.reconfigured {
         reconfigure(&mut emmyrc);
     }
@@ -3029,7 +3030,7 @@ impl Harness<'_> {
     /// back. The oracles are a cold build of that configuration, then the
     /// base.
     fn reload(&mut self) {
-        let emmyrc = workspace_config(&self.codebase);
+        let emmyrc = workspace_config(&self.codebase, &self.annotations);
         let mut reconfigured = emmyrc.clone();
         reconfigure(&mut reconfigured);
         assert!(

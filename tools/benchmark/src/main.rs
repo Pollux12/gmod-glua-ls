@@ -669,6 +669,7 @@ async fn run() {
     };
 
     emmyrc.gmod.enabled = true;
+    emmyrc.gmod.annotations_path = Some(annotations.clone());
     emmyrc.pre_process_emmyrc(&large_path);
     results.push(BenchmarkResult {
         phase: "config loading".into(),

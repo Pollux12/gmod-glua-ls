@@ -1,3 +1,5 @@
+mod registry;
+
 use glua_parser::LuaSyntaxNodeExt;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
@@ -732,16 +734,13 @@ fn collect_ordinary_params(
     {
         return;
     }
-    let local_table = match prefix {
+    match prefix {
         LuaExpr::NameExpr(name)
             if db
                 .get_reference_index()
                 .get_local_reference(&file)
                 .and_then(|refs| refs.get_decl_id(&name.get_range()))
-                .is_none() =>
-        {
-            false
-        }
+                .is_none() => {}
         LuaExpr::IndexExpr(index) if index.get_index_key().is_some_and(|key| !key.is_expr()) => {
             let Some(LuaExpr::NameExpr(root)) = index.get_prefix_expr() else {
                 return;
@@ -750,22 +749,17 @@ fn collect_ordinary_params(
                 .get_reference_index()
                 .get_local_reference(&file)
                 .and_then(|refs| refs.get_decl_id(&root.get_range()))
-            {
-                if db
+                && db
                     .get_decl_index()
                     .get_decl(&decl)
                     .and_then(|d| d.table_literal_initializer())
                     .is_none()
-                {
-                    return;
-                }
-                true
-            } else {
-                false
+            {
+                return;
             }
         }
         _ => return,
-    };
+    }
     let installer = function_summary::installer_summary(db, id);
     for (idx, name) in signature.params.iter().enumerate() {
         // The installer owns the precise value of a write projected from
@@ -825,7 +819,10 @@ fn collect_ordinary_params(
             };
             // Boolean literals are flow evidence: widening false would make
             // an ordinary parameter's `value or default` also return true.
-            let typ = if local_table || matches!(typ, LuaType::BooleanConst(_)) {
+            // A caller with a particular key doesn't prove the body
+            // populated that key. Keep scalar evidence equally general for
+            // local-table and global functions.
+            let typ = if matches!(typ, LuaType::BooleanConst(_)) {
                 typ
             } else {
                 crate::widen_literal_type_for_assignment(&typ)
@@ -862,6 +859,14 @@ fn collect_call_site_param_types(
     collect_exact_colon_receiver_type(db, cache, file_id, &call_expr, &prefix_expr, contributions);
 
     let call_args = args.get_args().collect::<Vec<_>>();
+    let _ = registry::collect_dispatch(
+        db,
+        cache,
+        &call_expr,
+        &prefix_expr,
+        &call_args,
+        contributions,
+    );
     let colon_call_arg_shift = usize::from(call_expr.is_colon_call());
     collect_hook_callback_param_types(
         db,
@@ -889,6 +894,15 @@ fn collect_call_site_param_types(
             id,
             &call_expr,
             &call_args,
+            contributions,
+        );
+        let _ = registry::collect_registration(
+            db,
+            cache,
+            &call_expr,
+            &prefix_expr,
+            &call_args,
+            id,
             contributions,
         );
     }
@@ -2413,14 +2427,7 @@ fn collect_documented_named_callback_params(
             {
                 continue;
             }
-            let typ = match typ {
-                LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None) => {
-                    LuaType::Array(
-                        LuaArrayType::new(array.get_base().clone(), LuaArrayLen::MaybeEmpty).into(),
-                    )
-                }
-                _ => typ.clone(),
-            };
+            let typ = callback_array_input(typ.clone());
             if let Some(mut evidence) = anchored_arg_contribution(
                 id,
                 idx,
@@ -2432,6 +2439,15 @@ fn collect_documented_named_callback_params(
                 contributions.push(evidence);
             }
         }
+    }
+}
+
+fn callback_array_input(typ: LuaType) -> LuaType {
+    match typ {
+        LuaType::Array(array) if matches!(array.get_len(), LuaArrayLen::None) => LuaType::Array(
+            LuaArrayType::new(array.get_base().clone(), LuaArrayLen::MaybeEmpty).into(),
+        ),
+        _ => typ,
     }
 }
 
