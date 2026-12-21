@@ -15,6 +15,7 @@ use crate::{
         initializer_may_improve_after_resolve, is_provably_builtin_iterator_call,
         writes_own_pairs_key,
     },
+    db_index::derivation,
     get_member_map, infer_expr, instantiate_doc_function,
     semantic::get_buildin_type_map_type_id,
     tpl_pattern_match_args,
@@ -43,7 +44,11 @@ pub fn analyze_for_range_stat(
         .context
         .infer_manager
         .get_infer_cache(analyzer.file_id);
-    let iter_var_types = infer_for_range_iter_expr_func(&analyzer.db, cache, &iter_exprs);
+    let (iter_var_types, read_fallback) = {
+        let _rhs_guard = derivation::set_rhs_read_fallback();
+        let iter_var_types = infer_for_range_iter_expr_func(&analyzer.db, cache, &iter_exprs);
+        (iter_var_types, derivation::rhs_read_fallback())
+    };
     let enumerates_member_map =
         iterates_table_member_map(&analyzer.db, analyzer.file_id, &for_range_stat);
 
@@ -60,6 +65,7 @@ pub fn analyze_for_range_stat(
                 analyzer.write(StatementWrite::BindDeclWrite {
                     decl_id,
                     write: decl_write(position),
+                    read_fallback,
                     cache: LuaTypeCache::InferType(ret_type),
                 });
             }
@@ -88,6 +94,7 @@ pub fn analyze_for_range_stat(
                 analyzer.write(StatementWrite::BindDeclWrite {
                     decl_id,
                     write: decl_write(position),
+                    read_fallback,
                     cache: LuaTypeCache::InferType(LuaType::Unknown),
                 });
             }
