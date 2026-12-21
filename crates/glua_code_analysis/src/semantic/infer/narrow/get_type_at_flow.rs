@@ -763,12 +763,15 @@ fn get_type_at_flow_walk(
                 // (`return setmetatable(t, mt), t.field`) binds through the
                 // call's own return type, and narrowing the local there picks
                 // one backing literal for reads that still see every write.
-                if crate::compilation::analyzer::is_any_setmetatable_call(&call_expr)
-                    && call_expr
-                        .syntax()
-                        .parent()
-                        .and_then(glua_parser::LuaCallExprStat::cast)
-                        .is_some()
+                if crate::compilation::analyzer::is_bound_setmetatable_call(
+                    db,
+                    cache.get_file_id(),
+                    &call_expr,
+                ) && call_expr
+                    .syntax()
+                    .parent()
+                    .and_then(glua_parser::LuaCallExprStat::cast)
+                    .is_some()
                     && let Some(target) = call_expr
                         .get_args_list()
                         .and_then(|args| args.get_args().next())

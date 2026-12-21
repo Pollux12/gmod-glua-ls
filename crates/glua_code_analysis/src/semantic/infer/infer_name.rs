@@ -21,8 +21,7 @@ use crate::{
             detect_file_gamemode_scope, get_scripted_class_type_decl_id,
             name_expr_resolves_to_scoped_authoring_table,
         },
-        infer_for_range_iter_expr_func,
-        is_any_setmetatable_call,
+        infer_for_range_iter_expr_func, is_bound_setmetatable_call,
     },
     db_index::{DbIndex, LuaDeclOrMemberId, LuaSignature, LuaSignatureId},
     infer_node_semantic_decl,
@@ -1944,24 +1943,87 @@ fn metamethod_receiver_type(
         .get_red_root();
     let node = member_id.get_syntax_id().to_node_from_root(&root)?;
     if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
-        return infer_expr(db, cache, index_expr.get_prefix_expr()?).ok();
+        let prefix = index_expr.get_prefix_expr()?;
+        if name.as_str() != "__call" {
+            return infer_expr(db, cache, prefix).ok();
+        }
+        if let Some(LuaMemberOwner::Type(id)) = db.get_member_index().get_current_owner(&member_id)
+        {
+            return Some(LuaType::Ref(id.clone()));
+        }
+        let LuaExpr::NameExpr(name) = prefix else {
+            return None;
+        };
+        let target = unique_named_metatable_target(db, member_id.file_id, &name)?;
+        return infer_expr(db, cache, target).ok();
     }
     let literal = LuaTableField::cast(node)?.get_parent::<LuaTableExpr>()?;
-    if let Some(target) = setmetatable_target_of_literal(&literal) {
+    if let Some(target) = setmetatable_target_of_literal(db, member_id.file_id, &literal) {
         return infer_expr(db, cache, target).ok();
     }
     let table = crate::InFiled::new(member_id.file_id, literal.get_range());
     db.get_type_index().table_class(&table).cloned()
 }
 
+/// For a raw named __call definition, its owner table is not the first
+/// argument. Only a unique attachment of the immutable local supplies one.
+fn unique_named_metatable_target(
+    db: &DbIndex,
+    file_id: FileId,
+    name: &LuaNameExpr,
+) -> Option<LuaExpr> {
+    let decl = db
+        .get_reference_index()
+        .get_local_reference(&file_id)?
+        .get_decl_id(&name.get_range())?;
+    let references = db
+        .get_reference_index()
+        .get_decl_references(&file_id, &decl)?;
+    if references.is_written_after_declaration(decl.position) || references.cells.len() > 32 {
+        return None;
+    }
+    let root = db.get_vfs().get_syntax_tree(&file_id)?.get_red_root();
+    let mut attachment = None;
+    for cell in references.cells.iter() {
+        if cell.range.start() == decl.position {
+            continue;
+        }
+        let use_ = root
+            .covering_element(cell.range)
+            .parent()
+            .and_then(LuaNameExpr::cast)?;
+        let parent = use_.syntax().parent()?;
+        if LuaIndexExpr::can_cast(parent.kind().into()) {
+            continue;
+        }
+        let call = parent.parent().and_then(LuaCallExpr::cast)?;
+        if !is_bound_setmetatable_call(db, file_id, &call) {
+            return None;
+        }
+        let mut args = call.get_args_list()?.get_args();
+        let (Some(target), Some(meta), None) = (args.next(), args.next(), args.next()) else {
+            return None;
+        };
+        if meta.syntax() != use_.syntax() || attachment.is_some() {
+            return None;
+        }
+        attachment = Some(target);
+    }
+    attachment
+}
+
 /// `t` in `setmetatable(t, literal)` or `debug.setmetatable(t, literal)`.
-pub(crate) fn setmetatable_target_of_literal(literal: &LuaTableExpr) -> Option<LuaExpr> {
+pub(crate) fn setmetatable_target_of_literal(
+    db: &DbIndex,
+    file_id: FileId,
+    literal: &LuaTableExpr,
+) -> Option<LuaExpr> {
     let call = literal
         .syntax()
         .parent()
         .and_then(|args| args.parent())
         .and_then(LuaCallExpr::cast)?;
-    if !is_any_setmetatable_call(&call) {
+    if !is_bound_setmetatable_call(db, file_id, &call) {
         return None;
     }
     let mut args = call.get_args_list()?.get_args();
