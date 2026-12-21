@@ -5,7 +5,7 @@ use rowan::TextSize;
 use rustc_hash::FxHashSet;
 
 use crate::db_index::{IndexLookupSource, IndexSourceRoot, widen_literal_type_for_assignment};
-use crate::semantic::member::{LuaMemberInfo, find_members_with_key};
+use crate::semantic::member::{LuaMemberInfo, find_members_with_key, infer_raw_member_type};
 use crate::{
     DbIndex, IndexFunctionSummary, LuaDeclId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId,
     LuaSignatureId, LuaType, TypeOps,
@@ -53,7 +53,25 @@ pub(super) fn infer_function_index_member(
         };
     };
 
-    let reading = (*signature_id, key_name.clone());
+    infer_function_index_by_key(
+        db,
+        receiver_type,
+        *signature_id,
+        signature,
+        summary,
+        &key_name,
+    )
+}
+
+fn infer_function_index_by_key(
+    db: &DbIndex,
+    receiver_type: Option<&LuaType>,
+    signature_id: LuaSignatureId,
+    signature: &crate::LuaSignature,
+    summary: &IndexFunctionSummary,
+    key_name: &LuaMemberKey,
+) -> Option<LuaType> {
+    let reading = (signature_id, key_name.clone());
     if !READING.with(|reading_now| reading_now.borrow_mut().insert(reading.clone())) {
         crate::db_index::derivation::taint();
         return Some(LuaType::Unknown);
@@ -62,10 +80,10 @@ pub(super) fn infer_function_index_member(
     let result = infer_from_summary(
         db,
         receiver_type,
-        *signature_id,
+        signature_id,
         signature,
         summary,
-        &key_name,
+        key_name,
     );
     READING.with(|reading_now| reading_now.borrow_mut().remove(&reading));
     result
@@ -98,10 +116,12 @@ fn infer_from_summary(
     for source in &summary.sources {
         match resolve_source_type(db, receiver_type, signature_id, source) {
             Some(source_type) => {
-                if source_type.is_unknown() || source_type.is_any() {
-                    all_concrete = false;
-                } else if let Some(field_ty) = lookup_widened_field(db, &source_type, key_name) {
+                if let Some(field_ty) =
+                    lookup_widened_field(db, &source_type, key_name, source.raw_index)
+                {
                     found.push(field_ty);
+                } else if !source_has_finite_members(db, &source_type, source.raw_index) {
+                    all_concrete = false;
                 }
             }
             None => all_concrete = false,
@@ -113,9 +133,6 @@ fn infer_from_summary(
             None => all_concrete = false,
             Some(start) => {
                 let mut cur = start;
-                if cur.is_unknown() || cur.is_any() {
-                    all_concrete = false;
-                }
                 let parent_key = LuaMemberKey::Name(walk.parent_field.clone().into());
                 let mut seen: Vec<LuaType> = Vec::new();
                 // No length cap: the walk ends at the chain's end or when a
@@ -125,10 +142,17 @@ fn infer_from_summary(
                         break;
                     }
                     seen.push(cur.clone());
-                    if let Some(field_ty) = lookup_widened_field(db, &cur, key_name) {
+                    if let Some(field_ty) =
+                        lookup_widened_field(db, &cur, key_name, walk.start.raw_index)
+                    {
                         found.push(field_ty);
+                    } else if !source_has_finite_members(db, &cur, walk.start.raw_index) {
+                        all_concrete = false;
                     }
-                    let Some(next) = lookup_field_raw(db, &cur, &parent_key) else {
+                    let Some(next) = lookup_field(db, &cur, &parent_key, walk.raw_parent) else {
+                        if !source_has_finite_members(db, &cur, walk.raw_parent) {
+                            all_concrete = false;
+                        }
                         break;
                     };
                     cur = next;
@@ -197,7 +221,7 @@ fn resolve_source_type(
 
     for field in &source.fields {
         let key = LuaMemberKey::Name(field.clone().into());
-        current = lookup_field_raw(db, &current, &key)?;
+        current = lookup_field(db, &current, &key, false)?;
     }
 
     Some(current)
@@ -207,18 +231,82 @@ fn lookup_widened_field(
     db: &DbIndex,
     source_type: &LuaType,
     key: &LuaMemberKey,
+    raw: bool,
 ) -> Option<LuaType> {
-    find_members_with_key(db, source_type, key.clone(), true)?
-        .into_iter()
-        .map(|member| widen_literal_type_for_assignment(&member.typ))
-        .reduce(|left, right| TypeOps::Union.apply(db, &left, &right))
+    lookup_field(db, source_type, key, raw).map(|typ| widen_literal_type_for_assignment(&typ))
 }
 
-fn lookup_field_raw(db: &DbIndex, source_type: &LuaType, key: &LuaMemberKey) -> Option<LuaType> {
-    find_members_with_key(db, source_type, key.clone(), true)?
+fn lookup_field(
+    db: &DbIndex,
+    source_type: &LuaType,
+    key: &LuaMemberKey,
+    raw: bool,
+) -> Option<LuaType> {
+    if raw {
+        return match source_type {
+            LuaType::Instance(instance) => infer_raw_member_type(
+                db,
+                None,
+                &LuaType::TableConst(instance.get_range().clone()),
+                key,
+            ),
+            _ => infer_raw_member_type(db, None, source_type, key),
+        }
+        .ok();
+    }
+    if let Some(typ) = find_members_with_key(db, source_type, key.clone(), true)
         .into_iter()
+        .flatten()
         .map(|member| member.typ)
         .reduce(|left, right| TypeOps::Union.apply(db, &left, &right))
+    {
+        return Some(typ);
+    }
+
+    // Enumeration does not describe dictionary keys or function-valued
+    // providers. Resolve those cases through their existing semantics.
+    if matches!(source_type, LuaType::TableGeneric(_)) {
+        return infer_raw_member_type(db, None, source_type, key).ok();
+    }
+    let index = match source_type {
+        LuaType::TableConst(range) => {
+            let meta = db.get_metatable_index().get(range)?;
+            let owner = crate::semantic::metatable_member_owner(db, meta);
+            db.get_member_index()
+                .get_member_item(&owner, &LuaMemberKey::metatable_index())?
+                .resolve_type(db)
+                .ok()?
+        }
+        LuaType::Instance(instance) => instance.get_base().clone(),
+        // An empty setmetatable literal can be represented by the index
+        // provider itself rather than a separate wrapper.
+        LuaType::Signature(_) => source_type.clone(),
+        _ => return None,
+    };
+    let LuaType::Signature(id) = index else {
+        return None;
+    };
+    let signature = db.get_signature_index().get(&id)?;
+    let Some(summary) = signature.index_function_summary() else {
+        return Some(match signature_first_return(signature) {
+            LuaType::Nil => LuaType::Unknown,
+            ty => ty,
+        });
+    };
+    infer_function_index_by_key(db, Some(source_type), id, signature, summary, key)
+}
+
+fn source_has_finite_members(db: &DbIndex, typ: &LuaType, raw: bool) -> bool {
+    match typ {
+        LuaType::TableConst(range) => raw || db.get_metatable_index().get(range).is_none(),
+        LuaType::Tuple(_) => true,
+        // A structural object can still include an index signature.
+        LuaType::Object(object) => object.get_index_access().is_empty(),
+        LuaType::Union(union) => union
+            .types()
+            .all(|arm| source_has_finite_members(db, arm, raw)),
+        _ => false,
+    }
 }
 
 /// Indexing consumes only one slot, so do not construct a pack containing
@@ -275,7 +363,7 @@ pub(crate) fn index_function_is_open(
     }
     let concrete = |source: &IndexLookupSource| {
         resolve_source_type(db, receiver_type, *signature_id, source)
-            .is_some_and(|ty| !ty.is_unknown() && !ty.is_any())
+            .is_some_and(|ty| source_has_finite_members(db, &ty, source.raw_index))
     };
     // Open unless every source resolves concretely (then absence is provable).
     !(summary.sources.iter().all(concrete)

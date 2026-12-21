@@ -4228,11 +4228,9 @@ fn metatable_index_points_to_self(db: &DbIndex, metatable: &InFiled<TextRange>) 
         return false;
     };
     let points_to_self = |id: crate::db_index::LuaMemberId| {
-        db.get_type_index()
-            .get_type_cache(&id.into())
-            .is_some_and(|cache| {
-                matches!(cache.as_type(), LuaType::TableConst(index) if index == metatable)
-            })
+        db.get_type_index().get_type_cache(&id.into()).is_some_and(
+            |cache| matches!(cache.as_type(), LuaType::TableConst(index) if index == metatable),
+        )
     };
     match item {
         LuaMemberIndexItem::One(id) => points_to_self(*id),
@@ -4271,14 +4269,45 @@ fn infer_instance_member_walk(
         } else {
             Err(InferFailReason::FieldNotFound)
         };
-        if let Some(previous) = previous_instance {
-            table_member_lookup_guard.instance = previous;
-        }
-        return match own_result {
+        let own_type = match own_result {
             Ok(own_ty) => Ok(TypeOps::Union.apply(db, &own_ty, &field_param_ty)),
             Err(InferFailReason::FieldNotFound) => Ok(field_param_ty),
             Err(err) => Err(err),
         };
+        // The call's argument describes an own value, not a guarantee of
+        // presence. A nil slot still reads through the instance's prototype.
+        let result = match own_type {
+            Ok(own) if own.is_nullable() && !instance_base_is_own_metatable(db, inst) => {
+                // The inner instance holds the shared constructor literal.
+                // Skip that literal's generic initializer: the outer own
+                // value is already specialized to this call's argument.
+                let fallback_source = match origin_type {
+                    LuaType::Instance(inner)
+                        if inner.get_kind() == crate::LuaInstanceKind::Shared =>
+                    {
+                        inner.get_base()
+                    }
+                    other => other,
+                };
+                match infer_member_by_member_key_with_table_guard(
+                    db,
+                    cache,
+                    fallback_source,
+                    index_expr,
+                    infer_guard,
+                    table_member_lookup_guard,
+                ) {
+                    Ok(fallback) => Ok(read_through_to(db, &own, &fallback)),
+                    Err(InferFailReason::FieldNotFound) => Ok(own),
+                    Err(err) => Err(err),
+                }
+            }
+            other => other,
+        };
+        if let Some(previous) = previous_instance {
+            table_member_lookup_guard.instance = previous;
+        }
+        return result;
     }
     let base_result = if instance_base_is_own_metatable(db, inst) {
         Err(InferFailReason::FieldNotFound)
@@ -4401,6 +4430,13 @@ fn infer_constructor_field_param(
             .find_map(glua_parser::LuaCallExpr::cast)
             .filter(|c| c.get_range() == call_range.value)?;
 
+        let mut foreign_cache;
+        let call_cache = if call_range.file_id == cache.get_file_id() {
+            cache
+        } else {
+            foreign_cache = LuaInferCache::new(call_range.file_id, cache.get_config().clone());
+            &mut foreign_cache
+        };
         let arg = if call_expr.is_colon_call() {
             match param_idx.checked_sub(1) {
                 Some(idx) => call_expr.get_args_list()?.get_args().nth(idx),
@@ -4408,6 +4444,16 @@ fn infer_constructor_field_param(
                     LuaExpr::IndexExpr(idx_expr) => idx_expr.get_prefix_expr(),
                     _ => return None,
                 },
+            }
+        } else if let Some(prefix) = call_expr.get_prefix_expr()
+            && matches!(
+                infer_expr(db, call_cache, prefix.clone()).ok()?,
+                LuaType::TableConst(_) | LuaType::Instance(_)
+            )
+        {
+            match param_idx.checked_sub(1) {
+                Some(idx) => call_expr.get_args_list()?.get_args().nth(idx),
+                None => Some(prefix),
             }
         } else {
             call_expr.get_args_list()?.get_args().nth(param_idx)
@@ -4420,13 +4466,7 @@ fn infer_constructor_field_param(
             .then_some(LuaType::Nil);
         };
 
-        let inferred = if call_range.file_id == cache.get_file_id() {
-            infer_expr(db, cache, arg).ok()?
-        } else {
-            let mut foreign_cache =
-                LuaInferCache::new(call_range.file_id, cache.get_config().clone());
-            infer_expr(db, &mut foreign_cache, arg).ok()?
-        };
+        let inferred = infer_expr(db, call_cache, arg).ok()?;
         Some(match inferred {
             LuaType::Variadic(v) => v.get_type(0).cloned().unwrap_or(LuaType::Nil),
             other => other,
