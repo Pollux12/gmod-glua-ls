@@ -44,7 +44,7 @@ mod test {
             ---@param count number
             function Optional(name, count) end
 
-            ---@overload fun(name: string, count: integer)
+            ---@overload fun(name: string, count: number): boolean
             ---@param name string
             ---@param count number
             function Required(name, count) end
