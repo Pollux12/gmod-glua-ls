@@ -25,8 +25,8 @@ fn intersect_type_ref(db: &DbIndex, source: &LuaType, target: &LuaType) -> LuaTy
             LuaType::IntegerConst(*i)
         }
         // number & any number type = the narrower one
-        (LuaType::Number, right) if numeric_intersection_arm(right) => right.clone(),
-        (left, LuaType::Number) if numeric_intersection_arm(left) => (*left).clone(),
+        (LuaType::Number, right) if right.is_number() => right.clone(),
+        (left, LuaType::Number) if left.is_number() => (*left).clone(),
         // string | string const
         (LuaType::String, LuaType::StringConst(s) | LuaType::DocStringConst(s)) => {
             LuaType::StringConst(s.clone())
@@ -118,10 +118,6 @@ fn intersect_type_ref(db: &DbIndex, source: &LuaType, target: &LuaType) -> LuaTy
     }
 }
 
-fn numeric_intersection_arm(typ: &LuaType) -> bool {
-    typ.is_number() || matches!(typ, LuaType::DocIntegerConst(_))
-}
-
 fn union_len(u: &LuaUnionType) -> usize {
     match u {
         LuaUnionType::Nullable(_) => 2,
@@ -206,7 +202,9 @@ fn intersect_unions(db: &DbIndex, left: &Arc<LuaUnionType>, right: &Arc<LuaUnion
             }
             LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) => {
                 right_int_consts.push(r);
-                right_numbers.push(r);
+                if r.is_number() {
+                    right_numbers.push(r);
+                }
             }
             LuaType::FloatConst(_) => {
                 right_numbers.push(r);
@@ -431,12 +429,17 @@ mod tests {
                 let LuaType::Union(right_arms) = &right else {
                     unreachable!()
                 };
+                let expected = if matches!(narrow, LuaType::DocIntegerConst(_)) {
+                    LuaType::Never
+                } else {
+                    narrow.clone()
+                };
                 assert_eq!(
                     pairwise_union_intersect(&db, broad_arms, right_arms),
-                    narrow
+                    expected
                 );
-                assert_eq!(intersect_type(&db, broad.clone(), right.clone()), narrow);
-                assert_eq!(intersect_type(&db, right, broad.clone()), narrow);
+                assert_eq!(intersect_type(&db, broad.clone(), right.clone()), expected);
+                assert_eq!(intersect_type(&db, right, broad.clone()), expected);
             }
         }
     }

@@ -764,9 +764,10 @@ local value = receiver.value
             ---@return Merge<T, U>
             local function combine(lhs, rhs) end
 
+            ---@alias std.RawGet<T, K> unknown
             ---@generic V
             ---@param value V
-            ---@return RawGet<V, 2>
+            ---@return std.RawGet<V, 2>
             local function second(value) end
 
             ---@type [integer, string...]
@@ -778,6 +779,10 @@ local value = receiver.value
         );
         assert!(matches!(ws.local_ty(file, "source"), LuaType::Tuple(tuple)
             if matches!(tuple.get_types().last(), Some(LuaType::Variadic(_)))));
+        assert!(
+            matches!(ws.local_ty(file, "merged"), LuaType::Object(object)
+            if object.get_index_access() == [(LuaType::Integer, LuaType::String)])
+        );
         assert_eq!(ws.local_ty(file, "first"), LuaType::BooleanConst(false));
         assert_eq!(ws.local_ty(file, "tail"), LuaType::String);
     }
