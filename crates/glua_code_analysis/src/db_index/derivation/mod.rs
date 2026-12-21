@@ -2476,6 +2476,13 @@ pub fn set_rhs_read_fallback() -> RhsReadFallbackGuard {
     RhsReadFallbackGuard(RHS_READ_FALLBACK.with(|flag| flag.replace(Some(false))))
 }
 
+/// Whether a fallback read has a consumer on this thread.
+#[inline]
+pub(super) fn tracks_fallback_reads() -> bool {
+    RHS_READ_FALLBACK.with(|flag| flag.get().is_some())
+        || CURRENT.with(|current| current.borrow().is_some())
+}
+
 /// Notes that the right-hand side being evaluated read a local fallback.
 pub fn note_fallback_read() {
     RHS_READ_FALLBACK.with(|flag| {
