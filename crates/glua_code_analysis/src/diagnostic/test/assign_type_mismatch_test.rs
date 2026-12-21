@@ -1997,6 +1997,18 @@ return t
     }
 
     #[test]
+    fn test_appended_rows_on_shaped_array_stay_lenient() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::AssignTypeMismatch,
+            r#"
+                local rows = { { id = 1 }, { id = 2 } }
+                rows[#rows + 1] = { id = 3 }
+            "#
+        ));
+    }
+
+    #[test]
     fn test_cross_file_mapstyle_inferred_tuple_collections_do_not_conflict() {
         let mut ws = VirtualWorkspace::new();
         ws.analysis
