@@ -359,6 +359,18 @@ fn check_object_type_compact_table_const(
                     check_member_value(context, key, None, source_type, &slot_type, check_guard)?;
                     continue;
                 }
+                if db.get_metatable_index().get(table_range).is_some()
+                    && let Some(member) = crate::semantic::member::find_members_with_key(
+                        db,
+                        &LuaType::TableConst(table_range.clone()),
+                        key.clone(),
+                        false,
+                    )
+                    .and_then(|members| members.into_iter().next())
+                {
+                    check_member_value(context, key, None, source_type, &member.typ, check_guard)?;
+                    continue;
+                }
                 if source_type.is_nullable() || source_type.is_any() {
                     continue;
                 } else {
