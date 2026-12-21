@@ -414,7 +414,10 @@ fn infer_binary_expr_add(
     let sum_with_unknown = |unknown_side: &LuaType, other: &LuaType| {
         if unknown_side.is_nil() && has_operator_taking_nil(db, other, BinaryOperator::OpAdd) {
             None
-        } else if other.is_number() || other.is_custom_type() {
+        } else if other.is_number()
+            || matches!(other, LuaType::DocIntegerConst(_))
+            || other.is_custom_type()
+        {
             Some(other.clone())
         } else if other.is_string() {
             Some(LuaType::Number)

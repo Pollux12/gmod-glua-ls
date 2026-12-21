@@ -539,7 +539,10 @@ fn try_analyze_legacy_module_call(analyzer: &mut DeclAnalyzer, expr: &LuaCallExp
     if name_token.get_name_text() != "module"
         || analyzer
             .find_decl("module", name_token.get_position())
-            .is_some_and(|decl| decl.is_local() && !analyzer.localises_global_of_its_name(decl))
+            .is_some_and(|decl| {
+                decl.is_local()
+                    && !analyzer.localises_global_at_module_call(decl, name_token.get_position())
+            })
     {
         return Some(());
     }
