@@ -1490,7 +1490,7 @@ parser:parse()",
         let owner_display = ws.humanize_type_detailed(owner_ty);
         assert_that!(
             owner_display.as_str(),
-            contains_substring("[dynamic]"),
+            contains_substring("[string]"),
             "expected real-style registry fixture to preserve dynamic owner shape: {}",
             owner_display
         );

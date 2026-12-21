@@ -1267,6 +1267,25 @@ fn infer_param_inner(
         return Ok((call_arg_type, ParamInferenceSource::Concrete));
     }
 
+    if cache
+        .as_ref()
+        .is_none_or(|cache| cache.call_site_params_visible())
+        && let Some(typ) = db
+            .get_call_site_param_index()
+            .ordinary_param(signature_id, param_idx)
+    {
+        // Observed table literals provide useful members, but an unannotated
+        // public parameter does not promise only the fields we have seen.
+        let observed_table = matches!(typ, LuaType::TableConst(_))
+            || matches!(typ, LuaType::Union(types) if types.types().any(|ty| matches!(ty, LuaType::TableConst(_))));
+        let source = if observed_table {
+            ParamInferenceSource::Contextual
+        } else {
+            ParamInferenceSource::Concrete
+        };
+        return Ok((typ.clone(), source));
+    }
+
     // A name is a guess for a param no evidence types, and call-site evidence
     // is only complete once the engine run has closed.
     if let Some(param_hint_type) =

@@ -2503,4 +2503,285 @@ mod test {
         assert_eq!(ws.expr_ty("remove_param"), LuaType::Any);
         assert_ne!(ws.expr_ty("undocumented_param"), LuaType::Number);
     }
+
+    #[test]
+    fn ordinary_params_cross_file_methods_and_globals_follow_caller_edits() {
+        let mut ws = VirtualWorkspace::new();
+        let files = ws.def_files(vec![
+            (
+                "lua/autorun/sh_money.lua",
+                r#"
+                Money = {}
+                function Money:SetAmount(amount)
+                    local stored = amount
+                end
+                function Describe(label)
+                    local shown = label
+                end
+                "#,
+            ),
+            (
+                "lua/autorun/sh_use.lua",
+                r#"Money:SetAmount(5); Describe("cash")"#,
+            ),
+        ]);
+        let (callee, caller) = (files[0], files[1]);
+        assert_eq!(ws.local_ty(callee, "stored"), LuaType::Integer);
+        assert_eq!(ws.local_ty(callee, "shown"), LuaType::String);
+        ws.def_file(
+            "lua/autorun/sh_use.lua",
+            r#"Money:SetAmount("five"); Describe(true)"#,
+        );
+        assert_eq!(ws.local_ty(callee, "stored"), LuaType::String);
+        assert_eq!(ws.local_ty(callee, "shown"), LuaType::BooleanConst(true));
+
+        let uri = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_uri(&caller)
+            .unwrap();
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(ws.local_ty(callee, "stored").is_unknown());
+        assert!(ws.local_ty(callee, "shown").is_unknown());
+
+        ws.def_file("lua/autorun/sh_use.lua", "Money:SetAmount(10)");
+        assert_eq!(ws.local_ty(callee, "stored"), LuaType::Integer);
+    }
+
+    #[test]
+    fn ordinary_params_preserve_false_defaulting_and_true_negative() {
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_api.lua";
+        let use_file = "lua/autorun/sh_caller.lua";
+        let provider = r#"
+            ---@param id number
+            local function accepts_id(id) end
+            function Store(id)
+                local saved = id or 42
+                accepts_id(saved)
+            end
+        "#;
+        ws.def_files(vec![(api, provider), (use_file, "Store(false)")]);
+        assert!(ws.check_file_for(crate::DiagnosticCode::ParamTypeMismatch, api, provider));
+        ws.def_file(use_file, "Store(true)");
+        assert!(!ws.check_file_for(crate::DiagnosticCode::ParamTypeMismatch, api, provider));
+        ws.def_file(use_file, "Store(false)");
+        assert!(ws.check_file_for(crate::DiagnosticCode::ParamTypeMismatch, api, provider));
+    }
+
+    #[test]
+    fn ordinary_params_follow_an_inline_closure_value_and_retract_it() {
+        let mut ws = VirtualWorkspace::new();
+        let provider = "lua/autorun/sh_install.lua";
+        let caller = "lua/autorun/sh_install_caller.lua";
+        let source = "Install(function() end)";
+        let files = ws.def_files(vec![
+            (
+                provider,
+                "function Install(onclose) local saved = onclose end",
+            ),
+            (caller, source),
+        ]);
+        assert!(matches!(
+            ws.local_ty(files[0], "saved"),
+            LuaType::Signature(_)
+        ));
+        ws.def_file(caller, "Install(42)");
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::Integer);
+        ws.def_file(caller, source);
+        assert!(matches!(
+            ws.local_ty(files[0], "saved"),
+            LuaType::Signature(_)
+        ));
+        ws.def_file(caller, "");
+        assert!(ws.local_ty(files[0], "saved").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_observed_table_is_not_a_closed_contract() {
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_api.lua";
+        let use_file = "lua/autorun/sh_caller.lua";
+        let provider = r#"
+            function Paint(options)
+                local known = options.label
+                local optional = options.parent
+            end
+        "#;
+        let files = ws.def_files(vec![(api, provider), (use_file, "Paint({ label = 'ok' })")]);
+        assert!(ws.check_type(&LuaType::String, &ws.local_ty(files[0], "known")));
+        assert!(ws.check_file_for(crate::DiagnosticCode::UndefinedField, api, provider));
+        ws.def_file(use_file, "Paint({ label = 42 })");
+        assert!(ws.check_type(&LuaType::Integer, &ws.local_ty(files[0], "known")));
+        assert!(!ws.check_code_for(
+            crate::DiagnosticCode::UndefinedField,
+            "local closed = {label = 42}; local bad = closed.parent"
+        ));
+    }
+
+    #[test]
+    fn ordinary_params_local_table_calls_respect_shadowing_and_receiver_slots() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            local T = {}
+            function T.foo(x)
+                local outer = x
+            end
+            do
+                local T = {}
+                function T:foo(x)
+                    local inner = x
+                end
+                T:foo("inside")
+            end
+            T.foo(42)
+        "#,
+        );
+        assert_eq!(ws.local_ty(file, "outer"), LuaType::IntegerConst(42));
+        assert!(ws.check_type(&LuaType::String, &ws.local_ty(file, "inner")));
+    }
+
+    #[test]
+    fn ordinary_params_follow_producer_removal_and_callee_shift() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/server/collect.lua";
+        let source = "function Collect(value) local result = value end";
+        let callee = ws.def_file(path, source);
+        assert!(ws.local_ty(callee, "result").is_unknown());
+        ws.def_file("lua/autorun/client/other.lua", "Collect(false)");
+        ws.def_file("lua/autorun/server/one.lua", "Collect(1)");
+        assert_eq!(ws.local_ty(callee, "result"), LuaType::Integer);
+        ws.def_file("lua/autorun/server/two.lua", "Collect('money')");
+        assert!(matches!(ws.local_ty(callee, "result"), LuaType::Union(_)));
+        ws.def_file(path, &format!("local shifted = true\n{source}"));
+        ws.def_file("lua/autorun/server/two.lua", "");
+        assert_eq!(ws.local_ty(callee, "result"), LuaType::Integer);
+        ws.def_file("lua/autorun/server/one.lua", "");
+        assert!(ws.local_ty(callee, "result").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_keep_docs_and_retract_incomplete_evidence() {
+        let mut ws = VirtualWorkspace::new();
+        let callee = ws.def_file(
+            "lua/autorun/sh_sink.lua",
+            r#"
+            ---@param label string
+            function Store(label, value)
+                local documented = label
+                local saved = value
+            end
+            Store(false, 1)
+            "#,
+        );
+        let caller = "lua/autorun/sh_writer.lua";
+        ws.def_file(caller, "Store(false, dynamic)");
+        assert_eq!(ws.local_ty(callee, "documented"), LuaType::String);
+        assert!(ws.local_ty(callee, "saved").is_unknown());
+        ws.def_file(caller, "Store(false, 2)");
+        assert_eq!(ws.local_ty(callee, "saved"), LuaType::Integer);
+        ws.def_file(caller, "Store(false)");
+        assert!(ws.local_ty(callee, "saved").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_revise_body_and_return_without_owning_the_declaration() {
+        use crate::db_index::derivation::{DerivationKind, FactKey};
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_record.lua";
+        let caller = "lua/autorun/sh_record_one.lua";
+        let source = "function Record(value) local saved = value return saved end";
+        let files = ws.def_files(vec![
+            (api, source),
+            (caller, "local first = Record(1)"),
+            ("lua/autorun/sh_record_two.lua", "local second = Record(2)"),
+        ]);
+        let check = |ws: &VirtualWorkspace, expected: LuaType| {
+            assert_eq!(ws.local_ty(files[0], "saved"), expected);
+            assert_eq!(ws.local_ty(files[2], "second"), expected);
+        };
+        check(&ws, LuaType::Integer);
+        let db = ws.analysis.compilation.get_db();
+        let graph = db.reader_graph();
+        let ordinary = graph
+            .derivations_of_file(files[0])
+            .flat_map(|id| graph.reads_of(id))
+            .find(|k| matches!(k, FactKey::OrdinaryParam(..)))
+            .unwrap()
+            .clone();
+        let FactKey::OrdinaryParam(id, _) = ordinary else {
+            unreachable!()
+        };
+        let decl = FactKey::SignatureDecl(id);
+        assert!(
+            graph
+                .producers_of_fact(&decl)
+                .any(|d| d.kind == DerivationKind::Source)
+        );
+        assert!(
+            !graph
+                .producers_of_fact(&decl)
+                .any(|d| d.kind == DerivationKind::Closure)
+        );
+        let before = db.fact_fingerprint(&ordinary);
+        ws.def_file(caller, "");
+        assert_eq!(
+            ws.analysis.compilation.get_db().fact_fingerprint(&ordinary),
+            before
+        );
+        check(&ws, LuaType::Integer);
+        ws.def_file(caller, "Record('hi')");
+        assert!(matches!(ws.local_ty(files[0], "saved"), LuaType::Union(_)));
+        ws.def_file(caller, "");
+        check(&ws, LuaType::Integer);
+        ws.def_file(
+            "lua/autorun/sh_record_two.lua",
+            "local second = Record('ok')",
+        );
+        check(&ws, LuaType::String);
+        ws.def_file("lua/autorun/sh_record_two.lua", "");
+        assert!(ws.local_ty(files[0], "saved").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_follow_contract_and_returned_callable_edits() {
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_api.lua";
+        let source = "---@param value string\nfunction Store(value) local saved = value end\nfunction Factory() return function() return 1 end end";
+        let files = ws.def_files(vec![
+            (api, source),
+            (
+                "lua/autorun/sh_client.lua",
+                "Store(true) local callback = Factory() local result = callback()",
+            ),
+        ]);
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::String);
+        assert!(ws.check_type(&LuaType::Integer, &ws.local_ty(files[1], "result")));
+        ws.def_file(
+            api,
+            &source
+                .replace("string", "number")
+                .replace("return 1", "return 'a'"),
+        );
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::Number);
+        assert!(ws.check_type(&LuaType::String, &ws.local_ty(files[1], "result")));
+        let plain = "function Store(value, other) local saved = value end";
+        ws.def_file(api, plain);
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::BooleanConst(true));
+        ws.def_file(api, &plain.replace("value, other", "other, value"));
+        assert!(ws.local_ty(files[0], "saved").is_unknown());
+        let uri = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_uri(&files[0])
+            .unwrap();
+        ws.analysis.update_file_by_uri(&uri, None);
+        let reopened = ws.def_file(api, plain);
+        assert_eq!(ws.local_ty(reopened, "saved"), LuaType::BooleanConst(true));
+    }
 }

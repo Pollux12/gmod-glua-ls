@@ -751,7 +751,19 @@ impl LuaSignature {
 
     /// Whether [`Self::get_return_type`] is `never`.
     pub fn returns_never(&self) -> bool {
-        matches!(self.return_docs.as_slice(), [only] if only.type_ref.is_never())
+        Self::docs_return_never(&self.return_docs)
+    }
+
+    pub(crate) fn set_body_returns(&mut self, id: LuaSignatureId, docs: Vec<LuaDocReturnInfo>) {
+        use crate::db_index::derivation::{self, FactKey};
+        if self.returns_never() || Self::docs_return_never(&docs) {
+            derivation::note_write(|| FactKey::SignatureReturnsNever(id));
+        }
+        self.return_docs = docs;
+    }
+
+    fn docs_return_never(docs: &[LuaDocReturnInfo]) -> bool {
+        matches!(docs, [only] if only.type_ref.is_never())
     }
 
     pub fn get_return_type(&self) -> LuaType {

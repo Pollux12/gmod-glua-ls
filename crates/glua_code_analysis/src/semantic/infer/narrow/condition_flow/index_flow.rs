@@ -497,7 +497,9 @@ fn is_vgui_instance(db: &DbIndex, mut typ: &LuaType) -> bool {
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => {
             crate::semantic::infer::infer_name::type_decl_is_vgui_panel(db, id, 0)
-                || db.get_gmod_class_metadata_index().has_vgui_panel(id.get_name())
+                || db
+                    .get_gmod_class_metadata_index()
+                    .has_vgui_panel(id.get_name())
         }
         _ => false,
     }

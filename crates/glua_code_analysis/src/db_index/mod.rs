@@ -756,9 +756,11 @@ impl DbIndex {
             | K::InferredGuard(_)
             | K::SignatureFile(_)
             | K::ReceiverOutParam(_) => self.signature_index.fact_fingerprint(key),
-            K::Contrib(..) | K::CallSiteFile(_) | K::CallSiteParam(_) | K::CallSiteCallbacks(_) => {
-                self.call_site_param_index.fact_fingerprint(key)
-            }
+            K::OrdinaryParam(..)
+            | K::Contrib(..)
+            | K::CallSiteFile(_)
+            | K::CallSiteParam(_)
+            | K::CallSiteCallbacks(_) => self.call_site_param_index.fact_fingerprint(key),
             K::Module(_)
             | K::ModuleMeta(_)
             | K::ModuleName(_)

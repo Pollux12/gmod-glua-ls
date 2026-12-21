@@ -578,4 +578,119 @@ DrawIcon(0)
             "#,
         ));
     }
+
+    #[test]
+    fn ordinary_parameters_are_hidden_from_call_targets_and_collectors() {
+        use crate::db_index::derivation::FactKey;
+        let mut ws = VirtualWorkspace::new();
+        let foreign = "lua/autorun/sh_user.lua";
+        let api = ws.def_file(
+            "lua/autorun/sh_api.lua",
+            r#"
+            local T = {}
+            function T:run() Apply(T) end
+            function Apply(obj) local seen = obj obj:run() end
+            Apply(T)
+        "#,
+        );
+        for source in [
+            "",
+            "local Foreign = {} function Foreign:run() end Apply(Foreign)",
+            "",
+        ] {
+            ws.def_file(foreign, source);
+            let typ = ws.local_ty(api, "seen");
+            if source.is_empty() {
+                assert!(matches!(typ, crate::LuaType::TableConst(_)), "{typ:?}");
+            } else {
+                assert!(matches!(typ, crate::LuaType::Union(_)), "{typ:?}");
+            }
+            let graph = ws.analysis.compilation.get_db().reader_graph();
+            let mut body = false;
+            let mut target = false;
+            for id in graph.derivations().filter(|id| id.file_id == api) {
+                let reads = graph
+                    .reads_of(id)
+                    .any(|k| matches!(k, FactKey::OrdinaryParam(..)));
+                if matches!(
+                    id.kind,
+                    DerivationKind::CallTarget | DerivationKind::CallSiteParam
+                ) {
+                    assert!(!reads, "{id:?}");
+                    target |= id.kind == DerivationKind::CallTarget;
+                }
+                body |= id.kind == DerivationKind::LocalStat && reads;
+            }
+            assert!(body && target);
+        }
+    }
+    #[test]
+    fn probe_return_edits_preserve_greeter_locality() {
+        let mut ws = gmod_workspace();
+        ws.def_files(vec![(PROBE, PROBE_TEXT), (GREETER, GREETER_TEXT)]);
+        let mut counts = Vec::new();
+        for source in [EDITED_PROBE_TEXT, PROBE_TEXT] {
+            ws.def_file(PROBE, source);
+            counts.push(
+                ws.analysis
+                    .compilation
+                    .last_stats()
+                    .evaluations(DerivationKind::CallSiteParam),
+            );
+            let mut cold = gmod_workspace();
+            cold.def_files(vec![(PROBE, source), (GREETER, GREETER_TEXT)]);
+            assert_eq!(ws.semantic_digest(), cold.semantic_digest());
+            assert_eq!(call_site_records(&ws), call_site_records(&cold));
+            assert!(ws.stale_derivations().is_empty());
+        }
+        assert_eq!(counts, [1, 1]);
+    }
+
+    #[test]
+    fn never_changes_reach_later_arguments() {
+        let ordinary = "local function Throw() return 1 end";
+        for never in [
+            "---@return never\nlocal function Throw() end",
+            "local function Throw() error('stop') end",
+        ] {
+            let program = |provider: &str| {
+                format!(
+                    "{provider}\nfunction Greet(ply) return ply end\nlocal value\nif condition then value = 'ok' else Throw() end\nlocal reached = value\nGreet(Throw())"
+                )
+            };
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def_gmod_call_arg_builtins();
+            let mut states = Vec::new();
+            for provider in [never, ordinary, never] {
+                let text = program(provider);
+                let file = ws.def_file(GREETER, &text);
+                let mut cold = VirtualWorkspace::new_with_init_std_lib();
+                cold.def_gmod_call_arg_builtins();
+                cold.def_file(GREETER, &text);
+                let records = call_site_records(&ws);
+                let ty = ws.local_ty(file, "reached");
+                let evidence = ws
+                    .analysis
+                    .compilation
+                    .get_db()
+                    .get_call_site_param_index()
+                    .iter_file_contributions()
+                    .flat_map(|(_, items)| items)
+                    .find(|c| !c.ordinary)
+                    .and_then(|c| c.param_fact.as_ref())
+                    .map(|f| f.typ().clone());
+                assert_eq!(ty.is_nullable(), provider == ordinary);
+                assert_eq!(
+                    evidence,
+                    (provider == ordinary).then_some(crate::LuaType::IntegerConst(1))
+                );
+                assert_eq!(ws.semantic_digest(), cold.semantic_digest());
+                assert_eq!(records, call_site_records(&cold));
+                assert!(ws.stale_derivations().is_empty());
+                states.push((ty, records));
+            }
+            assert_eq!(states[0], states[2]);
+            assert_ne!(states[0].0, states[1].0);
+        }
+    }
 }

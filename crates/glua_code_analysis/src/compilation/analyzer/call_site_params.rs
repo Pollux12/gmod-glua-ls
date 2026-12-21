@@ -57,7 +57,7 @@ struct ReturnedMemberSignature {
     history: LuaMemberIndexItem,
 }
 
-pub(super) type Contribution = (LuaSignatureId, usize, Option<LuaTypeFact>);
+pub(super) type Contribution = crate::db_index::CallSiteParamContribution;
 
 /// What the lookups of one call's collection share. Lives for one evaluation,
 /// so every read behind a memoised answer is recorded by that evaluation.
@@ -323,20 +323,23 @@ fn collect_vgui_named_callback_receiver_types(
                 kind: LuaInferenceProvenanceKind::ConcreteValue,
                 source,
             };
-            contributions.push((
-                candidate.signature_id,
-                0,
-                Some(LuaTypeFact::new(
-                    LuaType::Def(candidate.receiver_id.clone()),
-                    LuaInferenceConfidence::Certain,
-                    Arc::from([LuaInferenceStep {
-                        event,
-                        support: Arc::from([]),
-                        inferred_type: None,
-                        found_type: None,
-                    }]),
-                )),
-            ));
+            contributions.push(
+                (
+                    candidate.signature_id,
+                    0,
+                    Some(LuaTypeFact::new(
+                        LuaType::Def(candidate.receiver_id.clone()),
+                        LuaInferenceConfidence::Certain,
+                        Arc::from([LuaInferenceStep {
+                            event,
+                            support: Arc::from([]),
+                            inferred_type: None,
+                            found_type: None,
+                        }]),
+                    )),
+                )
+                    .into(),
+            );
         }
     }
 }
@@ -706,6 +709,144 @@ fn implicit_receiver_decl_id(file_id: FileId, closure: &LuaClosureExpr) -> Optio
     Some(LuaDeclId::new(file_id, index_token.get_range().start()))
 }
 
+fn collect_ordinary_params(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call: &LuaCallExpr,
+    prefix: &LuaExpr,
+    args: &[LuaExpr],
+    id: LuaSignatureId,
+    contributions: &mut Vec<Contribution>,
+) {
+    let file = cache.get_file_id();
+    let Some(signature) = db.get_signature_index().get_declared(&id) else {
+        return;
+    };
+    if signature.params.is_empty() || db.get_signature_index().local_func_decl_for(&id).is_some() {
+        return;
+    }
+    let realms = db.get_gmod_infer_index();
+    if realms.get_state_mask_at_offset(&file, call.get_position())
+        != realms.get_state_mask_at_offset(&id.get_file_id(), id.get_position())
+    {
+        return;
+    }
+    let local_table = match prefix {
+        LuaExpr::NameExpr(name)
+            if db
+                .get_reference_index()
+                .get_local_reference(&file)
+                .and_then(|refs| refs.get_decl_id(&name.get_range()))
+                .is_none() =>
+        {
+            false
+        }
+        LuaExpr::IndexExpr(index) if index.get_index_key().is_some_and(|key| !key.is_expr()) => {
+            let Some(LuaExpr::NameExpr(root)) = index.get_prefix_expr() else {
+                return;
+            };
+            if let Some(decl) = db
+                .get_reference_index()
+                .get_local_reference(&file)
+                .and_then(|refs| refs.get_decl_id(&root.get_range()))
+            {
+                if db
+                    .get_decl_index()
+                    .get_decl(&decl)
+                    .and_then(|d| d.table_literal_initializer())
+                    .is_none()
+                {
+                    return;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        _ => return,
+    };
+    let installer = function_summary::installer_summary(db, id);
+    for (idx, name) in signature.params.iter().enumerate() {
+        // The installer owns the precise value of a write projected from
+        // this actual. Ordinary body evidence would widen the same write
+        // and turn the installed literal into a broad scalar.
+        let feeds_installed_value = installer.as_ref().is_some_and(|summary| {
+            summary.effects.iter().any(|effect| {
+                matches!(
+                    effect.rhs,
+                    function_summary::InstallerRhsSource::Param { param_idx }
+                        | function_summary::InstallerRhsSource::ParamField { param_idx, .. }
+                        if usize::from(param_idx) == idx
+                )
+            })
+        });
+        if name == "..."
+            || (idx == 0 && !signature.is_colon_define && (name == "self" || call.is_colon_call()))
+            || signature.param_docs.contains_key(&idx)
+            || has_gmod_param_name_hint(db, id.get_file_id(), name)
+            || feeds_installed_value
+            || is_installer_param(db, id, idx)
+            || is_filled_param(db, id, idx)
+            || is_param_mutated(db, id, idx)
+        {
+            continue;
+        }
+        let arg_idx =
+            idx + usize::from(signature.is_colon_define) - usize::from(call.is_colon_call());
+        let param_fact = args.get(arg_idx).and_then(|arg| {
+            let mut value = unparenthesized_expr(arg);
+            if let LuaExpr::NameExpr(ref name) = value {
+                let refs = db.get_reference_index().get_local_reference(&file)?;
+                let decl = refs.get_decl_id(&name.get_range())?;
+                if refs.get_decl_references(&decl)?.mutable {
+                    return None;
+                }
+                let (0, init) = crate::semantic::local_initializer_expr(db, decl)? else {
+                    return None;
+                };
+                value = unparenthesized(init);
+            }
+            let typ = match value {
+                LuaExpr::LiteralExpr(lit)
+                    if !matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_))) =>
+                {
+                    crate::semantic::infer_literal_expr(db, cache, lit).ok()?
+                }
+                LuaExpr::TableExpr(table) if !table.is_array() => {
+                    LuaType::TableConst(InFiled::new(file, table.get_range()))
+                }
+                LuaExpr::ClosureExpr(closure) => {
+                    // This is the argument value, not inferred params of the
+                    // callback or a dependency on its inferred body result.
+                    LuaType::Signature(LuaSignatureId::from_closure(file, &closure))
+                }
+                _ => return None,
+            };
+            // Boolean literals are flow evidence: widening false would make
+            // an ordinary parameter's `value or default` also return true.
+            let typ = if local_table || matches!(typ, LuaType::BooleanConst(_)) {
+                typ
+            } else {
+                crate::widen_literal_type_for_assignment(&typ)
+            };
+            anchored_arg_contribution(
+                id,
+                idx,
+                InFiled::new(file, arg.get_syntax_id()),
+                typ,
+                LuaInferenceProvenanceKind::ConcreteValue,
+            )?
+            .param_fact
+        });
+        contributions.push(Contribution {
+            signature_id: id,
+            param_idx: idx,
+            param_fact,
+            ordinary: true,
+        });
+    }
+}
+
 fn collect_call_site_param_types(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -730,8 +871,20 @@ fn collect_call_site_param_types(
         &call_args,
         contributions,
     );
+    let target = super::call_target::call_target_of(db, file_id, &call_expr);
+    if let Some(id) = target.as_ref().and_then(|t| t.declared) {
+        collect_ordinary_params(
+            db,
+            cache,
+            &call_expr,
+            &prefix_expr,
+            &call_args,
+            id,
+            contributions,
+        );
+    }
     let prefix_signatures =
-        signature_ids_from_call_prefix(db, cache, scope, file_id, &call_expr, &prefix_expr);
+        signature_ids_from_call_prefix(db, cache, scope, file_id, &call_expr, &prefix_expr, target);
     let mut signature_ids = prefix_signatures.signature_ids;
     let lookup_kind = prefix_signatures.lookup_kind;
     if signature_ids.is_empty()
@@ -884,7 +1037,7 @@ fn collect_call_site_param_types(
             }
             let Some(arg) = arg else {
                 if lookup_kind == SignatureLookupKind::Direct {
-                    contributions.push((signature_id, param_idx, None));
+                    contributions.push((signature_id, param_idx, None).into());
                 }
                 continue;
             };
@@ -901,7 +1054,7 @@ fn collect_call_site_param_types(
             .filter(|(typ, _)| argument_type_is_usable(signature, param_idx, typ));
             let Some((arg_type, provenance_kind)) = arg_type else {
                 if lookup_kind == SignatureLookupKind::Direct {
-                    contributions.push((signature_id, param_idx, None));
+                    contributions.push((signature_id, param_idx, None).into());
                 }
                 continue;
             };
@@ -2086,21 +2239,24 @@ fn anchored_arg_contribution(
         param_idx: u16::try_from(param_idx).ok()?,
     };
     let event = LuaInferenceEventId { node, kind, source };
-    Some((
-        signature_id,
-        param_idx,
-        Some(LuaTypeFact::new(
-            arg_type.clone(),
-            LuaInferenceConfidence::Anchored,
-            vec![LuaInferenceStep {
-                event,
-                support: vec![].into(),
-                inferred_type: Some(Arc::new(arg_type)),
-                found_type: None,
-            }]
+    Some(
+        (
+            signature_id,
+            param_idx,
+            Some(LuaTypeFact::new(
+                arg_type.clone(),
+                LuaInferenceConfidence::Anchored,
+                vec![LuaInferenceStep {
+                    event,
+                    support: vec![].into(),
+                    inferred_type: Some(Arc::new(arg_type)),
+                    found_type: None,
+                }]
+                .into(),
+            )),
+        )
             .into(),
-        )),
-    ))
+    )
 }
 
 /// What a hook emission hands the installers registered under its name: the
@@ -2238,20 +2394,23 @@ fn collect_direct_callback_param_types(
                 kind: LuaInferenceProvenanceKind::ConcreteValue,
                 source: callback_arg.source.clone(),
             };
-            contributions.push((
-                target_signature_id,
-                target_param_idx,
-                Some(LuaTypeFact::new(
-                    callback_arg.typ.clone(),
-                    LuaInferenceConfidence::Certain,
-                    Arc::from([LuaInferenceStep {
-                        event,
-                        support: Arc::from([]),
-                        inferred_type: None,
-                        found_type: None,
-                    }]),
-                )),
-            ));
+            contributions.push(
+                (
+                    target_signature_id,
+                    target_param_idx,
+                    Some(LuaTypeFact::new(
+                        callback_arg.typ.clone(),
+                        LuaInferenceConfidence::Certain,
+                        Arc::from([LuaInferenceStep {
+                            event,
+                            support: Arc::from([]),
+                            inferred_type: None,
+                            found_type: None,
+                        }]),
+                    )),
+                )
+                    .into(),
+            );
         }
     }
 }
@@ -2449,21 +2608,24 @@ fn collect_exact_colon_receiver_type(
         kind: LuaInferenceProvenanceKind::ContextualUnknown,
         source: InFiled::new(file_id, receiver_expr.get_syntax_id()),
     };
-    contributions.push((
-        signature_id,
-        0,
-        Some(LuaTypeFact::new(
-            receiver_type.clone(),
-            LuaInferenceConfidence::Anchored,
-            vec![LuaInferenceStep {
-                event,
-                support: vec![].into(),
-                inferred_type: Some(Arc::new(receiver_type)),
-                found_type: None,
-            }]
+    contributions.push(
+        (
+            signature_id,
+            0,
+            Some(LuaTypeFact::new(
+                receiver_type.clone(),
+                LuaInferenceConfidence::Anchored,
+                vec![LuaInferenceStep {
+                    event,
+                    support: vec![].into(),
+                    inferred_type: Some(Arc::new(receiver_type)),
+                    found_type: None,
+                }]
+                .into(),
+            )),
+        )
             .into(),
-        )),
-    ));
+    );
     Some(())
 }
 
@@ -2845,9 +3007,9 @@ fn signature_ids_from_call_prefix(
     file_id: FileId,
     call_expr: &LuaCallExpr,
     prefix_expr: &LuaExpr,
+    target: Option<LuaCallTarget>,
 ) -> CallPrefixSignatures {
     let call_position = call_expr.get_position();
-    let target = super::call_target::call_target_of(db, file_id, call_expr);
     let target_declared = target.as_ref().and_then(|target| target.declared);
     match prefix_expr {
         LuaExpr::NameExpr(name_expr) => {

@@ -20,6 +20,7 @@ pub struct CallSiteParamContribution {
     pub signature_id: LuaSignatureId,
     pub param_idx: usize,
     pub param_fact: Option<LuaTypeFact>,
+    pub(crate) ordinary: bool,
 }
 
 struct CallSiteParamAccumulator {
@@ -66,7 +67,86 @@ impl CallSiteParamAccumulator {
     }
 }
 
-type ParamSlot = (LuaSignatureId, usize);
+/// Ordinary inference reads only the folded type. Callers retain their own
+/// evidence; do not clone every caller's provenance on each refold.
+fn fold_ordinary_param<'a>(
+    mut facts: impl Iterator<Item = Option<&'a LuaTypeFact>>,
+) -> Option<LuaTypeFact> {
+    let first = facts.next()??;
+    let mut confidence = first.confidence();
+    let scalar = matches!(
+        first.typ(),
+        LuaType::Integer | LuaType::Number | LuaType::String | LuaType::Boolean
+    );
+    let mut types = Vec::new();
+    for fact in facts {
+        let fact = fact?;
+        confidence = confidence.max(fact.confidence());
+        if !scalar || fact.typ() != first.typ() {
+            if types.is_empty() {
+                types.push(first.typ().clone());
+            }
+            types.push(fact.typ().clone());
+        }
+    }
+    let typ = if types.is_empty() {
+        first.typ().clone()
+    } else {
+        LuaType::from_inferred_vec(types)
+    };
+    Some(LuaTypeFact::from_normalized_parts(
+        typ,
+        confidence,
+        None,
+        Arc::from([]),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ParamKey {
+    idx: usize,
+    ordinary: bool,
+}
+
+impl ParamKey {
+    fn fact(self, id: LuaSignatureId) -> FactKey {
+        if self.ordinary {
+            FactKey::OrdinaryParam(
+                id,
+                u32::try_from(self.idx).expect("param index fits in u32"),
+            )
+        } else {
+            FactKey::contrib(id, self.idx)
+        }
+    }
+}
+
+type ParamSlot = (LuaSignatureId, ParamKey);
+
+impl CallSiteParamContribution {
+    fn slot(&self) -> ParamSlot {
+        (
+            self.signature_id,
+            ParamKey {
+                idx: self.param_idx,
+                ordinary: self.ordinary,
+            },
+        )
+    }
+}
+
+impl From<(LuaSignatureId, usize, Option<LuaTypeFact>)> for CallSiteParamContribution {
+    fn from(
+        (signature_id, param_idx, param_fact): (LuaSignatureId, usize, Option<LuaTypeFact>),
+    ) -> Self {
+        Self {
+            signature_id,
+            param_idx,
+            param_fact,
+            ordinary: false,
+        }
+    }
+}
 
 /// Where a file's evidence comes from: one call, or its callback receivers.
 /// Ordered as a walk of the tree meets the calls (by start, the outer of two
@@ -118,7 +198,7 @@ pub struct CallSiteParamIndex {
     /// parameter → the sources contributing evidence for it.
     contributors: CowShards<ParamSlot, BTreeSet<(FileId, EvidenceSource)>>,
     /// signature → param index → the folded fact.
-    inferred_params: CowShards<LuaSignatureId, HashMap<usize, LuaTypeFact>>,
+    inferred_params: CowShards<LuaSignatureId, HashMap<ParamKey, LuaTypeFact>>,
     /// file → the other files whose evidence names one of its identities: a
     /// callee signature, or a table, signature or node its types and
     /// provenance name.
@@ -135,25 +215,33 @@ impl CallSiteParamIndex {
         &mut self,
         file_id: FileId,
         range: TextRange,
-        contributions: Vec<(LuaSignatureId, usize, Option<LuaTypeFact>)>,
+        contributions: Vec<impl Into<CallSiteParamContribution>>,
     ) {
-        self.set_source(file_id, EvidenceSource::call(range), contributions);
+        self.set_source(
+            file_id,
+            EvidenceSource::call(range),
+            contributions.into_iter().map(Into::into).collect(),
+        );
     }
 
     /// Replaces the evidence the callback receivers of `file_id` contribute.
     pub fn set_callback_contributions(
         &mut self,
         file_id: FileId,
-        contributions: Vec<(LuaSignatureId, usize, Option<LuaTypeFact>)>,
+        contributions: Vec<impl Into<CallSiteParamContribution>>,
     ) {
-        self.set_source(file_id, EvidenceSource::Callbacks, contributions);
+        self.set_source(
+            file_id,
+            EvidenceSource::Callbacks,
+            contributions.into_iter().map(Into::into).collect(),
+        );
     }
 
     fn set_source(
         &mut self,
         file_id: FileId,
         source: EvidenceSource,
-        contributions: Vec<(LuaSignatureId, usize, Option<LuaTypeFact>)>,
+        contributions: Vec<CallSiteParamContribution>,
     ) {
         let mut slots = self.take_source(file_id, source);
         if contributions.is_empty() {
@@ -165,18 +253,8 @@ impl CallSiteParamIndex {
         }
         derivation::note_write(|| source.fact_key(file_id));
         derivation::note_write(|| FactKey::CallSiteFile(file_id));
-        let contributions = contributions
-            .into_iter()
-            .map(
-                |(signature_id, param_idx, param_fact)| CallSiteParamContribution {
-                    signature_id,
-                    param_idx,
-                    param_fact,
-                },
-            )
-            .collect::<Vec<_>>();
         for contribution in &contributions {
-            let slot = (contribution.signature_id, contribution.param_idx);
+            let slot = contribution.slot();
             self.contributors
                 .entry(slot)
                 .or_default()
@@ -288,7 +366,7 @@ impl CallSiteParamIndex {
     ) -> HashSet<ParamSlot> {
         let mut slots = HashSet::default();
         for contribution in contributions {
-            let slot = (contribution.signature_id, contribution.param_idx);
+            let slot = contribution.slot();
             if let Some(sources) = self.contributors.get_mut(&slot) {
                 sources.remove(&(file_id, source));
                 if sources.is_empty() {
@@ -346,7 +424,7 @@ impl CallSiteParamIndex {
                 .filter_map(|index| index.file_contributions.get(&file_id))
             {
                 for contribution in held.sources.values().flatten() {
-                    let slot = (contribution.signature_id, contribution.param_idx);
+                    let slot = contribution.slot();
                     let other_changed = [self, frozen]
                         .into_iter()
                         .filter_map(|index| index.contributors.get(&slot))
@@ -365,38 +443,40 @@ impl CallSiteParamIndex {
     /// then source order.
     fn refold(&mut self, slots: HashSet<ParamSlot>) {
         for (signature_id, param_idx) in slots {
-            derivation::note_write(|| FactKey::contrib(signature_id, param_idx));
-            let mut accumulator: Option<CallSiteParamAccumulator> = None;
-            let mut complete = true;
-            for (file_id, source) in self
+            derivation::note_write(|| param_idx.fact(signature_id));
+            let facts = self
                 .contributors
                 .get(&(signature_id, param_idx))
                 .into_iter()
                 .flatten()
-            {
-                for contribution in self.file_contributions[file_id].sources[source]
-                    .iter()
-                    .filter(|contribution| {
-                        contribution.signature_id == signature_id
-                            && contribution.param_idx == param_idx
-                    })
-                {
-                    let Some(fact) = &contribution.param_fact else {
+                .flat_map(|(file_id, source)| &self.file_contributions[file_id].sources[source])
+                .filter(|contribution| contribution.slot() == (signature_id, param_idx))
+                .map(|contribution| contribution.param_fact.as_ref());
+            let folded = if param_idx.ordinary {
+                fold_ordinary_param(facts)
+            } else {
+                let mut accumulator: Option<CallSiteParamAccumulator> = None;
+                let mut complete = true;
+                for fact in facts {
+                    let Some(fact) = fact else {
                         complete = false;
-                        continue;
+                        break;
                     };
                     match &mut accumulator {
                         Some(accumulator) => accumulator.push(fact),
                         None => accumulator = Some(CallSiteParamAccumulator::new(fact)),
                     }
                 }
-            }
-            match accumulator.filter(|_| complete) {
-                Some(accumulator) => {
+                accumulator
+                    .filter(|_| complete)
+                    .map(CallSiteParamAccumulator::finish)
+            };
+            match folded {
+                Some(fact) => {
                     self.inferred_params
                         .entry(signature_id)
                         .or_default()
-                        .insert(param_idx, accumulator.finish());
+                        .insert(param_idx, fact);
                 }
                 None => {
                     if let Some(params) = self.inferred_params.get_mut(&signature_id) {
@@ -450,7 +530,11 @@ impl CallSiteParamIndex {
                                 .inspect(|_| moved = true)
                                 .unwrap_or_else(|| fact.clone())
                         });
-                        (signature_id, contribution.param_idx, param_fact)
+                        CallSiteParamContribution {
+                            signature_id,
+                            param_fact,
+                            ..*contribution
+                        }
                     })
                     .collect::<Vec<_>>();
                 if lost {
@@ -475,7 +559,7 @@ impl CallSiteParamIndex {
             .flat_map(|(signature_id, params)| {
                 params
                     .iter()
-                    .map(move |(param_idx, fact)| (signature_id, *param_idx, fact))
+                    .map(move |(param_idx, fact)| (signature_id, param_idx.idx, fact))
             })
     }
 
@@ -504,19 +588,40 @@ impl CallSiteParamIndex {
         param_idx: usize,
     ) -> Option<&LuaTypeFact> {
         derivation::note_read(|| FactKey::contrib(*signature_id, param_idx));
-        self.inferred_param(signature_id, param_idx)
+        self.inferred_param(
+            signature_id,
+            ParamKey {
+                idx: param_idx,
+                ordinary: false,
+            },
+        )
     }
 
     /// Whether any call or callback receiver contributed evidence for the parameter, typed or not.
     pub fn has_param_evidence(&self, signature_id: &LuaSignatureId, param_idx: usize) -> bool {
         derivation::note_read(|| FactKey::contrib(*signature_id, param_idx));
-        self.contributors.contains_key(&(*signature_id, param_idx))
+        self.contributors.contains_key(&(
+            *signature_id,
+            ParamKey {
+                idx: param_idx,
+                ordinary: false,
+            },
+        ))
+    }
+
+    pub(crate) fn ordinary_param(&self, id: LuaSignatureId, idx: usize) -> Option<&LuaType> {
+        let key = ParamKey {
+            idx,
+            ordinary: true,
+        };
+        derivation::note_read(|| key.fact(id));
+        self.inferred_param(&id, key).map(LuaTypeFact::typ)
     }
 
     fn inferred_param(
         &self,
         signature_id: &LuaSignatureId,
-        param_idx: usize,
+        param_idx: ParamKey,
     ) -> Option<&LuaTypeFact> {
         self.inferred_params
             .get(signature_id)
@@ -535,16 +640,32 @@ impl CallSiteParamIndex {
             return events;
         };
         for contribution in held.sources.values().flatten() {
-            let Some(fact) =
-                self.get_inferred_param_fact(&contribution.signature_id, contribution.param_idx)
-            else {
+            let (id, key) = contribution.slot();
+            derivation::note_read(|| key.fact(id));
+            let Some(fact) = self.inferred_param(&id, key) else {
                 continue;
             };
+            let Some(source_fact) = &contribution.param_fact else {
+                continue;
+            };
+            // Attach the caller's original step to the aggregate type for
+            // any consumer of its inference events.
+            let ordinary_fact;
+            let fact = if key.ordinary {
+                ordinary_fact = LuaTypeFact::from_normalized_parts(
+                    fact.typ().clone(),
+                    fact.confidence(),
+                    None,
+                    source_fact.provenance().into(),
+                );
+                &ordinary_fact
+            } else {
+                fact
+            };
             events.extend(
-                contribution
-                    .param_fact
+                source_fact
+                    .provenance()
                     .iter()
-                    .flat_map(|fact| fact.provenance())
                     .filter(|step| step.event.source.file_id == file_id)
                     .map(|step| LuaInferenceDiagnosticEvent {
                         event: step.event.clone(),
@@ -567,8 +688,21 @@ impl CallSiteParamIndex {
 
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
         match key {
+            FactKey::OrdinaryParam(id, idx) => derivation::fingerprint_opt(
+                self.inferred_param(
+                    id,
+                    ParamKey {
+                        idx: *idx as usize,
+                        ordinary: true,
+                    },
+                )
+                .map(LuaTypeFact::typ),
+            ),
             FactKey::Contrib(signature_id, param_idx) => {
-                let param_idx = *param_idx as usize;
+                let param_idx = ParamKey {
+                    idx: *param_idx as usize,
+                    ordinary: false,
+                };
                 if self.contributors.contains_key(&(*signature_id, param_idx)) {
                     derivation::fingerprint_of(
                         &self
@@ -635,7 +769,7 @@ impl LuaIndex for CallSiteParamIndex {
 
     fn clear(&mut self) {
         for (signature_id, param_idx) in self.contributors.keys() {
-            derivation::note_write(|| FactKey::contrib(*signature_id, *param_idx));
+            derivation::note_write(|| param_idx.fact(*signature_id));
         }
         for (file_id, held) in self.file_contributions.iter() {
             derivation::note_write(|| FactKey::CallSiteFile(*file_id));

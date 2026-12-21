@@ -270,7 +270,7 @@ fn infer_expr_miss(
     }
 }
 
-fn infer_literal_expr(
+pub(crate) fn infer_literal_expr(
     db: &DbIndex,
     config: &mut LuaInferCache,
     expr: LuaLiteralExpr,

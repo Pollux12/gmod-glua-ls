@@ -3319,11 +3319,12 @@ mod test_i2a_more {
     #[test]
     fn mixed_function_keeps_legacy_ordinary_write_and_installed_computed_and_value_keys() {
         let mut ws = workspace();
-        ws.def_file(
+        let provider = ws.def_file(
             "lua/autorun/sh_mixed_lib.lua",
             r#"
                 Shared = Shared or {}
-                function Shared.Build(key, flag, value)
+                function Shared.Build(key, flag, value, unrelated)
+                    local direct_evidence = unrelated
                     if flag then
                         Shared["Entry" .. key] = 42
                     end
@@ -3338,7 +3339,7 @@ mod test_i2a_more {
             "lua/autorun/sh_mixed_call.lua",
             r#"
                 function Shared.Init()
-                    Shared.Build("One", true, "value")
+                    Shared.Build("One", true, "value", 99)
                 end
             "#,
         );
@@ -3351,6 +3352,7 @@ mod test_i2a_more {
                 local primary = Shared.Primary
             "#,
         );
+        assert_eq!(ws.local_ty(provider, "direct_evidence"), LuaType::Integer);
         let entry = ws.local_ty(reader_id, "entry");
         assert!(
             type_contains_integer_literal(&entry, 42) && entry.is_nullable(),
