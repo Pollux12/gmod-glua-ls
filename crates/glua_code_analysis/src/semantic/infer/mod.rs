@@ -74,7 +74,7 @@ use rowan::TextRange;
 use smol_str::SmolStr;
 
 use crate::{
-    InFiled, InferGuard, LuaMemberKey, VariadicType, analysis_stack_exhausted,
+    FileId, InFiled, InferGuard, LuaMemberKey, VariadicType, analysis_stack_exhausted,
     db_index::{DbIndex, LuaOperator, LuaOperatorMetaMethod, LuaSignatureId, LuaType},
 };
 
@@ -345,60 +345,67 @@ fn infer_metamethod_result(
     db: &DbIndex,
     operand: &LuaType,
     op: LuaOperatorMetaMethod,
+    site: Option<(FileId, &LuaExpr)>,
 ) -> Option<InferResult> {
-    let key = crate::LuaMemberKey::name(op.metatable_name()?);
-    let mut owners = Vec::new();
-    collect_metatable_owners(db, operand, &mut owners);
-    owners.into_iter().find_map(|owner| {
-        let member = db
-            .get_member_index()
-            .get_current_owner_members_for_key(&owner, &key)
-            .into_iter()
-            .next()?;
-        let metamethod = db
-            .get_type_index()
-            .get_type_cache(&member.get_id().into())?
-            .as_type()
-            .clone();
-        match metamethod {
-            LuaType::Signature(signature_id) => {
-                let signature = db.get_signature_index().get(&signature_id)?;
-                Some(if signature.is_resolve_return() {
-                    Ok(first_value(db, signature.get_return_type()))
-                } else {
-                    Err(InferFailReason::UnResolveSignatureReturn(signature_id))
-                })
-            }
-            LuaType::DocFunction(func) => Some(Ok(first_value(db, func.get_ret().clone()))),
-            _ => None,
+    let owner = match (operand, site) {
+        (LuaType::TableConst(table), Some((file_id, expr))) => {
+            infer_call::local_metatable_at_use(db, file_id, expr, table)
         }
-    })
+        (LuaType::Instance(instance), Some((file_id, expr))) => {
+            infer_call::local_metatable_at_use(db, file_id, expr, instance.get_range())
+        }
+        _ => None,
+    };
+    let owner = match owner {
+        Some(infer_call::LocalMetatable::Table(mt)) => {
+            crate::semantic::metatable_member_owner(db, &mt)
+        }
+        Some(infer_call::LocalMetatable::Absent) => return None,
+        Some(infer_call::LocalMetatable::Unknown) => return Some(Ok(LuaType::Unknown)),
+        None => metatable_owner(db, operand)?,
+    };
+    let key = crate::LuaMemberKey::name(op.metatable_name()?);
+    let site = site.map(|(file_id, expr)| InFiled::new(file_id, expr.get_position()));
+    let metamethod = match infer_call::raw_metatable_member(db, &owner, &key, site) {
+        Ok(typ) => typ,
+        Err(InferFailReason::FieldNotFound) => return None,
+        Err(reason) => return Some(Err(reason)),
+    };
+    match metamethod {
+        LuaType::Signature(signature_id) => {
+            let signature = db.get_signature_index().get(&signature_id)?;
+            Some(if signature.is_resolve_return() {
+                Ok(first_value(db, signature.get_return_type()))
+            } else {
+                Err(InferFailReason::UnResolveSignatureReturn(signature_id))
+            })
+        }
+        LuaType::DocFunction(func) => Some(Ok(first_value(db, func.get_ret().clone()))),
+        _ => None,
+    }
 }
 
-fn collect_metatable_owners(
-    db: &DbIndex,
-    operand: &LuaType,
-    owners: &mut Vec<crate::LuaMemberOwner>,
-) {
+fn metatable_owner(db: &DbIndex, operand: &LuaType) -> Option<crate::LuaMemberOwner> {
     match operand {
-        LuaType::TableConst(table) => {
-            if let Some(metatable) = db.get_metatable_index().get(table) {
-                owners.push(crate::semantic::metatable_member_owner(db, metatable));
-            }
-        }
+        LuaType::TableConst(table) => db
+            .get_metatable_index()
+            .get(table)
+            .map(|mt| crate::semantic::metatable_member_owner(db, mt)),
         LuaType::Instance(instance) => {
             if let Some(metatable) = db.get_metatable_index().get(instance.get_range()) {
-                owners.push(crate::semantic::metatable_member_owner(db, metatable));
+                Some(crate::semantic::metatable_member_owner(db, metatable))
             } else if let base @ (LuaType::Ref(_) | LuaType::Def(_) | LuaType::Instance(_)) =
                 instance.get_base()
             {
-                collect_metatable_owners(db, base, owners);
+                metatable_owner(db, base)
+            } else {
+                None
             }
         }
         LuaType::Ref(type_id) | LuaType::Def(type_id) => {
-            owners.push(crate::LuaMemberOwner::Type(type_id.clone()));
+            Some(crate::LuaMemberOwner::Type(type_id.clone()))
         }
-        _ => {}
+        _ => None,
     }
 }
 
