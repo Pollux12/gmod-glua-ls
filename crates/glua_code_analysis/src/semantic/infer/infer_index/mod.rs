@@ -1,4 +1,6 @@
+mod function_index;
 mod infer_array;
+pub(crate) use function_index::{code_index_function, index_function_is_open};
 pub(crate) use infer_array::{check_index_in_range, check_iter_var_range};
 
 use glua_parser::{
@@ -1597,13 +1599,28 @@ fn infer_table_member(
     }
 
     let prev_saw_cycle = std::mem::replace(&mut table_member_lookup_guard.saw_cycle, false);
-    let result = infer_table_member_owner(
+    let mut result = infer_table_member_owner(
         db,
         cache,
         inst.clone(),
-        index_expr,
+        index_expr.clone(),
         table_member_lookup_guard,
     );
+    if let Ok(own) = &result
+        && has_metatable
+        && let Some(index_key) = index_expr.get_index_key()
+        && reads_through(db, cache, &index_key, own)
+        && let Ok(fallback) = infer_table_metatable_member(
+            db,
+            cache,
+            &inst,
+            index_expr,
+            &index_key,
+            table_member_lookup_guard,
+        )
+    {
+        result = Ok(read_through_to(db, own, &fallback));
+    }
     let saw_recursive_class = table_member_lookup_guard.saw_cycle;
     table_member_lookup_guard.saw_cycle = prev_saw_cycle || saw_recursive_class;
     let walk = table_member_lookup_guard
@@ -1621,6 +1638,28 @@ fn infer_table_member(
     }
     table_member_lookup_guard.remove(&inst);
     result
+}
+
+/// Whether a nullable own member still reads through the metatable: the own
+/// value may be absent, so the fallback is part of the answer. A dynamic key
+/// never names this member, so it does not read through.
+fn reads_through(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    key: &LuaIndexKey,
+    own: &LuaType,
+) -> bool {
+    own.is_nullable() && (own.is_nil() || !LuaMemberKey::index_key_is_dynamic(db, cache, key))
+}
+
+fn read_through_to(db: &DbIndex, own: &LuaType, fallback: &LuaType) -> LuaType {
+    if fallback.is_nil() {
+        return own.clone();
+    }
+    // A nil own value reaches every possible value of the fallback,
+    // including nil. Keep its non-nil alternatives as well as our own.
+    let present = TypeOps::Remove.apply(db, own, &LuaType::Nil);
+    TypeOps::Union.apply(db, &present, fallback)
 }
 
 fn infer_table_member_owner(
@@ -2078,7 +2117,7 @@ fn infer_table_metatable_member(
         .ok_or(InferFailReason::FieldNotFound)?;
 
     let meta_owner = crate::semantic::metatable_member_owner(db, metatable);
-    let index_member_key = LuaMemberKey::name("__index");
+    let index_member_key = LuaMemberKey::metatable_index();
     // Writers that disagree (one table here, another there) are looked up
     // through each of them, the way the runtime reads whichever one is set.
     match infer_owner_raw_member_type_with_realm_cached(
@@ -2096,6 +2135,15 @@ fn infer_table_metatable_member(
                     super::infer_call::MetatableIndexCandidate::Supported(index_type) => index_type,
                     super::infer_call::MetatableIndexCandidate::Unsupported => index_type,
                 };
+            let table_ty = LuaType::TableConst(table_range.clone());
+            if let Some(typ) = function_index::infer_function_index_member(
+                db,
+                Some(&table_ty),
+                &index_type,
+                index_key,
+            ) {
+                return Ok(typ);
+            }
             if !metatable_index_type_points_to_table(&index_type, table_range)
                 && let Ok(typ) = infer_member_by_member_key_with_table_guard(
                     db,
@@ -3272,7 +3320,26 @@ fn infer_custom_type_member(
         }
     }
 
-    let resolve_dynamic_field = if table_member_lookup_guard.inherited {
+    // Read through one object a call made of the class, the class passes down
+    // the fields written on it, not those other objects' writes put there.
+    let through_made = table_member_lookup_guard
+        .instance
+        .as_ref()
+        .is_some_and(|instance| {
+            fn is_class(typ: &LuaType) -> bool {
+                match typ {
+                    LuaType::Ref(_) | LuaType::Def(_) => true,
+                    LuaType::Instance(inner) => is_class(inner.get_base()),
+                    _ => false,
+                }
+            }
+            instance.get_kind() == crate::LuaInstanceKind::Made
+                && match instance.get_base() {
+                    LuaType::Union(union) => union.types().all(is_class),
+                    base => is_class(base),
+                }
+        });
+    let resolve_dynamic_field = if table_member_lookup_guard.inherited || through_made {
         resolve_inherited_dynamic_field_member
     } else {
         resolve_dynamic_field_member
@@ -4088,6 +4155,45 @@ fn shared_instance(inst: &LuaInstanceType) -> bool {
     matches!(inst.get_base(), LuaType::Union(_) | LuaType::Instance(_))
 }
 
+/// A metatable provides metamethods, never member reads: when an instance's
+/// base is the very table bound as the instance's own metatable, the base is
+/// not a member source for it — own members come from the instance's range
+/// and inherited members resolve through the binding. The one exception is
+/// the self-referential class idiom (`mt.__index = mt`), where the metatable's
+/// declared fields are reachable through `__index` and stay member answers.
+pub(crate) fn instance_base_is_own_metatable(db: &DbIndex, inst: &LuaInstanceType) -> bool {
+    let LuaType::TableConst(table) = inst.get_base() else {
+        return false;
+    };
+    let Some(metatable) = db.get_metatable_index().get(inst.get_range()) else {
+        return false;
+    };
+    if metatable != table || metatable == inst.get_range() {
+        return false;
+    }
+    !metatable_index_points_to_self(db, &metatable)
+}
+
+/// Whether any writer binds the metatable's `__index` to the metatable
+/// itself, so its fields answer reads through the `__index` chain.
+fn metatable_index_points_to_self(db: &DbIndex, metatable: &InFiled<TextRange>) -> bool {
+    let Some(item) = db.get_member_index().get_member_item(
+        &LuaMemberOwner::Element(metatable.clone()),
+        &LuaMemberKey::metatable_index(),
+    ) else {
+        return false;
+    };
+    let points_to_self = |id: crate::db_index::LuaMemberId| {
+        db.get_type_index().get_type_cache(&id.into()).is_some_and(
+            |cache| matches!(cache.as_type(), LuaType::TableConst(index) if index == metatable),
+        )
+    };
+    match item {
+        LuaMemberIndexItem::One(id) => points_to_self(*id),
+        LuaMemberIndexItem::Many(ids) => ids.iter().copied().any(points_to_self),
+    }
+}
+
 fn infer_instance_member_walk(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -4103,14 +4209,74 @@ fn infer_instance_member_walk(
             .instance
             .replace(Arc::new(inst.clone()))
     });
-    let base_result = infer_member_by_member_key_with_table_guard(
-        db,
-        cache,
-        origin_type,
-        index_expr.clone(),
-        infer_guard,
-        table_member_lookup_guard,
-    );
+    if inst.get_kind() != crate::LuaInstanceKind::Shared
+        && let Some(field_param_ty) = infer_constructor_field_param(db, cache, inst, &index_expr)
+    {
+        let own_result = if table_member_lookup_guard.insert(range.clone()) {
+            let res = infer_table_member_owner(
+                db,
+                cache,
+                range.clone(),
+                index_expr.clone(),
+                table_member_lookup_guard,
+            );
+            table_member_lookup_guard.remove(range);
+            res
+        } else {
+            Err(InferFailReason::FieldNotFound)
+        };
+        let own_type = match own_result {
+            Ok(own_ty) => Ok(TypeOps::Union.apply(db, &own_ty, &field_param_ty)),
+            Err(InferFailReason::FieldNotFound) => Ok(field_param_ty),
+            Err(err) => Err(err),
+        };
+        // The call's argument describes an own value, not a guarantee of
+        // presence. A nil slot still reads through the instance's prototype.
+        let result = match own_type {
+            Ok(own) if own.is_nullable() && !instance_base_is_own_metatable(db, inst) => {
+                // The inner instance holds the shared constructor literal.
+                // Skip that literal's generic initializer: the outer own
+                // value is already specialized to this call's argument.
+                let fallback_source = match origin_type {
+                    LuaType::Instance(inner)
+                        if inner.get_kind() == crate::LuaInstanceKind::Shared =>
+                    {
+                        inner.get_base()
+                    }
+                    other => other,
+                };
+                match infer_member_by_member_key_with_table_guard(
+                    db,
+                    cache,
+                    fallback_source,
+                    index_expr,
+                    infer_guard,
+                    table_member_lookup_guard,
+                ) {
+                    Ok(fallback) => Ok(read_through_to(db, &own, &fallback)),
+                    Err(InferFailReason::FieldNotFound) => Ok(own),
+                    Err(err) => Err(err),
+                }
+            }
+            other => other,
+        };
+        if let Some(previous) = previous_instance {
+            table_member_lookup_guard.instance = previous;
+        }
+        return result;
+    }
+    let base_result = if instance_base_is_own_metatable(db, inst) {
+        Err(InferFailReason::FieldNotFound)
+    } else {
+        infer_member_by_member_key_with_table_guard(
+            db,
+            cache,
+            origin_type,
+            index_expr.clone(),
+            infer_guard,
+            table_member_lookup_guard,
+        )
+    };
     if let Some(previous) = previous_instance {
         table_member_lookup_guard.instance = previous;
     }
@@ -4130,6 +4296,13 @@ fn infer_instance_member_walk(
                 Err(InferFailReason::FieldNotFound)
             };
             match own_result {
+                Ok(table_type)
+                    if index_expr
+                        .get_index_key()
+                        .is_some_and(|key| reads_through(db, cache, &key, &table_type)) =>
+                {
+                    return Ok(read_through_to(db, &table_type, &typ));
+                }
                 Ok(table_type) => {
                     return Ok(match TypeOps::Intersect.apply(db, &typ, &table_type) {
                         LuaType::Never if table_type.is_nullable() => {
@@ -4156,6 +4329,108 @@ fn infer_instance_member_walk(
         infer_guard,
         table_member_lookup_guard,
     )
+}
+
+fn infer_constructor_field_param(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    inst: &LuaInstanceType,
+    index_expr: &LuaIndexMemberExpr,
+) -> Option<LuaType> {
+    thread_local! {
+        static ACTIVE_CALLS: std::cell::RefCell<rustc_hash::FxHashSet<(crate::FileId, rowan::TextRange)>> =
+            std::cell::RefCell::default();
+    }
+
+    let table_range = match inst.get_base() {
+        LuaType::TableConst(table) => table,
+        LuaType::Instance(inner) => inner.get_range(),
+        _ => return None,
+    };
+    let sig_id = db
+        .get_signature_index()
+        .get_table_constructor(table_range.file_id, table_range.value)?;
+    let alias = db
+        .get_signature_index()
+        .get(&sig_id)?
+        .instance_return_alias()?;
+    let index_key = index_expr.get_index_key()?;
+    let member_key = match index_key {
+        LuaIndexKey::Name(name) => LuaMemberKey::name(name.get_name_text()),
+        LuaIndexKey::String(s) => LuaMemberKey::name(s.get_value()),
+        LuaIndexKey::Integer(i) => match i.get_number_value() {
+            glua_parser::NumberResult::Int(v) => LuaMemberKey::Integer(v),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let param_idx = alias
+        .field_params
+        .iter()
+        .find_map(|(k, idx)| (k == &member_key).then_some(*idx))?;
+
+    let call_range = inst.get_range();
+    let guard_key = (call_range.file_id, call_range.value);
+    if !ACTIVE_CALLS.with(|active| active.borrow_mut().insert(guard_key)) {
+        return None;
+    }
+
+    let result = (|| {
+        let call_expr = db
+            .get_vfs()
+            .syntax_tree_around(&call_range.file_id, call_range.value)?
+            .get_red_root()
+            .token_at_offset(call_range.value.start())
+            .right_biased()?
+            .parent_ancestors()
+            .find_map(glua_parser::LuaCallExpr::cast)
+            .filter(|c| c.get_range() == call_range.value)?;
+
+        let mut foreign_cache;
+        let call_cache = if call_range.file_id == cache.get_file_id() {
+            cache
+        } else {
+            foreign_cache = LuaInferCache::new(call_range.file_id, cache.get_config().clone());
+            &mut foreign_cache
+        };
+        let arg = if call_expr.is_colon_call() {
+            match param_idx.checked_sub(1) {
+                Some(idx) => call_expr.get_args_list()?.get_args().nth(idx),
+                None => match call_expr.get_prefix_expr()? {
+                    LuaExpr::IndexExpr(idx_expr) => idx_expr.get_prefix_expr(),
+                    _ => return None,
+                },
+            }
+        } else if let Some(prefix) = call_expr.get_prefix_expr()
+            && matches!(
+                infer_expr(db, call_cache, prefix.clone()).ok()?,
+                LuaType::TableConst(_) | LuaType::Instance(_)
+            )
+        {
+            match param_idx.checked_sub(1) {
+                Some(idx) => call_expr.get_args_list()?.get_args().nth(idx),
+                None => Some(prefix),
+            }
+        } else {
+            call_expr.get_args_list()?.get_args().nth(param_idx)
+        };
+
+        let Some(arg) = arg else {
+            let last = call_expr.get_args_list()?.get_args().last();
+            return (!last
+                .is_some_and(|l| crate::compilation::analyzer::expr_expands_to_fill_slots(&l)))
+            .then_some(LuaType::Nil);
+        };
+
+        let inferred = infer_expr(db, call_cache, arg).ok()?;
+        Some(match inferred {
+            LuaType::Variadic(v) => v.get_type(0).cloned().unwrap_or(LuaType::Nil),
+            other => other,
+        })
+    })();
+
+    ACTIVE_CALLS.with(|active| active.borrow_mut().remove(&guard_key));
+    result
 }
 
 #[derive(Default)]
@@ -4243,8 +4518,12 @@ fn infer_member_by_operator_with_ctx(
             infer_member_by_index_table_generic(db, cache, table_generic, index_expr)
         }
         LuaType::Instance(inst) => {
-            let base = inst.get_base();
-            infer_member_by_operator_with_ctx(db, cache, base, index_expr, infer_guard, ctx)
+            if instance_base_is_own_metatable(db, inst) {
+                Err(InferFailReason::FieldNotFound)
+            } else {
+                let base = inst.get_base();
+                infer_member_by_operator_with_ctx(db, cache, base, index_expr, infer_guard, ctx)
+            }
         }
         LuaType::ModuleRef(file_id) => {
             let module_info = db.get_module_index().get_module(*file_id);
@@ -4821,6 +5100,18 @@ fn infer_member_by_index_custom_type_uncached(
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    let prefix_ref = LuaType::Ref(prefix_type_id.clone());
+    if let Some(index_function) = code_index_function(db, &prefix_ref)
+        && let Some(typ) = function_index::infer_function_index_member(
+            db,
+            Some(&prefix_ref),
+            &index_function,
+            &index_key,
+        )
+    {
+        return Ok(typ);
     }
 
     Err(InferFailReason::FieldNotFound)
@@ -6330,8 +6621,11 @@ local other_probe = deep.bar
                     "cyclic {cyclic}, layers {layers}: probe differs"
                 );
                 if layers >= 3 {
+                    // Bare resolved index types (empty backing literals) read
+                    // structurally in both modes, so neither replay nor walks
+                    // dominate; shared must simply never do more walks.
                     assert!(
-                        shared.2 < walked.2,
+                        shared.2 <= walked.2,
                         "cyclic {cyclic}, layers {layers}: {} walks shared, {} walked",
                         shared.2,
                         walked.2

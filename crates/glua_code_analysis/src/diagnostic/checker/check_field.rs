@@ -777,6 +777,7 @@ fn table_metatables(
 fn metatable_leaves_members_open(
     db: &DbIndex,
     semantic_model: &SemanticModel,
+    receiver_type: &LuaType,
     metatable: &crate::BoundMetatable,
     position: Option<rowan::TextSize>,
 ) -> bool {
@@ -786,7 +787,7 @@ fn metatable_leaves_members_open(
         }
         crate::BoundMetatable::Table(metatable) => metatable,
     };
-    let index_member_key = LuaMemberKey::name("__index");
+    let index_member_key = LuaMemberKey::metatable_index();
     let meta_owner = crate::semantic::metatable_member_owner(db, metatable);
     let index_type = infer_owner_raw_member_type_with_realm(
         db,
@@ -799,9 +800,11 @@ fn metatable_leaves_members_open(
 
     // A present but unresolved Lua `__index`, or one that is a function, can provide any
     // field at runtime, so field absence cannot be proven. Known table `__index` types
-    // still flow through normal checks.
+    // still flow through normal checks. A summarized function whose sources are
+    // fully known (no other returns) is finite: keys it cannot provide are
+    // provably absent, so it does not leave members open.
     index_type.is_ok_and(|typ| {
-        typ.is_unknown() || matches!(typ, LuaType::Signature(_) | LuaType::DocFunction(_))
+        typ.is_unknown() || crate::semantic::index_function_is_open(db, Some(receiver_type), &typ)
     })
 }
 
@@ -828,7 +831,13 @@ fn has_unresolved_metatable_index_inner(
     match prefix_typ {
         LuaType::TableConst(table_range) => {
             table_metatables(db, table_range).iter().any(|metatable| {
-                metatable_leaves_members_open(db, semantic_model, metatable, position)
+                metatable_leaves_members_open(
+                    db,
+                    semantic_model,
+                    &LuaType::TableConst(table_range.clone()),
+                    metatable,
+                    position,
+                )
             })
         }
         LuaType::Instance(instance) => has_unresolved_metatable_index_inner(
@@ -838,6 +847,10 @@ fn has_unresolved_metatable_index_inner(
             position,
             visited,
         ),
+        LuaType::Ref(_) | LuaType::Def(_) => crate::semantic::code_index_function(db, prefix_typ)
+            .is_some_and(|index_function| {
+                crate::semantic::index_function_is_open(db, Some(prefix_typ), &index_function)
+            }),
         LuaType::Union(union) => match union.nullable_inner() {
             Some(typ) => {
                 has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)

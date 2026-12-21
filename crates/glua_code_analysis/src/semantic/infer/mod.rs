@@ -22,13 +22,16 @@ pub(crate) use infer_call::get_prefix_expr_signature_id;
 use infer_call::infer_call_expr;
 pub use infer_call::infer_call_expr_func;
 pub(crate) use infer_call::signature_call_selects_declared_overload;
-pub(crate) use infer_call::table_backing_range_from_expr;
+pub(crate) use infer_call::{
+    MetatableIndexCandidate, classify_metatable_index_candidate, table_backing_range_from_expr,
+};
 pub(crate) use infer_call::{
     infer_instance_type_doc_function, infer_table_type_doc_function,
     normalize_call_operator_doc_function,
 };
 pub use infer_doc_type::{DocTypeInferContext, infer_doc_type};
 pub use infer_fail_reason::InferFailReason;
+pub(crate) use infer_index::instance_base_is_own_metatable;
 pub(crate) use infer_index::check_iter_var_range;
 pub(crate) use infer_index::global_expr_access_path;
 pub use infer_index::infer_index_expr;
@@ -39,6 +42,7 @@ pub(crate) use infer_index::{
     AccessPaths, keep_access_paths, restore_access_path_snapshot, stop_keeping_access_paths,
     take_access_path_snapshot, with_access_paths,
 };
+pub(crate) use infer_index::{code_index_function, index_function_is_open};
 pub(crate) use infer_name::find_self_ref_id;
 pub(crate) use infer_name::infer_authoritative_method_self_type;
 pub(crate) use infer_name::infer_enclosing_self_type;

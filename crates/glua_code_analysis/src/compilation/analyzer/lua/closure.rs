@@ -18,8 +18,9 @@ use crate::{
         UnResolveParentClosureParams, UnResolveReturn,
     },
     db_index::{
-        LuaClassNameReturnAlias, LuaDocReturnInfo, LuaMemberOwner, LuaReturnCorrelation,
-        LuaSignatureId,
+        IndexFunctionSummary, IndexLookupSource, IndexParentWalk, IndexSourceRoot,
+        LuaClassNameReturnAlias, LuaDocReturnInfo, LuaInstanceMetatable, LuaInstanceReturnAlias,
+        LuaMemberKey, LuaMemberOwner, LuaReturnCorrelation, LuaSignatureId,
     },
     infer_expr,
 };
@@ -61,6 +62,8 @@ pub fn analyze_closure(analyzer: &mut LuaAnalyzer, closure: LuaClosureExpr) -> O
     analyze_direct_param_return_alias(analyzer, &signature_id, &closure);
     analyze_class_name_param_return_alias(analyzer, &signature_id, &closure);
     analyze_returns_receiver(analyzer, &signature_id, &closure);
+    analyze_instance_return_alias(analyzer, &signature_id, &closure);
+    analyze_index_function_summary(analyzer, &signature_id, &closure);
     analyze_fresh_returned_values(analyzer, &signature_id, &closure);
     analyze_return(analyzer, &signature_id, &closure);
     Some(())
@@ -264,6 +267,775 @@ fn analyze_returns_receiver(
         change: SignatureChange::ReturnsReceiver,
     });
     Some(())
+}
+
+/// Records which parameter or upvalue a function returns an instance of: each
+/// return gives `setmetatable(t, p)` (or `debug.setmetatable(t, p)`), a local
+/// given its metatable earlier in the body, or a delegated `p:method(...)`.
+fn analyze_instance_return_alias(
+    analyzer: &mut LuaAnalyzer,
+    signature_id: &LuaSignatureId,
+    closure: &LuaClosureExpr,
+) -> Option<()> {
+    let signature = analyzer.db.get_signature_index().get(signature_id)?;
+    if !signature.overloads().is_empty()
+        || (signature.resolve_return == SignatureReturnStatus::DocResolve
+            && !signature.return_docs.is_empty())
+    {
+        return Some(());
+    }
+    let params = signature
+        .is_colon_define
+        .then(|| "self".to_string())
+        .into_iter()
+        .chain(closure.get_params_list()?.get_params().filter_map(|param| {
+            param
+                .get_name_token()
+                .map(|name| name.get_name_text().to_string())
+        }))
+        .collect::<Vec<_>>();
+    let block = closure.get_block()?;
+    let closure_start = closure.get_range().start();
+    let mut alias = None;
+    for return_stat in closure_own_return_stats(analyzer, closure, &block).iter() {
+        let mut exprs = return_stat.get_expr_list();
+        let (Some(expr), None) = (exprs.next(), exprs.next()) else {
+            return Some(());
+        };
+        let call = match expr {
+            LuaExpr::CallExpr(call) => call,
+            LuaExpr::NameExpr(name) => {
+                setmetatable_given_to(&block, &name.get_name_text()?, return_stat.get_position())?
+            }
+            _ => return Some(()),
+        };
+        let found = match setmetatable_args(&call) {
+            Some((table, metatable)) => {
+                let (named, index_is_metatable_field) = match metatable {
+                    LuaExpr::TableExpr(literal) => (metatable_index_field(&literal)?, true),
+                    metatable => (metatable, false),
+                };
+                let LuaExpr::NameExpr(named) = named else {
+                    return Some(());
+                };
+                let name = named.get_name_text()?;
+                let metatable = match params.iter().position(|param| *param == name) {
+                    Some(_)
+                        if index_is_metatable_field && !matches!(table, LuaExpr::TableExpr(_)) =>
+                    {
+                        return Some(());
+                    }
+                    Some(param) => LuaInstanceMetatable::Param(param),
+                    None if local_table_constructor(&block, &name).is_none() => {
+                        let upvalue_table = upvalue_table_constructor_range(analyzer, &named)?;
+                        let table_offset = u32::from(upvalue_table.start()) as i64
+                            - u32::from(closure_start) as i64;
+                        LuaInstanceMetatable::Upvalue {
+                            table_offset,
+                            table_len: u32::from(upvalue_table.len()),
+                        }
+                    }
+                    None => return Some(()),
+                };
+                let (table_expr, table_decl) = match table {
+                    LuaExpr::TableExpr(table) => (Some(table), None),
+                    LuaExpr::NameExpr(name) => {
+                        let local = immutable_local_initializer_in_closure(
+                            analyzer,
+                            closure.get_range(),
+                            &name,
+                        )
+                        .and_then(|init| LuaTableExpr::cast(init.syntax().clone()));
+                        let decl = local.as_ref().and_then(|_| name_decl(analyzer, &name));
+                        (local, decl)
+                    }
+                    _ => (None, None),
+                };
+                let field_params = table_expr
+                    .as_ref()
+                    .map(|t| {
+                        collect_table_field_params(
+                            analyzer,
+                            t,
+                            table_decl,
+                            &params,
+                            &block,
+                            return_stat.get_position(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let table = table_expr.map(|t| t.get_range() - closure_start);
+                let alias = LuaInstanceReturnAlias {
+                    metatable,
+                    index_is_metatable_field,
+                    table,
+                    field_params,
+                };
+                (alias, name)
+            }
+            None => {
+                let LuaExpr::IndexExpr(callee) = call.get_prefix_expr()? else {
+                    return Some(());
+                };
+                let receiver = expr_name_text(&callee.get_prefix_expr()?)?;
+                let method = callee.get_name_token()?.get_name_text().into();
+                let forwards_same_slot = call
+                    .get_args_list()?
+                    .get_args()
+                    .enumerate()
+                    .take_while(|(idx, arg)| {
+                        let idx = idx + usize::from(call.is_colon_call());
+                        params.get(idx).is_some_and(|param| {
+                            expr_name_text(arg).as_deref() == Some(param.as_str())
+                                && !block
+                                    .get_stats()
+                                    .any(|stat| stat_may_write_name(&stat, param))
+                        })
+                    })
+                    .count();
+                let positional_params = forwards_same_slot
+                    + usize::from(
+                        call.is_colon_call()
+                            && params
+                                .first()
+                                .is_some_and(|param| param == receiver.as_str()),
+                    );
+                let alias = LuaInstanceReturnAlias {
+                    metatable: LuaInstanceMetatable::MadeBy {
+                        param: params.iter().position(|param| *param == receiver)?,
+                        method,
+                        is_colon: call.is_colon_call(),
+                        positional_params,
+                    },
+                    index_is_metatable_field: false,
+                    table: None,
+                    field_params: Vec::new(),
+                };
+                (alias, receiver.into())
+            }
+        };
+        if alias.as_ref().is_some_and(|existing| *existing != found) {
+            return Some(());
+        }
+        alias = Some(found);
+    }
+    let (alias, metatable_name) = alias?;
+    if block
+        .get_stats()
+        .any(|stat| stat_may_write_name(&stat, &metatable_name))
+        || analyze_func_body_returns(Some((analyzer.db, analyzer.file_id)), block)
+            .iter()
+            .any(|point| matches!(point, LuaReturnPoint::Nil))
+    {
+        return Some(());
+    }
+    analyzer.write(StatementWrite::Signature {
+        signature_id: *signature_id,
+        change: SignatureChange::InstanceReturnAlias(alias),
+    });
+    Some(())
+}
+
+fn upvalue_table_constructor_range(
+    analyzer: &LuaAnalyzer,
+    named: &glua_parser::LuaNameExpr,
+) -> Option<TextRange> {
+    let decl_id = analyzer
+        .db
+        .get_reference_index()
+        .get_local_reference(&analyzer.file_id)?
+        .get_decl_id(&named.get_range())?;
+    if is_local_mutable(analyzer, decl_id) {
+        return None;
+    }
+    let initializer = analyzer
+        .db
+        .get_decl_index()
+        .get_decl(&decl_id)?
+        .get_initializer()?;
+    if initializer.get_ret_idx() != 0 {
+        return None;
+    }
+    let expr_id = initializer.get_expr_syntax_id();
+    LuaTableExpr::can_cast(expr_id.get_kind()).then(|| expr_id.get_range())
+}
+
+fn collect_table_field_params(
+    analyzer: &LuaAnalyzer,
+    table: &LuaTableExpr,
+    table_decl: Option<LuaDeclId>,
+    params: &[String],
+    block: &LuaBlock,
+    return_position: TextSize,
+) -> Vec<(LuaMemberKey, usize)> {
+    let mut fields = Vec::new();
+    for field in table.get_fields() {
+        let Some(field_key) = field.get_field_key() else {
+            continue;
+        };
+        let key = match field_key {
+            LuaIndexKey::Name(name) => LuaMemberKey::name(name.get_name_text()),
+            LuaIndexKey::String(s) => LuaMemberKey::name(s.get_value()),
+            LuaIndexKey::Integer(i) => match i.get_number_value() {
+                glua_parser::NumberResult::Int(v) => LuaMemberKey::Integer(v),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let Some(LuaExpr::NameExpr(val_name)) = field.get_value_expr() else {
+            continue;
+        };
+        let Some(val_text) = val_name.get_name_text() else {
+            continue;
+        };
+        let Some(param_idx) = params.iter().position(|p| *p == val_text) else {
+            continue;
+        };
+        if block
+            .get_stats()
+            .any(|stat| stat_may_write_name(&stat, &val_text))
+        {
+            continue;
+        }
+        // A definite overwrite in the constructor body supersedes the initializer.
+        if let Some(decl) = table_decl
+            && block.get_stats().any(|stat| {
+                let LuaStat::AssignStat(assign) = stat else {
+                    return false;
+                };
+                let pos = assign.get_position();
+                table.get_range().end() <= pos
+                    && pos < return_position
+                    && assign.get_var_and_expr_list().0.into_iter().any(|var| {
+                        let LuaVarExpr::IndexExpr(index) = var else {
+                            return false;
+                        };
+                        let Some(LuaExpr::NameExpr(prefix)) = index.get_prefix_expr() else {
+                            return false;
+                        };
+                        name_decl(analyzer, &prefix) == Some(decl)
+                            && index.get_index_key().and_then(literal_index_member)
+                                == Some(key.clone())
+                    })
+            })
+        {
+            continue;
+        }
+        fields.push((key, param_idx));
+    }
+    fields.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    fields
+}
+
+fn literal_index_member(key: LuaIndexKey) -> Option<LuaMemberKey> {
+    match key {
+        LuaIndexKey::Name(name) => Some(LuaMemberKey::name(name.get_name_text())),
+        LuaIndexKey::String(string) => Some(LuaMemberKey::name(string.get_value())),
+        LuaIndexKey::Integer(integer) => match integer.get_number_value() {
+            glua_parser::NumberResult::Int(value) => Some(LuaMemberKey::Integer(value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn name_decl(analyzer: &LuaAnalyzer, name: &glua_parser::LuaNameExpr) -> Option<LuaDeclId> {
+    analyzer
+        .db
+        .get_reference_index()
+        .get_local_reference(&analyzer.file_id)?
+        .get_decl_id(&name.get_range())
+}
+
+fn setmetatable_given_to(block: &LuaBlock, name: &str, position: TextSize) -> Option<LuaCallExpr> {
+    let stats = block
+        .get_stats()
+        .filter(|stat| stat.get_position() < position)
+        .collect::<Vec<_>>();
+    let (at, call) = stats.iter().enumerate().rev().find_map(|(at, stat)| {
+        let call = match stat {
+            LuaStat::CallExprStat(call_stat) => {
+                let call = call_stat.get_call_expr()?;
+                let (table, _) = setmetatable_args(&call)?;
+                (expr_name_text(&table)?.as_str() == name).then_some(call)?
+            }
+            LuaStat::LocalStat(local_stat) => {
+                let mut names = local_stat.get_local_name_list();
+                let (Some(local), None) = (names.next(), names.next()) else {
+                    return None;
+                };
+                if local.get_name_token()?.get_name_text() != name {
+                    return None;
+                }
+                let mut values = local_stat.get_value_exprs();
+                let (Some(LuaExpr::CallExpr(call)), None) = (values.next(), values.next()) else {
+                    return None;
+                };
+                setmetatable_args(&call)?;
+                call
+            }
+            LuaStat::AssignStat(assign_stat) => {
+                let (vars, exprs) = assign_stat.get_var_and_expr_list();
+                let (Some(LuaVarExpr::NameExpr(var)), None) = (vars.first(), vars.get(1)) else {
+                    return None;
+                };
+                if var.get_name_text()?.as_str() != name {
+                    return None;
+                }
+                let (Some(LuaExpr::CallExpr(call)), None) = (exprs.first(), exprs.get(1)) else {
+                    return None;
+                };
+                setmetatable_args(call)?;
+                call.clone()
+            }
+            _ => return None,
+        };
+        Some((at, call))
+    })?;
+    stats[at + 1..]
+        .iter()
+        .all(|stat| !stat_may_write_name(stat, name))
+        .then_some(call)
+}
+
+fn metatable_index_field(literal: &LuaTableExpr) -> Option<LuaExpr> {
+    literal.get_fields().find_map(|field| {
+        let LuaIndexKey::Name(key) = field.get_field_key()? else {
+            return None;
+        };
+        (key.get_name_text() == "__index")
+            .then(|| field.get_value_expr())
+            .flatten()
+    })
+}
+
+fn local_table_constructor(block: &LuaBlock, name: &str) -> Option<LuaTableExpr> {
+    block.get_stats().find_map(|stat| {
+        let LuaStat::LocalStat(local_stat) = stat else {
+            return None;
+        };
+        let mut names = local_stat.get_local_name_list();
+        let (Some(local), None) = (names.next(), names.next()) else {
+            return None;
+        };
+        if local.get_name_token()?.get_name_text() != name {
+            return None;
+        }
+        match local_stat.get_value_exprs().next()? {
+            LuaExpr::TableExpr(table) => Some(table),
+            _ => None,
+        }
+    })
+}
+
+fn setmetatable_args(call: &LuaCallExpr) -> Option<(LuaExpr, LuaExpr)> {
+    if !super::is_any_setmetatable_call(call) {
+        return None;
+    }
+    let mut args = call.get_args_list()?.get_args();
+    let (Some(table), Some(metatable), None) = (args.next(), args.next(), args.next()) else {
+        return None;
+    };
+    Some((table, metatable))
+}
+
+/// Summarizes `__index(self, key)`-shaped functions into shift-invariant
+/// delegated lookup sources and parent-walk loops so member reads stay O(1)
+/// without opening syntax trees.
+fn analyze_index_function_summary(
+    analyzer: &mut LuaAnalyzer,
+    signature_id: &LuaSignatureId,
+    closure: &LuaClosureExpr,
+) -> Option<()> {
+    let signature = analyzer.db.get_signature_index().get(signature_id)?;
+    let mut params = closure
+        .get_params_list()?
+        .get_params()
+        .map(|param| LuaDeclId::new(analyzer.file_id, param.get_position()));
+    let self_param = if signature.is_colon_define {
+        let LuaVarExpr::IndexExpr(method) = closure.get_parent::<LuaFuncStat>()?.get_func_name()?
+        else {
+            return None;
+        };
+        LuaDeclId::new(
+            analyzer.file_id,
+            method.get_index_token()?.get_range().start(),
+        )
+    } else {
+        params.next()?
+    };
+    let key_param = params.next()?;
+    if is_local_mutable(analyzer, key_param) || is_local_mutable(analyzer, self_param) {
+        return Some(());
+    }
+    let block = closure.get_block()?;
+    let closure_range = closure.get_range();
+    let closure_start = closure_range.start();
+    let returns = closure_own_return_stats(analyzer, closure, &block);
+    if returns.is_empty() {
+        return Some(());
+    }
+
+    let mut sources = Vec::new();
+    let mut parent_walks = Vec::new();
+    let mut has_other_returns = false;
+
+    for return_stat in returns.iter() {
+        let Some(expr) = return_stat.get_expr_list().next() else {
+            continue;
+        };
+        collect_index_return_expr(
+            analyzer,
+            closure_range,
+            closure_start,
+            self_param,
+            key_param,
+            expr,
+            0,
+            &mut sources,
+            &mut parent_walks,
+            &mut has_other_returns,
+        );
+    }
+
+    if sources.is_empty() && parent_walks.is_empty() {
+        return Some(());
+    }
+
+    let mut dedup_sources = Vec::with_capacity(sources.len());
+    for s in sources {
+        if !dedup_sources.contains(&s) {
+            dedup_sources.push(s);
+        }
+    }
+    let mut dedup_walks = Vec::with_capacity(parent_walks.len());
+    for w in parent_walks {
+        if !dedup_walks.contains(&w) {
+            dedup_walks.push(w);
+        }
+    }
+
+    analyzer.write(StatementWrite::Signature {
+        signature_id: *signature_id,
+        change: SignatureChange::IndexFunctionSummary(IndexFunctionSummary {
+            sources: dedup_sources,
+            parent_walks: dedup_walks,
+            has_other_returns,
+        }),
+    });
+    Some(())
+}
+
+/// Maximum immutable-local initializer hops `collect_index_return_expr`
+/// follows; only this recursion can cycle, paren/`or` descent is finite.
+const INDEX_LOCAL_INIT_CHAIN_MAX: u8 = 6;
+
+#[allow(clippy::too_many_arguments)]
+fn collect_index_return_expr(
+    analyzer: &LuaAnalyzer,
+    closure_range: TextRange,
+    closure_start: TextSize,
+    self_param: LuaDeclId,
+    key_param: LuaDeclId,
+    expr: LuaExpr,
+    depth: u8,
+    sources: &mut Vec<IndexLookupSource>,
+    parent_walks: &mut Vec<IndexParentWalk>,
+    has_other_returns: &mut bool,
+) {
+    match expr {
+        LuaExpr::ParenExpr(paren) => {
+            if let Some(inner) = paren.get_expr() {
+                collect_index_return_expr(
+                    analyzer,
+                    closure_range,
+                    closure_start,
+                    self_param,
+                    key_param,
+                    inner,
+                    depth,
+                    sources,
+                    parent_walks,
+                    has_other_returns,
+                );
+            }
+        }
+        LuaExpr::BinaryExpr(bin)
+            if bin
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == BinaryOperator::OpOr) =>
+        {
+            if let Some((left, right)) = bin.get_exprs() {
+                collect_index_return_expr(
+                    analyzer,
+                    closure_range,
+                    closure_start,
+                    self_param,
+                    key_param,
+                    left,
+                    depth,
+                    sources,
+                    parent_walks,
+                    has_other_returns,
+                );
+                collect_index_return_expr(
+                    analyzer,
+                    closure_range,
+                    closure_start,
+                    self_param,
+                    key_param,
+                    right,
+                    depth,
+                    sources,
+                    parent_walks,
+                    has_other_returns,
+                );
+            }
+        }
+        LuaExpr::LiteralExpr(lit) if matches!(lit.get_literal(), Some(LuaLiteralToken::Nil(_))) => {
+        }
+        other => {
+            if let Some((lookup_prefix, raw_index)) =
+                index_lookup_source_expr(analyzer, &other, key_param)
+            {
+                if let Some(walk) = extract_parent_walk(
+                    analyzer,
+                    closure_range,
+                    closure_start,
+                    self_param,
+                    &lookup_prefix,
+                    raw_index,
+                ) {
+                    parent_walks.push(walk);
+                } else if let Some(mut src) =
+                    extract_index_lookup_source(analyzer, closure_start, self_param, &lookup_prefix)
+                {
+                    src.raw_index = raw_index;
+                    sources.push(src);
+                } else {
+                    *has_other_returns = true;
+                }
+                return;
+            }
+            // Local-initializer hops can cycle (a = b, b = a), so they alone
+            // keep a bound; exceeding it marks the summary incomplete
+            // (`has_other_returns`) instead of silently truncating. Paren/`or`
+            // descent needs no bound: syntax trees are finite.
+            if let LuaExpr::NameExpr(name) = &other
+                && let Some(init_expr) =
+                    immutable_local_initializer_in_closure(analyzer, closure_range, name)
+            {
+                if depth >= INDEX_LOCAL_INIT_CHAIN_MAX {
+                    *has_other_returns = true;
+                    return;
+                }
+                collect_index_return_expr(
+                    analyzer,
+                    closure_range,
+                    closure_start,
+                    self_param,
+                    key_param,
+                    init_expr,
+                    depth + 1,
+                    sources,
+                    parent_walks,
+                    has_other_returns,
+                );
+                return;
+            }
+            *has_other_returns = true;
+        }
+    }
+}
+
+fn index_lookup_source_expr(
+    analyzer: &LuaAnalyzer,
+    expr: &LuaExpr,
+    key_param: LuaDeclId,
+) -> Option<(LuaExpr, bool)> {
+    match expr {
+        LuaExpr::IndexExpr(index_expr) => match index_expr.get_index_key()? {
+            LuaIndexKey::Expr(LuaExpr::NameExpr(key_name))
+                if name_decl(analyzer, &key_name) == Some(key_param) =>
+            {
+                Some((index_expr.get_prefix_expr()?, false))
+            }
+            _ => None,
+        },
+        LuaExpr::CallExpr(call) => {
+            let (source, LuaExpr::NameExpr(key_name)) = rawget_args(analyzer, call)? else {
+                return None;
+            };
+            (name_decl(analyzer, &key_name) == Some(key_param)).then_some((source, true))
+        }
+        _ => None,
+    }
+}
+
+fn rawget_args(analyzer: &LuaAnalyzer, call: &LuaCallExpr) -> Option<(LuaExpr, LuaExpr)> {
+    let LuaExpr::NameExpr(callee) = call.get_prefix_expr()? else {
+        return None;
+    };
+    if callee.get_name_text().as_deref() != Some("rawget") || name_decl(analyzer, &callee).is_some()
+    {
+        return None;
+    }
+    let mut args = call.get_args_list()?.get_args();
+    let (Some(source), Some(key), None) = (args.next(), args.next(), args.next()) else {
+        return None;
+    };
+    Some((source, key))
+}
+
+fn immutable_local_initializer_in_closure(
+    analyzer: &LuaAnalyzer,
+    closure_range: TextRange,
+    name: &glua_parser::LuaNameExpr,
+) -> Option<LuaExpr> {
+    let decl_id = analyzer
+        .db
+        .get_reference_index()
+        .get_local_reference(&analyzer.file_id)?
+        .get_decl_id(&name.get_range())?;
+    if !closure_range.contains(decl_id.position) || is_local_mutable(analyzer, decl_id) {
+        return None;
+    }
+    let initializer = analyzer
+        .db
+        .get_decl_index()
+        .get_decl(&decl_id)?
+        .get_initializer()?;
+    if initializer.get_ret_idx() != 0 {
+        return None;
+    }
+    let root = name.syntax().ancestors().last()?;
+    let node = initializer.get_expr_syntax_id().to_node_from_root(&root)?;
+    LuaExpr::cast(node)
+}
+
+fn extract_index_lookup_source(
+    analyzer: &LuaAnalyzer,
+    closure_start: TextSize,
+    self_param: LuaDeclId,
+    expr: &LuaExpr,
+) -> Option<IndexLookupSource> {
+    let mut fields = Vec::new();
+    let mut current = expr.clone();
+    loop {
+        match current {
+            LuaExpr::ParenExpr(paren) => current = paren.get_expr()?,
+            LuaExpr::IndexExpr(index_expr) => {
+                let field = match index_expr.get_index_key()? {
+                    LuaIndexKey::Name(n) => smol_str::SmolStr::new(n.get_name_text()),
+                    LuaIndexKey::String(s) => smol_str::SmolStr::new(s.get_value()),
+                    _ => return None,
+                };
+                fields.push(field);
+                current = index_expr.get_prefix_expr()?;
+            }
+            LuaExpr::NameExpr(name) => {
+                let text = name.get_name_text()?;
+                let root = match name_decl(analyzer, &name) {
+                    Some(decl) if decl == self_param => IndexSourceRoot::SelfParam,
+                    Some(decl) => {
+                        let offset =
+                            u32::from(decl.position) as i64 - u32::from(closure_start) as i64;
+                        IndexSourceRoot::LocalDecl { offset }
+                    }
+                    None => IndexSourceRoot::Global(text),
+                };
+                fields.reverse();
+                return Some(IndexLookupSource {
+                    root,
+                    fields,
+                    raw_index: false,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_parent_walk(
+    analyzer: &LuaAnalyzer,
+    closure_range: TextRange,
+    closure_start: TextSize,
+    self_param: LuaDeclId,
+    prefix: &LuaExpr,
+    raw_index: bool,
+) -> Option<IndexParentWalk> {
+    let LuaExpr::NameExpr(var_name) = prefix else {
+        return None;
+    };
+    let walk_loop = var_name.ancestors::<glua_parser::LuaLoopStat>().next()?;
+    if !closure_range.contains_range(walk_loop.get_range()) {
+        return None;
+    }
+    let decl_id = name_decl(analyzer, var_name)?;
+    if !closure_range.contains(decl_id.position) {
+        return None;
+    }
+    let initializer = analyzer
+        .db
+        .get_decl_index()
+        .get_decl(&decl_id)?
+        .get_initializer()?;
+    if initializer.get_ret_idx() != 0 {
+        return None;
+    }
+    let root = var_name.syntax().ancestors().last()?;
+    let init_expr = LuaExpr::cast(initializer.get_expr_syntax_id().to_node_from_root(&root)?)?;
+    let mut start = extract_index_lookup_source(analyzer, closure_start, self_param, &init_expr)?;
+    start.raw_index = raw_index;
+
+    let walk_block = match walk_loop {
+        glua_parser::LuaLoopStat::WhileStat(stat) => stat.get_block(),
+        glua_parser::LuaLoopStat::RepeatStat(stat) => stat.get_block(),
+        glua_parser::LuaLoopStat::ForStat(stat) => stat.get_block(),
+        glua_parser::LuaLoopStat::ForRangeStat(stat) => stat.get_block(),
+    }?;
+    let (parent_field, raw_parent) = walk_block.get_stats().find_map(|stat| {
+        let LuaStat::AssignStat(assign) = stat else {
+            return None;
+        };
+        let (vars, exprs) = assign.get_var_and_expr_list();
+        let ([LuaVarExpr::NameExpr(lhs)], [rhs]) = (vars.as_slice(), exprs.as_slice()) else {
+            return None;
+        };
+        if name_decl(analyzer, lhs) != Some(decl_id) {
+            return None;
+        }
+        let (target, field, raw) = match rhs {
+            LuaExpr::IndexExpr(idx) => {
+                let field = match idx.get_index_key()? {
+                    LuaIndexKey::Name(name) => smol_str::SmolStr::new(name.get_name_text()),
+                    LuaIndexKey::String(string) => smol_str::SmolStr::new(string.get_value()),
+                    _ => return None,
+                };
+                (idx.get_prefix_expr()?, field, false)
+            }
+            LuaExpr::CallExpr(call) => {
+                let (target, LuaExpr::LiteralExpr(lit)) = rawget_args(analyzer, call)? else {
+                    return None;
+                };
+                let LuaLiteralToken::String(string) = lit.get_literal()? else {
+                    return None;
+                };
+                (target, smol_str::SmolStr::new(string.get_value()), true)
+            }
+            _ => return None,
+        };
+        let LuaExpr::NameExpr(target) = target else {
+            return None;
+        };
+        (name_decl(analyzer, &target) == Some(decl_id)).then_some((field, raw))
+    })?;
+
+    Some(IndexParentWalk {
+        start,
+        parent_field,
+        raw_parent,
+    })
 }
 
 /// Records the table constructors and calls a function returns on its own,

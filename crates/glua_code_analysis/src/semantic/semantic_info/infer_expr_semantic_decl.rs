@@ -664,20 +664,29 @@ fn infer_instance_member_semantic_decl_by_member_key(
     let range = inst.get_range();
 
     let origin_type = inst.get_base();
-    let Some(next_guard) = semantic_guard.next_level() else {
+    let next_guard = if inst.get_kind() == crate::LuaInstanceKind::Made {
+        semantic_guard.next_super_level()
+    } else {
+        semantic_guard.next_level()
+    };
+    let Some(next_guard) = next_guard else {
         return Ok(None);
     };
-    let pending = match infer_member_semantic_decl_by_member_key(
-        db,
-        cache,
-        origin_type,
-        member_key,
-        member_access_position,
-        next_guard,
-    ) {
-        Ok(Some(result)) => return Ok(Some(result)),
-        Ok(None) => None,
-        Err(reason) => Some(reason),
+    let pending = if crate::semantic::infer::instance_base_is_own_metatable(db, inst) {
+        None
+    } else {
+        match infer_member_semantic_decl_by_member_key(
+            db,
+            cache,
+            origin_type,
+            member_key,
+            member_access_position,
+            next_guard,
+        ) {
+            Ok(Some(result)) => return Ok(Some(result)),
+            Ok(None) => None,
+            Err(reason) => Some(reason),
+        }
     };
 
     let owner = LuaMemberOwner::Element(range.clone());

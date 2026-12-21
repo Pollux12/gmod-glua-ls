@@ -759,6 +759,58 @@ fn get_type_at_flow_walk(
                     return Ok(LuaType::Never);
                 }
 
+                // Statement form only: a `setmetatable` in value position
+                // (`return setmetatable(t, mt), t.field`) binds through the
+                // call's own return type, and narrowing the local there picks
+                // one backing literal for reads that still see every write.
+                if policy.origin != FlowOrigin::WithoutStatementMetatable
+                    && call_expr.is_setmetatable()
+                    && call_expr
+                        .syntax()
+                        .parent()
+                        .and_then(glua_parser::LuaCallExprStat::cast)
+                        .is_some()
+                    && let Some(target) = call_expr
+                        .get_args_list()
+                        .and_then(|args| args.get_args().next())
+                    && get_var_expr_var_ref_id(db, cache, target).as_ref() == Some(var_ref_id)
+                    && let Some(statement) =
+                        crate::semantic::infer::infer_call::infer_setmetatable_statement_type(
+                            db, cache, &call_expr,
+                        )
+                {
+                    return Ok(match statement {
+                        crate::semantic::infer::infer_call::StatementMetatableType::Narrowed(
+                            narrowed,
+                        ) => narrowed,
+                        // A later binding with no usable `__index` replaces the
+                        // metatable: inheritance from an earlier one stops here.
+                        crate::semantic::infer::infer_call::StatementMetatableType::NoIndex => {
+                            // Follow reaching writes, not the declared type or
+                            // an earlier statement-derived prototype.
+                            let antecedent = get_single_antecedent(tree, flow_node)?;
+                            let own = get_type_at_flow_in_mode(
+                                db,
+                                tree,
+                                cache,
+                                root,
+                                var_ref_id,
+                                antecedent,
+                                FlowWalkPolicy {
+                                    origin: FlowOrigin::WithoutStatementMetatable,
+                                    ..policy
+                                },
+                            )?;
+                            match own {
+                                LuaType::Instance(instance) => {
+                                    LuaType::TableConst(instance.get_range().clone())
+                                }
+                                _ => own,
+                            }
+                        }
+                    });
+                }
+
                 let file_id = cache.get_file_id();
                 if *has_special_call_effect.get_or_init(|| {
                     db.get_flow_index()

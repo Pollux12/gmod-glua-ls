@@ -39,9 +39,12 @@ use crate::{
     semantic::infer_expr,
 };
 use infer_require::infer_require_call;
-use infer_setmetatable::infer_setmetatable_call;
 pub(crate) use infer_setmetatable::{
-    MetatableIndexCandidate, classify_metatable_index_candidate, table_backing_range_from_expr,
+    MetatableIndexCandidate, StatementMetatableType, classify_metatable_index_candidate,
+    infer_setmetatable_statement_type, table_backing_range_from_expr,
+};
+use infer_setmetatable::{
+    infer_instance_on_index, infer_metatable_index_of, infer_setmetatable_call,
 };
 
 mod infer_require;
@@ -314,8 +317,10 @@ fn infer_call_expr_func_miss(
             infer_guard,
             args_count,
         ),
-        LuaType::Instance(inst) => infer_instance_type_doc_function(db, inst),
-        LuaType::TableConst(meta_table) => infer_table_type_doc_function(db, meta_table.clone()),
+        LuaType::Instance(inst) => infer_instance_type_call_func(db, cache, &call_expr, inst),
+        LuaType::TableConst(meta_table) => {
+            infer_table_type_call_func(db, cache, &call_expr, meta_table.clone())
+        }
         LuaType::TplRef(_) | LuaType::ConstTplRef(_) | LuaType::StrTplRef(_) => infer_tpl_ref_call(
             db,
             cache,
@@ -753,7 +758,8 @@ fn should_prefer_signature_for_call(
                     || !signature.out_params().is_empty()
                     || !signature.nil_return_guard_params().is_empty()
                     || (signature.direct_param_return_alias().is_some()
-                        || signature.class_name_param_return_alias().is_some())
+                        || signature.class_name_param_return_alias().is_some()
+                        || signature.instance_return_alias().is_some())
                     || !signature.falsy_param_nil_free_return_slots().is_empty()
                     || !signature.falsy_param_return_aliases().is_empty()
             }
@@ -1399,7 +1405,185 @@ fn specialize_return_aliases_for_call(
                 call_expr,
             )
         })
+        .or_else(|| {
+            specialize_instance_return_alias_for_call(
+                db,
+                cache,
+                signature_id,
+                signature,
+                func_ty,
+                call_expr,
+            )
+        })
         .or_else(|| restore_definition_through_return_alias(db, cache, func_ty, call_expr))
+}
+
+fn specialize_instance_return_alias_for_call(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    signature_id: LuaSignatureId,
+    signature: &LuaSignature,
+    func_ty: &LuaFunctionType,
+    call_expr: &LuaCallExpr,
+) -> Option<Arc<LuaFunctionType>> {
+    let args = call_expr
+        .get_args_list()
+        .map(|args| args.get_args().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let instance =
+        infer_instance_made_by(db, cache, signature_id, signature, call_expr, |param| {
+            call_arg_for_dot_param(call_expr, &args, param)
+        })?;
+    Some(Arc::new(
+        LuaFunctionType::new(
+            func_ty.get_async_state(),
+            func_ty.is_colon_define(),
+            func_ty.is_variadic(),
+            func_ty.get_params().to_vec(),
+            instance,
+        )
+        .with_optional_params(func_ty.get_optional_params().to_vec()),
+    ))
+}
+
+fn call_arg_for_dot_param(
+    call_expr: &LuaCallExpr,
+    args: &[LuaExpr],
+    param: usize,
+) -> Option<LuaExpr> {
+    if !call_expr.is_colon_call() {
+        return args.get(param).cloned();
+    }
+    match param.checked_sub(1) {
+        Some(idx) => args.get(idx).cloned(),
+        None => match call_expr.get_prefix_expr()? {
+            LuaExpr::IndexExpr(index_expr) => index_expr.get_prefix_expr(),
+            _ => None,
+        },
+    }
+}
+
+fn infer_instance_made_by(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    signature_id: LuaSignatureId,
+    signature: &LuaSignature,
+    call_expr: &LuaCallExpr,
+    arg: impl Fn(usize) -> Option<LuaExpr>,
+) -> Option<LuaType> {
+    use crate::db_index::LuaInstanceMetatable;
+
+    let alias = signature.instance_return_alias()?;
+    let (named, alias, signature_id, positional_params) = match &alias.metatable {
+        LuaInstanceMetatable::Param(param) => (arg(*param)?, alias, signature_id, usize::MAX),
+        LuaInstanceMetatable::Upvalue {
+            table_offset,
+            table_len,
+        } => {
+            let through = called_through(call_expr)?;
+            if !is_per_call_copy_of(db, cache, signature_id, *table_offset, *table_len, &through) {
+                return None;
+            }
+            (through, alias, signature_id, usize::MAX)
+        }
+        LuaInstanceMetatable::MadeBy {
+            param,
+            method,
+            is_colon,
+            positional_params,
+        } => {
+            let receiver = arg(*param)?;
+            let receiver_ty = infer_expr(db, cache, receiver.clone()).ok()?;
+            let key = crate::LuaMemberKey::Name(method.clone().into());
+            let members =
+                crate::semantic::member::find_members_with_key(db, &receiver_ty, key, true)?;
+            let callee_id = members.iter().find_map(|member| {
+                let ids = callee_signature_ids(&member.typ);
+                (ids.len() == 1).then(|| ids[0])
+            })?;
+            let callee_alias = db
+                .get_signature_index()
+                .get(&callee_id)?
+                .instance_return_alias()?;
+            let makes_receiver = match &callee_alias.metatable {
+                LuaInstanceMetatable::Upvalue {
+                    table_offset,
+                    table_len,
+                } => {
+                    is_per_call_copy_of(db, cache, callee_id, *table_offset, *table_len, &receiver)
+                }
+                LuaInstanceMetatable::Param(0) => *is_colon,
+                _ => false,
+            };
+            if !makes_receiver {
+                return None;
+            }
+            (receiver, callee_alias, callee_id, *positional_params)
+        }
+    };
+    let index = if alias.index_is_metatable_field {
+        infer_expr(db, cache, named).ok()?
+    } else {
+        infer_metatable_index_of(db, cache, named)?
+    };
+    let table = alias.table.map(|table| {
+        InFiled::new(
+            signature_id.get_file_id(),
+            table + signature_id.get_position(),
+        )
+    });
+    infer_instance_on_index(
+        db,
+        cache,
+        call_expr,
+        index,
+        table,
+        !alias.field_params.is_empty()
+            && alias
+                .field_params
+                .iter()
+                .all(|(_, param)| *param < positional_params),
+    )
+}
+
+fn called_through(call_expr: &LuaCallExpr) -> Option<LuaExpr> {
+    match call_expr.get_prefix_expr()? {
+        LuaExpr::IndexExpr(callee) => callee.get_prefix_expr(),
+        prefix => Some(prefix),
+    }
+}
+
+fn is_per_call_copy_of(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    signature_id: LuaSignatureId,
+    table_offset: i64,
+    table_len: u32,
+    expr: &LuaExpr,
+) -> bool {
+    let start = u32::try_from(u32::from(signature_id.get_position()) as i64 + table_offset).ok();
+    let Some(start) = start else {
+        return false;
+    };
+    let constructor = InFiled::new(
+        signature_id.get_file_id(),
+        TextRange::at(
+            rowan::TextSize::from(start),
+            rowan::TextSize::from(table_len),
+        ),
+    );
+    let Ok(mut current) = infer_expr(db, cache, expr.clone()) else {
+        return false;
+    };
+    while let LuaType::Instance(instance) = current {
+        if instance.get_kind() != LuaInstanceKind::Shared
+            && instance.get_base() == &LuaType::TableConst(constructor.clone())
+        {
+            return true;
+        }
+        current = instance.get_base().clone();
+    }
+    false
 }
 
 /// Gives back the definition a declared pass-through was handed.
@@ -1929,7 +2113,32 @@ pub(crate) fn infer_instance_type_doc_function(
     db: &DbIndex,
     instance: &LuaInstanceType,
 ) -> InferCallFuncResult {
-    match infer_table_type_doc_function(db, instance.get_range().clone()) {
+    infer_instance_type_call_func_inner(db, None, instance)
+}
+
+fn infer_instance_type_call_func(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+    instance: &LuaInstanceType,
+) -> InferCallFuncResult {
+    infer_instance_type_call_func_inner(db, Some((cache, call_expr)), instance)
+}
+
+fn infer_instance_type_call_func_inner(
+    db: &DbIndex,
+    mut call_ctx: Option<(&mut LuaInferCache, &LuaCallExpr)>,
+    instance: &LuaInstanceType,
+) -> InferCallFuncResult {
+    let direct = match &mut call_ctx {
+        Some((cache, call_expr)) => infer_table_type_call_func_inner(
+            db,
+            Some((cache, call_expr)),
+            instance.get_range().clone(),
+        ),
+        None => infer_table_type_call_func_inner(db, None, instance.get_range().clone()),
+    };
+    match direct {
         Ok(func) => return Ok(func),
         Err(InferFailReason::None) => {}
         Err(err) => return Err(err),
@@ -1939,16 +2148,33 @@ pub(crate) fn infer_instance_type_doc_function(
     let base_table = match &base {
         LuaType::TableConst(meta_table) => meta_table.clone(),
         LuaType::Instance(inst) => {
-            return infer_instance_type_doc_function(db, inst);
+            return infer_instance_type_call_func_inner(db, call_ctx, inst);
         }
         _ => return Err(InferFailReason::None),
     };
 
-    infer_table_type_doc_function(db, base_table)
+    infer_table_type_call_func_inner(db, call_ctx, base_table)
 }
 
 pub(crate) fn infer_table_type_doc_function(
     db: &DbIndex,
+    table: InFiled<TextRange>,
+) -> InferCallFuncResult {
+    infer_table_type_call_func_inner(db, None, table)
+}
+
+fn infer_table_type_call_func(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+    table: InFiled<TextRange>,
+) -> InferCallFuncResult {
+    infer_table_type_call_func_inner(db, Some((cache, call_expr)), table)
+}
+
+fn infer_table_type_call_func_inner(
+    db: &DbIndex,
+    mut call_ctx: Option<(&mut LuaInferCache, &LuaCallExpr)>,
     table: InFiled<TextRange>,
 ) -> InferCallFuncResult {
     let meta_table = db
@@ -1983,10 +2209,39 @@ pub(crate) fn infer_table_type_doc_function(
                     return Err(InferFailReason::UnResolveSignatureReturn(signature_id));
                 }
 
-                return Ok(apply_signature_return_kinds_to_function(
+                let base = apply_signature_return_kinds_to_function(
                     signature,
                     signature.to_call_operator_func_type().as_ref(),
-                ));
+                );
+                if let Some((cache, call_expr)) = call_ctx.as_mut() {
+                    let args = call_expr
+                        .get_args_list()
+                        .map(|args| args.get_args().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    if let Some(instance) = infer_instance_made_by(
+                        db,
+                        cache,
+                        signature_id,
+                        signature,
+                        call_expr,
+                        |param| match param.checked_sub(1) {
+                            Some(idx) => args.get(idx).cloned(),
+                            None => call_expr.get_prefix_expr(),
+                        },
+                    ) {
+                        return Ok(Arc::new(
+                            LuaFunctionType::new(
+                                base.get_async_state(),
+                                base.is_colon_define(),
+                                base.is_variadic(),
+                                base.get_params().to_vec(),
+                                instance,
+                            )
+                            .with_optional_params(base.get_optional_params().to_vec()),
+                        ));
+                    }
+                }
+                return Ok(base);
             }
             _ => {}
         }

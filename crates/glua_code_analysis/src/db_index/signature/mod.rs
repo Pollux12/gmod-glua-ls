@@ -41,11 +41,13 @@ pub use gmod_domains::{
 pub(crate) use signature::callee_signature_ids;
 pub use signature::{
     ADDS_FIELD_ATTRIBUTE, BASE_CLASS_ATTRIBUTE, CALL_ARG_ATTRIBUTE, CALL_ARG_FIELD_ATTRIBUTE,
-    LuaCallArgRole, LuaClassNameReturnAlias, LuaDocDefaultValue, LuaDocParamInfo, LuaDocReturnInfo,
-    LuaGenericParamInfo, LuaNoDiscard, LuaOutParamInfo, LuaOutParamRoot, LuaReturnCorrelation,
-    LuaSignature, LuaSignatureId, OVERLOAD_CALL_ARG_ATTRIBUTE, OVERLOAD_CALL_ARG_FIELD_ATTRIBUTE,
-    ParamDocs, ReturnTypeKind, SignaturePayloadRemap, SignatureReturnStatus,
-    find_call_arg_role_from_type, visit_call_arg_roles_from_type,
+    IndexFunctionSummary, IndexLookupSource, IndexParentWalk, IndexSourceRoot, LuaCallArgRole,
+    LuaClassNameReturnAlias, LuaDocDefaultValue, LuaDocParamInfo, LuaDocReturnInfo,
+    LuaGenericParamInfo, LuaInstanceMetatable, LuaInstanceReturnAlias, LuaNoDiscard,
+    LuaOutParamInfo, LuaOutParamRoot, LuaReturnCorrelation, LuaSignature, LuaSignatureId,
+    OVERLOAD_CALL_ARG_ATTRIBUTE, OVERLOAD_CALL_ARG_FIELD_ATTRIBUTE, ParamDocs, ReturnTypeKind,
+    SignaturePayloadRemap, SignatureReturnStatus, find_call_arg_role_from_type,
+    visit_call_arg_roles_from_type,
 };
 pub use signature_cast::{LuaCastAction, LuaCastOp, LuaCastTarget, LuaSignatureCast};
 
@@ -83,6 +85,9 @@ pub struct LuaSignatureIndex {
     payload_holders_by_source: CowCell<HashMap<FileId, HashSet<FileId>>>,
     receiver_out_param_member_names: CowCell<HashMap<String, usize>>,
     in_file_receiver_out_param_member_names: CowCell<HashMap<FileId, HashSet<String>>>,
+    /// Reverse lookup from a constructor's fresh table-literal range to its
+    /// signature, populated only when `field_params` is non-empty.
+    table_constructors: CowShards<FileId, HashMap<rowan::TextRange, LuaSignatureId>>,
 }
 
 /// A conservative parameter narrowing derived from a function body: the type
@@ -229,7 +234,31 @@ impl LuaSignatureIndex {
             payload_holders_by_source: Default::default(),
             receiver_out_param_member_names: Default::default(),
             in_file_receiver_out_param_member_names: Default::default(),
+            table_constructors: Default::default(),
         }
+    }
+
+    pub fn register_table_constructor(
+        &mut self,
+        file_id: FileId,
+        table_range: rowan::TextRange,
+        signature_id: LuaSignatureId,
+    ) {
+        self.table_constructors
+            .entry(file_id)
+            .or_default()
+            .insert(table_range, signature_id);
+    }
+
+    pub fn get_table_constructor(
+        &self,
+        file_id: FileId,
+        table_range: rowan::TextRange,
+    ) -> Option<LuaSignatureId> {
+        self.table_constructors
+            .get(&file_id)?
+            .get(&table_range)
+            .copied()
     }
 
     /// Keeps the source layer's version of `signature_id` before a
@@ -918,6 +947,7 @@ impl LuaIndex for LuaSignatureIndex {
         self.remove_valid_guard_names(file_id);
         self.rederive_effective_valid_guard_signatures();
         self.clear_inferred_positive_guards_for_file(file_id);
+        self.table_constructors.remove(&file_id);
 
         if let Some(member_names) = self
             .in_file_receiver_out_param_member_names
@@ -992,6 +1022,7 @@ impl LuaIndex for LuaSignatureIndex {
         self.payload_holders_by_source.clear();
         self.receiver_out_param_member_names.clear();
         self.in_file_receiver_out_param_member_names.clear();
+        self.table_constructors.clear();
     }
 }
 
@@ -1334,4 +1365,5 @@ crate::db_index::cow_shards::task_fork_fields!(LuaSignatureIndex {
     payload_holders_by_source,
     receiver_out_param_member_names,
     in_file_receiver_out_param_member_names,
+    table_constructors,
 });
