@@ -2246,4 +2246,188 @@ mod test {
             Some(&LuaType::IntegerConst(1))
         );
     }
+
+    fn workspace_with_documented_is_valid(library: &str) -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new();
+        let library_root = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library_root);
+        ws.def_file("library/globals.lua", &format!("---@meta\n{library}"));
+        ws
+    }
+
+    /// A workspace function replacing a global a library documents takes that
+    /// global's parameter types.
+    #[test]
+    fn a_global_function_overriding_a_documented_one_takes_its_param_types() {
+        let mut ws = workspace_with_documented_is_valid(
+            r#"
+            ---@param toBeValidated any
+            ---@return boolean
+            function IsValid(toBeValidated) end
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_optimisation.lua",
+            r#"
+            function IsValid(object)
+                overriding_param = object
+                if not object then return false end
+                local func = object.IsValid
+                if not func then return false end
+                return func(object)
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("overriding_param"), LuaType::Any);
+    }
+
+    /// A local function of a documented global's name replaces nothing, so its
+    /// parameter keeps whatever the calls pass.
+    #[test]
+    fn a_local_function_of_a_documented_globals_name_takes_no_contract() {
+        let mut ws = workspace_with_documented_is_valid(
+            r#"
+            ---@param toBeValidated string
+            ---@return boolean
+            function IsValid(toBeValidated) end
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_local.lua",
+            r#"
+            local function IsValid(object)
+                local_param = object
+            end
+            IsValid(true)
+            "#,
+        );
+
+        let ty = ws.expr_ty("local_param");
+        assert!(!ws.check_type(&ty, &LuaType::String), "{ty:?}");
+    }
+
+    /// A replacement whose own return says nothing, such as one returning
+    /// `func(object)` for an `any` object, returns what the global it replaces
+    /// documents.
+    #[test]
+    fn a_global_replacement_with_an_uninformative_return_returns_the_documented_type() {
+        let mut ws = workspace_with_documented_is_valid(
+            r#"
+            ---@param toBeValidated any
+            ---@return boolean
+            function IsValid(toBeValidated) end
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_optimisation.lua",
+            r#"
+            function IsValid(object)
+                if not object then return false end
+                local func = object.IsValid
+                if not func then return false end
+                return func(object)
+            end
+            "#,
+        );
+        ws.def_file("lua/autorun/sh_caller.lua", "valid = IsValid(5)");
+
+        assert_eq!(ws.expr_ty("valid"), LuaType::Boolean);
+    }
+
+    /// A replacement's return that settles after the documented one filled it,
+    /// as when an edit gives the function it returns a value, is its own, as in
+    /// a cold build.
+    #[test]
+    fn a_global_replacement_whose_return_settles_after_an_edit_keeps_its_own_return() {
+        const DESCRIBE_FILE: &str = "lua/autorun/sh_describe.lua";
+        const DESCRIBED: &str = "function Describe(object) return \"described\" end";
+        let workspace = |describe: &str| {
+            let mut ws = workspace_with_documented_is_valid(
+                r#"
+                ---@param toBeValidated any
+                ---@return boolean
+                function IsValid(toBeValidated) end
+                "#,
+            );
+            ws.def_file(
+                "lua/autorun/sh_optimisation.lua",
+                "function IsValid(object) return Describe(object) end",
+            );
+            ws.def_file(DESCRIBE_FILE, describe);
+            ws.def_file("lua/autorun/sh_caller.lua", "valid = IsValid(5)");
+            ws
+        };
+        let mut warm = workspace("function Describe(object) return Unknown end");
+        warm.def_file(DESCRIBE_FILE, DESCRIBED);
+        let mut cold = workspace(DESCRIBED);
+
+        let warm_valid = warm.expr_ty("valid");
+        let cold_valid = cold.expr_ty("valid");
+        assert_eq!(
+            warm.humanize_type(warm_valid),
+            cold.humanize_type(cold_valid)
+        );
+    }
+
+    /// GMod's `hook.lua`, `markup.lua` and `derma.lua` define `hook.Remove( event_name, name )`,
+    /// `markup.Color( col )` and `derma.Color( strName, panel, default )` after `module()`,
+    /// while a global `Color` exists.
+    #[test]
+    fn a_module_function_takes_its_documented_members_param_types() {
+        let mut ws = workspace_with_documented_is_valid(
+            r#"
+            ---@param r number
+            ---@return table
+            function Color(r) end
+
+            markup = {}
+            ---@param col table
+            ---@return string
+            function markup.Color(col) end
+
+            hook = {}
+            ---@param eventName string
+            ---@param identifier any
+            function hook.Remove(eventName, identifier) end
+            "#,
+        );
+        ws.def_files(vec![
+            (
+                "lua/includes/modules/markup.lua",
+                r#"
+                module( "markup", package.seeall )
+                function Color( col )
+                    _G.color_param = col
+                end
+                "#,
+            ),
+            (
+                "lua/includes/modules/hook.lua",
+                r#"
+                module( "hook", package.seeall )
+                function Remove( event_name, name )
+                    _G.remove_param = name
+                end
+                "#,
+            ),
+            (
+                "lua/includes/modules/skin.lua",
+                r#"
+                module( "skin", package.seeall )
+                function Color( name )
+                    _G.undocumented_param = name
+                end
+                "#,
+            ),
+            (
+                "lua/autorun/sh_caller.lua",
+                r#"hook.Remove( "Think", "id" )"#,
+            ),
+        ]);
+
+        assert_eq!(ws.expr_ty("color_param"), LuaType::Table);
+        assert_eq!(ws.expr_ty("remove_param"), LuaType::Any);
+        assert_ne!(ws.expr_ty("undocumented_param"), LuaType::Number);
+    }
 }

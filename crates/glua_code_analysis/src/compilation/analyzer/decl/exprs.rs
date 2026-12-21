@@ -522,10 +522,17 @@ fn try_analyze_legacy_module_call(analyzer: &mut DeclAnalyzer, expr: &LuaCallExp
         return Some(());
     }
 
-    let Some(call_name) = get_call_name(expr) else {
+    // Roles come from annotations only after this pass, so `module` is told
+    // apart by scope: the global, not a member or a local of that name.
+    let LuaExpr::NameExpr(name_expr) = expr.get_prefix_expr()? else {
         return Some(());
     };
-    if call_name != "module" {
+    let name_token = name_expr.get_name_token()?;
+    if name_token.get_name_text() != "module"
+        || analyzer
+            .find_decl("module", name_token.get_position())
+            .is_some_and(|decl| decl.is_local() && !analyzer.localises_global_of_its_name(decl))
+    {
         return Some(());
     }
 

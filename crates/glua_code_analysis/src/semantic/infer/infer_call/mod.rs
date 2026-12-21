@@ -1761,6 +1761,59 @@ fn specialize_registered_convar_return_for_call(
     Arc::new(func.clone())
 }
 
+// An alias or unresolved type is not evidence that a call skips its nil guard.
+fn nil_guard_arg_is_truthy(
+    db: &DbIndex,
+    typ: &LuaType,
+    active_aliases: &mut FxHashSet<LuaTypeDeclId>,
+) -> bool {
+    match typ {
+        LuaType::Ref(id) | LuaType::Def(id) => {
+            let Some(decl) = db.get_type_index().get_type_decl(id) else {
+                return false;
+            };
+            if !decl.is_alias() {
+                return decl.is_class();
+            }
+            if !active_aliases.insert(id.clone()) {
+                return false;
+            }
+            let truthy = decl
+                .get_alias_ref()
+                .is_some_and(|inner| nil_guard_arg_is_truthy(db, inner, active_aliases));
+            active_aliases.remove(id);
+            truthy
+        }
+        LuaType::Union(union) => union
+            .types()
+            .all(|arm| nil_guard_arg_is_truthy(db, arm, active_aliases)),
+        LuaType::MultiLineUnion(union) => union
+            .get_unions()
+            .iter()
+            .all(|(arm, _)| nil_guard_arg_is_truthy(db, arm, active_aliases)),
+        LuaType::Generic(generic) => db
+            .get_type_index()
+            .get_type_decl(&generic.get_base_type_id())
+            .is_some_and(|decl| decl.is_class()),
+        LuaType::Instance(instance) => {
+            nil_guard_arg_is_truthy(db, instance.get_base(), active_aliases)
+        }
+        LuaType::TplRef(_)
+        | LuaType::StrTplRef(_)
+        | LuaType::ConstTplRef(_)
+        | LuaType::Call(_)
+        | LuaType::Conditional(_)
+        | LuaType::ConditionalInfer(_)
+        | LuaType::Mapped(_)
+        | LuaType::DocAttribute(_)
+        | LuaType::SelfInfer
+        | LuaType::Intersection(_)
+        | LuaType::ModuleRef(_)
+        | LuaType::Variadic(_) => false,
+        typ => typ.is_always_truthy(),
+    }
+}
+
 fn specialize_nil_guarded_return_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1780,7 +1833,9 @@ fn specialize_nil_guarded_return_for_call(
     let guard_satisfied = signature.nil_return_guard_params().iter().all(|param_idx| {
         call_arg_for_param(call_expr, func_ty, &args, *param_idx)
             .and_then(|arg| infer_expr(db, cache, arg.clone()).ok())
-            .is_some_and(|arg_type| arg_type.is_always_truthy())
+            .is_some_and(|arg_type| {
+                nil_guard_arg_is_truthy(db, &arg_type, &mut FxHashSet::default())
+            })
     });
 
     if !guard_satisfied {
