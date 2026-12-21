@@ -764,7 +764,11 @@ fn get_type_at_flow_walk(
                 // call's own return type, and narrowing the local there picks
                 // one backing literal for reads that still see every write.
                 if policy.origin != FlowOrigin::WithoutStatementMetatable
-                    && call_expr.is_setmetatable()
+                    && crate::compilation::analyzer::is_bound_setmetatable_call(
+                        db,
+                        cache.get_file_id(),
+                        &call_expr,
+                    )
                     && call_expr
                         .syntax()
                         .parent()

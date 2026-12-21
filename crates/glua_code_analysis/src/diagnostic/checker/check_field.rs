@@ -2,17 +2,19 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::time::Duration;
 
 use glua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaBinaryExpr, LuaCallExpr, LuaElseIfClauseStat, LuaExpr,
-    LuaForRangeStat, LuaForStat, LuaIfStat, LuaIndexExpr, LuaIndexKey, LuaLocalStat, LuaNameExpr,
-    LuaRepeatStat, LuaStat, LuaSyntaxKind, LuaSyntaxNode, LuaTokenKind, LuaUnaryExpr, LuaVarExpr,
-    LuaWhileStat, PathTrait, UnaryOperator,
+    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr,
+    LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaForStat, LuaIfStat, LuaIndexExpr,
+    LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaRepeatStat, LuaStat, LuaSyntaxKind,
+    LuaSyntaxNode, LuaTokenKind, LuaUnaryExpr, LuaVarExpr, LuaWhileStat, NumberResult, PathTrait,
+    UnaryOperator,
 };
 use smol_str::SmolStr;
 
 use crate::{
-    DbIndex, DiagnosticCode, FileId, GlobalId, InferFailReason, LuaAliasCallKind, LuaAliasCallType,
-    LuaInferenceConfidence, LuaMemberKey, LuaMemberOwner, LuaType, LuaTypeDeclId, SemanticModel,
-    check_type_compact, enum_variable_is_param, get_keyof_members, get_real_type,
+    AssignVarHint, DbIndex, DiagnosticCode, FileId, FlowAntecedent, FlowNodeKind, GlobalId,
+    InferFailReason, LuaAliasCallKind, LuaAliasCallType, LuaInferenceConfidence, LuaMemberKey,
+    LuaMemberOwner, LuaType, LuaTypeDeclId, SemanticModel, check_type_compact,
+    enum_variable_is_param, get_keyof_members, get_real_type,
     semantic::{
         AccessKeyMatcher, infer_owner_raw_member_type_with_realm, infer_param_is_weak,
         is_doc_tag_table_const, resolve_decl_backed_global_path_member_type,
@@ -269,6 +271,131 @@ enum Access {
     Read,
 }
 
+fn has_reaching_inferred_tuple_slot_write(
+    model: &SemanticModel,
+    prefix: &LuaType,
+    index: &LuaIndexExpr,
+    key: &LuaIndexKey,
+) -> Option<()> {
+    let LuaIndexKey::Integer(key) = key else {
+        return None;
+    };
+    let NumberResult::Int(slot) = key.get_number_value() else {
+        return None;
+    };
+    let offset = usize::try_from(slot.checked_sub(1)?).ok()?;
+    let tuple = match prefix {
+        LuaType::Tuple(tuple) => tuple,
+        LuaType::Union(union) => match union.nullable_inner()? {
+            LuaType::Tuple(tuple) => tuple,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !tuple.is_infer_resolve() || tuple.get_type(offset).is_some() {
+        return None;
+    }
+
+    let LuaExpr::NameExpr(name) = index.get_prefix_expr()? else {
+        return None;
+    };
+    let file = model.get_file_id();
+    let db = model.get_db();
+    let refs = db.get_reference_index().get_local_reference(&file)?;
+    let decl = refs.get_decl_id(&name.get_range())?;
+    if refs
+        .get_decl_references(&decl)?
+        .is_written_after_declaration(decl.position)
+    {
+        return None;
+    }
+    let root = model.get_root();
+    let flow = db.get_flow_index().get_flow_tree(&file)?;
+    let mut pending = vec![(flow.get_flow_id(index.get_syntax_id())?, false)];
+    let mut seen = HashSet::default();
+    while let Some((current, mut wrote)) = pending.pop() {
+        if !seen.insert((current, wrote)) {
+            continue;
+        }
+        // This diagnostic fallback is only for small, local flows. Ordinary
+        // inference and exact declared tuples are unaffected.
+        if seen.len() > 64 {
+            return None;
+        }
+        let node = flow.get_flow_node(current)?;
+        match &node.kind {
+            FlowNodeKind::Start | FlowNodeKind::ClosureEntry(_) => {
+                if wrote {
+                    return Some(());
+                }
+                continue;
+            }
+            FlowNodeKind::DeclPosition(position) if *position == decl.position => {
+                if wrote {
+                    return Some(());
+                }
+                continue;
+            }
+            FlowNodeKind::Unreachable | FlowNodeKind::Return | FlowNodeKind::Break => continue,
+            FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
+                let condition = ptr.to_node(root)?;
+                if let LuaExpr::LiteralExpr(literal) = condition {
+                    let truth = match literal.get_literal()? {
+                        LuaLiteralToken::Nil(_) => Some(false),
+                        LuaLiteralToken::Bool(token) => Some(token.is_true()),
+                        LuaLiteralToken::Number(_) | LuaLiteralToken::String(_) => Some(true),
+                        _ => None,
+                    };
+                    if truth.is_some_and(|truth| {
+                        truth != matches!(&node.kind, FlowNodeKind::TrueCondition(_))
+                    }) {
+                        continue;
+                    }
+                }
+            }
+            FlowNodeKind::Assignment(ptr, hint) if !wrote && *hint != AssignVarHint::NameOnly => {
+                let assign = ptr.to_node(root)?;
+                if assign
+                    .get_assign_op()
+                    .is_some_and(|op| op.get_token_kind() == LuaTokenKind::TkAssign)
+                {
+                    let (vars, values) = assign.get_var_and_expr_list();
+                    let matching = vars.iter().position(|var| {
+                        let LuaVarExpr::IndexExpr(target) = var else {
+                            return false;
+                        };
+                        target.get_position() < index.get_position()
+                            && matches!(target.get_index_key(), Some(LuaIndexKey::Integer(token)) if matches!(token.get_number_value(), NumberResult::Int(value) if value == slot))
+                            && matches!(target.get_prefix_expr(), Some(LuaExpr::NameExpr(receiver)) if refs.get_decl_id(&receiver.get_range()) == Some(decl))
+                    });
+                    if matching.is_some() {
+                        let ([_], [value]) = (vars.as_slice(), values.as_slice()) else {
+                            continue;
+                        };
+                        if matches!(value, LuaExpr::LiteralExpr(literal) if matches!(literal.get_literal(), Some(LuaLiteralToken::Nil(_))))
+                            || model
+                                .infer_expr(value.clone())
+                                .is_ok_and(|typ| typ.is_nil())
+                        {
+                            continue;
+                        }
+                        wrote = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        match node.antecedent {
+            Some(FlowAntecedent::Single(previous)) => pending.push((previous, wrote)),
+            Some(FlowAntecedent::Multiple(i)) => {
+                pending.extend(flow.get_multi_antecedents(i)?.iter().map(|id| (*id, wrote)));
+            }
+            None => {}
+        }
+    }
+    None
+}
+
 fn check_index_expr(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,
@@ -372,6 +499,20 @@ fn check_index_expr(
         Access::Read if colon && !weak_receiver => DiagnosticCode::UndefinedMethod,
         Access::Read => DiagnosticCode::UndefinedField,
     };
+    // Inferred positional literals describe their initial slots, not a sealed
+    // tuple contract. A preceding same-local write may add a slot; that slot
+    // can still be nil on other paths, which is checked independently.
+    if code == DiagnosticCode::UndefinedField
+        && has_reaching_inferred_tuple_slot_write(
+            semantic_model,
+            &prefix_typ,
+            index_expr,
+            &index_key,
+        )
+        .is_some()
+    {
+        return Some(());
+    }
     let field_name = SmolStr::new(index_key.get_path_part());
 
     if code == DiagnosticCode::UndefinedField

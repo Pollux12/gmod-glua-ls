@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rowan::{TextRange, TextSize};
@@ -5,18 +6,28 @@ use rowan::{TextRange, TextSize};
 use crate::{
     DbIndex, FileId, InFiled, InferFailReason, LuaFunctionType, LuaSignatureId,
     SignatureReturnStatus,
-    db_index::{LuaType, LuaTypeDeclId},
+    db_index::{LuaType, LuaTypeDeclId, derivation::hash_local},
 };
 
 use super::lua_operator_meta_method::LuaOperatorMetaMethod;
 
-#[derive(Debug, Clone, Hash, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LuaOperator {
     owner: LuaOperatorOwner,
     op: LuaOperatorMetaMethod,
     file_id: FileId,
     range: TextRange,
     func: OperatorFunction,
+}
+
+impl Hash for LuaOperator {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.owner.hash(state);
+        self.op.hash(state);
+        self.file_id.hash(state);
+        hash_local(&self.range, state);
+        self.func.hash(state);
+    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq)]

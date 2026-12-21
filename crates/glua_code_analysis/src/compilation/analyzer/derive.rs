@@ -180,7 +180,9 @@ pub(super) fn syntax_derivations(
                 DerivationKind::TableField
             }
             LuaAst::LuaClosureExpr(_) => DerivationKind::Closure,
-            LuaAst::LuaCallExpr(call) if call.is_setmetatable() => DerivationKind::Setmetatable,
+            LuaAst::LuaCallExpr(call) if super::lua::is_any_setmetatable_call(call) => {
+                DerivationKind::Setmetatable
+            }
             LuaAst::LuaCallExpr(call) => {
                 let syntax_id = LuaSyntaxId::from_node(node.syntax());
                 has_calls = true;
