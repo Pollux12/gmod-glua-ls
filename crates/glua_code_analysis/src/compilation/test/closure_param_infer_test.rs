@@ -372,7 +372,7 @@ mod test {
                 .clone()
         };
 
-        assert_eq!(param_type("ok"), LuaType::Unknown);
+        assert_eq!(param_type("ok"), LuaType::Boolean);
         let proc_expr = semantic_model
             .get_root()
             .descendants::<LuaIndexExpr>()
@@ -384,7 +384,7 @@ mod test {
                 .expect("callback proc type"),
             expected_entity
         );
-        assert_eq!(param_type("err"), LuaType::Unknown);
+        assert_eq!(ws.humanize_type(param_type("err")), "string?");
     }
 
     #[test]
@@ -2502,6 +2502,143 @@ mod test {
         assert_eq!(ws.expr_ty("color_param"), LuaType::Table);
         assert_eq!(ws.expr_ty("remove_param"), LuaType::Any);
         assert_ne!(ws.expr_ty("undocumented_param"), LuaType::Number);
+    }
+
+    #[test]
+    fn a_documented_callback_types_its_named_registration_and_retracts_on_edit() {
+        let mut ws = VirtualWorkspace::new();
+        let files = ws.def_files(vec![
+            (
+                "api.lua",
+                r#"
+                ---@meta
+                ---@class CommandSender
+                Commands = {}
+                ---@param name string
+                ---@param callback fun(sender: CommandSender, args: string[])
+                function Commands.Add(name, callback) end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_handlers.lua",
+                r#"
+                function HandleOpen(sender, args)
+                    local caller = sender
+                    local words = args
+                    local maybe_word = args[2]
+                    if #args >= 2 then
+                        local in_bounds = args[2]
+                        _G.checked_callback_word = in_bounds
+                    end
+                end
+                function HandleOther(sender, args)
+                    local other = sender
+                end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_register.lua",
+                r#"Commands.Add("open", HandleOpen)"#,
+            ),
+        ]);
+        assert_eq!(ws.local_ty(files[1], "caller"), ws.ty("CommandSender"));
+        assert_eq!(ws.humanize_type(ws.local_ty(files[1], "words")), "string[]");
+        assert_eq!(
+            ws.humanize_type(ws.local_ty(files[1], "maybe_word")),
+            "string?"
+        );
+        assert_eq!(ws.expr_ty("checked_callback_word"), LuaType::String);
+        assert!(ws.local_ty(files[1], "other").is_unknown());
+        ws.def_file(
+            "lua/autorun/sh_register.lua",
+            r#"
+                local Commands = { Add = function() end }
+                Commands.Add("open", HandleOpen)
+            "#,
+        );
+        assert!(ws.local_ty(files[1], "caller").is_unknown());
+        ws.def_file(
+            "lua/autorun/sh_register.lua",
+            r#"Commands.Add("other", HandleOther)"#,
+        );
+        assert!(ws.local_ty(files[1], "caller").is_unknown());
+        assert_eq!(ws.local_ty(files[1], "other"), ws.ty("CommandSender"));
+    }
+
+    #[test]
+    fn a_named_callback_vararg_contract_does_not_publish_unbounded_any() {
+        let mut ws = VirtualWorkspace::new();
+        let files = ws.def_files(vec![
+            (
+                "api.lua",
+                r#"
+                ---@meta
+                Events = {}
+                ---@param callback fun(id: number, ...: any)
+                function Events.Add(callback) end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_handler.lua",
+                r#"
+                function HandleEvent(id, value)
+                    local concrete = id
+                    local unbounded = value
+                end
+                Events.Add(HandleEvent)
+            "#,
+            ),
+        ]);
+        assert_eq!(ws.local_ty(files[1], "concrete"), LuaType::Number);
+        assert!(ws.local_ty(files[1], "unbounded").is_unknown());
+        let graph = ws.analysis.compilation.get_db().reader_graph();
+        use crate::db_index::derivation::{DerivationKind, FactKey};
+        assert!(
+            !files
+                .iter()
+                .flat_map(|file| graph.derivations_of_file(*file))
+                .any(|id| {
+                    id.kind == DerivationKind::CallTarget
+                        && graph
+                            .reads_of(id)
+                            .any(|key| matches!(key, FactKey::CallbackParam(..)))
+                })
+        );
+    }
+
+    #[test]
+    fn a_helper_callback_infers_scalars_and_only_proven_omission() {
+        let mut ws = VirtualWorkspace::new();
+        let provider = "lua/autorun/sh_helper.lua";
+        let full = "function Deliver(cb) cb(1, 'ready'); cb(2) end";
+        let ids = ws.def_files(vec![
+            (provider, full),
+            (
+                "lua/autorun/sh_receiver.lua",
+                r#"
+                Deliver(function(n, label)
+                    local count = n
+                    local message = label
+                end)
+            "#,
+            ),
+        ]);
+        assert_eq!(ws.local_ty(ids[1], "count"), LuaType::Integer);
+        assert_eq!(ws.humanize_type(ws.local_ty(ids[1], "message")), "string?");
+        ws.def_file(
+            provider,
+            "function Deliver(cb) cb(1, 'ready'); cb(2, opaque) end",
+        );
+        assert_eq!(ws.local_ty(ids[1], "count"), LuaType::Integer);
+        assert!(ws.local_ty(ids[1], "message").is_unknown());
+        ws.def_file(
+            provider,
+            "function Deliver(cb) cb(1, 'ready'); cb(2, unfold()) end",
+        );
+        assert_eq!(ws.local_ty(ids[1], "count"), LuaType::Integer);
+        assert!(ws.local_ty(ids[1], "message").is_unknown());
+        ws.def_file(provider, full);
+        assert_eq!(ws.humanize_type(ws.local_ty(ids[1], "message")), "string?");
     }
 
     #[test]

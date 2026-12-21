@@ -676,7 +676,7 @@ DrawIcon(0)
                     .get_call_site_param_index()
                     .iter_file_contributions()
                     .flat_map(|(_, items)| items)
-                    .find(|c| !c.ordinary)
+                    .find(|c| c.role == crate::db_index::CallSiteParamRole::Legacy)
                     .and_then(|c| c.param_fact.as_ref())
                     .map(|f| f.typ().clone());
                 assert_eq!(ty.is_nullable(), provider == ordinary);

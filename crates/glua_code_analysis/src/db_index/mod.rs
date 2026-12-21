@@ -48,6 +48,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::{Emmyrc, FileId, Vfs, profile::Profile};
 pub use accessor_func::*;
+pub(crate) use call_site_param::CallSiteParamRole;
 pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex};
 pub use call_target::{LuaCallTarget, LuaCallTargetIndex};
 use cow_shards::CowShards;
@@ -757,6 +758,7 @@ impl DbIndex {
             | K::SignatureFile(_)
             | K::ReceiverOutParam(_) => self.signature_index.fact_fingerprint(key),
             K::OrdinaryParam(..)
+            | K::CallbackParam(..)
             | K::Contrib(..)
             | K::CallSiteFile(_)
             | K::CallSiteParam(_)

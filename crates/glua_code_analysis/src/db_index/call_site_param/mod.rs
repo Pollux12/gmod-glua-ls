@@ -15,12 +15,19 @@ use crate::{
     LuaInferenceStep, LuaSignatureId, LuaType, LuaTypeFact, Remap,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CallSiteParamRole {
+    Legacy,
+    Ordinary,
+    Callback,
+}
+
 #[derive(Debug, Clone, PartialEq, Hash)]
 pub struct CallSiteParamContribution {
     pub signature_id: LuaSignatureId,
     pub param_idx: usize,
     pub param_fact: Option<LuaTypeFact>,
-    pub(crate) ordinary: bool,
+    pub(crate) role: CallSiteParamRole,
 }
 
 struct CallSiteParamAccumulator {
@@ -105,18 +112,16 @@ fn fold_ordinary_param<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ParamKey {
     idx: usize,
-    ordinary: bool,
+    role: CallSiteParamRole,
 }
 
 impl ParamKey {
     fn fact(self, id: LuaSignatureId) -> FactKey {
-        if self.ordinary {
-            FactKey::OrdinaryParam(
-                id,
-                u32::try_from(self.idx).expect("param index fits in u32"),
-            )
-        } else {
-            FactKey::contrib(id, self.idx)
+        let index = u32::try_from(self.idx).expect("param index fits in u32");
+        match self.role {
+            CallSiteParamRole::Legacy => FactKey::contrib(id, self.idx),
+            CallSiteParamRole::Ordinary => FactKey::OrdinaryParam(id, index),
+            CallSiteParamRole::Callback => FactKey::CallbackParam(id, index),
         }
     }
 }
@@ -129,7 +134,7 @@ impl CallSiteParamContribution {
             self.signature_id,
             ParamKey {
                 idx: self.param_idx,
-                ordinary: self.ordinary,
+                role: self.role,
             },
         )
     }
@@ -143,7 +148,7 @@ impl From<(LuaSignatureId, usize, Option<LuaTypeFact>)> for CallSiteParamContrib
             signature_id,
             param_idx,
             param_fact,
-            ordinary: false,
+            role: CallSiteParamRole::Legacy,
         }
     }
 }
@@ -452,7 +457,7 @@ impl CallSiteParamIndex {
                 .flat_map(|(file_id, source)| &self.file_contributions[file_id].sources[source])
                 .filter(|contribution| contribution.slot() == (signature_id, param_idx))
                 .map(|contribution| contribution.param_fact.as_ref());
-            let folded = if param_idx.ordinary {
+            let folded = if param_idx.role != CallSiteParamRole::Legacy {
                 fold_ordinary_param(facts)
             } else {
                 let mut accumulator: Option<CallSiteParamAccumulator> = None;
@@ -592,7 +597,7 @@ impl CallSiteParamIndex {
             signature_id,
             ParamKey {
                 idx: param_idx,
-                ordinary: false,
+                role: CallSiteParamRole::Legacy,
             },
         )
     }
@@ -604,7 +609,7 @@ impl CallSiteParamIndex {
             *signature_id,
             ParamKey {
                 idx: param_idx,
-                ordinary: false,
+                role: CallSiteParamRole::Legacy,
             },
         ))
     }
@@ -612,7 +617,16 @@ impl CallSiteParamIndex {
     pub(crate) fn ordinary_param(&self, id: LuaSignatureId, idx: usize) -> Option<&LuaType> {
         let key = ParamKey {
             idx,
-            ordinary: true,
+            role: CallSiteParamRole::Ordinary,
+        };
+        derivation::note_read(|| key.fact(id));
+        self.inferred_param(&id, key).map(LuaTypeFact::typ)
+    }
+
+    pub(crate) fn callback_param(&self, id: LuaSignatureId, idx: usize) -> Option<&LuaType> {
+        let key = ParamKey {
+            idx,
+            role: CallSiteParamRole::Callback,
         };
         derivation::note_read(|| key.fact(id));
         self.inferred_param(&id, key).map(LuaTypeFact::typ)
@@ -651,7 +665,7 @@ impl CallSiteParamIndex {
             // Attach the caller's original step to the aggregate type for
             // any consumer of its inference events.
             let ordinary_fact;
-            let fact = if key.ordinary {
+            let fact = if key.role != CallSiteParamRole::Legacy {
                 ordinary_fact = LuaTypeFact::from_normalized_parts(
                     fact.typ().clone(),
                     fact.confidence(),
@@ -688,20 +702,27 @@ impl CallSiteParamIndex {
 
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
         match key {
-            FactKey::OrdinaryParam(id, idx) => derivation::fingerprint_opt(
-                self.inferred_param(
-                    id,
-                    ParamKey {
-                        idx: *idx as usize,
-                        ordinary: true,
-                    },
+            FactKey::OrdinaryParam(id, idx) | FactKey::CallbackParam(id, idx) => {
+                let role = if matches!(key, FactKey::CallbackParam(..)) {
+                    CallSiteParamRole::Callback
+                } else {
+                    CallSiteParamRole::Ordinary
+                };
+                derivation::fingerprint_opt(
+                    self.inferred_param(
+                        id,
+                        ParamKey {
+                            idx: *idx as usize,
+                            role,
+                        },
+                    )
+                    .map(LuaTypeFact::typ),
                 )
-                .map(LuaTypeFact::typ),
-            ),
+            }
             FactKey::Contrib(signature_id, param_idx) => {
                 let param_idx = ParamKey {
                     idx: *param_idx as usize,
-                    ordinary: false,
+                    role: CallSiteParamRole::Legacy,
                 };
                 if self.contributors.contains_key(&(*signature_id, param_idx)) {
                     derivation::fingerprint_of(

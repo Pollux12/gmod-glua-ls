@@ -1991,6 +1991,8 @@ impl TypeVisitTrait for LuaArrayType {
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum LuaArrayLen {
     None,
+    /// A callback contract describes provided elements, not the sequence length.
+    MaybeEmpty,
     Max(i64),
 }
 

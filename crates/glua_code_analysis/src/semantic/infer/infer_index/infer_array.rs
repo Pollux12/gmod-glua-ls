@@ -22,15 +22,20 @@ pub fn infer_array_member(
         .get_index_key()
         .ok_or(InferFailReason::None)?;
 
+    let file_id = cache.get_file_id();
+    let optional_access = || {
+        matches!(array_type.get_len(), LuaArrayLen::MaybeEmpty)
+            || db.get_file_emmyrc(file_id).strict.array_index
+    };
     match key {
         LuaIndexKey::Integer(i) => {
-            if !db.get_file_emmyrc(cache.get_file_id()).strict.array_index {
+            if !optional_access() {
                 return Ok(array_type.get_base().clone());
             }
 
             let base_type = array_type.get_base();
             match array_type.get_len() {
-                LuaArrayLen::None => {}
+                LuaArrayLen::None | LuaArrayLen::MaybeEmpty => {}
                 LuaArrayLen::Max(max_len) => {
                     if let NumberResult::Int(index_value) = i.get_number_value() {
                         if index_value > 0 && index_value <= *max_len {
@@ -71,7 +76,7 @@ pub fn infer_array_member(
                 let result_type = match &base_type {
                     LuaType::Any | LuaType::Unknown => base_type.clone(),
                     _ => {
-                        if db.get_file_emmyrc(cache.get_file_id()).strict.array_index {
+                        if optional_access() {
                             TypeOps::Union.apply(db, base_type, &LuaType::Nil)
                         } else {
                             base_type.clone()

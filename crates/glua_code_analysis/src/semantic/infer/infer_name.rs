@@ -1226,6 +1226,19 @@ fn infer_param_inner(
         return Ok((contract_type, ParamInferenceSource::Concrete));
     }
 
+    // The earlier callee/installer view must not read even the absent
+    // callback fact: it is an output of that call-site analysis.
+    let callback_type = if cache
+        .as_ref()
+        .is_none_or(|cache| cache.call_site_params_visible())
+        && (with_callers || is_call_argument_closure(db, signature_id))
+    {
+        db.get_call_site_param_index()
+            .callback_param(signature_id, param_idx)
+    } else {
+        None
+    };
+
     // A closure passed as an argument holds what its callee passes it; any other
     // function's call-site facts are what its callers pass.
     if let Some(call_site_type) = db
@@ -1253,7 +1266,14 @@ fn infer_param_inner(
                     ParamInferenceSource::Contextual
                 }
             });
-        return Ok((call_site_type.clone(), source));
+        let typ = callback_type.map_or_else(
+            || call_site_type.clone(),
+            |callback| TypeOps::Union.apply(db, call_site_type, callback),
+        );
+        return Ok((typ, source));
+    }
+    if let Some(typ) = callback_type {
+        return Ok((typ.clone(), ParamInferenceSource::Concrete));
     }
 
     if !with_callers {
