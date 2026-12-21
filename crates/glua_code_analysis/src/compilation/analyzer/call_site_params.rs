@@ -1048,7 +1048,7 @@ fn collect_installed_site_bindings(
             if owners.is_empty() {
                 continue;
             }
-            let (field_names, key_open) = installer_key_eval_for_source(
+            let (field_names, key_open, key_conditional) = installer_key_eval_for_source(
                 db,
                 cache,
                 file_id,
@@ -1079,16 +1079,17 @@ fn collect_installed_site_bindings(
                 if nested_owners.is_empty() {
                     continue;
                 }
-                let (nested_names, nested_open) = installer_key_eval_for_source(
-                    db,
-                    cache,
-                    file_id,
-                    call_expr,
-                    call_args,
-                    &signature,
-                    &nested.key,
-                )
-                .into_field_names();
+                let (nested_names, nested_open, nested_conditional) =
+                    installer_key_eval_for_source(
+                        db,
+                        cache,
+                        file_id,
+                        call_expr,
+                        call_args,
+                        &signature,
+                        &nested.key,
+                    )
+                    .into_field_names();
                 if nested_open
                     && !matches!(
                         nested.receiver,
@@ -1111,7 +1112,7 @@ fn collect_installed_site_bindings(
                                 rhs_access: crate::InstalledRhsAccess::Whole,
                                 rhs_unknown: true,
                                 prior_element: None,
-                                conditional: false,
+                                conditional: nested_conditional,
                                 deferred: true,
                                 forwarding: Vec::new(),
                             },
@@ -1185,6 +1186,7 @@ fn collect_installed_site_bindings(
             for owner in &owners {
                 for field_name in &field_names {
                     let conditional = effect.conditional
+                        || key_conditional
                         || *call_conditional.get_or_insert_with(|| {
                             function_summary::call_is_conditional(call_expr)
                         });
@@ -1406,15 +1408,19 @@ impl InstallerKeyEval {
         self
     }
 
-    fn into_field_names(mut self) -> (Vec<smol_str::SmolStr>, bool) {
+    fn into_field_names(mut self) -> (Vec<smol_str::SmolStr>, bool, bool) {
         self.values.sort_unstable();
         self.values.dedup();
+        // A call installs one selected key. The key/value correlation still
+        // holds, but an alternative cannot prove its slot is present.
+        let conditional = self.values.len() > 1 || self.open || self.may_be_nil;
         (
             self.values
                 .into_iter()
                 .map(|value| value.field_name())
                 .collect(),
             self.open,
+            conditional,
         )
     }
 }
@@ -1897,13 +1903,17 @@ fn installed_owners_from_expr(
             )];
         }
         LuaExpr::NameExpr(name_expr) => {
-            if let Some(decl_id) = db
-                .get_reference_index()
-                .get_local_reference(&file_id)
-                .and_then(|refs| refs.get_decl_id(&name_expr.get_range()))
+            if let Some(refs) = db.get_reference_index().get_local_reference(&file_id)
+                && let Some(decl_id) = refs.get_decl_id(&name_expr.get_range())
                 && let Some(decl) = db.get_decl_index().get_decl(&decl_id)
             {
-                if let Some(table_syntax) = decl.table_literal_initializer() {
+                // The source declaration points at the original table, not
+                // the current receiver after reassignment. Use normal flow
+                // inference for any mutable receiver.
+                if refs.get_decl_references(&decl_id).is_some_and(|reference| {
+                    !reference.is_written_after_declaration(decl_id.position)
+                }) && let Some(table_syntax) = decl.table_literal_initializer()
+                {
                     if let Some(root) = db.get_vfs().get_syntax_tree(&file_id) {
                         if let Some(range) = syntax_range_in_file_root(root, table_syntax) {
                             return vec![crate::canonical_dynamic_field_owner(

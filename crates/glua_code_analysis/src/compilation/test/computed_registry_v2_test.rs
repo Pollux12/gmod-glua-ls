@@ -2776,12 +2776,16 @@ mod test_i2a_more {
         let first_value = ws.local_ty(file_id, "first_value");
         let second_value = ws.local_ty(file_id, "second_value");
         assert!(
-            is_integer_literal(&first_value, 1),
-            "First should keep the Value from its own union arm: {first_value:?}"
+            first_value.is_nullable()
+                && type_contains_integer_literal(&first_value, 1)
+                && !type_contains_integer_literal(&first_value, 2),
+            "First should keep its own Value and may not be installed: {first_value:?}"
         );
         assert!(
-            is_integer_literal(&second_value, 2),
-            "Second should keep the Value from its own union arm: {second_value:?}"
+            second_value.is_nullable()
+                && type_contains_integer_literal(&second_value, 2)
+                && !type_contains_integer_literal(&second_value, 1),
+            "Second should keep its own Value and may not be installed: {second_value:?}"
         );
     }
 
@@ -2805,15 +2809,94 @@ mod test_i2a_more {
         );
         assert!(is_string_literal(&ws.local_ty(file_id, "alpha"), "Alpha"));
         assert!(
-            is_string_literal(&ws.local_ty(file_id, "beta"), "Beta"),
-            "Beta value should be its own key: {:?}",
+            matches!(&ws.local_ty(file_id, "beta"),
+                LuaType::Union(union) if union.types().any(|typ| is_string_literal(typ, "Beta"))
+                    && union.types().any(LuaType::is_nil)),
+            "Beta value should be its own key or absent: {:?}",
             ws.local_ty(file_id, "beta")
         );
         assert!(
-            is_string_literal(&ws.local_ty(file_id, "gamma"), "Gamma"),
-            "Gamma value should be its own key: {:?}",
+            matches!(&ws.local_ty(file_id, "gamma"),
+                LuaType::Union(union) if union.types().any(|typ| is_string_literal(typ, "Gamma"))
+                    && union.types().any(LuaType::is_nil)),
+            "Gamma value should be its own key or absent: {:?}",
             ws.local_ty(file_id, "gamma")
         );
+    }
+
+    #[test]
+    fn review122_installs_on_a_reassigned_receiver_not_its_original_table() {
+        let mut ws = workspace();
+        let file_id = ws.def_file(
+            "lua/autorun/sh_reassigned_receiver.lua",
+            r#"
+            local function Register(target, key, value)
+                target[key] = value
+            end
+            local target = {}
+            local original = target
+            target = {}
+            Register(target, "Current", 17)
+            local original_value = original.Current
+            local replacement_value = target.Current
+        "#,
+        );
+        let original = ws.local_ty(file_id, "original_value");
+        let replacement = ws.local_ty(file_id, "replacement_value");
+        assert!(
+            !type_contains_integer_literal(&original, 17),
+            "{original:?}"
+        );
+        assert!(is_integer_literal(&replacement, 17), "{replacement:?}");
+    }
+
+    #[test]
+    fn review122_a_shared_call_keeps_each_provider_in_its_own_realm() {
+        let mut ws = workspace();
+        ws.def_file("lua/autorun/sh_realm_roots.lua", "Modes = { Values = {} }");
+        ws.def_file(
+            "lua/autorun/client/cl_installer.lua",
+            r#"
+            function Modes.Install(client, server)
+                Modes.Values.Client = client
+            end
+        "#,
+        );
+        ws.def_file(
+            "lua/autorun/server/sv_installer.lua",
+            r#"
+            function Modes.Install(client, server)
+                Modes.Values.Server = server
+            end
+        "#,
+        );
+        ws.def_file("lua/autorun/sh_call.lua", "Modes.Install(11, 12)");
+        let client = ws.def_file(
+            "lua/autorun/client/cl_reads.lua",
+            r#"
+            local matched = Modes.Values.Client
+            local foreign = Modes.Values.Server
+        "#,
+        );
+        let server = ws.def_file(
+            "lua/autorun/server/sv_reads.lua",
+            r#"
+            local matched = Modes.Values.Server
+            local foreign = Modes.Values.Client
+        "#,
+        );
+        let c = ws.local_ty(client, "matched");
+        let s = ws.local_ty(server, "matched");
+        assert!(type_contains_integer_literal(&c, 11), "{c:?}");
+        assert!(type_contains_integer_literal(&s, 12), "{s:?}");
+        assert!(!type_contains_integer_literal(
+            &ws.local_ty(client, "foreign"),
+            12
+        ));
+        assert!(!type_contains_integer_literal(
+            &ws.local_ty(server, "foreign"),
+            11
+        ));
     }
 
     #[test]
