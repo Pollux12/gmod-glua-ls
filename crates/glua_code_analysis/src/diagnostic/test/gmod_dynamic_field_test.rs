@@ -1135,8 +1135,12 @@ function Color(...) end",
         let fact = db
             .get_call_site_param_index()
             .iter_inferred_params()
-            .find(|(signature, idx, _)| signature.get_file_id() == file && *idx == 4)
-            .map(|(_, _, fact)| fact)
+            .find(|(signature, idx, role, _)| {
+                signature.get_file_id() == file
+                    && *idx == 4
+                    && *role == crate::CallSiteParamRole::Legacy
+            })
+            .map(|(_, _, _, fact)| fact)
             .unwrap();
         assert_eq!(fact.confidence(), crate::LuaInferenceConfidence::Anchored);
         assert!(

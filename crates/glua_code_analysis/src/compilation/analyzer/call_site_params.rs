@@ -5,20 +5,20 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 use crate::{
-    DbIndex, FileId, InFiled, LuaArrayLen, LuaArrayType, LuaCallTarget, LuaDeclExtra, LuaDeclId,
-    LuaDependencyKind, LuaInferCache, LuaInferenceConfidence, LuaInferenceEventId,
-    LuaInferenceNodeId, LuaInferenceProvenanceKind, LuaInferenceStep, LuaMemberId,
-    LuaMemberIndexItem, LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaSemanticDeclId,
-    LuaSignatureId, LuaType, LuaTypeDeclId, LuaTypeFact, TypeOps, WorkspaceId,
+    DbIndex, FileId, GmodStateMask, InFiled, LuaArrayLen, LuaArrayType, LuaCallTarget,
+    LuaDeclExtra, LuaDeclId, LuaDependencyKind, LuaInferCache, LuaInferenceConfidence,
+    LuaInferenceEventId, LuaInferenceNodeId, LuaInferenceProvenanceKind, LuaInferenceStep,
+    LuaMemberId, LuaMemberIndexItem, LuaMemberKey, LuaMemberOwner, LuaObjectType,
+    LuaSemanticDeclId, LuaSignatureId, LuaType, LuaTypeDeclId, LuaTypeFact, TypeOps, WorkspaceId,
     find_signature_attribute_use, get_member_map, get_member_value_expr,
     get_prefix_expr_signature_id, infer_authoritative_method_self_type, infer_expr,
     infer_expr_semantic_decl,
 };
 use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaCallExprStat, LuaClosureExpr,
-    LuaExpr, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat,
-    LuaLocalStat, LuaNameExpr, LuaReturnStat, LuaStat, LuaTableExpr, LuaTableField, LuaVarExpr,
-    PathTrait,
+    LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr, LuaForStat, LuaFuncStat, LuaIfStat,
+    LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaLocalStat, LuaNameExpr, LuaReturnStat,
+    LuaStat, LuaTableExpr, LuaTableField, LuaVarExpr, LuaWhileStat, PathTrait,
 };
 use rowan::{TextRange, TextSize};
 
@@ -27,6 +27,7 @@ use crate::db_index::{CallSiteParamRole, QueryFamily};
 use glua_parser::LuaSyntaxId;
 
 use super::{
+    common::static_truthiness,
     function_summary::{self, function_summaries},
     gmod::{is_vgui_register_table_call, vgui_register_table_type_decl_id},
 };
@@ -2504,10 +2505,25 @@ fn collect_direct_callback_param_types(
         else {
             continue;
         };
-        for callback_arg in callback_args
+        let Some(param) = callback_args
             .iter()
-            .filter(|callback_arg| callback_arg.param_idx == callee_param_idx)
-        {
+            .find(|param| param.idx == callee_param_idx)
+        else {
+            continue;
+        };
+        let selected = if param.by_realm.is_empty() {
+            &param.all
+        } else {
+            let Some(caller) = callback_realm(db, file_id, call_expr.get_position()) else {
+                continue;
+            };
+            param
+                .by_realm
+                .iter()
+                .find(|(realm, _)| *realm == caller)
+                .map_or(&param.all, |(_, args)| args)
+        };
+        for callback_arg in selected {
             let target_param_idx = callback_arg.arg_idx;
             if target_param_idx >= target_signature.params.len()
                 || target_signature.param_docs.contains_key(&target_param_idx)
@@ -2550,25 +2566,37 @@ fn collect_direct_callback_param_types(
     }
 }
 
-/// An exact argument a helper passes to one of its callback parameters.
+/// Callback inputs indexed once per helper, with realm-specific folds only
+/// when realm guards restrict the contributing calls.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct CallbackArg {
-    /// The callee's parameter the call calls.
-    param_idx: usize,
-    /// The argument's position in that call.
+pub(crate) struct CallbackParam {
+    idx: usize,
+    all: Vec<CallbackArg>,
+    by_realm: Vec<(GmodStateMask, Vec<CallbackArg>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CallbackArg {
     arg_idx: usize,
     source: InFiled<LuaSyntaxId>,
     typ: LuaType,
     scalar_evidence: bool,
 }
 
-/// The callback arguments of a function, owned by the function: every caller
-/// passing it a closure reads the same answer.
+struct CallbackInvocation {
+    realm: GmodStateMask,
+    source: InFiled<LuaSyntaxId>,
+    args: Vec<Option<CallbackArg>>,
+    spreads: bool,
+}
+
+/// The callback arguments of a function, owned by the function rather
+/// than each caller passing it a closure.
 #[derive(Debug)]
 pub(crate) struct CallbackParamsQuery;
 
 impl QueryFamily for CallbackParamsQuery {
-    type Value = Vec<CallbackArg>;
+    type Value = Vec<CallbackParam>;
     const KIND: DerivationKind = DerivationKind::CallbackParams;
 
     fn output(key: LuaSignatureId) -> FactKey {
@@ -2584,9 +2612,74 @@ impl QueryFamily for CallbackParamsQuery {
     }
 }
 
+pub(super) fn callback_realm(
+    db: &DbIndex,
+    file: FileId,
+    offset: TextSize,
+) -> Option<GmodStateMask> {
+    if !db.get_emmyrc().gmod.enabled {
+        return Some(GmodStateMask::EMPTY);
+    }
+    let realm = db.get_gmod_infer_index();
+    let lexical = realm.get_state_mask_at_offset(&file, offset);
+    // Empty alone is unknown. An empty intersection inside a realm branch
+    // (such as CLIENT in a server-only file) proves the site cannot run.
+    if lexical.is_empty() && realm.get_realm_at_offset(&file, offset) != crate::GmodRealm::Unknown {
+        return None;
+    }
+    let annotated = realm
+        .get_member_annotation_realm_at_offset(&file, offset)
+        .map(crate::GmodRealm::state_mask)
+        .filter(|mask| !mask.is_empty());
+    match annotated {
+        None => Some(lexical),
+        Some(annotated) if lexical.is_empty() => Some(annotated),
+        Some(annotated) => {
+            let available = lexical.intersection(annotated);
+            (!available.is_empty()).then_some(available)
+        }
+    }
+}
+
+fn callback_call_in_dead_block(call: &LuaCallExpr) -> bool {
+    let truth = |cond: Option<LuaExpr>| cond.as_ref().and_then(static_truthiness);
+    for block in call.ancestors::<LuaBlock>() {
+        let Some(parent) = block.syntax().parent() else {
+            break;
+        };
+        if let Some(stat) = LuaIfStat::cast(parent.clone()) {
+            if truth(stat.get_condition_expr()) == Some(false) {
+                return true;
+            }
+        } else if let Some(stat) = LuaWhileStat::cast(parent.clone()) {
+            if truth(stat.get_condition_expr()) == Some(false) {
+                return true;
+            }
+        } else if LuaElseIfClauseStat::can_cast(parent.kind().into())
+            || LuaElseClauseStat::can_cast(parent.kind().into())
+        {
+            if LuaElseIfClauseStat::cast(parent.clone())
+                .is_some_and(|clause| truth(clause.get_condition_expr()) == Some(false))
+            {
+                return true;
+            }
+            if let Some(stat) = parent.parent().and_then(LuaIfStat::cast)
+                && (truth(stat.get_condition_expr()) == Some(true)
+                    || stat
+                        .get_else_if_clause_list()
+                        .take_while(|branch| branch.get_position() < parent.text_range().start())
+                        .any(|branch| truth(branch.get_condition_expr()) == Some(true)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The table snapshots and concrete scalar arguments a helper passes to
 /// the callback parameters it invokes without reassigning them.
-fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<CallbackArg> {
+fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<CallbackParam> {
     let mut args = Vec::new();
     let Some(callee_signature) = db.get_signature_index().get_declared(&callee_signature_id) else {
         return args;
@@ -2597,33 +2690,28 @@ fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<Callb
     let Some(callee_params) = callee_closure.get_params_list() else {
         return args;
     };
-    let source_file_id = callee_signature_id.get_file_id();
+    let file = callee_signature_id.get_file_id();
     let Some(source_root) = callee_closure.syntax().ancestors().last() else {
         return args;
     };
-    let Some(source_refs) = db
-        .get_reference_index()
-        .get_local_reference(&source_file_id)
-    else {
+    let Some(source_refs) = db.get_reference_index().get_local_reference(&file) else {
         return args;
     };
-    let mut cache = LuaInferCache::new(source_file_id, super::call_target::pass_view());
-    for (param_idx, callee_param) in callee_params.get_params().enumerate() {
-        if callee_signature.param_docs.contains_key(&param_idx)
-            || is_param_mutated(db, callee_signature_id, param_idx)
+    let flow = db.get_flow_index().get_flow_tree(&file);
+    let mut cache = LuaInferCache::new(file, super::call_target::pass_view());
+    for (idx, callee_param) in callee_params.get_params().enumerate() {
+        if callee_signature.param_docs.contains_key(&idx)
+            || is_param_mutated(db, callee_signature_id, idx)
         {
             continue;
         }
-        let callee_param_decl_id = LuaDeclId::new(source_file_id, callee_param.get_position());
-        let Some(references) = source_refs.get_decl_references(&callee_param_decl_id) else {
+        let decl = LuaDeclId::new(file, callee_param.get_position());
+        let Some(references) = source_refs.get_decl_references(&decl) else {
             continue;
         };
-        let mut scalar_args = Vec::new();
-        let mut missing = Vec::new();
-        let mut incomplete = HashSet::default();
-        let mut unknown_tail = usize::MAX;
+        let mut calls = Vec::new();
         for cell in references.cells.iter().filter(|cell| !cell.is_write) {
-            let Some(name_expr) = source_root
+            let Some(name) = source_root
                 .covering_element(cell.range)
                 .ancestors()
                 .find_map(LuaNameExpr::cast)
@@ -2631,95 +2719,139 @@ fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<Callb
             else {
                 continue;
             };
-            let Some(callback_call) = name_expr
+            let Some(call) = name
                 .syntax()
                 .ancestors()
                 .find_map(LuaCallExpr::cast)
                 .filter(|call| {
                     call.get_prefix_expr()
-                        .is_some_and(|prefix| prefix.syntax() == name_expr.syntax())
+                        .is_some_and(|prefix| prefix.syntax() == name.syntax())
                 })
             else {
                 continue;
             };
-            let Some(callback_call_args) = callback_call.get_args_list() else {
+            if flow
+                .and_then(|flow| flow.get_flow_node(flow.get_flow_id(name.get_syntax_id())?))
+                .is_some_and(|node| node.kind.is_unreachable())
+                || callback_call_in_dead_block(&call)
+            {
+                continue;
+            }
+            let Some(realm) = callback_realm(db, file, call.get_position()) else {
                 continue;
             };
-            let payload = callback_call_args.get_args().collect::<Vec<_>>();
-            let spreads = payload.last().is_some_and(|arg| {
-                matches!(arg, LuaExpr::CallExpr(_))
-                    || matches!(arg, LuaExpr::LiteralExpr(lit)
-                        if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_))))
+            let Some(payload) = call.get_args_list() else {
+                continue;
+            };
+            let spreads = payload
+                .get_args()
+                .last()
+                .is_some_and(|arg| crate::compilation::analyzer::expr_expands_to_fill_slots(&arg));
+            let args = payload
+                .get_args()
+                .enumerate()
+                .map(|(arg_idx, arg)| {
+                    let source = InFiled::new(file, arg.get_syntax_id());
+                    let literal = matches!(unparenthesized_expr(&arg), LuaExpr::LiteralExpr(_));
+                    let typ = infer_expr(db, &mut cache, arg).ok()?;
+                    let (typ, scalar_evidence) =
+                        if let Some(table) = snapshot_callback_table_type(db, &typ) {
+                            (table, false)
+                        } else if literal
+                            && !typ.is_unknown()
+                            && !typ.is_any()
+                            && !typ.is_never()
+                            && !matches!(typ, LuaType::Variadic(_))
+                        {
+                            let scalar = if matches!(typ, LuaType::BooleanConst(_)) {
+                                typ
+                            } else {
+                                crate::widen_literal_type_for_assignment(&typ)
+                            };
+                            (scalar, true)
+                        } else {
+                            return None;
+                        };
+                    Some(CallbackArg {
+                        arg_idx,
+                        source,
+                        typ,
+                        scalar_evidence,
+                    })
+                })
+                .collect();
+            calls.push(CallbackInvocation {
+                realm,
+                source: InFiled::new(file, call.get_syntax_id()),
+                args,
+                spreads,
             });
-            if spreads {
-                unknown_tail = unknown_tail.min(payload.len() - 1);
-            } else {
-                missing.push((
-                    payload.len(),
-                    InFiled::new(source_file_id, callback_call.get_syntax_id()),
-                ));
-            }
-            for (arg_idx, callback_arg) in payload.into_iter().enumerate() {
-                let source = InFiled::new(source_file_id, callback_arg.get_syntax_id());
-                let literal =
-                    matches!(unparenthesized_expr(&callback_arg), LuaExpr::LiteralExpr(_));
-                let Ok(arg_type) = infer_expr(db, &mut cache, callback_arg) else {
-                    incomplete.insert(arg_idx);
-                    continue;
+        }
+        if !calls.is_empty() {
+            let all = fold_callback_calls(calls.iter());
+            let by_realm = [
+                GmodStateMask::CLIENT,
+                GmodStateMask::SERVER,
+                GmodStateMask::MENU,
+                GmodStateMask::SHARED,
+            ]
+            .into_iter()
+            .filter_map(|realm| {
+                let reaches = |call: &&CallbackInvocation| {
+                    call.realm.is_empty() || call.realm.intersects(realm)
                 };
-                if let Some(typ) = snapshot_callback_table_type(db, &arg_type) {
-                    args.push(CallbackArg {
-                        param_idx,
-                        arg_idx,
-                        source,
-                        typ,
-                        scalar_evidence: false,
-                    });
-                } else if literal
-                    && !arg_type.is_unknown()
-                    && !arg_type.is_any()
-                    && !arg_type.is_never()
-                    && !matches!(arg_type, LuaType::Variadic(_))
-                {
-                    let typ = if matches!(arg_type, LuaType::BooleanConst(_)) {
-                        arg_type
-                    } else {
-                        crate::widen_literal_type_for_assignment(&arg_type)
-                    };
-                    scalar_args.push(CallbackArg {
-                        param_idx,
-                        arg_idx,
-                        source,
-                        typ,
-                        scalar_evidence: true,
-                    });
-                } else {
-                    incomplete.insert(arg_idx);
+                calls
+                    .iter()
+                    .any(|call| !reaches(&call))
+                    .then(|| (realm, fold_callback_calls(calls.iter().filter(reaches))))
+            })
+            .collect();
+            args.push(CallbackParam { idx, all, by_realm });
+        }
+    }
+    args
+}
+
+fn fold_callback_calls<'a>(
+    calls: impl Iterator<Item = &'a CallbackInvocation> + Clone,
+) -> Vec<CallbackArg> {
+    let mut args = Vec::new();
+    let mut scalars = Vec::new();
+    let mut incomplete = HashSet::default();
+    let mut unknown_tail = usize::MAX;
+    for call in calls.clone() {
+        if call.spreads {
+            unknown_tail = unknown_tail.min(call.args.len() - 1);
+        }
+        for (idx, arg) in call.args.iter().enumerate() {
+            match arg {
+                Some(arg) if arg.scalar_evidence => scalars.push(arg),
+                Some(arg) => args.push(arg.clone()),
+                None => {
+                    incomplete.insert(idx);
                 }
             }
         }
-
-        // A missing argument is nil only with known arity. Do not turn an
-        // unresolved producer or a spreading final expression into evidence.
-        let mut scalar_slots = Vec::new();
-        for arg in scalar_args {
-            if arg.arg_idx < unknown_tail && !incomplete.contains(&arg.arg_idx) {
-                scalar_slots.push(arg.arg_idx);
-                args.push(arg);
-            }
+    }
+    // A missing argument is nil only with known arity. An unresolved
+    // producer or a spreading final expression can't prove a scalar slot.
+    let mut scalar_slots = Vec::new();
+    for arg in scalars {
+        if arg.arg_idx < unknown_tail && !incomplete.contains(&arg.arg_idx) {
+            scalar_slots.push(arg.arg_idx);
+            args.push(arg.clone());
         }
-        scalar_slots.sort_unstable();
-        scalar_slots.dedup();
-        for (passed, source) in missing {
-            for &arg_idx in scalar_slots.iter().filter(|&&idx| idx >= passed) {
-                args.push(CallbackArg {
-                    param_idx,
-                    arg_idx,
-                    source: source.clone(),
-                    typ: LuaType::Nil,
-                    scalar_evidence: true,
-                });
-            }
+    }
+    scalar_slots.sort_unstable();
+    scalar_slots.dedup();
+    for call in calls.filter(|call| !call.spreads) {
+        for &arg_idx in scalar_slots.iter().filter(|&&idx| idx >= call.args.len()) {
+            args.push(CallbackArg {
+                arg_idx,
+                source: call.source.clone(),
+                typ: LuaType::Nil,
+                scalar_evidence: true,
+            });
         }
     }
     args

@@ -1,12 +1,12 @@
 use super::{
     Contribution, anchored_arg_contribution, argument_type_is_usable, call_arg_to_param_index,
-    callback_array_input, is_filled_param, is_installer_param, is_param_mutated,
-    unparenthesized_expr,
+    callback_array_input, callback_realm, formal_actual_expr, is_filled_param, is_installer_param,
+    is_param_mutated, unparenthesized_expr,
 };
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclExtra, LuaInferCache, LuaInferenceProvenanceKind,
-    LuaSemanticDeclId, LuaSignatureId, LuaTupleStatus, LuaTupleType, LuaType, VariadicType,
-    WorkspaceId, db_index::CallSiteParamRole, infer_expr, infer_expr_semantic_decl,
+    LuaSemanticDeclId, LuaSignatureId, LuaTupleStatus, LuaTupleType, LuaType, TypeOps,
+    VariadicType, WorkspaceId, db_index::CallSiteParamRole, infer_expr, infer_expr_semantic_decl,
 };
 use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey,
@@ -36,7 +36,7 @@ pub(super) fn collect_dispatch(
         }
         _ => return None,
     };
-    dispatch_key(db, cache, field)?;
+    let selector = dispatch_key(db, cache, field)?;
     if let Some(name) = protected {
         if db
             .get_reference_index()
@@ -50,16 +50,24 @@ pub(super) fn collect_dispatch(
         };
         exact_protected_call(db, file, id)?;
     }
-    let (id, idx) = param_stored_in(db, cache, field)?;
+    let (id, idx, key_slot) = param_stored_in(db, cache, field)?;
     if !same_realm(db, file, call.get_position(), id) {
         return None;
     }
     // Infer from literals and independent declared inputs, not from the
     // ordinary/callback output that this registry use can itself affect.
-    let mut types: Vec<_> = payload
-        .iter()
-        .map(|arg| payload_type(db, cache, arg).unwrap_or(LuaType::Unknown))
-        .collect();
+    // The first two entries describe which actual supplies the registry key,
+    // and the dispatcher's selector type. Keep both with each payload arm.
+    let mut types = Vec::with_capacity(payload.len() + 2);
+    types.extend([
+        LuaType::IntegerConst(i64::try_from(key_slot).ok()?),
+        selector,
+    ]);
+    types.extend(
+        payload
+            .iter()
+            .map(|arg| payload_type(db, cache, arg).unwrap_or(LuaType::Unknown)),
+    );
     if payload.last().is_some_and(registry_spreads) {
         *types.last_mut()? = LuaType::Variadic(VariadicType::Base(LuaType::Unknown).into());
     }
@@ -151,6 +159,24 @@ pub(super) fn collect_registration(
         }) {
             return None;
         }
+        let mut last_key = None;
+        let mut accepts = |tuple: &LuaTupleType| {
+            let [LuaType::IntegerConst(key_slot), selector, ..] = tuple.get_types() else {
+                return false;
+            };
+            let Ok(key_slot) = u16::try_from(*key_slot) else {
+                return false;
+            };
+            if last_key.as_ref().is_none_or(|(slot, _)| *slot != key_slot) {
+                let key = formal_actual_expr(call, args, registrar, key_slot)
+                    .and_then(|arg| registration_key_type(db, cache, &arg));
+                last_key = Some((key_slot, key));
+            }
+            last_key
+                .as_ref()
+                .and_then(|(_, key)| key.as_ref())
+                .is_none_or(|key| !TypeOps::Intersect.apply(db, key, selector).is_never())
+        };
         let handler = LuaSignatureId::from_closure(file, closure);
         let signature = db.get_signature_index().get_declared(&handler)?;
         for (idx, name) in signature.params.iter().enumerate() {
@@ -162,7 +188,7 @@ pub(super) fn collect_registration(
             {
                 continue;
             }
-            let Some(typ) = project_payload(payload, idx) else {
+            let Some(typ) = project_payload(payload, idx, &mut accepts) else {
                 continue;
             };
             if !typ.is_nil() && !argument_type_is_usable(signature, idx, &typ) {
@@ -187,38 +213,32 @@ fn same_realm(db: &DbIndex, file: FileId, offset: TextSize, provider: LuaSignatu
     if !db.get_emmyrc().gmod.enabled {
         return true;
     }
-    let realm = db.get_gmod_infer_index();
-    let mask_at = |file, point| {
-        let lexical = realm.get_state_mask_at_offset(&file, point);
-        let annotated = realm
-            .get_member_annotation_realm_at_offset(&file, point)
-            .map(crate::GmodRealm::state_mask)
-            .filter(|mask| !mask.is_empty());
-        match annotated {
-            None => Some(lexical),
-            Some(annotated) if lexical.is_empty() => Some(annotated),
-            Some(annotated) => {
-                let available = lexical.intersection(annotated);
-                (!available.is_empty()).then_some(available)
-            }
-        }
-    };
-    let caller = mask_at(file, offset);
-    caller.is_some() && caller == mask_at(provider.get_file_id(), provider.get_position())
+    let caller = callback_realm(db, file, offset);
+    caller.is_some()
+        && caller == callback_realm(db, provider.get_file_id(), provider.get_position())
 }
 
-fn project_payload(payload: &LuaType, idx: usize) -> Option<LuaType> {
+fn project_payload(
+    payload: &LuaType,
+    idx: usize,
+    accepts: &mut impl FnMut(&LuaTupleType) -> bool,
+) -> Option<LuaType> {
+    let slot = |tuple: &LuaTupleType| {
+        let typ = tuple.get_type(idx + 2).cloned().unwrap_or(LuaType::Nil);
+        (!typ.is_unknown()).then_some(typ)
+    };
     match payload {
-        LuaType::Tuple(tuple) => {
-            let typ = tuple.get_type(idx).cloned().unwrap_or(LuaType::Nil);
-            (!typ.is_unknown()).then_some(typ)
-        }
-        LuaType::Union(values) => Some(LuaType::from_inferred_vec(
-            values
+        LuaType::Tuple(tuple) if accepts(tuple) => slot(tuple),
+        LuaType::Union(values) => {
+            let types = values
                 .types()
-                .map(|value| project_payload(value, idx))
-                .collect::<Option<Vec<_>>>()?,
-        )),
+                .filter_map(|value| match value {
+                    LuaType::Tuple(tuple) if accepts(tuple) => Some(slot(tuple)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (!types.is_empty()).then(|| LuaType::from_inferred_vec(types))
+        }
         _ => None,
     }
 }
@@ -293,7 +313,7 @@ fn dynamic_key(
     immutable_param(db, file, &key)
 }
 
-fn dispatch_key(db: &DbIndex, cache: &mut LuaInferCache, field: &LuaIndexExpr) -> Option<()> {
+fn dispatch_key(db: &DbIndex, cache: &mut LuaInferCache, field: &LuaIndexExpr) -> Option<LuaType> {
     let key = match field.get_index_key()? {
         key @ LuaIndexKey::Expr(_) => key,
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
@@ -310,8 +330,9 @@ fn dispatch_key(db: &DbIndex, cache: &mut LuaInferCache, field: &LuaIndexExpr) -
     immutable_param(db, cache.get_file_id(), &key)?;
     // A literal/refined selector can reach just a subset of registry entries.
     // This aggregate cannot assign that dispatch's payload to unrelated keys.
+    let selector = infer_expr(db, cache, LuaExpr::NameExpr(key)).ok()?;
     matches!(
-        infer_expr(db, cache, LuaExpr::NameExpr(key)).ok()?,
+        selector,
         LuaType::Any
             | LuaType::Unknown
             | LuaType::String
@@ -319,7 +340,31 @@ fn dispatch_key(db: &DbIndex, cache: &mut LuaInferCache, field: &LuaIndexExpr) -
             | LuaType::Number
             | LuaType::Boolean
     )
-    .then_some(())
+    .then_some(selector)
+}
+
+fn registration_key_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    arg: &LuaExpr,
+) -> Option<LuaType> {
+    // Prove disjoint keys from source facts, not later callback inference.
+    payload_type(db, cache, arg).or_else(|| {
+        let LuaExpr::NameExpr(name) = unparenthesized_expr(arg) else {
+            return None;
+        };
+        let refs = db
+            .get_reference_index()
+            .get_local_reference(&cache.get_file_id())?;
+        let decl = refs.get_decl_id(&name.get_range())?;
+        if refs.get_decl_references(&decl)?.mutable {
+            return None;
+        }
+        let (0, init) = crate::semantic::local_initializer_expr(db, decl)? else {
+            return None;
+        };
+        payload_type(db, cache, &init)
+    })
 }
 
 fn single_assignment(assign: LuaAssignStat) -> Option<(LuaIndexExpr, LuaExpr)> {
@@ -337,7 +382,7 @@ fn param_stored_in(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     field: &LuaIndexExpr,
-) -> Option<(LuaSignatureId, usize)> {
+) -> Option<(LuaSignatureId, usize, usize)> {
     // Navigation returns the first declared member of a union. That is not
     // an exact registry owner when multiple table values can be read.
     let scope = infer_expr(db, cache, field.get_prefix_expr()?).ok()?;
@@ -399,5 +444,5 @@ fn param_stored_in(
         return None;
     }
     let signature = db.get_signature_index().get_declared(&registrar)?;
-    (!signature.param_docs.contains_key(&slot)).then_some((registrar, slot))
+    (!signature.param_docs.contains_key(&slot)).then_some((registrar, slot, key_slot))
 }

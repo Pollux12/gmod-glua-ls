@@ -2642,6 +2642,99 @@ mod test {
     }
 
     #[test]
+    fn helper_callback_uses_only_reachable_calls_in_the_registration_realm() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let helper = "lua/autorun/sh_deliver.lua";
+        let provider = r#"
+            function Deliver(cb)
+                if false then cb(true) end
+                if SERVER then cb("server") else cb(11) end
+            end
+        "#;
+        let files = ws.def_files(vec![
+            (helper, provider),
+            (
+                "lua/autorun/sh_receive.lua",
+                r#"
+                if CLIENT then
+                    Deliver(function(v) local client_value = v end)
+                end
+                if SERVER then
+                    Deliver(function(v) local server_value = v end)
+                end
+                Deliver(function(v) local shared_value = v end)
+                "#,
+            ),
+        ]);
+        let receiver = files[1];
+        assert_eq!(ws.local_ty(receiver, "client_value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(receiver, "server_value"), LuaType::String);
+        assert_eq!(
+            ws.local_ty(receiver, "shared_value"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        ws.def_file(helper, &provider.replace("if false", "if true"));
+        assert_eq!(
+            ws.local_ty(receiver, "client_value"),
+            LuaType::from_inferred_vec(vec![LuaType::BooleanConst(true), LuaType::Integer])
+        );
+        ws.def_file(helper, provider);
+        assert_eq!(ws.local_ty(receiver, "client_value"), LuaType::Integer);
+
+        let server = ws.def_file(
+            "lua/autorun/server/sv_deliver.lua",
+            r#"
+            function DeliverToServer(cb)
+                if CLIENT then cb("unreachable") end
+                cb(11)
+            end
+            DeliverToServer(function(v) local result = v end)
+            "#,
+        );
+        assert_eq!(ws.local_ty(server, "result"), LuaType::Integer);
+    }
+
+    #[test]
+    fn named_callback_registration_keeps_ordinary_call_evidence() {
+        let mut ws = VirtualWorkspace::new();
+        let api = r#"
+            ---@param n number
+            function NeedsNumber(n) end
+
+            ---@param cb fun(payload: number)
+            function Register(cb) end
+        "#;
+        let receiver = r#"
+            function Receiver(payload)
+                local observed = payload
+                NeedsNumber(observed)
+            end
+        "#;
+        let call_path = "lua/autorun/sh_review_call.lua";
+        ws.def_files(vec![
+            ("lua/autorun/sh_review_api.lua", api),
+            ("lua/autorun/sh_review_receiver.lua", receiver),
+            (call_path, r#"Receiver("bad")"#),
+        ]);
+        let id = fixture_file(&ws, "lua/autorun/sh_review_receiver.lua");
+        assert_eq!(param_mismatches(&mut ws, id), 1);
+        ws.def_file(call_path, "Receiver(\"bad\")\nRegister(Receiver)");
+        assert_eq!(param_mismatches(&mut ws, id), 1);
+        ws.def_file(call_path, "Register(Receiver)");
+        assert_eq!(ws.local_ty(id, "observed"), LuaType::Number);
+        assert_eq!(param_mismatches(&mut ws, id), 0);
+
+        let mut ws = VirtualWorkspace::new();
+        let local = ws.def(&format!(
+            "{api}\nlocal {receiver}\nReceiver(\"bad\")\nRegister(Receiver)"
+        ));
+        assert_eq!(param_mismatches(&mut ws, local), 1);
+    }
+
+    #[test]
     fn ordinary_params_cross_file_methods_and_globals_follow_caller_edits() {
         let mut ws = VirtualWorkspace::new();
         let files = ws.def_files(vec![
@@ -2922,7 +3015,7 @@ mod test {
         assert_eq!(ws.local_ty(reopened, "saved"), LuaType::BooleanConst(true));
     }
 
-    fn registry_fixture_file(ws: &VirtualWorkspace, path: &str) -> crate::FileId {
+    fn fixture_file(ws: &VirtualWorkspace, path: &str) -> crate::FileId {
         ws.analysis
             .get_file_id(&ws.virtual_url_generator.new_uri(path))
             .expect("registry fixture path must be loaded")
@@ -2930,7 +3023,7 @@ mod test {
 
     fn assert_registry_payload_writer(ws: &VirtualWorkspace, path: &str) {
         use crate::db_index::derivation::FactKey;
-        let file = registry_fixture_file(ws, path);
+        let file = fixture_file(ws, path);
         let db = ws.analysis.compilation.get_db();
         let graph = db.reader_graph();
         assert!(
@@ -2973,7 +3066,7 @@ mod test {
             "#,
             ),
         ]);
-        let consumer = registry_fixture_file(&ws, "registry_consumer.lua");
+        let consumer = fixture_file(&ws, "registry_consumer.lua");
         assert_registry_payload_writer(&ws, dispatch);
         assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
         assert_eq!(ws.local_ty(consumer, "label"), LuaType::String);
@@ -3040,7 +3133,7 @@ mod test {
             "#,
             ),
         ]);
-        let handler = registry_fixture_file(&ws, "registry_handle.lua");
+        let handler = fixture_file(&ws, "registry_handle.lua");
         assert_registry_payload_writer(&ws, "registry_protected.lua");
         assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
         assert_eq!(ws.humanize_type(ws.local_ty(handler, "tokens")), "string[]");
@@ -3080,6 +3173,49 @@ function _G.pcall(f, ...) end"#
     }
 
     #[test]
+    fn registry_payload_follows_the_dispatch_selector_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let dispatch = r#"
+            ---@param key string
+            function DispatchReview(key) pcall(RegistryReview[key].callback, "text") end
+        "#;
+        ws.def_files(vec![
+            (
+                "registry_review.lua",
+                r#"
+                RegistryReview = {}
+                ---@param key string|integer
+                function StoreReview(key, cb) RegistryReview[key] = { callback = cb } end
+                "#,
+            ),
+            ("registry_review_dispatch.lua", dispatch),
+            (
+                "registry_review_consumers.lua",
+                r#"
+                local key = 123
+                StoreReview(key, function(v) local numeric = v end)
+                StoreReview("id", function(v) local textual = v end)
+                "#,
+            ),
+        ]);
+        let consumer = fixture_file(&ws, "registry_review_consumers.lua");
+        assert_eq!(ws.local_ty(consumer, "textual"), LuaType::String);
+        assert!(ws.local_ty(consumer, "numeric").is_unknown());
+        ws.def_file(
+            "registry_review_dispatch.lua",
+            &format!(
+                r#"{dispatch}
+                ---@param key integer
+                function DispatchNumericReview(key) RegistryReview[key].callback(7) end"#
+            ),
+        );
+        assert_eq!(ws.local_ty(consumer, "numeric"), LuaType::Integer);
+        assert_eq!(ws.local_ty(consumer, "textual"), LuaType::String);
+        ws.def_file("registry_review_dispatch.lua", dispatch);
+        assert!(ws.local_ty(consumer, "numeric").is_unknown());
+    }
+
+    #[test]
     fn registry_callback_payload_does_not_cross_realms() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut config = Emmyrc::default();
@@ -3108,7 +3244,7 @@ function _G.pcall(f, ...) end"#
             "#,
             ),
         ]);
-        let handler = registry_fixture_file(&ws, "lua/autorun/server/sv_handle.lua");
+        let handler = fixture_file(&ws, "lua/autorun/server/sv_handle.lua");
         assert!(ws.local_ty(handler, "captured").is_unknown());
         ws.def_file(
             "lua/autorun/server/sv_emit.lua",
@@ -3152,7 +3288,7 @@ function _G.pcall(f, ...) end"#
             "#,
             ),
         ]);
-        let consumer = registry_fixture_file(&ws, "lua/autorun/server/sv_registry_consumer.lua");
+        let consumer = fixture_file(&ws, "lua/autorun/server/sv_registry_consumer.lua");
         assert!(ws.local_ty(consumer, "observed").is_unknown());
         ws.def_file(
             "lua/autorun/sh_registry_ok.lua",
@@ -3198,7 +3334,7 @@ function _G.pcall(f, ...) end"#
             "#,
             ),
         ]);
-        let file = registry_fixture_file(&ws, "registry_subset_handlers.lua");
+        let file = fixture_file(&ws, "registry_subset_handlers.lua");
         assert!(ws.local_ty(file, "unrelated_value").is_unknown());
         ws.def_file(
             "registry_subset_dispatch.lua",

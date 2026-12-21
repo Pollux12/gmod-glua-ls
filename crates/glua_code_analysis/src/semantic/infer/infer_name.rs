@@ -1219,18 +1219,24 @@ fn infer_param_inner(
         return Ok((file_hint_type, ParamInferenceSource::Explicit));
     }
 
-    if let Some(cache) = cache.as_mut()
-        && let Some(contract_type) =
-            infer_param_type_from_callback_slots(db, cache, decl, signature_id, param_idx)
+    let local_callback = cache.as_mut().and_then(|cache| {
+        infer_param_type_from_callback_slots(db, cache, decl, signature_id, param_idx)
+    });
+    if (!with_callers
+        || cache
+            .as_ref()
+            .is_some_and(|cache| !cache.call_site_params_visible()))
+        && let Some(typ) = local_callback
     {
-        return Ok((contract_type, ParamInferenceSource::Concrete));
+        return Ok((typ, ParamInferenceSource::Concrete));
     }
 
     // The earlier callee/installer view must not read even the absent
     // callback fact: it is an output of that call-site analysis.
-    let callback_type = if cache
-        .as_ref()
-        .is_none_or(|cache| cache.call_site_params_visible())
+    let callback_type = if local_callback.is_none()
+        && cache
+            .as_ref()
+            .is_none_or(|cache| cache.call_site_params_visible())
         && (with_callers || is_call_argument_closure(db, signature_id))
     {
         db.get_call_site_param_index()
@@ -1241,9 +1247,10 @@ fn infer_param_inner(
 
     // A closure passed as an argument holds what its callee passes it; any other
     // function's call-site facts are what its callers pass.
-    if let Some(call_site_type) = db
-        .get_call_site_param_index()
-        .get_inferred_param(&signature_id, param_idx)
+    if local_callback.is_none()
+        && let Some(call_site_type) = db
+            .get_call_site_param_index()
+            .get_inferred_param(&signature_id, param_idx)
         && (with_callers || is_call_argument_closure(db, signature_id))
     {
         let source = db
@@ -1272,19 +1279,27 @@ fn infer_param_inner(
         );
         return Ok((typ, source));
     }
-    if let Some(typ) = callback_type {
-        return Ok((typ.clone(), ParamInferenceSource::Concrete));
+    let callback_type = local_callback.as_ref().or(callback_type);
+    // An inline registration closure has no independently declared direct calls.
+    if !with_callers || callback_type.is_some() && is_call_argument_closure(db, signature_id) {
+        return callback_type
+            .cloned()
+            .map(|typ| (typ, ParamInferenceSource::Concrete))
+            .ok_or(InferFailReason::None);
     }
 
-    if !with_callers {
-        return Err(InferFailReason::None);
-    }
+    // A named function may be both registered and called directly. A
+    // registration adds an invocation contract; it cannot erase callers.
+    let with_callback = |direct: LuaType| match callback_type {
+        Some(callback) => TypeOps::Union.apply(db, &direct, callback),
+        None => direct,
+    };
 
     if let Some(cache) = cache.as_mut()
         && let Some(call_arg_type) =
             infer_param_type_from_call_sites(db, cache, decl, signature_id, param_idx)
     {
-        return Ok((call_arg_type, ParamInferenceSource::Concrete));
+        return Ok((with_callback(call_arg_type), ParamInferenceSource::Concrete));
     }
 
     if cache
@@ -1303,7 +1318,11 @@ fn infer_param_inner(
         } else {
             ParamInferenceSource::Concrete
         };
-        return Ok((typ.clone(), source));
+        return Ok((with_callback(typ.clone()), source));
+    }
+
+    if let Some(typ) = callback_type {
+        return Ok((typ.clone(), ParamInferenceSource::Concrete));
     }
 
     // A name is a guess for a param no evidence types, and call-site evidence

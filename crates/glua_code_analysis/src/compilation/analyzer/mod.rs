@@ -16,7 +16,7 @@ pub(crate) mod parallel;
 mod setmetatable_factory;
 pub(crate) mod unresolve;
 
-pub(crate) use call_site_params::{CallbackArg, CallbackParamsQuery, ReceiverAuthorityQuery};
+pub(crate) use call_site_params::{CallbackParam, CallbackParamsQuery, ReceiverAuthorityQuery};
 pub(crate) use common::{
     expr_expands_to_fill_slots, is_falsy_literal_expr, is_nil_literal_expr, is_presence_tested,
     settled_covers_cached_type, settled_extends_cached_classes, union_widens_cached_type,

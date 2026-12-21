@@ -841,10 +841,12 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
         special_call_facts.insert(text.clone(), text);
     }
     let mut inferred_params = BTreeMap::new();
-    for (signature_id, param_idx, fact) in db.get_call_site_param_index().iter_inferred_params() {
+    for (signature_id, param_idx, role, fact) in
+        db.get_call_site_param_index().iter_inferred_params()
+    {
         inferred_params.insert(
             format!(
-                "{}|{signature_id:?}|param{param_idx}",
+                "{}|{signature_id:?}|param{param_idx}|{role:?}",
                 file_label(analysis, signature_id.get_file_id())
             ),
             format!("{:?}", fact.typ()),

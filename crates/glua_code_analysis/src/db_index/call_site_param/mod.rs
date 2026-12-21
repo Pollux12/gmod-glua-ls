@@ -16,7 +16,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CallSiteParamRole {
+pub enum CallSiteParamRole {
     Legacy,
     Ordinary,
     Callback,
@@ -560,13 +560,13 @@ impl CallSiteParamIndex {
     /// Every call-site-inferred parameter type currently indexed.
     pub fn iter_inferred_params(
         &self,
-    ) -> impl Iterator<Item = (&LuaSignatureId, usize, &LuaTypeFact)> {
+    ) -> impl Iterator<Item = (&LuaSignatureId, usize, CallSiteParamRole, &LuaTypeFact)> {
         self.inferred_params
             .iter()
             .flat_map(|(signature_id, params)| {
                 params
                     .iter()
-                    .map(move |(param_idx, fact)| (signature_id, param_idx.idx, fact))
+                    .map(move |(key, fact)| (signature_id, key.idx, key.role, fact))
             })
     }
 

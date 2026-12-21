@@ -48,8 +48,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::{Emmyrc, FileId, Vfs, profile::Profile};
 pub use accessor_func::*;
-pub(crate) use call_site_param::CallSiteParamRole;
-pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex};
+pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex, CallSiteParamRole};
 pub use call_target::{LuaCallTarget, LuaCallTargetIndex};
 use cow_shards::CowShards;
 pub use declaration::*;
@@ -915,7 +914,7 @@ impl DbIndex {
     pub(crate) fn callback_params(
         &self,
         signature_id: LuaSignatureId,
-    ) -> Arc<Vec<crate::compilation::CallbackArg>> {
+    ) -> Arc<Vec<crate::compilation::CallbackParam>> {
         self.queries.callback_params.get(self, signature_id)
     }
 
