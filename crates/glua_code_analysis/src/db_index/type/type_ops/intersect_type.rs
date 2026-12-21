@@ -255,23 +255,23 @@ fn intersect_unions(db: &DbIndex, left: &Arc<LuaUnionType>, right: &Arc<LuaUnion
                     push_non_never(l.clone());
                 }
                 if right_has_number {
-                    push_non_never(LuaType::Number);
+                    push_non_never(intersect_type_ref(db, l, &LuaType::Number));
                 }
                 for r in &right_int_consts {
                     push_non_never(intersect_type_ref(db, l, r));
                 }
             }
             LuaType::Number => {
-                if !right_numbers.is_empty() {
-                    push_non_never(LuaType::Number);
+                for r in &right_numbers {
+                    push_non_never(intersect_type_ref(db, l, r));
                 }
             }
             LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
                 if right_has_integer {
                     push_non_never(LuaType::IntegerConst(*i));
                 }
-                if right_has_number && real_l.is_number() {
-                    push_non_never(LuaType::Number);
+                if right_has_number {
+                    push_non_never(intersect_type_ref(db, l, &LuaType::Number));
                 }
                 if right_exact.contains(real_l) {
                     push_non_never(l.clone());
@@ -279,7 +279,7 @@ fn intersect_unions(db: &DbIndex, left: &Arc<LuaUnionType>, right: &Arc<LuaUnion
             }
             other if other.is_number() => {
                 if right_has_number {
-                    push_non_never(LuaType::Number);
+                    push_non_never(intersect_type_ref(db, l, &LuaType::Number));
                 }
                 if right_exact.contains(real_l) {
                     push_non_never(l.clone());
@@ -399,6 +399,49 @@ mod tests {
 
     fn union(types: Vec<LuaType>) -> LuaType {
         LuaType::Union(LuaUnionType::from_vec(types).into())
+    }
+
+    #[test]
+    fn numeric_union_buckets_keep_the_narrower_arm_in_both_orders() {
+        let db = DbIndex::new();
+        let broad = union(vec![
+            LuaType::Number,
+            LuaType::Table,
+            LuaType::Function,
+            LuaType::Nil,
+            LuaType::Boolean,
+        ]);
+        let LuaType::Union(broad_arms) = &broad else {
+            unreachable!()
+        };
+        for narrow in [
+            LuaType::Integer,
+            LuaType::IntegerConst(7),
+            LuaType::DocIntegerConst(7),
+            LuaType::FloatConst(7.5),
+        ] {
+            for count in [3, 4] {
+                let mut arms = vec![narrow.clone(), LuaType::String, LuaType::Thread];
+                if count == 4 {
+                    arms.push(LuaType::Userdata);
+                }
+                let right = union(arms);
+                let LuaType::Union(right_arms) = &right else {
+                    unreachable!()
+                };
+                let expected = if matches!(narrow, LuaType::DocIntegerConst(_)) {
+                    LuaType::Never
+                } else {
+                    narrow.clone()
+                };
+                assert_eq!(
+                    pairwise_union_intersect(&db, broad_arms, right_arms),
+                    expected
+                );
+                assert_eq!(intersect_type(&db, broad.clone(), right.clone()), expected);
+                assert_eq!(intersect_type(&db, right, broad.clone()), expected);
+            }
+        }
     }
 
     #[test]

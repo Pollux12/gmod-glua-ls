@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glua_parser::{BinaryOperator, LuaAstNode, LuaCallExpr, LuaExpr, LuaSyntaxKind};
 use rowan::{TextRange, TextSize};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::infer_name::type_decl_is_vgui_panel;
 use super::{
@@ -1765,43 +1765,46 @@ fn specialize_registered_convar_return_for_call(
     Arc::new(func.clone())
 }
 
-// An alias or unresolved type is not evidence that a call skips its nil guard.
+// A local traversal memo: None marks an active alias or enum. An active
+// reference is not proof; completed results are reusable across siblings.
 fn nil_guard_arg_is_truthy(
     db: &DbIndex,
     typ: &LuaType,
-    active_aliases: &mut FxHashSet<LuaTypeDeclId>,
+    checked: &mut FxHashMap<LuaTypeDeclId, Option<bool>>,
 ) -> bool {
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => {
+            if let Some(result) = checked.get(id) {
+                return result.unwrap_or(false);
+            }
             let Some(decl) = db.get_type_index().get_type_decl(id) else {
                 return false;
             };
-            if !decl.is_alias() {
+            let inner = if decl.is_alias() {
+                decl.get_alias_ref()
+            } else {
+                decl.get_enum_base()
+            };
+            let Some(inner) = inner else {
                 return decl.is_class();
-            }
-            if !active_aliases.insert(id.clone()) {
-                return false;
-            }
-            let truthy = decl
-                .get_alias_ref()
-                .is_some_and(|inner| nil_guard_arg_is_truthy(db, inner, active_aliases));
-            active_aliases.remove(id);
+            };
+            checked.insert(id.clone(), None);
+            let truthy = nil_guard_arg_is_truthy(db, inner, checked);
+            checked.insert(id.clone(), Some(truthy));
             truthy
         }
         LuaType::Union(union) => union
             .types()
-            .all(|arm| nil_guard_arg_is_truthy(db, arm, active_aliases)),
+            .all(|arm| nil_guard_arg_is_truthy(db, arm, checked)),
         LuaType::MultiLineUnion(union) => union
             .get_unions()
             .iter()
-            .all(|(arm, _)| nil_guard_arg_is_truthy(db, arm, active_aliases)),
+            .all(|(arm, _)| nil_guard_arg_is_truthy(db, arm, checked)),
         LuaType::Generic(generic) => db
             .get_type_index()
             .get_type_decl(&generic.get_base_type_id())
             .is_some_and(|decl| decl.is_class()),
-        LuaType::Instance(instance) => {
-            nil_guard_arg_is_truthy(db, instance.get_base(), active_aliases)
-        }
+        LuaType::Instance(instance) => nil_guard_arg_is_truthy(db, instance.get_base(), checked),
         LuaType::TplRef(_)
         | LuaType::StrTplRef(_)
         | LuaType::ConstTplRef(_)
@@ -1838,7 +1841,7 @@ fn specialize_nil_guarded_return_for_call(
         call_arg_for_param(call_expr, func_ty, &args, *param_idx)
             .and_then(|arg| infer_expr(db, cache, arg.clone()).ok())
             .is_some_and(|arg_type| {
-                nil_guard_arg_is_truthy(db, &arg_type, &mut FxHashSet::default())
+                nil_guard_arg_is_truthy(db, &arg_type, &mut FxHashMap::default())
             })
     });
 

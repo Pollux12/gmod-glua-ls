@@ -2136,6 +2136,16 @@ fn dynamic_field_definitions_for_owner(
         if !is_dynamic_field_realm_compatible(db, caller_mask, &call_site) {
             continue;
         }
+        if db.get_emmyrc().gmod.enabled
+            && matches!(caller_mask, GmodStateMask::CLIENT | GmodStateMask::SERVER)
+            && (!caller_mask.is_compatible_with(effective_dynamic_field_state_mask(
+                db,
+                binding.signature_id.get_file_id(),
+                Some(binding.signature_id.get_position()),
+            )) || !is_dynamic_field_realm_compatible(db, caller_mask, &binding.definition))
+        {
+            continue;
+        }
         if binding.definition.file_id == caller_file_id
             && access_function
                 == db.get_member_index().enclosing_function_scope_range(
