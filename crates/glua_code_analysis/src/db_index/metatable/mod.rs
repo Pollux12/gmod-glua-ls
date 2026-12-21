@@ -263,6 +263,11 @@ impl LuaMetatableIndex {
         self.metatables.values().map(Vec::len).sum()
     }
 
+    pub(crate) fn has_binding(&self, table: &InFiled<TextRange>) -> bool {
+        derivation::note_read(|| FactKey::Metatable(table.clone()));
+        self.metatables.contains_key(table)
+    }
+
     pub fn get(&self, table: &InFiled<TextRange>) -> Option<&InFiled<TextRange>> {
         derivation::note_read(|| FactKey::Metatable(table.clone()));
         self.metatables.get(table).and_then(|bindings| {

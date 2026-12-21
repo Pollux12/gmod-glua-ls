@@ -37,11 +37,11 @@ pub(crate) use local_inference::{
     is_guarded_by_enclosing_condition, is_member_path_presence_guarded, unguarded_child_candidates,
 };
 pub use lua::is_member_assignment_in_conditional_branch;
-pub(crate) use lua::is_any_setmetatable_call;
 pub(crate) use lua::{
     dominating_guarded_table_bootstrap_range, infer_for_range_iter_expr_func,
     is_guarded_table_definition_site,
 };
+pub(crate) use lua::{is_bound_setmetatable_call, is_unshadowed_metatable_name};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};

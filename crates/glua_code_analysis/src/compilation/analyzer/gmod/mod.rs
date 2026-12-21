@@ -17,9 +17,7 @@ use glua_parser::{
     LuaWhileStat, NumberResult, PathTrait,
 };
 
-use crate::semantic::{
-    local_initializer_expr, semantic_decl_closure_signature_id,
-};
+use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id};
 use crate::{
     EmmyrcGmodRealm, FileId, GlobalId, GmodClassCallArg, GmodClassCallArgSource,
     GmodClassCallLiteral, GmodDermaSkinCallRoles, GmodNamedStringCallRoles,
@@ -4417,6 +4415,11 @@ fn synthesize_vgui_registrations(
             );
             let mut resolved_registration = None;
             if let Some(panel_name) = panel_name.as_deref() {
+                if kind == GmodScriptedClassCallKind::MetaTableRegister
+                    && is_library_metatable(db, panel_name)
+                {
+                    continue;
+                }
                 if let Some(GmodClassCallLiteral::NameRef(table_var)) =
                     call.value_for_arg_source(&table_source)
                     && let Some((decl_id, region_start)) =
@@ -6903,6 +6906,16 @@ fn synthesize_panel_class(
     );
 }
 
+fn is_library_metatable(db: &DbIndex, name: &str) -> bool {
+    db.get_type_index()
+        .get_source_type_decl(&LuaTypeDeclId::global(name))
+        .is_some_and(|decl| {
+            decl.get_locations()
+                .iter()
+                .any(|location| db.get_module_index().is_library(&location.file_id))
+        })
+}
+
 fn synthesize_panel_class_with_id(
     db: &mut DbIndex,
     cache: &mut VguiSynthesisCache,
@@ -6983,8 +6996,13 @@ fn synthesize_panel_class_with_id(
         let latest_write_position = Some(region_start);
 
         let registered_table = cached_registered_table_expr(cache, db, file_id, region_start);
+        let preserve_decl = call_kind == GmodScriptedClassCallKind::MetaTableRegister
+            && db
+                .get_type_index()
+                .get_type_cache(&decl_id.into())
+                .is_some_and(LuaTypeCache::is_doc);
 
-        if let Some(table_expr) = registered_table.as_ref().filter(|_| bind) {
+        if let Some(table_expr) = registered_table.as_ref().filter(|_| bind && !preserve_decl) {
             // Bind the class to this exact table-constructor expression.
             // Preserve any user `@as`/cast (DocType) binding already present.
             let table_syntax_owner =
@@ -7010,7 +7028,7 @@ fn synthesize_panel_class_with_id(
             );
         }
 
-        if bind && !cached_decl_has_reassignment(cache, db, file_id, decl_id) {
+        if bind && !preserve_decl && !cached_decl_has_reassignment(cache, db, file_id, decl_id) {
             // For single-panel files the `PANEL` local has one stable identity.
             // Bind the decl slot too so method-self collection during the Lua
             // pass sees the synthesized class before it caches member values.
@@ -7138,6 +7156,7 @@ fn synthesize_panel_class_with_id(
         // The local the call initialises is the registered table: its methods
         // define the class's members, as a `local PANEL = {}` declaration's do.
         if phase == VguiSynthesisPhase::Bind
+            && call_kind != GmodScriptedClassCallKind::MetaTableRegister
             && let Some(decl_id) = local_decl_for_call_result(db, file_id, call.syntax_id)
             && !cached_decl_has_reassignment(cache, db, file_id, decl_id)
         {
@@ -7171,6 +7190,25 @@ fn find_inline_vgui_panel_table_expr(
         GmodScriptedClassCallKind::DermaDefineControl => call.vgui_panel_table_arg_source(2),
         _ => return None,
     };
+
+    if call_kind == GmodScriptedClassCallKind::MetaTableRegister {
+        // The table must be the argument itself, not a nested constructor
+        // passed to an intervening call that can return a different value.
+        let syntax_id = if table_source.is_derived() {
+            call.field_args
+                .iter()
+                .find(|arg| arg.source == table_source)?
+                .syntax_id
+        } else {
+            call.args.get(table_source.arg_idx)?.syntax_id
+        };
+        let root = db
+            .get_vfs()
+            .syntax_tree_around(&file_id, syntax_id.get_range())?
+            .get_red_root();
+        let expr = syntax_id.to_node_from_root(&root).and_then(LuaExpr::cast)?;
+        return value_expr_as_table(&expr);
+    }
 
     find_table_expr_for_arg_source(db, file_id, call, &table_source)
 }

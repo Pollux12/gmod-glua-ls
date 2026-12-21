@@ -4002,6 +4002,174 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_metatable_review_registration_keeps_value_identity_and_declared_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        let file = ws.def_file(
+            "addons/review/lua/autorun/sh_registration.lua",
+            r#"
+            local noResult = RegisterMetaTable("ReviewInline", ({ Actual = 23 }))
+            local actual = FindMetaTable("ReviewInline").Actual
+
+            local function make(config) return { Produced = config.Config } end
+            RegisterMetaTable("ReviewBuilt", make({ Config = 71 }))
+            local phantom = FindMetaTable("ReviewBuilt").Config
+
+            ---@class ReviewDocumented
+            ---@field Authored integer
+            local declaration = {}
+
+            ---@type ReviewDocumented
+            local typed = { Runtime = true }
+            RegisterMetaTable("ReviewRuntime", typed)
+            local authored = typed.Authored
+            local physical = FindMetaTable("ReviewRuntime").Runtime
+            "#,
+        );
+        assert_eq!(ws.local_ty(file, "actual"), LuaType::IntegerConst(23));
+        assert!(!matches!(
+            ws.local_ty(file, "noResult"),
+            LuaType::Def(_) | LuaType::Ref(_)
+        ));
+        assert_ne!(ws.local_ty(file, "phantom"), LuaType::IntegerConst(71));
+        assert_eq!(ws.local_ty(file, "authored"), LuaType::Integer);
+        assert_eq!(ws.local_ty(file, "physical"), LuaType::BooleanConst(true));
+    }
+
+    #[test]
+    fn test_metatable_review_registry_does_not_replace_library_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        let library = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library);
+        ws.def_file(
+            "library/Entity.lua",
+            r#"
+            ---@class ReviewEngineEntity
+            ---@field Builtin integer
+            local EngineEntity = {}
+        "#,
+        );
+        let file = ws.def_file(
+            "addons/review/lua/autorun/sh_collision.lua",
+            r#"
+            RegisterMetaTable("ReviewEngineEntity", { CollisionOnly = 71 })
+            local existing = FindMetaTable("ReviewEngineEntity").Builtin
+            local phantom = FindMetaTable("ReviewEngineEntity").CollisionOnly
+            "#,
+        );
+        assert_eq!(ws.local_ty(file, "existing"), LuaType::Integer);
+        assert_ne!(ws.local_ty(file, "phantom"), LuaType::IntegerConst(71));
+    }
+
+    #[test]
+    fn test_metatable_review_getmetatable_reads_raw_presence_at_use() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local inherited = { __metatable = "not a real lock" }
+            local mt = { Marker = "first" }
+            setmetatable(mt, { __index = inherited })
+            local obj = {}
+            before_create = getmetatable(obj)
+            debug.setmetatable(obj, mt)
+            prior_marker = getmetatable(obj).Marker
+            debug.setmetatable(obj, { Marker = "second" })
+            after_marker = getmetatable(obj).Marker
+            debug.setmetatable(obj, nil)
+            after_remove = getmetatable(obj)
+
+            local locked = setmetatable({}, { __metatable = false, Marker = 17 })
+            false_lock = getmetatable(locked)
+            raw_marker = debug.getmetatable(locked).Marker
+
+            ---@type string?
+            local optional
+            local guarded = setmetatable({}, { __metatable = optional, Marker = 19 })
+            optional_lock = getmetatable(guarded)
+
+            local debug = { setmetatable = function() end, getmetatable = function() return 29 end }
+            local shadow = {}
+            debug.setmetatable(shadow, {__index = { Phantom = 88 }})
+            shadow_field = shadow.Phantom
+            shadow_result = debug.getmetatable(shadow)
+        "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "before_create"), "nil");
+        assert_eq!(humanized_expr(&mut ws, "prior_marker"), "\"first\"");
+        assert_eq!(humanized_expr(&mut ws, "after_marker"), "\"second\"");
+        assert_eq!(humanized_expr(&mut ws, "after_remove"), "nil");
+        assert_eq!(humanized_expr(&mut ws, "false_lock"), "false");
+        assert_eq!(humanized_expr(&mut ws, "raw_marker"), "17");
+        let optional = ws.expr_ty("optional_lock");
+        assert!(
+            matches!(&optional, LuaType::Union(arms)
+                if arms.types().any(|arm| arm == &LuaType::String)
+                    && arms.types().any(|arm| matches!(arm, LuaType::TableConst(_)))
+                    && arms.types().all(|arm| !arm.is_nil())),
+            "{optional:?}"
+        );
+        assert_ne!(humanized_expr(&mut ws, "shadow_field"), "88");
+        assert_eq!(humanized_expr(&mut ws, "shadow_result"), "29");
+    }
+
+    #[test]
+    fn test_metatable_review_operator_and_call_use_current_raw_writer() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local first = {}
+            function first.__add() return "original" end
+            function first.__call() return 31 end
+            local obj = {}
+            debug.setmetatable(obj, first)
+            original_add = obj + 1
+            original_call = obj()
+            first.__add = function() return "new writer" end
+            first.__call = function() return 32 end
+            new_add = obj + 1
+            new_call = obj()
+            debug.setmetatable(obj, { __add = function() return "second table" end })
+            second_add = obj + 1
+            debug.setmetatable(obj, nil)
+            no_add = obj + 1
+        "#,
+        );
+        let actual = ["original_add", "original_call", "new_add", "new_call", "second_add"]
+            .map(|name| humanized_expr(&mut ws, name));
+        assert_eq!(actual, ["\"original\"", "31", "\"new writer\"", "32", "\"second table\""]);
+        assert_ne!(humanized_expr(&mut ws, "no_add"), "\"second table\"");
+    }
+
+    #[test]
+    fn test_metatable_review_proxy_reassignment_and_named_receiver() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local p = newproxy(true)
+            debug.getmetatable(p).Tag = "old proxy"
+            local q = newproxy(p)
+            valid_share = debug.getmetatable(q).Tag
+            p = newproxy(false)
+            stale = debug.getmetatable(p).Tag
+
+            local mt = { NotOnObject = 22 }
+            function mt.__call(receiver)
+                through_receiver = receiver.InstanceProof
+                not_on_receiver = receiver.NotOnObject
+            end
+            local actual = setmetatable({ InstanceProof = 15 }, mt)
+            actual()
+        "#,
+        );
+        // A later assignment may conservatively disable special proxy alias
+        // inference, but it must never make the stale constructor reach here.
+        assert_ne!(humanized_expr(&mut ws, "stale"), "\"old proxy\"");
+        assert_eq!(humanized_expr(&mut ws, "through_receiver"), "15");
+        assert_ne!(humanized_expr(&mut ws, "not_on_receiver"), "22");
+    }
+
     fn humanized_expr(ws: &mut VirtualWorkspace, expr: &str) -> String {
         let ty = ws.expr_ty(expr);
         ws.humanize_type(ty)

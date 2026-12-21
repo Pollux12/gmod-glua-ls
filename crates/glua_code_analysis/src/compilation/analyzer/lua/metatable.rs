@@ -33,6 +33,39 @@ pub(crate) fn is_any_setmetatable_call(call_expr: &LuaCallExpr) -> bool {
     call_expr.is_setmetatable() || is_debug_setmetatable_call(call_expr)
 }
 
+pub(crate) fn is_unshadowed_metatable_name(
+    db: &crate::DbIndex,
+    file_id: crate::FileId,
+    name: &LuaNameExpr,
+) -> bool {
+    db.get_reference_index()
+        .get_var_reference_decl(&file_id, name.get_range())
+        .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
+        .is_none_or(|decl| !decl.is_local())
+}
+
+/// The parser's shape test also queues derivations, where reference facts
+/// aren't available. Only an unshadowed call may publish the special effects.
+pub(crate) fn is_bound_setmetatable_call(
+    db: &crate::DbIndex,
+    file_id: crate::FileId,
+    call_expr: &LuaCallExpr,
+) -> bool {
+    if call_expr.is_setmetatable() {
+        return true;
+    }
+    if !is_debug_setmetatable_call(call_expr) {
+        return false;
+    }
+    let Some(LuaExpr::IndexExpr(index)) = call_expr.get_prefix_expr() else {
+        return false;
+    };
+    let Some(LuaExpr::NameExpr(name)) = index.get_prefix_expr() else {
+        return false;
+    };
+    is_unshadowed_metatable_name(db, file_id, &name)
+}
+
 pub fn analyze_setmetatable(analyzer: &mut LuaAnalyzer, call_expr: LuaCallExpr) -> Option<()> {
     let arg_list = call_expr.get_args_list()?;
     let args = arg_list.get_args().collect::<Vec<_>>();
@@ -375,7 +408,9 @@ fn receiver_owner_table_range(
     }
 
     let table = field.syntax().parent().and_then(LuaTableExpr::cast)?;
-    if let Some(target) = crate::semantic::setmetatable_target_of_literal(&table) {
+    if let Some(target) =
+        crate::semantic::setmetatable_target_of_literal(analyzer.db, analyzer.file_id, &table)
+    {
         return table_backing_range_from_expr(analyzer, &target);
     }
     Some(InFiled::new(analyzer.file_id, table.get_range()))

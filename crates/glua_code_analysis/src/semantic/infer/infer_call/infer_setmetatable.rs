@@ -2,15 +2,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use glua_parser::{
-    BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaClosureExpr,
-    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat, LuaTableExpr,
-    LuaTableField, LuaVarExpr,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaChunk,
+    LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat,
+    LuaTableExpr, LuaTableField, LuaVarExpr,
 };
 
+use crate::compilation::analyzer::{is_bound_setmetatable_call, is_unshadowed_metatable_name};
 use crate::semantic::semantic_decl_value;
 use crate::{
-    DbIndex, InFiled, InferFailReason, LuaDeclExtra, LuaDeclId, LuaInferCache, LuaInstanceType,
-    LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaType, SemanticDeclLevel, infer_expr,
+    DbIndex, FileId, FlowAntecedent, FlowNodeKind, InFiled, InferFailReason, LuaDeclExtra,
+    LuaDeclId, LuaInferCache, LuaInstanceType, LuaMemberKey, LuaMemberOwner, LuaObjectType,
+    LuaType, SemanticDeclLevel, TypeOps, infer_expr,
     semantic::{
         SemanticDeclGuard, get_member_value_expr, infer::InferResult, infer_expr_semantic_decl,
         member::find_members_with_key,
@@ -209,16 +211,21 @@ fn type_contains_instance(typ: &LuaType) -> bool {
     visit(typ, &mut Vec::new())
 }
 
-fn is_getmetatable_call(call_expr: &LuaCallExpr) -> Option<bool> {
+fn is_getmetatable_call(db: &DbIndex, file_id: FileId, call_expr: &LuaCallExpr) -> Option<bool> {
     match call_expr.get_prefix_expr()? {
-        LuaExpr::NameExpr(name) if name.get_name_text().as_deref() == Some("getmetatable") => {
+        LuaExpr::NameExpr(name)
+            if name.get_name_text().as_deref() == Some("getmetatable")
+                && is_unshadowed_metatable_name(db, file_id, &name) =>
+        {
             Some(false)
         }
         LuaExpr::IndexExpr(index_expr) => {
             let LuaExpr::NameExpr(prefix) = index_expr.get_prefix_expr()? else {
                 return None;
             };
-            if prefix.get_name_text().as_deref() != Some("debug") {
+            if prefix.get_name_text().as_deref() != Some("debug")
+                || !is_unshadowed_metatable_name(db, file_id, &prefix)
+            {
                 return None;
             }
             matches!(
@@ -231,57 +238,240 @@ fn is_getmetatable_call(call_expr: &LuaCallExpr) -> Option<bool> {
     }
 }
 
+/// The current raw value for an exact key on the owner, not a lookup
+/// through its own metatable. Member visibility already accounts for
+/// overwrites, previous writers, source position, workspace and realm.
+pub(crate) fn raw_metatable_member(
+    db: &DbIndex,
+    owner: &LuaMemberOwner,
+    key: &LuaMemberKey,
+    site: Option<InFiled<rowan::TextSize>>,
+) -> InferResult {
+    let item = db
+        .get_member_index()
+        .get_member_item(owner, key)
+        .ok_or(InferFailReason::FieldNotFound)?;
+    match site {
+        Some(site) => raw_overwriting_assignment(db, owner, key, &site).unwrap_or_else(|| {
+            item.resolve_type_with_realm_at_offset(db, &site.file_id, site.value)
+        }),
+        None => item.resolve_type(db),
+    }
+}
+
+/// A method declaration is an ordinary runtime write for Lua's raw
+/// metamethod dispatch. Declaration-first member typing normally preserves
+/// its contract, but must not hide a subsequent definite raw assignment.
+fn raw_overwriting_assignment(
+    db: &DbIndex,
+    owner: &LuaMemberOwner,
+    key: &LuaMemberKey,
+    site: &InFiled<rowan::TextSize>,
+) -> Option<InferResult> {
+    let index = db.get_member_index();
+    let ids = index.get_current_owner_member_ids_for_key_unsorted(owner, key);
+    if ids.len() < 2 || ids.iter().any(|id| id.file_id != site.file_id) {
+        return None;
+    }
+    let visible = crate::LuaMemberIndexItem::Many(ids.into_boxed_slice())
+        .visible_member_ids_with_realm_at_offset_from_history(db, &site.file_id, site.value);
+    let writer = visible
+        .iter()
+        .copied()
+        .filter(|id| id.get_position() < site.value)
+        .max_by_key(|id| id.get_position())?;
+    if !index.get_member(&writer)?.get_feature().is_file_define()
+        || writer.get_syntax_id().get_kind() != glua_parser::LuaSyntaxKind::IndexExpr
+        || index.member_function_scope_range(writer).is_some()
+        || index
+            .enclosing_function_scope_range(site.file_id, site.value)
+            .is_some()
+        || index.is_non_overwriting_assignment_member(writer)
+    {
+        return None;
+    }
+    Some(
+        db.get_type_index()
+            .get_type_cache(&writer.into())
+            .map(|cache| cache.as_type().clone())
+            .ok_or(InferFailReason::UnResolveMemberType(writer)),
+    )
+}
+
+pub(crate) enum LocalMetatable {
+    Table(InFiled<rowan::TextRange>),
+    Absent,
+    Unknown,
+}
+
+fn local_name_decl(db: &DbIndex, file_id: FileId, name: &LuaNameExpr) -> Option<LuaDeclId> {
+    db.get_reference_index()
+        .get_local_reference(&file_id)?
+        .get_decl_id(&name.get_range())
+}
+
+fn immutable_local(db: &DbIndex, file_id: FileId, name: &LuaNameExpr) -> Option<LuaDeclId> {
+    let decl = local_name_decl(db, file_id, name)?;
+    db.get_reference_index()
+        .get_decl_references(&file_id, &decl)
+        .filter(|references| !references.is_written_after_declaration(decl.position))?;
+    Some(decl)
+}
+
+fn exact_table_literal(expr: LuaExpr) -> Option<LuaTableExpr> {
+    match expr {
+        LuaExpr::TableExpr(table) => Some(table),
+        LuaExpr::ParenExpr(paren) => exact_table_literal(paren.get_expr()?),
+        _ => None,
+    }
+}
+
+fn literal_metatable(db: &DbIndex, file_id: FileId, metatable: LuaExpr) -> LocalMetatable {
+    if matches!(&metatable, LuaExpr::LiteralExpr(lit) if matches!(lit.get_literal(), Some(glua_parser::LuaLiteralToken::Nil(_))))
+    {
+        return LocalMetatable::Absent;
+    }
+    let table = match metatable {
+        LuaExpr::NameExpr(name) => immutable_local(db, file_id, &name)
+            .and_then(|decl| crate::semantic::decl_value_expr(db, decl))
+            .and_then(exact_table_literal),
+        expr => exact_table_literal(expr),
+    };
+    match table {
+        Some(table) => LocalMetatable::Table(InFiled::new(file_id, table.get_range())),
+        None => LocalMetatable::Unknown,
+    }
+}
+
+/// A fresh same-file local table has a statement-scoped metatable. A
+/// file-level binding cannot answer a read before that statement or between
+/// two statements. Limit the refinement to the direct reaching chain; a
+/// branch or unsupported writer cannot prove one metatable.
+pub(crate) fn local_metatable_at_use(
+    db: &DbIndex,
+    file_id: FileId,
+    expr: &LuaExpr,
+    table: &InFiled<rowan::TextRange>,
+) -> Option<LocalMetatable> {
+    let LuaExpr::NameExpr(name) = expr else {
+        return None;
+    };
+    if table.file_id != file_id || !db.get_metatable_index().has_binding(table) {
+        return None;
+    }
+    let decl = immutable_local(db, file_id, name)?;
+    let literal = exact_table_literal(crate::semantic::decl_value_expr(db, decl)?)?;
+    if table.value != literal.get_range() {
+        return None;
+    }
+    let declared_at = literal
+        .syntax()
+        .ancestors()
+        .find_map(glua_parser::LuaLocalStat::cast)?
+        .get_position();
+    let tree = db.get_flow_index().get_flow_tree(&file_id)?;
+    // Flow ids track which statements reach the use, but edits can leave
+    // their ids/positions identical while replacing a metatable argument.
+    let root = db.get_vfs().get_syntax_tree(&file_id)?.get_chunk_node();
+    let mut flow = tree.get_flow_id(name.get_syntax_id())?;
+    // Check only this local's positions. A mere earlier source offset does not
+    // prove that a rebinding in another branch ran.
+    for _ in 0..128 {
+        let node = tree.get_flow_node(flow)?;
+        match node.kind {
+            FlowNodeKind::DeclPosition(position) if position == declared_at => {
+                return Some(LocalMetatable::Absent);
+            }
+            FlowNodeKind::ClosureEntry(_) => return None,
+            FlowNodeKind::Call(call) => {
+                let call = call.to_node(&root)?;
+                let mut args = call.get_args_list()?.get_args();
+                if let Some(LuaExpr::NameExpr(target)) = args.next()
+                    && local_name_decl(db, file_id, &target) == Some(decl)
+                    && is_bound_setmetatable_call(db, file_id, &call)
+                {
+                    let mt = args.next()?;
+                    if args.next().is_none() {
+                        return Some(literal_metatable(db, file_id, mt));
+                    }
+                }
+            }
+            _ => {}
+        }
+        match node.antecedent {
+            Some(FlowAntecedent::Single(parent)) => flow = parent,
+            Some(FlowAntecedent::Multiple(_)) => return Some(LocalMetatable::Unknown),
+            None => return None,
+        }
+    }
+    None
+}
+
 pub fn infer_getmetatable_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     call_expr: &LuaCallExpr,
 ) -> Option<LuaType> {
-    let raw = is_getmetatable_call(call_expr)?;
-    let [target]: [LuaExpr; 1] = call_expr
-        .get_args_list()?
-        .get_args()
-        .collect::<Vec<_>>()
-        .try_into()
-        .ok()?;
-
-    let mt_type = if let Some(metatable) = getmetatable_call_metatable(db, cache, call_expr) {
-        metatable_type(db, metatable)
-    } else {
-        let target_type = infer_expr(db, cache, target).ok()?;
-        metatable_of_type(db, &target_type)?
+    let file_id = cache.get_file_id();
+    let raw = is_getmetatable_call(db, file_id, call_expr)?;
+    let mut args = call_expr.get_args_list()?.get_args();
+    let (Some(target), None) = (args.next(), args.next()) else {
+        return None;
+    };
+    let known_table = resolve_table_backing_range(db, cache, &target)
+        .or_else(|| setmetatable_target_range(db, cache, &target));
+    let mt_range = match known_table
+        .as_ref()
+        .and_then(|table| local_metatable_at_use(db, file_id, &target, table))
+    {
+        Some(LocalMetatable::Absent) => return Some(LuaType::Nil),
+        Some(LocalMetatable::Unknown) => return Some(LuaType::Unknown),
+        Some(LocalMetatable::Table(mt)) => Some(mt),
+        None => proxy_metatable_range(db, cache, &target, &mut Vec::new())
+            .or_else(|| db.get_metatable_index().get(known_table.as_ref()?).cloned()),
+    };
+    let mt_type = match &mt_range {
+        Some(range) => metatable_type(db, range.clone()),
+        None => metatable_of_type(db, &infer_expr(db, cache, target).ok()?)?,
     };
 
-    if !raw
-        && let Some(exposed) =
-            find_members_with_key(db, &mt_type, LuaMemberKey::name("__metatable"), false)
-                .and_then(|members| members.into_iter().next())
-                .map(|member| member.typ)
-                .filter(|typ| !typ.is_nil() && !typ.is_unknown())
-    {
-        return Some(exposed);
+    if raw {
+        return Some(mt_type);
     }
-
-    Some(mt_type)
-}
-
-pub(crate) fn getmetatable_call_metatable(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    call_expr: &LuaCallExpr,
-) -> Option<InFiled<rowan::TextRange>> {
-    is_getmetatable_call(call_expr)?;
-    let [table]: [LuaExpr; 1] = call_expr
-        .get_args_list()?
-        .get_args()
-        .collect::<Vec<_>>()
-        .try_into()
-        .ok()?;
-    if let Some(metatable) = proxy_metatable_range(db, cache, &table, &mut Vec::new()) {
-        return Some(metatable);
+    let key = LuaMemberKey::name("__metatable");
+    let owner = mt_range
+        .as_ref()
+        .map(|mt| crate::semantic::metatable_member_owner(db, mt))
+        .or_else(|| match &mt_type {
+            LuaType::Ref(id) | LuaType::Def(id) => Some(LuaMemberOwner::Type(id.clone())),
+            LuaType::TableConst(range) => Some(LuaMemberOwner::Element(range.clone())),
+            _ => None,
+        });
+    let exposed = if let Some(owner) = owner {
+        match raw_metatable_member(
+            db,
+            &owner,
+            &key,
+            Some(InFiled::new(file_id, call_expr.get_position())),
+        ) {
+            Ok(typ) => Some(typ),
+            Err(InferFailReason::FieldNotFound) => None,
+            Err(_) => return None,
+        }
+    } else if let LuaType::Object(object) = &mt_type {
+        object.get_field(&key).cloned()
+    } else {
+        None
+    };
+    match exposed {
+        None | Some(LuaType::Nil) => Some(mt_type),
+        Some(non_nil) if !non_nil.is_nullable() => Some(non_nil),
+        Some(nullable) => Some(TypeOps::Union.apply(
+            db,
+            &TypeOps::Remove.apply(db, &nullable, &LuaType::Nil),
+            &mt_type,
+        )),
     }
-    let range = resolve_table_backing_range(db, cache, &table)
-        .or_else(|| setmetatable_target_range(db, cache, &table))?;
-    db.get_metatable_index().get(&range).cloned()
 }
 
 fn metatable_type(db: &DbIndex, metatable: InFiled<rowan::TextRange>) -> LuaType {
@@ -364,8 +554,20 @@ fn proxy_metatable_range(
     expr: &LuaExpr,
     visited: &mut Vec<InFiled<rowan::TextRange>>,
 ) -> Option<InFiled<rowan::TextRange>> {
+    let file_id = cache.get_file_id();
+    if let LuaExpr::NameExpr(name) = expr
+        && let Some(decl_id) = local_name_decl(db, file_id, name)
+        && !db
+            .get_reference_index()
+            .get_decl_references(&file_id, &decl_id)
+            .is_some_and(|references| !references.is_written_after_declaration(decl_id.position))
+    {
+        // This flow may contain a different proxy or a plain value.
+        // A declaration's initial value is not a reaching definition.
+        return None;
+    }
     let (file_id, value) = match expr {
-        LuaExpr::CallExpr(_) => (cache.get_file_id(), expr.clone()),
+        LuaExpr::CallExpr(_) => (file_id, expr.clone()),
         LuaExpr::ParenExpr(paren_expr) => {
             return proxy_metatable_range(db, cache, &paren_expr.get_expr()?, visited);
         }
@@ -392,7 +594,9 @@ fn proxy_metatable_range(
         let LuaExpr::NameExpr(name) = call.get_prefix_expr()? else {
             return None;
         };
-        if name.get_name_text().as_deref() != Some("newproxy") {
+        if name.get_name_text().as_deref() != Some("newproxy")
+            || !is_unshadowed_metatable_name(db, file_id, &name)
+        {
             return None;
         }
         let arg = call.get_args_list()?.get_args().next()?;
@@ -414,7 +618,9 @@ fn proxy_metatable_of_value(
     let LuaExpr::NameExpr(name) = call.get_prefix_expr()? else {
         return None;
     };
-    if name.get_name_text().as_deref() != Some("newproxy") {
+    if name.get_name_text().as_deref() != Some("newproxy")
+        || !is_unshadowed_metatable_name(db, cache.get_file_id(), &name)
+    {
         return None;
     }
     let arg = call.get_args_list()?.get_args().next()?;
@@ -471,7 +677,7 @@ fn result_used_as_class(db: &DbIndex, cache: &LuaInferCache, call_expr: &LuaCall
                     root.covering_element(cell.range)
                         .parent()
                         .and_then(LuaNameExpr::cast)
-                        .is_some_and(|use_| is_class_use(&use_))
+                        .is_some_and(|use_| is_class_use(db, file_id, &use_))
                 })
             })
     };
@@ -521,14 +727,14 @@ fn result_used_as_class(db: &DbIndex, cache: &LuaInferCache, call_expr: &LuaCall
                             .get_var_reference_decl(&file_id, use_.get_range())
                             .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
                             .is_some_and(|decl| decl.is_local())
-                        && is_class_use(&use_)
+                        && is_class_use(db, file_id, &use_)
                 })
         }
         _ => false,
     }
 }
 
-fn is_class_use(name: &LuaNameExpr) -> bool {
+fn is_class_use(db: &DbIndex, file_id: FileId, name: &LuaNameExpr) -> bool {
     let Some(parent) = name.syntax().parent() else {
         return false;
     };
@@ -551,7 +757,7 @@ fn is_class_use(name: &LuaNameExpr) -> bool {
     }
     if let Some(arg_list) = LuaCallArgList::cast(parent)
         && let Some(call) = arg_list.get_parent::<LuaCallExpr>()
-        && crate::compilation::analyzer::is_any_setmetatable_call(&call)
+        && is_bound_setmetatable_call(db, file_id, &call)
     {
         return arg_list
             .get_args()
