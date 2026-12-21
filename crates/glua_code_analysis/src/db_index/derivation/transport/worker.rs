@@ -76,10 +76,25 @@ struct QueryWitness {
     mixed: bool,
 }
 
+fn observe_query_witness(
+    queries: &mut FxHashMap<u32, QueryWitness>,
+    local: u32,
+    seen: Fingerprint,
+) {
+    queries
+        .entry(local)
+        .and_modify(|witness| witness.mixed |= witness.seen != seen)
+        .or_insert(QueryWitness { seen, mixed: false });
+}
+
 pub(in super::super) struct WorkerContext {
     snapshot: Arc<SnapshotData>,
     keys: WorkerKeys,
     queries: FxHashMap<u32, QueryWitness>,
+    /// The snapshot fingerprint of each query local observed ready, resolved
+    /// once per task: a later observation of the same local cannot change
+    /// its witness, whose first fingerprint never changes.
+    ready_queries: FxHashMap<u32, Fingerprint>,
     replayed: FxHashMap<usize, (Provenance, u64)>,
     replay_counts: ReplayCounts,
     requires_canonical: Arc<AtomicBool>,
@@ -150,17 +165,15 @@ impl WorkerContext {
             if !has_query {
                 self.keys.replay_reads_no_query(evaluation, reads);
             } else {
-                let graph = &self.snapshot.graph;
                 for &local in reads {
-                    self.keys.log(evaluation, local, graph);
-                    if self.keys.is_query(local) {
-                        let key = self.keys.hashed_key(local, graph);
-                        let seen = self.snapshot.queries[&key];
-                        self.queries
-                            .entry(local)
-                            .and_modify(|witness| witness.mixed |= witness.seen != seen)
-                            .or_insert(QueryWitness { seen, mixed: false });
-                    }
+                    self.keys.log(evaluation, local, &self.snapshot.graph);
+                    Self::observe_ready_in(
+                        &self.keys,
+                        &self.snapshot,
+                        &mut self.ready_queries,
+                        &mut self.queries,
+                        local,
+                    );
                 }
             }
         }
@@ -226,10 +239,7 @@ impl WorkerContext {
     }
 
     fn observe(&mut self, local: u32, seen: Fingerprint) {
-        self.queries
-            .entry(local)
-            .and_modify(|witness| witness.mixed |= witness.seen != seen)
-            .or_insert(QueryWitness { seen, mixed: false });
+        observe_query_witness(&mut self.queries, local, seen);
     }
 
     pub(in super::super) fn canonical_queries_hold(&self, reads: &[KeyIdx]) -> bool {
@@ -307,11 +317,66 @@ impl WorkerContext {
     }
 
     pub(in super::super) fn observe_ready(&mut self, local: u32) {
-        if self.keys.is_query(local) {
-            let key = self.keys.hashed_key(local, self.graph());
-            let seen = self.snapshot.queries[&key];
-            self.observe(local, seen);
+        Self::observe_ready_in(
+            &self.keys,
+            &self.snapshot,
+            &mut self.ready_queries,
+            &mut self.queries,
+            local,
+        );
+    }
+
+    fn observe_ready_in(
+        keys: &WorkerKeys,
+        snapshot: &SnapshotData,
+        ready_queries: &mut FxHashMap<u32, Fingerprint>,
+        queries: &mut FxHashMap<u32, QueryWitness>,
+        local: u32,
+    ) {
+        if keys.is_query(local) && !ready_queries.contains_key(&local) {
+            let key = keys.hashed_key(local, &snapshot.graph);
+            let seen = snapshot.queries[&key];
+            ready_queries.insert(local, seen);
+            observe_query_witness(queries, local, seen);
         }
+    }
+
+    /// Replays the locals at `range` of `evaluation`'s own log into it, in
+    /// batch: hoisted stamps, one taint application, and each query witness
+    /// resolved once per task by [`Self::observe_ready`].
+    pub(in super::super) fn replay_log_range(
+        &mut self,
+        evaluation: &mut Evaluation,
+        range: std::ops::Range<usize>,
+        has_query: bool,
+    ) {
+        let frame_stamp = evaluation.frame_stamp();
+        let eval_stamp = evaluation.stamp;
+        let mut read_query = false;
+        let mut tainted = false;
+        for at in range {
+            let local = evaluation.log[at];
+            let (is_query, taints) =
+                self.keys
+                    .log_replayed(evaluation, local, frame_stamp, eval_stamp);
+            read_query |= is_query;
+            tainted |= taints;
+            if has_query {
+                self.observe_ready(local);
+            }
+        }
+        finish_replay(evaluation, read_query, tainted);
+    }
+}
+
+/// Applies in batch what logging a replayed read applies one at a time: the
+/// innermost frame read a query, and it is tainted.
+fn finish_replay(evaluation: &mut Evaluation, has_query: bool, tainted: bool) {
+    if has_query && let Some(frame) = evaluation.frames.last_mut() {
+        frame.has_query = true;
+    }
+    if tainted {
+        derivation::frames::taint_evaluation(evaluation);
     }
 }
 
@@ -755,6 +820,7 @@ pub(crate) fn compute_recorded<T>(
             snapshot: Arc::clone(&snapshot.0),
             keys: WorkerKeys::for_snapshot(snapshot.0.started),
             queries: FxHashMap::default(),
+            ready_queries: FxHashMap::default(),
             replayed: FxHashMap::default(),
             replay_counts: ReplayCounts::default(),
             requires_canonical,
@@ -849,6 +915,7 @@ impl TaskRecorder {
                 snapshot: Arc::clone(&snapshot.0),
                 keys: WorkerKeys::for_snapshot(snapshot.0.started),
                 queries: FxHashMap::default(),
+                ready_queries: FxHashMap::default(),
                 replayed: FxHashMap::default(),
                 replay_counts: ReplayCounts::default(),
                 requires_canonical,
@@ -1163,6 +1230,70 @@ mod tests {
         recorder.begin(id());
         let value = f();
         (value, recorder.end())
+    }
+
+    #[test]
+    fn earlier_task_query_memo_replays_its_reads_once_per_frame() {
+        let query = HashedKey::new(FactKey::CallbackParams(LuaSignatureId::new(
+            FileId::new(1),
+            TextSize::new(8),
+        )));
+        let ordinary = key(1);
+        let mut graph = ReaderGraph::default();
+        graph.intern_read(query.clone());
+        let guard = graph.quarantine_releases();
+        let snapshot = RecordingSnapshot::new(
+            Arc::new(graph),
+            guard.started(),
+            [(query.clone(), 17)].into_iter().collect(),
+        );
+        let recorder = TaskRecorder::start(&snapshot);
+        let (proof, first) = evaluate(&recorder, || {
+            let frame = derivation::open_frame().unwrap();
+            derivation::note_read(|| query.key().clone());
+            note_observed_query_read(query.key().clone(), 17);
+            derivation::note_read(|| ordinary.key().clone());
+            derivation::close_frame(frame, 0).unwrap()
+        });
+        let read_locals = recorder.with_ended(first, |evaluation, requires_canonical| {
+            assert!(!requires_canonical);
+            let [query_local, ordinary_local] = evaluation.log.as_slice() else {
+                panic!("memo must contain the query and ordinary read");
+            };
+            [*query_local, *ordinary_local]
+        });
+        let (_, replayed) = evaluate(&recorder, || {
+            for _ in 0..3 {
+                let frame = derivation::open_frame().unwrap();
+                for _ in 0..2 {
+                    assert_eq!(derivation::reuse(&proof, 0, &[], None), Reuse::Held);
+                }
+                derivation::close_frame(frame, 0).unwrap();
+            }
+            with_keys(|worker| {
+                let [query_local, ordinary_local] = read_locals;
+                assert_eq!(worker.key(query_local), query.key());
+                assert_eq!(worker.key(ordinary_local), ordinary.key());
+                assert_eq!(worker.ready_queries.get(&query_local), Some(&17));
+                assert!(!worker.ready_queries.contains_key(&ordinary_local));
+                let witness = worker.queries.get(&query_local).unwrap();
+                assert_eq!(witness.seen, 17);
+                assert!(!witness.mixed);
+                assert_eq!(worker.replay_counts.performed, 3);
+                assert_eq!(worker.replay_counts.already, 3);
+                assert!(worker.local_queries_hold(&read_locals));
+            })
+            .unwrap();
+        });
+        recorder.with_ended(replayed, |evaluation, requires_canonical| {
+            assert!(!requires_canonical);
+            assert_eq!(evaluation.log, read_locals.repeat(3));
+        });
+        drop(recorder.finish());
+        let mut graph = recover(snapshot);
+        let mut table = graph.lend_keys();
+        guard.finish(&mut table);
+        graph.restore_keys(table);
     }
 
     #[test]

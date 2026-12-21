@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    AsyncState, DbIndex, FileId, InFiled, LuaCallArgRole, SemanticModel,
+    AsyncState, DbIndex, FileId, InFiled, LuaCallArgRole, LuaMember, SemanticModel,
     db_index::{LuaMemberKey, LuaSignatureId, r#type::type_visit_trait::TypeVisitTrait},
     first_param_may_not_self,
 };
@@ -821,6 +821,33 @@ pub fn is_table_const_shaped_array(db: &DbIndex, range: &InFiled<TextRange>) -> 
     false
 }
 
+/// The integer-keyed element members of a shaped sequential `TableConst`, or
+/// `None` when `range` is not one.
+fn shaped_array_members<'a>(
+    db: &'a DbIndex,
+    range: &InFiled<TextRange>,
+) -> Option<impl Iterator<Item = &'a LuaMember>> {
+    if !is_table_const_shaped_array(db, range) {
+        return None;
+    }
+
+    let owner = crate::LuaMemberOwner::Element(range.clone());
+    Some(
+        db.get_member_index()
+            .get_members(&owner)?
+            .into_iter()
+            .filter(|member| matches!(member.get_key(), LuaMemberKey::Integer(_))),
+    )
+}
+
+/// Whether [`table_const_array_base`] would return a base type for `range`.
+///
+/// Callers that only classify the literal use this instead, so they do not
+/// build the element union they would discard.
+pub(crate) fn has_table_const_array_base(db: &DbIndex, range: &InFiled<TextRange>) -> bool {
+    shaped_array_members(db, range).is_some_and(|mut members| members.next().is_some())
+}
+
 /// Derive the array element base type for a `TableConst` produced from a shaped
 /// sequential table literal (see `infer_table_expr`).
 ///
@@ -831,20 +858,9 @@ pub fn is_table_const_shaped_array(db: &DbIndex, range: &InFiled<TextRange>) -> 
 /// when the provenance check (`is_table_const_shaped_array`) fails, so callers
 /// can fall back to their existing behavior.
 pub fn table_const_array_base(db: &DbIndex, range: &InFiled<TextRange>) -> Option<LuaType> {
-    if !is_table_const_shaped_array(db, range) {
-        return None;
-    }
-
-    let owner = crate::LuaMemberOwner::Element(range.clone());
-    let member_index = db.get_member_index();
-    let members = member_index.get_members(&owner)?;
-
     let mut ty = LuaType::Never;
     let mut saw_integer_member = false;
-    for member in members {
-        if !matches!(member.get_key(), LuaMemberKey::Integer(_)) {
-            continue;
-        }
+    for member in shaped_array_members(db, range)? {
         // Read the inferred type from the type cache rather than `resolve_type`,
         // which can fail with a NeedResolve error mid-analysis. An unresolved
         // member falls back to `Unknown`, matching other member-reading sites.

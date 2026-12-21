@@ -1620,51 +1620,57 @@ mod test {
     }
 
     /// `table_const_array_base` should only return `Some` for true shaped
-    /// sequential literals (all integer-keyed, no named fields). Mixed tables
-    /// with named fields or sparse numeric keys must return `None`.
+    /// sequential literals (no explicit keys). Mixed tables with named fields,
+    /// numeric-keyed tables (even without named fields), keyed fields and the
+    /// empty table must return `None`; shaped literals keep their base after
+    /// appended row writes. `has_table_const_array_base` must agree with it
+    /// everywhere.
     #[test]
     fn test_table_const_array_base_only_matches_shaped_sequential_literals() {
         let mut ws = VirtualWorkspace::new();
         let file_id = ws.def(
             r#"
             local shaped = { { id = 1 }, { id = 2 } }
+            local empty_rows = { {}, {} }
+            local empty = {}
             local mixed = { { id = 1 }, kind = "metadata" }
             local numeric_object = { [100] = { id = 1 }, name = "x" }
-            print(shaped, mixed, numeric_object)
+            local numeric_only = { [1] = { id = 1 }, [2] = { id = 2 } }
+            local keyed = { first = { id = 1 }, second = { id = 2 } }
+            local appended = { { id = 1 } }
+            appended[#appended + 1] = { id = 2 }
+            print(shaped, empty_rows, empty, mixed, numeric_object, numeric_only, keyed, appended)
             "#,
         );
 
         let db = ws.analysis.compilation.get_db();
 
-        // shaped: two sequential elements, no named fields → Some(...)
-        let shaped_ty = infer_last_name_expr_type_in_file(&ws, file_id, "shaped");
-        let LuaType::TableConst(shaped_range) = shaped_ty else {
-            panic!("expected TableConst for shaped, got: {shaped_ty:?}");
-        };
-        assert!(
-            crate::table_const_array_base(db, &shaped_range).is_some(),
-            "shaped sequential literal should be treated as array-like"
-        );
-
-        // mixed: has integer [1] but also named field `kind` → None
-        let mixed_ty = infer_last_name_expr_type_in_file(&ws, file_id, "mixed");
-        let LuaType::TableConst(mixed_range) = mixed_ty else {
-            panic!("expected TableConst for mixed, got: {mixed_ty:?}");
-        };
-        assert!(
-            crate::table_const_array_base(db, &mixed_range).is_none(),
-            "mixed literal with named fields should not be treated as array-like"
-        );
-
-        // numeric_object: has [100] but also named field `name` → None
-        let numeric_ty = infer_last_name_expr_type_in_file(&ws, file_id, "numeric_object");
-        let LuaType::TableConst(numeric_range) = numeric_ty else {
-            panic!("expected TableConst for numeric_object, got: {numeric_ty:?}");
-        };
-        assert!(
-            crate::table_const_array_base(db, &numeric_range).is_none(),
-            "numeric-key object with named fields should not be treated as array-like"
-        );
+        for (name, expected) in [
+            ("shaped", true),
+            ("empty_rows", true),
+            ("empty", false),
+            ("mixed", false),
+            ("numeric_object", false),
+            ("numeric_only", false),
+            ("keyed", false),
+            ("appended", true),
+        ] {
+            let ty = infer_last_name_expr_type_in_file(&ws, file_id, name);
+            let LuaType::TableConst(range) = ty else {
+                panic!("expected TableConst for {name}, got: {ty:?}");
+            };
+            let base = crate::table_const_array_base(db, &range);
+            assert_eq!(
+                base.is_some(),
+                expected,
+                "{name} literal should be array-like: {expected}"
+            );
+            assert_eq!(
+                crate::has_table_const_array_base(db, &range),
+                base.is_some(),
+                "array base predicate disagreed with the union it replaces for {name}"
+            );
+        }
     }
 
     #[test]

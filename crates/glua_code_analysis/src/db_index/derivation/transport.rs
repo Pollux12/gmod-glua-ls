@@ -523,6 +523,28 @@ impl WorkerKeys {
         }
     }
 
+    /// Logs one replayed read at hoisted stamps, returning whether it is a
+    /// query read and whether it taints, for the caller to apply in batch.
+    fn log_replayed(
+        &mut self,
+        evaluation: &mut Evaluation,
+        local: u32,
+        frame_stamp: u64,
+        eval_stamp: u64,
+    ) -> (bool, bool) {
+        let entry = &mut self.entries[local as usize];
+        let is_query = entry.is_query();
+        if entry.visitation < frame_stamp {
+            let first = entry.visitation < eval_stamp;
+            entry.visitation = frame_stamp;
+            evaluation.log.push(local);
+            if first {
+                evaluation.read.push(local);
+            }
+        }
+        (is_query, entry.is_tainted() || entry.is_windowed())
+    }
+
     /// Replays a slice of non-query reads into `evaluation`, hoisting stamps
     /// and batching taint propagation out of the per-read loop.
     fn replay_reads_no_query(&mut self, evaluation: &mut Evaluation, reads: &[u32]) {

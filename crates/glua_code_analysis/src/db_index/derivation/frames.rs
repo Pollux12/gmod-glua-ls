@@ -979,13 +979,7 @@ fn reuse_on_worker(
         if provenance.0.since < evaluation.frame_stamp()
             && worker.replays_into(provenance, evaluation.frame_stamp(), range.len())
         {
-            for at in range {
-                let local = evaluation.log[at];
-                worker.log(evaluation, local);
-                if provenance.0.has_query {
-                    worker.observe_ready(local);
-                }
-            }
+            worker.replay_log_range(evaluation, range, provenance.0.has_query);
             replay_unkeyed(evaluation, provenance);
         }
         count(|stats| {
