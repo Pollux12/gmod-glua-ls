@@ -25,6 +25,48 @@ mod test {
     }
 
     #[test]
+    fn review121_replacement_preserves_shorter_and_optional_overload_forms() {
+        let mut ws = VirtualWorkspace::new();
+        let library = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library);
+        ws.def_file(
+            "library/globals.lua",
+            r#"
+            ---@meta
+
+            ---@overload fun(name: string)
+            ---@param name string
+            ---@param count number
+            function Short(name, count) end
+
+            ---@overload fun(name: string, count?: number)
+            ---@param name string
+            ---@param count number
+            function Optional(name, count) end
+
+            ---@overload fun(name: string, count: integer)
+            ---@param name string
+            ---@param count number
+            function Required(name, count) end
+        "#,
+        );
+        ws.def_file(
+            "lua/autorun/replacements.lua",
+            r#"
+            function Short(name, count) end
+            function Optional(name, count) end
+            function Required(name, count) end
+        "#,
+        );
+        assert!(ws.check_code_for(
+            DiagnosticCode::MissingParameter,
+            "Short('a'); Optional('b'); Required('c', 1)"
+        ));
+        assert!(!ws.check_code_for(DiagnosticCode::MissingParameter, "Short()"));
+        assert!(!ws.check_code_for(DiagnosticCode::MissingParameter, "Required('c')"));
+    }
+
+    #[test]
     fn calling_a_gamemode_hook_with_fewer_arguments_is_not_missing_parameters() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         set_gmod_enabled(&mut ws);

@@ -29,6 +29,32 @@ mod test {
         }
     }
 
+    #[test]
+    fn review121_a_module_alias_is_checked_at_its_exact_call() {
+        for (before, after, expected) in [
+            ("", "module = nil", true),
+            ("do local module = 1; module = nil end", "", true),
+            ("module = function() end", "", false),
+            ("function module() end", "", false),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let mut emmyrc = Emmyrc::default();
+            emmyrc.runtime.version = EmmyrcLuaVersion::Lua51;
+            ws.update_emmyrc(emmyrc);
+            let file = ws.def_file("observed.lua", &format!(
+                "local module = module\n{before}\nmodule(\"review_module\", package.seeall)\nfunction Foo() end\n{after}"
+            ));
+            assert_eq!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(file)
+                    .is_some(),
+                expected,
+                "{before}/{after}"
+            );
+        }
+    }
+
     fn local_type_by_name(
         ws: &mut VirtualWorkspace,
         file_id: crate::FileId,
