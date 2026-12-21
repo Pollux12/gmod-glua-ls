@@ -45,13 +45,15 @@
   </a>
 </p>
 
-<p align="center">
-  <video src="https://github.com/user-attachments/assets/a60c55ed-2d9d-4536-8ecd-c12a62593b65" poster="https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/poster.png" controls muted width="100%">
-    <a href="https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/hero.mp4">
-      <img src="https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/poster.png" alt="Feature overview video" width="100%">
-    </a>
-  </video>
-</p>
+> [!IMPORTANT]
+> This is an early release. There may be some minor bugs, please report any issues you run into! You should be able to resolve most issues via the config system (e.g. disabling diagnostics or changing folder paths).
+> >
+> Report bugs or suggest features here: https://github.com/Pollux12/gmod-glua-ls/issues
+>
+> macOS support is currently experimental, expect issues!
+
+
+https://github.com/user-attachments/assets/a60c55ed-2d9d-4536-8ecd-c12a62593b65
 
 ## Install
 
@@ -65,36 +67,25 @@
 - [Latest stable release](https://github.com/Pollux12/gmod-glua-ls/releases/latest)
 - [Pre-releases](https://github.com/Pollux12/gmod-glua-ls/releases?q=prerelease%3Atrue)
 
-> [!IMPORTANT]
-> This is an early release. There may be some minor bugs, please report any issues you run into! You should be able to resolve most issues via the config system (e.g. disabling diagnostics or changing folder paths).
-> >
-> Report bugs or suggest features here: https://github.com/Pollux12/gmod-glua-ls/issues
->
-> macOS support is currently experimental, expect issues!
+## Features
+<details>
+<summary>Click to view features and media</summary>
 
-## Core language server
+### Language Server
 
 Contains everything you'd expect from a language server.
 
-- Completion
-- Signature help
+- Completions / Intellisense
 - Hover documentation
-- Type inference
+- Type and symbol inference
 - Diagnostics
 - Quick fixes
 - Go to Definition
-- Go to Implementation
 - Find References
-- Call hierarchy
-- Document symbols
-- Workspace symbol search
 - Document links
 - Symbol rename
-- Document and range formatting
-- Code folding
-- Selection ranges
-- Semantic highlighting
-- Symbol highlighting
+- Code formatting
+- Syntax Highlighting
 - Inlay hints
 - Code Lens
 
@@ -102,7 +93,9 @@ Contains everything you'd expect from a language server.
 
 ![Completion with documentation](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/completion-docs.png)
 
-## Realm awareness
+---
+
+### Realm awareness
 
 GLuaLS automatically detects realms for files and scopes.
 
@@ -113,7 +106,7 @@ GLuaLS automatically detects realms for files and scopes.
 
 ![Realm awareness](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/realm-check.gif)
 
-## Network validation
+### Network validation
 
 GLuaLS links the code that sends and receives each network message.
 
@@ -127,7 +120,9 @@ GLuaLS links the code that sends and receives each network message.
 
 ![Net read completion](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/net-read-completion.png)
 
-## Hooks and plugins
+---
+
+### Hooks and plugins
 
 GLuaLS automatically detects hooks, including plugin hooks in gamemodes such as Helix.
 
@@ -165,7 +160,9 @@ For example, if your gamemode defines items in specific folders, GLuaLS can reco
 
 ![Find references](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/find-references.png)
 
-## Advanced Debugger
+---
+
+### Advanced Debugger
 
 The integrated debugger supports both server and client. Set breakpoints to pause execution, then inspect or edit variables.
 
@@ -198,7 +195,9 @@ The integrated debugger supports both server and client. Set breakpoints to paus
 
 ![Runtime error and matching diagnostic](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/runtime-errors.png)
 
-## AI agents (MCP)
+---
+
+### AI agents (MCP)
 
 The extension exposes language server and debugger tools to AI agents via MCP. The integration requires the extension and debugger, works server-side, and can run alongside a client-side MCP server.
 
@@ -213,7 +212,9 @@ The extension exposes language server and debugger tools to AI agents via MCP. T
 - Console and error logs
 - Diagnostics and symbol lookup
 
-## Configuration and formatting
+---
+
+### Configuration and formatting
 
 - Settings panel
 - Shared `.gluarc.json`
@@ -228,7 +229,9 @@ The extension exposes language server and debugger tools to AI agents via MCP. T
 
 ![Settings panel formatter options](https://raw.githubusercontent.com/Pollux12/gmod-glua-ls/refs/heads/main/docs/mintlify/images/showcase/settings-formatter.gif)
 
-## Workspace support
+---
+
+### Workspace support
 
 - Addon and gamemode detection
 - Base gamemode detection
@@ -246,6 +249,7 @@ The extension exposes language server and debugger tools to AI agents via MCP. T
 Documentation is available at: https://gluals.arnux.net/
 
 ---
+</details>
 
 ## Troubleshooting
 
