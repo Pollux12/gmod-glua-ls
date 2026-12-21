@@ -432,14 +432,7 @@ impl<'a> DeclAnalyzer<'a> {
         self.initialises_from_same_global(decl)
             && !self
                 .references
-                .get_decl_references(&decl.get_id())
-                .is_some_and(|refs| {
-                    refs.cells.iter().any(|cell| {
-                        cell.is_write
-                            && cell.range.start() > decl.get_position()
-                            && cell.range.start() < position
-                    })
-                })
+                .has_decl_write_before(decl.get_id(), position)
     }
 
     fn initialises_from_same_global(&self, decl: &LuaDecl) -> bool {
