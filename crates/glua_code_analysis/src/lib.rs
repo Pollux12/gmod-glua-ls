@@ -9,7 +9,7 @@
 )]
 
 mod ast_util;
-mod compilation;
+pub(crate) mod compilation;
 mod config;
 mod db_index;
 mod diagnostic;

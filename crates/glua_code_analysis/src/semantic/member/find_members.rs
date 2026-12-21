@@ -1331,13 +1331,24 @@ fn append_dynamic_field_names(
     field_names.sort_unstable();
     field_names.dedup();
     let access_site = ctx.dynamic_field_access_site(db);
-    let existing = members
+    let mut existing = members
         .iter()
         .map(|member| member.key.clone())
         .collect::<HashSet<_>>();
 
     for field_name in field_names {
-        let member_key = LuaMemberKey::name(field_name.clone());
+        let installed_key = index.has_installed_binding(owner, field_name.as_str());
+        let display_name = if installed_key {
+            match crate::decode_installed_field_name(field_name.as_str()) {
+                crate::InstalledKeyLiteral::String(name) => name,
+                crate::InstalledKeyLiteral::Integer(_) | crate::InstalledKeyLiteral::Boolean(_) => {
+                    continue;
+                }
+            }
+        } else {
+            field_name.clone()
+        };
+        let member_key = LuaMemberKey::name(display_name.clone());
         if !should_include_member(&member_key, filter) {
             continue;
         }
@@ -1347,7 +1358,13 @@ fn append_dynamic_field_names(
         }
 
         if let Some(site) = &access_site
-            && !dynamic_field_visible_at_offset(db, owner, &field_name, site, own_writes_only)
+            && !dynamic_field_visible_at_offset_keys(
+                db,
+                owner,
+                &[field_name.as_str(), display_name.as_str()],
+                site,
+                own_writes_only,
+            )
         {
             continue;
         }
@@ -1361,7 +1378,15 @@ fn append_dynamic_field_names(
                 own_writes_only,
             )
         });
+        if resolved
+            .as_ref()
+            .is_some_and(|resolution| matches!(resolution.typ, LuaType::Nil))
+            && index.has_installed_binding(owner, &field_name)
+        {
+            continue;
+        }
 
+        existing.insert(member_key.clone());
         members.push(LuaMemberInfo {
             property_owner_id: None,
             key: member_key,
@@ -1443,39 +1468,46 @@ fn append_dynamic_fields_for_table(
 /// execution-region rule, which answers what a read *yields* at a position: a
 /// field a hook assigns further down its own body is a name the table has, even
 /// on the call that has not reached the assignment yet.
-fn dynamic_field_visible_at_offset(
+fn dynamic_field_visible_at_offset_keys(
     db: &DbIndex,
     owner: &crate::DynamicFieldOwner,
-    field_name: &str,
+    field_names: &[&str],
     site: &DynamicFieldAccessSite,
     own_writes_only: bool,
 ) -> bool {
-    let index = db.dynamic_field_index_for_field(owner, field_name, own_writes_only);
-    let definitions = if own_writes_only {
-        index.direct_definitions_of(owner, field_name)
-    } else {
-        index.field_definitions(owner, field_name)
-    };
-    if definitions.is_empty() {
-        return true;
-    }
+    let mut saw_any = false;
+    for field_name in field_names {
+        let index = db.dynamic_field_index_for_field(owner, field_name, own_writes_only);
+        let definitions = if own_writes_only {
+            index.direct_definitions_of(owner, field_name)
+        } else {
+            index.field_definitions(owner, field_name)
+        };
+        if definitions.is_empty() {
+            continue;
+        }
+        saw_any = true;
 
-    let member_index = db.get_member_index();
-    definitions.iter().any(|definition| {
-        if definition.file_id != site.file_id || definition.value.start() <= site.position {
+        let member_index = db.get_member_index();
+        if definitions.iter().any(|definition| {
+            if definition.file_id != site.file_id || definition.value.start() <= site.position {
+                return true;
+            }
+            // A caller inside a function body runs after the whole file has loaded,
+            // so every same-file definition is visible to it.
+            if site.in_function {
+                return true;
+            }
+            // A definition inside a function body runs when that function is
+            // called, which load order does not pin down, so it stays visible.
+            member_index
+                .enclosing_function_scope_range(definition.file_id, definition.value.start())
+                .is_some()
+        }) {
             return true;
         }
-        // A caller inside a function body runs after the whole file has loaded,
-        // so every same-file definition is visible to it.
-        if site.in_function {
-            return true;
-        }
-        // A definition inside a function body runs when that function is
-        // called, which load order does not pin down, so it stays visible.
-        member_index
-            .enclosing_function_scope_range(definition.file_id, definition.value.start())
-            .is_some()
-    })
+    }
+    !saw_any
 }
 
 fn append_keyed_dynamic_field(
@@ -1500,22 +1532,35 @@ fn append_keyed_dynamic_field(
 
     let own_writes_only = reads_own_writes_only(ctx, owner);
     let in_file = (!dynamic_fields_global).then(|| ctx.file_id()).flatten();
-    let index = db.dynamic_field_index_for_field(owner, field_name, own_writes_only);
+    let installed_name = crate::installed_string_key_has_sentinel(field_name.as_str())
+        .then(|| crate::encode_installed_string_key(field_name.as_str()));
+    let key_names: &[&str] = match installed_name.as_deref() {
+        Some(installed_name) => &[field_name.as_str(), installed_name],
+        None => &[field_name.as_str()],
+    };
     let is_visible = if own_writes_only {
-        index
-            .direct_definitions_of(owner, field_name)
-            .iter()
-            .any(|definition| in_file.is_none_or(|file_id| definition.file_id == file_id))
-    } else if let Some(file_id) = in_file {
-        index.has_field_in_file(owner, field_name, file_id)
+        key_names.iter().any(|key_name| {
+            let index = db.dynamic_field_index_for_field(owner, key_name, own_writes_only);
+            index
+                .direct_definitions_of(owner, key_name)
+                .iter()
+                .any(|definition| in_file.is_none_or(|file_id| definition.file_id == file_id))
+        })
     } else {
-        index.has_field(owner, field_name)
+        key_names.iter().any(|key_name| {
+            let index = db.dynamic_field_index_for_field(owner, key_name, own_writes_only);
+            if let Some(file_id) = in_file {
+                index.has_field_in_file(owner, key_name, file_id)
+            } else {
+                index.has_field(owner, key_name)
+            }
+        })
     };
     if !is_visible {
         return Some(false);
     }
     if let Some(site) = ctx.dynamic_field_access_site(db)
-        && !dynamic_field_visible_at_offset(db, owner, field_name, &site, own_writes_only)
+        && !dynamic_field_visible_at_offset_keys(db, owner, key_names, &site, own_writes_only)
     {
         return Some(false);
     }

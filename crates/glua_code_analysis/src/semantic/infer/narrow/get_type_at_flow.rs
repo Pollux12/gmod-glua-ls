@@ -2196,6 +2196,18 @@ fn infer_assigned_value_type_at(
     match infer_expr_list_value_type_at(db, cache, exprs, value_idx) {
         Err(InferFailReason::None) if is_undefined_global => Ok(Some(LuaType::Nil)),
         Ok(Some(typ)) if typ.is_unknown() && is_undefined_global => Ok(Some(LuaType::Nil)),
+        Err(InferFailReason::FieldNotFound)
+            if cache.phase_is_diagnostics()
+                && exprs.get(value_idx).is_some_and(
+                    |expr| matches!(expr, LuaExpr::CallExpr(call) if call.is_colon_call()),
+                ) =>
+        {
+            // Failure to resolve a method call does not tell us that a
+            // successful call returned nil. Do not turn a later receiver
+            // reading this assigned result into a definite nil diagnostic.
+            // An actual nil return (or a plain missing field RHS) is unchanged.
+            Ok(Some(LuaType::Unknown))
+        }
         other => other,
     }
 }

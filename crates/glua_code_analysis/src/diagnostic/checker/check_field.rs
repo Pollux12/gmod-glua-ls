@@ -1743,10 +1743,22 @@ fn table_const_has_only_dynamic_key_members(
     let Some(members) = db.get_member_index().get_members(&owner) else {
         return false;
     };
-    !members.is_empty()
-        && members
-            .iter()
-            .all(|member| matches!(member.get_key(), LuaMemberKey::ExprType(_)))
+    let mut has_open_dynamic_key = false;
+    for member in members.iter() {
+        let LuaMemberKey::ExprType(_) = member.get_key() else {
+            return false;
+        };
+        let member_id = member.get_id();
+        if crate::compilation::analyzer::function_summary::installer_effect_represented(
+            db,
+            member_id.file_id,
+            member_id.get_syntax_id().get_range(),
+        ) != Some(true)
+        {
+            has_open_dynamic_key = true;
+        }
+    }
+    has_open_dynamic_key
 }
 
 fn index_key_is_literal_member(index_key: &LuaIndexKey) -> bool {

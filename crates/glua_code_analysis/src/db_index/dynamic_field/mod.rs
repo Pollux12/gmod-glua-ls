@@ -11,7 +11,8 @@ use smol_str::SmolStr;
 
 use super::traits::LuaIndex;
 use crate::{
-    DbIndex, FileId, GlobalId, InFiled, LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaTypeDeclId,
+    DbIndex, FileId, GlobalId, InFiled, LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSignatureId,
+    LuaTypeDeclId,
     db_index::derivation::{self, FactKey, Fingerprint},
 };
 
@@ -23,6 +24,394 @@ pub enum DynamicFieldOwner {
     /// rather than by one of its literals, so `X.k[v] = w` written against any
     /// of them lands in the bucket every reader of `X.k` consults.
     GlobalPath(GlobalId),
+}
+
+fn compare_owners(left: &DynamicFieldOwner, right: &DynamicFieldOwner) -> std::cmp::Ordering {
+    fn variant(owner: &DynamicFieldOwner) -> u8 {
+        match owner {
+            DynamicFieldOwner::Table(_) => 0,
+            DynamicFieldOwner::GlobalPath(_) => 1,
+            DynamicFieldOwner::Type(_) => 2,
+        }
+    }
+    variant(left)
+        .cmp(&variant(right))
+        .then_with(|| match (left, right) {
+            (DynamicFieldOwner::Table(left), DynamicFieldOwner::Table(right)) => {
+                definition_sort_key(left).cmp(&definition_sort_key(right))
+            }
+            (DynamicFieldOwner::GlobalPath(left), DynamicFieldOwner::GlobalPath(right)) => {
+                left.get_name().cmp(right.get_name())
+            }
+            (DynamicFieldOwner::Type(left), DynamicFieldOwner::Type(right)) => {
+                left.stable_cmp(right)
+            }
+            _ => std::cmp::Ordering::Equal,
+        })
+}
+
+/// How the value written at an installed binding is selected from its RHS
+/// locator or call alternative.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum InstalledRhsAccess {
+    Whole,
+    Field(SmolStr),
+    KeyValue,
+    CorrelatedArm {
+        key_field: SmolStr,
+        rhs_field: Option<SmolStr>,
+    },
+}
+
+impl InstalledRhsAccess {
+    pub(crate) fn compare_key(&self) -> (u8, &str, &str) {
+        match self {
+            Self::Whole => (0, "", ""),
+            Self::Field(field) => (1, field.as_str(), ""),
+            Self::KeyValue => (2, "", ""),
+            Self::CorrelatedArm {
+                key_field,
+                rhs_field,
+            } => (3, key_field.as_str(), rhs_field.as_deref().unwrap_or("")),
+        }
+    }
+}
+
+/// The LHS definition a represented installer writes, as a distinct member
+/// definition range. `Parameter` is the installer's own parameterized LHS;
+/// the key it receives is bound at each call site.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InstalledBinding {
+    pub owner: DynamicFieldOwner,
+    pub field_name: SmolStr,
+    pub signature_id: LuaSignatureId,
+    pub write_ordinal: u32,
+    pub definition: InFiled<TextRange>,
+    pub rhs: Option<InFiled<TextRange>>,
+    pub rhs_access: InstalledRhsAccess,
+    pub rhs_unknown: bool,
+    pub prior_element: Option<crate::LuaMemberId>,
+    pub conditional: bool,
+    pub deferred: bool,
+    pub forwarding: Vec<InFiled<TextRange>>,
+}
+
+/// What one call site published: its finite installed bindings and the owners
+/// it left open because its key or installer could not be resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct InstalledSiteRecord {
+    pub bindings: Vec<InstalledBinding>,
+    pub open_owners: Vec<DynamicFieldOwner>,
+}
+
+impl InstalledSiteRecord {
+    pub fn normalize(&mut self) {
+        self.bindings.sort_by(|left, right| {
+            compare_owners(&left.owner, &right.owner)
+                .then_with(|| left.field_name.as_str().cmp(right.field_name.as_str()))
+                .then_with(|| {
+                    left.signature_id
+                        .get_file_id()
+                        .cmp(&right.signature_id.get_file_id())
+                })
+                .then_with(|| {
+                    left.signature_id
+                        .get_position()
+                        .cmp(&right.signature_id.get_position())
+                })
+                .then_with(|| left.write_ordinal.cmp(&right.write_ordinal))
+                .then_with(|| {
+                    definition_sort_key(&left.definition)
+                        .cmp(&definition_sort_key(&right.definition))
+                })
+                .then_with(|| match (&left.rhs, &right.rhs) {
+                    (Some(left), Some(right)) => {
+                        definition_sort_key(left).cmp(&definition_sort_key(right))
+                    }
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Less,
+                    (Some(_), None) => std::cmp::Ordering::Greater,
+                })
+                .then_with(|| {
+                    left.rhs_access
+                        .compare_key()
+                        .cmp(&right.rhs_access.compare_key())
+                })
+                .then_with(|| left.rhs_unknown.cmp(&right.rhs_unknown))
+                .then_with(|| compare_ranges(&left.forwarding, &right.forwarding))
+                .then_with(|| {
+                    left.prior_element
+                        .map(|id| id.get_position())
+                        .cmp(&right.prior_element.map(|id| id.get_position()))
+                })
+                .then_with(|| left.conditional.cmp(&right.conditional))
+                .then_with(|| left.deferred.cmp(&right.deferred))
+        });
+        self.bindings.dedup();
+        self.open_owners.sort_by(compare_owners);
+        self.open_owners.dedup();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InstalledSlotEntry {
+    site: InFiled<TextRange>,
+    definition: InFiled<TextRange>,
+    signature_id: LuaSignatureId,
+    write_ordinal: u32,
+    rhs: Option<InFiled<TextRange>>,
+    rhs_access: InstalledRhsAccess,
+    rhs_unknown: bool,
+    prior_element: Option<crate::LuaMemberId>,
+    conditional: bool,
+    deferred: bool,
+    forwarding: Vec<InFiled<TextRange>>,
+}
+
+fn compare_ranges(left: &[InFiled<TextRange>], right: &[InFiled<TextRange>]) -> std::cmp::Ordering {
+    left.iter()
+        .map(definition_sort_key)
+        .cmp(right.iter().map(definition_sort_key))
+}
+
+fn compare_slot_entries(
+    left: &InstalledSlotEntry,
+    right: &InstalledSlotEntry,
+) -> std::cmp::Ordering {
+    definition_sort_key(&left.site)
+        .cmp(&definition_sort_key(&right.site))
+        .then_with(|| {
+            definition_sort_key(&left.definition).cmp(&definition_sort_key(&right.definition))
+        })
+        .then_with(|| {
+            left.signature_id
+                .get_file_id()
+                .cmp(&right.signature_id.get_file_id())
+        })
+        .then_with(|| {
+            left.signature_id
+                .get_position()
+                .cmp(&right.signature_id.get_position())
+        })
+        .then_with(|| left.write_ordinal.cmp(&right.write_ordinal))
+        .then_with(|| match (&left.rhs, &right.rhs) {
+            (Some(left), Some(right)) => definition_sort_key(left).cmp(&definition_sort_key(right)),
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+        })
+        .then_with(|| {
+            left.rhs_access
+                .compare_key()
+                .cmp(&right.rhs_access.compare_key())
+        })
+        .then_with(|| left.rhs_unknown.cmp(&right.rhs_unknown))
+        .then_with(|| compare_ranges(&left.forwarding, &right.forwarding))
+        .then_with(|| {
+            left.prior_element
+                .map(|id| id.get_position())
+                .cmp(&right.prior_element.map(|id| id.get_position()))
+        })
+        .then_with(|| left.conditional.cmp(&right.conditional))
+        .then_with(|| left.deferred.cmp(&right.deferred))
+}
+
+impl InstalledSlotEntry {
+    fn sort_entries(entries: &mut Vec<InstalledSlotEntry>) {
+        entries.sort_by(compare_slot_entries);
+        entries.dedup();
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct InstalledSlot {
+    entries: Vec<InstalledSlotEntry>,
+}
+
+impl InstalledSlot {
+    fn definitions(&self) -> Vec<InFiled<TextRange>> {
+        let mut definitions: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry.definition.clone())
+            .collect();
+        definitions.sort_by_key(definition_sort_key);
+        definitions.dedup();
+        definitions
+    }
+
+    fn sites(&self) -> Vec<InFiled<TextRange>> {
+        let mut sites: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry.site.clone())
+            .collect();
+        sites.sort_by_key(definition_sort_key);
+        sites.dedup();
+        sites
+    }
+
+    fn remove_site(&mut self, site: &InFiled<TextRange>) {
+        self.entries.retain(|entry| &entry.site != site);
+        InstalledSlotEntry::sort_entries(&mut self.entries);
+    }
+
+    fn add_entry(&mut self, entry: InstalledSlotEntry) {
+        self.entries.push(entry);
+        InstalledSlotEntry::sort_entries(&mut self.entries);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct InstalledOwnerMap {
+    fields: HashMap<SmolStr, InstalledSlot>,
+    open_sites: HashSet<InFiled<TextRange>>,
+}
+
+impl InstalledOwnerMap {
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.open_sites.is_empty()
+    }
+
+    fn field_definitions(&self, field_name: &str) -> Vec<InFiled<TextRange>> {
+        self.fields
+            .get(field_name)
+            .map(InstalledSlot::definitions)
+            .unwrap_or_default()
+    }
+
+    fn field_sites(&self, field_name: &str) -> Vec<InFiled<TextRange>> {
+        self.fields
+            .get(field_name)
+            .map(InstalledSlot::sites)
+            .unwrap_or_default()
+    }
+
+    fn add_entry(&mut self, field_name: SmolStr, entry: InstalledSlotEntry) {
+        self.fields.entry(field_name).or_default().add_entry(entry);
+    }
+
+    fn remove_site(&mut self, field_name: &str, site: &InFiled<TextRange>) {
+        let mut remove_field = false;
+        if let Some(slot) = self.fields.get_mut(field_name) {
+            slot.remove_site(site);
+            remove_field = slot.entries.is_empty();
+        }
+        if remove_field {
+            self.fields.remove(field_name);
+        }
+    }
+
+    fn add_open(&mut self, site: InFiled<TextRange>) {
+        self.open_sites.insert(site);
+    }
+
+    fn remove_open(&mut self, site: &InFiled<TextRange>) {
+        self.open_sites.remove(site);
+    }
+}
+
+const INSTALLED_SYNTHETIC_PREFIX: char = '\u{1}';
+
+pub(crate) fn encode_installed_integer_key(value: i64) -> SmolStr {
+    smol_str::format_smolstr!("{INSTALLED_SYNTHETIC_PREFIX}i:{value}")
+}
+
+pub(crate) fn encode_installed_boolean_key(value: bool) -> SmolStr {
+    smol_str::format_smolstr!("{INSTALLED_SYNTHETIC_PREFIX}b:{}", u8::from(value))
+}
+
+/// A Lua string name stored beside typed integer and boolean keys. Names that
+/// start with the synthetic sentinel gain one more sentinel, so they can never
+/// decode as one of the typed tags.
+pub(crate) fn encode_installed_string_key(value: &str) -> SmolStr {
+    if installed_string_key_has_sentinel(value) {
+        let mut encoded = String::with_capacity(value.len() + 1);
+        encoded.push(INSTALLED_SYNTHETIC_PREFIX);
+        encoded.push_str(value);
+        SmolStr::new(encoded)
+    } else {
+        SmolStr::new(value)
+    }
+}
+
+pub(crate) fn installed_string_key_has_sentinel(value: &str) -> bool {
+    value.starts_with(INSTALLED_SYNTHETIC_PREFIX)
+}
+
+pub(crate) fn is_synthetic_installed_field_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(INSTALLED_SYNTHETIC_PREFIX) else {
+        return false;
+    };
+    matches!(rest, "b:0" | "b:1")
+        || rest
+            .strip_prefix("i:")
+            .is_some_and(|value| value.parse::<i64>().is_ok())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum InstalledKeyLiteral {
+    String(SmolStr),
+    Integer(i64),
+    Boolean(bool),
+}
+
+pub(crate) fn decode_installed_field_name(name: &str) -> InstalledKeyLiteral {
+    if let Some(rest) = name.strip_prefix(INSTALLED_SYNTHETIC_PREFIX) {
+        if let Some(value) = rest.strip_prefix("i:")
+            && let Ok(value) = value.parse::<i64>()
+        {
+            return InstalledKeyLiteral::Integer(value);
+        }
+        match rest {
+            "b:1" => return InstalledKeyLiteral::Boolean(true),
+            "b:0" => return InstalledKeyLiteral::Boolean(false),
+            _ => return InstalledKeyLiteral::String(SmolStr::new(rest)),
+        }
+    }
+    InstalledKeyLiteral::String(SmolStr::new(name))
+}
+
+pub(crate) fn installed_key_lua_type(name: &str) -> crate::LuaType {
+    match decode_installed_field_name(name) {
+        InstalledKeyLiteral::String(value) => crate::LuaType::StringConst(ArcIntern::new(value)),
+        InstalledKeyLiteral::Integer(value) => crate::LuaType::IntegerConst(value),
+        InstalledKeyLiteral::Boolean(value) => crate::LuaType::BooleanConst(value),
+    }
+}
+
+pub(crate) fn installed_field_names_from_type(typ: &crate::LuaType) -> Option<Vec<SmolStr>> {
+    fn collect(typ: &crate::LuaType, out: &mut Vec<SmolStr>) -> Option<()> {
+        match typ {
+            crate::LuaType::StringConst(value) | crate::LuaType::DocStringConst(value) => {
+                out.push(encode_installed_string_key(value.as_str()));
+            }
+            crate::LuaType::IntegerConst(value) | crate::LuaType::DocIntegerConst(value) => {
+                out.push(encode_installed_integer_key(*value));
+            }
+            crate::LuaType::BooleanConst(value) | crate::LuaType::DocBooleanConst(value) => {
+                out.push(encode_installed_boolean_key(*value));
+            }
+            crate::LuaType::Union(union_type) => {
+                for member in union_type.types() {
+                    collect(member, out)?;
+                }
+            }
+            crate::LuaType::MultiLineUnion(union_type) => {
+                for (member, _) in union_type.get_unions() {
+                    collect(member, out)?;
+                }
+            }
+            crate::LuaType::TypeGuard(inner) => collect(inner, out)?,
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut out = Vec::new();
+    collect(typ, &mut out)?;
+    out.sort_unstable();
+    out.dedup();
+    (!out.is_empty()).then_some(out)
 }
 
 /// The one owner a dynamic field written on `owner` belongs to.
@@ -390,6 +779,15 @@ pub struct DynamicFieldIndex {
     /// Multiset fingerprint of each owner's named slots, maintained by
     /// [`DynamicFieldIndex::settle_named`].
     owner_named_fingerprints: CowShards<DynamicFieldOwner, Fingerprint>,
+    /// Call-site records of represented installer bindings, keyed by the call
+    /// site's range in its file.
+    installed_sites: CowShards<InFiled<TextRange>, Arc<InstalledSiteRecord>>,
+    /// Owner-indexed view of [`Self::installed_sites`]: their slots' bindings
+    /// and open-site evidence. Kept in sync with `installed_sites` and the
+    /// definition maps.
+    installed_fields: CowShards<DynamicFieldOwner, InstalledOwnerMap>,
+    /// File → installed sites whose records name a position in that file.
+    installed_referencing: CowShards<FileId, HashSet<InFiled<TextRange>>>,
     fork_touched: ForkTouchedNames,
 }
 
@@ -659,6 +1057,34 @@ fn insert_definition(into: &mut Vec<InFiled<TextRange>>, definition: InFiled<Tex
     true
 }
 
+fn record_slot_entries(
+    site: &InFiled<TextRange>,
+    record: &InstalledSiteRecord,
+) -> Vec<((DynamicFieldOwner, SmolStr), InstalledSlotEntry)> {
+    record
+        .bindings
+        .iter()
+        .map(|binding| {
+            (
+                (binding.owner.clone(), binding.field_name.clone()),
+                InstalledSlotEntry {
+                    site: site.clone(),
+                    definition: binding.definition.clone(),
+                    signature_id: binding.signature_id,
+                    write_ordinal: binding.write_ordinal,
+                    rhs: binding.rhs.clone(),
+                    rhs_access: binding.rhs_access.clone(),
+                    rhs_unknown: binding.rhs_unknown,
+                    prior_element: binding.prior_element,
+                    conditional: binding.conditional,
+                    deferred: binding.deferred,
+                    forwarding: binding.forwarding.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// Most lists hold one entry: the first insert gets room for one, later
 /// ones grow as usual.
 fn reserve_first<T>(list: &mut Vec<T>) {
@@ -708,6 +1134,8 @@ impl DynamicFieldIndex {
     /// Whether no write site filed anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.site_contributions.is_empty()
+            && self.installed_sites.is_empty()
+            && self.installed_referencing.is_empty()
     }
 
     pub(crate) fn has_field_entry(
@@ -731,6 +1159,7 @@ impl DynamicFieldIndex {
             || self.direct_field_definitions.contains_key(owner)
             || self.finite_named_members.contains_key(owner)
             || self.wildcard_definitions.contains_key(owner)
+            || self.installed_fields.contains_key(owner)
     }
 
     /// The record of what `site` filed, created on its first contribution.
@@ -799,6 +1228,455 @@ impl DynamicFieldIndex {
             self.add_field_inner(site, owner.clone(), field_name.clone(), range);
         self.settle_named(&owner, &field_name, old_slot);
         is_new_definition
+    }
+
+    /// Publishes `record` for `site`, replacing whatever it published before.
+    pub fn set_installed_site(
+        &mut self,
+        site: &InFiled<TextRange>,
+        mut record: InstalledSiteRecord,
+    ) {
+        record.normalize();
+        if record.bindings.is_empty() && record.open_owners.is_empty() {
+            self.retract_installed_site(site);
+            return;
+        }
+        self.replace_installed_site(site, Some(Arc::new(record)));
+    }
+
+    /// Withdraws the installed bindings published by `site`.
+    pub fn retract_installed_site(&mut self, site: &InFiled<TextRange>) {
+        if self.installed_sites.contains_key(site) {
+            self.replace_installed_site(site, None);
+        }
+    }
+
+    fn replace_installed_site(
+        &mut self,
+        site: &InFiled<TextRange>,
+        new: Option<Arc<InstalledSiteRecord>>,
+    ) {
+        let old = self.installed_sites.get(site).cloned();
+        if old == new {
+            return;
+        }
+        let old_entries = old
+            .as_deref()
+            .map(|record| record_slot_entries(site, record))
+            .unwrap_or_default();
+        let new_entries = new
+            .as_deref()
+            .map(|record| record_slot_entries(site, record))
+            .unwrap_or_default();
+        let mut affected_slots_set: HashSet<(DynamicFieldOwner, SmolStr)> = HashSet::default();
+        for ((owner, name), _) in old_entries.iter().chain(new_entries.iter()) {
+            affected_slots_set.insert((owner.clone(), name.clone()));
+        }
+        let mut affected_slots: Vec<_> = affected_slots_set.into_iter().collect();
+        affected_slots.sort_by(|(left_owner, left_name), (right_owner, right_name)| {
+            compare_owners(left_owner, right_owner)
+                .then_with(|| left_name.as_str().cmp(right_name.as_str()))
+        });
+        let old_slot_fps: Vec<_> = affected_slots
+            .iter()
+            .map(|(owner, name)| self.named_slot_fingerprint(owner, name))
+            .collect();
+        let old_defs: Vec<Vec<InFiled<TextRange>>> = affected_slots
+            .iter()
+            .map(|(owner, name)| self.installed_defs_for(owner, name))
+            .collect();
+        let old_installed_fps: Vec<_> = affected_slots
+            .iter()
+            .map(|(owner, name)| self.installed_slot_fingerprint(owner, name))
+            .collect();
+
+        let mut open_owners_set: HashSet<DynamicFieldOwner> = HashSet::default();
+        if let Some(record) = old.as_deref() {
+            open_owners_set.extend(record.open_owners.iter().cloned());
+        }
+        if let Some(record) = new.as_deref() {
+            open_owners_set.extend(record.open_owners.iter().cloned());
+        }
+        let mut open_owners: Vec<_> = open_owners_set.into_iter().collect();
+        open_owners.sort_by(compare_owners);
+        let old_open: Vec<Vec<InFiled<TextRange>>> = open_owners
+            .iter()
+            .map(|owner| self.installed_open_sites(owner))
+            .collect();
+
+        derivation::note_write(|| FactKey::InstalledSite(site.clone()));
+        if let Some(record) = old.as_deref() {
+            self.remove_installed_referencing(site, record);
+        }
+        if let Some(record) = new.clone() {
+            self.add_installed_referencing(site, &record);
+            self.installed_sites.insert(site.clone(), record);
+        } else {
+            self.installed_sites.remove(site);
+        }
+
+        if let Some(record) = old.as_deref() {
+            for (owner, name) in record
+                .bindings
+                .iter()
+                .map(|binding| (binding.owner.clone(), binding.field_name.clone()))
+            {
+                if let Some(entries) = self.installed_fields.get_mut(&owner) {
+                    entries.remove_site(name.as_str(), site);
+                    if entries.is_empty() {
+                        self.installed_fields.remove(&owner);
+                    }
+                }
+            }
+            for owner in &record.open_owners {
+                if let Some(entries) = self.installed_fields.get_mut(owner) {
+                    entries.remove_open(site);
+                    if entries.is_empty() {
+                        self.installed_fields.remove(owner);
+                    }
+                }
+            }
+        }
+        for ((owner, name), entry) in new_entries {
+            self.installed_fields
+                .entry(owner)
+                .or_default()
+                .add_entry(name, entry);
+        }
+        if let Some(record) = new.as_deref() {
+            for owner in &record.open_owners {
+                self.installed_fields
+                    .entry(owner.clone())
+                    .or_default()
+                    .add_open(site.clone());
+            }
+        }
+
+        for (index, (owner, name)) in affected_slots.iter().enumerate() {
+            let new_installed = self.installed_slot_fingerprint(owner, name);
+            if new_installed != old_installed_fps[index] {
+                derivation::note_write(|| {
+                    FactKey::installed_field(owner.clone(), name.as_str().into())
+                });
+            }
+            let new_defs = self.installed_defs_for(owner, name);
+            let old_defs = &old_defs[index];
+            for definition in old_defs {
+                if !new_defs.contains(definition) {
+                    self.remove_installed_definition(owner, name, definition);
+                }
+            }
+            for definition in &new_defs {
+                if !old_defs.contains(definition) {
+                    self.add_installed_definition(owner, name, definition.clone());
+                }
+            }
+            self.settle_named(owner, name, old_slot_fps[index]);
+        }
+        for (index, owner) in open_owners.iter().enumerate() {
+            let new_open = self.installed_open_sites(owner);
+            if old_open[index] != new_open {
+                derivation::note_write(|| FactKey::dynamic_field_wildcards(owner.clone()));
+            }
+        }
+    }
+
+    fn installed_record_files(record: &InstalledSiteRecord) -> Vec<FileId> {
+        let mut files = Vec::new();
+        for binding in &record.bindings {
+            if let DynamicFieldOwner::Table(range) = &binding.owner {
+                files.push(range.file_id);
+            }
+            files.push(binding.definition.file_id);
+            if let Some(rhs) = &binding.rhs {
+                files.push(rhs.file_id);
+            }
+            for forwarded in &binding.forwarding {
+                files.push(forwarded.file_id);
+            }
+            files.push(binding.signature_id.get_file_id());
+        }
+        for owner in &record.open_owners {
+            if let DynamicFieldOwner::Table(range) = owner {
+                files.push(range.file_id);
+            }
+        }
+        files.sort_unstable_by_key(|file_id| file_id.id);
+        files.dedup();
+        files
+    }
+
+    fn add_installed_referencing(
+        &mut self,
+        site: &InFiled<TextRange>,
+        record: &InstalledSiteRecord,
+    ) {
+        for file_id in Self::installed_record_files(record) {
+            self.installed_referencing
+                .entry(file_id)
+                .or_default()
+                .insert(site.clone());
+        }
+    }
+
+    fn remove_installed_referencing(
+        &mut self,
+        site: &InFiled<TextRange>,
+        record: &InstalledSiteRecord,
+    ) {
+        for file_id in Self::installed_record_files(record) {
+            if let Some(sites) = self.installed_referencing.get_mut(&file_id) {
+                sites.remove(site);
+                if sites.is_empty() {
+                    self.installed_referencing.remove(&file_id);
+                }
+            }
+        }
+    }
+
+    fn remap_installed_record(
+        site: &InFiled<TextRange>,
+        record: &InstalledSiteRecord,
+        remap: &crate::FileRemap,
+    ) -> Result<Option<(InFiled<TextRange>, InstalledSiteRecord)>, ()> {
+        fn remap_range(
+            range: &InFiled<TextRange>,
+            remap: &crate::FileRemap,
+        ) -> Result<Option<InFiled<TextRange>>, ()> {
+            if range.file_id != remap.file_id {
+                return Ok(None);
+            }
+            match remap.range(range.file_id, range.value) {
+                crate::Remap::Moved(moved) => {
+                    let moved = InFiled::new(range.file_id, moved);
+                    Ok((moved != *range).then_some(moved))
+                }
+                crate::Remap::Unrelated => Ok(None),
+                crate::Remap::Lost => Err(()),
+            }
+        }
+        fn remap_owner(
+            owner: &DynamicFieldOwner,
+            remap: &crate::FileRemap,
+        ) -> Result<Option<DynamicFieldOwner>, ()> {
+            let DynamicFieldOwner::Table(range) = owner else {
+                return Ok(None);
+            };
+            match remap.table_range(range) {
+                crate::Remap::Moved(moved) if moved != *range => {
+                    Ok(Some(DynamicFieldOwner::Table(moved)))
+                }
+                crate::Remap::Moved(_) | crate::Remap::Unrelated => Ok(None),
+                crate::Remap::Lost => Err(()),
+            }
+        }
+        let new_site = match remap_range(site, remap)? {
+            Some(moved) => moved,
+            None => site.clone(),
+        };
+        let mut new_record = record.clone();
+        for binding in &mut new_record.bindings {
+            if let Some(owner) = remap_owner(&binding.owner, remap)? {
+                binding.owner = owner;
+            }
+            if let Some(definition) = remap_range(&binding.definition, remap)? {
+                binding.definition = definition;
+            }
+            if let Some(rhs) = &binding.rhs
+                && let Some(moved) = remap_range(rhs, remap)?
+            {
+                binding.rhs = Some(moved);
+            }
+            if binding.signature_id.get_file_id() == remap.file_id {
+                match remap.signature_id(binding.signature_id) {
+                    crate::Remap::Moved(moved) if moved != binding.signature_id => {
+                        binding.signature_id = moved;
+                    }
+                    crate::Remap::Moved(_) | crate::Remap::Unrelated => {}
+                    crate::Remap::Lost => return Err(()),
+                }
+            }
+            for forwarded in &mut binding.forwarding {
+                if let Some(moved) = remap_range(forwarded, remap)? {
+                    *forwarded = moved;
+                }
+            }
+        }
+        for owner in &mut new_record.open_owners {
+            if let Some(remapped) = remap_owner(owner, remap)? {
+                *owner = remapped;
+            }
+        }
+        new_record.normalize();
+        if new_site == *site && new_record == *record {
+            Ok(None)
+        } else {
+            Ok(Some((new_site, new_record)))
+        }
+    }
+
+    fn installed_defs_for(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+    ) -> Vec<InFiled<TextRange>> {
+        self.installed_fields
+            .get(owner)
+            .map(|entries| entries.field_definitions(field_name))
+            .unwrap_or_default()
+    }
+
+    fn installed_owner_open(&self, owner: &DynamicFieldOwner) -> bool {
+        self.installed_fields
+            .get(owner)
+            .is_some_and(|entries| !entries.open_sites.is_empty())
+    }
+
+    fn installed_open_sites(&self, owner: &DynamicFieldOwner) -> Vec<InFiled<TextRange>> {
+        let mut sites = self
+            .installed_fields
+            .get(owner)
+            .map(|entries| entries.open_sites.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        sites.sort_by_key(definition_sort_key);
+        sites
+    }
+
+    fn add_installed_definition(
+        &mut self,
+        owner: &DynamicFieldOwner,
+        field_name: &SmolStr,
+        definition: InFiled<TextRange>,
+    ) {
+        let direct_definitions = self
+            .direct_field_definitions
+            .entry(owner.clone())
+            .or_default()
+            .make_mut()
+            .entry(field_name.clone())
+            .or_default();
+        let is_new_direct = direct_definitions.insert_sorted(definition.clone());
+        if is_new_direct && let DynamicFieldOwner::Type(type_id) = owner {
+            let held = self
+                .declaring_types
+                .entry(field_name.clone())
+                .or_default()
+                .entry(type_id.clone())
+                .or_default();
+            *held += 1;
+            if *held == 1 {
+                derivation::note_write(|| FactKey::DynamicFieldName(field_name.as_str().into()));
+            }
+        }
+        self.field_definitions
+            .entry(owner.clone())
+            .or_default()
+            .make_mut()
+            .entry(field_name.clone())
+            .or_default()
+            .insert_sorted(definition);
+    }
+
+    fn remove_installed_definition(
+        &mut self,
+        owner: &DynamicFieldOwner,
+        field_name: &SmolStr,
+        definition: &InFiled<TextRange>,
+    ) {
+        remove_field_definition(&mut self.field_definitions, owner, field_name, definition);
+        let removed_direct = remove_field_definition(
+            &mut self.direct_field_definitions,
+            owner,
+            field_name,
+            definition,
+        );
+        if removed_direct
+            && let DynamicFieldOwner::Type(type_id) = owner
+            && let Some(types) = self.declaring_types.get_mut(field_name.as_str())
+            && let Some(held) = types.get_mut(type_id)
+        {
+            *held -= 1;
+            if *held == 0 {
+                types.remove(type_id);
+                derivation::note_write(|| FactKey::DynamicFieldName(field_name.as_str().into()));
+            }
+            if types.is_empty() {
+                self.declaring_types.remove(field_name.as_str());
+            }
+        }
+    }
+
+    /// Whether one named slot currently has installed bindings, without
+    /// recording a read.
+    pub(crate) fn has_installed_binding(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+    ) -> bool {
+        self.installed_fields
+            .get(owner)
+            .and_then(|entries| entries.fields.get(field_name))
+            .is_some_and(|slot| !slot.entries.is_empty())
+    }
+
+    /// The bindings published for one named slot, sorted by site.
+    pub fn installed_bindings_for_slot(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+    ) -> Vec<(InFiled<TextRange>, InstalledBinding)> {
+        derivation::note_installed_field_read(owner, field_name);
+        let sites = self
+            .installed_fields
+            .get(owner)
+            .map(|entries| entries.field_sites(field_name))
+            .unwrap_or_default();
+        let mut bindings = Vec::new();
+        for site in sites {
+            let Some(record) = self.installed_sites.get(&site) else {
+                continue;
+            };
+            derivation::note_read(|| FactKey::InstalledSite(site.clone()));
+            for binding in &record.bindings {
+                if &binding.owner == owner && binding.field_name.as_str() == field_name {
+                    bindings.push((site.clone(), binding.clone()));
+                }
+            }
+        }
+        bindings.sort_by(|(left_site, left), (right_site, right)| {
+            definition_sort_key(left_site)
+                .cmp(&definition_sort_key(right_site))
+                .then_with(|| left.write_ordinal.cmp(&right.write_ordinal))
+        });
+        bindings
+    }
+
+    /// The stored installed site record for `site`.
+    pub fn get_installed_site(
+        &self,
+        site: &InFiled<TextRange>,
+    ) -> Option<Arc<InstalledSiteRecord>> {
+        derivation::note_read(|| FactKey::InstalledSite(site.clone()));
+        self.installed_sites.get(site).cloned()
+    }
+
+    /// Every installed site record, for index snapshots and remapping.
+    pub fn iter_installed_sites(
+        &self,
+    ) -> impl Iterator<Item = (&InFiled<TextRange>, &Arc<InstalledSiteRecord>)> {
+        self.installed_sites.iter()
+    }
+
+    /// The installed sites of `file_id`, sorted.
+    fn installed_sites_of(&self, file_ids: &[FileId]) -> Vec<InFiled<TextRange>> {
+        let mut sites = file_ids
+            .iter()
+            .flat_map(|file_id| self.installed_sites.file_entries(*file_id))
+            .map(|(site, _)| site.clone())
+            .collect::<Vec<_>>();
+        sites.sort_unstable_by_key(definition_sort_key);
+        sites.dedup();
+        sites
     }
 
     fn add_field_inner(
@@ -972,9 +1850,48 @@ impl DynamicFieldIndex {
     /// a write from another file is not re-collected when this one is
     /// re-indexed, so nothing else rebuilds it.
     pub fn remap_file_table_owners(&mut self, remap: &crate::FileRemap) -> Vec<crate::LostFact> {
+        let file_id = remap.file_id;
+        let mut lost_facts = Vec::new();
+        let mut pending_installed = Vec::new();
+        if !remap.map.is_identity() {
+            let mut affected: Vec<InFiled<TextRange>> = self
+                .installed_referencing
+                .get(&file_id)
+                .map(|sites| sites.iter().cloned().collect())
+                .unwrap_or_default();
+            affected.extend(
+                self.installed_sites
+                    .file_entries(file_id)
+                    .map(|(site, _)| site.clone()),
+            );
+            affected.sort_unstable_by_key(definition_sort_key);
+            affected.dedup();
+            let mut retract = Vec::new();
+            for site in affected {
+                let Some(record) = self.installed_sites.get(&site).cloned() else {
+                    continue;
+                };
+                match Self::remap_installed_record(&site, &record, remap) {
+                    Ok(Some((new_site, new_record))) => {
+                        retract.push(site.clone());
+                        pending_installed.push((new_site, new_record));
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        retract.push(site.clone());
+                        lost_facts.push(crate::LostFact::new(
+                            site.file_id,
+                            FactKey::InstalledSite(site),
+                        ));
+                    }
+                }
+            }
+            for site in retract {
+                self.retract_installed_site(&site);
+            }
+        }
         // A table literal's owner lives in its file's shard, so the file's
         // entries are exactly its literals' owners.
-        let file_id = remap.file_id;
         let owners: HashSet<DynamicFieldOwner> = self
             .field_definitions
             .file_entries(file_id)
@@ -1021,7 +1938,18 @@ impl DynamicFieldIndex {
 
         self.remap_table_ranges(&moved);
 
-        let mut dirty = Vec::new();
+        for (new_site, mut new_record) in pending_installed {
+            if let Some(existing) = self.installed_sites.get(&new_site).cloned() {
+                let mut combined = (*existing).clone();
+                combined.bindings.extend(new_record.bindings);
+                combined.open_owners.extend(new_record.open_owners);
+                combined.normalize();
+                new_record = combined;
+            }
+            self.set_installed_site(&new_site, new_record);
+        }
+
+        let mut dirty = std::mem::take(&mut lost_facts);
         if !lost.is_empty() {
             // Ticked in a stable owner order: the counter values must not
             // depend on hash iteration. Comparison-only, but deterministic
@@ -1074,6 +2002,7 @@ impl DynamicFieldIndex {
             || self.direct_field_definitions.contains_key(owner)
             || self.finite_named_members.contains_key(owner)
             || self.wildcard_definitions.contains_key(owner)
+            || self.installed_fields.contains_key(owner)
     }
 
     /// The files whose contribution lists can name one of `owners`: each
@@ -1277,9 +2206,23 @@ impl DynamicFieldIndex {
 
     pub fn has_field(&self, owner: &DynamicFieldOwner, field_name: &str) -> bool {
         derivation::note_dynamic_field_read(owner, Some(field_name));
-        self.field_definitions
+        if self
+            .field_definitions
             .get(owner)
             .is_some_and(|fields| fields.contains_key(field_name))
+        {
+            return true;
+        }
+        if installed_string_key_has_sentinel(field_name) {
+            let installed_name = encode_installed_string_key(field_name);
+            derivation::note_dynamic_field_read(owner, Some(installed_name.as_str()));
+            return self
+                .installed_fields
+                .get(owner)
+                .and_then(|entries| entries.fields.get(installed_name.as_str()))
+                .is_some_and(|slot| !slot.entries.is_empty());
+        }
+        false
     }
 
     pub fn has_field_in_file(
@@ -1289,10 +2232,70 @@ impl DynamicFieldIndex {
         file_id: FileId,
     ) -> bool {
         derivation::note_dynamic_field_read(owner, Some(field_name));
-        self.field_definitions
+        if self.field_in_file(owner, field_name, file_id) {
+            return true;
+        }
+        if installed_string_key_has_sentinel(field_name) {
+            let installed_name = encode_installed_string_key(field_name);
+            derivation::note_dynamic_field_read(owner, Some(installed_name.as_str()));
+            return self.field_in_file(owner, installed_name.as_str(), file_id);
+        }
+        false
+    }
+
+    fn field_in_file(&self, owner: &DynamicFieldOwner, field_name: &str, file_id: FileId) -> bool {
+        let installed = self
+            .installed_fields
+            .get(owner)
+            .and_then(|entries| entries.fields.get(field_name));
+        let legacy = self
+            .field_definitions
             .get(owner)
             .and_then(|fields| fields.get(field_name))
-            .is_some_and(|defs| defs.iter().any(|def| def.file_id == file_id))
+            .is_some_and(|defs| {
+                defs.iter().any(|definition| {
+                    definition.file_id == file_id
+                        && installed.is_none_or(|slot| {
+                            !slot
+                                .entries
+                                .iter()
+                                .any(|entry| entry.definition == *definition)
+                        })
+                })
+            });
+        let installed_site = installed.is_some_and(|slot| {
+            slot.entries
+                .iter()
+                .any(|entry| entry.site.file_id == file_id)
+        });
+        legacy || installed_site
+    }
+
+    /// Whether `definition`, as listed for `field_name` on `owner`, is visible
+    /// from `file_id`: installed definitions are filed under their call site,
+    /// legacy definitions under their own file.
+    pub fn definition_in_file(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        definition: &InFiled<TextRange>,
+        file_id: FileId,
+    ) -> bool {
+        if let Some(slot) = self
+            .installed_fields
+            .get(owner)
+            .and_then(|entries| entries.fields.get(field_name))
+            && slot
+                .entries
+                .iter()
+                .any(|entry| entry.definition == *definition)
+        {
+            return slot
+                .entries
+                .iter()
+                .any(|entry| entry.definition == *definition && entry.site.file_id == file_id);
+        }
+        definition.file_id == file_id
     }
 
     pub fn get_fields(&self, owner: &DynamicFieldOwner) -> Option<&HashMap<SmolStr, DefSites>> {
@@ -1304,9 +2307,23 @@ impl DynamicFieldIndex {
     /// field alone, not the owner's whole field set.
     pub fn has_direct_field(&self, owner: &DynamicFieldOwner, field_name: &str) -> bool {
         derivation::note_dynamic_field_read(owner, Some(field_name));
-        self.direct_field_definitions
+        if self
+            .direct_field_definitions
             .get(owner)
             .is_some_and(|fields| fields.contains_key(field_name))
+        {
+            return true;
+        }
+        if installed_string_key_has_sentinel(field_name) {
+            let installed_name = encode_installed_string_key(field_name);
+            derivation::note_dynamic_field_read(owner, Some(installed_name.as_str()));
+            return self
+                .installed_fields
+                .get(owner)
+                .and_then(|entries| entries.fields.get(installed_name.as_str()))
+                .is_some_and(|slot| !slot.entries.is_empty());
+        }
+        false
     }
 
     pub fn get_direct_fields(
@@ -1388,9 +2405,9 @@ impl DynamicFieldIndex {
                 fields
                     .iter()
                     .filter_map(|(name, defs)| {
-                        defs.iter()
-                            .any(|def| def.file_id == file_id)
-                            .then_some(name)
+                        (defs.iter().any(|def| def.file_id == file_id)
+                            || self.field_in_file(owner, name.as_str(), file_id))
+                        .then_some(name)
                     })
                     .collect()
             })
@@ -1426,10 +2443,17 @@ impl DynamicFieldIndex {
 
     pub fn get_wildcard_definitions(&self, owner: &DynamicFieldOwner) -> Vec<InFiled<TextRange>> {
         derivation::note_read(|| FactKey::dynamic_field_wildcards(owner.clone()));
-        self.wildcard_definitions
+        let mut definitions = self
+            .wildcard_definitions
             .get(owner)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(entries) = self.installed_fields.get(owner) {
+            definitions.extend(entries.open_sites.iter().cloned());
+        }
+        definitions.sort_by_key(definition_sort_key);
+        definitions.dedup();
+        definitions
     }
 
     pub fn has_wildcard_definitions(&self, owner: &DynamicFieldOwner) -> bool {
@@ -1437,6 +2461,7 @@ impl DynamicFieldIndex {
         self.wildcard_definitions
             .get(owner)
             .is_some_and(|definitions| !definitions.is_empty())
+            || self.installed_owner_open(owner)
     }
 
     /// Every owner's field-definition sites, for whole-index snapshots.
@@ -1479,6 +2504,11 @@ impl DynamicFieldIndex {
             .wildcard_definitions
             .values()
             .flat_map(|definitions| definitions.iter().cloned())
+            .chain(
+                self.installed_fields
+                    .values()
+                    .flat_map(|entries| entries.open_sites.iter().cloned()),
+            )
             .collect::<Vec<_>>();
         definitions.sort_by_key(|definition| (definition.file_id, definition.value.start()));
         definitions.dedup();
@@ -1496,13 +2526,36 @@ impl DynamicFieldIndex {
             .direct_field_definitions
             .get(owner)
             .and_then(|fields| fields.get(field_name));
-        if definitions.is_none() && direct.is_none() {
+        let installed = self
+            .installed_fields
+            .get(owner)
+            .and_then(|fields| fields.fields.get(field_name))
+            .map(|slot| slot.entries.as_slice());
+        if definitions.is_none() && direct.is_none() && installed.is_none() {
             return derivation::ABSENT;
         }
         derivation::fingerprint_of(&(
             definitions.map(DefSites::as_slice),
             direct.map(DefSites::as_slice),
+            installed,
         ))
+    }
+
+    /// What a read of `InstalledField(owner, field_name)` observes: the
+    /// installed bindings currently published for the slot, alone.
+    fn installed_slot_fingerprint(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+    ) -> Fingerprint {
+        let Some(slot) = self
+            .installed_fields
+            .get(owner)
+            .and_then(|fields| fields.fields.get(field_name))
+        else {
+            return derivation::ABSENT;
+        };
+        derivation::fingerprint_of(&slot.entries.as_slice())
     }
 
     /// Notes a named slot's change since `old_slot` and folds it into the
@@ -1528,11 +2581,15 @@ impl DynamicFieldIndex {
     }
 
     fn owner_field_names(&self, owner: &DynamicFieldOwner) -> HashSet<SmolStr> {
-        [&self.field_definitions, &self.direct_field_definitions]
+        let mut names: HashSet<SmolStr> = [&self.field_definitions, &self.direct_field_definitions]
             .into_iter()
             .filter_map(|map| map.get(owner))
             .flat_map(|fields| fields.keys().cloned())
-            .collect()
+            .collect();
+        if let Some(entries) = self.installed_fields.get(owner) {
+            names.extend(entries.fields.keys().cloned());
+        }
+        names
     }
 
     /// Notes every key of `owner` ahead of a whole-owner rewrite.
@@ -1599,6 +2656,16 @@ impl DynamicFieldIndex {
         changed(
             frozen.direct_field_definitions.get(owner).map(Deref::deref),
             fork.direct_field_definitions.get(owner).map(Deref::deref),
+            names,
+        );
+        changed(
+            frozen
+                .installed_fields
+                .get(owner)
+                .map(|entries| &entries.fields),
+            fork.installed_fields
+                .get(owner)
+                .map(|entries| &entries.fields),
             names,
         );
     }
@@ -1702,9 +2769,114 @@ impl DynamicFieldIndex {
             .collect()
     }
 
+    fn has_legacy_named_definition(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        definition: &InFiled<TextRange>,
+    ) -> bool {
+        self.site_contributions
+            .file_entries(definition.file_id)
+            .any(|(_, contributions)| match contributions {
+                SiteContributions::Empty => false,
+                SiteContributions::OneNamed(o, n, r) => {
+                    o == owner && n.as_str() == field_name && *r == definition.value
+                }
+                SiteContributions::Many(data) => data.named.iter().any(|(o, n, r)| {
+                    o == owner && n.as_str() == field_name && *r == definition.value
+                }),
+            })
+    }
+
+    fn reconcile_installed_slot(
+        &mut self,
+        owner: &DynamicFieldOwner,
+        field_name: &SmolStr,
+        desired: &[InFiled<TextRange>],
+    ) {
+        let current_defs = self
+            .field_definitions
+            .get(owner)
+            .and_then(|fields| fields.get(field_name))
+            .map(|defs| defs.to_vec())
+            .unwrap_or_default();
+        let current_direct = self
+            .direct_field_definitions
+            .get(owner)
+            .and_then(|fields| fields.get(field_name))
+            .map(|defs| defs.to_vec())
+            .unwrap_or_default();
+        let legacy = |index: &Self, definition: &InFiled<TextRange>| {
+            index.has_legacy_named_definition(owner, field_name, definition)
+        };
+        for definition in current_defs {
+            if !desired.contains(&definition) && !legacy(self, &definition) {
+                remove_field_definition(
+                    &mut self.field_definitions,
+                    owner,
+                    field_name,
+                    &definition,
+                );
+            }
+        }
+        for definition in current_direct {
+            if !desired.contains(&definition) && !legacy(self, &definition) {
+                remove_field_definition(
+                    &mut self.direct_field_definitions,
+                    owner,
+                    field_name,
+                    &definition,
+                );
+            }
+        }
+        for definition in desired {
+            self.field_definitions
+                .entry(owner.clone())
+                .or_default()
+                .make_mut()
+                .entry(field_name.clone())
+                .or_default()
+                .insert_sorted(definition.clone());
+            self.direct_field_definitions
+                .entry(owner.clone())
+                .or_default()
+                .make_mut()
+                .entry(field_name.clone())
+                .or_default()
+                .insert_sorted(definition.clone());
+        }
+        if let DynamicFieldOwner::Type(type_id) = owner {
+            let count = self
+                .direct_field_definitions
+                .get(owner)
+                .and_then(|fields| fields.get(field_name))
+                .map_or(0, |defs| defs.len());
+            if count == 0 {
+                if let Some(types) = self.declaring_types.get_mut(field_name.as_str()) {
+                    types.remove(type_id);
+                    if types.is_empty() {
+                        self.declaring_types.remove(field_name.as_str());
+                    }
+                }
+            } else if let Some(types) = self.declaring_types.get_mut(field_name.as_str()) {
+                types.insert(type_id.clone(), count as u32);
+            } else {
+                let mut types = HashMap::default();
+                types.insert(type_id.clone(), count as u32);
+                self.declaring_types.insert(field_name.clone(), types);
+            }
+        }
+    }
+
     /// Sets each owner's fingerprint to its fingerprint before the install
     /// with the merged slots folded in, in place of those it held before.
     fn rebuild_owner_named(&mut self, owners: Vec<OwnerSlotsToRebuild>) {
+        for owner in &owners {
+            for (name, _) in &owner.slots {
+                let desired = self.installed_defs_for(&owner.owner, name.as_str());
+                self.reconcile_installed_slot(&owner.owner, name, &desired);
+            }
+        }
         for OwnerSlotsToRebuild {
             owner,
             digest,
@@ -1742,6 +2914,9 @@ impl DynamicFieldIndex {
             FactKey::DynamicFieldSite(site) => {
                 derivation::fingerprint_opt(self.site_contributions.get(site))
             }
+            FactKey::InstalledSite(site) => {
+                derivation::fingerprint_opt(self.installed_sites.get(site).map(Arc::as_ref))
+            }
             FactKey::DynamicField(boxed) => match (&boxed.0, boxed.1.as_deref()) {
                 (owner, Some(field_name)) => self.named_slot_fingerprint(owner, field_name),
                 (owner, None) => {
@@ -1753,8 +2928,22 @@ impl DynamicFieldIndex {
                     derivation::fingerprint_opt(named.as_ref())
                 }
             },
+            FactKey::InstalledField(boxed) => {
+                self.installed_slot_fingerprint(&boxed.0, boxed.1.as_str())
+            }
             FactKey::DynamicFieldWildcards(owner) => {
-                derivation::fingerprint_opt(self.wildcard_definitions.get(owner.as_ref()))
+                let legacy = self.wildcard_definitions.get(owner.as_ref());
+                let mut open = self
+                    .installed_fields
+                    .get(owner.as_ref())
+                    .map(|entries| entries.open_sites.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                open.sort_by_key(definition_sort_key);
+                if legacy.is_none() && open.is_empty() {
+                    derivation::ABSENT
+                } else {
+                    derivation::fingerprint_of(&(legacy, open))
+                }
             }
             FactKey::DynamicFieldFinite(owner) => self
                 .finite_named_members
@@ -1859,6 +3048,9 @@ impl LuaIndex for DynamicFieldIndex {
         // never the whole index. Each contribution corresponds to exactly one
         // entry, so retracting a file's sites removes precisely its entries;
         // the surviving entries keep their canonical order.
+        for site in self.installed_sites_of(file_ids) {
+            self.retract_installed_site(&site);
+        }
         for site in self.sites_of(file_ids) {
             self.retract_site(&site);
         }
@@ -1872,6 +3064,7 @@ impl LuaIndex for DynamicFieldIndex {
                 .chain(self.direct_field_definitions.keys())
                 .chain(self.finite_named_members.keys())
                 .chain(self.wildcard_definitions.keys())
+                .chain(self.installed_fields.keys())
                 .collect();
             for owner in owners {
                 self.note_whole_owner_write(owner);
@@ -1881,6 +3074,9 @@ impl LuaIndex for DynamicFieldIndex {
             }
             for field_name in self.declaring_types.keys() {
                 derivation::note_write(|| FactKey::DynamicFieldName(field_name.as_str().into()));
+            }
+            for site in self.installed_sites.keys() {
+                derivation::note_write(|| FactKey::InstalledSite(site.clone()));
             }
         }
         self.owner_named_fingerprints.clear();
@@ -1892,6 +3088,9 @@ impl LuaIndex for DynamicFieldIndex {
         self.unattributed_fields.clear();
         self.declaring_types.clear();
         self.site_contributions.clear();
+        self.installed_sites.clear();
+        self.installed_fields.clear();
+        self.installed_referencing.clear();
     }
 }
 
@@ -2745,6 +3944,479 @@ mod tests {
         assert!(!index.has_unattributed_field("shared"));
         assert!(file_sites(&index, file_id).is_empty());
     }
+
+    fn installed_binding(
+        owner: &DynamicFieldOwner,
+        field: &str,
+        signature_file: FileId,
+        signature_position: u32,
+        definition: InFiled<TextRange>,
+        rhs: Option<InFiled<TextRange>>,
+    ) -> crate::InstalledBinding {
+        crate::InstalledBinding {
+            owner: owner.clone(),
+            field_name: SmolStr::new(field),
+            signature_id: LuaSignatureId::new(signature_file, TextSize::from(signature_position)),
+            write_ordinal: 0,
+            definition,
+            rhs,
+            rhs_access: crate::InstalledRhsAccess::Whole,
+            rhs_unknown: false,
+            prior_element: None,
+            conditional: false,
+            deferred: false,
+            forwarding: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn installed_site_lifecycle_keeps_slot_fingerprints_and_referencing() {
+        let caller = FileId::new(1);
+        let lib = FileId::new(2);
+        let owner_file = FileId::new(3);
+        let owner = DynamicFieldOwner::Table(InFiled::new(owner_file, range(0, 10)));
+        let site = InFiled::new(caller, range(20, 40));
+        let definition = InFiled::new(lib, range(5, 15));
+        let rhs = Some(InFiled::new(caller, range(25, 30)));
+        let mut record = InstalledSiteRecord {
+            bindings: vec![installed_binding(
+                &owner,
+                "Siren",
+                lib,
+                1,
+                definition.clone(),
+                rhs,
+            )],
+            open_owners: Vec::new(),
+        };
+        let mut index = DynamicFieldIndex::new();
+        assert!(index.is_empty());
+        let finite_before = index.fact_fingerprint(&FactKey::dynamic_field_finite(owner.clone()));
+        index.set_installed_site(&site, record.clone());
+
+        assert!(!index.is_empty());
+        assert!(index.has_field(&owner, "Siren"));
+        assert!(index.has_direct_field(&owner, "Siren"));
+        assert_eq!(
+            index.field_definitions(&owner, "Siren"),
+            std::slice::from_ref(&definition)
+        );
+        assert_eq!(
+            index.direct_definitions_of(&owner, "Siren"),
+            std::slice::from_ref(&definition)
+        );
+        assert_eq!(index.installed_bindings_for_slot(&owner, "Siren").len(), 1);
+        assert_eq!(index.get_installed_site(&site).as_deref(), Some(&record));
+        assert_eq!(
+            index.fact_fingerprint(&FactKey::dynamic_field_finite(owner.clone())),
+            finite_before,
+            "installed bindings must not change DynamicFieldFinite"
+        );
+        assert_ne!(
+            index.fact_fingerprint(&FactKey::dynamic_field(
+                owner.clone(),
+                Some(SmolStr::new("Siren").into())
+            )),
+            derivation::ABSENT
+        );
+        assert_ne!(
+            index.fact_fingerprint(&FactKey::installed_field(owner.clone(), "Siren".into())),
+            derivation::ABSENT
+        );
+        assert!(index.get_wildcard_definitions(&owner).is_empty());
+        for file in [caller, lib, owner_file] {
+            assert!(
+                index
+                    .installed_referencing
+                    .get(&file)
+                    .is_some_and(|sites| sites.contains(&site)),
+                "referencing should include {file:?}"
+            );
+        }
+        assert_eq!(
+            index.get_fields_in_file(&owner, caller),
+            vec![&SmolStr::new("Siren")]
+        );
+        assert!(index.has_field_in_file(&owner, "Siren", caller));
+        assert!(!index.has_field_in_file(&owner, "Siren", lib));
+
+        record.open_owners = vec![owner.clone()];
+        index.set_installed_site(&site, record.clone());
+        assert!(index.has_wildcard_definitions(&owner));
+        assert_eq!(index.get_wildcard_definitions(&owner), vec![site.clone()]);
+        assert!(
+            index.fact_fingerprint(&FactKey::dynamic_field_wildcards(owner.clone()))
+                != derivation::ABSENT
+        );
+        assert!(!index.is_empty());
+
+        index.retract_installed_site(&site);
+        assert!(index.is_empty());
+        assert_eq!(
+            index.fact_fingerprint(&FactKey::installed_field(owner.clone(), "Siren".into())),
+            derivation::ABSENT
+        );
+        assert!(!index.has_field(&owner, "Siren"));
+        assert!(!index.has_direct_field(&owner, "Siren"));
+        assert!(!index.has_wildcard_definitions(&owner));
+        assert!(index.get_wildcard_definitions(&owner).is_empty());
+        assert!(index.get_installed_site(&site).is_none());
+        for file in [caller, lib, owner_file] {
+            assert!(index.installed_referencing.get(&file).is_none());
+        }
+        assert_eq!(
+            index.fact_fingerprint(&FactKey::dynamic_field(
+                owner.clone(),
+                Some(SmolStr::new("Siren").into())
+            )),
+            derivation::ABSENT
+        );
+        assert_eq!(
+            index.fact_fingerprint(&FactKey::dynamic_field_wildcards(owner.clone())),
+            derivation::ABSENT
+        );
+        index.retract_installed_site(&site);
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn legacy_dynamic_writes_leave_installed_field_facts_absent() {
+        let lib = FileId::new(1);
+        let caller = FileId::new(2);
+        let owner = DynamicFieldOwner::Table(InFiled::new(lib, range(0, 10)));
+        let legacy_site = InFiled::new(lib, range(20, 30));
+        let call_site = InFiled::new(caller, range(40, 50));
+        let definition = InFiled::new(lib, range(25, 35));
+        let installed_key = FactKey::installed_field(owner.clone(), "Siren".into());
+        let mut index = DynamicFieldIndex::new();
+
+        index.add_field(
+            &legacy_site,
+            owner.clone(),
+            SmolStr::new("Siren"),
+            range(25, 35),
+        );
+        assert_eq!(
+            index.fact_fingerprint(&installed_key),
+            derivation::ABSENT,
+            "a legacy dynamic writer must not move the installed-only slot fact"
+        );
+
+        index.set_installed_site(
+            &call_site,
+            InstalledSiteRecord {
+                bindings: vec![installed_binding(&owner, "Siren", lib, 5, definition, None)],
+                open_owners: Vec::new(),
+            },
+        );
+        let installed = index.fact_fingerprint(&installed_key);
+        assert_ne!(installed, derivation::ABSENT);
+
+        index.add_field(
+            &legacy_site,
+            owner.clone(),
+            SmolStr::new("Siren"),
+            range(60, 70),
+        );
+        assert_eq!(
+            index.fact_fingerprint(&installed_key),
+            installed,
+            "a legacy write beside an installed binding keeps the installed-only fact still"
+        );
+
+        index.retract_installed_site(&call_site);
+        assert_eq!(
+            index.fact_fingerprint(&installed_key),
+            derivation::ABSENT,
+            "withdrawing the last installed binding drains the installed-only slot fact"
+        );
+    }
+
+    #[test]
+    fn installed_forks_add_and_retract_shared_slots_by_site_delta() {
+        use crate::db_index::cow_shards::TaskFork;
+        let lib = FileId::new(3);
+        let owner_file = FileId::new(4);
+        let owner = DynamicFieldOwner::Table(InFiled::new(owner_file, range(0, 10)));
+        let definition = InFiled::new(lib, range(1, 5));
+        let record_for = |caller: FileId| InstalledSiteRecord {
+            bindings: vec![installed_binding(
+                &owner,
+                "Siren",
+                lib,
+                1,
+                definition.clone(),
+                Some(InFiled::new(caller, range(1, 2))),
+            )],
+            open_owners: Vec::new(),
+        };
+        let site_a = InFiled::new(FileId::new(1), range(10, 20));
+        let site_b = InFiled::new(FileId::new(2), range(30, 40));
+        let site_c = InFiled::new(FileId::new(5), range(50, 60));
+
+        let mut base = DynamicFieldIndex::new();
+        base.set_installed_site(&site_a, record_for(FileId::new(1)));
+        let frozen = base.task_fork();
+        let mut fork_b = frozen.task_fork();
+        fork_b.set_installed_site(&site_b, record_for(FileId::new(2)));
+        let mut fork_c = frozen.task_fork();
+        fork_c.set_installed_site(&site_c, record_for(FileId::new(5)));
+        let mut merged = base.clone();
+        for fork in [fork_b, fork_c] {
+            let mut conflicts = Vec::new();
+            merged.install_task_reporting(&frozen, fork, &mut conflicts);
+            assert!(conflicts.is_empty(), "add/add should merge: {conflicts:?}");
+        }
+        assert!(merged.get_installed_site(&site_a).is_some());
+        assert!(merged.get_installed_site(&site_b).is_some());
+        assert!(merged.get_installed_site(&site_c).is_some());
+        assert_eq!(
+            merged.field_definitions(&owner, "Siren"),
+            std::slice::from_ref(&definition)
+        );
+        assert_eq!(merged.installed_bindings_for_slot(&owner, "Siren").len(), 3);
+
+        let mut remove_a = frozen.task_fork();
+        remove_a.retract_installed_site(&site_a);
+        let mut remove_b = frozen.task_fork();
+        remove_b.retract_installed_site(&site_a);
+        let mut merged_remove = base.clone();
+        for fork in [remove_a, remove_b] {
+            let mut conflicts = Vec::new();
+            merged_remove.install_task_reporting(&frozen, fork, &mut conflicts);
+            assert!(
+                conflicts.is_empty(),
+                "retract/retract should merge: {conflicts:?}"
+            );
+        }
+        assert!(merged_remove.get_installed_site(&site_a).is_none());
+        assert!(merged_remove.field_definitions(&owner, "Siren").is_empty());
+        assert!(merged_remove.is_empty());
+    }
+
+    #[test]
+    fn installed_site_remap_moves_positions_and_reports_lost_owner_tables() {
+        use crate::{FileRemap, PositionMap};
+        let edited = FileId::new(1);
+        let caller = FileId::new(2);
+        let old_text = "a".repeat(100);
+        let shifted_text = format!("XX{old_text}");
+        let owner = DynamicFieldOwner::Table(InFiled::new(edited, range(10, 20)));
+        let definition = InFiled::new(edited, range(30, 40));
+        let rhs = Some(InFiled::new(caller, range(5, 8)));
+        let site = InFiled::new(caller, range(50, 60));
+        let mut record = InstalledSiteRecord {
+            bindings: vec![installed_binding(
+                &owner,
+                "Siren",
+                edited,
+                5,
+                definition.clone(),
+                rhs.clone(),
+            )],
+            open_owners: Vec::new(),
+        };
+        let mut index = DynamicFieldIndex::new();
+        index.set_installed_site(&site, record.clone());
+        let remap = FileRemap::unvalidated(edited, PositionMap::new(&old_text, &shifted_text));
+        let dirty = index.remap_file_table_owners(&remap);
+        assert!(dirty.is_empty());
+        let moved_owner = DynamicFieldOwner::Table(InFiled::new(edited, range(12, 22)));
+        let moved_definition = InFiled::new(edited, range(32, 42));
+        assert!(!index.has_field(&owner, "Siren"));
+        assert!(index.has_field(&moved_owner, "Siren"));
+        assert_eq!(
+            index.field_definitions(&moved_owner, "Siren"),
+            std::slice::from_ref(&moved_definition)
+        );
+        let moved_record = index.get_installed_site(&site).expect("same caller site");
+        let moved_binding = &moved_record.bindings[0];
+        assert_eq!(moved_binding.owner, moved_owner);
+        assert_eq!(moved_binding.definition, moved_definition);
+        assert_eq!(moved_binding.rhs, rhs);
+        assert_eq!(moved_binding.signature_id.get_position(), TextSize::from(7));
+        assert!(
+            index
+                .installed_referencing
+                .get(&edited)
+                .is_some_and(|sites| sites.contains(&site))
+        );
+        assert!(
+            index
+                .installed_referencing
+                .get(&caller)
+                .is_some_and(|sites| sites.contains(&site))
+        );
+
+        record.bindings = vec![installed_binding(
+            &DynamicFieldOwner::Table(InFiled::new(caller, range(100, 120))),
+            "LostOwner",
+            caller,
+            1,
+            InFiled::new(caller, range(70, 75)),
+            None,
+        )];
+        let lost_site = InFiled::new(caller, range(80, 90));
+        let lost_record = record.clone();
+        let lost_owner = lost_record.bindings[0].owner.clone();
+        let mut lost_index = DynamicFieldIndex::new();
+        lost_index.set_installed_site(&lost_site, lost_record);
+        let whole_file = FileRemap::unvalidated(edited, PositionMap::whole_file(100, 0));
+        let lost_dirty = lost_index.remap_file_table_owners(&whole_file);
+        assert!(lost_dirty.is_empty(), "record only names caller positions");
+        assert!(lost_index.has_field(&lost_owner, "LostOwner"));
+
+        let mut lost_ref_index = DynamicFieldIndex::new();
+        let lost_definition = InFiled::new(edited, range(30, 40));
+        let lost_ref_site = InFiled::new(caller, range(90, 95));
+        let lost_ref_record = InstalledSiteRecord {
+            bindings: vec![installed_binding(
+                &DynamicFieldOwner::Table(InFiled::new(caller, range(0, 10))),
+                "LostDef",
+                caller,
+                1,
+                lost_definition.clone(),
+                None,
+            )],
+            open_owners: Vec::new(),
+        };
+        lost_ref_index.set_installed_site(&lost_ref_site, lost_ref_record);
+        let dirty = lost_ref_index.remap_file_table_owners(&whole_file);
+        assert_eq!(
+            dirty,
+            vec![crate::LostFact::new(
+                caller,
+                FactKey::InstalledSite(lost_ref_site.clone())
+            )]
+        );
+        assert!(lost_ref_index.get_installed_site(&lost_ref_site).is_none());
+        assert!(
+            lost_ref_index
+                .iter_all_field_definitions()
+                .all(|(_, fields)| !fields.contains_key("LostDef"))
+        );
+        assert!(lost_ref_index.is_empty());
+    }
+
+    #[test]
+    fn installed_sites_are_removed_with_their_file_and_on_clear() {
+        let caller = FileId::new(1);
+        let lib = FileId::new(2);
+        let owner_file = FileId::new(3);
+        let owner = DynamicFieldOwner::Table(InFiled::new(owner_file, range(0, 10)));
+        let site = InFiled::new(caller, range(20, 30));
+        let record = InstalledSiteRecord {
+            bindings: vec![installed_binding(
+                &owner,
+                "Siren",
+                lib,
+                1,
+                InFiled::new(lib, range(5, 15)),
+                Some(InFiled::new(caller, range(22, 25))),
+            )],
+            open_owners: vec![owner.clone()],
+        };
+        let mut index = DynamicFieldIndex::new();
+        index.set_installed_site(&site, record);
+        index.remove(caller);
+        assert!(index.is_empty());
+        assert!(!index.has_field(&owner, "Siren"));
+        assert!(!index.has_wildcard_definitions(&owner));
+        assert!(index.installed_referencing.get(&owner_file).is_none());
+
+        index.set_installed_site(
+            &site,
+            InstalledSiteRecord {
+                bindings: vec![installed_binding(
+                    &owner,
+                    "Siren",
+                    lib,
+                    1,
+                    InFiled::new(lib, range(5, 15)),
+                    None,
+                )],
+                open_owners: vec![owner.clone()],
+            },
+        );
+        index.clear();
+        assert!(index.is_empty());
+        assert!(!index.has_field(&owner, "Siren"));
+        assert!(!index.has_wildcard_definitions(&owner));
+        assert!(index.installed_referencing.get(&owner_file).is_none());
+    }
+}
+
+fn merge_installed_owner_map(
+    current: &mut Option<InstalledOwnerMap>,
+    frozen: Option<&InstalledOwnerMap>,
+    fork: Option<&InstalledOwnerMap>,
+) -> crate::db_index::cow_shards::Merged {
+    fn apply_entries(
+        current: &mut Vec<InstalledSlotEntry>,
+        base: &[InstalledSlotEntry],
+        fork: &[InstalledSlotEntry],
+    ) {
+        current.retain(|entry| !base.iter().any(|old| old == entry) || fork.contains(entry));
+        for entry in fork {
+            if !base.contains(entry) && !current.contains(entry) {
+                current.push(entry.clone());
+            }
+        }
+        InstalledSlotEntry::sort_entries(current);
+    }
+    fn apply_set(
+        current: &mut HashSet<InFiled<TextRange>>,
+        base: &HashSet<InFiled<TextRange>>,
+        fork: &HashSet<InFiled<TextRange>>,
+    ) {
+        for element in base {
+            if !fork.contains(element) {
+                current.remove(element);
+            }
+        }
+        for element in fork {
+            if !base.contains(element) {
+                current.insert(element.clone());
+            }
+        }
+    }
+    let merged = current.get_or_insert_with(InstalledOwnerMap::default);
+    let empty = InstalledOwnerMap::default();
+    let base = frozen.unwrap_or(&empty);
+    let fork = fork.unwrap_or(&empty);
+    let mut field_names: HashSet<SmolStr> = HashSet::default();
+    field_names.extend(base.fields.keys().cloned());
+    field_names.extend(fork.fields.keys().cloned());
+    for name in field_names {
+        let base_entries = base
+            .fields
+            .get(&name)
+            .map(|slot| slot.entries.as_slice())
+            .unwrap_or(&[]);
+        let fork_entries = fork
+            .fields
+            .get(&name)
+            .map(|slot| slot.entries.as_slice())
+            .unwrap_or(&[]);
+        let mut entries = merged
+            .fields
+            .get(&name)
+            .map(|slot| slot.entries.clone())
+            .unwrap_or_default();
+        apply_entries(&mut entries, base_entries, fork_entries);
+        if entries.is_empty() {
+            merged.fields.remove(&name);
+        } else {
+            merged.fields.insert(name, InstalledSlot { entries });
+        }
+    }
+    let mut open = merged.open_sites.clone();
+    apply_set(&mut open, &base.open_sites, &fork.open_sites);
+    merged.open_sites = open;
+    if merged.is_empty() {
+        *current = None;
+    }
+    Ok(())
 }
 
 crate::db_index::cow_shards::task_fork_fields!(DynamicFieldIndex {
@@ -2761,6 +4433,9 @@ crate::db_index::cow_shards::task_fork_fields!(DynamicFieldIndex {
         crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::merge_sum)
     },
     site_contributions,
+    installed_sites,
+    installed_fields => merge_installed_owner_map,
+    installed_referencing => crate::db_index::cow_shards::merge_set,
     owner_named_fingerprints => crate::db_index::cow_shards::rebuilt,
     fork_touched,
 } prepare owners_to_rebuild then rebuild_owner_named

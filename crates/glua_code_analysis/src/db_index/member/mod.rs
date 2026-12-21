@@ -3383,6 +3383,10 @@ impl LuaMemberIndex {
         }
     }
 
+    pub(crate) fn note_member_file_read(&self, file_id: FileId) {
+        derivation::note_read(|| FactKey::MemberFile(file_id));
+    }
+
     /// The members filed under `file_id`, sorted.
     pub(crate) fn file_member_ids(&self, file_id: FileId) -> Vec<LuaMemberId> {
         derivation::note_read(|| FactKey::MemberFile(file_id));

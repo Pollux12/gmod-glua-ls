@@ -41,6 +41,40 @@ mod null_accepting_argument_tests {
     }
 
     #[test]
+    fn exact_access_safety_failed_method_value_does_not_mean_nil() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local source = {}
+            local bucket = { value = {} }
+            bucket.value = source:UnknownMethod()
+            bucket.value:Use()
+        "#
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local source = {}
+            ---@return nil
+            function source:GetValue() return nil end
+            local bucket = { value = {} }
+            bucket.value = source:GetValue()
+            bucket.value:Use()
+        "#
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local source = {}
+            local bucket = { value = {} }
+            bucket.value = source.UnknownField
+            bucket.value:Use()
+        "#
+        ));
+    }
+
+    #[test]
     fn a_truthiness_guard_only_excuses_null_accepting_value_arguments() {
         for (body, warns) in [
             ("if ply then vehicle:SetCreator(ply) end", false),

@@ -3947,10 +3947,7 @@ mod test {
         let probe_ty = ws.local_ty(file_id, name);
         let mut budget = 1_000_000u64;
         let paths = count_paths(&probe_ty, &mut Vec::new(), &mut budget);
-        assert!(
-            budget > 0,
-            "type of {name} exhausted the path-count budget"
-        );
+        assert!(budget > 0, "type of {name} exhausted the path-count budget");
         paths
     }
 
@@ -3993,7 +3990,10 @@ mod test {
             "own-member ladder path count must not scale super-linearly: 12 layers {paths12}, 24 layers {paths24}"
         );
         let paths = count_probe_paths(&mut ws, file_id, "value");
-        assert!(paths < 10_000, "own-member ladder paths must stay linear, got {paths}");
+        assert!(
+            paths < 10_000,
+            "own-member ladder paths must stay linear, got {paths}"
+        );
     }
 
     /// A statement-bound instance whose `__index` is itself an instance
@@ -4029,7 +4029,10 @@ mod test {
         let undefined_extras: Vec<_> = diagnostics
             .iter()
             .filter(|diag| {
-                diag.code == Some(NumberOrString::String(DiagnosticCode::UndefinedField.get_name().to_string()))
+                diag.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::UndefinedField.get_name().to_string(),
+                    ))
             })
             .collect();
         assert_eq!(

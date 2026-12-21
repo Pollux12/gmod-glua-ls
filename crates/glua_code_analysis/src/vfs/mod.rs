@@ -851,6 +851,10 @@ impl Vfs {
         self.tree_for(id)
     }
 
+    pub(crate) fn syntax_tree_unread(&self, id: &FileId) -> Option<&LuaSyntaxTree> {
+        self.tree_for(id)
+    }
+
     pub fn get_file_parse_error(&self, id: &FileId) -> Option<Vec<LuaParseError>> {
         let tree = self.tree_for(id)?;
         let errors = tree.get_errors();

@@ -24,7 +24,7 @@ use crate::db_index::derivation::{DerivationKind, FactKey};
 use glua_parser::LuaSyntaxId;
 
 use super::{
-    function_summary::function_summaries,
+    function_summary::{self, function_summaries},
     gmod::{is_vgui_register_table_call, vgui_register_table_type_decl_id},
 };
 
@@ -33,15 +33,6 @@ enum SignatureLookupKind {
     Direct,
     InferredCallable,
     IncludeReturnedMember,
-}
-
-/// The signatures a member dispatch reaches through an included table, and the
-/// ones it no longer reaches because a later write replaced the include or the
-/// member.
-#[derive(Debug, Default)]
-struct IncludeReturnedMembers {
-    reachable: Vec<LuaSignatureId>,
-    unreachable: Vec<LuaSignatureId>,
 }
 
 #[derive(Debug)]
@@ -55,6 +46,7 @@ struct ReturnedTableInfo {
 #[derive(Debug, Default)]
 struct IncludeReturnedMembers {
     reachable: Vec<LuaSignatureId>,
+    concrete: Option<Vec<LuaSignatureId>>,
     unreachable: Vec<LuaSignatureId>,
 }
 
@@ -134,6 +126,7 @@ pub(super) fn derive_call_site_param(
     };
     let range = call_expr.get_range();
     let mut contributions = Vec::new();
+    let mut installed_site = crate::InstalledSiteRecord::default();
     collect_call_site_param_types(
         db,
         cache,
@@ -141,9 +134,12 @@ pub(super) fn derive_call_site_param(
         file_id,
         call_expr,
         &mut contributions,
+        &mut installed_site,
     );
     db.get_call_site_param_index_mut()
         .set_call_contributions(file_id, range, contributions);
+    db.get_dynamic_field_index_mut()
+        .set_installed_site(&InFiled::new(file_id, range), installed_site);
 }
 
 /// What the named vgui callbacks of `file_id` receive, which is decided by
@@ -717,6 +713,7 @@ fn collect_call_site_param_types(
     file_id: FileId,
     call_expr: LuaCallExpr,
     contributions: &mut Vec<Contribution>,
+    installed_site: &mut crate::InstalledSiteRecord,
 ) -> Option<()> {
     let args = call_expr.get_args_list()?;
     let prefix_expr = call_expr.get_prefix_expr()?;
@@ -733,8 +730,10 @@ fn collect_call_site_param_types(
         &call_args,
         contributions,
     );
-    let (mut signature_ids, lookup_kind) =
+    let prefix_signatures =
         signature_ids_from_call_prefix(db, cache, scope, file_id, &call_expr, &prefix_expr);
+    let mut signature_ids = prefix_signatures.signature_ids;
+    let lookup_kind = prefix_signatures.lookup_kind;
     if signature_ids.is_empty()
         && call_args
             .iter()
@@ -749,6 +748,50 @@ fn collect_call_site_param_types(
             None => {}
         }
     }
+    let candidate_signatures = prefix_signatures
+        .installer_signature_ids
+        .as_deref()
+        .unwrap_or(&signature_ids);
+    let infer = db.get_gmod_infer_index();
+    let explicit_realm = (db.get_emmyrc().gmod.enabled && candidate_signatures.len() > 1)
+        .then(|| {
+            let lexical = infer.get_state_mask_at_offset(&file_id, call_expr.get_position());
+            let declared = infer
+                .get_member_annotation_realm_at_offset(&file_id, call_expr.get_position())?
+                .state_mask();
+            (matches!(
+                declared,
+                crate::GmodStateMask::CLIENT | crate::GmodStateMask::SERVER
+            ) && lexical.is_compatible_with(declared))
+            .then_some(declared)
+        })
+        .flatten();
+    let installer_candidates = candidate_signatures
+        .iter()
+        .copied()
+        .filter(|signature_id| {
+            is_call_site_realm_compatible(db, file_id, call_expr.get_position(), *signature_id)
+                && explicit_realm.is_none_or(|declared| {
+                    let provider = infer.get_state_mask_at_offset(
+                        &signature_id.get_file_id(),
+                        signature_id.get_position(),
+                    );
+                    declared.is_compatible_with(provider)
+                })
+        })
+        .collect::<Vec<_>>();
+    if !installer_candidates.is_empty() {
+        collect_installed_site_bindings(
+            db,
+            cache,
+            file_id,
+            &call_expr,
+            &call_args,
+            &installer_candidates,
+            installed_site,
+        );
+    }
+    let _ = scope;
     // A value holding several functions may call any of them.
     let is_pooled_callee =
         lookup_kind == SignatureLookupKind::InferredCallable && signature_ids.len() > 1;
@@ -880,6 +923,1145 @@ fn collect_call_site_param_types(
     }
 
     Some(())
+}
+
+fn prior_indexed_assignment(
+    db: &DbIndex,
+    file: FileId,
+    call: &LuaCallExpr,
+    receiver: Option<LuaExpr>,
+    key: Option<LuaExpr>,
+) -> Option<LuaMemberId> {
+    let local = |expr: LuaExpr| {
+        let LuaExpr::NameExpr(name) = expr else {
+            return None;
+        };
+        db.get_reference_index()
+            .get_var_reference_decl(&file, name.get_range())
+    };
+    let receiver = local(receiver?)?;
+    let key = local(key?)?;
+    for block in call.ancestors::<glua_parser::LuaBlock>() {
+        let parent = block.syntax().parent()?;
+        if LuaClosureExpr::cast(parent).is_some() {
+            break;
+        }
+        let mut prior = None;
+        for stat in block.get_stats() {
+            if stat.get_range().contains(call.get_position()) {
+                break;
+            }
+            let glua_parser::LuaStat::AssignStat(assign) = stat else {
+                continue;
+            };
+            let (vars, _) = assign.get_var_and_expr_list();
+            for var in vars {
+                match var {
+                    LuaVarExpr::NameExpr(name)
+                        if local(LuaExpr::NameExpr(name.clone()))
+                            .is_some_and(|id| id == key || id == receiver) =>
+                    {
+                        return None;
+                    }
+                    LuaVarExpr::IndexExpr(index)
+                        if index.get_prefix_expr().and_then(local) == Some(receiver) =>
+                    {
+                        let LuaIndexKey::Expr(expr) = index.get_index_key()? else {
+                            continue;
+                        };
+                        if local(expr) == Some(key) {
+                            prior = Some(LuaMemberId::new(index.get_syntax_id(), file));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if prior.is_some() {
+            return prior;
+        }
+    }
+    None
+}
+
+fn collect_installed_site_bindings(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature_ids: &[LuaSignatureId],
+    record: &mut crate::InstalledSiteRecord,
+) {
+    if function_summary::is_forwarding_call_site(db, file_id, call_expr.get_range()) {
+        return;
+    }
+    // A method definition in Shared source does not establish which realm
+    // invokes that method. Its two realm-specific callees are both possible
+    // shape producers, but neither can turn a divergent positional protocol
+    // into authoritative parameter evidence for the other.
+    let realm_ambiguous_callback = signature_ids.len() == 2 && db.get_emmyrc().gmod.enabled && {
+        let infer = db.get_gmod_infer_index();
+        let realm = |id: LuaSignatureId| {
+            infer.get_state_mask_at_offset(&id.get_file_id(), id.get_position())
+        };
+        let first = realm(signature_ids[0]);
+        let second = realm(signature_ids[1]);
+        ((first == crate::GmodStateMask::CLIENT && second == crate::GmodStateMask::SERVER)
+            || (first == crate::GmodStateMask::SERVER && second == crate::GmodStateMask::CLIENT))
+            && call_expr
+                .ancestors::<LuaClosureExpr>()
+                .next()
+                .and_then(|closure| closure.get_parent::<LuaFuncStat>())
+                .and_then(|stat| stat.get_func_name())
+                .is_some_and(|name| matches!(name, LuaVarExpr::IndexExpr(_)))
+    };
+    let paired_summaries = realm_ambiguous_callback.then(|| {
+        [
+            function_summary::installer_summary(db, signature_ids[0]),
+            function_summary::installer_summary(db, signature_ids[1]),
+        ]
+    });
+    let mut call_conditional: Option<bool> = None;
+    let mut candidate_bindings: Vec<(usize, crate::InstalledBinding)> = Vec::new();
+    for (candidate_idx, signature_id) in signature_ids.iter().copied().enumerate() {
+        let summary = paired_summaries.as_ref().map_or_else(
+            || function_summary::installer_summary(db, signature_id),
+            |summaries| summaries[candidate_idx].clone(),
+        );
+        let Some(summary) = summary else {
+            continue;
+        };
+        let Some(signature) = db.get_signature_index().get_declared(&signature_id) else {
+            continue;
+        };
+        for effect in &summary.effects {
+            let owners = installed_receiver_owners(
+                db,
+                cache,
+                file_id,
+                call_expr,
+                call_args,
+                &signature,
+                &effect.receiver,
+            );
+            if owners.is_empty() {
+                continue;
+            }
+            let (field_names, key_open) = installer_key_eval_for_source(
+                db,
+                cache,
+                file_id,
+                call_expr,
+                call_args,
+                &signature,
+                &effect.key,
+            )
+            .into_field_names();
+            if key_open
+                && !matches!(
+                    effect.receiver,
+                    super::function_summary::InstallerReceiver::Param { .. }
+                )
+            {
+                record.open_owners.extend(owners.iter().cloned());
+            }
+            for nested in &effect.nested {
+                let nested_owners = installed_receiver_owners(
+                    db,
+                    cache,
+                    file_id,
+                    call_expr,
+                    call_args,
+                    &signature,
+                    &nested.receiver,
+                );
+                if nested_owners.is_empty() {
+                    continue;
+                }
+                let (nested_names, nested_open) = installer_key_eval_for_source(
+                    db,
+                    cache,
+                    file_id,
+                    call_expr,
+                    call_args,
+                    &signature,
+                    &nested.key,
+                )
+                .into_field_names();
+                if nested_open
+                    && !matches!(
+                        nested.receiver,
+                        super::function_summary::InstallerReceiver::Param { .. }
+                    )
+                {
+                    record.open_owners.extend(nested_owners.iter().cloned());
+                }
+                for owner in &nested_owners {
+                    for field_name in &nested_names {
+                        candidate_bindings.push((
+                            candidate_idx,
+                            crate::InstalledBinding {
+                                owner: owner.clone(),
+                                field_name: field_name.clone(),
+                                signature_id,
+                                write_ordinal: effect.ordinal,
+                                definition: nested.lhs.clone(),
+                                rhs: None,
+                                rhs_access: crate::InstalledRhsAccess::Whole,
+                                rhs_unknown: true,
+                                prior_element: None,
+                                conditional: false,
+                                deferred: true,
+                                forwarding: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+            }
+            if field_names.is_empty() {
+                continue;
+            }
+            let rhs_access = installer_rhs_access(&effect.key, &effect.rhs);
+            let ambiguous_value = paired_summaries.as_ref().is_some_and(|summaries| {
+                matches!(
+                    effect.receiver,
+                    function_summary::InstallerReceiver::Path { .. }
+                ) && matches!(
+                    effect.key,
+                    function_summary::InstallerKeySource::Literal(_)
+                        | function_summary::InstallerKeySource::Integer(_)
+                        | function_summary::InstallerKeySource::Boolean(_)
+                ) && matches!(
+                    effect.rhs,
+                    function_summary::InstallerRhsSource::Param { .. }
+                        | function_summary::InstallerRhsSource::ParamField { .. }
+                ) && !summaries[candidate_idx ^ 1].as_ref().is_some_and(|other| {
+                    db.get_signature_index()
+                        .get_declared(&signature_ids[candidate_idx ^ 1])
+                        .is_some_and(|other_sig| {
+                            other_sig.is_colon_define == signature.is_colon_define
+                        })
+                        && other.effects.iter().any(|candidate| {
+                            candidate.receiver == effect.receiver
+                                && candidate.key == effect.key
+                                && candidate.rhs == effect.rhs
+                        })
+                })
+            });
+            let (rhs, rhs_unknown) = if ambiguous_value {
+                (None, true)
+            } else {
+                installer_rhs_locator(
+                    file_id,
+                    signature_id,
+                    call_expr,
+                    call_args,
+                    &signature,
+                    effect.rhs.clone(),
+                )
+            };
+            let prior_element = match (&effect.receiver, &effect.key) {
+                (
+                    function_summary::InstallerReceiver::Param {
+                        param_idx: receiver,
+                    },
+                    function_summary::InstallerKeySource::Param { param_idx: key },
+                ) if field_names
+                    .iter()
+                    .any(|name| crate::is_synthetic_installed_field_name(name)) =>
+                {
+                    let actual = |idx| formal_actual_expr(call_expr, call_args, &signature, idx);
+                    prior_indexed_assignment(
+                        db,
+                        file_id,
+                        call_expr,
+                        actual(*receiver),
+                        actual(*key),
+                    )
+                }
+                _ => None,
+            };
+            for owner in &owners {
+                for field_name in &field_names {
+                    let conditional = effect.conditional
+                        || *call_conditional.get_or_insert_with(|| {
+                            function_summary::call_is_conditional(call_expr)
+                        });
+                    candidate_bindings.push((
+                        candidate_idx,
+                        crate::InstalledBinding {
+                            owner: owner.clone(),
+                            field_name: field_name.clone(),
+                            signature_id,
+                            write_ordinal: effect.ordinal,
+                            definition: effect.lhs.clone(),
+                            rhs: rhs.clone(),
+                            rhs_access: rhs_access.clone(),
+                            rhs_unknown,
+                            prior_element,
+                            conditional,
+                            deferred: false,
+                            forwarding: effect.forwarding.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        if !summary.represented {
+            for receiver in &summary.open_receivers {
+                if matches!(
+                    receiver.receiver,
+                    super::function_summary::InstallerReceiver::Param { .. }
+                ) {
+                    continue;
+                }
+                let owners = installed_receiver_owners(
+                    db,
+                    cache,
+                    file_id,
+                    call_expr,
+                    call_args,
+                    &signature,
+                    &receiver.receiver,
+                );
+                record.open_owners.extend(owners);
+            }
+        }
+    }
+
+    let candidate_count = signature_ids.len();
+    let mut producers: HashMap<(crate::DynamicFieldOwner, smol_str::SmolStr), HashSet<usize>> =
+        HashMap::default();
+    let mut conditional_keys: HashSet<(crate::DynamicFieldOwner, smol_str::SmolStr)> =
+        HashSet::default();
+    for (candidate_idx, binding) in &candidate_bindings {
+        let key = (binding.owner.clone(), binding.field_name.clone());
+        producers
+            .entry(key.clone())
+            .or_default()
+            .insert(*candidate_idx);
+        if binding.conditional {
+            conditional_keys.insert(key);
+        }
+    }
+    for (_, mut binding) in candidate_bindings {
+        let key = (binding.owner.clone(), binding.field_name.clone());
+        let produced = producers.get(&key).map_or(0, HashSet::len);
+        if produced < candidate_count || conditional_keys.contains(&key) {
+            binding.conditional = true;
+        }
+        record.bindings.push(binding);
+    }
+}
+
+fn colon_receiver_expr(call_expr: &LuaCallExpr) -> Option<LuaExpr> {
+    if !call_expr.is_colon_call() {
+        return None;
+    }
+    let LuaExpr::IndexExpr(index_expr) = call_expr.get_prefix_expr()? else {
+        return None;
+    };
+    index_expr.get_prefix_expr()
+}
+
+enum FormalActual {
+    Present(LuaExpr),
+    DefinitelyNil,
+    PossiblyExpanded,
+}
+
+fn formal_actual_status(
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature: &crate::LuaSignature,
+    param_idx: u16,
+) -> FormalActual {
+    let idx = usize::from(param_idx);
+    let arg_index = if signature.is_colon_define {
+        if call_expr.is_colon_call() {
+            Some(idx)
+        } else {
+            Some(idx + 1)
+        }
+    } else if call_expr.is_colon_call() {
+        if idx == 0 {
+            return colon_receiver_expr(call_expr)
+                .map_or(FormalActual::DefinitelyNil, FormalActual::Present);
+        }
+        Some(idx - 1)
+    } else {
+        Some(idx)
+    };
+    let Some(arg_index) = arg_index else {
+        return FormalActual::DefinitelyNil;
+    };
+    if let Some(actual) = call_args.get(arg_index) {
+        return FormalActual::Present(actual.clone());
+    }
+    if call_args
+        .last()
+        .is_some_and(crate::compilation::analyzer::expr_expands_to_fill_slots)
+    {
+        FormalActual::PossiblyExpanded
+    } else {
+        FormalActual::DefinitelyNil
+    }
+}
+
+fn formal_actual_expr(
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature: &crate::LuaSignature,
+    param_idx: u16,
+) -> Option<LuaExpr> {
+    match formal_actual_status(call_expr, call_args, signature, param_idx) {
+        FormalActual::Present(actual) => Some(actual),
+        FormalActual::DefinitelyNil | FormalActual::PossiblyExpanded => None,
+    }
+}
+
+fn implicit_self_actual_expr(
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature: &crate::LuaSignature,
+) -> Option<LuaExpr> {
+    if call_expr.is_colon_call() {
+        colon_receiver_expr(call_expr)
+    } else if signature.is_colon_define {
+        call_args.first().cloned()
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum InstallerKeyValue {
+    String(smol_str::SmolStr),
+    Integer(i64),
+    Boolean(bool),
+}
+
+impl InstallerKeyValue {
+    fn field_name(&self) -> smol_str::SmolStr {
+        match self {
+            Self::String(value) => crate::encode_installed_string_key(value),
+            Self::Integer(value) => crate::encode_installed_integer_key(*value),
+            Self::Boolean(value) => crate::encode_installed_boolean_key(*value),
+        }
+    }
+
+    fn concat_text(&self) -> Option<smol_str::SmolStr> {
+        match self {
+            Self::String(value) => Some(value.clone()),
+            Self::Integer(value) => Some(smol_str::SmolStr::new(value.to_string())),
+            Self::Boolean(_) => None,
+        }
+    }
+
+    fn to_string_text(&self) -> smol_str::SmolStr {
+        match self {
+            Self::String(value) => value.clone(),
+            Self::Integer(value) => smol_str::SmolStr::new(value.to_string()),
+            Self::Boolean(true) => smol_str::SmolStr::new("true"),
+            Self::Boolean(false) => smol_str::SmolStr::new("false"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct InstallerKeyEval {
+    values: Vec<InstallerKeyValue>,
+    may_be_nil: bool,
+    open: bool,
+}
+
+impl InstallerKeyEval {
+    fn values(values: Vec<InstallerKeyValue>) -> Self {
+        Self {
+            values,
+            ..Default::default()
+        }
+    }
+
+    fn nil() -> Self {
+        Self {
+            may_be_nil: true,
+            ..Default::default()
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            may_be_nil: true,
+            open: true,
+            ..Default::default()
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.values.extend(other.values);
+        self.may_be_nil |= other.may_be_nil;
+        self.open |= other.open;
+        self
+    }
+
+    fn into_field_names(mut self) -> (Vec<smol_str::SmolStr>, bool) {
+        self.values.sort_unstable();
+        self.values.dedup();
+        (
+            self.values
+                .into_iter()
+                .map(|value| value.field_name())
+                .collect(),
+            self.open,
+        )
+    }
+}
+
+fn installer_key_eval_for_source(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature: &crate::LuaSignature,
+    source: &super::function_summary::InstallerKeySource,
+) -> InstallerKeyEval {
+    use super::function_summary::InstallerKeySource;
+    match source {
+        InstallerKeySource::Literal(value) => {
+            InstallerKeyEval::values(vec![InstallerKeyValue::String(value.clone())])
+        }
+        InstallerKeySource::Integer(value) => {
+            InstallerKeyEval::values(vec![InstallerKeyValue::Integer(*value)])
+        }
+        InstallerKeySource::Boolean(value) => {
+            InstallerKeyEval::values(vec![InstallerKeyValue::Boolean(*value)])
+        }
+        InstallerKeySource::Nil => InstallerKeyEval::nil(),
+        InstallerKeySource::Param { param_idx } => {
+            match formal_actual_status(call_expr, call_args, signature, *param_idx) {
+                FormalActual::Present(actual) => installer_key_eval_for_arg(db, cache, &actual),
+                FormalActual::DefinitelyNil => InstallerKeyEval::nil(),
+                FormalActual::PossiblyExpanded => InstallerKeyEval::unknown(),
+            }
+        }
+        InstallerKeySource::ParamField { param_idx, field } => {
+            match formal_actual_status(call_expr, call_args, signature, *param_idx) {
+                FormalActual::Present(actual) => {
+                    installer_key_eval_for_field(db, cache, file_id, &actual, field)
+                }
+                FormalActual::DefinitelyNil => InstallerKeyEval::nil(),
+                FormalActual::PossiblyExpanded => InstallerKeyEval::unknown(),
+            }
+        }
+        InstallerKeySource::Concat { parts } => {
+            let mut prefix_values: Vec<smol_str::SmolStr> = vec![smol_str::SmolStr::new("")];
+            let mut open = false;
+            for part in parts {
+                let eval = installer_key_eval_for_source(
+                    db, cache, file_id, call_expr, call_args, signature, part,
+                );
+                open |= eval.open;
+                let texts = eval
+                    .values
+                    .iter()
+                    .filter_map(InstallerKeyValue::concat_text)
+                    .collect::<Vec<_>>();
+                if texts.is_empty() {
+                    prefix_values.clear();
+                    continue;
+                }
+                if prefix_values.is_empty() {
+                    continue;
+                }
+                let mut combined =
+                    Vec::with_capacity(prefix_values.len().saturating_mul(texts.len()));
+                for prefix in &prefix_values {
+                    for suffix in &texts {
+                        let mut value = String::with_capacity(prefix.len() + suffix.len());
+                        value.push_str(prefix.as_str());
+                        value.push_str(suffix.as_str());
+                        combined.push(smol_str::SmolStr::new(value));
+                    }
+                }
+                prefix_values = combined;
+            }
+            InstallerKeyEval {
+                values: prefix_values
+                    .into_iter()
+                    .map(InstallerKeyValue::String)
+                    .collect(),
+                may_be_nil: false,
+                open,
+            }
+        }
+        InstallerKeySource::ToString { inner } => {
+            let eval = installer_key_eval_for_source(
+                db, cache, file_id, call_expr, call_args, signature, inner,
+            );
+            let mut values = eval
+                .values
+                .iter()
+                .map(|value| InstallerKeyValue::String(value.to_string_text()))
+                .collect::<Vec<_>>();
+            if eval.may_be_nil {
+                values.push(InstallerKeyValue::String(smol_str::SmolStr::new("nil")));
+            }
+            InstallerKeyEval {
+                values,
+                may_be_nil: false,
+                open: eval.open,
+            }
+        }
+        InstallerKeySource::Default { left, right } => {
+            let left_eval = installer_key_eval_for_source(
+                db, cache, file_id, call_expr, call_args, signature, left,
+            );
+            let right_eval = installer_key_eval_for_source(
+                db, cache, file_id, call_expr, call_args, signature, right,
+            );
+            let left_has_false = left_eval
+                .values
+                .contains(&InstallerKeyValue::Boolean(false));
+            let mut values = left_eval
+                .values
+                .iter()
+                .filter(|value| **value != InstallerKeyValue::Boolean(false))
+                .cloned()
+                .collect::<Vec<_>>();
+            let right_reachable = left_eval.open || left_eval.may_be_nil || left_has_false;
+            if right_reachable {
+                values.extend(right_eval.values.iter().cloned());
+            }
+            InstallerKeyEval {
+                values,
+                may_be_nil: right_reachable && right_eval.may_be_nil,
+                open: left_eval.open || (right_reachable && right_eval.open),
+            }
+        }
+    }
+}
+
+fn installer_key_eval_for_arg(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    arg: &LuaExpr,
+) -> InstallerKeyEval {
+    let unparenthesized = unparenthesized_expr(arg);
+    if let LuaExpr::LiteralExpr(literal) = &unparenthesized {
+        match literal.get_literal() {
+            Some(glua_parser::LuaLiteralToken::String(token)) => {
+                return InstallerKeyEval::values(vec![InstallerKeyValue::String(
+                    smol_str::SmolStr::new(token.get_value()),
+                )]);
+            }
+            Some(glua_parser::LuaLiteralToken::Number(token)) => {
+                return match token.get_number_value() {
+                    glua_parser::NumberResult::Int(value) => {
+                        InstallerKeyEval::values(vec![InstallerKeyValue::Integer(value)])
+                    }
+                    glua_parser::NumberResult::Uint(value) => {
+                        if let Ok(value) = i64::try_from(value) {
+                            InstallerKeyEval::values(vec![InstallerKeyValue::Integer(value)])
+                        } else {
+                            InstallerKeyEval::unknown()
+                        }
+                    }
+                    glua_parser::NumberResult::Float(_) => InstallerKeyEval::unknown(),
+                };
+            }
+            Some(glua_parser::LuaLiteralToken::Bool(token)) => {
+                return InstallerKeyEval::values(vec![InstallerKeyValue::Boolean(token.is_true())]);
+            }
+            Some(glua_parser::LuaLiteralToken::Nil(_)) => return InstallerKeyEval::nil(),
+            _ => return InstallerKeyEval::unknown(),
+        }
+    }
+    match infer_expr(db, cache, arg.clone()) {
+        Ok(typ) => installer_key_eval_from_type(&typ),
+        Err(_) => InstallerKeyEval::unknown(),
+    }
+}
+
+fn installer_key_eval_from_type(typ: &LuaType) -> InstallerKeyEval {
+    match typ {
+        LuaType::StringConst(value) | LuaType::DocStringConst(value) => {
+            InstallerKeyEval::values(vec![InstallerKeyValue::String(smol_str::SmolStr::new(
+                value.as_str(),
+            ))])
+        }
+        LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+            InstallerKeyEval::values(vec![InstallerKeyValue::Integer(*value)])
+        }
+        LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => {
+            InstallerKeyEval::values(vec![InstallerKeyValue::Boolean(*value)])
+        }
+        LuaType::Nil => InstallerKeyEval::nil(),
+        LuaType::Never => InstallerKeyEval::default(),
+        LuaType::Union(union_type) => union_type
+            .types()
+            .fold(InstallerKeyEval::default(), |eval, member| {
+                eval.merge(installer_key_eval_from_type(member))
+            }),
+        LuaType::MultiLineUnion(union_type) => union_type
+            .get_unions()
+            .iter()
+            .fold(InstallerKeyEval::default(), |eval, (member, _)| {
+                eval.merge(installer_key_eval_from_type(member))
+            }),
+        LuaType::TypeGuard(inner) => installer_key_eval_from_type(inner),
+        LuaType::Any | LuaType::Unknown => InstallerKeyEval::unknown(),
+        _ => InstallerKeyEval {
+            values: Vec::new(),
+            may_be_nil: false,
+            open: true,
+        },
+    }
+}
+
+fn installer_key_eval_for_field(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    arg: &LuaExpr,
+    field: &str,
+) -> InstallerKeyEval {
+    let unparenthesized = unparenthesized_expr(arg);
+    if let LuaExpr::TableExpr(table_expr) = &unparenthesized {
+        return installer_table_expr_field_eval(db, cache, file_id, table_expr, field);
+    }
+    match infer_expr(db, cache, arg.clone()) {
+        Ok(typ) => installer_key_eval_for_field_type(db, cache, &typ, field),
+        Err(_) => InstallerKeyEval::unknown(),
+    }
+}
+
+fn installer_table_expr_field_eval(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    _file_id: FileId,
+    table_expr: &glua_parser::LuaTableExpr,
+    field: &str,
+) -> InstallerKeyEval {
+    let mut last_value: Option<LuaExpr> = None;
+    let mut computed_may_override = false;
+    for member in table_expr.get_fields() {
+        let Some(field_key) = member.get_field_key() else {
+            continue;
+        };
+        match field_key {
+            LuaIndexKey::Name(name) => {
+                if name.get_name_text() == field {
+                    last_value = member.get_value_expr();
+                }
+            }
+            LuaIndexKey::String(value) => {
+                if value.get_value() == field {
+                    last_value = member.get_value_expr();
+                }
+            }
+            LuaIndexKey::Integer(_) | LuaIndexKey::Idx(_) => {}
+            LuaIndexKey::Expr(expr) => {
+                let expr = unparenthesized_expr(&expr);
+                match &expr {
+                    LuaExpr::LiteralExpr(literal) => match literal.get_literal() {
+                        Some(glua_parser::LuaLiteralToken::String(value))
+                            if value.get_value() == field =>
+                        {
+                            last_value = member.get_value_expr();
+                        }
+                        Some(
+                            glua_parser::LuaLiteralToken::String(_)
+                            | glua_parser::LuaLiteralToken::Nil(_),
+                        ) => {}
+                        _ => computed_may_override = true,
+                    },
+                    _ => computed_may_override = true,
+                }
+            }
+        }
+    }
+    let mut eval = match last_value {
+        Some(value) => installer_key_eval_for_arg(db, cache, &value),
+        None => InstallerKeyEval::nil(),
+    };
+    if computed_may_override {
+        eval.open = true;
+    }
+    eval
+}
+
+fn installer_key_eval_for_field_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    typ: &LuaType,
+    field: &str,
+) -> InstallerKeyEval {
+    match typ {
+        LuaType::Union(union_type) => union_type
+            .types()
+            .fold(InstallerKeyEval::default(), |eval, member| {
+                eval.merge(installer_key_eval_for_field_type(db, cache, member, field))
+            }),
+        LuaType::MultiLineUnion(union_type) => {
+            union_type
+                .get_unions()
+                .iter()
+                .fold(InstallerKeyEval::default(), |eval, (member, _)| {
+                    eval.merge(installer_key_eval_for_field_type(db, cache, member, field))
+                })
+        }
+        LuaType::TypeGuard(inner) => installer_key_eval_for_field_type(db, cache, inner, field),
+        LuaType::Nil => InstallerKeyEval::nil(),
+        LuaType::TableConst(table) => {
+            if let Some(table_expr) = table_literal_expr(db, table) {
+                return installer_table_expr_field_eval(
+                    db,
+                    cache,
+                    table.file_id,
+                    &table_expr,
+                    field,
+                );
+            }
+            match member_field_eval(db, typ, field) {
+                Some(eval) => eval,
+                None => InstallerKeyEval::nil(),
+            }
+        }
+        LuaType::Ref(_) | LuaType::Def(_) | LuaType::Instance(_) | LuaType::MergedTable(_) => {
+            match member_field_eval(db, typ, field) {
+                Some(eval) => eval,
+                None => InstallerKeyEval {
+                    values: Vec::new(),
+                    may_be_nil: true,
+                    open: true,
+                },
+            }
+        }
+        LuaType::Any | LuaType::Unknown => InstallerKeyEval::unknown(),
+        _ => InstallerKeyEval {
+            values: Vec::new(),
+            may_be_nil: false,
+            open: true,
+        },
+    }
+}
+
+fn table_literal_expr(
+    db: &DbIndex,
+    table: &InFiled<TextRange>,
+) -> Option<glua_parser::LuaTableExpr> {
+    let root = db
+        .get_vfs()
+        .syntax_tree_around(&table.file_id, table.value)?
+        .get_red_root();
+    let node = root.covering_element(table.value);
+    node.ancestors()
+        .find_map(glua_parser::LuaTableExpr::cast)
+        .filter(|expr| expr.get_range() == table.value)
+}
+
+fn member_field_eval(db: &DbIndex, typ: &LuaType, field: &str) -> Option<InstallerKeyEval> {
+    let infos = crate::find_members_with_key(db, typ, LuaMemberKey::name(field), true)?;
+    if infos.is_empty() {
+        return None;
+    }
+    let mut eval = InstallerKeyEval::default();
+    for info in infos {
+        eval = eval.merge(installer_key_eval_from_type(&info.typ));
+    }
+    Some(eval)
+}
+
+fn installer_rhs_access(
+    key: &super::function_summary::InstallerKeySource,
+    rhs: &super::function_summary::InstallerRhsSource,
+) -> crate::InstalledRhsAccess {
+    use super::function_summary::{InstallerKeySource, InstallerRhsSource};
+    match (key, rhs) {
+        (
+            InstallerKeySource::Param {
+                param_idx: key_param,
+            },
+            InstallerRhsSource::Param {
+                param_idx: rhs_param,
+            },
+        ) if key_param == rhs_param => crate::InstalledRhsAccess::KeyValue,
+        (
+            InstallerKeySource::ParamField {
+                param_idx: key_param,
+                field: key_field,
+            },
+            InstallerRhsSource::Param {
+                param_idx: rhs_param,
+            },
+        ) if key_param == rhs_param => crate::InstalledRhsAccess::CorrelatedArm {
+            key_field: key_field.clone(),
+            rhs_field: None,
+        },
+        (
+            InstallerKeySource::ParamField {
+                param_idx: key_param,
+                field: key_field,
+            },
+            InstallerRhsSource::ParamField {
+                param_idx: rhs_param,
+                field: rhs_field,
+            },
+        ) if key_param == rhs_param => crate::InstalledRhsAccess::CorrelatedArm {
+            key_field: key_field.clone(),
+            rhs_field: Some(rhs_field.clone()),
+        },
+        (_, InstallerRhsSource::ParamField { field, .. }) => {
+            crate::InstalledRhsAccess::Field(field.clone())
+        }
+        _ => crate::InstalledRhsAccess::Whole,
+    }
+}
+
+fn installer_rhs_locator(
+    file_id: FileId,
+    signature_id: LuaSignatureId,
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature: &crate::LuaSignature,
+    source: super::function_summary::InstallerRhsSource,
+) -> (Option<InFiled<TextRange>>, bool) {
+    match source {
+        super::function_summary::InstallerRhsSource::Param { param_idx }
+        | super::function_summary::InstallerRhsSource::ParamField { param_idx, .. } => {
+            match formal_actual_status(call_expr, call_args, signature, param_idx) {
+                FormalActual::Present(actual) => {
+                    (Some(InFiled::new(file_id, actual.get_range())), false)
+                }
+                FormalActual::DefinitelyNil => (None, false),
+                FormalActual::PossiblyExpanded => (None, true),
+            }
+        }
+        super::function_summary::InstallerRhsSource::Nil => (None, false),
+        super::function_summary::InstallerRhsSource::Definition { range, .. } => {
+            (Some(InFiled::new(signature_id.get_file_id(), range)), false)
+        }
+    }
+}
+
+fn installed_receiver_owners(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature: &crate::LuaSignature,
+    receiver: &super::function_summary::InstallerReceiver,
+) -> Vec<crate::DynamicFieldOwner> {
+    use super::function_summary::InstallerReceiver;
+    match receiver {
+        InstallerReceiver::Captured { table, .. } => vec![crate::canonical_dynamic_field_owner(
+            db,
+            crate::DynamicFieldOwner::Table(table.clone()),
+        )],
+        InstallerReceiver::Path { path } => installed_path_owner(db, path).into_iter().collect(),
+        InstallerReceiver::Param { param_idx } => {
+            formal_actual_expr(call_expr, call_args, signature, *param_idx)
+                .map(|expr| installed_owners_from_expr(db, cache, file_id, &expr))
+                .unwrap_or_default()
+        }
+        InstallerReceiver::ImplicitSelf => {
+            implicit_self_actual_expr(call_expr, call_args, signature)
+                .map(|expr| installed_owners_from_expr(db, cache, file_id, &expr))
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn installed_path_owner(db: &DbIndex, path: &str) -> Option<crate::DynamicFieldOwner> {
+    let owner = LuaMemberOwner::GlobalPath(crate::GlobalId::new(path));
+    let canonical = db.get_member_index().canonical_owner(owner);
+    crate::dynamic_field_owner_of(db, &canonical)
+}
+
+fn installed_owners_from_expr(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    expr: &LuaExpr,
+) -> Vec<crate::DynamicFieldOwner> {
+    let unparenthesized = unparenthesized_expr(expr);
+    match &unparenthesized {
+        LuaExpr::TableExpr(table_expr) => {
+            return vec![crate::canonical_dynamic_field_owner(
+                db,
+                crate::DynamicFieldOwner::Table(InFiled::new(file_id, table_expr.get_range())),
+            )];
+        }
+        LuaExpr::NameExpr(name_expr) => {
+            if let Some(decl_id) = db
+                .get_reference_index()
+                .get_local_reference(&file_id)
+                .and_then(|refs| refs.get_decl_id(&name_expr.get_range()))
+                && let Some(decl) = db.get_decl_index().get_decl(&decl_id)
+            {
+                if let Some(table_syntax) = decl.table_literal_initializer() {
+                    if let Some(root) = db.get_vfs().get_syntax_tree(&file_id) {
+                        if let Some(range) = syntax_range_in_file_root(root, table_syntax) {
+                            return vec![crate::canonical_dynamic_field_owner(
+                                db,
+                                crate::DynamicFieldOwner::Table(InFiled::new(file_id, range)),
+                            )];
+                        }
+                    }
+                }
+                if matches!(decl.extra, LuaDeclExtra::Local { .. }) {
+                    // A local holding a path to a global table can still be
+                    // resolved through its initializer.
+                } else if let Some(owner) =
+                    installed_literal_global_path_owner(db, file_id, &unparenthesized)
+                {
+                    return vec![owner];
+                }
+            } else if let Some(owner) =
+                installed_literal_global_path_owner(db, file_id, &unparenthesized)
+            {
+                return vec![owner];
+            }
+        }
+        LuaExpr::IndexExpr(_) => {
+            if let Some(owner) = installed_literal_global_path_owner(db, file_id, &unparenthesized)
+            {
+                return vec![owner];
+            }
+        }
+        _ => {}
+    }
+    let mut owners = Vec::new();
+    if let Ok(typ) = infer_expr(db, cache, unparenthesized.clone()) {
+        let mut visited = HashSet::default();
+        collect_installed_owners_for_type(db, &typ, &mut owners, &mut visited);
+    }
+    if owners.is_empty() {
+        if let Some(owner) = installed_literal_global_path_owner(db, file_id, &unparenthesized) {
+            owners.push(owner);
+        }
+    }
+    owners
+}
+
+fn syntax_range_in_file_root(
+    root: &crate::LuaSyntaxTree,
+    syntax_id: glua_parser::LuaSyntaxId,
+) -> Option<TextRange> {
+    let red_root = root.get_red_root();
+    let node = syntax_id.to_node_from_root(&red_root)?;
+    let table = glua_parser::LuaTableExpr::cast(node)?;
+    Some(table.get_range())
+}
+
+fn installed_literal_global_path_owner(
+    db: &DbIndex,
+    file_id: FileId,
+    expr: &LuaExpr,
+) -> Option<crate::DynamicFieldOwner> {
+    let path = match expr {
+        LuaExpr::NameExpr(name) => name.get_name_text()?,
+        LuaExpr::IndexExpr(index) => index.get_owner_access_path()?,
+        _ => return None,
+    };
+    if path.contains('[') {
+        return None;
+    }
+    let root_expr = {
+        let mut current = expr.clone();
+        loop {
+            match current {
+                LuaExpr::ParenExpr(paren) => current = paren.get_expr()?,
+                LuaExpr::IndexExpr(index) => current = index.get_prefix_expr()?,
+                LuaExpr::NameExpr(name) => break name,
+                _ => return None,
+            }
+        }
+    };
+    if let Some(decl_id) = db
+        .get_reference_index()
+        .get_local_reference(&file_id)
+        .and_then(|refs| refs.get_decl_id(&root_expr.get_range()))
+    {
+        let decl = db.get_decl_index().get_decl(&decl_id)?;
+        if matches!(
+            decl.extra,
+            LuaDeclExtra::Local { .. }
+                | LuaDeclExtra::Param { .. }
+                | LuaDeclExtra::ImplicitSelf { .. }
+        ) {
+            return None;
+        }
+    }
+    installed_path_owner(db, path.as_str())
+}
+
+fn collect_installed_owners_for_type(
+    db: &DbIndex,
+    typ: &LuaType,
+    owners: &mut Vec<crate::DynamicFieldOwner>,
+    visited: &mut HashSet<LuaType>,
+) {
+    if !visited.insert(typ.clone()) {
+        return;
+    }
+    let push = |owners: &mut Vec<crate::DynamicFieldOwner>, owner: crate::DynamicFieldOwner| {
+        if !owners.contains(&owner) {
+            owners.push(owner);
+        }
+    };
+    match typ {
+        LuaType::Ref(type_id) | LuaType::Def(type_id) => {
+            push(owners, crate::DynamicFieldOwner::Type(type_id.clone()));
+        }
+        LuaType::TableConst(table_range) => {
+            push(
+                owners,
+                crate::canonical_dynamic_field_owner(
+                    db,
+                    crate::DynamicFieldOwner::Table(table_range.clone()),
+                ),
+            );
+        }
+        LuaType::Instance(instance) if instance.get_kind() != crate::LuaInstanceKind::Shared => {
+            push(
+                owners,
+                crate::canonical_dynamic_field_owner(
+                    db,
+                    crate::DynamicFieldOwner::Table(instance.get_range().clone()),
+                ),
+            );
+            if instance.get_kind() == crate::LuaInstanceKind::Made {
+                collect_installed_owners_for_type(db, instance.get_base(), owners, visited);
+            }
+        }
+        LuaType::Instance(instance) => {
+            collect_installed_owners_for_type(db, instance.get_base(), owners, visited);
+        }
+        LuaType::TableOf(inner) => {
+            collect_installed_owners_for_type(db, inner, owners, visited);
+        }
+        LuaType::Union(union_type) => {
+            for member in union_type.types() {
+                collect_installed_owners_for_type(db, member, owners, visited);
+            }
+        }
+        LuaType::MultiLineUnion(union_type) => {
+            for (member, _) in union_type.get_unions() {
+                collect_installed_owners_for_type(db, member, owners, visited);
+            }
+        }
+        LuaType::MergedTable(merged) => {
+            for member in merged.get_types() {
+                collect_installed_owners_for_type(db, member, owners, visited);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn anchored_arg_contribution(
@@ -1533,6 +2715,119 @@ fn has_gmod_param_name_hint(db: &DbIndex, file_id: FileId, param_name: &str) -> 
         .is_some_and(|hint| !hint.trim().is_empty())
 }
 
+fn unparenthesized_expr(expr: &LuaExpr) -> LuaExpr {
+    let mut current = expr.clone();
+    while let LuaExpr::ParenExpr(paren) = &current {
+        let Some(inner) = paren.get_expr() else {
+            break;
+        };
+        current = inner;
+    }
+    current
+}
+
+struct CallPrefixSignatures {
+    signature_ids: Vec<LuaSignatureId>,
+    lookup_kind: SignatureLookupKind,
+    installer_signature_ids: Option<Vec<LuaSignatureId>>,
+}
+
+fn sort_dedup_signature_ids(signature_ids: &mut Vec<LuaSignatureId>) {
+    signature_ids.sort_unstable_by_key(|signature_id| {
+        (signature_id.get_file_id().id, signature_id.get_position())
+    });
+    signature_ids.dedup();
+}
+
+fn installer_member_signature_ids(
+    db: &DbIndex,
+    file_id: FileId,
+    call_position: TextSize,
+    target_declared: Option<LuaSignatureId>,
+    hinted: Option<LuaSignatureId>,
+) -> Option<Vec<LuaSignatureId>> {
+    let signature_id = target_declared.or(hinted)?;
+    let mut signature_ids = super::call_target::ambiguous_declared_member_signature_ids(
+        db,
+        file_id,
+        call_position,
+        signature_id,
+    )
+    .unwrap_or_else(|| vec![signature_id]);
+    sort_dedup_signature_ids(&mut signature_ids);
+    Some(signature_ids)
+}
+
+fn installer_signature_ids_for_parenthesized_call(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    scope: &mut CallScope,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    prefix_expr: &LuaExpr,
+    target: Option<&LuaCallTarget>,
+) -> Option<Vec<LuaSignatureId>> {
+    let call_position = call_expr.get_position();
+    let callee_expr = unparenthesized_expr(prefix_expr);
+    let target_declared = target.and_then(|target| target.declared);
+    match &callee_expr {
+        LuaExpr::NameExpr(name_expr) => {
+            if let Some(signature_id) =
+                signature_id_from_name_expr(db, file_id, name_expr, call_position)
+            {
+                return Some(vec![signature_id]);
+            }
+            let is_local_callee = db
+                .get_reference_index()
+                .get_local_reference(&file_id)
+                .and_then(|refs| refs.get_decl_id(&name_expr.get_range()))
+                .is_some();
+            if !is_local_callee && let Some(signature_id) = target_declared {
+                return Some(vec![signature_id]);
+            }
+            if is_local_callee
+                && is_unwritten_alias(db, file_id, name_expr, call_position)
+                && let Some(signature_id) = target.and_then(|target| target.signature_id())
+            {
+                return Some(vec![signature_id]);
+            }
+            let prefix_type = infer_expr(db, cache, LuaExpr::NameExpr(name_expr.clone()))
+                .ok()
+                .map(|typ| LuaCallTarget::new(None, Some(&typ)).inferred)
+                .unwrap_or_default();
+            if !prefix_type.is_empty() {
+                let mut signature_ids = prefix_type;
+                sort_dedup_signature_ids(&mut signature_ids);
+                return Some(signature_ids);
+            }
+            let mut signature_ids = target
+                .map(|target| target.inferred.clone())
+                .unwrap_or_default();
+            sort_dedup_signature_ids(&mut signature_ids);
+            Some(signature_ids)
+        }
+        LuaExpr::IndexExpr(index_expr) => {
+            let hinted = index_expr
+                .get_access_path()
+                .and_then(|path| source_signature_at(db, file_id, path.as_str(), call_position));
+            if let Some(signature_ids) =
+                installer_member_signature_ids(db, file_id, call_position, target_declared, hinted)
+            {
+                return Some(signature_ids);
+            }
+            let mut signature_ids = target
+                .map(|target| target.inferred.clone())
+                .unwrap_or_default();
+            sort_dedup_signature_ids(&mut signature_ids);
+            Some(signature_ids)
+        }
+        _ => {
+            let _ = (cache, scope);
+            None
+        }
+    }
+}
+
 fn signature_ids_from_call_prefix(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1540,62 +2835,158 @@ fn signature_ids_from_call_prefix(
     file_id: FileId,
     call_expr: &LuaCallExpr,
     prefix_expr: &LuaExpr,
-) -> (Vec<LuaSignatureId>, SignatureLookupKind) {
+) -> CallPrefixSignatures {
     let call_position = call_expr.get_position();
-    let direct = match prefix_expr {
+    let target = super::call_target::call_target_of(db, file_id, call_expr);
+    let target_declared = target.as_ref().and_then(|target| target.declared);
+    match prefix_expr {
         LuaExpr::NameExpr(name_expr) => {
-            signature_id_from_name_expr(db, file_id, name_expr, call_position)
-        }
-        LuaExpr::IndexExpr(index_expr) => index_expr
-            .get_access_path()
-            .and_then(|path| source_signature_at(db, file_id, path.as_str(), call_position)),
-        _ => None,
-    };
-    if let Some(signature_id) = direct {
-        return (vec![signature_id], SignatureLookupKind::Direct);
-    }
+            if let Some(signature_id) =
+                signature_id_from_name_expr(db, file_id, name_expr, call_position)
+            {
+                return CallPrefixSignatures {
+                    signature_ids: vec![signature_id],
+                    lookup_kind: SignatureLookupKind::Direct,
+                    installer_signature_ids: None,
+                };
+            }
+            let is_local_callee = db
+                .get_reference_index()
+                .get_local_reference(&file_id)
+                .and_then(|refs| refs.get_decl_id(&name_expr.get_range()))
+                .is_some();
+            if !is_local_callee && let Some(signature_id) = target_declared {
+                return CallPrefixSignatures {
+                    signature_ids: vec![signature_id],
+                    lookup_kind: SignatureLookupKind::Direct,
+                    installer_signature_ids: None,
+                };
+            }
+            let include = include_returned_members(db, cache, scope, file_id, name_expr, call_position);
+            if include.reachable.is_empty()
+                && is_local_callee
+                && is_unwritten_alias(db, file_id, name_expr, call_position)
+                && let Some(signature_id) = target
+                    .as_ref()
+                    .and_then(|target| target.signature_id())
+                    .filter(|id| !include.unreachable.contains(id))
+            {
+                return CallPrefixSignatures {
+                    signature_ids: vec![signature_id],
+                    lookup_kind: SignatureLookupKind::Direct,
+                    installer_signature_ids: None,
+                };
+            }
 
-    let is_local_callee = matches!(prefix_expr, LuaExpr::NameExpr(name_expr)
-        if db.get_reference_index().get_local_reference(&file_id)
-            .and_then(|refs| refs.get_decl_id(&name_expr.get_range())).is_some());
-    if !is_local_callee
-        && let Some(signature_id) = super::call_target::call_target_of(db, file_id, call_expr)
-            .and_then(|target| target.declared)
-    {
-        return (vec![signature_id], SignatureLookupKind::Direct);
-    }
-    let included = match prefix_expr {
-        LuaExpr::NameExpr(name_expr) => {
-            include_returned_members(db, cache, scope, file_id, name_expr, call_position)
+            let mut signature_ids = target
+                .as_ref()
+                .map(|target| target.inferred.clone())
+                .unwrap_or_default();
+            signature_ids.retain(|id| !include.unreachable.contains(id));
+            let mut lookup_kind = SignatureLookupKind::InferredCallable;
+            let mut installer_signature_ids = None;
+            if !include.reachable.is_empty() {
+                if let Some(concrete) = include.concrete {
+                    let installer = if concrete.is_empty() {
+                        std::mem::take(&mut signature_ids)
+                    } else {
+                        concrete
+                    };
+                    installer_signature_ids = Some(installer);
+                }
+                signature_ids = include.reachable;
+                lookup_kind = SignatureLookupKind::IncludeReturnedMember;
+            }
+            sort_dedup_signature_ids(&mut signature_ids);
+            if let Some(installer) = installer_signature_ids.as_mut() {
+                sort_dedup_signature_ids(installer);
+            }
+            CallPrefixSignatures {
+                signature_ids,
+                lookup_kind,
+                installer_signature_ids,
+            }
         }
-        _ => IncludeReturnedMembers::default(),
-    };
-    if !included.reachable.is_empty() {
-        return (
-            included.reachable,
-            SignatureLookupKind::IncludeReturnedMember,
-        );
+        LuaExpr::IndexExpr(index_expr) => {
+            let hinted = index_expr
+                .get_access_path()
+                .and_then(|path| source_signature_at(db, file_id, path.as_str(), call_position));
+            let installer =
+                installer_member_signature_ids(db, file_id, call_position, target_declared, hinted);
+            let ordinary = if let Some(signature_id) = hinted {
+                vec![signature_id]
+            } else if let Some(signature_id) = target_declared {
+                vec![signature_id]
+            } else {
+                let mut signature_ids = target
+                    .as_ref()
+                    .map(|target| target.inferred.clone())
+                    .unwrap_or_default();
+                sort_dedup_signature_ids(&mut signature_ids);
+                return CallPrefixSignatures {
+                    signature_ids,
+                    lookup_kind: SignatureLookupKind::InferredCallable,
+                    installer_signature_ids: None,
+                };
+            };
+            let installer_signature_ids = installer
+                .filter(|installer| installer.len() != 1 || installer.first() != ordinary.first());
+            CallPrefixSignatures {
+                signature_ids: ordinary,
+                lookup_kind: SignatureLookupKind::Direct,
+                installer_signature_ids,
+            }
+        }
+        LuaExpr::ParenExpr(_) => {
+            let ordinary_signature_ids = if let Some(signature_id) = target_declared {
+                vec![signature_id]
+            } else {
+                target
+                    .as_ref()
+                    .map(|target| target.inferred.clone())
+                    .unwrap_or_default()
+            };
+            let mut ordinary_signature_ids = ordinary_signature_ids;
+            let mut lookup_kind = SignatureLookupKind::Direct;
+            if target_declared.is_none() {
+                sort_dedup_signature_ids(&mut ordinary_signature_ids);
+                lookup_kind = SignatureLookupKind::InferredCallable;
+            }
+            let installer_signature_ids = installer_signature_ids_for_parenthesized_call(
+                db,
+                cache,
+                scope,
+                file_id,
+                call_expr,
+                prefix_expr,
+                target.as_ref(),
+            );
+            CallPrefixSignatures {
+                signature_ids: ordinary_signature_ids,
+                lookup_kind,
+                installer_signature_ids,
+            }
+        }
+        _ => {
+            if let Some(signature_id) = target_declared {
+                return CallPrefixSignatures {
+                    signature_ids: vec![signature_id],
+                    lookup_kind: SignatureLookupKind::Direct,
+                    installer_signature_ids: None,
+                };
+            }
+            let mut signature_ids = target
+                .as_ref()
+                .map(|target| target.inferred.clone())
+                .unwrap_or_default();
+            sort_dedup_signature_ids(&mut signature_ids);
+            CallPrefixSignatures {
+                signature_ids,
+                lookup_kind: SignatureLookupKind::InferredCallable,
+                installer_signature_ids: None,
+            }
+        }
     }
-    if let LuaExpr::NameExpr(name_expr) = prefix_expr
-        && is_local_callee
-        && is_unwritten_alias(db, file_id, name_expr, call_position)
-        && let Some(signature_id) = super::call_target::call_target_of(db, file_id, call_expr)
-            .and_then(|target| target.signature_id())
-            .filter(|signature_id| !included.unreachable.contains(signature_id))
-    {
-        return (vec![signature_id], SignatureLookupKind::Direct);
-    }
-
-    let mut signature_ids = super::call_target::call_target_of(db, file_id, call_expr)
-        .map(|target| target.inferred)
-        .unwrap_or_default();
-    signature_ids.retain(|signature_id| !included.unreachable.contains(signature_id));
-    let lookup_kind = SignatureLookupKind::InferredCallable;
-    signature_ids.sort_unstable_by_key(|signature_id| {
-        (signature_id.get_file_id().id, signature_id.get_position())
-    });
-    signature_ids.dedup();
-    (signature_ids, lookup_kind)
 }
 
 /// Whether the local `name_expr` names is declared before `call_position` as `local f = <name or path>` and never written again.
@@ -1696,9 +3087,18 @@ fn include_returned_members(
                 )
         })
     });
-    if !matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_))) {
+    let Some(index_key) = index_expr.get_index_key() else {
+        return IncludeReturnedMembers::default();
+    };
+    if !matches!(index_key, LuaIndexKey::Expr(_)) {
         return IncludeReturnedMembers::default();
     }
+    let concrete_key = match &index_key {
+        LuaIndexKey::Expr(expr) => {
+            concrete_literal_index_member_key(db, &file_refs, &root, expr, call_position)
+        }
+        _ => None,
+    };
     let Some(source_expr) = index_expr.get_prefix_expr() else {
         return IncludeReturnedMembers::default();
     };
@@ -1746,6 +3146,7 @@ fn include_returned_members(
     {
         return members;
     }
+    members.concrete = concrete_key.as_ref().map(|_| Vec::new());
     for target_file_id in target_file_ids {
         let Some(returned_table) = returned_table_info(db, scope, target_file_id) else {
             continue;
@@ -1756,6 +3157,14 @@ fn include_returned_members(
                     == Some(member.member_id);
             if visible {
                 members.reachable.push(member.signature_id);
+                if let (Some(key), Some(concrete)) = (&concrete_key, members.concrete.as_mut())
+                    && db
+                        .get_member_index()
+                        .get_member(&member.member_id)
+                        .is_some_and(|member| member.get_key() == key)
+                {
+                    concrete.push(member.signature_id);
+                }
             } else {
                 members.unreachable.push(member.signature_id);
             }
@@ -2160,6 +3569,86 @@ fn superseded_include_targets(
             )
         })
         .collect()
+}
+
+fn concrete_literal_index_member_key(
+    db: &DbIndex,
+    file_refs: &crate::FileReference,
+    root: &glua_parser::LuaSyntaxNode,
+    expr: &LuaExpr,
+    call_position: TextSize,
+) -> Option<LuaMemberKey> {
+    let mut visiting = HashSet::default();
+    concrete_literal_index_member_key_inner(db, file_refs, root, expr, call_position, &mut visiting)
+}
+
+fn concrete_literal_index_member_key_inner(
+    db: &DbIndex,
+    file_refs: &crate::FileReference,
+    root: &glua_parser::LuaSyntaxNode,
+    expr: &LuaExpr,
+    call_position: TextSize,
+    visiting: &mut HashSet<LuaDeclId>,
+) -> Option<LuaMemberKey> {
+    match expr {
+        LuaExpr::ParenExpr(paren) => concrete_literal_index_member_key_inner(
+            db,
+            file_refs,
+            root,
+            &paren.get_expr()?,
+            call_position,
+            visiting,
+        ),
+        LuaExpr::LiteralExpr(literal) => match literal.get_literal()? {
+            glua_parser::LuaLiteralToken::String(token) => Some(LuaMemberKey::Name(
+                smol_str::SmolStr::new(token.get_value()).into(),
+            )),
+            glua_parser::LuaLiteralToken::Number(token) => match token.get_number_value() {
+                glua_parser::NumberResult::Int(value) => Some(LuaMemberKey::Integer(value)),
+                _ => None,
+            },
+            _ => None,
+        },
+        LuaExpr::NameExpr(name_expr) => {
+            let decl_id = file_refs.get_decl_id(&name_expr.get_range())?;
+            if !visiting.insert(decl_id) {
+                return None;
+            }
+            let decl = db.get_decl_index().get_decl(&decl_id)?;
+            if !matches!(decl.extra, LuaDeclExtra::Local { .. })
+                || decl.get_position() > call_position
+            {
+                return None;
+            }
+            let value = decl
+                .get_value_syntax_id()
+                .and_then(|syntax_id| syntax_id.to_node_from_root(root))
+                .and_then(LuaExpr::cast)?;
+            if file_refs
+                .get_decl_references(&decl_id)
+                .is_some_and(|references| {
+                    references.cells.iter().any(|cell| {
+                        cell.is_write
+                            && cell.range.start() >= value.get_range().end()
+                            && cell.range.start() < call_position
+                    })
+                })
+            {
+                return None;
+            }
+            let result = concrete_literal_index_member_key_inner(
+                db,
+                file_refs,
+                root,
+                &value,
+                call_position,
+                visiting,
+            );
+            visiting.remove(&decl_id);
+            result
+        }
+        _ => None,
+    }
 }
 
 fn exact_source_member_id(

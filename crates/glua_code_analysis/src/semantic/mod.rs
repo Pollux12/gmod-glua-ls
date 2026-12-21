@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) use infer::CONSTANT_EXPR_CLASSIFICATIONS;
 #[cfg(test)]
 pub(crate) use infer::narrow::get_type_at_flow::BASELINE_FLOW_WALKS;
+#[cfg(test)]
+pub(crate) use member::INSTALLED_DEFINITION_RHS_INFERENCES;
 
 pub(crate) use cache::MemoFootprint;
 pub(crate) use cache::detach_transaction;
