@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use glua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaClosureExpr,
     LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat, LuaTableExpr,
@@ -7,7 +10,7 @@ use glua_parser::{
 use crate::semantic::semantic_decl_value;
 use crate::{
     DbIndex, InFiled, InferFailReason, LuaDeclExtra, LuaDeclId, LuaInferCache, LuaInstanceType,
-    LuaMemberKey, LuaMemberOwner, LuaType, SemanticDeclLevel, infer_expr,
+    LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaType, SemanticDeclLevel, infer_expr,
     semantic::{
         SemanticDeclGuard, get_member_value_expr, infer::InferResult, infer_expr_semantic_decl,
         member::find_members_with_key,
@@ -206,6 +209,252 @@ fn type_contains_instance(typ: &LuaType) -> bool {
     visit(typ, &mut Vec::new())
 }
 
+fn is_getmetatable_call(call_expr: &LuaCallExpr) -> Option<bool> {
+    match call_expr.get_prefix_expr()? {
+        LuaExpr::NameExpr(name) if name.get_name_text().as_deref() == Some("getmetatable") => {
+            Some(false)
+        }
+        LuaExpr::IndexExpr(index_expr) => {
+            let LuaExpr::NameExpr(prefix) = index_expr.get_prefix_expr()? else {
+                return None;
+            };
+            if prefix.get_name_text().as_deref() != Some("debug") {
+                return None;
+            }
+            matches!(
+                index_expr.get_index_key(),
+                Some(LuaIndexKey::Name(name)) if name.get_name_text() == "getmetatable"
+            )
+            .then_some(true)
+        }
+        _ => None,
+    }
+}
+
+pub fn infer_getmetatable_call(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+) -> Option<LuaType> {
+    let raw = is_getmetatable_call(call_expr)?;
+    let [target]: [LuaExpr; 1] = call_expr
+        .get_args_list()?
+        .get_args()
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()?;
+
+    let mt_type = if let Some(metatable) = getmetatable_call_metatable(db, cache, call_expr) {
+        metatable_type(db, metatable)
+    } else {
+        let target_type = infer_expr(db, cache, target).ok()?;
+        metatable_of_type(db, &target_type)?
+    };
+
+    if !raw
+        && let Some(exposed) =
+            find_members_with_key(db, &mt_type, LuaMemberKey::name("__metatable"), false)
+                .and_then(|members| members.into_iter().next())
+                .map(|member| member.typ)
+                .filter(|typ| !typ.is_nil() && !typ.is_unknown())
+    {
+        return Some(exposed);
+    }
+
+    Some(mt_type)
+}
+
+pub(crate) fn getmetatable_call_metatable(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+) -> Option<InFiled<rowan::TextRange>> {
+    is_getmetatable_call(call_expr)?;
+    let [table]: [LuaExpr; 1] = call_expr
+        .get_args_list()?
+        .get_args()
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()?;
+    if let Some(metatable) = proxy_metatable_range(db, cache, &table, &mut Vec::new()) {
+        return Some(metatable);
+    }
+    let range = resolve_table_backing_range(db, cache, &table)
+        .or_else(|| setmetatable_target_range(db, cache, &table))?;
+    db.get_metatable_index().get(&range).cloned()
+}
+
+fn metatable_type(db: &DbIndex, metatable: InFiled<rowan::TextRange>) -> LuaType {
+    db.get_type_index()
+        .table_class(&metatable)
+        .cloned()
+        .unwrap_or(LuaType::TableConst(metatable))
+}
+
+fn metatable_of_type(db: &DbIndex, target_type: &LuaType) -> Option<LuaType> {
+    match target_type {
+        LuaType::TableConst(range) => db
+            .get_metatable_index()
+            .get(range)
+            .cloned()
+            .map(|mt| metatable_type(db, mt)),
+        LuaType::Instance(instance) => {
+            if let Some(mt) = db.get_metatable_index().get(instance.get_range()) {
+                return Some(metatable_type(db, mt.clone()));
+            }
+            let base = instance.get_base();
+            if base.is_unknown() || base.is_any() || base.is_nil() {
+                return None;
+            }
+            if find_members_with_key(db, base, LuaMemberKey::name("__index"), false).is_some() {
+                Some(base.clone())
+            } else {
+                Some(LuaType::Object(Arc::new(LuaObjectType::new_with_fields(
+                    BTreeMap::from([(LuaMemberKey::name("__index"), base.clone())]),
+                    Vec::new(),
+                ))))
+            }
+        }
+        LuaType::Ref(type_id) | LuaType::Def(type_id) => {
+            let has_meta_fields =
+                find_members_with_key(db, target_type, LuaMemberKey::name("__index"), false)
+                    .is_some()
+                    || find_members_with_key(
+                        db,
+                        target_type,
+                        LuaMemberKey::name("__metatable"),
+                        false,
+                    )
+                    .is_some();
+            has_meta_fields.then(|| LuaType::Ref(type_id.clone()))
+        }
+        LuaType::Union(union) => {
+            let resolved: Vec<LuaType> = union
+                .types()
+                .filter(|t| !t.is_nil())
+                .filter_map(|t| metatable_of_type(db, t))
+                .collect();
+            (!resolved.is_empty()).then(|| LuaType::from_vec(resolved))
+        }
+        _ => None,
+    }
+}
+
+pub fn infer_newproxy_call(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+) -> Option<LuaType> {
+    let call = LuaExpr::CallExpr(call_expr.clone());
+    let metatable = proxy_metatable_range(db, cache, &call, &mut Vec::new())?;
+    match index_type_from_writers(db, &metatable_type(db, metatable))? {
+        MetatableIndex::Index(index_type) => {
+            let range = InFiled::new(cache.get_file_id(), call_expr.get_range());
+            Some(LuaType::Instance(
+                LuaInstanceType::with_kind(index_type, range, crate::LuaInstanceKind::Copy).into(),
+            ))
+        }
+        MetatableIndex::NoIndex(_) | MetatableIndex::Unresolved => None,
+    }
+}
+
+fn proxy_metatable_range(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    expr: &LuaExpr,
+    visited: &mut Vec<InFiled<rowan::TextRange>>,
+) -> Option<InFiled<rowan::TextRange>> {
+    let (file_id, value) = match expr {
+        LuaExpr::CallExpr(_) => (cache.get_file_id(), expr.clone()),
+        LuaExpr::ParenExpr(paren_expr) => {
+            return proxy_metatable_range(db, cache, &paren_expr.get_expr()?, visited);
+        }
+        _ => semantic_decl_value(
+            db,
+            infer_expr_semantic_decl(
+                db,
+                cache,
+                expr.clone(),
+                SemanticDeclGuard::default(),
+                SemanticDeclLevel::default(),
+            )?,
+        )?,
+    };
+    let value_range = InFiled::new(file_id, value.get_range());
+    if visited.contains(&value_range) {
+        return None;
+    }
+    visited.push(value_range);
+    if file_id != cache.get_file_id() {
+        let LuaExpr::CallExpr(call) = value else {
+            return None;
+        };
+        let LuaExpr::NameExpr(name) = call.get_prefix_expr()? else {
+            return None;
+        };
+        if name.get_name_text().as_deref() != Some("newproxy") {
+            return None;
+        }
+        let arg = call.get_args_list()?.get_args().next()?;
+        return matches!(arg, LuaExpr::LiteralExpr(lit) if matches!(lit.get_literal(), Some(glua_parser::LuaLiteralToken::Bool(b)) if b.is_true()))
+            .then(|| InFiled::new(file_id, call.get_range()));
+    }
+    proxy_metatable_of_value(db, cache, &value, visited)
+}
+
+fn proxy_metatable_of_value(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    value: &LuaExpr,
+    visited: &mut Vec<InFiled<rowan::TextRange>>,
+) -> Option<InFiled<rowan::TextRange>> {
+    let LuaExpr::CallExpr(call) = value else {
+        return proxy_metatable_range(db, cache, value, visited);
+    };
+    let LuaExpr::NameExpr(name) = call.get_prefix_expr()? else {
+        return None;
+    };
+    if name.get_name_text().as_deref() != Some("newproxy") {
+        return None;
+    }
+    let arg = call.get_args_list()?.get_args().next()?;
+    match infer_expr(db, cache, arg.clone()).ok()? {
+        LuaType::BooleanConst(true) | LuaType::DocBooleanConst(true) => {
+            Some(InFiled::new(cache.get_file_id(), call.get_range()))
+        }
+        LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false) => None,
+        _ => proxy_metatable_range(db, cache, &arg, visited),
+    }
+}
+
+fn setmetatable_target_range(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    expr: &LuaExpr,
+) -> Option<InFiled<rowan::TextRange>> {
+    let (file_id, value) = match expr {
+        LuaExpr::CallExpr(_) => (cache.get_file_id(), expr.clone()),
+        _ => semantic_decl_value(
+            db,
+            infer_expr_semantic_decl(
+                db,
+                cache,
+                expr.clone(),
+                SemanticDeclGuard::default(),
+                SemanticDeclLevel::default(),
+            )?,
+        )?,
+    };
+    let LuaExpr::CallExpr(call) = value else {
+        return None;
+    };
+    if !call.is_setmetatable() {
+        return None;
+    }
+    let target = call.get_args_list()?.get_args().next()?;
+    table_backing_range_from_expr(file_id, &target)
+}
+
 fn result_used_as_class(db: &DbIndex, cache: &LuaInferCache, call_expr: &LuaCallExpr) -> bool {
     let Some(holder) = call_expr.get_parent::<LuaStat>() else {
         return false;
@@ -302,7 +551,7 @@ fn is_class_use(name: &LuaNameExpr) -> bool {
     }
     if let Some(arg_list) = LuaCallArgList::cast(parent)
         && let Some(call) = arg_list.get_parent::<LuaCallExpr>()
-        && call.is_setmetatable()
+        && crate::compilation::analyzer::is_any_setmetatable_call(&call)
     {
         return arg_list
             .get_args()
@@ -506,25 +755,8 @@ fn infer_metatable_index_type(
     }
 
     // Every `__index` writer, so writers that disagree are seen to disagree.
-    if let Some(meta_members) =
-        find_members_with_key(db, &meta_type, LuaMemberKey::metatable_index(), true)
-    {
-        let mut index_types = Vec::with_capacity(meta_members.len());
-        for meta_member in meta_members {
-            match classify_metatable_index_candidate(&meta_member.typ) {
-                MetatableIndexCandidate::Supported(index_type) => index_types.push(index_type),
-                MetatableIndexCandidate::Unsupported => {
-                    return Ok(MetatableIndex::NoIndex(LuaType::Unknown));
-                }
-            }
-        }
-
-        if let Some(index_type) = index_types.first() {
-            if index_types.iter().all(|candidate| candidate == index_type) {
-                return Ok(MetatableIndex::Index(index_type.clone()));
-            }
-            return Ok(MetatableIndex::NoIndex(LuaType::Unknown));
-        }
+    if let Some(index) = index_type_from_writers(db, &meta_type) {
+        return Ok(index);
     }
 
     // No `__index` was found. Whether that is an answer depends on whether
@@ -536,6 +768,27 @@ fn infer_metatable_index_type(
         return Ok(MetatableIndex::Unresolved);
     }
     Ok(MetatableIndex::NoIndex(meta_type))
+}
+
+fn index_type_from_writers(db: &DbIndex, meta_type: &LuaType) -> Option<MetatableIndex> {
+    let meta_members = find_members_with_key(db, meta_type, LuaMemberKey::metatable_index(), true)?;
+    let mut index_types = Vec::with_capacity(meta_members.len());
+    for meta_member in meta_members {
+        match classify_metatable_index_candidate(&meta_member.typ) {
+            MetatableIndexCandidate::Supported(index_type) => index_types.push(index_type),
+            MetatableIndexCandidate::Unsupported => {
+                return Some(MetatableIndex::NoIndex(LuaType::Unknown));
+            }
+        }
+    }
+    let index_type = index_types.first()?;
+    Some(
+        if index_types.iter().all(|candidate| candidate == index_type) {
+            MetatableIndex::Index(index_type.clone())
+        } else {
+            MetatableIndex::NoIndex(LuaType::Unknown)
+        },
+    )
 }
 
 /// Whether the resolution machinery has already given up on this

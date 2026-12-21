@@ -3476,6 +3476,532 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_debug_setmetatable_and_getmetatable_respect_vs_bypass_metatable_field() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local base = { value = 42 }
+            local mt = { __index = base, __metatable = "locked" }
+            local obj = {}
+            debug.setmetatable(obj, mt)
+
+            inherited = obj.value
+            public_mt = getmetatable(obj)
+            raw_mt = debug.getmetatable(obj)
+            raw_index = raw_mt.__index
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "inherited"), "42");
+        assert_eq!(humanized_expr(&mut ws, "public_mt"), "\"locked\"");
+        assert_eq!(humanized_expr(&mut ws, "raw_index.value"), "42");
+    }
+
+    #[test]
+    fn test_debug_setmetatable_nil_removes_binding() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local base = { value = 42 }
+            local obj = {}
+            debug.setmetatable(obj, { __index = base })
+            before = obj.value
+            debug.setmetatable(obj, nil)
+            after = obj.value
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "before"), "42");
+        assert_ne!(
+            humanized_expr(&mut ws, "after"),
+            "42",
+            "a nil metatable must remove the binding"
+        );
+    }
+
+    #[test]
+    fn test_getmetatable_on_instance_exposes_index() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Proto = { tag = "proto" }
+            local obj = setmetatable({ own = 1 }, { __index = Proto })
+            local mt = getmetatable(obj)
+            idx_tag = mt.__index.tag
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "idx_tag"), "\"proto\"");
+    }
+
+    #[test]
+    fn test_raw_metamethod_call_and_operators_and_plain_table_guard() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local Color = {}
+            ---@param r integer
+            function Color:__call(r)
+                return { r = r }
+            end
+            setmetatable(Color, Color)
+            made = Color(255)
+
+            local Vec = {}
+            Vec.__index = Vec
+            function Vec.__add(a, b)
+                return "sum"
+            end
+            function Vec.__unm(a)
+                return "neg"
+            end
+            function Vec.__len(a)
+                return "len"
+            end
+            local v1 = setmetatable({ x = 1 }, Vec)
+            local v2 = setmetatable({ x = 2 }, Vec)
+            added = v1 + v2
+            negated = -v1
+            length = #v1
+
+            local plain = { __add = function() return "nope" end }
+            plain_sum = plain + 1
+
+            local not_callable = { __call = function() return "nope" end }
+            made_plain = not_callable()
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "made.r"), "integer");
+        assert_eq!(humanized_expr(&mut ws, "added"), "\"sum\"");
+        assert_eq!(humanized_expr(&mut ws, "negated"), "\"neg\"");
+        assert_eq!(humanized_expr(&mut ws, "length"), "\"len\"");
+        assert_ne!(
+            humanized_expr(&mut ws, "plain_sum"),
+            "\"nope\"",
+            "plain unattached table must not invoke its own __add"
+        );
+        assert_ne!(
+            humanized_expr(&mut ws, "made_plain"),
+            "\"nope\"",
+            "a plain field named __call must not make its table callable"
+        );
+    }
+
+    #[test]
+    fn test_register_metatable_synthesizes_class() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "addons/test/lua/autorun/sh_meta.lua",
+            r#"
+            local META = {}
+            META.__index = META
+            function META:GetValue()
+                return 99
+            end
+            RegisterMetaTable("MyCustomMeta", META)
+
+            local found = FindMetaTable("MyCustomMeta")
+            val = found:GetValue()
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "val"), "99");
+    }
+
+    #[test]
+    fn test_register_metatable_identity_across_realms_and_files() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "addons/test/lua/autorun/sh_meta.lua",
+            r#"
+            local META = {}
+            META.__index = META
+            function META:GetValue()
+                return 99
+            end
+            RegisterMetaTable("MyCustomMeta", META)
+            "#,
+        );
+        ws.def_file(
+            "addons/test/lua/autorun/client/cl_use.lua",
+            r#"
+            local found = FindMetaTable("MyCustomMeta")
+            local again = FindMetaTable("MyCustomMeta")
+            val = found:GetValue()
+            same = again:GetValue()
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "val"), "99");
+        assert_eq!(humanized_expr(&mut ws, "same"), "99");
+    }
+
+    #[test]
+    fn test_register_metatable_removal_stops_resolution() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        let uri = ws
+            .virtual_url_generator
+            .new_uri("addons/test/lua/autorun/sh_meta.lua");
+        let file_id = ws.def_file(
+            "addons/test/lua/autorun/sh_meta.lua",
+            r#"
+            local META = {}
+            META.__index = META
+            function META:GetValue()
+                return 99
+            end
+            RegisterMetaTable("MyCustomMeta", META)
+
+            local found = FindMetaTable("MyCustomMeta")
+            val = found:GetValue()
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "val"), "99");
+
+        ws.analysis.update_file_by_uri(
+            &uri,
+            Some(
+                r#"
+            local META = {}
+            META.__index = META
+            function META:GetValue()
+                return 99
+            end
+
+            local found = FindMetaTable("MyCustomMeta")
+            val = found:GetValue()
+            "#
+                .to_string(),
+            ),
+        );
+        assert_ne!(
+            humanized_expr(&mut ws, "val"),
+            "99",
+            "removing the registration must stop the lookup"
+        );
+        let _ = file_id;
+    }
+
+    #[test]
+    fn test_newproxy_metatable_and_sharing() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local Proto = { label = "ok" }
+            local p1 = newproxy(true)
+            getmetatable(p1).__index = Proto
+            local p2 = newproxy(p1)
+            local p3 = newproxy(true)
+
+            a = p1.label
+            b = p2.label
+            other = p3.label
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "a"), "\"ok\"");
+        assert_eq!(humanized_expr(&mut ws, "b"), "\"ok\"");
+        assert_ne!(
+            humanized_expr(&mut ws, "other"),
+            "\"ok\"",
+            "an unrelated proxy must not share the metatable"
+        );
+    }
+
+    #[test]
+    fn test_newproxy_write_stays_off_the_shared_index_table() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file_id = ws.def_file(
+            "addons/test/lua/sh_proxy_write.lua",
+            r#"
+            local Proto = { a = 1 }
+            local p = newproxy(true)
+            getmetatable(p).__index = Proto
+            p.b = "only-on-p"
+
+            local q = setmetatable({}, { __index = Proto })
+            local leaked = q.b
+
+            local p2 = newproxy(p)
+            local shared = p2.a
+            "#,
+        );
+        assert_eq!(ws.humanize_type(ws.local_ty(file_id, "shared")), "1");
+        let undefined_field = Some(NumberOrString::String(
+            DiagnosticCode::UndefinedField.get_name().to_string(),
+        ));
+        let messages = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == undefined_field)
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            vec!["Undefined field `b`. ".to_string()],
+            "a write through the proxy must stay on the proxy: q.b is still undefined and the shared table is untouched: {messages:?}"
+        );
+        let _ = file_id;
+    }
+
+    #[test]
+    fn test_nullable_field_and_exact_bracket_key_read_through_metatable() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local Proto = { name = "default" }
+            ---@param maybe string?
+            local function make(maybe)
+                local obj = setmetatable({ name = maybe }, { __index = Proto })
+                return obj.name, obj["name"]
+            end
+            dot_read, bracket_read = make(nil)
+            "#,
+        );
+        assert_eq!(ws.expr_ty("dot_read"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("bracket_read"), ws.ty("string"));
+    }
+
+    #[test]
+    fn test_table_self_index_humanizes_as_self() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local M = {}
+            M.__index = M
+            res = M
+            "#,
+        );
+        let ty = ws.expr_ty("res");
+        let rendered = crate::humanize_type(
+            ws.analysis.compilation.get_db(),
+            &ty,
+            crate::RenderLevel::Detailed,
+        );
+        assert!(
+            rendered.contains("__index: self"),
+            "expected __index: self in {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_debug_setmetatable_incremental_edit_and_delete() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let uri = ws
+            .virtual_url_generator
+            .new_uri("addons/test/lua/sh_inc.lua");
+        let file_id = ws.def_file(
+            "addons/test/lua/sh_inc.lua",
+            r#"
+            local Base = { x = 1 }
+            local T = {}
+            debug.setmetatable(T, { __index = Base })
+            out = T.x
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out"), "1");
+
+        ws.analysis.update_file_by_uri(
+            &uri,
+            Some(
+                r#"
+            local Base = { x = "updated" }
+            local T = {}
+            debug.setmetatable(T, { __index = Base })
+            out = T.x
+            "#
+                .to_string(),
+            ),
+        );
+        assert_eq!(humanized_expr(&mut ws, "out"), "\"updated\"");
+
+        ws.analysis.remove_file_by_uri(&uri);
+        assert!(
+            ws.analysis
+                .compilation
+                .get_db()
+                .get_vfs()
+                .get_document(&file_id)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_raw_call_checks_declared_metamethod_params() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file_id = ws.def_file(
+            "addons/test/lua/sh_callable.lua",
+            r#"
+            ---@class PhotonLikeColor
+            local PhotonLikeColor = {}
+            ---@param data number
+            function PhotonLikeColor:__call(data)
+                data = data or 0
+                return data
+            end
+            setmetatable(PhotonLikeColor, PhotonLikeColor)
+            local made = PhotonLikeColor()
+            local ok = PhotonLikeColor(1)
+            "#,
+        );
+        let missing_parameter = Some(NumberOrString::String(
+            DiagnosticCode::MissingParameter.get_name().to_string(),
+        ));
+        let messages = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == missing_parameter)
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("data")),
+            "the 0-arg call must check the declared __call params: {messages:?}"
+        );
+        assert_eq!(ws.local_ty(file_id, "ok"), LuaType::Number);
+    }
+
+    #[test]
+    fn test_attached_metamethod_receiver_types_as_the_attached_target() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file_id = ws.def_file(
+            "addons/test/lua/sh_receiver.lua",
+            r#"
+            local META = {}
+            function META:GetClass()
+                return "c"
+            end
+
+            local class = setmetatable({}, {
+                __index = META,
+                __call = function(self)
+                    local recv = self
+                    return recv:GetClass()
+                end,
+            })
+
+            local made = class()
+            "#,
+        );
+        let recv_ty = ws.local_ty(file_id, "recv");
+        assert!(
+            matches!(recv_ty, LuaType::TableConst(_)),
+            "the receiver of an attached metamethod types as the attached target table: {recv_ty:?}"
+        );
+        let undefined_method = Some(NumberOrString::String(
+            DiagnosticCode::UndefinedMethod.get_name().to_string(),
+        ));
+        let messages = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == undefined_method)
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert!(
+            messages.is_empty(),
+            "members of the attached target resolve on the receiver: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn test_unattached_metamethod_literal_is_not_its_own_receiver() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file_id = ws.def_file(
+            "addons/test/lua/sh_pac3_shape.lua",
+            r#"
+            local META = {}
+            function META:GetClass()
+                return "c"
+            end
+
+            local META_TABLE = {
+                __index = function(self, key)
+                    return META[key]
+                end,
+                __call = function(self)
+                    local recv = self
+                    return recv:GetClass()
+                end,
+            }
+
+            local obj = setmetatable({}, {
+                __index = META_TABLE.__index,
+                __call = META_TABLE.__call,
+            })
+
+            local made = obj()
+            "#,
+        );
+        let recv_ty = ws.local_ty(file_id, "recv");
+        assert!(
+            !matches!(recv_ty, LuaType::TableConst(_) | LuaType::Instance(_)),
+            "an unattached metamethod literal must not type as its own receiver: {recv_ty:?}"
+        );
+        let undefined_method = Some(NumberOrString::String(
+            DiagnosticCode::UndefinedMethod.get_name().to_string(),
+        ));
+        let messages = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == undefined_method)
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert!(
+            messages.is_empty(),
+            "GetClass is reachable only through the function __index; the receiver must stay untyped rather than flagged: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn test_registered_metatable_receiver_types_as_the_registered_class() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        let file_id = ws.def_file(
+            "addons/test/lua/autorun/sh_reg_receiver.lua",
+            r#"
+            RegisterMetaTable("ReceiverReg", {
+                Declared = function(self)
+                    return 7
+                end,
+                __call = function(self)
+                    local recv = self
+                    return recv:Declared()
+                end,
+            })
+
+            local found = FindMetaTable("ReceiverReg")
+            local val = found()
+            "#,
+        );
+        let recv_ty = ws.local_ty(file_id, "recv");
+        assert!(
+            matches!(recv_ty, LuaType::Ref(_) | LuaType::Def(_)),
+            "the receiver inside a registered metatable literal types as the registered class: {recv_ty:?}"
+        );
+        let undefined_method = Some(NumberOrString::String(
+            DiagnosticCode::UndefinedMethod.get_name().to_string(),
+        ));
+        let messages = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == undefined_method)
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert!(
+            messages.is_empty(),
+            "declared members resolve on the registered receiver: {messages:?}"
+        );
+    }
+
     fn humanized_expr(ws: &mut VirtualWorkspace, expr: &str) -> String {
         let ty = ws.expr_ty(expr);
         ws.humanize_type(ty)

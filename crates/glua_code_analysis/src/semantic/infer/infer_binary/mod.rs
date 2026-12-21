@@ -12,7 +12,9 @@ use crate::{
     get_real_type,
 };
 
-use super::{InferFailReason, InferResult, get_custom_type_operator, infer_expr};
+use super::{
+    InferFailReason, InferResult, get_custom_type_operator, infer_expr, infer_metamethod_result,
+};
 
 pub fn infer_binary_expr(
     db: &DbIndex,
@@ -322,6 +324,12 @@ fn infer_binary_custom_operator(
                 return operator.get_result(db);
             }
         }
+    }
+
+    if let Some(result) =
+        infer_metamethod_result(db, left, op).or_else(|| infer_metamethod_result(db, right, op))
+    {
+        return result;
     }
 
     match op {

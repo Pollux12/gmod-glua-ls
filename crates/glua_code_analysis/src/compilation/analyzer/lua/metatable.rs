@@ -13,8 +13,24 @@ use crate::{
 
 use super::LuaAnalyzer;
 
+pub(crate) fn is_debug_setmetatable_call(call_expr: &LuaCallExpr) -> bool {
+    let Some(LuaExpr::IndexExpr(index_expr)) = call_expr.get_prefix_expr() else {
+        return false;
+    };
+    let Some(LuaExpr::NameExpr(prefix)) = index_expr.get_prefix_expr() else {
+        return false;
+    };
+    if prefix.get_name_text().as_deref() != Some("debug") {
+        return false;
+    }
+    matches!(
+        index_expr.get_index_key(),
+        Some(LuaIndexKey::Name(name)) if name.get_name_text() == "setmetatable"
+    )
+}
+
 pub(crate) fn is_any_setmetatable_call(call_expr: &LuaCallExpr) -> bool {
-    call_expr.is_setmetatable()
+    call_expr.is_setmetatable() || is_debug_setmetatable_call(call_expr)
 }
 
 pub fn analyze_setmetatable(analyzer: &mut LuaAnalyzer, call_expr: LuaCallExpr) -> Option<()> {
@@ -359,6 +375,9 @@ fn receiver_owner_table_range(
     }
 
     let table = field.syntax().parent().and_then(LuaTableExpr::cast)?;
+    if let Some(target) = crate::semantic::setmetatable_target_of_literal(&table) {
+        return table_backing_range_from_expr(analyzer, &target);
+    }
     Some(InFiled::new(analyzer.file_id, table.get_range()))
 }
 

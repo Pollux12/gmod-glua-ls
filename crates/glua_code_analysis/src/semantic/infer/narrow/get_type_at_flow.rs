@@ -763,7 +763,7 @@ fn get_type_at_flow_walk(
                 // (`return setmetatable(t, mt), t.field`) binds through the
                 // call's own return type, and narrowing the local there picks
                 // one backing literal for reads that still see every write.
-                if call_expr.is_setmetatable()
+                if crate::compilation::analyzer::is_any_setmetatable_call(&call_expr)
                     && call_expr
                         .syntax()
                         .parent()

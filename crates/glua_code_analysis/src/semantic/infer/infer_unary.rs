@@ -5,7 +5,9 @@ use crate::{
     db_index::{DbIndex, LuaOperatorMetaMethod, LuaType},
 };
 
-use super::{InferFailReason, InferResult, get_custom_type_operator, infer_expr};
+use super::{
+    InferFailReason, InferResult, get_custom_type_operator, infer_expr, infer_metamethod_result,
+};
 
 pub fn infer_unary_expr(
     db: &DbIndex,
@@ -20,7 +22,10 @@ pub fn infer_unary_expr(
     let inner_type = infer_expr(db, cache, inner_expr)?;
     match op {
         UnaryOperator::OpNot => infer_unary_expr_not(inner_type),
-        UnaryOperator::OpLen => Ok(LuaType::Integer),
+        UnaryOperator::OpLen => {
+            infer_metamethod_result(db, &inner_type, LuaOperatorMetaMethod::Len)
+                .unwrap_or(Ok(LuaType::Integer))
+        }
         UnaryOperator::OpUnm => infer_unary_expr_unm(db, inner_type),
         // GMod: unreachable — Lua 5.3+ operator disabled in parser
         UnaryOperator::OpBNot => infer_unary_expr_bnot(db, inner_type),
@@ -40,6 +45,10 @@ fn infer_unary_custom_operator(
                 return Ok(res);
             }
         }
+    }
+
+    if let Some(result) = infer_metamethod_result(db, inner, op) {
+        return result;
     }
 
     match op {

@@ -24,7 +24,7 @@ pub(in crate::compilation::analyzer) use member_write_policy::{
     resolve_index_expr_member_owner_for_file,
 };
 use metatable::analyze_setmetatable;
-pub(in crate::compilation::analyzer) use metatable::is_any_setmetatable_call;
+pub(crate) use metatable::is_any_setmetatable_call;
 use module::analyze_chunk_return;
 pub use module::compute_module_semantic_id;
 pub use stats::is_member_assignment_in_conditional_branch;
@@ -175,7 +175,7 @@ fn analyze_node(analyzer: &mut LuaAnalyzer, node: LuaAst) {
             analyze_closure(analyzer, closure);
         }
         LuaAst::LuaCallExpr(call_expr) => {
-            if call_expr.is_setmetatable() {
+            if is_any_setmetatable_call(&call_expr) {
                 analyze_setmetatable(analyzer, call_expr);
             } else {
                 analyze_call(analyzer, call_expr);
