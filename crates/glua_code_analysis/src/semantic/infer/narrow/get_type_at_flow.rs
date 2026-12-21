@@ -30,7 +30,10 @@ use crate::{
         infer_param_with_cache,
         narrow::{
             ResultTypeOrContinue,
-            condition_flow::{InferConditionFlow, get_type_at_condition_flow},
+            condition_flow::{
+                InferConditionFlow, asserted_call_type, get_type_after_asserting_call,
+                get_type_at_condition_flow,
+            },
             get_single_antecedent,
             get_type_at_cast_flow::get_type_at_cast_flow,
             get_var_ref_type, narrow_direct_name_false_or_nil, narrow_down_type,
@@ -39,6 +42,7 @@ use crate::{
                 get_var_expr_var_ref_id, is_immutable_direct_lexical_decl,
                 is_untyped_param_rooted_index,
             },
+            var_ref_passed_to_call,
         },
     },
 };
@@ -89,6 +93,86 @@ pub fn get_type_at_flow(
     flow_id: FlowId,
 ) -> InferResult {
     get_type_at_flow_with_origin(db, tree, cache, root, var_ref_id, flow_id, FlowOrigin::Real)
+}
+
+const FLOW_VALUE_SLOTS: usize = 64;
+
+thread_local! {
+    // This is only a flyweight for immutable payloads. The actual flow memo
+    // keeps its own key, analysis origin and dependency witness.
+    static FLOW_VALUE_PAYLOADS: std::cell::RefCell<[Option<Arc<LuaType>>; FLOW_VALUE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; FLOW_VALUE_SLOTS]) };
+    static FLOW_NO_RESULT: Arc<InferFailReason> = Arc::new(InferFailReason::None);
+    static FLOW_ABSENT_FIELD: Arc<InferFailReason> = Arc::new(InferFailReason::FieldNotFound);
+}
+
+fn flow_value_payload(ty: &LuaType) -> Arc<LuaType> {
+    // Cheap exact identity and bounded retention. In particular do not hash
+    // or retain large structural values, and do not coalesce float literals.
+    if !matches!(
+        ty,
+        LuaType::Unknown
+            | LuaType::Any
+            | LuaType::Nil
+            | LuaType::Table
+            | LuaType::Userdata
+            | LuaType::Function
+            | LuaType::Thread
+            | LuaType::Boolean
+            | LuaType::String
+            | LuaType::Integer
+            | LuaType::Number
+            | LuaType::Io
+            | LuaType::SelfInfer
+            | LuaType::Global
+            | LuaType::Never
+            | LuaType::BooleanConst(_)
+            | LuaType::IntegerConst(_)
+            | LuaType::Ref(_)
+            | LuaType::Def(_)
+    ) {
+        return Arc::new(ty.clone());
+    }
+    use std::hash::BuildHasher;
+    let slot = rustc_hash::FxBuildHasher.hash_one(ty) as usize % FLOW_VALUE_SLOTS;
+    FLOW_VALUE_PAYLOADS.with_borrow_mut(|values| {
+        let cell = &mut values[slot];
+        if let Some(cached) = cell
+            && cached.as_ref() == ty
+        {
+            return Arc::clone(cached);
+        }
+        let payload = Arc::new(ty.clone());
+        *cell = Some(Arc::clone(&payload));
+        payload
+    })
+}
+
+fn flow_error_payload(reason: &InferFailReason) -> Arc<InferFailReason> {
+    match reason {
+        InferFailReason::None => FLOW_NO_RESULT.with(Arc::clone),
+        InferFailReason::FieldNotFound => FLOW_ABSENT_FIELD.with(Arc::clone),
+        other => Arc::new(other.clone()),
+    }
+}
+
+#[test]
+fn flow_payloads_share_exact_values_only() {
+    for ty in [LuaType::Nil, LuaType::Unknown, LuaType::IntegerConst(0)] {
+        let first = flow_value_payload(&ty);
+        let again = flow_value_payload(&ty);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(&*first, &ty);
+    }
+    for ty in [LuaType::FloatConst(-0.0), LuaType::FloatConst(0.0)] {
+        let first = flow_value_payload(&ty);
+        let again = flow_value_payload(&ty);
+        assert!(!Arc::ptr_eq(&first, &again));
+        let (LuaType::FloatConst(left), LuaType::FloatConst(right)) = (&*first, ty) else {
+            unreachable!("float payload changed variant");
+        };
+        assert_eq!(left.to_bits(), right.to_bits());
+    }
 }
 
 pub fn get_type_at_flow_with_origin(
@@ -184,7 +268,7 @@ pub fn get_type_at_flow_with_origin(
         Ok(ty) => {
             // One deep clone into a shared entry; the fan-out below only
             // bumps the refcount instead of cloning the type per node.
-            let entry = CacheEntry::Cache(Arc::new(ty.clone()));
+            let entry = CacheEntry::Cache(flow_value_payload(ty));
             cache.set_flow_cache_batch_with_origin_by_key(
                 &cache_key,
                 &visited_flow_ids,
@@ -199,7 +283,7 @@ pub fn get_type_at_flow_with_origin(
             // Don't cache — this is a transient cycle-detection signal.
         }
         Err(reason) => {
-            let entry = CacheEntry::error(reason.clone());
+            let entry = CacheEntry::Error(flow_error_payload(reason));
             cache.set_flow_cache_batch_with_origin_by_key(
                 &cache_key,
                 &visited_flow_ids,
@@ -459,6 +543,7 @@ fn get_type_at_flow_walk(
     let mut skip_lookup = initial_missed;
     let numeric_index_query = OnceCell::new();
     let has_special_call_effect = OnceCell::new();
+    let passed_to_call = OnceCell::new();
     loop {
         // Check cache for intermediate flow nodes (both success and error).
         // This is critical for performance in large files where many walks
@@ -544,13 +629,7 @@ fn get_type_at_flow_walk(
                     if can_skip
                         && all_branch_antecedents_alive(tree, flow_node)
                         && !branch_has_relevant_special_call_effects(
-                            db,
-                            tree,
-                            cache,
-                            root,
-                            flow_node,
-                            info.common_predecessor,
-                            var_ref_id,
+                            db, tree, cache, root, flow_node, info, var_ref_id,
                         )
                     {
                         antecedent_flow_id = info.common_predecessor;
@@ -788,6 +867,24 @@ fn get_type_at_flow_walk(
                             get_var_ref_type(db, cache, var_ref_id)?
                         }
                     });
+                }
+
+                // Only an argument can be asserted, and the binder records
+                // what call statements pass: a call passing nothing naming the
+                // variable is passed by without resolving what it calls.
+                if *passed_to_call.get_or_init(|| {
+                    var_ref_passed_to_call(db, tree.get_narrowing_capability(), var_ref_id)
+                }) && let Some(asserted_type) = get_type_after_asserting_call(
+                    db,
+                    tree,
+                    cache,
+                    root,
+                    var_ref_id,
+                    flow_node,
+                    &call_expr,
+                    policy.clone(),
+                )? {
+                    return Ok(asserted_type);
                 }
 
                 let file_id = cache.get_file_id();
@@ -1462,8 +1559,8 @@ fn merge_antecedent_types(
             .get_realm_at_offset(&cache.get_file_id(), var_ref_id.get_position())
     });
 
-    let mut accepted_any = false;
-    let mut branch_types = Vec::with_capacity(antecedents.len());
+    let filter_realm = !matches!(target_realm, GmodRealm::Unknown | GmodRealm::Shared);
+    let mut branch_types = FlowBranchTypes::default();
     for &flow_id in antecedents {
         let Some(ref antecedent_node) = tree.get_flow_node(flow_id) else {
             continue;
@@ -1476,23 +1573,25 @@ fn merge_antecedent_types(
             continue;
         }
 
-        let antecedent_realm =
-            get_or_compute_flow_node_realm(db, cache, root, flow_id, antecedent_node);
-        if !realms_can_reach(target_realm, antecedent_realm) {
-            continue;
+        // A shared or unknown target accepts every realm. Do not create
+        // per-antecedent realm queries whose results cannot alter that join.
+        if filter_realm {
+            let antecedent_realm =
+                get_or_compute_flow_node_realm(db, cache, root, flow_id, antecedent_node);
+            if !realms_can_reach(target_realm, antecedent_realm) {
+                continue;
+            }
         }
 
-        accepted_any = true;
         let branch_type = with_flow_query_realm(cache, target_realm, |cache| {
             get_merged_flow_type_or_nil(db, tree, cache, root, var_ref_id, flow_id, policy)
         })?;
         branch_types.push(branch_type);
     }
 
-    if !accepted_any {
-        // Nothing was pushed above: `branch_types` is still an empty buffer
-        // with capacity, reused for the realm-unfiltered fallback instead of
-        // allocating a second vector.
+    if filter_realm && matches!(branch_types, FlowBranchTypes::Empty) {
+        // A realm-specific lookup with no compatible live arm keeps the
+        // established realm-unfiltered fallback.
         for &flow_id in antecedents {
             let Some(ref antecedent_node) = tree.get_flow_node(flow_id) else {
                 continue;
@@ -1515,7 +1614,7 @@ fn merge_antecedent_types(
     // Arms that only narrow the value they split from are pieces of it: the
     // falsy piece of an unknown value merged with the rest of it is that
     // unknown value again, not `unknown|nil|false`.
-    if branch_types.iter().any(LuaType::is_unknown)
+    if branch_types.has_unknown()
         && let Some(entry) = split_entry(db, tree, cache, root, flow_id, flow_node, var_ref_id)
         && with_flow_query_realm(cache, target_realm, |cache| {
             get_merged_flow_type_or_nil(db, tree, cache, root, var_ref_id, entry, policy)
@@ -1525,7 +1624,7 @@ fn merge_antecedent_types(
         return Ok(LuaType::Unknown);
     }
 
-    Ok(merge_flow_branch_types(db, var_ref_id, branch_types))
+    Ok(branch_types.merge(db, var_ref_id))
 }
 
 /// The node whose value every arm merged at `flow_node` narrows without
@@ -1546,13 +1645,7 @@ fn split_entry(
     let info = tree.get_branch_label_info(flow_id)?;
     (!branch_can_write_var_ref(db, info, var_ref_id)
         && !branch_has_relevant_special_call_effects(
-            db,
-            tree,
-            cache,
-            root,
-            flow_node,
-            info.common_predecessor,
-            var_ref_id,
+            db, tree, cache, root, flow_node, info, var_ref_id,
         ))
     .then_some(info.common_predecessor)
 }
@@ -1712,6 +1805,69 @@ fn type_returns_never(db: &DbIndex, typ: &LuaType) -> bool {
         LuaType::Signature(signature_id) => signature_returns_never(db, *signature_id),
         LuaType::DocFunction(func) => func.get_ret().is_never(),
         _ => false,
+    }
+}
+
+/// Keep the common one- and two-arm flow joins out of the allocator.
+#[derive(Default)]
+enum FlowBranchTypes {
+    #[default]
+    Empty,
+    One(LuaType),
+    Two(LuaType, LuaType),
+    Many(Vec<LuaType>),
+}
+
+impl FlowBranchTypes {
+    fn push(&mut self, next: LuaType) {
+        if let Self::Many(values) = self {
+            values.push(next);
+            return;
+        }
+        *self = match std::mem::take(self) {
+            Self::Empty => Self::One(next),
+            Self::One(first) => Self::Two(first, next),
+            Self::Two(first, second) => Self::Many(vec![first, second, next]),
+            Self::Many(_) => unreachable!("non-inline flow arms handled above"),
+        };
+    }
+
+    fn has_unknown(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(typ) => typ.is_unknown(),
+            Self::Two(left, right) => left.is_unknown() || right.is_unknown(),
+            Self::Many(values) => values.iter().any(LuaType::is_unknown),
+        }
+    }
+
+    fn merge(self, db: &DbIndex, var_ref_id: &VarRefId) -> LuaType {
+        match self {
+            Self::Empty => LuaType::Never,
+            Self::One(typ) => typ,
+            Self::Two(left, right) => {
+                // The same bare-any suppression as the multi-arm join.
+                if is_bare_any_branch(&left)
+                    && is_table_shape_type(&right)
+                    && !var_ref_has_explicit_any(db, var_ref_id)
+                {
+                    return right;
+                }
+                if is_bare_any_branch(&right)
+                    && is_table_shape_type(&left)
+                    && !var_ref_has_explicit_any(db, var_ref_id)
+                {
+                    return left;
+                }
+                // union_all's exact semantics are the ordered fold from
+                // Never; its first step returns the first arm unchanged.
+                if !matches!(left, LuaType::Ref(_)) && left == right {
+                    return left;
+                }
+                TypeOps::Union.apply(db, &left, &right)
+            }
+            Self::Many(values) => merge_flow_branch_types(db, var_ref_id, values),
+        }
     }
 }
 
@@ -1962,7 +2118,7 @@ fn branch_has_relevant_special_call_effects(
     cache: &mut LuaInferCache,
     root: &LuaChunk,
     flow_node: &FlowNode,
-    stop_at: FlowId,
+    info: &crate::BranchLabelInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
     let Some(FlowAntecedent::Multiple(idx)) = &flow_node.antecedent else {
@@ -1971,12 +2127,17 @@ fn branch_has_relevant_special_call_effects(
     let Some(antecedents) = tree.get_multi_antecedents(*idx) else {
         return false;
     };
-    // Without a special-call effect on the reference in the file, no region
-    // of it holds one.
-    if !db
-        .get_flow_index()
-        .has_special_call_effect_for(&cache.get_file_id(), var_ref_id)
-    {
+    let stop_at = info.common_predecessor;
+    // Without a special-call effect on the reference in the file or a call
+    // statement passing it in the branch, no region of it holds either.
+    let passed_to_call = var_ref_passed_to_call(db, &info.narrowing_capability, var_ref_id);
+    let effects = SpecialCallSearch {
+        asserted: passed_to_call,
+        indexed: db
+            .get_flow_index()
+            .has_special_call_effect_for(&cache.get_file_id(), var_ref_id),
+    };
+    if !effects.asserted && !effects.indexed {
         return false;
     }
 
@@ -1993,6 +2154,7 @@ fn branch_has_relevant_special_call_effects(
             flow_id,
             stop_at,
             var_ref_id,
+            effects,
             &var_key,
             &mut visited,
         )
@@ -2082,6 +2244,19 @@ fn capability_reaches_name(capability: &crate::FileNarrowingCapability, name: &s
     capability.name_str_can_be_narrowed(name)
 }
 
+#[derive(Clone, Copy)]
+struct SpecialCallSearch {
+    asserted: bool,
+    indexed: bool,
+}
+
+impl SpecialCallSearch {
+    fn key(self) -> u8 {
+        u8::from(self.asserted) | (u8::from(self.indexed) << 1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn antecedent_has_relevant_special_call_effect(
     db: &DbIndex,
     tree: &FlowTree,
@@ -2090,6 +2265,7 @@ fn antecedent_has_relevant_special_call_effect(
     flow_id: FlowId,
     stop_at: FlowId,
     var_ref_id: &VarRefId,
+    effects: SpecialCallSearch,
     var_key: &VarRefCacheKey,
     visited: &mut HashSet<FlowId>,
 ) -> bool {
@@ -2104,7 +2280,7 @@ fn antecedent_has_relevant_special_call_effect(
     // completed node revisited through another path always holds `false`
     // here: `true` short-circuits every `.any` above it, so no sibling is
     // ever explored afterwards.)
-    let memo_key = (flow_id, stop_at, var_key.clone());
+    let memo_key = (flow_id, stop_at, var_key.clone(), effects.key());
     if let Some(cached) = cache.tracked_get(
         |cache| &mut cache.branch_special_call_effect_cache,
         &memo_key,
@@ -2119,7 +2295,7 @@ fn antecedent_has_relevant_special_call_effect(
 
     let frame = crate::db_index::derivation::open_frame();
     let result = branch_special_call_effect_uncached(
-        db, tree, cache, root, flow_id, stop_at, var_ref_id, var_key, visited,
+        db, tree, cache, root, flow_id, stop_at, var_ref_id, effects, var_key, visited,
     );
     cache.tracked_insert(
         |cache| &mut cache.branch_special_call_effect_cache,
@@ -2139,32 +2315,60 @@ fn branch_special_call_effect_uncached(
     flow_id: FlowId,
     stop_at: FlowId,
     var_ref_id: &VarRefId,
+    effects: SpecialCallSearch,
     var_key: &VarRefCacheKey,
     visited: &mut HashSet<FlowId>,
 ) -> bool {
-    let Some(ref flow_node) = tree.get_flow_node(flow_id) else {
+    let Some(mut flow_node) = tree.get_flow_node(flow_id) else {
         return false;
     };
+    // Ordinary single-predecessor links read no inference facts. Keep a
+    // tracked memo at the entry and at call/join boundaries, not at every
+    // interior syntax node. Visiting the same nodes keeps the exact cut rule.
+    while !matches!(flow_node.kind, FlowNodeKind::Call(_)) {
+        let Some(FlowAntecedent::Single(prev)) = flow_node.antecedent else {
+            break;
+        };
+        if prev == stop_at {
+            return false;
+        }
+        let Some(next) = tree.get_flow_node(prev) else {
+            return false;
+        };
+        if matches!(next.kind, FlowNodeKind::Call(_))
+            || !matches!(next.antecedent, Some(FlowAntecedent::Single(_)))
+        {
+            break;
+        }
+        if !visited.insert(prev) {
+            crate::db_index::derivation::taint();
+            return false;
+        }
+        flow_node = next;
+    }
 
     if let FlowNodeKind::Call(call_ptr) = &flow_node.kind
-        && let Some(call_expr_stat) = call_ptr.to_node(root)
-        && let Some(effects) = db
-            .get_flow_index()
-            .get_special_call_effects(&cache.get_file_id(), call_expr_stat.get_position())
-        && effects.iter().any(|effect| effect.narrows(var_ref_id))
+        && let Some(call_expr) = call_ptr.to_node(root)
+        && ((effects.indexed
+            && db
+                .get_flow_index()
+                .get_special_call_effects(&cache.get_file_id(), call_expr.get_position())
+                .is_some_and(|effects| effects.iter().any(|effect| effect.narrows(var_ref_id))))
+            || (effects.asserted
+                && asserted_call_type(db, cache, root, var_ref_id, &call_expr).is_some()))
     {
         return true;
     }
 
     match &flow_node.antecedent {
         Some(FlowAntecedent::Single(prev)) => antecedent_has_relevant_special_call_effect(
-            db, tree, cache, root, *prev, stop_at, var_ref_id, var_key, visited,
+            db, tree, cache, root, *prev, stop_at, var_ref_id, effects, var_key, visited,
         ),
         Some(FlowAntecedent::Multiple(idx)) => {
             tree.get_multi_antecedents(*idx).is_some_and(|prevs| {
                 prevs.iter().copied().any(|prev| {
                     antecedent_has_relevant_special_call_effect(
-                        db, tree, cache, root, prev, stop_at, var_ref_id, var_key, visited,
+                        db, tree, cache, root, prev, stop_at, var_ref_id, effects, var_key, visited,
                     )
                 })
             })
@@ -3781,10 +3985,14 @@ fn antecedent_has_relevant_special_call_effect_before_node(
     flow_node: &FlowNode,
     var_ref_id: &VarRefId,
 ) -> bool {
-    if !db
-        .get_flow_index()
-        .has_special_call_effect_for(&cache.get_file_id(), var_ref_id)
-    {
+    let passed_to_call = var_ref_passed_to_call(db, tree.get_narrowing_capability(), var_ref_id);
+    let effects = SpecialCallSearch {
+        asserted: passed_to_call,
+        indexed: db
+            .get_flow_index()
+            .has_special_call_effect_for(&cache.get_file_id(), var_ref_id),
+    };
+    if !effects.asserted && !effects.indexed {
         return false;
     }
     let var_key = VarRefCacheKey::from(var_ref_id);
@@ -3798,6 +4006,7 @@ fn antecedent_has_relevant_special_call_effect_before_node(
             prev,
             flow_id,
             var_ref_id,
+            effects,
             &var_key,
             &mut visited,
         ),
@@ -3812,6 +4021,7 @@ fn antecedent_has_relevant_special_call_effect_before_node(
                         prev,
                         flow_id,
                         var_ref_id,
+                        effects,
                         &var_key,
                         &mut visited,
                     )

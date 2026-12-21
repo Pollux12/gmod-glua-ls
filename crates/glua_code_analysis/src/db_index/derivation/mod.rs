@@ -581,6 +581,9 @@ pub enum FactKey {
     ValidGuardFiles,
     /// Whether a definition of this name is marked `valid_guard`.
     ValidGuardName(FactName),
+    /// Whether a definition of this name has a body that asserts some of its
+    /// arguments, so a call through the name narrows them.
+    AssertingCalleeName(FactName),
     /// A file's signatures and receiver out-param names.
     SignatureFile(FileId),
     /// Out-param member names a receiver type is known to carry.
@@ -1673,6 +1676,7 @@ impl FactKey {
             | K::StageRule(_)
             | K::ValidGuardFiles
             | K::ValidGuardName(_)
+            | K::AssertingCalleeName(_)
             | K::NetHelperName(_)
             | K::NetOperationNames
             | K::PropertyTypeDecl(_)

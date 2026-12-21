@@ -21,7 +21,7 @@ use crate::db_index::derivation::{
 };
 use crate::{
     FileId, FlowId, GmodRealm, InFiled, LuaDeclId, LuaFunctionType, LuaMemberId, LuaMemberKey,
-    LuaMemberOwner, LuaSemanticDeclId, VarRefId, VarRefRootId,
+    LuaMemberOwner, LuaSemanticDeclId, LuaSignatureId, VarRefId, VarRefRootId,
     db_index::{LuaType, LuaTypeDeclId},
     semantic::{
         generic::FuncGenericBinding,
@@ -326,11 +326,11 @@ pub struct LuaInferCache {
     pub(crate) decl_name_index: Option<FxHashMap<SmolStr, Vec<LuaDeclId>>>,
     /// Whether the branch region between a flow node and a stop point
     /// contains a special call effect matching a var ref, keyed by
-    /// (node, stop, var ref).
+    /// (node, stop, var ref, whether a call statement passes it).
     ///
     /// Pure syntax plus the immutable flow index, so it survives deferred and
     /// unresolve clearing like the other structural caches.
-    pub branch_special_call_effect_cache: TrackedMap<(FlowId, FlowId, VarRefCacheKey), bool>,
+    pub branch_special_call_effect_cache: TrackedMap<(FlowId, FlowId, VarRefCacheKey, u8), bool>,
     /// Whether an expression folds to a constant, keyed by the expression.
     /// A local read shares its initializer's answer, so a chain of locals
     /// built from earlier ones is classified once per local.
@@ -470,6 +470,11 @@ pub struct LuaInferCache {
     /// the call targets through the reference, property, member and signature
     /// indexes.
     pub call_returns_never_cache: TrackedMap<LuaSyntaxId, bool>,
+    /// The signatures a call may reach when every one asserts some of its
+    /// arguments, keyed by the call expression. Asked of every call node the
+    /// flow walk reaches that passes the variable, like
+    /// [`Self::call_returns_never_cache`].
+    pub asserting_callees_cache: TrackedMap<LuaSyntaxId, Option<Arc<[LuaSignatureId]>>>,
     /// Whether a call site's signature is generic, keyed by the call
     /// expression. Consulted per call-site during inference, so re-inferring
     /// the call prefix each time is avoided.
@@ -539,6 +544,7 @@ impl LuaInferCache {
             vgui_parent_chain_calls: Default::default(),
             local_function_call_sites_cache: Default::default(),
             call_returns_never_cache: Default::default(),
+            asserting_callees_cache: Default::default(),
             signature_is_generic_cache: Default::default(),
             generic_call_bindings: Default::default(),
         }
@@ -1049,6 +1055,7 @@ impl LuaInferCache {
         self.expr_in_progress.clear();
         self.expr_var_ref_id_cache.clear_local();
         self.call_returns_never_cache.clear_local();
+        self.asserting_callees_cache.clear_local();
         self.local_class_table_member_ids_cache.clear_local();
         self.dynamic_field_resolution_cache.clear_local();
         self.exact_table_member_cache.clear_local();
@@ -1176,6 +1183,7 @@ impl LuaInferCache {
             dynamic_field_definition_syntax_cache,
             dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
+            asserting_callees_cache,
             owner_raw_member_type_cache,
             gamemode_class_cache,
         );
@@ -1272,6 +1280,11 @@ impl LuaInferCache {
         entry: CacheEntry<Arc<LuaType>>,
         provenance: Option<Provenance>,
     ) {
+        // The walk ordinarily visits its starting node first. The final
+        // insert below already publishes it, so reserve and insert it once.
+        let visited_flow_ids = visited_flow_ids
+            .strip_prefix(&[flow_id])
+            .unwrap_or(visited_flow_ids);
         let is_local = provenance.is_none();
         if !is_local {
             self.touch_flow(cache_key);

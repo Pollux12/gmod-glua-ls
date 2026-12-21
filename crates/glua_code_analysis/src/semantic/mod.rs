@@ -50,17 +50,20 @@ pub(crate) use gmod_vgui_context::{
 };
 pub(crate) use infer::check_iter_var_range;
 pub(crate) use infer::get_prefix_expr_signature_id;
+pub(crate) use infer::infer_binary_expr_and;
 pub(crate) use infer::infer_bind_value_type;
 pub(crate) use infer::infer_expr_list_types;
 pub use infer::infer_index_expr;
 pub(crate) use infer::infer_local_context_value_type;
+pub(crate) use infer::infer_member_by_member_key;
 pub(crate) use infer::local_call_reference_expectations;
 pub(crate) use infer::narrow::{InferConditionFlow, apply_cast};
 pub use infer::narrow::{
     explicit_param_string_default_reaches_flow, inferred_string_default_reaches_flow,
 };
 pub(crate) use infer::narrow::{
-    get_var_ref_type, infer_true_condition_narrowing, infer_var_type_at_node, type_name_test,
+    get_var_ref_type, infer_true_condition_narrowing, infer_var_type_at_closure_end,
+    infer_var_type_at_node, type_name_test,
 };
 pub(crate) use infer::pairs_iter_value_registry_path;
 pub(crate) use infer::presence_guard_target;
@@ -68,6 +71,7 @@ pub(crate) use infer::resolve_decl_backed_global_path_member_type;
 pub(crate) use infer::resolve_type_text;
 pub(crate) use infer::setmetatable_target_of_literal;
 pub(crate) use infer::table_backing_range_from_expr;
+pub(crate) use infer::type_guard_target_expr;
 pub(crate) use infer::{
     AccessPaths, keep_access_paths, restore_access_path_snapshot, stop_keeping_access_paths,
     take_access_path_snapshot, with_access_paths,
@@ -165,6 +169,19 @@ pub(crate) fn unwrap_paren_to_name_expr(expr: &LuaExpr) -> Option<LuaNameExpr> {
         LuaExpr::NameExpr(name_expr) => Some(name_expr.clone()),
         LuaExpr::ParenExpr(paren_expr) => unwrap_paren_to_name_expr(&paren_expr.get_expr()?),
         _ => None,
+    }
+}
+
+/// `expr` without the parentheses around it.
+pub(crate) fn without_parens(mut expr: LuaExpr) -> LuaExpr {
+    loop {
+        let LuaExpr::ParenExpr(paren) = &expr else {
+            return expr;
+        };
+        let Some(inner) = paren.get_expr() else {
+            return expr;
+        };
+        expr = inner;
     }
 }
 

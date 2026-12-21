@@ -3120,7 +3120,15 @@ pub fn analyze_return_point(
     for point in return_points {
         match point {
             LuaReturnPoint::Expr(expr) => {
-                let expr_type = infer_expr(db, cache, expr.clone())?;
+                let expr_type = returned_value_type(db, cache, expr)?;
+                let expr_type = match expr_type {
+                    LuaType::TypeGuard(_)
+                        if !tests_guard_subject(db, cache.get_file_id(), expr) =>
+                    {
+                        LuaType::Boolean
+                    }
+                    expr_type => expr_type,
+                };
                 let expr_type = super::super::common::widen_mutable_local_name_copy(
                     db,
                     cache.get_file_id(),
@@ -3168,6 +3176,115 @@ pub fn analyze_return_point(
         attributes: None,
         return_kind: ReturnTypeKind::default(),
     }])
+}
+
+/// Whether `expr`, returned from its function, is a guard call testing the
+/// value a call of that function narrows as a guard: one of its parameters, or
+/// `self` in a method. A returned guard testing anything else is a plain
+/// boolean to the function's callers.
+fn tests_guard_subject(db: &DbIndex, file_id: crate::FileId, expr: &LuaExpr) -> bool {
+    let mut expr = expr.clone();
+    while let LuaExpr::ParenExpr(paren) = expr {
+        let Some(inner) = paren.get_expr() else {
+            return false;
+        };
+        expr = inner;
+    }
+    let LuaExpr::CallExpr(call) = expr else {
+        return false;
+    };
+    let Some(LuaExpr::NameExpr(tested)) = crate::semantic::type_guard_target_expr(&call) else {
+        return false;
+    };
+    let Some(closure) = call.ancestors::<LuaClosureExpr>().next() else {
+        return false;
+    };
+    let colon_define = closure
+        .get_parent::<LuaFuncStat>()
+        .and_then(|func_stat| func_stat.get_func_name())
+        .and_then(|name| match name {
+            LuaVarExpr::IndexExpr(index_expr) => index_expr.get_index_token(),
+            LuaVarExpr::NameExpr(_) => None,
+        })
+        .filter(|token| token.is_colon());
+    let subject_position = match colon_define {
+        Some(colon) => colon.get_range().start(),
+        None => match closure
+            .get_params_list()
+            .and_then(|params| params.get_params().next())
+        {
+            Some(first_param) => first_param.get_position(),
+            None => return false,
+        },
+    };
+    let subject_decl_id = LuaDeclId::new(file_id, subject_position);
+    if db
+        .get_reference_index()
+        .get_decl_references(&file_id, &subject_decl_id)
+        .is_some_and(|references| references.is_written_after_declaration(subject_decl_id.position))
+    {
+        return false;
+    }
+    db.get_reference_index()
+        .get_var_reference_decl(&file_id, tested.get_range())
+        == Some(subject_decl_id)
+}
+
+/// The value `expr` returns. In `cond and value.Member`, a member the
+/// receiver lacks is read only where `cond` holds, so it holds the member of
+/// the class a truthy chain narrows the receiver to, or `nil` for the rest.
+fn returned_value_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    expr: &LuaExpr,
+) -> Result<LuaType, InferFailReason> {
+    let and_operands = match expr {
+        LuaExpr::BinaryExpr(binary)
+            if binary
+                .get_op_token()
+                .is_some_and(|token| token.get_op() == BinaryOperator::OpAnd) =>
+        {
+            binary.get_exprs()
+        }
+        _ => None,
+    };
+    let Some((left, right)) = and_operands else {
+        return infer_expr(db, cache, expr.clone());
+    };
+    let left_type = returned_value_type(db, cache, &left)?;
+    let right_type = match missing_member_read_under(db, cache, &right, expr) {
+        Some(member_type) => TypeOps::Union.apply(db, &member_type, &LuaType::Nil),
+        None => infer_expr(db, cache, right)?,
+    };
+    crate::semantic::infer_binary_expr_and(db, left_type, right_type)
+}
+
+/// The type of the member `read` names on the class `condition` narrows its
+/// receiver to, when the receiver as it reaches `read` lacks that member.
+fn missing_member_read_under(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    read: &LuaExpr,
+    condition: &LuaExpr,
+) -> Option<LuaType> {
+    let LuaExpr::IndexExpr(index_expr) = read else {
+        return None;
+    };
+    let receiver = index_expr.get_prefix_expr()?;
+    if !matches!(receiver, LuaExpr::NameExpr(_)) {
+        return None;
+    }
+    let receiver_type = infer_expr(db, cache, receiver.clone()).ok()?;
+    let member = glua_parser::LuaIndexMemberExpr::IndexExpr(index_expr.clone());
+    if !matches!(
+        crate::semantic::infer_member_by_member_key(db, cache, &receiver_type, member.clone()),
+        Err(InferFailReason::FieldNotFound)
+    ) {
+        return None;
+    }
+    let (_, narrowed) =
+        crate::semantic::infer_true_condition_narrowing(db, cache, receiver, condition.clone())?;
+    crate::semantic::infer_member_by_member_key(db, cache, &narrowed, member).ok()
 }
 
 pub fn analyze_return_correlations(
