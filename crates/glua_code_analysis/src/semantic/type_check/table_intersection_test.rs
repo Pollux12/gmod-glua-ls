@@ -16,8 +16,9 @@ fn alias_ref(name: &str) -> LuaType {
 
 fn add_alias(db: &mut DbIndex, name: &str, origin: LuaType) -> LuaType {
     let id = LuaTypeDeclId::global(name);
+    let file = FileId::new(1);
     let mut declaration = LuaTypeDecl::new(
-        FileId::VIRTUAL,
+        file,
         TextRange::empty(0.into()),
         name.to_owned(),
         LuaDeclTypeKind::Alias,
@@ -25,8 +26,7 @@ fn add_alias(db: &mut DbIndex, name: &str, origin: LuaType) -> LuaType {
         id.clone(),
     );
     declaration.add_alias_origin(origin);
-    db.get_type_index_mut()
-        .add_type_decl(FileId::VIRTUAL, declaration);
+    db.get_type_index_mut().add_type_decl(file, declaration);
     LuaType::Ref(id)
 }
 
