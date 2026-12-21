@@ -255,6 +255,13 @@ impl DeclOp {
                         source_file_id: file_id,
                         target_file_id,
                         kind,
+                        realms: None,
+                        returns_result: matches!(
+                            kind,
+                            LuaDependencyKind::Include
+                                | LuaDependencyKind::CompileFile
+                                | LuaDependencyKind::Require
+                        ),
                         path,
                         path_keys,
                         original_expr,

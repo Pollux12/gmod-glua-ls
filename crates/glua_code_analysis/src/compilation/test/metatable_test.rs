@@ -9,7 +9,7 @@ mod test {
 
     use crate::{
         DiagnosticCode, Emmyrc, InFiled, LuaMemberKey, LuaMemberOwner, LuaSignatureId, LuaType,
-        VirtualWorkspace,
+        LuaTypeDeclId, VirtualWorkspace,
     };
 
     fn signature_return_type(ws: &VirtualWorkspace, file_id: crate::FileId, name: &str) -> LuaType {
@@ -2445,6 +2445,774 @@ mod test {
     }
 
     #[test]
+    fn test_phase2_include_and_wrapper_load_return_value() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/mylib/mod.lua",
+            r#"
+            return { value = 123 }
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_loader.lua",
+            r#"
+            function MyInclude(path)
+                return include(path)
+            end
+            local direct = include("mylib/mod.lua")
+            local wrapped = MyInclude("mylib/mod.lua")
+            local compiled = CompileFile("mylib/mod.lua")()
+            out_direct = direct.value
+            out_wrapped = wrapped.value
+            out_compiled = compiled.value
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_direct"), "123");
+        assert_eq!(humanized_expr(&mut ws, "out_wrapped"), "123");
+        assert_eq!(humanized_expr(&mut ws, "out_compiled"), "123");
+    }
+
+    #[test]
+    fn test_phase2_realm_narrowed_wrapper_load_skips_other_realm_caller() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/mylib/mod.lua",
+            r#"
+            return { value = 123 }
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_loader.lua",
+            r#"
+            function MyInclude(path)
+                if SERVER then
+                    return include(path)
+                end
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/sv_init.lua",
+            r#"
+            include("autorun/sh_loader.lua")
+            local v = MyInclude("mylib/mod.lua")
+            out_server = v.value
+            "#,
+        );
+        ws.def_file(
+            "lua/cl_init.lua",
+            r#"
+            include("autorun/sh_loader.lua")
+            local v = MyInclude("mylib/mod.lua")
+            out_client = v and v.value
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_server"), "123");
+        assert_eq!(humanized_expr(&mut ws, "out_client"), "nil");
+    }
+
+    #[test]
+    fn test_phase2_file_scoped_class_loader_synthesizes_classes_and_inheritance() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/myaddon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New()
+                return _G["META"]
+            end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/myaddon/meta/base_el.lua",
+            r#"
+            NAME = "BaseElement"
+            local El = exmeta.New()
+            El.Speed = 10
+            function El:GetSpeed()
+                return self.Speed
+            end
+            "#,
+        );
+        let child_file = ws.def_file(
+            "lua/myaddon/meta/sub_el.lua",
+            r#"
+            NAME = "SubElement"
+            BASE = "BaseElement"
+            local Sub = exmeta.New()
+            Sub.Width = 5
+            function Sub:Compute()
+                return self:GetSpeed() + self.Width
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("myaddon/sh_loader.lua")
+            exmeta.LoadFile("myaddon/meta/base_el.lua")
+            exmeta.LoadFile("myaddon/meta/sub_el.lua")
+            out_global = SubElement:Compute()
+            "#,
+        );
+
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(child_file, CancellationToken::new())
+            .unwrap_or_default();
+        let undef_method = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::UndefinedMethod.get_name().to_string(),
+        ));
+        let undef_field = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::UndefinedField.get_name().to_string(),
+        ));
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == undef_method || d.code == undef_field),
+            "expected no undefined method/field in loaded class file, got {diagnostics:?}"
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_global"), "integer");
+    }
+
+    #[test]
+    fn test_phase2_file_scoped_class_loader_tracks_registration_edits() {
+        use DiagnosticCode::{UndefinedGlobal, UndefinedMethod};
+
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        let loader = "lua/myaddon/sh_loader.lua";
+        let getter = "lua/myaddon/sh_getter.lua";
+        let load = r#"
+            exmeta = {}
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+        "#;
+        let get = r#"function exmeta.New() return _G["META"] end"#;
+        let item = r#"
+            NAME = "LoadedItem"
+            local Item = exmeta.New()
+            function Item:Compute() return 1 end
+        "#;
+        ws.def_files(vec![
+            (loader, load),
+            (getter, get),
+            ("lua/myaddon/meta/item.lua", item),
+        ]);
+        let caller = ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("myaddon/sh_loader.lua")
+            include("myaddon/sh_getter.lua")
+            exmeta.LoadFile("myaddon/meta/item.lua")
+            out = LoadedItem:Compute()
+            "#,
+        );
+        let unrelated = ws.def_file(
+            "lua/autorun/sh_other.lua",
+            r#"include("myaddon/sh_getter.lua")"#,
+        );
+        for (file, original, edited, code) in [
+            (getter, get, get.replace("META", "ELSE"), UndefinedMethod),
+            (loader, load, load.replace("NAME", "KIND"), UndefinedGlobal),
+            (
+                loader,
+                load,
+                load.replace("NAME, BASE = nil, nil", ""),
+                UndefinedGlobal,
+            ),
+        ] {
+            let expected = Some(NumberOrString::String(code.get_name().to_string()));
+            let reports = |ws: &VirtualWorkspace| {
+                ws.analysis
+                    .diagnose_file(caller, CancellationToken::new())
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|d| d.code == expected)
+            };
+            assert!(!reports(&ws));
+            let uri = ws.virtual_url_generator.new_uri(file);
+            for (text, missing) in [(edited, true), (original.to_owned(), false)] {
+                let (_, affected) = ws.analysis.update_file_by_uri(&uri, Some(text)).unwrap();
+                assert!(affected.contains(&caller), "{file}: {affected:?}");
+                assert_eq!(reports(&ws), missing, "{file}: {code:?}");
+                let evaluated = ws.analysis.compilation.last_evaluated_files();
+                assert!(!evaluated.contains(&unrelated), "{file}: {evaluated:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_file_scoped_class_loader_uses_lexical_getters_and_keeps_unchanged_targets_local() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.enable_check(DiagnosticCode::UndefinedMethod);
+        ws.def_file(
+            "lua/myaddon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New() return _G["META"] end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+            "#,
+        );
+
+        let real = ws.def_file(
+            "lua/myaddon/meta/real.lua",
+            r#"
+            NAME = "ScopedReal"
+            local Obj = exmeta.New()
+            function Obj:OnlyOnReal() return 3 end
+            do
+                local exmeta = { New = function() return {} end }
+                local Obj = exmeta.New()
+                function Obj:OnlyOnShadow() return "shadow" end
+                out_shadow = Obj:OnlyOnShadow()
+                Obj:OnlyOnReal()
+            end
+            out_real = Obj:OnlyOnReal()
+            Obj:OnlyOnShadow()
+            "#,
+        );
+        let sibling = ws.def_file(
+            "lua/myaddon/meta/sibling.lua",
+            r#"
+            NAME = "ScopedSibling"
+            ---@type ScopedSibling
+            local Obj = exmeta.New()
+            function Obj:OnlyOnSibling() return "sibling" end
+            ---@param template? ScopedSibling
+            function Obj:UseTemplate(template)
+                return template and template:OnlyOnSibling()
+            end
+            out_sibling = Obj:OnlyOnSibling()
+
+            ---@type ScopedSibling
+            local instance = {}
+            function instance:OnlyOnInstance() return "instance" end
+
+            ---@type ScopedReal
+            local wrong = exmeta.New()
+            function wrong:WrongDeclaredType() return false end
+
+            ---@type ScopedSibling
+            local reassigned = exmeta.New()
+            reassigned = {}
+            function reassigned:WrongReassigned() return false end
+
+            local function deferred()
+                local late = exmeta.New()
+                function late:NotAtLoadTime() return false end
+                function META:SlotNotAtLoadTime() return false end
+            end
+            "#,
+        );
+        let unrelated = ws.def_file("lua/autorun/sh_orthogonal.lua", "orthogonal = 'safe'");
+        let source = "lua/autorun/sh_init.lua";
+        let calls = r#"
+            include("myaddon/sh_loader.lua")
+            exmeta.LoadFile("myaddon/meta/real.lua")
+            exmeta.LoadFile("myaddon/meta/sibling.lua")
+            "#;
+        let caller = ws.def_file(source, calls);
+        let uri = ws.virtual_url_generator.new_uri(source);
+        let errors = |ws: &VirtualWorkspace| {
+            ws.analysis
+                .diagnose_file(real, CancellationToken::new())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|d| {
+                    d.code
+                        == Some(NumberOrString::String(
+                            DiagnosticCode::UndefinedMethod.get_name().to_string(),
+                        ))
+                })
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+        };
+        let baseline = errors(&ws);
+        assert_eq!(
+            baseline.len(),
+            2,
+            "only cross-scope calls should fail: {baseline:?}"
+        );
+        assert!(baseline.iter().any(|d| d.contains("OnlyOnReal")));
+        assert!(baseline.iter().any(|d| d.contains("OnlyOnShadow")));
+        let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("ScopedSibling"));
+        let members = ws
+            .get_db_mut()
+            .get_member_index()
+            .get_members(&owner)
+            .unwrap();
+        let has = |key| {
+            members.iter().any(|member| {
+                member.get_key() == &LuaMemberKey::name(key) && member.get_file_id() == sibling
+            })
+        };
+        assert!(
+            has("OnlyOnSibling"),
+            "typed getter must author actual nominal members"
+        );
+        assert!(has("UseTemplate"));
+        assert!(
+            !has("OnlyOnInstance"),
+            "a normal annotated instance cannot author class members"
+        );
+        assert!(!has("WrongDeclaredType"));
+        assert!(!has("WrongReassigned"));
+        assert!(!has("NotAtLoadTime"));
+        assert!(!has("SlotNotAtLoadTime"));
+
+        let assert_local = |ws: &VirtualWorkspace, stage: &str| {
+            let evaluated = ws.analysis.compilation.last_evaluated_files();
+            assert!(
+                !evaluated.contains(&real),
+                "{stage}: unchanged target was re-evaluated: {evaluated:?}"
+            );
+            assert!(
+                !evaluated.contains(&unrelated),
+                "{stage}: unrelated file was re-evaluated: {evaluated:?}"
+            );
+            assert!(
+                evaluated.iter().all(|file| *file == caller),
+                "{stage}: {evaluated:?}"
+            );
+            assert!(
+                !evaluated.contains(&sibling),
+                "{stage}: unchanged second loaded target was re-evaluated: {evaluated:?}"
+            );
+            assert_eq!(errors(ws), baseline, "{stage}");
+        };
+        // The public same-text update short-circuits before reanalysis; the
+        // last reanalysis's trace is not evidence about this request.
+        let (same_file, affected) = ws
+            .analysis
+            .update_file_by_uri(&uri, Some(calls.to_string()))
+            .unwrap();
+        assert_eq!(same_file, caller);
+        assert!(affected.is_empty());
+        assert_eq!(errors(&ws), baseline);
+
+        // As in determinism's noop stage, force an identical source reindex.
+        // This must not evaluate any unchanged target or sibling.
+        ws.analysis.reindex_files(vec![caller]);
+        assert_local(&ws, "forced-noop");
+
+        for (stage, text) in [
+            (
+                "shift",
+                format!("-- Move the loader calls without changing their meaning.\n{calls}"),
+            ),
+            ("revert", calls.to_string()),
+        ] {
+            ws.analysis.update_file_by_uri(&uri, Some(text)).unwrap();
+            assert_local(&ws, stage);
+        }
+
+        let real_uri = ws
+            .virtual_url_generator
+            .new_uri("lua/myaddon/meta/real.lua");
+        let original = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_file_content(&real)
+            .expect("loaded target source")
+            .clone();
+        let changed = original.replace("return 3 end", "return 4 end");
+        assert_ne!(changed, original);
+        ws.analysis
+            .update_file_by_uri(&real_uri, Some(changed))
+            .expect("edit first target");
+        assert!(
+            !ws.analysis
+                .compilation
+                .last_evaluated_files()
+                .contains(&sibling),
+            "editing one loaded file must not evaluate a separate loaded sibling"
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_sibling"), "\"sibling\"");
+
+        // The loader text stays unchanged while the target is actually removed
+        // and opened again. The new target id must receive the published plan.
+        let removed = ws
+            .analysis
+            .remove_file_by_uri(&real_uri)
+            .0
+            .expect("delete target");
+        assert_eq!(removed, real);
+        let (restored, _) = ws
+            .analysis
+            .update_file_by_uri(&real_uri, Some(original))
+            .expect("recreate target without editing loader");
+        assert_ne!(restored, removed, "this must exercise new-id relinking");
+        assert_eq!(humanized_expr(&mut ws, "out_real"), "3");
+        assert_eq!(humanized_expr(&mut ws, "out_sibling"), "\"sibling\"");
+    }
+
+    #[test]
+    fn test_file_scoped_loader_observes_source_roles_realms_and_explicit_casts() {
+        let helper = r#"
+            exmeta = {}
+            function exmeta.New() return _G["META"] end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+        "#;
+        let target = r#"
+            NAME = "RealmScopedLoader"
+            local Object = exmeta.New()
+            local ExplicitCast = exmeta.New() --[[@as string]]
+            function Object:Read() return "loader member" end
+        "#;
+        let caller = r#"
+            include("myaddon/sh_loader.lua")
+            function LoadServerClasses()
+                exmeta.LoadFile("myaddon/meta/sv_owner.lua")
+                exmeta.LoadFile("myaddon/meta/sh_maybe.lua")
+            end
+            if SERVER then LoadServerClasses() end
+            exmeta.LoadFile("myaddon/meta/sh_wrongslot.lua", "WRONG")
+        "#;
+        let shared = r#"
+            NAME = "SharedScopedLoader"
+            local Explicit = exmeta.New() --[[@as number]]
+        "#;
+        let wrong_slot = r#"
+            NAME = "WrongSlotScopedLoader"
+            local Object = exmeta.New()
+        "#;
+        let ws_with_files = |reverse| {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let mut config = Emmyrc::default();
+            config.gmod.enabled = true;
+            ws.update_emmyrc(config);
+            ws.def_gmod_call_arg_builtins();
+            let mut files = vec![
+                ("lua/myaddon/meta/sv_owner.lua", target),
+                ("lua/myaddon/meta/sh_maybe.lua", shared),
+                ("lua/myaddon/meta/sh_wrongslot.lua", wrong_slot),
+                ("lua/autorun/sh_init.lua", caller),
+                ("lua/myaddon/sh_loader.lua", helper),
+            ];
+            if reverse {
+                files.reverse();
+            }
+            ws.def_files(files);
+            ws
+        };
+        for reverse in [false, true] {
+            let mut ws = ws_with_files(reverse);
+            let file = |ws: &VirtualWorkspace, name: &str| {
+                ws.analysis
+                    .get_file_id(&ws.virtual_url_generator.new_uri(name))
+                    .unwrap()
+            };
+            let loader_file = file(&ws, "lua/myaddon/meta/sv_owner.lua");
+            let shared_file = file(&ws, "lua/myaddon/meta/sh_maybe.lua");
+            let wrong_slot_file = file(&ws, "lua/myaddon/meta/sh_wrongslot.lua");
+            let loader_id = LuaTypeDeclId::global("RealmScopedLoader");
+            let shared_id = LuaTypeDeclId::global("SharedScopedLoader");
+            let wrong_slot_id = LuaTypeDeclId::global("WrongSlotScopedLoader");
+            assert_eq!(
+                ws.local_ty(loader_file, "Object"),
+                LuaType::Def(loader_id.clone())
+            );
+            assert_eq!(ws.local_ty(loader_file, "ExplicitCast"), LuaType::String);
+
+            let class_exists = |ws: &VirtualWorkspace, id: &LuaTypeDeclId| {
+                ws.analysis
+                    .compilation
+                    .get_db()
+                    .get_type_index()
+                    .get_type_decl(id)
+                    .is_some()
+            };
+            assert!(class_exists(&ws, &loader_id));
+            assert!(
+                !class_exists(&ws, &shared_id),
+                "server-only source must not assert common shared binding"
+            );
+            assert!(
+                !class_exists(&ws, &wrong_slot_id),
+                "different literal slot must not be treated as default"
+            );
+
+            let path = "lua/autorun/sh_init.lua";
+            let uri = ws.virtual_url_generator.new_uri(path);
+            let change = format!(
+                "{caller}\nif CLIENT then hook.Add(\"Initialize\", \"loader-fixture\", LoadServerClasses) end"
+            );
+            ws.analysis.update_file_by_uri(&uri, Some(change)).unwrap();
+            assert!(
+                class_exists(&ws, &shared_id),
+                "matching server and client plans combine"
+            );
+            assert_eq!(ws.local_ty(shared_file, "Explicit"), LuaType::Number);
+            assert_eq!(
+                ws.local_ty(loader_file, "Object"),
+                LuaType::Def(loader_id.clone())
+            );
+            assert_ne!(
+                ws.local_ty(wrong_slot_file, "Object"),
+                LuaType::Def(wrong_slot_id.clone())
+            );
+
+            ws.analysis
+                .update_file_by_uri(&uri, Some(caller.to_string()))
+                .unwrap();
+            assert!(
+                !class_exists(&ws, &shared_id),
+                "realm rollback must withdraw derived class"
+            );
+        }
+    }
+
+    #[test]
+    fn test_early_method_owner_uses_receiver_reassignment_after_edit() {
+        let mut ws = VirtualWorkspace::new();
+        let file = "lua/early_rebound_prototype.lua";
+        let original = r#"
+            ---@class EarlyReboundPrototype
+            local receiver = {}
+            function receiver:BeforeWrite() return 1 end
+            function receiver:LaterMethod() return 2 end
+        "#;
+        let changed = original.replace(
+            "            function receiver:LaterMethod()",
+            "            receiver = {}\n            function receiver:LaterMethod()",
+        );
+        assert_ne!(changed, original);
+        let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("EarlyReboundPrototype"));
+        let has = |ws: &mut VirtualWorkspace, name| {
+            ws.get_db_mut()
+                .get_member_index()
+                .get_members(&owner)
+                .is_some_and(|members| {
+                    members
+                        .iter()
+                        .any(|member| member.get_key() == &LuaMemberKey::name(name))
+                })
+        };
+        let file_id = ws.def_file(file, original);
+        assert!(has(&mut ws, "BeforeWrite"));
+        assert!(has(&mut ws, "LaterMethod"));
+        assert_eq!(ws.def_file(file, &changed), file_id);
+        assert!(has(&mut ws, "BeforeWrite"));
+        assert!(!has(&mut ws, "LaterMethod"));
+        assert_eq!(ws.def_file(file, original), file_id);
+        assert!(has(&mut ws, "BeforeWrite"));
+        assert!(has(&mut ws, "LaterMethod"));
+    }
+
+    #[test]
+    fn test_phase2_file_scoped_class_loader_preserves_authored_prototype_name() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/myaddon/sh_alias_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New() return _G["META"] end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/myaddon/meta/authored.lua",
+            r#"
+            NAME = "_RegistryAlias"
+            ---@class AuthoredPrototype
+            local proto = exmeta.New()
+            function proto.New() return "runtime prototype" end
+            "#,
+        );
+        ws.def_file(
+            "lua/myaddon/meta/conflict.lua",
+            r#"
+            NAME = "AlreadyDeclaredRegistryName"
+            ---@class UnrelatedSourcePrototype
+            local proto = exmeta.New()
+            function proto.New() return false end
+            "#,
+        );
+        let runtime_base_file = ws.def_file(
+            "lua/myaddon/meta/runtime_base.lua",
+            r#"
+            NAME = "_RuntimeBaseAlias"
+            if SERVER then BASE = ChooseBaseAtRuntime() end
+            ---@class RuntimeBaseAuthoredPrototype
+            local proto = exmeta.New()
+            function proto.New() return false end
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_alias_init.lua",
+            r#"
+            ---@class AlreadyDeclaredRegistryName
+            ---@field OnlyRegistry string
+
+            include("myaddon/sh_alias_loader.lua")
+            exmeta.LoadFile("myaddon/meta/authored.lua")
+            exmeta.LoadFile("myaddon/meta/conflict.lua")
+            exmeta.LoadFile("myaddon/meta/runtime_base.lua")
+            function AuthoredPrototype() return "distinct global function" end
+            registry_alias_answer = _RegistryAlias.New()
+            same_spelling_function = AuthoredPrototype()
+            "#,
+        );
+        assert_eq!(
+            humanized_expr(&mut ws, "registry_alias_answer"),
+            "\"runtime prototype\""
+        );
+        assert_eq!(
+            humanized_expr(&mut ws, "same_spelling_function"),
+            "\"distinct global function\""
+        );
+        assert_eq!(
+            ws.get_db_mut()
+                .get_gmod_infer_index()
+                .loader_binding_for_slot(runtime_base_file, "META"),
+            Some(&LuaTypeDeclId::global("_RuntimeBaseAlias")),
+        );
+        let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("AlreadyDeclaredRegistryName"));
+        let index = ws.get_db_mut().get_member_index();
+        assert!(
+            !index
+                .get_members(&owner)
+                .unwrap()
+                .iter()
+                .any(|m| m.get_key() == &LuaMemberKey::name("New"))
+        );
+    }
+
+    #[test]
+    fn test_phase2_file_scoped_class_loader_name_variable_keeps_its_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        let loader_file = ws.def_file(
+            "lua/myaddon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New()
+                return _G["META"]
+            end
+            ---@param name string
+            function UseName(name)
+                out_name = name
+            end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+                UseName(NAME)
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/myaddon/meta/probe.lua",
+            r#"
+            NAME = "ProbeA"
+            local M = exmeta.New()
+            function M:GetValue()
+                return 1
+            end
+            "#,
+        );
+        let reader_file = ws.def_file(
+            "lua/myaddon/other.lua",
+            r#"
+            ---@type string
+            local as_string = NAME
+            ---@type number
+            local as_number = NAME
+            out_len = #as_string
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("myaddon/sh_loader.lua")
+            exmeta.LoadFile("myaddon/meta/probe.lua")
+            out_global = ProbeA:GetValue()
+            "#,
+        );
+
+        let type_mismatch = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::ParamTypeMismatch.get_name().to_string(),
+        ));
+        let assign_mismatch = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::AssignTypeMismatch.get_name().to_string(),
+        ));
+        let loader_diagnostics = ws
+            .analysis
+            .diagnose_file(loader_file, CancellationToken::new())
+            .unwrap_or_default();
+        assert!(
+            !loader_diagnostics.iter().any(|d| d.code == type_mismatch),
+            "the loader's `NAME` argument must keep its string type, got {loader_diagnostics:?}"
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_name"), "string");
+        assert_eq!(humanized_expr(&mut ws, "out_global"), "1");
+        let reader_diagnostics = ws
+            .analysis
+            .diagnose_file(reader_file, CancellationToken::new())
+            .unwrap_or_default();
+        let mismatched = reader_diagnostics
+            .iter()
+            .filter(|d| d.code == assign_mismatch)
+            .count();
+        assert_eq!(
+            mismatched, 1,
+            "reading `NAME` as a number must still be reported, got {reader_diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn test_own_member_shadows_metatable_index() {
         let mut ws = VirtualWorkspace::new();
         ws.def(
@@ -4000,6 +4768,397 @@ mod test {
             messages.is_empty(),
             "declared members resolve on the registered receiver: {messages:?}"
         );
+    }
+
+    #[test]
+    fn test_phase2_file_scoped_class_loader_call_operator_dot_form_matches_colon() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/myaddon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New()
+                return _G["META"]
+            end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+            "#,
+        );
+        let colon_file = ws.def_file(
+            "lua/myaddon/meta/colon_light.lua",
+            r#"
+            NAME = "ColonLight"
+            do
+                local exmeta = { New = function() return {} end }
+                local M = exmeta.New()
+                ---@param data number
+                function M:__call(data) return data end
+            end
+            local reassigned = exmeta.New()
+            reassigned = {}
+            ---@param data boolean
+            function reassigned:__call(data) return data end
+            local M = exmeta.New()
+            M.Tint = "red"
+            ---@param data string
+            function M:__call(data)
+                local tint = self.Tint
+                return tint
+            end
+            "#,
+        );
+        let dot_file = ws.def_file(
+            "lua/myaddon/meta/dot_light.lua",
+            r#"
+            NAME = "DotLight"
+            local M = exmeta.New()
+            M.Tint = "blue"
+            ---@param data string
+            function M.__call(self, data)
+                local tint = self.Tint
+                return tint
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/myaddon/meta/plain_light.lua",
+            r#"
+            NAME = "PlainLight"
+            local M = exmeta.New()
+            M.Watts = 60
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("myaddon/sh_loader.lua")
+            exmeta.LoadFile("myaddon/meta/colon_light.lua")
+            exmeta.LoadFile("myaddon/meta/dot_light.lua")
+            exmeta.LoadFile("myaddon/meta/plain_light.lua")
+
+            out_colon_tint = ColonLight().Tint
+            out_dot_tint = DotLight().Tint
+            out_plain_watts = PlainLight.Watts
+            local with_colon = ColonLight("warm")
+            local with_dot = DotLight("warm")
+            out_colon_arg = with_colon.Tint
+            out_dot_arg = with_dot.Tint
+            "#,
+        );
+
+        assert_eq!(humanized_expr(&mut ws, "out_colon_tint"), "\"red\"");
+        assert_eq!(humanized_expr(&mut ws, "out_dot_tint"), "\"blue\"");
+        assert_eq!(humanized_expr(&mut ws, "out_colon_arg"), "\"red\"");
+        assert_eq!(humanized_expr(&mut ws, "out_dot_arg"), "\"blue\"");
+        assert_eq!(humanized_expr(&mut ws, "out_plain_watts"), "60");
+
+        let consumer_file = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_file_id(&ws.virtual_url_generator.new_uri("lua/autorun/sh_init.lua"))
+            .expect("consumer file");
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(consumer_file, CancellationToken::new())
+            .unwrap_or_default();
+        let code_of =
+            |code: DiagnosticCode| Some(NumberOrString::String(code.get_name().to_string()));
+        let missing: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == code_of(DiagnosticCode::MissingParameter))
+            .collect();
+        assert_eq!(
+            missing.len(),
+            2,
+            "only the argument-less calls may report a missing parameter, got {diagnostics:?}"
+        );
+        for diagnostic in &missing {
+            assert!(
+                diagnostic.message.contains("data"),
+                "the missing parameter must be the declared one, not the dot form's explicit self: {}",
+                diagnostic.message
+            );
+        }
+
+        for (file_id, name) in [(colon_file, "colon"), (dot_file, "dot")] {
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(file_id, CancellationToken::new())
+                .unwrap_or_default();
+            let nil_checks = diagnostics
+                .iter()
+                .filter(|d| d.code == code_of(DiagnosticCode::NeedCheckNil))
+                .count();
+            assert_eq!(
+                nil_checks, 0,
+                "the {name} form's self member reads must not be flagged, got {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_phase2_file_scoped_class_loader_does_not_leak_between_files() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/myaddon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New()
+                return _G["META"]
+            end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+            "#,
+        );
+        let alpha_file = ws.def_file(
+            "lua/myaddon/meta/alpha.lua",
+            r#"
+            NAME = "Alpha"
+            local Obj = exmeta.New()
+            Obj.AlphaOnly = 1
+            function Obj:GetAlpha()
+                return self.AlphaOnly
+            end
+            "#,
+        );
+        let beta_file = ws.def_file(
+            "lua/myaddon/meta/beta.lua",
+            r#"
+            NAME = "Beta"
+            local Obj = exmeta.New()
+            Obj.BetaOnly = 2
+            function Obj:GetBeta()
+                return self.BetaOnly
+            end
+            "#,
+        );
+        let gamma_file = ws.def_file(
+            "lua/myaddon/meta/gamma.lua",
+            r#"
+            NAME = "Gamma"
+            local Obj = exmeta.New()
+            Obj:GetBeta()
+            local _ = Obj.BetaOnly
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("myaddon/sh_loader.lua")
+            exmeta.LoadFile("myaddon/meta/alpha.lua")
+            exmeta.LoadFile("myaddon/meta/beta.lua")
+            exmeta.LoadFile("myaddon/meta/gamma.lua")
+            out_alpha = Alpha:GetAlpha()
+            out_beta = Beta:GetBeta()
+            "#,
+        );
+        ws.enable_check(DiagnosticCode::UndefinedMethod);
+        ws.enable_check(DiagnosticCode::UndefinedField);
+        let control_file = ws.def_file("lua/autorun/sh_control.lua", "local t = {}\nt:Missing()\n");
+
+        let undef_method = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::UndefinedMethod.get_name().to_string(),
+        ));
+        let undef_field = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::UndefinedField.get_name().to_string(),
+        ));
+        for (file_id, clean) in [
+            (control_file, false),
+            (alpha_file, true),
+            (beta_file, true),
+            (gamma_file, false),
+        ] {
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(file_id, CancellationToken::new())
+                .unwrap_or_default();
+            let reported = diagnostics
+                .iter()
+                .any(|d| d.code == undef_method || d.code == undef_field);
+            assert_eq!(
+                reported, !clean,
+                "unexpected undefined member diagnostics in {file_id:?}: {diagnostics:?}"
+            );
+        }
+        assert_eq!(humanized_expr(&mut ws, "out_alpha"), "1");
+        assert_eq!(humanized_expr(&mut ws, "out_beta"), "2");
+    }
+
+    #[test]
+    fn loader_prototype_default_keeps_runtime_ref_alternatives() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        config.gmod.infer_dynamic_fields = true;
+        config.gmod.dynamic_fields_global = true;
+        ws.update_emmyrc(config);
+        ws.def_gmod_call_arg_builtins();
+        ws.enable_check(DiagnosticCode::UndefinedMethod);
+        let loader = r#"
+            exmeta = {}
+            function exmeta.New() return _G["META"] end
+            function exmeta.LoadFile(filename, tableName)
+                tableName = tableName or "META"
+                NAME, BASE = nil, nil
+                _G[tableName] = {}
+                include(filename)
+            end
+        "#;
+        let docs = r#"
+            ---@class ScopedMaterial
+            ---@class ScopedTexture
+            ---@class ChangedScopedTexture
+            ---@class ScopeAuthorityProperties
+            ---@field Shape? string|ScopedMaterial
+            ---@field Texture? string
+            ---@class ScopeAuthorityExample: ScopeAuthorityProperties
+            ---@field MustRemainString string
+            ---@return ScopedMaterial
+            function MakeScopedMaterial() end
+            ---@return ScopedTexture
+            function MakeScopedTexture() end
+            ---@return ChangedScopedTexture
+            function ChangeScopedTexture() end
+        "#;
+        let loaded = r#"
+            NAME = "ScopeAuthorityExample"
+            ---@type ScopeAuthorityExample
+            local Proto = exmeta.New()
+            Proto.Shape = "blank"
+            Proto.Texture = "default"
+            Proto.ScalarOnly = "literal"
+            Proto.MustRemainString = 7
+
+            function Proto:Initialize()
+                ---@type ScopeAuthorityExample
+                local base = getmetatable(self).__index
+                if isstring(base.Shape) then
+                    base.Shape = MakeScopedMaterial()
+                end
+                if self.HasTexture then
+                    self.Texture = MakeScopedTexture()
+                end
+            end
+
+            function Proto:LoaderOnlyMember() return "method" end
+        "#;
+        let caller = r#"
+            include("myaddon/sh_loader.lua")
+            exmeta.LoadFile("myaddon/meta/example.lua")
+        "#;
+        let observer = r#"
+            ---@param value ScopeAuthorityExample
+            function observe_authority(value)
+                local observed_shape = value.Shape
+                local observed_texture = value.Texture
+                local observed_default = value.ScalarOnly
+                local observed_method = value:LoaderOnlyMember()
+                value:NotOnThisClass()
+            end
+        "#;
+        let files = [
+            ("lua/myaddon/sh_loader.lua", loader),
+            ("lua/myaddon/meta/example.lua", loaded),
+            ("lua/autorun/sh_docs.lua", docs),
+            ("lua/autorun/sh_init.lua", caller),
+            ("lua/autorun/sh_observer.lua", observer),
+        ];
+        ws.def_files(files.to_vec());
+        let observed_uri = ws
+            .virtual_url_generator
+            .new_uri("lua/autorun/sh_observer.lua");
+        let observed_file = ws
+            .analysis
+            .get_file_id(&observed_uri)
+            .expect("observer file");
+        let loaded_uri = ws
+            .virtual_url_generator
+            .new_uri("lua/myaddon/meta/example.lua");
+        let loaded_file = ws.analysis.get_file_id(&loaded_uri).expect("loader target");
+        let display =
+            |ws: &VirtualWorkspace, name: &str| ws.humanize_type(ws.local_ty(observed_file, name));
+        let assert_type = |ws: &VirtualWorkspace, name: &str, parts: [&str; 2]| {
+            let t = display(ws, name);
+            assert!(
+                parts.into_iter().all(|part| t.contains(part)),
+                "{name}: {t}"
+            );
+        };
+        assert_type(&ws, "observed_shape", ["blank", "ScopedMaterial"]);
+        assert_type(&ws, "observed_texture", ["default", "ScopedTexture"]);
+        assert_eq!(display(&ws, "observed_default"), "\"literal\"");
+        assert_eq!(display(&ws, "observed_method"), "\"method\"");
+        let code = Some(NumberOrString::String(
+            DiagnosticCode::UndefinedMethod.get_name().into(),
+        ));
+        let errors = ws
+            .analysis
+            .diagnose_file(observed_file, CancellationToken::new())
+            .unwrap_or_default();
+        let errors: Vec<_> = errors.iter().filter(|d| d.code == code).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("NotOnThisClass"));
+        let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("ScopeAuthorityExample"));
+        let members = ws
+            .get_db_mut()
+            .get_member_index()
+            .get_members(&owner)
+            .unwrap();
+        for key in ["Shape", "Texture"] {
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m.get_key() == &LuaMemberKey::name(key)
+                        && m.get_file_id() == loaded_file
+                        && m.is_loader_default())
+            );
+        }
+        assert!(
+            members
+                .iter()
+                .any(|m| m.get_key() == &LuaMemberKey::name("ScalarOnly")
+                    && m.get_file_id() == loaded_file
+                    && !m.is_loader_default())
+        );
+
+        let shifted = format!("-- Shift without changing the loader role.\n{loaded}");
+        ws.analysis
+            .update_file_by_uri(&loaded_uri, Some(shifted))
+            .expect("shift target");
+        assert_type(&ws, "observed_texture", ["default", "ScopedTexture"]);
+        let actual_edit = loaded.replace(
+            "self.Texture = MakeScopedTexture()",
+            "self.Texture = ChangeScopedTexture()",
+        );
+        assert_ne!(actual_edit, loaded);
+        ws.analysis
+            .update_file_by_uri(&loaded_uri, Some(actual_edit))
+            .expect("change runtime writer");
+        assert_type(&ws, "observed_texture", ["default", "ChangedScopedTexture"]);
+        assert!(!display(&ws, "observed_texture").contains("|ScopedTexture"));
+        ws.analysis
+            .update_file_by_uri(&loaded_uri, Some(loaded.to_owned()))
+            .expect("revert target");
+        assert_type(&ws, "observed_texture", ["default", "ScopedTexture"]);
+        assert!(!display(&ws, "observed_texture").contains("ChangedScopedTexture"));
     }
 
     fn humanized_expr(ws: &mut VirtualWorkspace, expr: &str) -> String {

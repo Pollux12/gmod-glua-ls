@@ -11,7 +11,7 @@ pub use load_path_rename::{LoadPathEdit, load_path_rename_edits};
 use rowan::TextRange;
 
 use crate::{
-    FileId,
+    FileId, GmodStateMask,
     db_index::derivation::{self, FactKey, Fingerprint},
 };
 
@@ -24,6 +24,8 @@ pub enum LuaDependencyKind {
     CompileFile,
     AddCSLuaFile,
     IncludeCS,
+    /// A forwarded load whose reach depends on how the wrapper is called.
+    Dispatched,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +33,10 @@ pub struct LuaDependencySite {
     pub source_file_id: FileId,
     pub target_file_id: Option<FileId>,
     pub kind: LuaDependencyKind,
+    /// The realms the site's call reaches, when forwarding narrowed them.
+    pub realms: Option<GmodStateMask>,
+    /// Whether running this site's target gives the call a value.
+    pub returns_result: bool,
     pub path: Option<String>,
     /// Resolver-equivalent path keys retained while resolved so target removal
     /// can transition this site into the reverse unresolved index without a scan.
@@ -48,6 +54,8 @@ impl Hash for LuaDependencySite {
             source_file_id,
             target_file_id,
             kind,
+            realms,
+            returns_result,
             path,
             path_keys,
             original_expr,
@@ -57,6 +65,8 @@ impl Hash for LuaDependencySite {
         source_file_id.hash(state);
         target_file_id.hash(state);
         kind.hash(state);
+        realms.hash(state);
+        returns_result.hash(state);
         path.hash(state);
         path_keys.hash(state);
         original_expr.hash(state);
@@ -73,6 +83,8 @@ impl LuaDependencySite {
             source_file_id,
             target_file_id: _,
             kind,
+            realms,
+            returns_result,
             path,
             path_keys,
             original_expr,
@@ -81,6 +93,8 @@ impl LuaDependencySite {
         } = self;
         *source_file_id == other.source_file_id
             && *kind == other.kind
+            && *realms == other.realms
+            && *returns_result == other.returns_result
             && *path == other.path
             && *path_keys == other.path_keys
             && *original_expr == other.original_expr
@@ -105,9 +119,11 @@ pub struct LuaDependencyIndex {
     /// Normalized target path key -> unresolved callers.
     unresolved_dependents_by_path_key: CowShards<String, HashSet<FileId>>,
     /// The sites a file's removal unresolved, so re-indexing it can put them
-    /// back. Keyed by the removed target; each entry is the site's source file
-    /// and the path it named.
-    unresolved_by_removal: CowCell<HashMap<FileId, Vec<(FileId, Option<String>)>>>,
+    /// back. Keyed by the removed target; each entry is a flipped site's
+    /// location and identity, so a relink restores only what the removal
+    /// flipped, not every site sharing its source and path.
+    unresolved_by_removal:
+        CowCell<HashMap<FileId, Vec<(DependencySiteLocation, LuaDependencySite)>>>,
     /// The sites derivations added, per source file, so a re-run can take
     /// them back without the source layer's.
     derived_sites: CowShards<FileId, Vec<LuaDependencySite>>,
@@ -309,6 +325,19 @@ impl LuaDependencyIndex {
                 continue;
             }
             for path_key in &site.path_keys {
+                // Another unresolved site of the same source can name the same
+                // key; the source stays indexed while one does.
+                let referenced_elsewhere = self
+                    .dependency_sites
+                    .get(&site.source_file_id)
+                    .is_some_and(|source_sites| {
+                        source_sites.iter().any(|other| {
+                            other.target_file_id.is_none() && other.path_keys.contains(path_key)
+                        })
+                    });
+                if referenced_elsewhere {
+                    continue;
+                }
                 let should_remove = self
                     .unresolved_dependents_by_path_key
                     .get_mut(path_key)
@@ -415,19 +444,31 @@ impl LuaDependencyIndex {
         };
 
         let mut restored: Vec<(FileId, usize, LuaDependencySite)> = Vec::new();
-        for (source_file_id, path) in unresolved_by_removal {
-            let Some(sites) = self.dependency_sites.get_mut(&source_file_id) else {
+        for (location, snapshot) in unresolved_by_removal {
+            let Some(sites) = self.dependency_sites.get_mut(&location.source_file_id) else {
                 continue;
             };
-            for (site_index, site) in sites.iter_mut().enumerate() {
-                if site.target_file_id.is_some() || site.path != path {
-                    continue;
+            // The flipped site at its own position, or where a re-index of
+            // the source left the same site; a site only sharing its path is
+            // not restored.
+            let site_index = match sites.get(location.site_index) {
+                Some(site) if site.target_file_id.is_none() && site.is_same_site(&snapshot) => {
+                    Some(location.site_index)
                 }
-                derivation::note_write(|| FactKey::Dependency(source_file_id));
-                let unresolved = site.clone();
-                site.target_file_id = Some(target_file_id);
-                restored.push((source_file_id, site_index, unresolved));
-            }
+                _ => sites
+                    .iter()
+                    .enumerate()
+                    .find(|(_, site)| site.target_file_id.is_none() && site.is_same_site(&snapshot))
+                    .map(|(site_index, _)| site_index),
+            };
+            let Some(site_index) = site_index else {
+                continue;
+            };
+            let site = &mut sites[site_index];
+            derivation::note_write(|| FactKey::Dependency(location.source_file_id));
+            let unresolved = site.clone();
+            site.target_file_id = Some(target_file_id);
+            restored.push((location.source_file_id, site_index, unresolved));
         }
         if restored.is_empty() {
             return;
@@ -475,7 +516,7 @@ impl LuaDependencyIndex {
             site.target_file_id = None;
             derivation::note_write(|| FactKey::Dependency(location.source_file_id));
             Self::index_unresolved_site(unresolved_dependents_by_path_key, site);
-            flipped.push((location.source_file_id, site.path.clone()));
+            flipped.push((location, site.clone()));
         }
         if !flipped.is_empty() {
             self.unresolved_by_removal.insert(target_file_id, flipped);
@@ -582,6 +623,28 @@ mod tests {
     use super::{LuaDependencyIndex, LuaDependencyKind, LuaDependencySite};
     use crate::{FileId, db_index::LuaIndex};
 
+    fn site(
+        source_file_id: FileId,
+        target_file_id: Option<FileId>,
+        kind: LuaDependencyKind,
+        path: &str,
+        start: u32,
+        end: u32,
+    ) -> LuaDependencySite {
+        LuaDependencySite {
+            source_file_id,
+            target_file_id,
+            kind,
+            realms: None,
+            returns_result: true,
+            path: Some(path.to_string()),
+            path_keys: vec![path.to_string()],
+            original_expr: format!("include(\"{path}\")"),
+            call_range: TextRange::new(TextSize::new(start), TextSize::new(end)),
+            range: TextRange::new(TextSize::new(start), TextSize::new(end)),
+        }
+    }
+
     #[test]
     fn batch_removal_preserves_surviving_dependency_edges() {
         let removed = FileId::new(1);
@@ -596,6 +659,8 @@ mod tests {
             source_file_id: surviving,
             target_file_id: Some(removed),
             kind: LuaDependencyKind::Include,
+            realms: None,
+            returns_result: true,
             path: Some("removed.lua".to_string()),
             path_keys: vec!["removed.lua".to_string()],
             original_expr: "include(\"removed\")".to_string(),
@@ -634,6 +699,8 @@ mod tests {
             source_file_id,
             target_file_id,
             kind: LuaDependencyKind::Include,
+            realms: None,
+            returns_result: true,
             path: path.map(str::to_string),
             path_keys: path.into_iter().map(str::to_string).collect(),
             original_expr: "include(...)".to_string(),
@@ -660,6 +727,8 @@ mod tests {
             source_file_id: source,
             target_file_id,
             kind: LuaDependencyKind::Include,
+            realms: None,
+            returns_result: true,
             path: Some(path.to_string()),
             path_keys: vec![path.to_string()],
             original_expr: "include(...)".to_string(),
@@ -698,6 +767,8 @@ mod tests {
                 source_file_id: FileId::new(id),
                 target_file_id: None,
                 kind: LuaDependencyKind::Include,
+                realms: None,
+                returns_result: true,
                 path: Some(path.clone()),
                 path_keys: vec![path],
                 original_expr: "include(...)".to_string(),
@@ -710,6 +781,8 @@ mod tests {
             source_file_id: matched,
             target_file_id: None,
             kind: LuaDependencyKind::Include,
+            realms: None,
+            returns_result: true,
             path: Some("target.lua".to_string()),
             path_keys: vec!["target.lua".to_string()],
             original_expr: "include(...)".to_string(),
@@ -734,6 +807,8 @@ mod tests {
             source_file_id: source,
             target_file_id: Some(target),
             kind: LuaDependencyKind::Include,
+            realms: None,
+            returns_result: true,
             path: Some("target.lua".to_string()),
             path_keys: vec!["target.lua".to_string()],
             original_expr: "MyInclude(\"target.lua\")".to_string(),
@@ -758,6 +833,8 @@ mod tests {
                 source_file_id: FileId::new(id),
                 target_file_id: Some(FileId::new(10_000 + id)),
                 kind: LuaDependencyKind::Include,
+                realms: None,
+                returns_result: true,
                 path: Some(path.clone()),
                 path_keys: vec![path],
                 original_expr: "include(...)".to_string(),
@@ -772,6 +849,8 @@ mod tests {
             source_file_id: matched_source,
             target_file_id: Some(matched_target),
             kind: LuaDependencyKind::CompileFile,
+            realms: None,
+            returns_result: true,
             path: Some("target.lua".to_string()),
             path_keys: vec!["target.lua".to_string()],
             original_expr: "CompileFile(... )()".to_string(),
@@ -790,6 +869,164 @@ mod tests {
             index.get_dependency_sites(&FileId::new(1_999)).unwrap()[0].target_file_id,
             Some(FileId::new(11_999))
         );
+    }
+
+    /// A load call a config classifies as require-like records two sites at
+    /// one range: the declaration walk's `Require` site, which module
+    /// resolution leaves unresolved, beside the annotated `Include` site.
+    /// Re-indexing the target must restore only the site its removal flipped.
+    #[test]
+    fn relink_restores_only_the_sites_the_removal_flipped() {
+        let source = FileId::new(1);
+        let target = FileId::new(2);
+        let mut index = LuaDependencyIndex::new();
+        index.add_dependency_site(site(
+            source,
+            None,
+            LuaDependencyKind::Require,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+        index.add_dependency_site(site(
+            source,
+            Some(target),
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+
+        index.remove(target);
+        index.relink_unresolved_target(target);
+
+        let sites = index.get_dependency_sites(&source).unwrap();
+        assert_eq!(sites[0].target_file_id, None);
+        assert_eq!(sites[1].target_file_id, Some(target));
+        assert_eq!(index.get_sites_loading(target).count(), 1);
+        assert_eq!(
+            index.collect_unresolved_path_dependents(["sh_init.lua".to_string()]),
+            vec![source]
+        );
+    }
+
+    #[test]
+    fn relink_restores_each_flipped_site_sharing_a_path() {
+        let source = FileId::new(1);
+        let target = FileId::new(2);
+        let mut index = LuaDependencyIndex::new();
+        index.add_dependency_site(site(
+            source,
+            Some(target),
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+        index.add_dependency_site(site(
+            source,
+            Some(target),
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            30,
+            43,
+        ));
+
+        index.remove(target);
+        index.relink_unresolved_target(target);
+
+        let sites = index.get_dependency_sites(&source).unwrap();
+        assert_eq!(sites[0].target_file_id, Some(target));
+        assert_eq!(sites[1].target_file_id, Some(target));
+        assert_eq!(index.get_sites_loading(target).count(), 2);
+        assert!(
+            index
+                .collect_unresolved_path_dependents(["sh_init.lua".to_string()])
+                .is_empty()
+        );
+    }
+
+    /// A source re-indexed while the target is away builds its own sites;
+    /// relink must not resolve them by the path the removed sites named.
+    #[test]
+    fn relink_ignores_sites_a_source_reindex_created_after_the_removal() {
+        let source = FileId::new(1);
+        let target = FileId::new(2);
+        let mut index = LuaDependencyIndex::new();
+        index.add_dependency_site(site(
+            source,
+            None,
+            LuaDependencyKind::Require,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+        index.add_dependency_site(site(
+            source,
+            Some(target),
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+
+        index.remove(target);
+        index.remove(source);
+        index.add_dependency_site(site(
+            source,
+            None,
+            LuaDependencyKind::Require,
+            "sh_init.lua",
+            18,
+            31,
+        ));
+        index.add_dependency_site(site(
+            source,
+            None,
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            18,
+            31,
+        ));
+
+        index.relink_unresolved_target(target);
+
+        let sites = index.get_dependency_sites(&source).unwrap();
+        assert_eq!(sites[0].target_file_id, None);
+        assert_eq!(sites[1].target_file_id, None);
+    }
+
+    /// Two scans can record one call as sites distinct only by their target.
+    /// Relink restores the flipped one at its own position, not the first
+    /// site sharing its identity.
+    #[test]
+    fn relink_restores_a_flipped_duplicate_at_its_own_position() {
+        let source = FileId::new(1);
+        let target = FileId::new(2);
+        let mut index = LuaDependencyIndex::new();
+        index.add_dependency_site(site(
+            source,
+            None,
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+        index.add_dependency_site(site(
+            source,
+            Some(target),
+            LuaDependencyKind::Include,
+            "sh_init.lua",
+            8,
+            21,
+        ));
+
+        index.remove(target);
+        index.relink_unresolved_target(target);
+
+        let sites = index.get_dependency_sites(&source).unwrap();
+        assert_eq!(sites[0].target_file_id, None);
+        assert_eq!(sites[1].target_file_id, Some(target));
     }
 }
 

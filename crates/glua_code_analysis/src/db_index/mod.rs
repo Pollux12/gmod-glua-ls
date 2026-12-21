@@ -692,6 +692,7 @@ impl DbIndex {
             | K::TypeContrib(_)
             | K::SubTypes(_)
             | K::HasSubTypes(_)
+            | K::HasNominalSubtypeEvidence(_)
             | K::BoundDecls(..)
             | K::DeclClaim(_)
             | K::MemberCollection(_)
@@ -777,6 +778,8 @@ impl DbIndex {
             | K::VguiParentCallFiles
             | K::VguiRelations(_) => self.gmod_class_index.fact_fingerprint(key),
             K::GmodInferFile(_)
+            | K::GmodLoaderClassPlan(_)
+            | K::GmodLoaderBindings(_)
             | K::GmodRealm(_)
             | K::GmodRealmAt(..)
             | K::GmodMemberRealmAt(..)

@@ -56,7 +56,7 @@ pub(crate) fn evaluate_load_call_sites(db: &mut DbIndex, context: &mut AnalyzeCo
         return;
     }
     let roles = call_role_entries(db);
-    collect_annotated_call_sites_with(db, context, &roles.roles, true, false);
+    collect_annotated_call_sites_with(db, context, &roles, true, false);
 }
 
 /// One file's hook, system and realm metadata, read off the index; `None`
@@ -103,6 +103,7 @@ pub(crate) fn apply_pre(
     let file_id = in_filed_tree.file_id;
     synthesize_vgui_registrations(db, context, &[file_id], VguiSynthesisPhase::Bind);
     bind_published_scope_bases(db, file_id, &published_bases);
+    apply_file_scoped_loader_class(db, file_id);
 
     if let Some((hook_sites, system_metadata, gm_method_realms)) = hook_metadata {
         db.get_gmod_infer_index_mut()
@@ -206,7 +207,7 @@ pub(crate) fn evaluate_class_call_sites(db: &mut DbIndex, context: &mut AnalyzeC
         return;
     }
     let roles = call_role_entries(db);
-    collect_annotated_call_sites_with(db, context, &roles.roles, false, true);
+    collect_annotated_call_sites_with(db, context, &roles, false, true);
 }
 
 /// One file's synthesized scripted-class members, registrations and numeric

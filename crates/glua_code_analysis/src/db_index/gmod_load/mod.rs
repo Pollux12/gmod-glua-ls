@@ -181,6 +181,7 @@ impl From<LuaDependencyKind> for GmodLoadEdgeKind {
             LuaDependencyKind::CompileFile => Self::CompileFile,
             LuaDependencyKind::AddCSLuaFile => Self::AddCSLuaFile,
             LuaDependencyKind::IncludeCS => Self::IncludeCS,
+            LuaDependencyKind::Dispatched => Self::WrapperInclude,
         }
     }
 }

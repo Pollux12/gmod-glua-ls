@@ -1,10 +1,7 @@
 use std::path::PathBuf;
 
-use glua_code_analysis::{DbIndex, LuaDocument, file_path_to_uri};
-use glua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaLiteralExpr, LuaStringToken,
-    LuaSyntaxNode,
-};
+use glua_code_analysis::{DbIndex, FileId, LuaDependencyKind, LuaDocument, file_path_to_uri};
+use glua_parser::{LuaAstToken, LuaStringToken, LuaSyntaxNode};
 use lsp_types::DocumentLink;
 
 pub fn build_links(
@@ -31,8 +28,13 @@ fn try_build_file_link(
     document: &LuaDocument,
     result: &mut Vec<DocumentLink>,
 ) -> Option<()> {
-    if is_require_path(token.clone()).unwrap_or(false) {
-        try_build_module_link(db, token, document, result);
+    if let Some(target_file_id) = linked_file(db, document.get_file_id(), &token) {
+        result.push(DocumentLink {
+            target: Some(db.get_vfs().get_uri(&target_file_id)?.clone()),
+            range: document.to_lsp_range(token.get_range())?,
+            tooltip: None,
+            data: None,
+        });
         return Some(());
     }
 
@@ -80,45 +82,38 @@ fn has_linkable_path_component(path: &str) -> bool {
         .any(|component| !component.is_empty() && component != "." && component != "..")
 }
 
-fn try_build_module_link(
-    db: &DbIndex,
-    token: LuaStringToken,
-    document: &LuaDocument,
-    result: &mut Vec<DocumentLink>,
-) -> Option<()> {
-    let module_path = token.get_value();
-    let module_index = db.get_module_index();
-    let founded_module = module_index.find_module(&module_path)?;
-    let file_id = founded_module.file_id;
-    let vfs = db.get_vfs();
-    let uri = vfs.get_uri(&file_id)?;
+/// The file a load path opens: the dependency site's resolved target, or the
+/// module a `require` path names. Sites sharing the range must agree on one
+/// file; disagreement means the path is ambiguous, so nothing is linked.
+pub fn linked_file(db: &DbIndex, file_id: FileId, token: &LuaStringToken) -> Option<FileId> {
     let range = token.get_range();
-    let lsp_range = document.to_lsp_range(range)?;
-    let document_link = DocumentLink {
-        target: Some(uri.clone()),
-        range: lsp_range,
-        tooltip: None,
-        data: None,
-    };
-
-    result.push(document_link);
-
-    Some(())
-}
-
-pub fn is_require_path(token: LuaStringToken) -> Option<bool> {
-    let call_expr = token
-        .get_parent::<LuaLiteralExpr>()?
-        .get_parent::<LuaCallArgList>()?
-        .get_parent::<LuaCallExpr>()?;
-
-    Some(call_expr.is_require())
+    let sites = db
+        .get_file_dependencies_index()
+        .get_dependency_sites(&file_id)?
+        .iter()
+        .filter(|site| site.range == range);
+    let mut agreed: Option<Option<FileId>> = None;
+    for site in sites {
+        let target = site.target_file_id.or_else(|| {
+            (site.kind == LuaDependencyKind::Require)
+                .then(|| db.get_module_index().find_module(&token.get_value()))
+                .flatten()
+                .map(|module| module.file_id)
+        });
+        match agreed {
+            None => agreed = Some(target),
+            Some(prev) if prev == target => {}
+            Some(_) => return None,
+        }
+    }
+    agreed.flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::handlers::test_lib::{ProviderVirtualWorkspace, check};
+    use glua_parser::LuaAstNode;
     use googletest::prelude::*;
 
     #[gtest]

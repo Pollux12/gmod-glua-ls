@@ -233,6 +233,7 @@ mod test {
             file_id,
             range: TextRange::new(0.into(), 1.into()),
             flag: LuaTypeFlag::None.into(),
+            origin: super::super::LuaLocationOrigin::Range,
         }
     }
 
@@ -448,6 +449,7 @@ mod test {
                 file_id: contributor,
                 range: TextRange::new(0.into(), 1.into()),
                 flag: LuaTypeFlag::None.into(),
+                origin: super::super::LuaLocationOrigin::Range,
             },
         );
         index.bind_type(

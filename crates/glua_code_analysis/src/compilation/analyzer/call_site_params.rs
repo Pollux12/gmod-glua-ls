@@ -34,6 +34,15 @@ enum SignatureLookupKind {
     IncludeReturnedMember,
 }
 
+/// The signatures a member dispatch reaches through an included table, and the
+/// ones it no longer reaches because a later write replaced the include or the
+/// member.
+#[derive(Debug, Default)]
+struct IncludeReturnedMembers {
+    reachable: Vec<LuaSignatureId>,
+    unreachable: Vec<LuaSignatureId>,
+}
+
 #[derive(Debug)]
 struct ReturnedTableInfo {
     member_signatures: Vec<ReturnedMemberSignature>,
@@ -1545,11 +1554,29 @@ fn signature_ids_from_call_prefix(
     {
         return (vec![signature_id], SignatureLookupKind::Direct);
     }
+    let included = match prefix_expr {
+        LuaExpr::NameExpr(name_expr) => signature_ids_from_include_returned_table_member(
+            db,
+            cache,
+            scope,
+            file_id,
+            name_expr,
+            call_position,
+        ),
+        _ => IncludeReturnedMembers::default(),
+    };
+    if !included.reachable.is_empty() {
+        return (
+            included.reachable,
+            SignatureLookupKind::IncludeReturnedMember,
+        );
+    }
     if let LuaExpr::NameExpr(name_expr) = prefix_expr
         && is_local_callee
         && is_unwritten_alias(db, file_id, name_expr, call_position)
         && let Some(signature_id) = super::call_target::call_target_of(db, file_id, call_expr)
             .and_then(|target| target.signature_id())
+            .filter(|signature_id| !included.unreachable.contains(signature_id))
     {
         return (vec![signature_id], SignatureLookupKind::Direct);
     }
@@ -1557,21 +1584,8 @@ fn signature_ids_from_call_prefix(
     let mut signature_ids = super::call_target::call_target_of(db, file_id, call_expr)
         .map(|target| target.inferred)
         .unwrap_or_default();
-    let mut lookup_kind = SignatureLookupKind::InferredCallable;
-    if let LuaExpr::NameExpr(name_expr) = prefix_expr {
-        let include_signature_ids = signature_ids_from_include_returned_table_member(
-            db,
-            cache,
-            scope,
-            file_id,
-            name_expr,
-            call_position,
-        );
-        if !include_signature_ids.is_empty() {
-            signature_ids = include_signature_ids;
-            lookup_kind = SignatureLookupKind::IncludeReturnedMember;
-        }
-    }
+    let lookup_kind = SignatureLookupKind::InferredCallable;
+    signature_ids.retain(|signature_id| !included.unreachable.contains(signature_id));
     signature_ids.sort_unstable_by_key(|signature_id| {
         (signature_id.get_file_id().id, signature_id.get_position())
     });
@@ -1630,34 +1644,34 @@ fn signature_ids_from_include_returned_table_member(
     file_id: FileId,
     name_expr: &LuaNameExpr,
     call_position: TextSize,
-) -> Vec<LuaSignatureId> {
+) -> IncludeReturnedMembers {
     let Some(file_refs) = db.get_reference_index().get_local_reference(&file_id) else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
     let Some(decl_id) = file_refs.get_decl_id(&name_expr.get_range()) else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
     let Some(decl) = db.get_decl_index().get_decl(&decl_id) else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
     if !matches!(decl.extra, LuaDeclExtra::Local { .. }) || decl.get_position() > call_position {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     }
     let Some(root) = db
         .get_vfs()
         .get_syntax_tree(&file_id)
         .map(|tree| tree.get_red_root())
     else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
     let Some(LuaExpr::IndexExpr(index_expr)) = decl
         .get_value_syntax_id()
         .and_then(|syntax_id| syntax_id.to_node_from_root(&root))
         .and_then(LuaExpr::cast)
     else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
-    if file_refs
+    let reassigned = file_refs
         .get_decl_references(&decl_id)
         .is_some_and(|references| {
             references.cells.iter().any(|cell| {
@@ -1666,43 +1680,102 @@ fn signature_ids_from_include_returned_table_member(
                     && cell.range.start() < call_position
                     && !write_only_replaces_absent_callback(&root, cell.range, name_expr)
             })
-        })
-    {
-        return Vec::new();
-    }
+        });
     if !matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_))) {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     }
     let Some(source_expr) = index_expr.get_prefix_expr() else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
 
     let Some(member_id) = exact_source_member_id(db, cache, &source_expr) else {
-        return Vec::new();
+        return IncludeReturnedMembers::default();
     };
     let mut visited = HashSet::default();
     let target_file_ids =
         include_targets_from_member(db, cache, file_id, call_position, member_id, &mut visited);
+    let mut members = IncludeReturnedMembers::default();
+    if reassigned {
+        // The callback was reassigned between its include-sourced value and
+        // the call, so no include target is a sound answer here; mark every
+        // one unreachable so the inferred fallback cannot resurrect it.
+        for target_file_id in target_file_ids {
+            if let Some(returned_table) = returned_table_info(db, scope, target_file_id) {
+                members.unreachable.extend(
+                    returned_table
+                        .member_signatures
+                        .iter()
+                        .map(|member| member.signature_id),
+                );
+            }
+        }
+        return members;
+    }
+    for superseded_file_id in
+        superseded_include_targets(db, cache, file_id, call_position, member_id)
+    {
+        if target_file_ids.contains(&superseded_file_id) {
+            continue;
+        }
+        if let Some(returned_table) = returned_table_info(db, scope, superseded_file_id) {
+            members.unreachable.extend(
+                returned_table
+                    .member_signatures
+                    .iter()
+                    .map(|member| member.signature_id),
+            );
+        }
+    }
     let [target_file_id] = target_file_ids.as_slice() else {
-        return Vec::new();
+        return members;
     };
 
-    returned_table_info(db, scope, *target_file_id)
+    if let Some(returned_table) = returned_table_info(db, scope, *target_file_id) {
+        for member in &returned_table.member_signatures {
+            let visible =
+                stable_visible_member_id_from_history(db, &member.history, file_id, call_position)
+                    == Some(member.member_id);
+            if visible {
+                members.reachable.push(member.signature_id);
+            } else {
+                members.unreachable.push(member.signature_id);
+            }
+        }
+    }
+    members
+}
+
+/// The files the include writes of `member_id` load whose value a later write
+/// of the same scope replaced before `call_position`.
+fn superseded_include_targets(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    caller_file_id: FileId,
+    call_position: TextSize,
+    member_id: LuaMemberId,
+) -> Vec<FileId> {
+    let Some(history) = member_history_item(db, member_id) else {
+        return Vec::new();
+    };
+    let writes = history
+        .get_member_ids()
         .into_iter()
-        .flat_map(|returned_table| {
-            returned_table
-                .member_signatures
-                .iter()
-                .filter_map(|member| {
-                    (stable_visible_member_id_from_history(
-                        db,
-                        &member.history,
-                        file_id,
-                        call_position,
-                    ) == Some(member.member_id))
-                    .then_some(member.signature_id)
-                })
-                .collect::<Vec<_>>()
+        .filter(|write| write.file_id != caller_file_id || write.get_position() < call_position)
+        .collect::<Vec<_>>();
+    let possible = possible_member_assignments_by_scope(db, writes.clone());
+    let mut visited = HashSet::default();
+    writes
+        .into_iter()
+        .filter(|write| !possible.contains(write))
+        .flat_map(|write| {
+            include_targets_from_exact_member(
+                db,
+                cache,
+                caller_file_id,
+                call_position,
+                write,
+                &mut visited,
+            )
         })
         .collect()
 }

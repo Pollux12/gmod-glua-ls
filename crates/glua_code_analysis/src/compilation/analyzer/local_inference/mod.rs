@@ -20,8 +20,9 @@ use crate::{
     compilation::analyzer::AnalyzeContext,
     semantic::{
         LuaInferCache, VarRefId, VarRefRootId, dynamic_field_type_without, get_var_expr_var_ref_id,
-        get_var_ref_type, infer_bind_value_type, infer_expr, infer_true_condition_narrowing,
-        infer_var_type_at_node, resolve_dynamic_field_member, type_name_test,
+        get_var_ref_type, infer_expr, infer_local_context_value_type,
+        infer_true_condition_narrowing, infer_var_type_at_node, resolve_dynamic_field_member,
+        type_name_test,
     },
 };
 
@@ -93,9 +94,11 @@ pub(super) fn stabilize_unknown_locals(
                 continue;
             }
             let expr: LuaExpr = LuaVarExpr::NameExpr(name_expr.clone()).into();
-            let Some(candidate) =
-                infer_bind_value_type(db, context.infer_manager.get_infer_cache(file_id), expr)
-            else {
+            let Some(candidate) = infer_local_context_value_type(
+                db,
+                context.infer_manager.get_infer_cache(file_id),
+                expr,
+            ) else {
                 continue;
             };
             let cache = context.infer_manager.get_infer_cache(file_id);
@@ -455,7 +458,7 @@ fn contextual_type_support(
             LuaInferenceNodeId::TypeOwner(crate::LuaTypeOwner::SyntaxId(InFiled::new(
                 location.file_id,
                 glua_parser::LuaSyntaxId::new(
-                    glua_parser::LuaSyntaxKind::DocTagClass.into(),
+                    location.support_syntax_kind().into(),
                     location.range,
                 ),
             )))

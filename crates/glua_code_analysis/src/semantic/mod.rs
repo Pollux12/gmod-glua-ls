@@ -51,6 +51,7 @@ pub(crate) use infer::get_prefix_expr_signature_id;
 pub(crate) use infer::infer_bind_value_type;
 pub(crate) use infer::infer_expr_list_types;
 pub use infer::infer_index_expr;
+pub(crate) use infer::infer_local_context_value_type;
 pub(crate) use infer::local_call_reference_expectations;
 pub(crate) use infer::narrow::{InferConditionFlow, apply_cast};
 pub use infer::narrow::{
@@ -100,8 +101,8 @@ use semantic_info::{
     infer_expr_semantic_info, infer_node_semantic_info, infer_token_semantic_decl,
     infer_token_semantic_info,
 };
-pub(crate) use type_check::check_type_compact;
 pub(crate) use type_check::is_sub_type_of;
+pub(crate) use type_check::{check_type_compact, get_base_type_id};
 pub use visibility::check_export_visibility;
 use visibility::check_visibility;
 

@@ -167,6 +167,7 @@ impl StageRule {
 pub enum CallRoleKey {
     /// A global call path's annotated roles.
     Path(SmolStr),
+    ClassLoader(SmolStr),
     /// The annotated role presence of methods sharing a receiver method name.
     ReceiverMethod(SmolStr),
     /// The helper body a global function names.
@@ -504,6 +505,8 @@ pub enum FactKey {
     /// The direct subtypes of a type declaration.
     SubTypes(LuaTypeDeclId),
     HasSubTypes(LuaTypeDeclId),
+    /// Whether a proper subtype may reach this id through any supported super edge.
+    HasNominalSubtypeEvidence(LuaTypeDeclId),
     /// The declarations of one file whose stored type names a class.
     BoundDecls(LuaTypeDeclId, FileId),
     /// The positional claim on a local's type.
@@ -652,6 +655,13 @@ pub enum FactKey {
     VguiChain(LuaTypeDeclId),
     /// A file's gmod realm, hook, system and scoped-class metadata.
     GmodInferFile(FileId),
+    /// Stable semantic class-load plan keyed by target, assembled from
+    /// source-owned load-site publications. This aggregate is not a primary
+    /// or positional fact and has no single owning file.
+    GmodLoaderClassPlan(FileId),
+    /// A loaded file's own scoped slot and getter types. GmodPre is its
+    /// only writer; ordinary expression and declaration owners are separate.
+    GmodLoaderBindings(FileId),
     /// A file's realm as the workspace load graph decided it.
     GmodRealm(FileId),
     /// The realm and state mask at one offset of a file, read out of its
@@ -1516,6 +1526,7 @@ impl FactKey {
             K::CallRole(boxed) => match boxed.as_ref() {
                 CallRoleKey::Signature(signature_id) => Some(signature_id.get_file_id()),
                 CallRoleKey::Path(_)
+                | CallRoleKey::ClassLoader(_)
                 | CallRoleKey::ReceiverMethod(_)
                 | CallRoleKey::Global(_)
                 | CallRoleKey::Method(_) => None,
@@ -1538,6 +1549,7 @@ impl FactKey {
             | K::GmodVguiRegistrations(file_id)
             | K::VguiRelations(file_id)
             | K::GmodInferFile(file_id)
+            | K::GmodLoaderBindings(file_id)
             | K::GmodRealm(file_id)
             | K::GmodLoadFile(file_id)
             | K::LoadScan(file_id)
@@ -1584,6 +1596,7 @@ impl FactKey {
             | K::SourceTypeDecl(_)
             | K::SubTypes(_)
             | K::HasSubTypes(_)
+            | K::HasNominalSubtypeEvidence(_)
             | K::TypeDeclScan
             | K::MemberKey(_)
             | K::GlobalPath(_)
@@ -1600,6 +1613,7 @@ impl FactKey {
             | K::GmodInferScan
             | K::GmodSystem(..)
             | K::GmodHookAdds(_)
+            | K::GmodLoaderClassPlan(_)
             | K::NetworkScan
             | K::NetSends(_)
             | K::NetReceives(_)
@@ -3202,6 +3216,7 @@ pub enum FileFact {
     DeclTree,
     FunctionSummaries,
     FilePath,
+    GmodLoaderBindings,
 }
 
 /// Records a read of `file_id`'s `fact`.
@@ -3216,6 +3231,7 @@ pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
         FileFact::DeclTree => FactKey::DeclTree(file_id),
         FileFact::FunctionSummaries => FactKey::FunctionSummaries(file_id),
         FileFact::FilePath => FactKey::FilePath(file_id),
+        FileFact::GmodLoaderBindings => FactKey::GmodLoaderBindings(file_id),
     });
 }
 

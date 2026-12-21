@@ -10,6 +10,11 @@ pub fn union_type(db: &DbIndex, source: LuaType, target: LuaType) -> LuaType {
     union_type_impl(match_source, &source, &target)
 }
 
+pub(super) fn nullable_source(db: &DbIndex, source: &LuaType) -> LuaType {
+    let matching_source = super::super::get_source_real_type(db, source).unwrap_or(source);
+    union_type_impl(matching_source, source, &LuaType::Nil)
+}
+
 /// `union_type` without the alias dereference, for callers that have no `DbIndex`.
 pub(crate) fn union_type_shallow(source: &LuaType, target: &LuaType) -> LuaType {
     union_type_impl(source, source, target)
