@@ -28,13 +28,17 @@ fn try_build_file_link(
     document: &LuaDocument,
     result: &mut Vec<DocumentLink>,
 ) -> Option<()> {
-    if let Some(target_file_id) = linked_file(db, document.get_file_id(), &token) {
-        result.push(DocumentLink {
-            target: Some(db.get_vfs().get_uri(&target_file_id)?.clone()),
-            range: document.to_lsp_range(token.get_range())?,
-            tooltip: None,
-            data: None,
-        });
+    if let Some(load_target) = tracked_load_target(db, document.get_file_id(), &token) {
+        // Only ordinary resource strings may fall back to searching other
+        // workspace roots. A tracked load already has a resolution decision.
+        if let Some(target_file_id) = load_target {
+            result.push(DocumentLink {
+                target: Some(db.get_vfs().get_uri(&target_file_id)?.clone()),
+                range: document.to_lsp_range(token.get_range())?,
+                tooltip: None,
+                data: None,
+            });
+        }
         return Some(());
     }
 
@@ -86,6 +90,16 @@ fn has_linkable_path_component(path: &str) -> bool {
 /// module a `require` path names. Sites sharing the range must agree on one
 /// file; disagreement means the path is ambiguous, so nothing is linked.
 pub fn linked_file(db: &DbIndex, file_id: FileId, token: &LuaStringToken) -> Option<FileId> {
+    tracked_load_target(db, file_id, token).flatten()
+}
+
+// None means this string is not a tracked load argument. Some(None) means
+// it is tracked but unresolved or ambiguous.
+fn tracked_load_target(
+    db: &DbIndex,
+    file_id: FileId,
+    token: &LuaStringToken,
+) -> Option<Option<FileId>> {
     let range = token.get_range();
     let sites = db
         .get_file_dependencies_index()
@@ -103,10 +117,10 @@ pub fn linked_file(db: &DbIndex, file_id: FileId, token: &LuaStringToken) -> Opt
         match agreed {
             None => agreed = Some(target),
             Some(prev) if prev == target => {}
-            Some(_) => return None,
+            Some(_) => return Some(None),
         }
     }
-    agreed.flatten()
+    agreed
 }
 
 #[cfg(test)]
