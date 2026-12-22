@@ -1269,13 +1269,13 @@ fn colon_receiver_expr(call_expr: &LuaCallExpr) -> Option<LuaExpr> {
     index_expr.get_prefix_expr()
 }
 
-enum FormalActual {
+pub(super) enum FormalActual {
     Present(LuaExpr),
     DefinitelyNil,
     PossiblyExpanded,
 }
 
-fn formal_actual_status(
+pub(super) fn formal_actual_status(
     call_expr: &LuaCallExpr,
     call_args: &[LuaExpr],
     signature: &crate::LuaSignature,
@@ -1977,6 +1977,7 @@ fn installer_rhs_locator(
             }
         }
         super::function_summary::InstallerRhsSource::Nil => (None, false),
+        super::function_summary::InstallerRhsSource::Unknown => (None, true),
         super::function_summary::InstallerRhsSource::Definition { range, .. } => {
             (Some(InFiled::new(signature_id.get_file_id(), range)), false)
         }
