@@ -15407,10 +15407,35 @@ GM.TestValue = 1"#,
 
     #[test]
     fn test_derma_define_control_resolves_local_base_variable() {
+        assert_derma_define_control_resolves_local_base(r#"local base = "DFrame""#);
+    }
+
+    #[test]
+    fn test_derma_define_control_resolves_documented_local_base() {
+        assert_derma_define_control_resolves_local_base(
+            r#"---@type "DFrame"
+                local base = "DFrame""#,
+        );
+    }
+
+    fn assert_derma_define_control_resolves_local_base(base_decl: &str) {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = Emmyrc::default();
         emmyrc.gmod.enabled = true;
         ws.update_emmyrc(emmyrc);
+        let source = r#"
+                local class = "MyLocalBaseFrame"
+                BASE_DECL
+                local PANEL = {}
+
+                function PANEL:Init()
+                    self:SetTitle("Hello")
+                    self:SetSize(100, 100)
+                end
+
+                derma.DefineControl(class, "", PANEL, base)
+                "#
+        .replace("BASE_DECL", base_decl);
         let file_ids = ws.def_files(vec![
             (
                 "annotations/vgui_stubs.lua",
@@ -15435,21 +15460,7 @@ GM.TestValue = 1"#,
                 function derma.DefineControl(name, description, tab, derive) end
                 "#,
             ),
-            (
-                "addons/test/lua/vgui/cl_my_frame.lua",
-                r#"
-                local class = "MyLocalBaseFrame"
-                local base = "DFrame"
-                local PANEL = {}
-
-                function PANEL:Init()
-                    self:SetTitle("Hello")
-                    self:SetSize(100, 100)
-                end
-
-                derma.DefineControl(class, "", PANEL, base)
-                "#,
-            ),
+            ("addons/test/lua/vgui/cl_my_frame.lua", &source),
         ]);
         let panel_file = *file_ids.last().expect("panel file");
         let db = ws.analysis.compilation.get_db();

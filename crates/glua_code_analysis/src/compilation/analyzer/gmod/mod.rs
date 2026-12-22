@@ -7463,7 +7463,9 @@ fn registered_panel_base(
         | Some(Some(GmodClassCallLiteral::Boolean(false))) => Some("Panel".to_string()),
         Some(Some(GmodClassCallLiteral::String(name))) if !name.is_empty() => Some(name.clone()),
         Some(_) => match resolve_vgui_arg_type(db, infer_cache, file_id, call, source)? {
-            LuaType::StringConst(name) if !name.is_empty() => Some(name.to_string()),
+            LuaType::StringConst(name) | LuaType::DocStringConst(name) if !name.is_empty() => {
+                Some(name.to_string())
+            }
             LuaType::Nil | LuaType::BooleanConst(false) => Some("Panel".to_string()),
             _ => None,
         },
