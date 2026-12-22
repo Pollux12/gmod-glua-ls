@@ -2587,24 +2587,27 @@ fn collect_documented_named_callback_params(
         let Some(handler) = db.get_signature_index().get_declared(&id) else {
             continue;
         };
-        for (slot, (name, typ)) in contract.get_params().iter().enumerate() {
-            // A variadic contract does not say what this caller supplied.
-            // Do not publish "any" as positive call-site evidence.
-            if name == "..." {
+        let receiver_slots = usize::from(handler.is_colon_define);
+        for (idx, param_name) in handler.params.iter().enumerate() {
+            if param_name == "..." {
                 break;
             }
-            let Some(idx) = slot.checked_sub(usize::from(handler.is_colon_define)) else {
-                continue;
+            // Only a fixed contract proves absent arguments. A variadic tail
+            // does not say what the registration will supply at those slots.
+            let typ = match contract.get_params().get(idx + receiver_slots) {
+                Some((name, _)) if name == "..." => break,
+                Some((_, typ)) => typ.as_ref(),
+                None if contract.is_variadic() => break,
+                None => Some(&LuaType::Nil),
             };
-            let Some(typ) = typ.as_ref().filter(|typ| {
+            let Some(typ) = typ.filter(|typ| {
                 !typ.contain_tpl()
                     && argument_type_is_usable(handler, idx, typ)
                     && !matches!(typ, LuaType::Variadic(_))
             }) else {
                 continue;
             };
-            if idx >= handler.params.len()
-                || handler.param_docs.contains_key(&idx)
+            if handler.param_docs.contains_key(&idx)
                 || is_param_mutated(db, id, idx)
                 || is_installer_param(db, id, idx)
                 || is_filled_param(db, id, idx)

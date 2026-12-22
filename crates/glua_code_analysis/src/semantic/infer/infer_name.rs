@@ -354,9 +354,9 @@ fn try_in_place_ipairs_transform_element_type(
     decl_id: LuaDeclId,
     current_type: &LuaType,
 ) -> Option<LuaType> {
-    if !matches!(current_type, LuaType::Array(_)) {
+    let LuaType::Array(array) = current_type else {
         return None;
-    }
+    };
     let file_id = cache.get_file_id();
     if decl_id.file_id != file_id {
         return None;
@@ -383,9 +383,14 @@ fn try_in_place_ipairs_transform_element_type(
     if read_position < loop_end || is_written_between(db, decl_id, loop_end, read_position) {
         return None;
     }
+    // Rewriting the elements should not disable callback bounds checking.
+    let len = match array.get_len() {
+        LuaArrayLen::CallbackMin(min) => LuaArrayLen::CallbackMin(*min),
+        _ => LuaArrayLen::None,
+    };
     Some(LuaType::Array(Arc::new(LuaArrayType::new(
         element_type,
-        LuaArrayLen::None,
+        len,
     ))))
 }
 

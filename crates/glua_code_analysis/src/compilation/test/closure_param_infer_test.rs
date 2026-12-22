@@ -2949,6 +2949,63 @@ Menu.Show(42)",
     }
 
     #[test]
+    fn named_callbacks_infer_missing_fixed_slots_but_not_variadic_slots() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                ---@param cb fun(payload: string)
+                function RegisterText(cb) end
+                ---@param cb fun()
+                function RegisterNoPayload(cb) end
+                ---@param cb fun(...: any)
+                function RegisterVariadic(cb) end
+
+                function FixedHandler(payload) local fixed_payload = payload end
+                function VariadicHandler(payload) local variadic_payload = payload end
+
+                RegisterText(FixedHandler)
+                RegisterNoPayload(FixedHandler)
+                RegisterText(VariadicHandler)
+                RegisterVariadic(VariadicHandler)
+            "#,
+        );
+        assert_eq!(ws.local_ty(id, "variadic_payload"), LuaType::String);
+        assert_eq!(
+            ws.humanize_type(ws.local_ty(id, "fixed_payload")),
+            "string?"
+        );
+    }
+
+    #[test]
+    fn callback_array_reads_stay_optional_after_in_place_ipairs_transform() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.strict.array_index = false;
+        ws.update_emmyrc(config);
+        let id = ws.def(
+            r#"
+                ---@param callback fun(args: string[])
+                function Register(callback) end
+                function Handler(args)
+                    local items = args
+                    local before = items[1]
+                    for i, value in ipairs(items) do
+                        items[i] = #value
+                    end
+                    local after = items[1]
+                    if #items >= 1 then
+                        local checked = items[1]
+                    end
+                end
+                Register(Handler)
+            "#,
+        );
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "before")), "string?");
+        assert_eq!(ws.local_ty(id, "checked"), LuaType::Integer);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "after")), "integer?");
+    }
+
+    #[test]
     fn a_named_callback_vararg_contract_does_not_publish_unbounded_any() {
         let mut ws = VirtualWorkspace::new();
         let files = ws.def_files(vec![
