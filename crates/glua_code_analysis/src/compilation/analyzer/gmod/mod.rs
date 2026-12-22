@@ -3122,13 +3122,10 @@ fn extract_write_value_text(call_expr: &LuaCallExpr, op: &NetOpDescriptor) -> Op
     Some(trimmed.to_string())
 }
 
-/// Extracts the static bit-width literal from a payload op that declares a
-/// `gmod.net_payload`/`bits` parameter. Returns `None` for ops with no such
-/// parameter, or when the argument is not an integer literal (variable,
-/// expression, runtime computation) — anything else is unknowable at index time
-/// and would produce false-positive mismatches if compared.
-fn extract_bit_width_arg(call_expr: &LuaCallExpr, bits_arg_idx: usize) -> Option<u32> {
-    let arg_expr = call_expr.get_args_list()?.get_args().nth(bits_arg_idx)?;
+/// Reads an explicit positive integer wire size, leaving runtime expressions
+/// and omitted arguments unknown.
+fn extract_positive_u32_arg(call_expr: &LuaCallExpr, arg_idx: usize) -> Option<u32> {
+    let arg_expr = call_expr.get_args_list()?.get_args().nth(arg_idx)?;
     let LuaExpr::LiteralExpr(literal_expr) = arg_expr else {
         return None;
     };
