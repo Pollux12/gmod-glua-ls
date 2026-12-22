@@ -14402,6 +14402,156 @@ GM.TestValue = 1"#,
     }
 
     #[gtest]
+    fn vgui_instance_field_guard_keeps_its_own_coordinate_pair() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let project = ws.virtual_url_generator.new_path("coordinate_project");
+        let library = ws.virtual_url_generator.new_path("coordinate_annotations");
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        emmyrc.gmod.infer_dynamic_fields = true;
+        emmyrc.prioritize_gmod_annotations_library(library.to_str().unwrap().to_string());
+        ws.update_emmyrc(emmyrc);
+        ws.enable_check(DiagnosticCode::UndefinedField);
+        ws.analysis.set_workspace_roots([
+            &crate::WorkspaceFolder::new(project.clone(), false),
+            &crate::WorkspaceFolder::new(library.clone(), true),
+        ]);
+
+        let probe = project.join("lua/autorun/client/probe.lua");
+        ws.analysis.update_files_by_path(vec![
+            (
+                library.join("controls.lua"),
+                Some(
+                    r#"
+            ---@class Panel
+            ---@field x number
+            ---@field y number
+            Panel = {}
+            ---@param screenX number
+            ---@param screenY number
+            ---@return number # x
+            ---@return number # y
+            function Panel:ScreenToLocal(screenX, screenY) end
+
+            ---@class DPanel: Panel
+            DPanel = {}
+            vgui = {}
+            ---@generic T: Panel
+            ---@overload fun(classname: string, parent?: Panel, name?: string): Panel?
+            ---@[call_arg("gmod.vgui_panel", "reference")]
+            ---@param classname `T`
+            ---@[call_arg("gmod.vgui_panel", "parent")]
+            ---@param parent Panel?
+            ---@param name string?
+            ---@return (instance) T?
+            function vgui.Create(classname, parent, name) end
+
+            derma = {}
+            ---@generic T: Panel
+            ---@[call_arg("gmod.vgui_panel", "define_control")]
+            ---@param name string
+            ---@param description string
+            ---@[call_arg("gmod.vgui_panel", "table")]
+            ---@param tab T
+            ---@[call_arg("gmod.vgui_panel", "base")]
+            ---@param base string
+            ---@return T
+            function derma.DefineControl(name, description, tab, base) end
+
+            gui = {}
+            ---@return number # x
+            ---@return number # y
+            function gui.MousePos() end
+            ---@return number
+            function gui.MouseX() end
+            ---@return number
+            function gui.MouseY() end
+            MOUSE_LEFT = 1
+            "#
+                    .to_string(),
+                ),
+            ),
+            (
+                project.join("lua/vgui/foreign_panel.lua"),
+                Some(
+                    r#"
+            local class = "Photon2HUD"
+            local base = "DPanel"
+            ---@class Photon2HUD : Panel
+            local PANEL = {}
+            function PANEL:OnMousePressed()
+                self.Dragging = {gui.MouseX() - self.x, gui.MouseY() - self.y}
+            end
+            function PANEL:OnMouseReleased()
+                self.Dragging = nil
+            end
+            function PANEL:Think()
+                if self.Dragging then
+                    local x, y = self.Dragging[1], self.Dragging[2]
+                end
+            end
+            derma.DefineControl(class, "", PANEL, base)
+            "#
+                    .to_string(),
+                ),
+            ),
+            (
+                probe.clone(),
+                Some(
+                    r#"
+            function dispatch_CreateMap(width, height)
+                local map_Menu = vgui.Create("DPanel")
+                map_Menu.Dragging = false
+                map_Menu.Paint = function(self, w, h)
+                    if map_Menu.Dragging then
+                        local mx, my = map_Menu:ScreenToLocal(gui.MousePos())
+                        local dmx, dmy = map_Menu.Dragging[1] - mx, map_Menu.Dragging[2] - my
+                    end
+                end
+                function map_Menu:OnMousePressed(mc)
+                    if mc == MOUSE_LEFT then
+                        map_Menu.Dragging = {map_Menu:ScreenToLocal(gui.MousePos())}
+                    end
+                end
+                function map_Menu:OnMouseReleased(mc)
+                    if mc == MOUSE_LEFT and map_Menu.Dragging then
+                        map_Menu.Dragging = false
+                    end
+                end
+            end
+
+            ---@class KnownCoordinates
+            ---@field x number
+            ---@type KnownCoordinates
+            local incorrect = { x = 0 }
+            local unused = incorrect.absent
+            "#
+                    .to_string(),
+                ),
+            ),
+        ]);
+        let file_id = ws
+            .analysis
+            .get_file_id(&crate::file_path_to_uri(&probe).unwrap())
+            .unwrap();
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap();
+        let undefined_fields: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::UndefinedField.get_name().to_string(),
+                    ))
+            })
+            .map(|diagnostic| diagnostic.message.trim())
+            .collect();
+        assert_eq!(undefined_fields, ["Undefined field `absent`."]);
+    }
+
+    #[gtest]
     fn test_vgui_registered_panel_field_preserves_constructor_subclass() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = Emmyrc::default();
@@ -15253,5 +15403,87 @@ GM.TestValue = 1"#,
             field_type = instance.get_base().clone();
         }
         assert_eq!(field_type, LuaType::Ref(LuaTypeDeclId::global("DImage")));
+    }
+
+    #[test]
+    fn test_derma_define_control_resolves_local_base_variable() {
+        assert_derma_define_control_resolves_local_base(r#"local base = "DFrame""#);
+    }
+
+    #[test]
+    fn test_derma_define_control_resolves_documented_local_base() {
+        assert_derma_define_control_resolves_local_base(
+            r#"---@type "DFrame"
+                local base = "DFrame""#,
+        );
+    }
+
+    fn assert_derma_define_control_resolves_local_base(base_decl: &str) {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        let source = r#"
+                local class = "MyLocalBaseFrame"
+                BASE_DECL
+                local PANEL = {}
+
+                function PANEL:Init()
+                    self:SetTitle("Hello")
+                    self:SetSize(100, 100)
+                end
+
+                derma.DefineControl(class, "", PANEL, base)
+                "#
+        .replace("BASE_DECL", base_decl);
+        let file_ids = ws.def_files(vec![
+            (
+                "annotations/vgui_stubs.lua",
+                r#"
+                ---@meta
+                ---@class Panel
+                local Panel = {}
+                function Panel:SetSize(w, h) end
+
+                ---@class DFrame : Panel
+                local DFrame = {}
+                function DFrame:SetTitle(title) end
+
+                derma = {}
+                ---@[call_arg("gmod.vgui_panel", "define_control")]
+                ---@param name string
+                ---@param description string
+                ---@[call_arg("gmod.vgui_panel", "table")]
+                ---@param tab table
+                ---@[call_arg("gmod.vgui_panel", "base")]
+                ---@param derive string
+                function derma.DefineControl(name, description, tab, derive) end
+                "#,
+            ),
+            ("addons/test/lua/vgui/cl_my_frame.lua", &source),
+        ]);
+        let panel_file = *file_ids.last().expect("panel file");
+        let db = ws.analysis.compilation.get_db();
+        let supers = db
+            .get_type_index()
+            .get_super_types(&LuaTypeDeclId::global("MyLocalBaseFrame"))
+            .expect("MyLocalBaseFrame should have supertype");
+        assert!(
+            supers
+                .iter()
+                .any(|sup| *sup == LuaType::Ref(LuaTypeDeclId::global("DFrame"))),
+            "expected DFrame supertype, got {supers:?}"
+        );
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedMethod);
+        let diags = ws
+            .analysis
+            .diagnose_file(panel_file, CancellationToken::new())
+            .unwrap_or_default();
+        assert!(
+            diags.is_empty(),
+            "expected no undefined-method, got {diags:#?}"
+        );
     }
 }

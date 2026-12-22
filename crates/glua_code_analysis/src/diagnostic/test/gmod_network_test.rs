@@ -55,6 +55,45 @@ mod tests {
     }
 
     #[gtest]
+    fn known_native_method_does_not_borrow_a_same_named_net_helper() {
+        let mut ws = new_gmod_workspace();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodNetMissingNetworkCounterpart);
+
+        let client = ws.def_file(
+            "lua/autorun/client/receiver_identity.lua",
+            r#"
+            ---@class NativeFontExample
+            local NativeFontExample = {}
+            function NativeFontExample:BindFont(value) end
+
+            local helper = {}
+            function helper:BindFont(value)
+                net.Start("HelperFont")
+                net.SendToServer()
+            end
+
+            ---@type NativeFontExample
+            local panel
+            panel:BindFont("non-network")
+
+            helper:BindFont("real-network")
+            "#,
+        );
+        let flows = ws
+            .get_db_mut()
+            .get_gmod_network_index()
+            .get_send_flows_for_message("HelperFont");
+        assert!(flows.iter().any(|(file, flow)| {
+            *file == client && flow.send_display_name.as_str() == "helper:BindFont"
+        }), "{flows:?}");
+        assert!(!flows.iter().any(|(file, flow)| {
+            *file == client && flow.send_display_name.as_str() == "panel:BindFont"
+        }), "{flows:?}");
+    }
+
+    #[gtest]
     fn test_type_mismatch_triggers_warning() {
         let mut ws = new_gmod_workspace();
         ws.analysis

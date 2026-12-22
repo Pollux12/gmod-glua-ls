@@ -1335,10 +1335,11 @@ fn resolve_call_to_function_block(
         return Some(InFiled::new(root_file_id, *block));
     }
 
-    // Dynamic receivers sometimes have no inferable class in Lua source. Keep
-    // existing wrapper support only when the method name maps to exactly one
-    // indexed function body workspace-wide; ambiguity is a hard stop.
-    if call_expr.is_colon_call()
+    // An exact signature without an indexed body (for example a native panel
+    // method) is not a call to some other receiver's same-named Lua helper.
+    // Keep name-only fallback for unresolved, genuinely dynamic receivers.
+    if signature_id.is_none()
+        && call_expr.is_colon_call()
         && let Some(LuaExpr::IndexExpr(index_expr)) = call_expr.get_prefix_expr()
         && let Some(LuaIndexKey::Name(method_token)) = index_expr.get_index_key()
     {
