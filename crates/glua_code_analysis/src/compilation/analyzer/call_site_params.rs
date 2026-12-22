@@ -758,6 +758,19 @@ fn collect_ordinary_params(
             {
                 return;
             }
+            // A declared member is just a representative when more than one
+            // definition is visible. Do not seed one body's parameter on
+            // that basis.
+            if super::call_target::ambiguous_declared_member_signature_ids(
+                db,
+                file,
+                call.get_position(),
+                id,
+            )
+            .is_some()
+            {
+                return;
+            }
         }
         _ => return,
     }
@@ -2553,8 +2566,15 @@ fn callback_array_input(db: &DbIndex, typ: LuaType) -> LuaType {
         })
     };
 
-    let LuaType::Union(ref union) = typ else {
-        return array_arm(&typ).unwrap_or(typ);
+    let resolved;
+    let shape = if matches!(typ, LuaType::Ref(_)) {
+        resolved = crate::resolve_alias_type(db, &typ).typ;
+        &resolved
+    } else {
+        &typ
+    };
+    let LuaType::Union(union) = shape else {
+        return array_arm(shape).unwrap_or(typ);
     };
     // Retain the original union unless at least one array arm changes.
     let mut members = union.types().enumerate();
@@ -2610,6 +2630,15 @@ fn collect_direct_callback_param_types(
             })
     });
     if !has_unannotated_callback_param {
+        return;
+    }
+    if call_expr.get_prefix_expr().is_some_and(|prefix| {
+        call_is_unreachable(
+            db.get_flow_index().get_flow_tree(&file_id),
+            call_expr,
+            prefix.get_syntax_id(),
+        )
+    }) {
         return;
     }
     let callback_args = db.callback_params(callee_signature_id);

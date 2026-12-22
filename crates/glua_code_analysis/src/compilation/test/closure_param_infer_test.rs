@@ -2615,6 +2615,75 @@ mod test {
     }
 
     #[test]
+    fn review126_ordinary_calls_do_not_type_an_ambiguous_member_body() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/sh_replaced_method.lua";
+        let one = r#"
+            local Menu = {}
+            function Menu.Show(value) local first = value end
+            Menu.Show(42)
+        "#;
+        let two = one.replace(
+            "Menu.Show(42)",
+            "function Menu.Show(value) local replacement = value end
+Menu.Show(42)",
+        );
+        let id = ws.def_file(path, &two);
+        assert!(ws.local_ty(id, "first").is_unknown());
+        ws.def_file(path, one);
+        assert_eq!(ws.local_ty(id, "first"), LuaType::Integer);
+        ws.def_file(path, &two);
+        assert!(ws.local_ty(id, "first").is_unknown());
+    }
+
+    #[test]
+    fn review126_direct_callback_evidence_requires_a_live_registration() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/sh_direct_registration.lua";
+        let source = r#"
+            local function Deliver(cb) cb(1) end
+            Deliver(function(value) local live = value end)
+            if false then
+                Deliver(function(value) local gated = value end)
+            end
+        "#;
+        let id = ws.def_file(path, source);
+        assert_eq!(ws.local_ty(id, "live"), LuaType::Integer);
+        assert!(ws.local_ty(id, "gated").is_unknown());
+        ws.def_file(path, &source.replace("if false", "if true"));
+        assert_eq!(ws.local_ty(id, "gated"), LuaType::Integer);
+        ws.def_file(path, source);
+        assert!(ws.local_ty(id, "gated").is_unknown());
+    }
+
+    #[test]
+    fn review126_callback_alias_of_array_union_retains_optional_elements() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+            ---@alias ChoiceList string[]|integer[]
+            ---@param callback fun(args: ChoiceList)
+            function Register(callback) end
+            function Handler(args)
+                local union_item = args[1]
+            end
+            Register(Handler)
+
+            ---@param args ChoiceList
+            function Ordinary(args) local ordinary_item = args[1] end
+        "#,
+        );
+        assert_eq!(
+            ws.local_ty(id, "union_item"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String, LuaType::Nil])
+        );
+        assert_eq!(
+            ws.local_ty(id, "ordinary_item"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+    }
+
+    #[test]
     fn caller_evidence_ignores_unreachable_registry_dispatches() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let dispatch = "lua/autorun/sh_registry_dispatch.lua";
