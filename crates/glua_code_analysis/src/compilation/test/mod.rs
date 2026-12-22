@@ -13,6 +13,7 @@ mod closure_generic;
 mod closure_param_infer_test;
 mod closure_return_test;
 mod collection_promotion_test;
+mod computed_registry_v2_test;
 mod decl_test;
 mod dependency_test;
 mod diagnostic_disable_test;

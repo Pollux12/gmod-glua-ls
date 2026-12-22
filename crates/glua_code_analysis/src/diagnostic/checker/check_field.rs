@@ -524,7 +524,13 @@ fn check_index_expr(
         return Some(());
     }
 
-    if is_dynamic_field(db, semantic_model.get_emmyrc(), &prefix_typ, &field_name) {
+    if is_dynamic_field(
+        db,
+        semantic_model.get_emmyrc(),
+        semantic_model.get_file_id(),
+        &prefix_typ,
+        &field_name,
+    ) {
         if let Some(profile) = profile.as_mut() {
             profile.dynamic_field_skips += 1;
         }
@@ -1743,10 +1749,22 @@ fn table_const_has_only_dynamic_key_members(
     let Some(members) = db.get_member_index().get_members(&owner) else {
         return false;
     };
-    !members.is_empty()
-        && members
-            .iter()
-            .all(|member| matches!(member.get_key(), LuaMemberKey::ExprType(_)))
+    let mut has_open_dynamic_key = false;
+    for member in members.iter() {
+        let LuaMemberKey::ExprType(_) = member.get_key() else {
+            return false;
+        };
+        let member_id = member.get_id();
+        if crate::compilation::analyzer::function_summary::installer_effect_represented(
+            db,
+            member_id.file_id,
+            member_id.get_syntax_id().get_range(),
+        ) != Some(true)
+        {
+            has_open_dynamic_key = true;
+        }
+    }
+    has_open_dynamic_key
 }
 
 fn index_key_is_literal_member(index_key: &LuaIndexKey) -> bool {
@@ -2967,6 +2985,7 @@ fn is_shapeless_table_const(db: &DbIndex, typ: &LuaType) -> bool {
 fn is_dynamic_field(
     db: &DbIndex,
     emmyrc: &crate::Emmyrc,
+    file_id: crate::FileId,
     prefix_typ: &LuaType,
     field_name: &SmolStr,
 ) -> bool {
@@ -2976,7 +2995,8 @@ fn is_dynamic_field(
 
     let index = db.get_dynamic_field_index();
 
-    has_dynamic_field_for_type(db, index, prefix_typ, field_name)
+    let file_scope = (!emmyrc.gmod.dynamic_fields_global).then_some(file_id);
+    has_dynamic_field_for_type(db, index, prefix_typ, field_name, file_scope)
 }
 
 /// Enum members are finite and known, so nil-guard suppression should not
@@ -2996,9 +3016,10 @@ fn has_dynamic_field_for_type(
     index: &crate::DynamicFieldIndex,
     typ: &LuaType,
     field_name: &SmolStr,
+    file_scope: Option<crate::FileId>,
 ) -> bool {
     let mut visited = rustc_hash::FxHashSet::default();
-    has_dynamic_field_for_type_inner(db, index, typ, field_name, false, &mut visited)
+    has_dynamic_field_for_type_inner(db, index, typ, field_name, file_scope, false, &mut visited)
 }
 
 fn has_dynamic_field_for_type_inner(
@@ -3006,6 +3027,7 @@ fn has_dynamic_field_for_type_inner(
     index: &crate::DynamicFieldIndex,
     typ: &LuaType,
     field_name: &SmolStr,
+    file_scope: Option<crate::FileId>,
     direct_only: bool,
     visited: &mut rustc_hash::FxHashSet<LuaType>,
 ) -> bool {
@@ -3015,7 +3037,9 @@ fn has_dynamic_field_for_type_inner(
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => {
             let owner = crate::DynamicFieldOwner::Type(id.clone());
-            if index.has_field(&owner, field_name) || owner_wildcard_covers_any_field(db, &owner) {
+            if index.has_diagnostic_field(&owner, field_name, file_scope, false)
+                || owner_wildcard_covers_any_field(db, &owner, file_scope)
+            {
                 return true;
             }
             // Walk parent types: dynamic fields written on a parent class
@@ -3027,8 +3051,8 @@ fn has_dynamic_field_for_type_inner(
             super_types.iter().any(|super_type| {
                 if let LuaType::Ref(super_id) | LuaType::Def(super_id) = super_type {
                     let owner = crate::DynamicFieldOwner::Type(super_id.clone());
-                    index.has_direct_field(&owner, field_name)
-                        || owner_wildcard_covers_any_field(db, &owner)
+                    index.has_diagnostic_field(&owner, field_name, file_scope, true)
+                        || owner_wildcard_covers_any_field(db, &owner, file_scope)
                 } else {
                     false
                 }
@@ -3039,12 +3063,8 @@ fn has_dynamic_field_for_type_inner(
                 db,
                 crate::DynamicFieldOwner::Table(table_range.clone()),
             );
-            let has_field = if direct_only {
-                index.has_direct_field(&owner, field_name)
-            } else {
-                index.has_field(&owner, field_name)
-            };
-            has_field || owner_wildcard_covers_any_field(db, &owner)
+            index.has_diagnostic_field(&owner, field_name, file_scope, direct_only)
+                || owner_wildcard_covers_any_field(db, &owner, file_scope)
         }
         // A table one call made, or a copy of one, has its own writes and
         // those into the table it was made from, not those into the other
@@ -3054,13 +3074,14 @@ fn has_dynamic_field_for_type_inner(
                 db,
                 crate::DynamicFieldOwner::Table(instance.get_range().clone()),
             );
-            index.has_field(&owner, field_name)
-                || owner_wildcard_covers_any_field(db, &owner)
+            index.has_diagnostic_field(&owner, field_name, file_scope, false)
+                || owner_wildcard_covers_any_field(db, &owner, file_scope)
                 || has_dynamic_field_for_type_inner(
                     db,
                     index,
                     instance.get_base(),
                     field_name,
+                    file_scope,
                     true,
                     visited,
                 )
@@ -3070,20 +3091,51 @@ fn has_dynamic_field_for_type_inner(
             index,
             instance.get_base(),
             field_name,
+            file_scope,
             direct_only,
             visited,
         ),
-        LuaType::TableOf(inner) => {
-            has_dynamic_field_for_type_inner(db, index, inner, field_name, direct_only, visited)
-        }
+        LuaType::TableOf(inner) => has_dynamic_field_for_type_inner(
+            db,
+            index,
+            inner,
+            field_name,
+            file_scope,
+            direct_only,
+            visited,
+        ),
         LuaType::Union(union_type) => union_type.types().any(|t| {
-            has_dynamic_field_for_type_inner(db, index, t, field_name, direct_only, visited)
+            has_dynamic_field_for_type_inner(
+                db,
+                index,
+                t,
+                field_name,
+                file_scope,
+                direct_only,
+                visited,
+            )
         }),
         LuaType::MergedTable(merged) => merged.get_types().iter().any(|t| {
-            has_dynamic_field_for_type_inner(db, index, t, field_name, direct_only, visited)
+            has_dynamic_field_for_type_inner(
+                db,
+                index,
+                t,
+                field_name,
+                file_scope,
+                direct_only,
+                visited,
+            )
         }),
         LuaType::MultiLineUnion(union) => union.get_unions().iter().any(|(t, _)| {
-            has_dynamic_field_for_type_inner(db, index, t, field_name, direct_only, visited)
+            has_dynamic_field_for_type_inner(
+                db,
+                index,
+                t,
+                field_name,
+                file_scope,
+                direct_only,
+                visited,
+            )
         }),
         _ => false,
     }
@@ -3093,13 +3145,17 @@ fn has_dynamic_field_for_type_inner(
 /// name. Two shapes qualify: a mixed table that already has named dynamic fields
 /// (the wildcard extends a known shape), and a pure computed-key registry where
 /// the wildcard is the only information there is.
-fn owner_wildcard_covers_any_field(db: &DbIndex, owner: &crate::DynamicFieldOwner) -> bool {
+fn owner_wildcard_covers_any_field(
+    db: &DbIndex,
+    owner: &crate::DynamicFieldOwner,
+    file_scope: Option<crate::FileId>,
+) -> bool {
     let index = db.get_dynamic_field_index();
-    index.has_wildcard_definitions(owner)
-        && index
+    index.has_wildcard_definitions_in_scope(owner, file_scope)
+        && (index
             .get_fields(owner)
             .is_some_and(|fields| !fields.is_empty())
-        || crate::is_pure_wildcard_registry(db, owner)
+            || crate::is_pure_wildcard_registry(db, owner))
 }
 
 /// The constraint a call-site string template stood in for when `typ` is the
@@ -3117,11 +3173,85 @@ fn placeholder_constraint(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagnosticCode, LuaType, valid_member_cache_key};
-    use crate::VirtualWorkspace;
+    use super::{DiagnosticCode, LuaType, owner_wildcard_covers_any_field, valid_member_cache_key};
+    use crate::{DbIndex, VirtualWorkspace};
     use glua_parser::{LuaAstNode, LuaIndexExpr};
     use lsp_types::NumberOrString;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn review_122_diagnostic_wildcard_respects_the_installer_scope() {
+        let mut db = DbIndex::new();
+        let owner = crate::DynamicFieldOwner::GlobalPath(crate::GlobalId::new("Registry"));
+        let site = crate::InFiled::new(
+            crate::FileId::new(1),
+            rowan::TextRange::new(0.into(), 1.into()),
+        );
+        db.get_dynamic_field_index_mut().set_installed_site(
+            &site,
+            crate::InstalledSiteRecord {
+                bindings: Vec::new(),
+                open_owners: vec![owner.clone()],
+            },
+        );
+        assert!(owner_wildcard_covers_any_field(&db, &owner, None));
+        assert!(owner_wildcard_covers_any_field(
+            &db,
+            &owner,
+            Some(site.file_id)
+        ));
+        assert!(!owner_wildcard_covers_any_field(
+            &db,
+            &owner,
+            Some(crate::FileId::new(2))
+        ));
+    }
+
+    #[test]
+    fn review_122_diagnostic_named_field_respects_the_installer_scope() {
+        let mut db = DbIndex::new();
+        let ty = crate::LuaTypeDeclId::global("Registry");
+        let owner = crate::DynamicFieldOwner::Type(ty.clone());
+        let range = rowan::TextRange::new(0.into(), 1.into());
+        let caller = crate::FileId::new(1);
+        let definition_file = crate::FileId::new(2);
+        let outside = crate::FileId::new(3);
+        let site = crate::InFiled::new(caller, range);
+        let definition = crate::InFiled::new(definition_file, range);
+        let index = db.get_dynamic_field_index_mut();
+        index.set_installed_site(
+            &site,
+            crate::InstalledSiteRecord {
+                bindings: vec![crate::InstalledBinding {
+                    owner: owner.clone(),
+                    field_name: "Siren".into(),
+                    signature_id: crate::LuaSignatureId::new(definition_file, 0.into()),
+                    write_ordinal: 0,
+                    definition: definition.clone(),
+                    rhs: None,
+                    rhs_access: crate::InstalledRhsAccess::Whole,
+                    rhs_unknown: false,
+                    prior_element: None,
+                    conditional: false,
+                    deferred: false,
+                    forwarding: Vec::new(),
+                }],
+                open_owners: Vec::new(),
+            },
+        );
+        index.add_field(&definition, owner.clone(), "Legacy".into(), range);
+        let index = db.get_dynamic_field_index();
+        let receiver = LuaType::Ref(ty);
+        let available = |field: &str, file| {
+            super::has_dynamic_field_for_type(&db, index, &receiver, &field.into(), file)
+        };
+        assert!(available("Siren", None));
+        assert!(available("Siren", Some(caller)));
+        assert!(!available("Siren", Some(definition_file)));
+        assert!(!available("Siren", Some(outside)));
+        assert!(available("Legacy", Some(outside)));
+        assert!(!index.has_diagnostic_field(&owner, "Siren", Some(outside), true));
+    }
 
     #[test]
     fn valid_member_cache_key_should_reject_uncacheable_prefixes() {

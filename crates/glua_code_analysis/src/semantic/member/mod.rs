@@ -39,6 +39,12 @@ pub(crate) use infer_raw_member::{
 pub use infer_raw_member::{infer_raw_member_type, infer_raw_member_type_with_cache};
 use rowan::{TextRange, TextSize};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INSTALLED_DEFINITION_RHS_INFERENCES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 use super::{
     DynamicFieldDefinitionSyntax, InferFailReason, LuaInferCache, SemanticDeclLevel, infer_expr,
     infer_expr_list_value_type_at, infer_node_semantic_decl, infer_table_should_be,
@@ -1030,7 +1036,10 @@ mod tests {
 #[derive(Debug, Clone)]
 pub(crate) struct DynamicFieldResolution {
     pub typ: LuaType,
+    pub base_typ: LuaType,
     pub semantic_decl: Option<LuaSemanticDeclId>,
+    pub installed_present: bool,
+    pub slot_absent_without_runtime: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1039,9 +1048,16 @@ enum DynamicFieldDefinitionVisibility {
     ShapeOnly,
 }
 
+#[derive(Clone)]
+struct InstalledFieldSource {
+    site: InFiled<TextRange>,
+    binding: crate::InstalledBinding,
+}
+
 struct VisibleDynamicFieldDefinition {
     member_id: Option<LuaMemberId>,
     visibility: DynamicFieldDefinitionVisibility,
+    installed: Option<InstalledFieldSource>,
 }
 
 pub(crate) fn resolve_dynamic_field_member(
@@ -1052,6 +1068,26 @@ pub(crate) fn resolve_dynamic_field_member(
     access_position: Option<TextSize>,
 ) -> Result<Option<DynamicFieldResolution>, InferFailReason> {
     resolve_dynamic_field_member_as(db, cache, prefix_type, member_key, access_position, false)
+}
+
+/// Installed dynamic writers of `member_key` alone, without legacy writers.
+pub(crate) fn resolve_installed_dynamic_field_member_as(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    member_key: &LuaMemberKey,
+    access_position: Option<TextSize>,
+    inherited: bool,
+) -> Result<Option<DynamicFieldResolution>, InferFailReason> {
+    resolve_dynamic_field_member_mode(
+        db,
+        cache,
+        prefix_type,
+        member_key,
+        access_position,
+        inherited,
+        true,
+    )
 }
 
 /// [`resolve_dynamic_field_member`] for a lookup that reached `prefix_type`
@@ -1075,6 +1111,26 @@ fn resolve_dynamic_field_member_as(
     access_position: Option<TextSize>,
     inherited: bool,
 ) -> Result<Option<DynamicFieldResolution>, InferFailReason> {
+    resolve_dynamic_field_member_mode(
+        db,
+        cache,
+        prefix_type,
+        member_key,
+        access_position,
+        inherited,
+        false,
+    )
+}
+
+fn resolve_dynamic_field_member_mode(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    member_key: &LuaMemberKey,
+    access_position: Option<TextSize>,
+    inherited: bool,
+    installed_only: bool,
+) -> Result<Option<DynamicFieldResolution>, InferFailReason> {
     let gmod = &db.get_file_emmyrc(cache.get_file_id()).gmod;
     if !gmod.enabled || !gmod.infer_dynamic_fields || !cache.dynamic_fields_visible() {
         if gmod.enabled && gmod.infer_dynamic_fields && !cache.dynamic_fields_visible() {
@@ -1085,22 +1141,37 @@ fn resolve_dynamic_field_member_as(
         return Ok(None);
     }
 
+    let Some(field_name) = member_key.get_name() else {
+        return Ok(None);
+    };
+    if installed_only && !has_installed_binding(db, prefix_type, field_name) {
+        return Ok(None);
+    }
+
     let cache_key = (
         prefix_type.clone(),
         member_key.clone(),
         access_position,
         inherited,
+        installed_only,
     );
     if let Some(cached) = cache.tracked_get(
         |cache| &mut cache.dynamic_field_resolution_cache,
         &cache_key,
     ) {
-        return Ok(cached.map(|(typ, semantic_decl)| DynamicFieldResolution { typ, semantic_decl }));
+        return Ok(cached.map(
+            |(base_typ, semantic_decl, installed_present, slot_absent)| {
+                make_dynamic_field_resolution(
+                    db,
+                    base_typ,
+                    semantic_decl,
+                    installed_present,
+                    slot_absent,
+                )
+            },
+        ));
     }
 
-    let Some(field_name) = member_key.get_name() else {
-        return Ok(None);
-    };
     let frame = crate::db_index::derivation::open_frame();
     let resolved = resolve_dynamic_field_uncached(
         db,
@@ -1109,6 +1180,7 @@ fn resolve_dynamic_field_member_as(
         field_name,
         access_position,
         inherited,
+        installed_only,
     );
     cache.tracked_insert(
         |cache| &mut cache.dynamic_field_resolution_cache,
@@ -1116,7 +1188,67 @@ fn resolve_dynamic_field_member_as(
         resolved.clone(),
         frame,
     );
-    Ok(resolved.map(|(typ, semantic_decl)| DynamicFieldResolution { typ, semantic_decl }))
+    Ok(resolved.map(
+        |(base_typ, semantic_decl, installed_present, slot_absent)| {
+            make_dynamic_field_resolution(
+                db,
+                base_typ,
+                semantic_decl,
+                installed_present,
+                slot_absent,
+            )
+        },
+    ))
+}
+
+fn make_dynamic_field_resolution(
+    db: &DbIndex,
+    base_typ: LuaType,
+    semantic_decl: Option<LuaSemanticDeclId>,
+    installed_present: bool,
+    slot_absent_without_runtime: bool,
+) -> DynamicFieldResolution {
+    let typ = if slot_absent_without_runtime {
+        TypeOps::Union.apply(db, &base_typ, &LuaType::Nil)
+    } else {
+        base_typ.clone()
+    };
+    DynamicFieldResolution {
+        typ,
+        base_typ,
+        semantic_decl,
+        installed_present,
+        slot_absent_without_runtime,
+    }
+}
+
+fn has_installed_binding(db: &DbIndex, prefix_type: &LuaType, name: &str) -> bool {
+    use crate::DynamicFieldOwner;
+    let has = |owner: DynamicFieldOwner| {
+        if db
+            .dynamic_field_index_for_field(&owner, name, false)
+            .has_installed_binding(&owner, name)
+        {
+            return true;
+        }
+        crate::db_index::derivation::note_installed_field_read(&owner, name);
+        false
+    };
+    let table_has = |table: &InFiled<TextRange>| {
+        has(crate::canonical_dynamic_field_owner(
+            db,
+            DynamicFieldOwner::Table(table.clone()),
+        ))
+    };
+    match prefix_type {
+        LuaType::Ref(id) | LuaType::Def(id) => has(DynamicFieldOwner::Type(id.clone())),
+        LuaType::TableConst(range) => table_has(range),
+        LuaType::Instance(instance) => {
+            (instance.get_kind() != LuaInstanceKind::Shared && table_has(instance.get_range()))
+                || has_installed_binding(db, instance.get_base(), name)
+        }
+        _ => false,
+    }
 }
 
 fn resolve_dynamic_field_uncached(
@@ -1126,7 +1258,8 @@ fn resolve_dynamic_field_uncached(
     field_name: &str,
     access_position: Option<TextSize>,
     inherited: bool,
-) -> Option<(LuaType, Option<LuaSemanticDeclId>)> {
+    installed_only: bool,
+) -> Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)> {
     let caller_file_id = cache.get_file_id();
     let definitions = match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
@@ -1139,25 +1272,33 @@ fn resolve_dynamic_field_uncached(
                 access_position,
                 None,
                 true,
+                installed_only,
             )
         }
-        _ => dynamic_field_definitions(
+        _ => dynamic_field_definitions_of(
             db,
             cache,
             caller_file_id,
             prefix_type,
             field_name,
             access_position,
+            false,
+            installed_only,
         ),
     };
     if definitions.is_empty() {
         return None;
     }
-    Some(dynamic_field_definitions_type(
-        db,
-        cache,
-        definitions,
-        false,
+    let installed_present = definitions
+        .iter()
+        .any(|definition| definition.installed.is_some());
+    let (typ, semantic_decl, slot_absent_without_runtime) =
+        dynamic_field_definitions_type(db, cache, definitions, false);
+    Some((
+        typ,
+        semantic_decl,
+        installed_present,
+        slot_absent_without_runtime,
     ))
 }
 
@@ -1193,9 +1334,14 @@ pub(crate) fn dynamic_field_type_without(
     if kept.is_empty() {
         return Some(None);
     }
-    Some(Some(
-        dynamic_field_definitions_type(db, cache, kept, true).0,
-    ))
+    let (base, _, slot_absent_without_runtime) =
+        dynamic_field_definitions_type(db, cache, kept, true);
+    let typ = if slot_absent_without_runtime {
+        TypeOps::Union.apply(db, &base, &LuaType::Nil)
+    } else {
+        base
+    };
+    Some(Some(typ))
 }
 
 /// The type the dynamic writers `definitions` give a field, with the member
@@ -1209,11 +1355,42 @@ fn dynamic_field_definitions_type(
     cache: &mut LuaInferCache,
     definitions: Vec<VisibleDynamicFieldDefinition>,
     informative_only: bool,
-) -> (LuaType, Option<LuaSemanticDeclId>) {
+) -> (LuaType, Option<LuaSemanticDeclId>, bool) {
     let mut member_types = Vec::new();
     let mut semantic_decl = None;
     let mut has_runtime_type = false;
     for definition in definitions {
+        if let Some(installed) = &definition.installed {
+            if semantic_decl.is_none()
+                && let Some(member_id) = definition.member_id
+            {
+                semantic_decl = Some(LuaSemanticDeclId::Member(member_id));
+            }
+            if installed.binding.deferred {
+                continue;
+            }
+            if let Some(typ) = installed_binding_type(db, cache, installed)
+                && !(informative_only && matches!(typ, LuaType::Any | LuaType::Unknown))
+            {
+                member_types.push(typ);
+                if definition.visibility == DynamicFieldDefinitionVisibility::Runtime {
+                    if !installed.binding.conditional {
+                        has_runtime_type = true;
+                    } else if let Some(id) = installed.binding.prior_element
+                        && id.file_id == cache.get_file_id()
+                        && !db.get_file_emmyrc(id.file_id).strict.array_index
+                        && let Some(member) = db.get_member_index().get_member(&id)
+                        && matches!(member.get_key(), LuaMemberKey::ExprType(t) if matches!(t.as_ref(), LuaType::Integer | LuaType::Number))
+                        && let Some(value) = dynamic_field_member_type(db, cache, &id)
+                        && crate::db_index::is_informative_type(&value)
+                    {
+                        member_types.push(value);
+                        has_runtime_type = true;
+                    }
+                }
+            }
+            continue;
+        }
         let Some(member_id) = definition.member_id else {
             continue;
         };
@@ -1233,9 +1410,7 @@ fn dynamic_field_definitions_type(
         member_types.retain(|typ| !typ.is_unknown());
     }
 
-    if !member_types.is_empty() && !has_runtime_type {
-        member_types.push(LuaType::Nil);
-    }
+    let slot_absent_without_runtime = !member_types.is_empty() && !has_runtime_type;
 
     let typ = match member_types.as_slice() {
         // Finding no contributing member says nothing about what the field
@@ -1244,7 +1419,7 @@ fn dynamic_field_definitions_type(
         [only] => only.clone(),
         _ => LuaType::from_vec(member_types),
     };
-    (typ, semantic_decl)
+    (typ, semantic_decl, slot_absent_without_runtime)
 }
 
 /// `inherited` as for [`resolve_inherited_dynamic_field_member`].
@@ -1313,8 +1488,13 @@ fn dynamic_field_member_type_inner(
 
     if let Some(table_field) = LuaTableField::cast(node.clone()) {
         let value_expr = table_field.get_value_expr()?;
+        if member_id.file_id == cache.get_file_id() {
+            return infer_expr(db, cache, value_expr).ok();
+        }
         let mut definition_cache = dynamic_field_definition_cache(cache, member_id.file_id);
-        return infer_expr(db, &mut definition_cache, value_expr).ok();
+        let result = infer_expr(db, &mut definition_cache, value_expr).ok();
+        cache.absorb_definition_cache(definition_cache);
+        return result;
     }
 
     if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
@@ -1324,10 +1504,17 @@ fn dynamic_field_member_type_inner(
         let value_idx = vars
             .iter()
             .position(|var| var.syntax().text_range() == node.text_range())?;
+        if member_id.file_id == cache.get_file_id() {
+            return infer_expr_list_value_type_at(db, cache, &exprs, value_idx)
+                .ok()
+                .map(|typ| typ.unwrap_or(LuaType::Nil));
+        }
         let mut definition_cache = dynamic_field_definition_cache(cache, member_id.file_id);
-        return infer_expr_list_value_type_at(db, &mut definition_cache, &exprs, value_idx)
+        let result = infer_expr_list_value_type_at(db, &mut definition_cache, &exprs, value_idx)
             .ok()
             .map(|typ| typ.unwrap_or(LuaType::Nil));
+        cache.absorb_definition_cache(definition_cache);
+        return result;
     }
 
     None
@@ -1336,8 +1523,465 @@ fn dynamic_field_member_type_inner(
 fn dynamic_field_definition_cache(cache: &LuaInferCache, file_id: FileId) -> LuaInferCache {
     let mut definition_cache = LuaInferCache::new(file_id, cache.get_config().clone());
     definition_cache.dynamic_field_type_cache = cache.dynamic_field_type_cache.clone();
+    definition_cache.installed_binding_type_cache = cache.installed_binding_type_cache.clone();
+    definition_cache.installed_definition_rhs_cache = cache.installed_definition_rhs_cache.clone();
     definition_cache.dynamic_field_resolving = cache.dynamic_field_resolving.clone();
+    definition_cache.installed_binding_resolving = cache.installed_binding_resolving.clone();
     definition_cache
+}
+
+fn installed_binding_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    installed: &InstalledFieldSource,
+) -> Option<LuaType> {
+    let cache_key = crate::semantic::cache::InstalledBindingCacheKey {
+        site: installed.site.clone(),
+        binding: installed.binding.clone(),
+    };
+    if let Some(cached) =
+        cache.tracked_get(|cache| &mut cache.installed_binding_type_cache, &cache_key)
+    {
+        return cached;
+    }
+    if let Some(mark) = cache.installed_binding_resolving.get(&cache_key) {
+        crate::db_index::derivation::consult_cycle(*mark);
+        return None;
+    }
+    let frame = crate::db_index::derivation::open_frame();
+    cache
+        .installed_binding_resolving
+        .insert(cache_key.clone(), crate::db_index::derivation::scope_mark());
+    let result = installed_binding_type_inner(db, cache, installed);
+    cache.installed_binding_resolving.remove(&cache_key);
+    cache.tracked_insert(
+        |cache| &mut cache.installed_binding_type_cache,
+        cache_key,
+        result.clone(),
+        frame,
+    );
+    result
+}
+
+fn installed_binding_type_inner(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    installed: &InstalledFieldSource,
+) -> Option<LuaType> {
+    if installed.binding.rhs_unknown {
+        return Some(LuaType::Unknown);
+    }
+    if matches!(
+        installed.binding.rhs_access,
+        crate::InstalledRhsAccess::KeyValue
+    ) {
+        return Some(crate::installed_key_lua_type(&installed.binding.field_name));
+    }
+    let Some(rhs) = &installed.binding.rhs else {
+        return Some(LuaType::Nil);
+    };
+    let expr = installed_rhs_expr(db, rhs)?;
+    let call_realm = db
+        .get_gmod_infer_index()
+        .get_realm_at_offset(&installed.site.file_id, installed.site.value.start());
+    let rhs_construction = installed_rhs_construction(&expr, rhs.file_id);
+    let definition_key = (rhs.clone(), call_realm);
+    let previous_realm = cache.set_query_realm(Some(call_realm));
+    let base_type = if let Some(cached) = cache.tracked_get(
+        |cache| &mut cache.installed_definition_rhs_cache,
+        &definition_key,
+    ) {
+        cached
+    } else {
+        #[cfg(test)]
+        INSTALLED_DEFINITION_RHS_INFERENCES.with(|count| count.set(count.get() + 1));
+        let frame = crate::db_index::derivation::open_frame();
+        let result = if rhs.file_id == cache.get_file_id() {
+            infer_expr(db, cache, expr).ok()
+        } else {
+            let mut definition_cache = dynamic_field_definition_cache(cache, rhs.file_id);
+            let previous = definition_cache.set_query_realm(Some(call_realm));
+            let result = infer_expr(db, &mut definition_cache, expr).ok();
+            definition_cache.restore_query_realm(previous);
+            cache.absorb_definition_cache(definition_cache);
+            result
+        };
+        cache.tracked_insert(
+            |cache| &mut cache.installed_definition_rhs_cache,
+            definition_key,
+            result.clone(),
+            frame,
+        );
+        result
+    };
+    cache.restore_query_realm(previous_realm);
+    let typ = base_type?;
+    let typ = match rhs_construction {
+        Some((origin, is_table)) => {
+            let shared_call_owner = another_installed_rhs_may_allocate(db, installed, rhs);
+            give_constructed_rhs_call_identity(
+                db,
+                &installed.site,
+                &origin,
+                is_table,
+                shared_call_owner,
+                typ,
+            )
+        }
+        None => typ,
+    };
+    let typ = apply_installed_rhs_access(db, &installed.binding, call_realm, typ);
+    Some(typ)
+}
+
+fn installed_rhs_expr(db: &DbIndex, rhs: &InFiled<TextRange>) -> Option<LuaExpr> {
+    let root = db
+        .get_vfs()
+        .syntax_tree_around(&rhs.file_id, rhs.value)?
+        .get_red_root();
+    root.covering_element(rhs.value)
+        .ancestors()
+        .find_map(LuaExpr::cast)
+        .filter(|expr| expr.get_range() == rhs.value)
+}
+
+fn installed_rhs_construction(
+    expr: &LuaExpr,
+    file_id: FileId,
+) -> Option<(InFiled<TextRange>, bool)> {
+    let range = expr.get_range();
+    match unparen_rhs_expr(expr) {
+        LuaExpr::TableExpr(_) => Some((InFiled::new(file_id, range), true)),
+        LuaExpr::CallExpr(_) => Some((InFiled::new(file_id, range), false)),
+        LuaExpr::BinaryExpr(binary)
+            if binary
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == glua_parser::BinaryOperator::OpOr) =>
+        {
+            let (_, fallback) = binary.get_exprs()?;
+            let LuaExpr::TableExpr(literal) = unparen_rhs_expr(&fallback) else {
+                return None;
+            };
+            // The fallback literal is allocated anew at each installer call.
+            Some((InFiled::new(file_id, literal.get_range()), true))
+        }
+        _ => None,
+    }
+}
+
+fn another_installed_rhs_may_allocate(
+    db: &DbIndex,
+    installed: &InstalledFieldSource,
+    rhs: &InFiled<TextRange>,
+) -> bool {
+    db.dynamic_field_index_for_owner(&installed.binding.owner)
+        .get_installed_site(&installed.site)
+        .is_some_and(|record| {
+            record.bindings.iter().any(|binding| {
+                !binding.rhs_unknown
+                    && !matches!(binding.rhs_access, crate::InstalledRhsAccess::KeyValue)
+                    && binding.rhs.as_ref().is_some_and(|other| {
+                        if other == rhs {
+                            // An actual argument is evaluated once at the
+                            // outer call. A definition can be evaluated by
+                            // multiple distinct forwarded calls instead.
+                            let is_actual = rhs.file_id == installed.site.file_id
+                                && installed.site.value.contains_range(rhs.value);
+                            return !is_actual
+                                && binding.forwarding != installed.binding.forwarding;
+                        }
+                        installed_rhs_expr(db, other).is_some_and(|expr| {
+                            installed_rhs_construction(&expr, other.file_id).is_some()
+                        })
+                    })
+            })
+        })
+}
+
+fn snapshot_unowned_installed_table(db: &DbIndex, typ: &LuaType) -> LuaType {
+    // One source call range cannot distinguish separate allocations made
+    // inside that call. Preserve known fields; leave later mutations open
+    // rather than filing them under an owner shared with the other table.
+    let mut fields = std::collections::BTreeMap::new();
+    let mut index_access = Vec::new();
+    for member in find_structural_members(db, typ).into_iter().flatten() {
+        match member.key {
+            LuaMemberKey::ExprType(key) => index_access.push((*key, member.typ)),
+            key => {
+                fields
+                    .entry(key)
+                    .and_modify(|existing| {
+                        *existing = TypeOps::Union.apply(db, existing, &member.typ);
+                    })
+                    .or_insert(member.typ);
+            }
+        }
+    }
+    index_access.push((LuaType::Any, LuaType::Unknown));
+    LuaType::from(crate::LuaObjectType::new_with_fields(fields, index_access))
+}
+
+fn unparen_rhs_expr(expr: &LuaExpr) -> LuaExpr {
+    let mut current = expr.clone();
+    while let LuaExpr::ParenExpr(paren) = &current {
+        let Some(inner) = paren.get_expr() else {
+            break;
+        };
+        current = inner;
+    }
+    current
+}
+
+fn give_constructed_rhs_call_identity(
+    db: &DbIndex,
+    site: &InFiled<TextRange>,
+    rhs: &InFiled<TextRange>,
+    is_table_literal: bool,
+    shared_call_owner: bool,
+    typ: LuaType,
+) -> LuaType {
+    let site_range = InFiled::new(site.file_id, site.value);
+    match typ {
+        LuaType::TableConst(range)
+            if is_table_literal && range.file_id == rhs.file_id && range.value == rhs.value =>
+        {
+            if shared_call_owner {
+                return snapshot_unowned_installed_table(db, &LuaType::TableConst(range));
+            }
+            LuaType::Instance(
+                crate::LuaInstanceType::with_kind(
+                    LuaType::TableConst(range),
+                    site_range,
+                    crate::LuaInstanceKind::Made,
+                )
+                .into(),
+            )
+        }
+        LuaType::Instance(instance)
+            if !is_table_literal
+                && instance.get_range().file_id == rhs.file_id
+                && rhs.value.contains_range(instance.get_range().value) =>
+        {
+            if shared_call_owner {
+                return snapshot_unowned_installed_table(db, &LuaType::Instance(instance));
+            }
+            let new_instance = match instance.get_kind() {
+                crate::LuaInstanceKind::Shared => crate::LuaInstanceType::with_kind(
+                    LuaType::Instance(instance.clone()),
+                    site_range,
+                    crate::LuaInstanceKind::Made,
+                ),
+                kind => {
+                    crate::LuaInstanceType::with_kind(instance.get_base().clone(), site_range, kind)
+                }
+            };
+            LuaType::Instance(new_instance.into())
+        }
+        LuaType::Union(union_type) => {
+            let arms = union_type
+                .types()
+                .map(|arm| {
+                    give_constructed_rhs_call_identity(
+                        db,
+                        site,
+                        rhs,
+                        is_table_literal,
+                        shared_call_owner,
+                        arm.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            LuaType::from_vec(arms)
+        }
+        LuaType::MultiLineUnion(union_type) => {
+            let arms = union_type
+                .get_unions()
+                .iter()
+                .map(|(arm, _)| {
+                    give_constructed_rhs_call_identity(
+                        db,
+                        site,
+                        rhs,
+                        is_table_literal,
+                        shared_call_owner,
+                        arm.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            LuaType::from_vec(arms)
+        }
+        LuaType::TypeGuard(inner) => {
+            LuaType::TypeGuard(std::sync::Arc::new(give_constructed_rhs_call_identity(
+                db,
+                site,
+                rhs,
+                is_table_literal,
+                shared_call_owner,
+                (*inner).clone(),
+            )))
+        }
+        other => other,
+    }
+}
+
+fn apply_installed_rhs_access(
+    db: &DbIndex,
+    binding: &crate::InstalledBinding,
+    realm: crate::GmodRealm,
+    typ: LuaType,
+) -> LuaType {
+    match &binding.rhs_access {
+        crate::InstalledRhsAccess::Whole | crate::InstalledRhsAccess::KeyValue => typ,
+        crate::InstalledRhsAccess::Field(field) => {
+            project_installed_rhs_type(db, &typ, field, realm)
+        }
+        crate::InstalledRhsAccess::CorrelatedArm {
+            key_field,
+            rhs_field,
+        } => {
+            let filtered =
+                filter_installed_rhs_arms_by_key(db, &typ, key_field, &binding.field_name, realm);
+            match rhs_field {
+                Some(field) => project_installed_rhs_type(db, &filtered, field, realm),
+                None => filtered,
+            }
+        }
+    }
+}
+
+fn project_installed_rhs_type(
+    db: &DbIndex,
+    typ: &LuaType,
+    field: &str,
+    realm: crate::GmodRealm,
+) -> LuaType {
+    match typ {
+        LuaType::Union(union_type) => {
+            let projected = union_type
+                .types()
+                .map(|member| project_installed_rhs_type(db, member, field, realm))
+                .collect::<Vec<_>>();
+            TypeOps::union_all(db, projected)
+        }
+        LuaType::MultiLineUnion(union_type) => {
+            let projected = union_type
+                .get_unions()
+                .iter()
+                .map(|(member, _)| project_installed_rhs_type(db, member, field, realm))
+                .collect::<Vec<_>>();
+            TypeOps::union_all(db, projected)
+        }
+        LuaType::TypeGuard(inner) => project_installed_rhs_type(db, inner, field, realm),
+        LuaType::Nil => LuaType::Nil,
+        LuaType::Any | LuaType::Unknown => LuaType::Unknown,
+        _ => {
+            let infos = find_members_with_key(db, typ, LuaMemberKey::name(field), true);
+            let Some(infos) = infos else {
+                return LuaType::Unknown;
+            };
+            if infos.is_empty() {
+                return LuaType::Nil;
+            }
+            let types = infos
+                .into_iter()
+                .filter(|info| {
+                    if realm == crate::GmodRealm::Unknown {
+                        return true;
+                    }
+                    let Some(LuaSemanticDeclId::Member(id)) = info.property_owner_id else {
+                        return true;
+                    };
+                    let provider = db
+                        .get_gmod_infer_index()
+                        .get_realm_at_offset(&id.file_id, id.get_syntax_id().get_range().start());
+                    realm.is_compatible_with(provider)
+                })
+                .map(|info| info.typ)
+                .collect::<Vec<_>>();
+            if types.is_empty() {
+                LuaType::Nil
+            } else {
+                TypeOps::union_all(db, types)
+            }
+        }
+    }
+}
+
+fn filter_installed_rhs_arms_by_key(
+    db: &DbIndex,
+    typ: &LuaType,
+    key_field: &str,
+    key_field_name: &str,
+    realm: crate::GmodRealm,
+) -> LuaType {
+    let key_literal = crate::decode_installed_field_name(key_field_name);
+    match typ {
+        LuaType::Union(union_type) => {
+            let kept = union_type
+                .types()
+                .filter(|arm| {
+                    let projected = project_installed_rhs_type(db, arm, key_field, realm);
+                    installed_key_may_match_type(&projected, &key_literal)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if kept.is_empty() {
+                typ.clone()
+            } else {
+                LuaType::from_vec(kept)
+            }
+        }
+        LuaType::MultiLineUnion(union_type) => {
+            let kept = union_type
+                .get_unions()
+                .iter()
+                .filter(|(arm, _)| {
+                    let projected = project_installed_rhs_type(db, arm, key_field, realm);
+                    installed_key_may_match_type(&projected, &key_literal)
+                })
+                .map(|(arm, _)| arm.clone())
+                .collect::<Vec<_>>();
+            if kept.is_empty() {
+                typ.clone()
+            } else {
+                LuaType::from_vec(kept)
+            }
+        }
+        LuaType::TypeGuard(inner) => {
+            filter_installed_rhs_arms_by_key(db, inner, key_field, key_field_name, realm)
+        }
+        _ => typ.clone(),
+    }
+}
+
+fn installed_key_may_match_type(typ: &LuaType, key: &crate::InstalledKeyLiteral) -> bool {
+    match typ {
+        LuaType::Union(union_type) => union_type
+            .types()
+            .any(|member| installed_key_may_match_type(member, key)),
+        LuaType::MultiLineUnion(union_type) => union_type
+            .get_unions()
+            .iter()
+            .any(|(member, _)| installed_key_may_match_type(member, key)),
+        LuaType::TypeGuard(inner) => installed_key_may_match_type(inner, key),
+        LuaType::Any | LuaType::Unknown => true,
+        LuaType::StringConst(value) | LuaType::DocStringConst(value) => {
+            matches!(key, crate::InstalledKeyLiteral::String(expected) if value.as_str() == expected.as_str())
+        }
+        LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+            matches!(key, crate::InstalledKeyLiteral::Integer(expected) if value == expected)
+        }
+        LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => {
+            matches!(key, crate::InstalledKeyLiteral::Boolean(expected) if value == expected)
+        }
+        LuaType::String => matches!(key, crate::InstalledKeyLiteral::String(_)),
+        LuaType::Integer => matches!(key, crate::InstalledKeyLiteral::Integer(_)),
+        LuaType::Boolean => matches!(key, crate::InstalledKeyLiteral::Boolean(_)),
+        LuaType::Number | LuaType::FloatConst(_) => {
+            matches!(key, crate::InstalledKeyLiteral::Integer(_))
+        }
+        _ => false,
+    }
 }
 
 fn dynamic_field_definitions(
@@ -1356,6 +2000,7 @@ fn dynamic_field_definitions(
         field_name,
         access_position,
         false,
+        false,
     )
 }
 
@@ -1371,6 +2016,7 @@ fn dynamic_field_definitions_of(
     field_name: &str,
     access_position: Option<TextSize>,
     direct_only: bool,
+    installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
     match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) => dynamic_field_definitions_for_owner(
@@ -1382,6 +2028,7 @@ fn dynamic_field_definitions_of(
             access_position,
             None,
             false,
+            installed_only,
         ),
         LuaType::TableConst(table_range) => dynamic_field_definitions_for_table(
             db,
@@ -1391,6 +2038,7 @@ fn dynamic_field_definitions_of(
             field_name,
             access_position,
             direct_only,
+            installed_only,
         ),
         LuaType::Instance(instance) if instance.get_kind() != LuaInstanceKind::Shared => {
             let mut definitions = dynamic_field_definitions_for_table(
@@ -1401,6 +2049,7 @@ fn dynamic_field_definitions_of(
                 field_name,
                 access_position,
                 false,
+                installed_only,
             );
             definitions.extend(dynamic_field_definitions_of(
                 db,
@@ -1410,6 +2059,7 @@ fn dynamic_field_definitions_of(
                 field_name,
                 access_position,
                 true,
+                installed_only,
             ));
             definitions
         }
@@ -1421,6 +2071,7 @@ fn dynamic_field_definitions_of(
             field_name,
             access_position,
             direct_only,
+            installed_only,
         ),
         _ => Vec::new(),
     }
@@ -1434,6 +2085,7 @@ fn dynamic_field_definitions_for_table(
     field_name: &str,
     access_position: Option<TextSize>,
     direct_only: bool,
+    installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
     let table_owner = crate::DynamicFieldOwner::Table(table_range.clone());
     let owner = crate::canonical_dynamic_field_owner(db, table_owner.clone());
@@ -1448,6 +2100,7 @@ fn dynamic_field_definitions_for_table(
         access_position,
         source_min_position.as_ref(),
         direct_only,
+        installed_only,
     )
 }
 /// Reads `owner`'s `key` slot and its dynamic field, which register a lookup
@@ -1461,6 +2114,11 @@ pub(crate) fn record_member_slot_read(db: &DbIndex, owner: &LuaMemberOwner, key:
     {
         db.dynamic_field_index_for_field(&dynamic_owner, name.as_str(), false)
             .field_definitions(&dynamic_owner, name.as_str());
+        if crate::installed_string_key_has_sentinel(name.as_str()) {
+            let installed_name = crate::encode_installed_string_key(name.as_str());
+            db.dynamic_field_index_for_field(&dynamic_owner, &installed_name, false)
+                .field_definitions(&dynamic_owner, &installed_name);
+        }
     }
 }
 
@@ -1514,6 +2172,7 @@ fn dynamic_field_definitions_for_owner(
     access_position: Option<TextSize>,
     source_min_position: Option<&InFiled<TextSize>>,
     direct_only: bool,
+    installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
     let dynamic_fields_global = db
         .get_file_emmyrc(caller_file_id)
@@ -1527,45 +2186,211 @@ fn dynamic_field_definitions_for_owner(
     let mut visible = Vec::new();
     // Consulted in the index's canonical order, unfiltered and unsorted: the
     // elected arm and the elected semantic decl both follow it.
-    let index = db.dynamic_field_index_for_field(owner, field_name, direct_only);
-    let definitions = if direct_only {
-        index.direct_definitions_of(owner, field_name)
+    let legacy_index = db.dynamic_field_index_for_field(owner, field_name, direct_only);
+    let encoded_installed_name = (!installed_only
+        && crate::installed_string_key_has_sentinel(field_name))
+    .then(|| crate::encode_installed_string_key(field_name));
+    let installed_field_name = encoded_installed_name.as_deref().unwrap_or(field_name);
+    let installed_index = if installed_field_name == field_name {
+        legacy_index
     } else {
-        index.field_definitions(owner, field_name)
+        db.dynamic_field_index_for_field(owner, installed_field_name, direct_only)
     };
-    for definition in definitions {
+    let installed_bindings =
+        installed_index.installed_bindings_for_slot(owner, installed_field_name);
+    if !installed_only {
+        let definitions = if direct_only {
+            legacy_index.direct_definitions_of(owner, field_name)
+        } else {
+            legacy_index.field_definitions(owner, field_name)
+        };
+        for definition in definitions {
+            if installed_bindings
+                .iter()
+                .any(|(_, binding)| binding.definition == *definition)
+            {
+                continue;
+            }
+            if source_min_position.is_some_and(|source_min_position| {
+                !source_survives_table_generation_cutoff(
+                    db,
+                    definition.file_id,
+                    definition.value.start(),
+                    source_min_position,
+                )
+            }) {
+                continue;
+            }
+            if !(dynamic_fields_global || definition.file_id == caller_file_id) {
+                continue;
+            }
+            if !is_dynamic_field_realm_compatible(db, caller_mask, definition) {
+                continue;
+            }
+            let syntax = dynamic_field_definition_syntax(db, cache, definition);
+            if let Some(visibility) = dynamic_field_definition_visibility_at(
+                db,
+                caller_file_id,
+                definition,
+                syntax.enclosing_assign_range,
+                access_position,
+                access_function,
+            ) {
+                visible.push(VisibleDynamicFieldDefinition {
+                    member_id: syntax.member_id,
+                    visibility,
+                    installed: None,
+                });
+            }
+        }
+    }
+    for (site, binding) in installed_bindings {
         if source_min_position.is_some_and(|source_min_position| {
             !source_survives_table_generation_cutoff(
                 db,
-                definition.file_id,
-                definition.value.start(),
+                site.file_id,
+                site.value.start(),
                 source_min_position,
             )
         }) {
             continue;
         }
-        if !(dynamic_fields_global || definition.file_id == caller_file_id) {
+        if !(dynamic_fields_global || site.file_id == caller_file_id) {
             continue;
         }
-        if !is_dynamic_field_realm_compatible(db, caller_mask, definition) {
+        let call_site = InFiled::new(site.file_id, site.value);
+        if !is_dynamic_field_realm_compatible(db, caller_mask, &call_site) {
             continue;
         }
-        let syntax = dynamic_field_definition_syntax(db, cache, definition);
-        if let Some(visibility) = dynamic_field_definition_visibility_at(
+        if db.get_emmyrc().gmod.enabled
+            && matches!(caller_mask, GmodStateMask::CLIENT | GmodStateMask::SERVER)
+            && (!caller_mask.is_compatible_with(effective_dynamic_field_state_mask(
+                db,
+                binding.signature_id.get_file_id(),
+                Some(binding.signature_id.get_position()),
+            )) || !is_dynamic_field_realm_compatible(db, caller_mask, &binding.definition))
+        {
+            continue;
+        }
+        if binding.definition.file_id == caller_file_id
+            && access_function
+                == db.get_member_index().enclosing_function_scope_range(
+                    binding.definition.file_id,
+                    binding.definition.value.start(),
+                )
+        {
+            continue;
+        }
+        let visibility_definition = if binding.deferred {
+            &binding.definition
+        } else {
+            &call_site
+        };
+        let visibility = dynamic_field_definition_visibility_at(
             db,
             caller_file_id,
-            definition,
-            syntax.enclosing_assign_range,
+            visibility_definition,
+            None,
             access_position,
             access_function,
-        ) {
-            visible.push(VisibleDynamicFieldDefinition {
+        );
+        if let Some(mut visibility) = visibility {
+            if visibility == DynamicFieldDefinitionVisibility::ShapeOnly
+                && !binding.conditional
+                && !binding.deferred
+                && site.file_id == caller_file_id
+                && access_function.is_some_and(|scope| site.value.end() <= scope.start())
+                && prior_direct_chunk_installer(db, &call_site)
+            {
+                visibility = DynamicFieldDefinitionVisibility::Runtime;
+            }
+            let syntax = dynamic_field_definition_syntax(db, cache, &binding.definition);
+            let installed_definition = VisibleDynamicFieldDefinition {
                 member_id: syntax.member_id,
                 visibility,
-            });
+                installed: Some(InstalledFieldSource { site, binding }),
+            };
+            if let Some(existing) = visible.iter_mut().find(|definition| {
+                definition.installed.is_none()
+                    && definition.member_id.is_some()
+                    && definition.member_id == installed_definition.member_id
+                    && definition.visibility == installed_definition.visibility
+            }) {
+                *existing = installed_definition;
+            } else {
+                visible.push(installed_definition);
+            }
         }
     }
     visible
+}
+
+/// An unconditional direct chunk call which can precede creation of a later
+/// closure. A jump to a label in the chunk could otherwise skip the call.
+fn prior_direct_chunk_installer(db: &DbIndex, site: &InFiled<TextRange>) -> bool {
+    use glua_parser::{LuaBlock, LuaCallExprStat, LuaChunk, LuaStat};
+
+    let Some(tree) = db.get_vfs().get_syntax_tree(&site.file_id) else {
+        return false;
+    };
+    let root = tree.get_red_root();
+    let Some(call) = root
+        .covering_element(site.value)
+        .ancestors()
+        .find_map(glua_parser::LuaCallExpr::cast)
+        .filter(|call| call.get_range() == site.value)
+    else {
+        return false;
+    };
+    let Some(block) = call
+        .get_parent::<LuaCallExprStat>()
+        .and_then(|statement| statement.get_parent::<LuaBlock>())
+        .filter(|block| block.get_parent::<LuaChunk>().is_some())
+    else {
+        return false;
+    };
+    !block
+        .get_stats()
+        .any(|stat| matches!(stat, LuaStat::LabelStat(_)))
+}
+
+#[cfg(test)]
+#[test]
+fn prior_chunk_installer_rejects_reachable_bypass() {
+    use crate::VirtualWorkspace;
+
+    let mut ws = VirtualWorkspace::new();
+    let hook = "Install()";
+    for (label, source, expected) in [
+        ("direct", "Install()\nfunction Read() end", true),
+        (
+            "jump",
+            "if choice then goto done end\nInstall()\n::done::\nfunction Read() end",
+            false,
+        ),
+        (
+            "conditional",
+            "if choice then Install() end\nfunction Read() end",
+            false,
+        ),
+        (
+            "local",
+            "local value = Install()\nfunction Read() end",
+            false,
+        ),
+    ] {
+        let file_id = ws.def_file(&format!("lua/{label}.lua"), source);
+        let start = TextSize::new(source.find(hook).expect("exact call") as u32);
+        let site = InFiled::new(
+            file_id,
+            TextRange::new(start, start + TextSize::new(hook.len() as u32)),
+        );
+        assert_eq!(
+            prior_direct_chunk_installer(ws.analysis.compilation.get_db(), &site),
+            expected,
+            "{label}",
+        );
+    }
 }
 
 fn dynamic_field_definition_visibility_at(
@@ -1610,6 +2435,194 @@ fn dynamic_field_definition_visibility_at(
 
     (definition.value.start() <= access_position)
         .then_some(DynamicFieldDefinitionVisibility::Runtime)
+}
+
+fn member_assignment_guaranteed_at(
+    db: &DbIndex,
+    member_id: LuaMemberId,
+    access_position: TextSize,
+) -> bool {
+    if db.get_member_index().get_member(&member_id).is_none() {
+        return false;
+    }
+    let syntax_id = member_id.get_syntax_id();
+    let Some(tree) = db
+        .get_vfs()
+        .syntax_tree_at_statement(&member_id.file_id, syntax_id.get_range())
+    else {
+        return false;
+    };
+    let root = tree.get_red_root();
+    let Some(node) = syntax_id.to_node_from_root(&root) else {
+        return false;
+    };
+    let mut child = node.clone();
+    let mut first = true;
+    for ancestor in node.ancestors() {
+        if first {
+            first = false;
+            continue;
+        }
+        let kind: LuaSyntaxKind = ancestor.kind().into();
+        if matches!(
+            kind,
+            LuaSyntaxKind::IfStat
+                | LuaSyntaxKind::ElseIfClauseStat
+                | LuaSyntaxKind::ElseClauseStat
+                | LuaSyntaxKind::WhileStat
+                | LuaSyntaxKind::RepeatStat
+                | LuaSyntaxKind::ForStat
+                | LuaSyntaxKind::ForRangeStat
+        ) && !child.text_range().contains(access_position)
+        {
+            return false;
+        }
+        child = ancestor;
+    }
+    true
+}
+
+fn member_writer_guarantees_present_at(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    caller_file_id: FileId,
+    member_id: LuaMemberId,
+    access_position: TextSize,
+    access_function: Option<TextRange>,
+) -> bool {
+    let Some(member) = db.get_member_index().get_member(&member_id) else {
+        return false;
+    };
+    let definition = InFiled::new(member_id.file_id, member.get_range());
+    if dynamic_field_definition_visibility_at(
+        db,
+        caller_file_id,
+        &definition,
+        None,
+        Some(access_position),
+        access_function,
+    ) != Some(DynamicFieldDefinitionVisibility::Runtime)
+    {
+        return false;
+    }
+    if !member_assignment_guaranteed_at(db, member_id, access_position) {
+        return false;
+    }
+    dynamic_field_member_type(db, cache, &member_id)
+        .is_some_and(|typ| crate::db_index::is_informative_type(&typ) && !typ.is_nullable())
+}
+
+pub(crate) fn legacy_member_guarantees_present_for_owner(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    caller_file_id: FileId,
+    owner: &LuaMemberOwner,
+    key: &LuaMemberKey,
+    access_position: TextSize,
+    source_min_position: Option<&InFiled<TextSize>>,
+    legacy_type: &LuaType,
+) -> bool {
+    if !crate::db_index::is_informative_type(legacy_type) || legacy_type.is_nullable() {
+        return false;
+    }
+    let Some(item) = db.get_member_index().get_member_item(owner, key) else {
+        return false;
+    };
+    let access_function = db
+        .get_member_index()
+        .enclosing_function_scope_range(caller_file_id, access_position);
+    let visible_ids =
+        item.visible_member_ids_with_realm_at_offset(db, &caller_file_id, access_position);
+    visible_ids.into_iter().any(|member_id| {
+        if source_min_position.is_some_and(|source_min_position| {
+            !source_survives_table_generation_cutoff(
+                db,
+                member_id.file_id,
+                member_id.get_position(),
+                source_min_position,
+            )
+        }) {
+            return false;
+        }
+        member_writer_guarantees_present_at(
+            db,
+            cache,
+            caller_file_id,
+            member_id,
+            access_position,
+            access_function,
+        )
+    })
+}
+
+pub(crate) fn legacy_field_guarantees_present_for_prefix(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    key: &LuaMemberKey,
+    access_position: TextSize,
+    inherited: bool,
+    member_type: &LuaType,
+) -> bool {
+    if !crate::db_index::is_informative_type(member_type) || member_type.is_nullable() {
+        return false;
+    }
+    let Some(field_name) = key.get_name() else {
+        return false;
+    };
+    let caller_file_id = cache.get_file_id();
+    let access_function = db
+        .get_member_index()
+        .enclosing_function_scope_range(caller_file_id, access_position);
+    let definitions = match prefix_type {
+        LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
+            dynamic_field_definitions_for_owner(
+                db,
+                cache,
+                caller_file_id,
+                &crate::DynamicFieldOwner::Type(type_id.clone()),
+                field_name,
+                Some(access_position),
+                None,
+                true,
+                false,
+            )
+        }
+        _ => dynamic_field_definitions_of(
+            db,
+            cache,
+            caller_file_id,
+            prefix_type,
+            field_name,
+            Some(access_position),
+            false,
+            false,
+        ),
+    };
+    let mut saw_legacy = false;
+    for definition in definitions {
+        if definition.installed.is_some() {
+            continue;
+        }
+        saw_legacy = true;
+        if definition.visibility != DynamicFieldDefinitionVisibility::Runtime {
+            continue;
+        }
+        let Some(member_id) = definition.member_id else {
+            continue;
+        };
+        if member_writer_guarantees_present_at(
+            db,
+            cache,
+            caller_file_id,
+            member_id,
+            access_position,
+            access_function,
+        ) {
+            return true;
+        }
+    }
+    !saw_legacy
 }
 
 /// The definition site's member id and enclosing assignment range.

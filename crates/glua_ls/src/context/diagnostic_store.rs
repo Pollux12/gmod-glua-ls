@@ -1355,24 +1355,45 @@ mod tests {
             let cancel = CancellationToken::new();
             let diagnose = || store.get_all(&file_ids, &cancel, |_| {});
 
+            // Cached diagnostics become readable before the worker sends its
+            // push notification. Observe each phase at the client before
+            // invalidating the store for the next configuration.
+            let expect_published = |count| -> Result<()> {
+                let mut seen = [false; 2];
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !seen.iter().all(|file| *file) {
+                    let message = peer
+                        .receiver
+                        .recv_deadline(deadline)
+                        .expect("diagnostics for both files should reach the client");
+                    let Message::Notification(notification) = message else {
+                        continue;
+                    };
+                    if notification.method != "textDocument/publishDiagnostics" {
+                        continue;
+                    }
+                    let params: PublishDiagnosticsParams =
+                        serde_json::from_value(notification.params).expect("publish params");
+                    if let Some(index) = uris.iter().position(|uri| *uri == params.uri) {
+                        verify_that!(seen[index], eq(false))?;
+                        verify_that!(params.diagnostics.len(), eq(count))?;
+                        seen[index] = true;
+                    }
+                }
+                Ok(())
+            };
+
             let shown = diagnose().await[0].diagnostics.len();
             verify_that!(shown, gt(0))?;
+            expect_published(shown)?;
             set_diagnostics_enabled(&snapshot, false).await;
             store.invalidate_all([]);
             diagnose().await;
+            expect_published(0)?;
             set_diagnostics_enabled(&snapshot, true).await;
             store.invalidate_all([]);
             diagnose().await;
-
-            let published = published(&peer);
-            for uri in &uris {
-                let counts = published
-                    .iter()
-                    .filter(|params| &params.uri == uri)
-                    .map(|params| params.diagnostics.len())
-                    .collect::<Vec<_>>();
-                verify_that!(counts, eq(&vec![shown, 0, shown]))?;
-            }
+            expect_published(shown)?;
             Ok(())
         })
     }

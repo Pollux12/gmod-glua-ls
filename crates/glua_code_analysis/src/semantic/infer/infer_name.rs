@@ -1667,7 +1667,10 @@ fn infer_forwarded_param_arg_type(
 }
 
 /// The closure whose signature `signature_id` is.
-fn signature_closure(db: &DbIndex, signature_id: LuaSignatureId) -> Option<LuaClosureExpr> {
+pub(super) fn signature_closure(
+    db: &DbIndex,
+    signature_id: LuaSignatureId,
+) -> Option<LuaClosureExpr> {
     let root = db
         .get_vfs()
         .syntax_tree_around(

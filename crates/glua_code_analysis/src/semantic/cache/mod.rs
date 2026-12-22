@@ -120,6 +120,14 @@ pub struct DynamicFieldDefinitionSyntax {
     pub enclosing_assign_range: Option<TextRange>,
 }
 
+/// One installed binding at its call site, the identity of a bound value
+/// resolved through the RHS locator.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InstalledBindingCacheKey {
+    pub site: InFiled<TextRange>,
+    pub binding: crate::InstalledBinding,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
 pub enum FlowOrigin {
     #[default]
@@ -127,6 +135,8 @@ pub enum FlowOrigin {
     NilCounterfactual,
     /// A table's shape before the call, without an earlier statement binding.
     WithoutStatementMetatable,
+    /// Follow flow guards without losing installed alternatives at a legacy field write.
+    WithInstalledAlternatives,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -391,8 +401,8 @@ pub struct LuaInferCache {
         Untracked<FxHashMap<LuaDeclId, Option<(TextSize, LuaType)>>>,
     /// Keyed by whether the lookup reached the type from a subclass.
     pub dynamic_field_resolution_cache: TrackedMap<
-        (LuaType, LuaMemberKey, Option<TextSize>, bool),
-        Option<(LuaType, Option<LuaSemanticDeclId>)>,
+        (LuaType, LuaMemberKey, Option<TextSize>, bool, bool),
+        Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
     >,
     /// A table literal's own informative answer for a literal key, by where
     /// in the caller file it holds. Union reads repeat it for every arm.
@@ -437,6 +447,9 @@ pub struct LuaInferCache {
     pub local_class_table_member_ids_cache:
         TrackedMap<(LuaTypeDeclId, LuaMemberKey), (u64, Arc<Vec<LuaMemberId>>)>,
     pub dynamic_field_type_cache: TrackedMap<LuaMemberId, Option<LuaType>>,
+    pub installed_binding_type_cache: TrackedMap<InstalledBindingCacheKey, Option<LuaType>>,
+    pub installed_definition_rhs_cache:
+        TrackedMap<(InFiled<TextRange>, GmodRealm), Option<LuaType>>,
     pub dynamic_field_definition_syntax_cache:
         TrackedMap<InFiled<TextRange>, DynamicFieldDefinitionSyntax>,
     pub dynamic_field_shared_prefix_cache:
@@ -444,6 +457,7 @@ pub struct LuaInferCache {
     /// Dynamic fields being resolved, and where each began: a read of one is a
     /// recursion cut.
     pub dynamic_field_resolving: FxHashMap<LuaMemberId, derivation::ScopeMark>,
+    pub installed_binding_resolving: FxHashMap<InstalledBindingCacheKey, derivation::ScopeMark>,
     pub vgui_parent_fallback_calls: FxHashSet<LuaSyntaxId>,
     /// `GetParent` reads answered *through* a resolved vgui parent chain.
     ///
@@ -519,9 +533,12 @@ impl LuaInferCache {
             owner_raw_member_type_cache: Default::default(),
             local_class_table_member_ids_cache: Default::default(),
             dynamic_field_type_cache: Default::default(),
+            installed_binding_type_cache: Default::default(),
+            installed_definition_rhs_cache: Default::default(),
             dynamic_field_definition_syntax_cache: Default::default(),
             dynamic_field_shared_prefix_cache: Default::default(),
             dynamic_field_resolving: Default::default(),
+            installed_binding_resolving: Default::default(),
             vgui_parent_fallback_calls: Default::default(),
             vgui_parent_chain_calls: Default::default(),
             local_function_call_sites_cache: Default::default(),
@@ -699,6 +716,12 @@ impl LuaInferCache {
 
     pub fn get_file_id(&self) -> FileId {
         self.file_id
+    }
+
+    pub(crate) fn absorb_definition_cache(&mut self, child: Self) {
+        self.dynamic_field_type_cache = child.dynamic_field_type_cache;
+        self.installed_binding_type_cache = child.installed_binding_type_cache;
+        self.installed_definition_rhs_cache = child.installed_definition_rhs_cache;
     }
 
     /// An empty cache inferring under the same view and scoped context.
@@ -1065,9 +1088,12 @@ impl LuaInferCache {
         self.in_place_ipairs_transform_cache.0.clear();
         self.owner_raw_member_type_cache.clear_local();
         self.dynamic_field_type_cache.clear_local();
+        self.installed_binding_type_cache.clear_local();
+        self.installed_definition_rhs_cache.clear_local();
         self.dynamic_field_definition_syntax_cache.clear_local();
         self.dynamic_field_shared_prefix_cache.clear_local();
         self.dynamic_field_resolving.clear();
+        self.installed_binding_resolving.clear();
         self.vgui_parent_fallback_calls.clear();
         self.vgui_parent_chain_calls.clear();
         self.local_function_call_sites_cache.clear();
@@ -1115,6 +1141,7 @@ impl LuaInferCache {
         release_map(&mut self.for_range_iter_var_type_cache.0);
         release_map(&mut self.in_place_ipairs_transform_cache.0);
         release_map(&mut self.dynamic_field_resolving);
+        release_map(&mut self.installed_binding_resolving);
         release_set(&mut self.vgui_parent_fallback_calls);
         release_set(&mut self.vgui_parent_chain_calls);
         release_map(&mut self.local_function_call_sites_cache);
@@ -1148,6 +1175,8 @@ impl LuaInferCache {
             exact_table_member_cache,
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,
+            installed_binding_type_cache,
+            installed_definition_rhs_cache,
             dynamic_field_definition_syntax_cache,
             dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
