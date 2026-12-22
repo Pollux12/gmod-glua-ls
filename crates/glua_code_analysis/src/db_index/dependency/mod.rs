@@ -32,6 +32,8 @@ pub enum LuaDependencyKind {
 pub struct LuaDependencySite {
     pub source_file_id: FileId,
     pub target_file_id: Option<FileId>,
+    /// Relative paths forwarded by a wrapper use the file of the primitive load.
+    pub path_origin: Option<FileId>,
     pub kind: LuaDependencyKind,
     /// The realms the site's call reaches, when forwarding narrowed them.
     pub realms: Option<GmodStateMask>,
@@ -53,6 +55,7 @@ impl Hash for LuaDependencySite {
         let Self {
             source_file_id,
             target_file_id,
+            path_origin,
             kind,
             realms,
             returns_result,
@@ -64,6 +67,7 @@ impl Hash for LuaDependencySite {
         } = self;
         source_file_id.hash(state);
         target_file_id.hash(state);
+        path_origin.hash(state);
         kind.hash(state);
         realms.hash(state);
         returns_result.hash(state);
@@ -76,12 +80,17 @@ impl Hash for LuaDependencySite {
 }
 
 impl LuaDependencySite {
+    pub(crate) fn path_base_file(&self) -> FileId {
+        self.path_origin.unwrap_or(self.source_file_id)
+    }
+
     /// Whether `other` is the same load site, whatever each resolves to now:
     /// removing or re-indexing a target flips a site's resolution in place.
     fn is_same_site(&self, other: &Self) -> bool {
         let Self {
             source_file_id,
             target_file_id: _,
+            path_origin,
             kind,
             realms,
             returns_result,
@@ -92,6 +101,7 @@ impl LuaDependencySite {
             range,
         } = self;
         *source_file_id == other.source_file_id
+            && *path_origin == other.path_origin
             && *kind == other.kind
             && *realms == other.realms
             && *returns_result == other.returns_result
@@ -271,6 +281,15 @@ impl LuaDependencyIndex {
     pub fn get_dependency_sites(&self, file_id: &FileId) -> Option<&[LuaDependencySite]> {
         derivation::note_read(|| FactKey::Dependency(*file_id));
         self.dependency_sites.get(file_id).map(Vec::as_slice)
+    }
+
+    /// The relative load sites that may be affected by relocating their
+    /// wrapper body without relocating the file which calls it.
+    fn forwarded_relative_sites(&self) -> impl Iterator<Item = &LuaDependencySite> {
+        self.dependency_sites
+            .values()
+            .flatten()
+            .filter(|site| site.path_origin.is_some())
     }
 
     /// The sites that resolve to `target_file_id`.
@@ -634,6 +653,7 @@ mod tests {
         LuaDependencySite {
             source_file_id,
             target_file_id,
+            path_origin: None,
             kind,
             realms: None,
             returns_result: true,
@@ -658,6 +678,7 @@ mod tests {
         index.add_dependency_site(LuaDependencySite {
             source_file_id: surviving,
             target_file_id: Some(removed),
+            path_origin: None,
             kind: LuaDependencyKind::Include,
             realms: None,
             returns_result: true,
@@ -698,6 +719,7 @@ mod tests {
         let site = |source_file_id, target_file_id, path: Option<&str>| LuaDependencySite {
             source_file_id,
             target_file_id,
+            path_origin: None,
             kind: LuaDependencyKind::Include,
             realms: None,
             returns_result: true,
@@ -726,6 +748,7 @@ mod tests {
         let site = |target_file_id, path: &str| LuaDependencySite {
             source_file_id: source,
             target_file_id,
+            path_origin: None,
             kind: LuaDependencyKind::Include,
             realms: None,
             returns_result: true,
@@ -766,6 +789,7 @@ mod tests {
             index.add_dependency_site(LuaDependencySite {
                 source_file_id: FileId::new(id),
                 target_file_id: None,
+                path_origin: None,
                 kind: LuaDependencyKind::Include,
                 realms: None,
                 returns_result: true,
@@ -780,6 +804,7 @@ mod tests {
         index.add_dependency_site(LuaDependencySite {
             source_file_id: matched,
             target_file_id: None,
+            path_origin: None,
             kind: LuaDependencyKind::Include,
             realms: None,
             returns_result: true,
@@ -806,6 +831,7 @@ mod tests {
         index.add_dependency_site(LuaDependencySite {
             source_file_id: source,
             target_file_id: Some(target),
+            path_origin: None,
             kind: LuaDependencyKind::Include,
             realms: None,
             returns_result: true,
@@ -832,6 +858,7 @@ mod tests {
             index.add_dependency_site(LuaDependencySite {
                 source_file_id: FileId::new(id),
                 target_file_id: Some(FileId::new(10_000 + id)),
+                path_origin: None,
                 kind: LuaDependencyKind::Include,
                 realms: None,
                 returns_result: true,
@@ -848,6 +875,7 @@ mod tests {
         index.add_dependency_site(LuaDependencySite {
             source_file_id: matched_source,
             target_file_id: Some(matched_target),
+            path_origin: None,
             kind: LuaDependencyKind::CompileFile,
             realms: None,
             returns_result: true,
