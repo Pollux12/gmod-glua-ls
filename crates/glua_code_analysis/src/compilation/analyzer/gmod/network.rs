@@ -1479,7 +1479,9 @@ pub(crate) fn evaluate_net_flows(
                         .filter(|typ| !typ.is_unknown() && !typ.is_any() && !typ.is_never())
                         .map(|typ| {
                             let typ = crate::db_index::widen_literal_type_for_assignment(&typ);
-                            snapshot_payload_type(db, &typ, &mut snapshots)
+                            // A field may be definite at this write but optional at another.
+                            snapshots.clear();
+                            snapshot_payload_type(db, file_id, &call_expr, &typ, &mut snapshots)
                         });
                 }
                 Some(NetCallRole::Receive {
@@ -1652,8 +1654,17 @@ fn local_start_covered_by_callers(
 /// A direct setmetatable result (including one held in a stable local) has
 /// the raw storage of its first argument, not the fallback's members.
 fn payload_metatable_backing(db: &DbIndex, file_id: FileId, value: &LuaExpr) -> Option<LuaExpr> {
-    let refs = db.get_reference_index();
+    let mut backing = None;
     let mut value = value.clone();
+    while let Some(operand) = payload_metatable_operand(db, file_id, value) {
+        value = operand.clone();
+        backing = Some(operand);
+    }
+    backing
+}
+
+fn payload_metatable_operand(db: &DbIndex, file_id: FileId, mut value: LuaExpr) -> Option<LuaExpr> {
+    let refs = db.get_reference_index();
     loop {
         match value {
             LuaExpr::ParenExpr(paren) => value = paren.get_expr()?,
@@ -1698,6 +1709,8 @@ fn payload_metatable_backing(db: &DbIndex, file_id: FileId, value: &LuaExpr) -> 
 
 fn snapshot_payload_type(
     db: &DbIndex,
+    file_id: FileId,
+    call: &LuaCallExpr,
     typ: &LuaType,
     memo: &mut rustc_hash::FxHashMap<LuaType, LuaType>,
 ) -> LuaType {
@@ -1705,7 +1718,7 @@ fn snapshot_payload_type(
         LuaType::Union(union) => LuaType::from_inferred_vec(
             union
                 .types()
-                .map(|member| snapshot_payload_type(db, member, memo))
+                .map(|member| snapshot_payload_type(db, file_id, call, member, memo))
                 .collect(),
         ),
         LuaType::TableConst(range) => {
@@ -1714,7 +1727,7 @@ fn snapshot_payload_type(
             }
             // A cyclic table cannot be copied over the wire.
             memo.insert(typ.clone(), LuaType::Table);
-            let mut own = std::collections::BTreeMap::<_, Vec<_>>::new();
+            let mut own = std::collections::BTreeMap::<_, (Vec<_>, bool)>::new();
             for member in db
                 .get_member_index()
                 .get_members(&crate::LuaMemberOwner::Element(range.clone()))
@@ -1726,16 +1739,21 @@ fn snapshot_payload_type(
                     .get_type_cache(&member.get_id().into())
                     .map(|cache| cache.as_type().clone())
                     .unwrap_or(LuaType::Unknown);
-                own.entry(member.get_key().clone()).or_default().push(typ);
+                let (types, present) = own.entry(member.get_key().clone()).or_default();
+                types.push(typ);
+                *present = *present || payload_member_is_present(db, member, file_id, call);
             }
             let mut fields = std::collections::BTreeMap::new();
             let mut index_access = Vec::new();
-            for (key, types) in own {
+            for (key, (mut types, present)) in own {
+                if !present {
+                    types.push(LuaType::Nil);
+                }
                 let field = LuaType::from_inferred_vec(types);
                 if field.is_never() {
                     continue;
                 }
-                let field = snapshot_payload_type(db, &field, memo);
+                let field = snapshot_payload_type(db, file_id, call, &field, memo);
                 match key {
                     LuaMemberKey::ExprType(key) => index_access.push((*key, field)),
                     key => {
@@ -1750,6 +1768,41 @@ fn snapshot_payload_type(
         }
         _ => typ.clone(),
     }
+}
+
+/// A conditional-only assignment does not guarantee a stored key, unless
+/// the payload is written after it in the same executed block.
+fn payload_member_is_present(
+    db: &DbIndex,
+    member: &crate::LuaMember,
+    file_id: FileId,
+    call: &LuaCallExpr,
+) -> bool {
+    if !member.is_assignment_define()
+        || !crate::compilation::analyzer::is_member_assignment_in_conditional_branch(
+            db,
+            member.get_id(),
+        )
+    {
+        return true;
+    }
+    if member.get_file_id() != file_id || member.get_range().end() >= call.get_position() {
+        return false;
+    }
+
+    let Some(node) = db
+        .get_vfs()
+        .syntax_node_around(&file_id, member.get_syntax_id())
+    else {
+        return false;
+    };
+    node.ancestors()
+        .find_map(LuaBlock::cast)
+        .is_some_and(|block| {
+            block.get_range().contains_range(call.get_range())
+                && node.ancestors().find_map(LuaClosureExpr::cast)
+                    == call.ancestors::<LuaClosureExpr>().next()
+        })
 }
 
 /// The flows `call_expr` starts, receives or materializes: the receive it

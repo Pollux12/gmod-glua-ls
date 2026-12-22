@@ -1085,6 +1085,91 @@ end
     }
 
     #[gtest]
+    fn test_net_review3_conditional_payload_fields_are_nullable() {
+        const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#;
+        let send = |assign: &str| {
+            let source = format!(
+                r#"local payload = {{}}
+                {assign}
+                net.Start("Msg") net.WriteTable(payload) net.Broadcast()"#
+            );
+            received(&[&source], RECEIVE, "ret")
+        };
+        let conditional = send("if Flag then payload.count = 9 end");
+        let unconditional = send("payload.count = 9");
+        expect_that!(
+            conditional.contains("nil") || conditional.ends_with('?'),
+            eq(true),
+            "{conditional}"
+        );
+        expect_that!(
+            unconditional.contains("nil") || unconditional.ends_with('?'),
+            eq(false)
+        );
+        expect_that!(conditional.contains(&unconditional), eq(true));
+
+        // The same write is definite when it precedes the send in that branch.
+        const SAME_BLOCK: &str = r#"
+            local payload = {}
+            if Flag then
+                payload.count = 9
+                net.Start("Msg") net.WriteTable(payload) net.Broadcast()
+            end
+        "#;
+        expect_that!(
+            received(&[SAME_BLOCK], RECEIVE, "ret"),
+            eq(unconditional.as_str())
+        );
+    }
+
+    #[gtest]
+    fn test_net_review3_nested_metatables_keep_only_raw_fields() {
+        const EMPTY: &str = r#"
+            local prototype = { inherited = 9 }
+            net.Start("Msg")
+            net.WriteTable(setmetatable(setmetatable({}, { __index = prototype }), {}))
+            net.Broadcast()
+        "#;
+        const SEND: &str = r#"
+            local prototype = { inherited = 9 }
+            local inner = setmetatable({ count = 2 }, { __index = prototype })
+            net.Start("Msg")
+            net.WriteTable(setmetatable(inner, {}))
+            net.Broadcast()
+        "#;
+        const RECEIVE: &str = r#"
+            net.Receive("Msg", function()
+                local payload = net.ReadTable()
+                inherited = payload.inherited
+                count = payload.count
+            end)
+        "#;
+        expect_that!(received(&[EMPTY], RECEIVE, "inherited"), not(eq("9")));
+        expect_that!(received(&[SEND], RECEIVE, "inherited"), not(eq("9")));
+        expect_that!(received(&[SEND], RECEIVE, "count"), eq("2"));
+    }
+
+    #[gtest]
+    fn test_net_review3_later_payload_requires_consistent_prefix_width() {
+        const SEND: &str = r#"
+            net.Start("Msg") net.WriteUInt(1, 8)
+            net.WriteTable({ count = 9 }) net.Broadcast()
+        "#;
+        let receive = |bits: &str| {
+            let source = format!(
+                r#"net.Receive("Msg", function()
+                    local _flags = net.ReadUInt({bits})
+                    ret = net.ReadTable()
+                end)"#
+            );
+            received(&[SEND], &source, "ret")
+        };
+        expect_that!(receive("16"), eq("table"));
+        expect_that!(receive("Bits"), eq("table"));
+        expect_that!(receive("8"), not(eq("table")));
+    }
+
+    #[gtest]
     fn test_net_read_copies_own_fields_of_metatable_backed_payload() {
         let typ = received(
             &[r#"
