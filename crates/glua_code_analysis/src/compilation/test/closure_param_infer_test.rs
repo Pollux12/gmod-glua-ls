@@ -2380,6 +2380,109 @@ mod test {
         }
     }
 
+    #[test]
+    fn review121_documented_fallback_preserves_partial_multi_return() {
+        let mut ws = workspace_with_documented_is_valid(
+            r#"
+            ---@param value any
+            ---@return boolean
+            function Review121Api(value) end
+            "#,
+        );
+        let file = ws.def_file(
+            "lua/autorun/sh_replacement.lua",
+            r#"
+            function Review121Api(value)
+                return 7, value
+            end
+            "#,
+        );
+        let closure = ws.get_node::<glua_parser::LuaClosureExpr>(file);
+        let signature = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_signature_index()
+            .get(&crate::LuaSignatureId::from_closure(file, &closure))
+            .expect("override signature");
+        assert_eq!(
+            signature.return_docs.len(),
+            2,
+            "{:?}",
+            signature.return_docs
+        );
+        assert!(matches!(
+            signature.return_docs[0].type_ref,
+            LuaType::Integer | LuaType::IntegerConst(7)
+        ));
+        assert_eq!(signature.return_docs[1].type_ref, LuaType::Any);
+    }
+
+    fn workspace_with_review121_realm_contracts() -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = ws.get_emmyrc();
+        config.gmod.enabled = true;
+        config.runtime.version = crate::EmmyrcLuaVersion::Lua51;
+        ws.update_emmyrc(config);
+        let library_root = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library_root);
+        ws.def_file(
+            "library/override_apis.lua",
+            r#"
+            ---@meta
+
+            ---@realm client
+            ---@param value string
+            function Review121Global(value) end
+
+            Review121Module = {}
+
+            ---@realm client
+            ---@param value boolean
+            function Review121Module.Receive(value) end
+
+            ---@realm server
+            ---@param value number
+            function Review121Global(value) end
+
+            ---@realm server
+            ---@param value number
+            function Review121Module.Receive(value) end
+            "#,
+        );
+        ws
+    }
+
+    #[test]
+    fn review121_global_overrides_choose_same_realm_documented_contract() {
+        let mut ws = workspace_with_review121_realm_contracts();
+        ws.def_file(
+            "lua/autorun/server/override_globals.lua",
+            r#"
+            function Review121Global(value)
+                review121_server_global_param = value
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("review121_server_global_param"), LuaType::Number);
+    }
+
+    #[test]
+    fn review121_module_overrides_choose_same_realm_documented_contract() {
+        let mut ws = workspace_with_review121_realm_contracts();
+        ws.def_file(
+            "lua/autorun/server/override_module.lua",
+            r#"
+            module("Review121Module", package.seeall)
+
+            function Receive(value)
+                _G.review121_server_module_param = value
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("review121_server_module_param"), LuaType::Number);
+    }
+
     /// A replacement whose own return says nothing, such as one returning
     /// `func(object)` for an `any` object, returns what the global it replaces
     /// documents.
