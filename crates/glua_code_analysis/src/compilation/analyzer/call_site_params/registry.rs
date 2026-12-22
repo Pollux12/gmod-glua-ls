@@ -38,17 +38,7 @@ pub(super) fn collect_dispatch(
     };
     let selector = dispatch_key(db, cache, field)?;
     if let Some(name) = protected {
-        if db
-            .get_reference_index()
-            .get_var_reference_decl(&file, name.get_range())
-            .is_some()
-        {
-            return None;
-        }
-        let Ok(LuaType::Signature(id)) = infer_expr(db, cache, prefix.clone()) else {
-            return None;
-        };
-        exact_protected_call(db, file, id)?;
+        exact_pcall(db, cache, name)?;
     }
     let (id, idx, key_slot) = param_stored_in(db, cache, field)?;
     if !same_realm(db, file, call.get_position(), id)
@@ -94,7 +84,22 @@ pub(super) fn collect_dispatch(
     Some(())
 }
 
-fn exact_protected_call(db: &DbIndex, caller: FileId, id: LuaSignatureId) -> Option<()> {
+pub(super) fn exact_pcall(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    name: &LuaNameExpr,
+) -> Option<()> {
+    let caller = cache.get_file_id();
+    if db
+        .get_reference_index()
+        .get_var_reference_decl(&caller, name.get_range())
+        .is_some()
+    {
+        return None;
+    }
+    let Ok(LuaType::Signature(id)) = infer_expr(db, cache, LuaExpr::NameExpr(name.clone())) else {
+        return None;
+    };
     let provider = id.get_file_id();
     let modules = db.get_module_index();
     let workspace = modules.get_workspace_id(provider)?;

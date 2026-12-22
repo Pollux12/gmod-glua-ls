@@ -46,9 +46,8 @@ pub struct LuaSignature {
     /// returns may be refreshed when the inherited contract settles; explicit
     /// doc-tag returns may not.
     pub return_filled_from_slot: bool,
-    /// Whether the closure body contains any direct call `param(...)` to one of
-    /// its own parameter names; used to skip `CallbackParamsQuery` on functions
-    /// that never invoke a callback parameter (e.g. annotation stubs).
+    /// Whether syntax suggests a direct or protected call to a formal parameter.
+    /// Skips `CallbackParamsQuery` for functions that never invoke a callback.
     pub calls_param: bool,
     /// Doc-annotation fields few signatures carry (`@generic`, `@overload`,
     /// `@out`, `@nodiscard`); `None` exactly when all are empty.

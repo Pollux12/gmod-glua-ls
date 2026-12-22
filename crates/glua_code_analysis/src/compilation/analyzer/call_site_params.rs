@@ -2966,32 +2966,46 @@ fn callback_args(db: &DbIndex, callee_signature_id: LuaSignatureId) -> Vec<Callb
             else {
                 continue;
             };
-            let Some(call) = name
-                .syntax()
-                .ancestors()
-                .find_map(LuaCallExpr::cast)
-                .filter(|call| {
-                    call.get_prefix_expr()
-                        .is_some_and(|prefix| prefix.syntax() == name.syntax())
-                })
-            else {
+            let Some(call) = name.syntax().ancestors().find_map(LuaCallExpr::cast) else {
                 continue;
             };
-            if call_is_unreachable(flow, &call, name.get_syntax_id()) {
+            let (Some(prefix), Some(args)) = (call.get_prefix_expr(), call.get_args_list()) else {
+                continue;
+            };
+            let protected = if prefix.syntax() == name.syntax() {
+                None
+            } else if let LuaExpr::NameExpr(prefix_name) = &prefix
+                && prefix_name
+                    .get_name_text()
+                    .is_some_and(|text| text == "pcall")
+                && args
+                    .get_args()
+                    .next()
+                    .is_some_and(|arg| arg.syntax() == name.syntax())
+            {
+                Some(prefix_name)
+            } else {
+                continue;
+            };
+            if call_is_unreachable(flow, &call, prefix.get_syntax_id()) {
                 continue;
             }
             let Some(realm) = callback_realm(db, file, call.get_position()) else {
                 continue;
             };
-            let Some(payload) = call.get_args_list() else {
+            if let Some(protected) = protected
+                && registry::exact_pcall(db, &mut cache, protected).is_none()
+            {
                 continue;
-            };
-            let spreads = payload
+            }
+            let skip = usize::from(protected.is_some());
+            let spreads =
+                args.get_args().skip(skip).last().is_some_and(|arg| {
+                    crate::compilation::analyzer::expr_expands_to_fill_slots(&arg)
+                });
+            let args = args
                 .get_args()
-                .last()
-                .is_some_and(|arg| crate::compilation::analyzer::expr_expands_to_fill_slots(&arg));
-            let args = payload
-                .get_args()
+                .skip(skip)
                 .enumerate()
                 .map(|(arg_idx, arg)| {
                     let source = InFiled::new(file, arg.get_syntax_id());

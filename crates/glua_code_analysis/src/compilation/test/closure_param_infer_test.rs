@@ -2657,6 +2657,56 @@ Menu.Show(42)",
     }
 
     #[test]
+    fn review126_protected_formal_callback_preserves_all_payloads() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let path = "lua/autorun/sh_protected_callback.lua";
+        let source = r#"
+            local function Deliver(cb)
+                cb(1)
+                pcall(cb, "text")
+            end
+            Deliver(function(value) local received = value end)
+        "#;
+        let id = ws.def_file(path, source);
+        assert_eq!(
+            ws.local_ty(id, "received"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+
+        ws.def_file(path, &source.replace("cb(1)", ""));
+        assert_eq!(ws.local_ty(id, "received"), LuaType::String);
+
+        ws.def_file(
+            path,
+            &source.replace(r#"pcall(cb, "text")"#, "pcall(cb, UnknownValue)"),
+        );
+        assert!(ws.local_ty(id, "received").is_unknown());
+
+        ws.def_file(
+            path,
+            &format!(
+                "local function pcall(fn, ...) end
+{source}"
+            ),
+        );
+        assert_eq!(ws.local_ty(id, "received"), LuaType::Integer);
+
+        ws.def_file(
+            path,
+            &source.replace(
+                r#"pcall(cb, "text")"#,
+                r#"if false then pcall(cb, "text") end"#,
+            ),
+        );
+        assert_eq!(ws.local_ty(id, "received"), LuaType::Integer);
+        ws.def_file(path, source);
+        assert_eq!(
+            ws.local_ty(id, "received"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+    }
+
+    #[test]
     fn review126_callback_alias_of_array_union_retains_optional_elements() {
         let mut ws = VirtualWorkspace::new();
         let id = ws.def(
