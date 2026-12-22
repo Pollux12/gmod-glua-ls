@@ -430,12 +430,13 @@ fn collect_annotated_load_dependency_site(
             continue;
         };
         let path = static_literal_string(&arg_expr);
-        let target_file_id = path
-            .as_deref()
-            .and_then(|path| resolve_load_dependency_target(db, file_id, load.kind, path));
+        let relative_to = load.path_origin.unwrap_or(file_id);
+        let target_file_id = path.as_deref().and_then(|path| {
+            resolve_load_dependency_target_from(db, file_id, relative_to, load.kind, path)
+        });
         let path_keys = path
             .as_deref()
-            .map(|path| crate::dependency_site_path_keys(db, file_id, path))
+            .map(|path| crate::dependency_site_path_keys(db, relative_to, path))
             .unwrap_or_default();
 
         if let Some(target) = target_file_id {
@@ -445,6 +446,7 @@ fn collect_annotated_load_dependency_site(
         pending.push(PendingCallSite::Dependency(LuaDependencySite {
             source_file_id: file_id,
             target_file_id,
+            path_origin: load.path_origin,
             kind: load.kind,
             realms: load.realms,
             returns_result: load.returns_result,
@@ -961,7 +963,7 @@ impl HelperRegistryBuilder {
         let global_path = global_call_path_for_signature_closure(db, signature_id, &closure)
             .map(|path| path.strip_prefix("_G.").unwrap_or(&path).to_string());
         if let Some(path) = &global_path
-            && let Some(slot_name) = detect_zero_arg_slot_getter(&closure, &block)
+            && let Some(slot_name) = detect_zero_arg_slot_getter(db, file_id, &closure, &block)
         {
             self.slot_getters.push((path.clone(), slot_name));
         }
@@ -994,6 +996,8 @@ impl HelperRegistryBuilder {
 struct LoadRole {
     kind: LuaDependencyKind,
     arg: AnnotatedGmodCallArgRole,
+    // File containing the primitive load, not the caller of its wrapper.
+    path_origin: Option<FileId>,
     realms: Option<GmodStateMask>,
     returns_result: bool,
 }
@@ -1003,6 +1007,7 @@ impl LoadRole {
         Self {
             kind,
             arg,
+            path_origin: None,
             realms: None,
             returns_result: matches!(
                 kind,
@@ -1018,6 +1023,7 @@ impl LoadRole {
 struct LoadCall {
     kind: LuaDependencyKind,
     path_arg_idx: usize,
+    path_origin: Option<FileId>,
     realms: Option<GmodStateMask>,
     returns_result: bool,
 }
@@ -1034,6 +1040,7 @@ struct ForwardedCall {
     /// The path the function is called by.
     wrapper_path: String,
     callee_path: String,
+    body_file: FileId,
     callee_is_colon: bool,
     args: Vec<ForwardedArg>,
     /// Whether the wrapper's body returns the call's result.
@@ -1074,6 +1081,27 @@ fn collect_forwarded_calls(
     let Some(closure) = block.get_parent::<LuaClosureExpr>() else {
         return Vec::new();
     };
+    let Some(params) = closure.get_params_list() else {
+        return Vec::new();
+    };
+    // A same-spelled local or a rebound parameter may name a different
+    // file/table at runtime. Neither proves an identity forwarding role.
+    let param_ids: Vec<_> = params
+        .get_params()
+        .map(|param| LuaDeclId::new(file_id, param.get_position()))
+        .collect();
+    let param_index = |name: &LuaNameExpr| {
+        let decl = name_expr_local_decl_id(db, file_id, name)?;
+        let index = param_ids.iter().position(|param| *param == decl)?;
+        if db
+            .get_reference_index()
+            .decl_references(&decl)
+            .is_some_and(|refs| refs.mutable && refs.is_written_after_declaration(decl.position))
+        {
+            return None;
+        }
+        Some(index)
+    };
 
     let mut forwarded_calls = Vec::new();
     for call_expr in block.descendants::<LuaCallExpr>() {
@@ -1091,7 +1119,7 @@ fn collect_forwarded_calls(
         };
         let args = args_list
             .get_args()
-            .map(|arg| forwarded_arg(&arg, &signature.params))
+            .map(|arg| forwarded_arg(&arg, &param_index))
             .collect::<Vec<_>>();
         if args.iter().all(|arg| matches!(arg, ForwardedArg::Other)) {
             continue;
@@ -1099,6 +1127,7 @@ fn collect_forwarded_calls(
         forwarded_calls.push(ForwardedCall {
             wrapper_path: wrapper_path.to_string(),
             callee_path: callee_path.to_string(),
+            body_file: file_id,
             callee_is_colon: call_expr.is_colon_call(),
             args,
             returned: wrapper_call_is_returned(&call_expr, &closure),
@@ -1227,7 +1256,12 @@ fn forwarded_reach(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -> Forward
 
 /// Detects a 0-param global function whose sole statement returns `_G["SLOT"]`,
 /// `_G.SLOT`, or a global `SLOT` (e.g. `function exmeta.New() return _G["META"] end`).
-fn detect_zero_arg_slot_getter(closure: &LuaClosureExpr, block: &LuaBlock) -> Option<SmolStr> {
+fn detect_zero_arg_slot_getter(
+    db: &DbIndex,
+    file_id: FileId,
+    closure: &LuaClosureExpr,
+    block: &LuaBlock,
+) -> Option<SmolStr> {
     if closure
         .get_params_list()
         .is_some_and(|params| params.get_params().next().is_some())
@@ -1247,7 +1281,9 @@ fn detect_zero_arg_slot_getter(closure: &LuaClosureExpr, block: &LuaBlock) -> Op
             let LuaExpr::NameExpr(prefix) = idx.get_prefix_expr()? else {
                 return None;
             };
-            if !matches!(prefix.get_name_text().as_deref(), Some("_G" | "_ENV")) {
+            if !matches!(prefix.get_name_text().as_deref(), Some("_G" | "_ENV"))
+                || name_expr_resolves_to_local(db, file_id, &prefix)
+            {
                 return None;
             }
             match idx.get_index_key()? {
@@ -1256,7 +1292,9 @@ fn detect_zero_arg_slot_getter(closure: &LuaClosureExpr, block: &LuaBlock) -> Op
                 _ => None,
             }
         }
-        LuaExpr::NameExpr(name) => Some(SmolStr::new(name.get_name_text()?)),
+        LuaExpr::NameExpr(name) if !name_expr_resolves_to_local(db, file_id, &name) => {
+            Some(SmolStr::new(name.get_name_text()?))
+        }
         _ => None,
     }
 }
@@ -1788,21 +1826,27 @@ fn install_file_scoped_class_call_operator(
     }
 }
 
-fn forwarded_arg(expr: &LuaExpr, params: &[SmolStr]) -> ForwardedArg {
+fn forwarded_arg(
+    expr: &LuaExpr,
+    param_index: &impl Fn(&LuaNameExpr) -> Option<usize>,
+) -> ForwardedArg {
     enum Piece {
         Text(String),
         Param(usize, Vec<String>),
         Other,
     }
 
-    fn push_pieces(expr: &LuaExpr, params: &[SmolStr], pieces: &mut Vec<Piece>) {
-        let param_idx = |name: &str| params.iter().position(|param| param == name);
+    fn push_pieces(
+        expr: &LuaExpr,
+        param_index: &impl Fn(&LuaNameExpr) -> Option<usize>,
+        pieces: &mut Vec<Piece>,
+    ) {
         match expr {
             LuaExpr::LiteralExpr(_) => {
                 pieces.push(static_literal_string(expr).map_or(Piece::Other, Piece::Text));
             }
             LuaExpr::ParenExpr(paren_expr) => match paren_expr.get_expr() {
-                Some(inner) => push_pieces(&inner, params, pieces),
+                Some(inner) => push_pieces(&inner, param_index, pieces),
                 None => pieces.push(Piece::Other),
             },
             LuaExpr::BinaryExpr(binary_expr)
@@ -1812,24 +1856,20 @@ fn forwarded_arg(expr: &LuaExpr, params: &[SmolStr]) -> ForwardedArg {
             {
                 match binary_expr.get_exprs() {
                     Some((left, right)) => {
-                        push_pieces(&left, params, pieces);
-                        push_pieces(&right, params, pieces);
+                        push_pieces(&left, param_index, pieces);
+                        push_pieces(&right, param_index, pieces);
                     }
                     None => pieces.push(Piece::Other),
                 }
             }
             LuaExpr::NameExpr(name_expr) => pieces.push(
-                name_expr
-                    .get_name_text()
-                    .and_then(|name| param_idx(&name))
-                    .map_or(Piece::Other, |idx| Piece::Param(idx, Vec::new())),
+                param_index(name_expr).map_or(Piece::Other, |idx| Piece::Param(idx, Vec::new())),
             ),
             LuaExpr::IndexExpr(index_expr) => {
                 pieces.push(match index_expr_root_and_field_path(index_expr) {
-                    Some((LuaExpr::NameExpr(root), field_path)) => root
-                        .get_name_text()
-                        .and_then(|name| param_idx(&name))
-                        .map_or(Piece::Other, |idx| Piece::Param(idx, field_path)),
+                    Some((LuaExpr::NameExpr(root), field_path)) => {
+                        param_index(&root).map_or(Piece::Other, |idx| Piece::Param(idx, field_path))
+                    }
                     _ => Piece::Other,
                 });
             }
@@ -1838,7 +1878,7 @@ fn forwarded_arg(expr: &LuaExpr, params: &[SmolStr]) -> ForwardedArg {
     }
 
     let mut pieces = Vec::new();
-    push_pieces(expr, params, &mut pieces);
+    push_pieces(expr, param_index, &mut pieces);
     let mut prefix = String::new();
     let mut suffix = String::new();
     let mut param = None;
@@ -9417,6 +9457,7 @@ impl AnnotatedGmodCallRoles {
                         is_colon_call,
                         self.is_colon_define,
                     )?,
+                    path_origin: role.path_origin,
                     realms: role.realms,
                     returns_result: role.returns_result,
                 })
@@ -9428,6 +9469,7 @@ impl AnnotatedGmodCallRoles {
             calls.push(LoadCall {
                 kind: LuaDependencyKind::CompileFile,
                 path_arg_idx,
+                path_origin: None,
                 realms: None,
                 returns_result: true,
             });
@@ -9546,6 +9588,13 @@ impl AnnotatedGmodCallRoles {
                 Some(LoadRole {
                     kind,
                     arg,
+                    path_origin: load.path_origin.or_else(|| {
+                        matches!(
+                            load.kind,
+                            LuaDependencyKind::Include | LuaDependencyKind::AddCSLuaFile
+                        )
+                        .then_some(forward.body_file)
+                    }),
                     realms,
                     returns_result: load.returns_result && forward.returned,
                 })
@@ -14728,7 +14777,13 @@ fn resolve_load_dependency_site(db: &DbIndex, mut site: LuaDependencySite) -> Lu
     let Some(path) = site.path.as_deref() else {
         return site;
     };
-    site.target_file_id = resolve_load_dependency_target(db, site.source_file_id, site.kind, path);
+    site.target_file_id = resolve_load_dependency_target_from(
+        db,
+        site.source_file_id,
+        site.path_base_file(),
+        site.kind,
+        path,
+    );
     site
 }
 
@@ -14737,6 +14792,22 @@ fn resolve_load_dependency_site(db: &DbIndex, mut site: LuaDependencySite) -> Lu
 pub(crate) fn resolve_load_dependency_target(
     db: &DbIndex,
     source_file_id: FileId,
+    dependency_kind: LuaDependencyKind,
+    dependency_path: &str,
+) -> Option<FileId> {
+    resolve_load_dependency_target_from(
+        db,
+        source_file_id,
+        source_file_id,
+        dependency_kind,
+        dependency_path,
+    )
+}
+
+fn resolve_load_dependency_target_from(
+    db: &DbIndex,
+    source_file_id: FileId,
+    relative_to: FileId,
     dependency_kind: LuaDependencyKind,
     dependency_path: &str,
 ) -> Option<FileId> {
@@ -14750,7 +14821,7 @@ pub(crate) fn resolve_load_dependency_target(
         | LuaDependencyKind::AddCSLuaFile
         | LuaDependencyKind::IncludeCS
         | LuaDependencyKind::Dispatched => {
-            resolve_load_include_target(db, source_file_id, dependency_path)
+            resolve_load_include_target(db, source_file_id, relative_to, dependency_path)
                 .or_else(|| module_index.find_module_file_for_file(dependency_path, source_file_id))
         }
     }
@@ -14761,6 +14832,7 @@ pub(crate) fn resolve_load_dependency_target(
 fn resolve_load_include_target(
     db: &DbIndex,
     source_file_id: FileId,
+    relative_to: FileId,
     dependency_path: &str,
 ) -> Option<FileId> {
     let normalized_path = dependency_path.replace('\\', "/");
@@ -14772,7 +14844,7 @@ fn resolve_load_include_target(
     let module_index = db.get_module_index();
     if let Some(module_file_id) = db
         .get_vfs()
-        .get_file_path(&source_file_id)
+        .get_file_path(&relative_to)
         .and_then(|path| path.parent())
         .and_then(|parent_dir| {
             module_index.find_module_file_by_path_for_file(
