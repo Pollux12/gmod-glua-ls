@@ -41,7 +41,7 @@ pub(super) fn derive_call_target(
         return;
     };
     let target = resolve_call_target(db, cache, &call_expr);
-    let role_signature = target.declared.filter(|signature_id| {
+    let role_signature = target.unique_then_declared().find(|signature_id| {
         db.get_signature_index()
             .get_declared(signature_id)
             .is_some_and(|signature| signature.has_call_arg_roles())
@@ -64,6 +64,8 @@ pub(crate) fn resolve_call_target(
     let declared = get_prefix_expr_signature_id(db, cache, call_expr);
     let prefix = call_expr.get_prefix_expr();
     let need_prefix_type = declared.is_none()
+        || matches!(&prefix, Some(prefix @ LuaExpr::IndexExpr(_))
+            if super::gmod::is_annotated_net_operation(db, prefix))
         || matches!(
             &prefix,
             Some(LuaExpr::NameExpr(name_expr))

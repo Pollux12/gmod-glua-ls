@@ -933,7 +933,15 @@ impl super::engine::Recipe for Recipes {
             DerivationKind::NetFlows => {
                 let syntax = self.task_net_syntax(db, id.file_id);
                 let (mut compositions, from_task) = self.take_active_net_compositions(id.file_id);
-                gmod::evaluate_net_flows(db, id, &syntax, &mut compositions);
+                let mut inference = None;
+                gmod::evaluate_net_flows(db, id, &syntax, &mut compositions, |db, value| {
+                    let (cache, _) =
+                        inference.get_or_insert_with(|| self.take_active_cache(id.file_id));
+                    crate::infer_expr(db, cache, value).ok()
+                });
+                if let Some((cache, cache_from_task)) = inference {
+                    self.return_active_cache(id.file_id, cache, cache_from_task);
+                }
                 self.return_active_net_compositions(id.file_id, compositions, from_task);
             }
             DerivationKind::GmodCallRoles => gmod::evaluate_call_roles(db),
