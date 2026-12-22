@@ -611,7 +611,14 @@ fn documented_module_member(
         .into_iter()
         .map(|member| member.get_id())
         .filter(|member_id| {
-            module_index.is_library(&member_id.file_id) || module_index.is_std(&member_id.file_id)
+            (module_index.is_library(&member_id.file_id) || module_index.is_std(&member_id.file_id))
+                && documented_contract_is_realm_compatible(
+                    db,
+                    closure_params.file_id,
+                    name_expr.get_position(),
+                    member_id.file_id,
+                    member_id.get_position(),
+                )
         })
         .collect::<Vec<_>>();
     member_ids.sort_by_key(|member_id| (member_id.file_id, member_id.get_position()));
@@ -682,7 +689,14 @@ fn documented_global<'a>(
         .flatten()
         .flat_map(|(_, mut decl_ids)| {
             decl_ids.retain(|decl_id| {
-                module_index.is_library(&decl_id.file_id) || module_index.is_std(&decl_id.file_id)
+                (module_index.is_library(&decl_id.file_id) || module_index.is_std(&decl_id.file_id))
+                    && documented_contract_is_realm_compatible(
+                        db,
+                        closure_params.file_id,
+                        name_expr.get_position(),
+                        decl_id.file_id,
+                        decl_id.position,
+                    )
             });
             decl_ids.sort_by_key(|decl_id| (decl_id.file_id, decl_id.position));
             decl_ids
@@ -700,6 +714,37 @@ fn documented_global<'a>(
         })
 }
 
+fn documented_contract_is_realm_compatible(
+    db: &DbIndex,
+    override_file: crate::FileId,
+    override_position: rowan::TextSize,
+    documented_file: crate::FileId,
+    documented_position: rowan::TextSize,
+) -> bool {
+    if !db.get_emmyrc().gmod.enabled {
+        return true;
+    }
+    let infer = db.get_gmod_infer_index();
+    if !infer.are_offsets_compatible(
+        &override_file,
+        override_position,
+        &documented_file,
+        documented_position,
+    ) {
+        return false;
+    }
+
+    // A shared annotation file can contain contracts for different realms.
+    let effective_realm = |file, position| {
+        infer
+            .get_member_annotation_realm_at_offset(file, position)
+            .map(|realm| realm.state_mask())
+            .unwrap_or_else(|| infer.get_state_mask_at_offset(file, position))
+    };
+    effective_realm(&override_file, override_position)
+        .is_compatible_with(effective_realm(&documented_file, documented_position))
+}
+
 /// Fills the inferred return of `signature_id` with `documented_return` while
 /// the body's says nothing. The fill stays marked as one, so a return the body
 /// settles later replaces it.
@@ -711,10 +756,13 @@ fn fill_unsettled_return(
     let Some(signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
         return;
     };
+    let inferred_return = signature.get_return_type();
     let fillable = signature.resolve_return == SignatureReturnStatus::InferResolve
         && (signature.return_filled_from_slot
-            || is_unsettled_inferred_return(&signature.get_return_type()));
-    if !fillable || signature.get_return_type() == documented_return {
+            // A partial multi-return still establishes the body's return slots.
+            || (!matches!(inferred_return, LuaType::Variadic(_))
+                && is_unsettled_inferred_return(&inferred_return)));
+    if !fillable || inferred_return == documented_return {
         return;
     }
     signature.return_filled_from_slot = true;

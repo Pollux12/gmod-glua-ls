@@ -2697,6 +2697,151 @@ mod test {
     }
 
     #[test]
+    fn review118_forwarded_load_does_not_treat_local_realm_names_as_globals() {
+        use crate::{GmodStateMask, LuaDependencyKind};
+
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        let target = ws.def_file("lua/lib/settings.lua", "return { value = 123 }");
+        ws.def_file(
+            "lua/lib/sh_loader.lua",
+            r#"
+            function ParameterGate(path, CLIENT)
+                if CLIENT then return include(path) end
+            end
+            function LocalGate(path, enabled)
+                local SERVER = enabled
+                if not (SERVER) then return end
+                return include(path)
+            end
+            function GlobalGate(path)
+                if SERVER then return include(path) end
+            end
+            "#,
+        );
+        let caller = ws.def_file(
+            "lua/autorun/sv_init.lua",
+            r#"
+            include("lib/sh_loader.lua")
+            local param = ParameterGate("settings.lua", true)
+            local local_gate = LocalGate("settings.lua", true)
+            out_global = GlobalGate("settings.lua").value
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_global"), "123");
+        let db = ws.get_db_mut();
+        let deps = db.get_file_dependencies_index();
+        let sites = deps.get_dependency_sites(&caller).unwrap();
+        for name in ["ParameterGate(", "LocalGate("] {
+            let site = sites
+                .iter()
+                .find(|site| {
+                    site.target_file_id == Some(target) && site.original_expr.starts_with(name)
+                })
+                .expect("conditional literal path should still link to the load target");
+            assert_eq!(site.kind, LuaDependencyKind::Dispatched, "{name}: {site:?}");
+            assert_eq!(site.realms, None, "{name}: {site:?}");
+        }
+        let site = sites
+            .iter()
+            .find(|site| {
+                site.target_file_id == Some(target) && site.original_expr.starts_with("GlobalGate(")
+            })
+            .unwrap();
+        assert_eq!(site.kind, LuaDependencyKind::Include);
+        assert_eq!(site.realms, Some(GmodStateMask::SERVER));
+    }
+
+    #[test]
+    fn review118_scoped_class_loader_requires_real_global_resets() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/addon/sh_loader.lua",
+            r#"
+            function RealLoader(path)
+                NAME = nil
+                META = {}
+                include(path)
+            end
+            do
+                local META
+                function PrivateSlotLoader(path)
+                    NAME = nil
+                    META = {}
+                    include(path)
+                end
+            end
+            do
+                local NAME
+                function PrivateNameLoader(path)
+                    NAME, BASE = nil, nil
+                    META = {}
+                    include(path)
+                end
+            end
+            do
+                local _G = {}
+                function PrivateGlobalLoader(path)
+                    NAME = nil
+                    _G.META = {}
+                    include(path)
+                end
+            end
+            do
+                local _ENV = {}
+                function PrivateEnvironmentLoader(path)
+                    NAME = nil
+                    _ENV["META"] = {}
+                    include(path)
+                end
+            end
+            "#,
+        );
+        let positive = ws.def_file("lua/addon/meta/real.lua", r#"NAME = "RealPrototype""#);
+        let negatives = [
+            ("lua/addon/meta/slot.lua", "PrivateSlotPrototype"),
+            ("lua/addon/meta/name.lua", "PrivateNamePrototype"),
+            ("lua/addon/meta/global.lua", "PrivateGlobalPrototype"),
+            ("lua/addon/meta/env.lua", "PrivateEnvironmentPrototype"),
+        ]
+        .map(|(path, name)| {
+            let content = format!("NAME = \"{name}\"\nBASE = \"ActualBase\"");
+            (ws.def_file(path, &content), name)
+        });
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("addon/sh_loader.lua")
+            RealLoader("addon/meta/real.lua")
+            PrivateSlotLoader("addon/meta/slot.lua")
+            PrivateNameLoader("addon/meta/name.lua")
+            PrivateGlobalLoader("addon/meta/global.lua")
+            PrivateEnvironmentLoader("addon/meta/env.lua")
+            "#,
+        );
+        let db = ws.get_db_mut();
+        let inference = db.get_gmod_infer_index();
+        assert_eq!(
+            inference.loader_binding_for_slot(positive, "META"),
+            Some(&LuaTypeDeclId::global("RealPrototype"))
+        );
+        for (target, name) in negatives {
+            assert_eq!(
+                inference.loader_binding_for_slot(target, "META"),
+                None,
+                "{name} was synthesized from private state"
+            );
+        }
+    }
+
+    #[test]
     fn test_phase2_file_scoped_class_loader_synthesizes_classes_and_inheritance() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = Emmyrc::default();
