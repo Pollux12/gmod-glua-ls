@@ -541,21 +541,44 @@ fn try_analyze_legacy_module_call(analyzer: &mut DeclAnalyzer, expr: &LuaCallExp
         return Some(());
     }
 
-    // Roles come from annotations only after this pass, so `module` is told
-    // apart by scope: the global, not a member or a local of that name.
-    let LuaExpr::NameExpr(name_expr) = expr.get_prefix_expr()? else {
-        return Some(());
-    };
-    let name_token = name_expr.get_name_token()?;
-    if name_token.get_name_text() != "module"
-        || analyzer
-            .find_decl("module", name_token.get_position())
-            .is_some_and(|decl| {
-                decl.is_local()
-                    && !analyzer.localises_global_at_module_call(decl, name_token.get_position())
-            })
-    {
-        return Some(());
+    // Roles come from annotations only after this pass. Accept the global
+    // primitive directly or through the unshadowed global table.
+    match expr.get_prefix_expr()? {
+        LuaExpr::NameExpr(name_expr) => {
+            let name_token = name_expr.get_name_token()?;
+            if name_token.get_name_text() != "module"
+                || analyzer
+                    .find_decl("module", name_token.get_position())
+                    .is_some_and(|decl| {
+                        decl.is_local()
+                            && !analyzer
+                                .localises_global_at_module_call(decl, name_token.get_position())
+                    })
+            {
+                return Some(());
+            }
+        }
+        LuaExpr::IndexExpr(index_expr) if !expr.is_colon_call() => {
+            let LuaExpr::NameExpr(receiver) = index_expr.get_prefix_expr()? else {
+                return Some(());
+            };
+            if receiver.get_name_text()?.as_str() != "_G"
+                || analyzer
+                    .find_decl("_G", receiver.get_position())
+                    .is_some_and(|decl| !decl.is_global())
+            {
+                return Some(());
+            }
+            let is_module = match index_expr.get_index_key()? {
+                LuaIndexKey::Name(name) => name.get_name_text() == "module",
+                LuaIndexKey::String(name) => name.get_value() == "module",
+                _ => false,
+            };
+            if !is_module {
+                return Some(());
+            }
+        }
+        _ => return Some(()),
     }
 
     let Some(call_stat) = expr.get_parent::<LuaCallExprStat>() else {

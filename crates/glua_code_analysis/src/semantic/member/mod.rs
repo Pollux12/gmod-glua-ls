@@ -1585,37 +1585,11 @@ fn installed_binding_type_inner(
     let Some(rhs) = &installed.binding.rhs else {
         return Some(LuaType::Nil);
     };
-    let root = db
-        .get_vfs()
-        .syntax_tree_around(&rhs.file_id, rhs.value)?
-        .get_red_root();
-    let expr = root
-        .covering_element(rhs.value)
-        .ancestors()
-        .find_map(LuaExpr::cast)
-        .filter(|expr| expr.get_range() == rhs.value)?;
+    let expr = installed_rhs_expr(db, rhs)?;
     let call_realm = db
         .get_gmod_infer_index()
         .get_realm_at_offset(&installed.site.file_id, installed.site.value.start());
-    let rhs_construction = match unparen_rhs_expr(&expr) {
-        LuaExpr::TableExpr(_) => Some((rhs.clone(), true)),
-        LuaExpr::CallExpr(_) => Some((rhs.clone(), false)),
-        LuaExpr::BinaryExpr(binary)
-            if binary
-                .get_op_token()
-                .is_some_and(|op| op.get_op() == glua_parser::BinaryOperator::OpOr) =>
-        {
-            binary.get_exprs().and_then(|(_, fallback)| {
-                let LuaExpr::TableExpr(literal) = unparen_rhs_expr(&fallback) else {
-                    return None;
-                };
-                // The default literal is allocated anew at each installer call.
-                // Keep all other arms (including a supplied table) unchanged.
-                Some((InFiled::new(rhs.file_id, literal.get_range()), true))
-            })
-        }
-        _ => None,
-    };
+    let rhs_construction = installed_rhs_construction(&expr, rhs.file_id);
     let definition_key = (rhs.clone(), call_realm);
     let previous_realm = cache.set_query_realm(Some(call_realm));
     let base_type = if let Some(cached) = cache.tracked_get(
@@ -1649,12 +1623,107 @@ fn installed_binding_type_inner(
     let typ = base_type?;
     let typ = match rhs_construction {
         Some((origin, is_table)) => {
-            give_constructed_rhs_call_identity(&installed.site, &origin, is_table, typ)
+            let shared_call_owner = another_installed_rhs_may_allocate(db, installed, rhs);
+            give_constructed_rhs_call_identity(
+                db,
+                &installed.site,
+                &origin,
+                is_table,
+                shared_call_owner,
+                typ,
+            )
         }
         None => typ,
     };
     let typ = apply_installed_rhs_access(db, &installed.binding, call_realm, typ);
     Some(typ)
+}
+
+fn installed_rhs_expr(db: &DbIndex, rhs: &InFiled<TextRange>) -> Option<LuaExpr> {
+    let root = db
+        .get_vfs()
+        .syntax_tree_around(&rhs.file_id, rhs.value)?
+        .get_red_root();
+    root.covering_element(rhs.value)
+        .ancestors()
+        .find_map(LuaExpr::cast)
+        .filter(|expr| expr.get_range() == rhs.value)
+}
+
+fn installed_rhs_construction(
+    expr: &LuaExpr,
+    file_id: FileId,
+) -> Option<(InFiled<TextRange>, bool)> {
+    let range = expr.get_range();
+    match unparen_rhs_expr(expr) {
+        LuaExpr::TableExpr(_) => Some((InFiled::new(file_id, range), true)),
+        LuaExpr::CallExpr(_) => Some((InFiled::new(file_id, range), false)),
+        LuaExpr::BinaryExpr(binary)
+            if binary
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == glua_parser::BinaryOperator::OpOr) =>
+        {
+            let (_, fallback) = binary.get_exprs()?;
+            let LuaExpr::TableExpr(literal) = unparen_rhs_expr(&fallback) else {
+                return None;
+            };
+            // The fallback literal is allocated anew at each installer call.
+            Some((InFiled::new(file_id, literal.get_range()), true))
+        }
+        _ => None,
+    }
+}
+
+fn another_installed_rhs_may_allocate(
+    db: &DbIndex,
+    installed: &InstalledFieldSource,
+    rhs: &InFiled<TextRange>,
+) -> bool {
+    db.dynamic_field_index_for_owner(&installed.binding.owner)
+        .get_installed_site(&installed.site)
+        .is_some_and(|record| {
+            record.bindings.iter().any(|binding| {
+                !binding.rhs_unknown
+                    && !matches!(binding.rhs_access, crate::InstalledRhsAccess::KeyValue)
+                    && binding.rhs.as_ref().is_some_and(|other| {
+                        if other == rhs {
+                            // An actual argument is evaluated once at the
+                            // outer call. A definition can be evaluated by
+                            // multiple distinct forwarded calls instead.
+                            let is_actual = rhs.file_id == installed.site.file_id
+                                && installed.site.value.contains_range(rhs.value);
+                            return !is_actual
+                                && binding.forwarding != installed.binding.forwarding;
+                        }
+                        installed_rhs_expr(db, other).is_some_and(|expr| {
+                            installed_rhs_construction(&expr, other.file_id).is_some()
+                        })
+                    })
+            })
+        })
+}
+
+fn snapshot_unowned_installed_table(db: &DbIndex, typ: &LuaType) -> LuaType {
+    // One source call range cannot distinguish separate allocations made
+    // inside that call. Preserve known fields; leave later mutations open
+    // rather than filing them under an owner shared with the other table.
+    let mut fields = std::collections::BTreeMap::new();
+    let mut index_access = Vec::new();
+    for member in find_structural_members(db, typ).into_iter().flatten() {
+        match member.key {
+            LuaMemberKey::ExprType(key) => index_access.push((*key, member.typ)),
+            key => {
+                fields
+                    .entry(key)
+                    .and_modify(|existing| {
+                        *existing = TypeOps::Union.apply(db, existing, &member.typ);
+                    })
+                    .or_insert(member.typ);
+            }
+        }
+    }
+    index_access.push((LuaType::Any, LuaType::Unknown));
+    LuaType::from(crate::LuaObjectType::new_with_fields(fields, index_access))
 }
 
 fn unparen_rhs_expr(expr: &LuaExpr) -> LuaExpr {
@@ -1669,9 +1738,11 @@ fn unparen_rhs_expr(expr: &LuaExpr) -> LuaExpr {
 }
 
 fn give_constructed_rhs_call_identity(
+    db: &DbIndex,
     site: &InFiled<TextRange>,
     rhs: &InFiled<TextRange>,
     is_table_literal: bool,
+    shared_call_owner: bool,
     typ: LuaType,
 ) -> LuaType {
     let site_range = InFiled::new(site.file_id, site.value);
@@ -1679,6 +1750,9 @@ fn give_constructed_rhs_call_identity(
         LuaType::TableConst(range)
             if is_table_literal && range.file_id == rhs.file_id && range.value == rhs.value =>
         {
+            if shared_call_owner {
+                return snapshot_unowned_installed_table(db, &LuaType::TableConst(range));
+            }
             LuaType::Instance(
                 crate::LuaInstanceType::with_kind(
                     LuaType::TableConst(range),
@@ -1693,6 +1767,9 @@ fn give_constructed_rhs_call_identity(
                 && instance.get_range().file_id == rhs.file_id
                 && rhs.value.contains_range(instance.get_range().value) =>
         {
+            if shared_call_owner {
+                return snapshot_unowned_installed_table(db, &LuaType::Instance(instance));
+            }
             let new_instance = match instance.get_kind() {
                 crate::LuaInstanceKind::Shared => crate::LuaInstanceType::with_kind(
                     LuaType::Instance(instance.clone()),
@@ -1709,7 +1786,14 @@ fn give_constructed_rhs_call_identity(
             let arms = union_type
                 .types()
                 .map(|arm| {
-                    give_constructed_rhs_call_identity(site, rhs, is_table_literal, arm.clone())
+                    give_constructed_rhs_call_identity(
+                        db,
+                        site,
+                        rhs,
+                        is_table_literal,
+                        shared_call_owner,
+                        arm.clone(),
+                    )
                 })
                 .collect::<Vec<_>>();
             LuaType::from_vec(arms)
@@ -1719,14 +1803,28 @@ fn give_constructed_rhs_call_identity(
                 .get_unions()
                 .iter()
                 .map(|(arm, _)| {
-                    give_constructed_rhs_call_identity(site, rhs, is_table_literal, arm.clone())
+                    give_constructed_rhs_call_identity(
+                        db,
+                        site,
+                        rhs,
+                        is_table_literal,
+                        shared_call_owner,
+                        arm.clone(),
+                    )
                 })
                 .collect::<Vec<_>>();
             LuaType::from_vec(arms)
         }
-        LuaType::TypeGuard(inner) => LuaType::TypeGuard(std::sync::Arc::new(
-            give_constructed_rhs_call_identity(site, rhs, is_table_literal, (*inner).clone()),
-        )),
+        LuaType::TypeGuard(inner) => {
+            LuaType::TypeGuard(std::sync::Arc::new(give_constructed_rhs_call_identity(
+                db,
+                site,
+                rhs,
+                is_table_literal,
+                shared_call_owner,
+                (*inner).clone(),
+            )))
+        }
         other => other,
     }
 }

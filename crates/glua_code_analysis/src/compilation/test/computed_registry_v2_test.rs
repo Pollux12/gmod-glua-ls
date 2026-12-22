@@ -2489,6 +2489,136 @@ local volume = Registry.Maybe.Volume
     }
 
     #[test]
+    fn review_round4_122_mutated_projection_does_not_install_stale_key() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_register_normalized.lua",
+            r#"
+            local Registry = {}
+            local function Register(data)
+                data.Name = "Normalized"
+                Registry[data.Name] = data
+            end
+            local function RegisterStable(data)
+                data.Other = true
+                Registry[data.Name] = data
+            end
+            Register({ Name = "Unnormalized", Tag = 17 })
+            RegisterStable({ Name = "Stable", Tag = 23 })
+            local stale = Registry.Unnormalized
+            local stable = Registry.Stable.Tag
+            "#,
+        );
+        assert!(is_integer_literal(&ws.local_ty(file, "stable"), 23));
+        let stale = installed_binding_definitions(&ws, "Unnormalized");
+        assert!(
+            stale.is_empty(),
+            "original name was never installed: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn review_round4_122_forwarder_does_not_reuse_reassigned_callee() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_register_reassigned.lua",
+            r#"
+            local Registry = {}
+            local function Install(data)
+                Registry[data.Name] = data
+            end
+            local function Wrap(data)
+                Install(data)
+            end
+            local function InstallStable(data)
+                Registry[data.Name] = data
+            end
+            local Stable = InstallStable
+            local function WrapStable(data)
+                Stable(data)
+            end
+            Install = function(data) end
+            Wrap({ Name = "Ghost", Tag = 17 })
+            WrapStable({ Name = "Stable", Tag = 23 })
+            local ghost = Registry.Ghost
+            local stable = Registry.Stable.Tag
+            "#,
+        );
+        assert!(is_integer_literal(&ws.local_ty(file, "stable"), 23));
+        let ghost = installed_binding_definitions(&ws, "Ghost");
+        assert!(
+            ghost.is_empty(),
+            "replacement never installs Ghost: {ghost:?}"
+        );
+    }
+
+    #[test]
+    fn review_round4_122_installer_allocations_do_not_share_named_fields() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_registry_pair.lua",
+            r#"
+            local Registry = {}
+            local function Prepare(name)
+                Registry[name] = { Kind = "state" }
+                Registry[name .. "Meta"] = { Kind = "metadata" }
+            end
+            Prepare("Siren")
+            Prepare("Horn")
+            local state = Registry.Siren
+            local meta = Registry.SirenMeta
+            local state_kind = state.Kind
+            local meta_kind = meta.Kind
+            state.Extra = 17
+            local on_state = state.Extra
+            local on_meta = meta.Extra
+            local on_other_call = Registry.Horn.Extra
+            local function PrepareSingle(name)
+                Registry[name] = { Kind = "single" }
+                Registry[name .. "Label"] = "label"
+            end
+            PrepareSingle("Direct")
+            local direct = Registry.Direct
+            direct.Other = 23
+            local single_write = direct.Other
+            "#,
+        );
+        assert!(is_string_literal(&ws.local_ty(file, "state_kind"), "state"));
+        assert!(is_string_literal(
+            &ws.local_ty(file, "meta_kind"),
+            "metadata"
+        ));
+        let on_meta = ws.local_ty(file, "on_meta");
+        assert!(
+            !type_contains_integer_literal(&on_meta, 17),
+            "a write on state must not appear on its separate metadata table: {on_meta:?}"
+        );
+        let on_other = ws.local_ty(file, "on_other_call");
+        assert!(
+            !type_contains_integer_literal(&on_other, 17),
+            "a write on one call must not appear on another: {on_other:?}"
+        );
+        assert!(is_integer_literal(&ws.local_ty(file, "single_write"), 23));
+        assert!(undefined_fields(&mut ws, file).is_empty());
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::InjectField);
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap_or_default();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| {
+                diagnostic.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::InjectField.get_name().to_string(),
+                    ))
+            }),
+            "ordinary writes to these mutable shapes are allowed: {diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn review_122_mixed_key_union_retains_absent_alternative() {
         let mut ws = workspace();
         let file = ws.def_file(
