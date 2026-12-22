@@ -1760,7 +1760,9 @@ mod tests {
                 function PANEL:Dispatch(name, replace)
                     local callback = self.Selected[name]
                     if replace then
-                        callback = function() end
+                        callback = function(self)
+                            self:OnlyOnReceiver()
+                        end
                     end
                     callback(self)
                 end
@@ -1777,6 +1779,22 @@ mod tests {
             &ws,
             file_id(&ws, "lua/mixins/conditional_callback.lua"),
         ));
+
+        let consumer = file_id(&ws, "lua/autorun/conditional_callback_consumer.lua");
+        let db = ws.analysis.compilation.get_db();
+        let root = db
+            .get_vfs()
+            .get_syntax_tree(&consumer)
+            .unwrap()
+            .get_red_root();
+        let replacement = root
+            .descendants()
+            .filter_map(LuaClosureExpr::cast)
+            .find(|closure| closure.get_parent::<glua_parser::LuaAssignStat>().is_some())
+            .expect("replacement closure");
+        let signature_id = crate::LuaSignatureId::from_closure(consumer, &replacement);
+        assert!(has_inferred_param(&ws, signature_id, 0));
+        assert!(!has_undefined_method(&ws, consumer));
     }
 
     /// The mixin method runs with the panel whenever the loop that replaces the

@@ -55,6 +55,49 @@ mod test {
         }
     }
 
+    #[test]
+    fn review121_explicit_global_module_preserves_exports() {
+        for prefix in ["_G.module", "_G[\"module\"]"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let mut emmyrc = Emmyrc::default();
+            emmyrc.runtime.version = EmmyrcLuaVersion::Lua51;
+            ws.update_emmyrc(emmyrc);
+            let file = ws.def_file(
+                "review_explicit.lua",
+                &format!(
+                    "{prefix}(\"review_explicit\", package.seeall)\nfunction Read() return 7 end"
+                ),
+            );
+            let probe = ws.def_file(
+                "review_probe.lua",
+                "local inherited = review_explicit.Read()",
+            );
+            assert_eq!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(file)
+                    .map(|env| env.module_path.as_str()),
+                Some("review_explicit"),
+                "{prefix}"
+            );
+            assert!(matches!(
+                ws.local_ty(probe, "inherited"),
+                LuaType::Integer | LuaType::IntegerConst(7)
+            ));
+
+            let shadow = ws.def_file(
+                "review_shadow.lua",
+                r#"local _G = {module = function() end}; _G.module("review_shadow")"#,
+            );
+            assert!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(shadow)
+                    .is_none()
+            );
+        }
+    }
+
     fn local_type_by_name(
         ws: &mut VirtualWorkspace,
         file_id: crate::FileId,
