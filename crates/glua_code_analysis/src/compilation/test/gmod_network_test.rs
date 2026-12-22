@@ -1254,6 +1254,28 @@ end
     }
 
     #[gtest]
+    fn test_net_review6_later_payload_requires_consistent_data_length() {
+        let receive = |write_suffix: &str, read_length: &str| {
+            let send = format!(
+                r#"net.Start("Msg") net.WriteData("abc"{write_suffix})
+                    net.WriteTable({{ count = 9 }}) net.Broadcast()"#
+            );
+            let recv = format!(
+                r#"net.Receive("Msg", function()
+                    local _prefix = net.ReadData({read_length})
+                    ret = net.ReadTable()
+                end)"#
+            );
+            received(&[&send], &recv, "ret")
+        };
+        expect_that!(receive(", 3", "1"), eq("table"));
+        expect_that!(receive(", 3", "ReadLength"), eq("table"));
+        expect_that!(receive(", WriteLength", "3"), eq("table"));
+        expect_that!(receive("", "3"), eq("table"));
+        expect_that!(receive(", 3", "3"), not(eq("table")));
+    }
+
+    #[gtest]
     fn test_net_read_copies_own_fields_of_metatable_backed_payload() {
         let typ = received(
             &[r#"

@@ -3,6 +3,7 @@ use crate::db_index::derivation::{FilePosition, hash_local};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use rowan::{TextRange, TextSize};
@@ -83,6 +84,10 @@ impl NetOpDescriptor {
         matches!(self.direction, NetOpDirection::Read)
     }
 
+    pub(crate) fn is_binary_data(&self) -> bool {
+        self.wire_format.as_str() == "data"
+    }
+
     /// True when `self` is a write whose payload `read` consumes.
     pub fn pairs_with(&self, read: &NetOpDescriptor) -> bool {
         self.wire_format == read.wire_format && self.direction == read.direction.opposite()
@@ -115,6 +120,9 @@ pub struct NetOpEntry {
     /// of whether the argument was a readable literal. Read completions need
     /// this to offer `net.ReadUInt(${1:bits})` when the writer used a variable.
     pub has_bits_param: bool,
+    /// Explicit positive length of a binary data operation, in bytes. Runtime
+    /// lengths and the writer's implicit string length are not provable here.
+    pub(crate) data_bytes: Option<NonZeroU32>,
     /// Source text of the value argument for `Write*` ops (the data being sent).
     /// Empty for `Read*` ops since reads have no value argument. Truncated to a
     /// short snippet so the hover can show "what is being written" without
@@ -139,6 +147,7 @@ impl Hash for NetOpEntry {
             dynamic,
             bits,
             has_bits_param,
+            data_bytes,
             value_text,
             flow_path,
         } = self;
@@ -149,6 +158,7 @@ impl Hash for NetOpEntry {
         dynamic.hash(state);
         bits.hash(state);
         has_bits_param.hash(state);
+        data_bytes.hash(state);
         value_text.hash(state);
         flow_path.hash(state);
     }

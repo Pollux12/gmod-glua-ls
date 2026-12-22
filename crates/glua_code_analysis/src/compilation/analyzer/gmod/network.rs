@@ -19,7 +19,7 @@
 //! composes in the caller's evaluation, over the helpers that reach the role
 //! it asks about.
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use super::*;
 use crate::db_index::{
@@ -216,6 +216,8 @@ struct NetCallFact {
     target: Option<HelperId>,
     /// The payload op's bit-width parameter, as a call argument index.
     bits_param_idx: Option<usize>,
+    /// Explicit byte count for a binary-data payload op.
+    data_bytes: Option<NonZeroU32>,
     /// Whether the call goes through a name that can reach a net operation,
     /// which makes it a call site of a net helper.
     candidate: bool,
@@ -723,10 +725,19 @@ fn net_call_fact(
         Some((signature, NetCallRole::Payload(_))) => bits_param_idx(db, call_expr, *signature),
         _ => None,
     };
+    let data_bytes = match &role {
+        Some((signature, NetCallRole::Payload(op))) if op.is_binary_data() => {
+            data_length_arg_idx(db, call_expr, *signature)
+                .and_then(|arg_idx| extract_positive_u32_arg(call_expr, arg_idx))
+                .and_then(NonZeroU32::new)
+        }
+        _ => None,
+    };
     Some(NetCallFact {
         role: role.map(|(_, role)| role),
         target,
         bits_param_idx,
+        data_bytes,
         candidate: is_net_helper_call(db, file_id, call_expr, syntax),
     })
 }
@@ -1137,8 +1148,9 @@ fn op_items(
                 dynamic: is_call_expr_in_dynamic_control_flow(block, &call_expr),
                 bits: fact
                     .bits_param_idx
-                    .and_then(|arg_idx| extract_bit_width_arg(&call_expr, arg_idx)),
+                    .and_then(|arg_idx| extract_positive_u32_arg(&call_expr, arg_idx)),
                 has_bits_param: fact.bits_param_idx.is_some(),
+                data_bytes: fact.data_bytes,
                 value_text: extract_write_value_text(&call_expr, op),
                 flow_path: extract_flow_path(site.file_id, block, &call_expr),
             }))),
@@ -1412,6 +1424,25 @@ fn bits_param_idx(
 ) -> Option<usize> {
     let signature = db.get_signature_index().get(&signature_id)?;
     let param_idx = crate::db_index::signature_net_bits_param_idx(db, signature_id)?;
+    param_idx_to_call_arg_idx(
+        param_idx,
+        call_expr.is_colon_call(),
+        signature.is_colon_define,
+    )
+}
+
+/// Data reads and writes use a separate byte-count argument, not a bit-width
+/// role. Use the declared parameter so aliases have the same argument layout.
+fn data_length_arg_idx(
+    db: &DbIndex,
+    call_expr: &LuaCallExpr,
+    signature_id: LuaSignatureId,
+) -> Option<usize> {
+    let signature = db.get_signature_index().get_declared(&signature_id)?;
+    let param_idx = signature
+        .params
+        .iter()
+        .position(|name| name.as_str() == "length")?;
     param_idx_to_call_arg_idx(
         param_idx,
         call_expr.is_colon_call(),

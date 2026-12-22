@@ -88,6 +88,9 @@ fn fixed_wire_prefix(writes: &[NetOpEntry], reads: &[NetOpEntry]) -> bool {
                 // the same operation kind.
                 && ((!write.has_bits_param && !read.has_bits_param)
                     || (write.bits.is_some() && write.bits == read.bits))
+                // A raw Data chunk has no framing to align the following read.
+                && (!write.op.is_binary_data()
+                    || (write.data_bytes.is_some() && write.data_bytes == read.data_bytes))
         })
     })
 }
