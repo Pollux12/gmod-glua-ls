@@ -1839,12 +1839,22 @@ fn payload_member_is_present(
     file_id: FileId,
     call: &LuaCallExpr,
 ) -> bool {
-    if !member.is_assignment_define()
-        || !crate::compilation::analyzer::is_member_assignment_in_conditional_branch(
-            db,
-            member.get_id(),
-        )
+    if !member.is_assignment_define() {
+        return true;
+    }
+    // An indexed write in a separate helper does not prove that helper ran
+    // before this serialization. Keep its value as optional evidence.
+    if let Some(scope) = db
+        .get_member_index()
+        .member_function_scope_range(member.get_id())
+        && (member.get_file_id() != file_id || !scope.contains_range(call.get_range()))
     {
+        return false;
+    }
+    if !crate::compilation::analyzer::is_member_assignment_in_conditional_branch(
+        db,
+        member.get_id(),
+    ) {
         return true;
     }
     if member.get_file_id() != file_id || member.get_range().end() >= call.get_position() {
