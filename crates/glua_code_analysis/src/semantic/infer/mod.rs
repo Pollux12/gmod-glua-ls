@@ -426,6 +426,9 @@ pub fn infer_expr_list_value_type_at(
         )
     } else {
         let last_idx = exprs_len - 1;
+        if !crate::compilation::analyzer::expr_expands_to_fill_slots(&exprs[last_idx]) {
+            return Ok(None);
+        }
         let offset = value_idx - last_idx;
         Ok(
             infer_expr_list_types(db, cache, &exprs[last_idx..], Some(offset + 1), infer_expr)?
