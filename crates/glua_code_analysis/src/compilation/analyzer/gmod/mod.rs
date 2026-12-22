@@ -496,25 +496,7 @@ impl ClassLoadSourceRealm {
         // metadata written by target GmodPre and cannot be a dependency here.
         let mut branches = Vec::new();
         for statement in root.descendants::<LuaIfStat>() {
-            if statement
-                .get_condition_expr()
-                .as_ref()
-                .is_some_and(|expr| unshadowed_realm_condition(db, file_id, expr))
-                && statement
-                    .get_all_clause()
-                    .into_iter()
-                    .all(|clause| match clause {
-                        glua_parser::LuaIfClauseStat::ElseIf(clause) => {
-                            clause.get_condition_expr().as_ref().is_none_or(|expr| {
-                                realm_from_condition(expr).is_none()
-                                    || unshadowed_realm_condition(db, file_id, expr)
-                            })
-                        }
-                        glua_parser::LuaIfClauseStat::Else(_) => true,
-                    })
-            {
-                collect_if_realm_ranges(&statement, &mut branches);
-            }
+            collect_unshadowed_if_realm_ranges(db, file_id, &statement, &mut branches);
         }
         let mut result = Self {
             states,
@@ -607,6 +589,30 @@ impl ClassLoadSourceRealm {
             .copied()
             .unwrap_or_default()
             .intersection(direct_states)
+    }
+}
+
+fn collect_unshadowed_if_realm_ranges(
+    db: &DbIndex,
+    file_id: FileId,
+    statement: &LuaIfStat,
+    ranges: &mut Vec<GmodRealmRange>,
+) {
+    if statement
+        .get_condition_expr()
+        .as_ref()
+        .is_some_and(|expr| unshadowed_realm_condition(db, file_id, expr))
+        && statement.get_all_clause().all(|clause| match clause {
+            glua_parser::LuaIfClauseStat::ElseIf(clause) => {
+                clause.get_condition_expr().as_ref().is_none_or(|expr| {
+                    realm_from_condition(expr).is_none()
+                        || unshadowed_realm_condition(db, file_id, expr)
+                })
+            }
+            glua_parser::LuaIfClauseStat::Else(_) => true,
+        })
+    {
+        collect_if_realm_ranges(statement, ranges);
     }
 }
 
@@ -1130,7 +1136,7 @@ fn collect_forwarded_calls(
             callee_is_colon: call_expr.is_colon_call(),
             args,
             returned: wrapper_call_is_returned(&call_expr, &closure),
-            reach: forwarded_reach(&call_expr, &closure),
+            reach: forwarded_reach(db, file_id, &call_expr, &closure),
         });
     }
     forwarded_calls
@@ -1159,7 +1165,12 @@ fn wrapper_call_is_returned(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -
     false
 }
 
-fn forwarded_reach(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -> ForwardedReach {
+fn forwarded_reach(
+    db: &DbIndex,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    closure: &LuaClosureExpr,
+) -> ForwardedReach {
     let position = call_expr.get_position();
     let mut realms: Option<GmodStateMask> = None;
 
@@ -1170,7 +1181,7 @@ fn forwarded_reach(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -> Forward
     {
         if let Some(if_stat) = LuaIfStat::cast(node.clone()) {
             let mut ranges = Vec::new();
-            collect_if_realm_ranges(&if_stat, &mut ranges);
+            collect_unshadowed_if_realm_ranges(db, file_id, &if_stat, &mut ranges);
             let mut matched_realm: Option<GmodStateMask> = None;
             for r in ranges {
                 if r.range.contains(position) {
@@ -1191,8 +1202,7 @@ fn forwarded_reach(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -> Forward
                     clause
                         .get_condition_expr()
                         .as_ref()
-                        .and_then(realm_from_condition)
-                        .is_none()
+                        .is_none_or(|expr| !unshadowed_realm_condition(db, file_id, expr))
                 });
             if has_non_realm_earlier_clause {
                 return ForwardedReach::Sometimes;
@@ -1230,7 +1240,7 @@ fn forwarded_reach(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -> Forward
                         .is_some()
                 {
                     let mut ranges = Vec::new();
-                    collect_if_realm_ranges(&earlier_if, &mut ranges);
+                    collect_unshadowed_if_realm_ranges(db, file_id, &earlier_if, &mut ranges);
                     let mut matched_guard = false;
                     for r in ranges {
                         if r.range.contains(position) {
@@ -1343,7 +1353,7 @@ fn detect_file_scoped_class_loader(
     let mut slot_param_idx = None;
     let mut param_defaults: HashMap<SmolStr, SmolStr> = HashMap::default();
     let mut slot_name: Option<SmolStr> = None;
-    let mut nil_reset_vars: Vec<SmolStr> = Vec::new();
+    let mut nil_reset_vars: Vec<(SmolStr, bool)> = Vec::new();
 
     for stat in block.get_stats() {
         if stat.get_position() >= include_pos {
@@ -1375,6 +1385,7 @@ fn detect_file_scoped_class_loader(
             // Table slot reset: `SLOT = {}` or `_G["SLOT"] = {}` or `_G[tableName] = {}`
             if let LuaExpr::TableExpr(tbl) = rhs
                 && tbl.is_empty()
+                && var_expr_has_global_root(db, file_id, var)
             {
                 match var {
                     LuaVarExpr::NameExpr(lhs) => {
@@ -1430,20 +1441,27 @@ fn detect_file_scoped_class_loader(
                 && !signature.params.iter().any(|p| p.as_str() == name)
             {
                 let name = SmolStr::new(name);
-                if !nil_reset_vars.contains(&name) {
-                    nil_reset_vars.push(name);
+                if !nil_reset_vars.iter().any(|(previous, _)| *previous == name) {
+                    nil_reset_vars.push((name, !name_expr_resolves_to_local(db, file_id, lhs)));
                 }
             }
         }
     }
 
     let slot_name = slot_name?;
-    let name_var = nil_reset_vars.first()?.clone();
-    let base_var = nil_reset_vars.get(1).cloned();
+    // Don't promote a later base reset to the name role if the first reset
+    // wrote private state that the included chunk cannot see.
+    let (name_var, true) = nil_reset_vars.first()? else {
+        return None;
+    };
+    let base_var = nil_reset_vars
+        .get(1)
+        .filter(|(_, global)| *global)
+        .map(|(name, _)| name.clone());
     Some(FileScopedClassLoaderSpec {
         wrapper_path: wrapper_path.to_string(),
         slot_name,
-        name_var,
+        name_var: name_var.clone(),
         base_var,
         path_param_idx,
         slot_param_idx,
