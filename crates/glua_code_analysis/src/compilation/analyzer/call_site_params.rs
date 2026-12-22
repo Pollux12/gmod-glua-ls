@@ -775,7 +775,7 @@ fn collect_ordinary_params(
         _ => return,
     }
     let installer = function_summary::installer_summary(db, id);
-    let mut unreachable = None;
+    let mut invalid_call = None;
     for (idx, name) in signature.params.iter().enumerate() {
         // The installer owns the precise value of a write projected from
         // this actual. Ordinary body evidence would widen the same write
@@ -801,12 +801,12 @@ fn collect_ordinary_params(
         {
             continue;
         }
-        if *unreachable.get_or_insert_with(|| {
+        if *invalid_call.get_or_insert_with(|| {
             call_is_unreachable(
                 db.get_flow_index().get_flow_tree(&file),
                 call,
                 prefix.get_syntax_id(),
-            )
+            ) || !effective_call_realms_compatible(db, file, call.get_position(), id)
         }) {
             return;
         }
@@ -2537,10 +2537,7 @@ fn collect_documented_named_callback_params(
     let Some(callee) = db.get_signature_index().get_declared(&callee_id) else {
         return;
     };
-    if callee.param_docs.is_empty()
-        || !callee.overloads().is_empty()
-        || !is_call_site_realm_compatible(db, file, call.get_position(), callee_id)
-    {
+    if callee.param_docs.is_empty() || !callee.overloads().is_empty() {
         return;
     }
 
@@ -2549,23 +2546,23 @@ fn collect_documented_named_callback_params(
         if !matches!(arg, LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_)) {
             continue;
         }
-        let Some(LuaType::DocFunction(contract)) =
-            call_arg_to_param_index(callee, call.is_colon_call(), arg_idx)
-                .and_then(|idx| callee.param_docs.get(&idx))
-                .map(|doc| &doc.type_ref)
+        let Some(contract) = call_arg_to_param_index(callee, call.is_colon_call(), arg_idx)
+            .and_then(|idx| callee.param_docs.get(&idx))
+            .and_then(|doc| exact_doc_callback_contract(db, &doc.type_ref))
         else {
             continue;
         };
         if !*exact_contract.get_or_insert_with(|| {
             // The declared representative of a call is not proof that it
             // has only one realm-visible implementation.
-            super::call_target::ambiguous_declared_member_signature_ids(
-                db,
-                file,
-                call.get_position(),
-                callee_id,
-            )
-            .is_none()
+            effective_call_realms_compatible(db, file, call.get_position(), callee_id)
+                && super::call_target::ambiguous_declared_member_signature_ids(
+                    db,
+                    file,
+                    call.get_position(),
+                    callee_id,
+                )
+                .is_none()
                 && call.get_prefix_expr().is_some_and(|prefix| {
                     !call_is_unreachable(
                         db.get_flow_index().get_flow_tree(&file),
@@ -2583,7 +2580,7 @@ fn collect_documented_named_callback_params(
         // Exact lexical local functions already get this contract from
         // their reference list in infer_param_type_from_callback_slots.
         if db.get_signature_index().local_func_decl_for(&id).is_some()
-            || !is_call_site_realm_compatible(db, file, call.get_position(), id)
+            || !effective_call_realms_compatible(db, file, call.get_position(), id)
         {
             continue;
         }
@@ -2626,6 +2623,26 @@ fn collect_documented_named_callback_params(
                 contributions.push(evidence);
             }
         }
+    }
+}
+
+/// A supplied function has the one callable arm of an optional contract.
+/// Competing non-nil arms still do not prove which contract it implements.
+fn exact_doc_callback_contract<'a>(
+    db: &'a DbIndex,
+    typ: &'a LuaType,
+) -> Option<&'a crate::LuaFunctionType> {
+    let mut typ = crate::get_real_type(db, typ)?;
+    if let LuaType::Union(union) = typ {
+        let mut non_nil = union.types().filter(|arm| !arm.is_nil());
+        typ = crate::get_real_type(db, non_nil.next()?)?;
+        if non_nil.next().is_some() {
+            return None;
+        }
+    }
+    match typ {
+        LuaType::DocFunction(contract) => Some(contract),
+        _ => None,
     }
 }
 
@@ -2872,6 +2889,19 @@ pub(super) fn callback_realm(
             (!available.is_empty()).then_some(available)
         }
     }
+}
+
+fn effective_call_realms_compatible(
+    db: &DbIndex,
+    caller_file: FileId,
+    caller_position: TextSize,
+    callee: LuaSignatureId,
+) -> bool {
+    let Some(caller) = callback_realm(db, caller_file, caller_position) else {
+        return false;
+    };
+    callback_realm(db, callee.get_file_id(), callee.get_position())
+        .is_some_and(|callee| caller.is_compatible_with(callee))
 }
 
 fn call_is_unreachable(

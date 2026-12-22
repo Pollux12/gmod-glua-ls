@@ -3081,6 +3081,143 @@ Menu.Show(42)",
     }
 
     #[test]
+    fn ordinary_call_evidence_respects_function_realm_annotations() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let callers = "lua/autorun/sh_annotated_callers.lua";
+        let source = r#"
+            ---@realm client
+            function ClientUse()
+                ReceiveRealmEvidence(42)
+                RealmApi.Receive(42)
+            end
+
+            ---@realm server
+            function ServerUse()
+                ReceiveRealmEvidence("ok")
+                RealmApi.Receive("ok")
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_annotated_receivers.lua",
+                r#"
+                    ---@realm server
+                    function ReceiveRealmEvidence(payload) local received = payload end
+
+                    RealmApi = {}
+                    ---@realm server
+                    function RealmApi.Receive(payload) local member_received = payload end
+                "#,
+            ),
+            (callers, source),
+        ]);
+        let file = fixture_file(&ws, "lua/autorun/sh_annotated_receivers.lua");
+        for variable in ["received", "member_received"] {
+            assert_eq!(ws.local_ty(file, variable), LuaType::String, "{variable}");
+        }
+        ws.def_file(callers, &source.replace("realm client", "realm server"));
+        for variable in ["received", "member_received"] {
+            assert_eq!(
+                ws.local_ty(file, variable),
+                LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]),
+                "{variable}"
+            );
+        }
+        ws.def_file(callers, source);
+        for variable in ["received", "member_received"] {
+            assert_eq!(ws.local_ty(file, variable), LuaType::String, "{variable}");
+        }
+    }
+
+    #[test]
+    fn named_callback_evidence_respects_registrar_and_handler_realms() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let caller = "lua/autorun/sh_callback_annotated_callers.lua";
+        let source = r#"
+            ---@realm client
+            function ClientRegister()
+                RegisterServerCallback(SharedCallback)
+                RegisterSharedCallback(ServerCallback)
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_callback_annotated_definitions.lua",
+                r#"
+                    ---@realm server
+                    ---@param callback fun(payload: string)
+                    function RegisterServerCallback(callback) end
+
+                    ---@param callback fun(payload: string)
+                    function RegisterSharedCallback(callback) end
+
+                    ---@realm server
+                    function ServerCallback(payload) local server_received = payload end
+
+                    function SharedCallback(payload) local shared_received = payload end
+                "#,
+            ),
+            (caller, source),
+        ]);
+        let file = fixture_file(&ws, "lua/autorun/sh_callback_annotated_definitions.lua");
+        for variable in ["server_received", "shared_received"] {
+            assert!(ws.local_ty(file, variable).is_unknown(), "{variable}");
+        }
+        ws.def_file(caller, &source.replace("realm client", "realm server"));
+        for variable in ["server_received", "shared_received"] {
+            assert_eq!(ws.local_ty(file, variable), LuaType::String, "{variable}");
+        }
+    }
+
+    #[test]
+    fn named_callback_evidence_resolves_aliases_but_not_ambiguous_contracts() {
+        let mut ws = VirtualWorkspace::new();
+        let alias_path = "lua/autorun/sh_callback_contract_aliases.lua";
+        let aliases = r#"
+            ---@alias StringHandler fun(payload: string)
+            ---@alias IntegerHandler fun(payload: integer)
+        "#;
+        ws.def_files(vec![
+            (alias_path, aliases),
+            (
+                "lua/autorun/sh_callback_contract_registrations.lua",
+                r#"
+                    ---@param callback StringHandler
+                    function RegisterAlias(callback) end
+                    ---@param callback StringHandler|nil
+                    function RegisterNullable(callback) end
+                    ---@param callback StringHandler|IntegerHandler|nil
+                    function RegisterAmbiguous(callback) end
+
+                    function AliasHandler(payload) local aliased = payload end
+                    function NullableHandler(payload) local optional = payload end
+                    function AmbiguousHandler(payload) local ambiguous = payload end
+                    RegisterAlias(AliasHandler)
+                    RegisterNullable(NullableHandler)
+                    RegisterAmbiguous(AmbiguousHandler)
+                "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, "lua/autorun/sh_callback_contract_registrations.lua");
+        assert_eq!(ws.local_ty(file, "aliased"), LuaType::String);
+        assert_eq!(ws.local_ty(file, "optional"), LuaType::String);
+        assert!(ws.local_ty(file, "ambiguous").is_unknown());
+        ws.def_file(
+            alias_path,
+            &aliases.replace("payload: string", "payload: boolean"),
+        );
+        assert_eq!(ws.local_ty(file, "aliased"), LuaType::Boolean);
+        assert_eq!(ws.local_ty(file, "optional"), LuaType::Boolean);
+        assert!(ws.local_ty(file, "ambiguous").is_unknown());
+    }
+
+    #[test]
     fn named_callback_registration_keeps_ordinary_call_evidence() {
         let mut ws = VirtualWorkspace::new();
         let api = r#"
