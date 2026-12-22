@@ -122,6 +122,7 @@ fn key_order(key: &CallRoleKey) -> (u8, &str, Option<(FileId, TextSize)>) {
             "",
             Some((signature_id.get_file_id(), signature_id.get_position())),
         ),
+        CallRoleKey::ClassLoader(path) => (5, path.as_str(), None),
     }
 }
 
@@ -297,6 +298,8 @@ fn first_definition(definitions: Option<&Vec<(DefinitionRank, Target)>>) -> Opti
 pub(crate) struct GmodCallRoles {
     pub(super) registry: Arc<HelperRegistry>,
     pub(super) roles: Arc<AnnotatedGmodGlobalCallRoleMap>,
+    class_loaders: Arc<HashMap<String, FileScopedClassLoaderSpec>>,
+    slot_getters: Arc<HashMap<SmolStr, Vec<String>>>,
     contributions: Arc<Contributions>,
     /// The paths whose roles come from the calls their function forwards
     /// rather than from a file's own contribution.
@@ -361,32 +364,90 @@ impl GmodCallRoles {
         }
 
         let net_ops = !touched.net_ops.is_empty() || !touched.paths.is_empty();
-        let mut keys = self.apply_moving_fingerprint(&touched, Self::apply);
+        let mut keys = self.apply_moving_fingerprint(touched.keys(), |roles| roles.apply(&touched));
         if touched.forwarded_calls || !touched.paths.is_empty() {
             let desired = self.derive_forwarded_roles();
             let moved = self.forwarded_changes(&desired);
-            keys.extend(self.apply_moving_fingerprint(&moved, |roles, moved| {
-                roles.apply_forwarded(moved, &desired)
+            keys.extend(self.apply_moving_fingerprint(moved.keys(), |roles| {
+                roles.apply_forwarded(&moved, &desired)
             }));
             keys.sort_by(|a, b| key_order(a).cmp(&key_order(b)));
             keys.dedup_by(|a, b| key_order(a) == key_order(b));
         }
+        keys.extend(self.rebuild_class_loaders());
         CallRoleChanges { net_ops, keys }
     }
 
-    /// Applies `touched` through `apply`, keeping the sum of entry terms.
+    pub(super) fn class_loader(
+        &self,
+        path: &str,
+    ) -> Option<(&FileScopedClassLoaderSpec, &[String])> {
+        derivation::note_read(|| {
+            derivation::FactKey::call_role(CallRoleKey::ClassLoader(SmolStr::new(path)))
+        });
+        self.class_loader_entry(path)
+    }
+
+    fn class_loader_entry(&self, path: &str) -> Option<(&FileScopedClassLoaderSpec, &[String])> {
+        let spec = self.class_loaders.get(path)?;
+        let getters = self
+            .slot_getters
+            .get(&spec.slot_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Some((spec, getters))
+    }
+
+    fn rebuild_class_loaders(&mut self) -> Vec<CallRoleKey> {
+        let mut files = self.contributions.files.values().collect::<Vec<_>>();
+        files.sort_by(|left, right| left.1.cmp(&right.1));
+        let mut loaders: HashMap<String, FileScopedClassLoaderSpec> = HashMap::default();
+        let mut getters: HashMap<SmolStr, Vec<String>> = HashMap::default();
+        for (scan, _) in files {
+            for spec in &scan.class_loader_specs {
+                loaders
+                    .entry(spec.wrapper_path.clone())
+                    .or_insert_with(|| spec.clone());
+            }
+            for (getter_path, slot_name) in &scan.slot_getters {
+                let entry = getters.entry(slot_name.clone()).or_default();
+                if !entry.contains(getter_path) {
+                    entry.push(getter_path.clone());
+                }
+            }
+        }
+        for paths in getters.values_mut() {
+            paths.sort();
+        }
+        let mut paths = self
+            .class_loaders
+            .keys()
+            .chain(loaders.keys())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        let keys = paths
+            .into_iter()
+            .map(|path| CallRoleKey::ClassLoader(SmolStr::new(path)))
+            .collect();
+        self.apply_moving_fingerprint(keys, |roles| {
+            roles.class_loaders = Arc::new(loaders);
+            roles.slot_getters = Arc::new(getters);
+        })
+    }
+
+    /// Applies the changes to `keys`, keeping the sum of entry terms.
     /// Returns the keys the step may have moved.
     fn apply_moving_fingerprint(
         &mut self,
-        touched: &Touched,
-        apply: impl FnOnce(&mut Self, &Touched),
+        keys: Vec<CallRoleKey>,
+        apply: impl FnOnce(&mut Self),
     ) -> Vec<CallRoleKey> {
-        let keys = touched.keys();
         let before = keys
             .iter()
             .map(|key| entry_term(key, self.unmapped_entry_fingerprint(key)))
             .fold(0, Fingerprint::wrapping_add);
-        apply(self, touched);
+        apply(self);
         let after = keys
             .iter()
             .map(|key| entry_term(key, self.unmapped_entry_fingerprint(key)))
@@ -415,29 +476,47 @@ impl GmodCallRoles {
             .collect::<Vec<_>>();
 
         let mut derived: HashMap<String, AnnotatedGmodCallRoles> = HashMap::default();
+        let callee_roles = |derived: &HashMap<String, AnnotatedGmodCallRoles>,
+                            forward: &ForwardedCall| {
+            let callee = forward
+                .callee_path
+                .strip_prefix("_G.")
+                .unwrap_or(&forward.callee_path)
+                .to_string();
+            derived.get(&callee).cloned().or_else(|| {
+                contributions
+                    .path_winner(&callee)
+                    .and_then(|_| self.roles.roles_by_path.get(&callee).cloned())
+            })
+        };
         loop {
             let mut grew = false;
             for forward in &forwarded_calls {
                 let path = &forward.wrapper_path;
-                if derived.contains_key(path) || contributions.path_winner(path).is_some() {
+                if contributions.path_winner(path).is_some() {
                     continue;
                 }
-                let callee = forward
-                    .callee_path
-                    .strip_prefix("_G.")
-                    .unwrap_or(&forward.callee_path);
-                let inner = derived.get(callee).or_else(|| {
-                    contributions
-                        .path_winner(callee)
-                        .and_then(|_| self.roles.roles_by_path.get(callee))
-                });
-                let Some(roles) =
-                    inner.and_then(|inner| inner.forwarded_vgui_panel_registration(forward))
-                else {
+                let Some(inner) = callee_roles(&derived, forward) else {
                     continue;
                 };
-                derived.insert(path.clone(), roles);
-                grew = true;
+                if let Some(roles) = inner.forwarded_vgui_panel_registration(forward) {
+                    match derived.get_mut(path) {
+                        Some(existing) => grew |= existing.add_vgui_panel_registration(roles),
+                        None => {
+                            derived.insert(path.clone(), roles);
+                            grew = true;
+                        }
+                    }
+                }
+                if let Some(roles) = inner.forwarded_load(forward) {
+                    match derived.get_mut(path) {
+                        Some(existing) => grew |= existing.add_loads(roles),
+                        None => {
+                            derived.insert(path.clone(), roles);
+                            grew = true;
+                        }
+                    }
+                }
             }
             if !grew {
                 break;
@@ -612,7 +691,12 @@ impl derivation::CallRoles for GmodCallRoles {
             .keys()
             .copied()
             .map(CallRoleKey::Signature);
+        let loaders = self
+            .class_loaders
+            .keys()
+            .map(|path| CallRoleKey::ClassLoader(SmolStr::new(path)));
         paths
+            .chain(loaders)
             .chain(receiver_methods)
             .chain(globals)
             .chain(methods)
@@ -625,6 +709,9 @@ impl derivation::CallRoles for GmodCallRoles {
         let site =
             |(file_id, syntax_id): &(FileId, LuaSyntaxId)| InFiled::new(*file_id, *syntax_id);
         match key {
+            CallRoleKey::ClassLoader(path) => {
+                fingerprint_opt(self.class_loader_entry(path).as_ref())
+            }
             CallRoleKey::ReceiverMethod(name) => self
                 .roles
                 .receiver_paths

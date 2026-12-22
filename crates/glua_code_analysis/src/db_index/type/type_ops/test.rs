@@ -498,6 +498,48 @@ mod tests {
     }
 
     #[test]
+    fn source_nullable_preserves_authored_alias_normalization() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "lua/aliases.lua",
+            r#"
+            ---@alias OptionalAlias OptionalAliasValue
+            ---@alias OptionalAliasValue string|number
+            ---@alias OptionalAliasAny any
+            ---@alias OptionalAliasNil nil
+            ---@class OptionalAuthoredClass
+        "#,
+        );
+        let types = [
+            "OptionalAlias",
+            "OptionalAliasAny",
+            "OptionalAliasNil",
+            "OptionalAuthoredClass",
+        ]
+        .map(|name| LuaType::Ref(crate::LuaTypeDeclId::global(name)));
+        let alias = &types[0];
+        let before = TypeOps::nullable_source(ws.get_db_mut(), alias);
+        for ty in &types {
+            let db = ws.get_db_mut();
+            assert_eq!(
+                TypeOps::nullable_source(db, ty),
+                TypeOps::Union.apply(db, ty, &LuaType::Nil)
+            );
+        }
+        ws.def_file(
+            "lua/aliases.lua",
+            r#"
+            ---@alias OptionalAlias OptionalAliasValue
+            ---@alias OptionalAliasValue boolean|integer
+        "#,
+        );
+        let db = ws.get_db_mut();
+        let after = TypeOps::nullable_source(db, alias);
+        assert_ne!(before, after);
+        assert_eq!(after, TypeOps::Union.apply(db, alias, &LuaType::Nil));
+    }
+
+    #[test]
     fn union_all_matches_fold_for_alias_refs() {
         let mut ws = VirtualWorkspace::new();
         ws.def(

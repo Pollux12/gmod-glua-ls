@@ -665,6 +665,29 @@ pub fn infer_bind_value_type(
     cache: &mut LuaInferCache,
     expr: LuaExpr,
 ) -> Option<LuaType> {
+    infer_bind_value_type_for(db, cache, expr, BindTypePurpose::Expression)
+}
+
+pub(crate) fn infer_local_context_value_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    expr: LuaExpr,
+) -> Option<LuaType> {
+    infer_bind_value_type_for(db, cache, expr, BindTypePurpose::UnresolvedLocal)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindTypePurpose {
+    Expression,
+    UnresolvedLocal,
+}
+
+fn infer_bind_value_type_for(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    expr: LuaExpr,
+    purpose: BindTypePurpose,
+) -> Option<LuaType> {
     let parent_node = expr.syntax().parent().and_then(LuaAst::cast)?;
 
     match parent_node {
@@ -754,7 +777,14 @@ pub fn infer_bind_value_type(
             }
             let is_colon_call = call_expr.is_colon_call();
 
-            let expr_type = infer_expr(db, cache, call_expr.get_prefix_expr()?).ok()?;
+            let callee = call_expr.get_prefix_expr()?;
+            let expr_type = infer_expr(db, cache, callee.clone()).ok()?;
+            if purpose == BindTypePurpose::UnresolvedLocal
+                && let LuaType::Union(branches) = &expr_type
+                && receiver_has_heuristic_branch_union(db, cache, callee)
+            {
+                return agreed_heuristic_call_slot(db, branches, param_pos, is_colon_call);
+            }
             let func_type = infer_call_expr_func(
                 db,
                 cache,
@@ -800,4 +830,92 @@ pub fn infer_bind_value_type(
         }
         _ => None,
     }
+}
+
+/// A guessed choice of child is enough to propose members of the receiver,
+/// but a method call through several such children cannot lend one chosen
+/// overload's argument contract to an unrelated local. A direct immutable
+/// local has just one reaching definition; its tracked inference fact gives
+/// the origin without walking predecessor graphs or scanning file events.
+fn receiver_has_heuristic_branch_union(
+    db: &DbIndex,
+    cache: &LuaInferCache,
+    callee: LuaExpr,
+) -> bool {
+    let LuaExpr::IndexExpr(member) = callee else {
+        return false;
+    };
+    let Some(LuaExpr::NameExpr(receiver)) = member.get_prefix_expr() else {
+        return false;
+    };
+    let file = cache.get_file_id();
+    let refs = db.get_reference_index();
+    let Some(decl) = refs
+        .get_local_reference(&file)
+        .and_then(|local| local.get_decl_id(&receiver.get_range()))
+    else {
+        return false;
+    };
+    if !refs
+        .get_decl_references(&file, &decl)
+        .is_some_and(|references| !references.mutable)
+    {
+        return false;
+    }
+    let node = crate::LuaInferenceNodeId::Definition(crate::LuaDefinitionId::Declaration(decl));
+    db.get_inference_fact(&node).is_some_and(|fact| {
+        matches!(fact.typ(), LuaType::Union(_))
+            && fact
+                .provenance()
+                .iter()
+                .any(|step| step.event.kind == crate::LuaInferenceProvenanceKind::UnguardedChild)
+    })
+}
+
+fn agreed_heuristic_call_slot(
+    db: &DbIndex,
+    branches: &crate::LuaUnionType,
+    syntactic_slot: usize,
+    colon_call: bool,
+) -> Option<LuaType> {
+    let mut agreed = None;
+    let form_slot = |colon_define| match (colon_define, colon_call) {
+        (true, false) => syntactic_slot.checked_sub(1),
+        (false, true) => syntactic_slot.checked_add(1),
+        _ => Some(syntactic_slot),
+    };
+    for branch in branches.types() {
+        let (typ, optional) = match branch {
+            LuaType::Signature(id) => {
+                let signature = db.get_signature_index().get(id)?;
+                if signature.is_generic()
+                    || signature.is_vararg
+                    || !signature.overloads().is_empty()
+                {
+                    return None;
+                }
+                let param =
+                    signature.get_param_info_by_id(form_slot(signature.is_colon_define)?)?;
+                (&param.type_ref, param.default_value.is_some())
+            }
+            LuaType::DocFunction(doc) if !doc.is_variadic() && !doc.contain_tpl() => {
+                let i = form_slot(doc.is_colon_define())?;
+                let typ = doc.get_params().get(i)?.1.as_ref()?;
+                (
+                    typ,
+                    doc.get_optional_params().get(i).copied().unwrap_or(false),
+                )
+            }
+            _ => return None,
+        };
+        if typ.is_unknown() || typ.is_any() || typ.is_never() || typ.contain_tpl() {
+            return None;
+        }
+        let proposal = (typ, optional);
+        if agreed.is_some_and(|prior| prior != proposal) {
+            return None;
+        }
+        agreed = Some(proposal);
+    }
+    agreed.map(|(typ, _)| typ.clone())
 }

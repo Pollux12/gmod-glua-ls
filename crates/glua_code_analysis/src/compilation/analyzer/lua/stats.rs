@@ -1,6 +1,6 @@
 use crate::{
     CacheEntry, DbIndex, FileId, GlobalId, InFiled, InferFailReason, LuaInferCache, LuaMemberKey,
-    LuaSemanticDeclId, LuaSignatureId, LuaTypeCache, LuaTypeOwner, TypeOps,
+    LuaSemanticDeclId, LuaSignatureId, LuaTypeCache, LuaTypeDeclId, LuaTypeOwner, TypeOps,
     compilation::analyzer::{
         common::{
             DeclWrite, TypeCacheWriteMode, holds_unbound_iter_template, is_nil_literal_expr,
@@ -13,14 +13,17 @@ use crate::{
         LuaDeclId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberOwner, LuaType, derivation,
         member_id_sort_key,
     },
-    semantic::{merge_open_table_types, pairs_iter_value_registry_path, remove_false_or_nil},
+    semantic::{
+        merge_open_table_types, pairs_iter_value_registry_path, remove_false_or_nil,
+        visible_super_types_in_workspace_for_file_at_offset,
+    },
 };
 use glua_parser::{
-    BinaryOperator, LuaAssignStat, LuaAstNode, LuaBinaryExpr, LuaClosureExpr, LuaExpr, LuaFuncStat,
-    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaLocalStat, LuaNameExpr,
-    LuaTableExpr, LuaTableField, LuaVarExpr, PathTrait,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaClosureExpr, LuaExpr,
+    LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaLocalStat,
+    LuaNameExpr, LuaTableExpr, LuaTableField, LuaVarExpr, PathTrait,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(test)]
 use crate::LuaArrayType;
@@ -506,10 +509,18 @@ fn set_index_expr_owner(analyzer: &mut LuaAnalyzer, var_expr: LuaVarExpr) -> Opt
             return Some(());
         }
     }
-    if let Some((member_owner, set_owner_only)) =
-        try_resolve_scoped_class_prefix_member_owner(analyzer, &prefix_expr)
+    if let Some((member_owner, loader_default)) =
+        try_resolve_scoped_class_prefix_member_owner(analyzer, &prefix_expr, &index_expr)
     {
-        apply_index_expr_member_owner(analyzer, index_expr, member_owner, set_owner_only);
+        let guarded = is_guarded_table_assignment_index_expr(&index_expr);
+        apply_index_expr_member_owner_with_guarded(
+            analyzer,
+            index_expr,
+            member_owner,
+            false,
+            guarded,
+            loader_default,
+        );
         return Some(());
     }
 
@@ -694,8 +705,9 @@ fn insert_index_expr_member_owner(
 fn try_resolve_scoped_class_prefix_member_owner(
     analyzer: &LuaAnalyzer,
     prefix_expr: &LuaExpr,
+    index_expr: &LuaIndexExpr,
 ) -> Option<(LuaMemberOwner, bool)> {
-    scoped_class_prefix_member_owner(&analyzer.db, analyzer.file_id, prefix_expr)
+    scoped_class_prefix_member_owner(&analyzer.db, analyzer.file_id, prefix_expr, index_expr)
 }
 
 /// The walk's scoped-class fast path, shared with the owner-settle pass: a
@@ -706,6 +718,7 @@ pub(crate) fn scoped_class_prefix_member_owner(
     db: &DbIndex,
     file_id: FileId,
     prefix_expr: &LuaExpr,
+    index_expr: &LuaIndexExpr,
 ) -> Option<(LuaMemberOwner, bool)> {
     let LuaExpr::NameExpr(name_expr) = prefix_expr else {
         return None;
@@ -713,8 +726,23 @@ pub(crate) fn scoped_class_prefix_member_owner(
 
     let name = name_expr.get_name_text()?;
     if name != "self" {
-        let class_decl_id = name_expr_resolves_to_scoped_authoring_table(db, file_id, name_expr)?;
-        return Some((LuaMemberOwner::Type(class_decl_id), false));
+        if let Some(class_decl_id) =
+            name_expr_resolves_to_scoped_authoring_table(db, file_id, name_expr)
+        {
+            return Some((LuaMemberOwner::Type(class_decl_id), false));
+        }
+        let (class_decl_id, local) = loader_prototype_member_owner(db, file_id, name_expr)?;
+        let default_on_declared_field = literal_loader_default_on_declared_field(
+            db,
+            file_id,
+            local,
+            &class_decl_id,
+            index_expr,
+        );
+        return Some((
+            LuaMemberOwner::Type(class_decl_id),
+            default_on_declared_field,
+        ));
     }
 
     if !name_expr_resolves_to_implicit_self(db, file_id, name_expr) {
@@ -735,6 +763,124 @@ pub(crate) fn scoped_class_prefix_member_owner(
     let class_decl_id =
         name_expr_resolves_to_scoped_authoring_table(db, file_id, &class_name_expr)?;
     Some((LuaMemberOwner::Type(class_decl_id), false))
+}
+
+/// An explicit Ref annotation still controls reads, but a declaration
+/// proven to hold the loader's actual prototype can author nominal members.
+/// Ordinary instances of the same type, shadowed locals and reassigned
+/// locals do not have that authority.
+fn loader_prototype_member_owner(
+    db: &DbIndex,
+    file: FileId,
+    receiver: &LuaNameExpr,
+) -> Option<(LuaTypeDeclId, LuaDeclId)> {
+    if !db.get_emmyrc().gmod.enabled {
+        return None;
+    }
+    let (class, locals) = db.get_gmod_infer_index().loader_prototype_locals(file)?;
+    let decl = db
+        .get_reference_index()
+        .get_local_reference(&file)?
+        .get_decl_id(&receiver.get_range())?;
+    locals.contains(&decl).then(|| (class.clone(), decl))
+}
+
+/// A scalar default assigned through an explicitly Ref-typed loader table
+/// is runtime evidence for an authored field, not a replacement for that
+/// field's whole contract. Keep the prototype member for navigation, but
+/// mark this narrow source role so direct instance reads retain the ordinary
+/// runtime alternatives rather than treating just this literal as authority.
+fn literal_loader_default_on_declared_field(
+    db: &DbIndex,
+    file: FileId,
+    local: LuaDeclId,
+    class: &LuaTypeDeclId,
+    field: &LuaIndexExpr,
+) -> bool {
+    check_literal_loader_default(db, file, local, class, field).unwrap_or(false)
+}
+
+fn check_literal_loader_default(
+    db: &DbIndex,
+    file: FileId,
+    local: LuaDeclId,
+    class: &LuaTypeDeclId,
+    field: &LuaIndexExpr,
+) -> Option<bool> {
+    let local_type = db.get_type_index().get_type_cache(&local.into())?;
+    if !local_type.is_doc() || !matches!(local_type.as_type(), LuaType::Ref(id) if id == class) {
+        return None;
+    }
+    let assign = LuaAssignStat::cast(field.syntax().parent()?)?;
+    if assign.get_assign_op()?.get_token_kind() != glua_parser::LuaTokenKind::TkAssign {
+        return None;
+    }
+    let (left, right) = assign.get_var_and_expr_list();
+    let [LuaVarExpr::IndexExpr(target)] = left.as_slice() else {
+        return None;
+    };
+    let [LuaExpr::LiteralExpr(default)] = right.as_slice() else {
+        return None;
+    };
+    if target != field
+        || !matches!(
+            default.get_literal(),
+            Some(
+                LuaLiteralToken::String(_) | LuaLiteralToken::Number(_) | LuaLiteralToken::Bool(_)
+            )
+        )
+    {
+        return None;
+    }
+    let id = LuaMemberId::new(field.get_syntax_id(), file);
+    if db
+        .get_type_index()
+        .get_type_cache(&id.into())
+        .is_some_and(LuaTypeCache::is_doc)
+    {
+        return None;
+    }
+    let key = match field.get_index_key()? {
+        LuaIndexKey::Name(name) => LuaMemberKey::name(name.get_name_text()),
+        LuaIndexKey::String(string) => LuaMemberKey::name(string.get_value()),
+        _ => return None,
+    };
+    let position = field.get_range().start();
+    let workspace = db.get_module_index().get_workspace_id(file);
+    let mut visited = FxHashSet::default();
+    let mut pending = vec![class.clone()];
+    while let Some(class) = pending.pop() {
+        if !visited.insert(class.clone()) {
+            continue;
+        }
+        let owner = LuaMemberOwner::Type(class.clone());
+        if let Some(item) = db.get_member_index().get_member_item(&owner, &key)
+            && item
+                .visible_member_ids_with_realm_at_offset(db, &file, position)
+                .iter()
+                .any(|id| {
+                    db.get_member_index()
+                        .get_member(id)
+                        .is_some_and(LuaMember::is_field)
+                })
+        {
+            return Some(true);
+        }
+        let supers = match workspace {
+            Some(ws) => {
+                visible_super_types_in_workspace_for_file_at_offset(db, &class, ws, file, position)
+            }
+            None => db.get_type_index().get_super_types(&class),
+        };
+        for super_type in supers.into_iter().flatten() {
+            // This discriminator intentionally does not broaden generic or
+            // alias projection: the authored fields here are plain nominal.
+            if let LuaType::Ref(id) | LuaType::Def(id) = super_type {
+                pending.push(id);
+            }
+        }
+    }
+    Some(false)
 }
 
 fn name_expr_resolves_to_implicit_self(
@@ -762,6 +908,7 @@ fn apply_index_expr_member_owner(
         member_owner,
         set_owner_only,
         guarded_table_assignment,
+        false,
     )
 }
 
@@ -771,6 +918,7 @@ fn apply_index_expr_member_owner_with_guarded(
     member_owner: LuaMemberOwner,
     set_owner_only: bool,
     guarded_table_assignment: bool,
+    loader_default: bool,
 ) -> Option<()> {
     let index_key = index_expr.get_index_key()?;
     let member_id = LuaMemberId::new(index_expr.get_syntax_id(), analyzer.file_id);
@@ -822,6 +970,7 @@ fn apply_index_expr_member_owner_with_guarded(
         new_member,
         set_owner_only,
         guarded_table_assignment,
+        loader_default,
         alias_path,
     }));
 
@@ -2637,6 +2786,7 @@ fn set_guarded_table_assignment_index_owner(
                     owner,
                     set_owner_only,
                     true,
+                    false,
                 )
             } else {
                 set_index_expr_owner(analyzer, LuaVarExpr::IndexExpr(index_expr))
@@ -2655,16 +2805,20 @@ fn guarded_table_assignment_info(
         return None;
     };
     let prefix_expr = index_expr.get_prefix_expr()?;
-    let (owner, set_owner_only) = direct_local_table_prefix_member_owner(analyzer, &prefix_expr)
-        .map(|owner| (owner, false))
-        .or_else(|| {
-            let prefix_type = analyzer.infer_expr(&prefix_expr).ok()?;
-            resolve_index_expr_member_owner_for_file(
-                &analyzer.db,
-                &prefix_type,
-                Some(analyzer.file_id),
-            )
-        })?;
+    let (owner, set_owner_only) = match &prefix_expr {
+        LuaExpr::NameExpr(receiver) => {
+            loader_prototype_member_owner(&analyzer.db, analyzer.file_id, receiver)
+                .map(|(class, _)| (LuaMemberOwner::Type(class), false))
+        }
+        _ => None,
+    }
+    .or_else(|| {
+        direct_local_table_prefix_member_owner(analyzer, &prefix_expr).map(|owner| (owner, false))
+    })
+    .or_else(|| {
+        let prefix_type = analyzer.infer_expr(&prefix_expr).ok()?;
+        resolve_index_expr_member_owner_for_file(&analyzer.db, &prefix_type, Some(analyzer.file_id))
+    })?;
     let index_key = index_expr.get_index_key()?;
     let cache = analyzer
         .context

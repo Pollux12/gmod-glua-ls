@@ -1557,6 +1557,13 @@ impl LuaMemberIndex {
     /// [`Self::set_global_path_class`] moves the path's members onto the
     /// annotated class.
     pub fn transfer_member(&mut self, owner: LuaMemberOwner, id: LuaMemberId, pinned: bool) {
+        if self
+            .member_transfers
+            .get(&id)
+            .is_some_and(|existing| existing.owner == owner && existing.pinned == pinned)
+        {
+            return;
+        }
         derivation::note_write(|| FactKey::member_transfer(id));
         self.unapply_transfer(id);
         self.member_transfers
@@ -3109,6 +3116,25 @@ impl LuaMemberIndex {
     pub fn member_function_scope_range(&self, member_id: LuaMemberId) -> Option<TextRange> {
         derivation::note_member_marks_read(member_id);
         self.member_function_scope_ranges.get(&member_id).copied()
+    }
+
+    /// Attaches the exact loader writer role without changing the slot or
+    /// its navigation identity. The usual source member snapshot restores
+    /// these flags with the member when its producer retracts.
+    pub(crate) fn set_loader_default_mark(&mut self, member_id: LuaMemberId, is_default: bool) {
+        if !self
+            .members
+            .get(&member_id)
+            .is_some_and(|member| member.is_loader_default() != is_default)
+        {
+            return;
+        }
+        self.snapshot_member(member_id);
+        if let Some(member) = self.members.get_mut(&member_id) {
+            member.set_loader_default(is_default);
+        }
+        self.note_member_object_write(member_id);
+        derivation::note_write(|| FactKey::member_object(member_id));
     }
 
     pub fn mark_non_overwriting_assignment_member(&mut self, member_id: LuaMemberId) {

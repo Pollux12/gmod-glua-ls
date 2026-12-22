@@ -1447,4 +1447,123 @@ end"
 
         assert_eq!(local_type(&ws, file_id, "key"), LuaType::IntegerConst(5));
     }
+
+    #[test]
+    fn uncertain_receiver_branches_do_not_anchor_a_conflicting_argument_type() {
+        let source = r#"
+---@class SolTemplateMesh
+local TemplateMesh = {}
+---@class SolTemplate2D
+local Template2D = {}
+---@class SolTemplateShared
+local TemplateShared = {}
+---@class SolElementBase
+local ElementBase = {}
+---@class SolElementAMesh : SolElementBase
+local Mesh = {}
+---@param data table
+---@param template SolTemplateMesh
+function Mesh.New(data, template) end
+---@param template SolTemplateShared
+function Mesh.NewCommon(template) end
+---@class SolElementZ2D : SolElementBase
+local Shape = {}
+---@param data table
+---@param template SolTemplate2D
+function Shape.New(data, template) end
+---@param template SolTemplateShared
+function Shape.NewCommon(template) end
+
+---@return SolElementBase
+local function lookupClass()
+    error("abstract fixture provider")
+end
+---@return unknown
+local function opaqueTemplate()
+    error("abstract fixture provider")
+end
+
+local function ambiguousAuthority()
+    local inferred = opaqueTemplate()
+    local dispatch = lookupClass()
+    dispatch.New({}, inferred)
+end
+
+local function commonAuthority()
+    local inferred = opaqueTemplate()
+    local dispatch = lookupClass()
+    dispatch.NewCommon(inferred)
+end
+
+local function exactAuthority()
+    local inferred = opaqueTemplate()
+    Mesh.New({}, inferred)
+    Mesh.New({}, 31)
+end
+"#;
+        let path = "lua/autorun/server/branch_authority.lua";
+        let mut ws = gmod_workspace();
+        ws.enable_check(DiagnosticCode::InferUnknown);
+        ws.enable_check(DiagnosticCode::InferUnguardedChild);
+        ws.enable_check(DiagnosticCode::ParamTypeMismatch);
+        let file = ws.def_file(path, source);
+        let uri = ws.virtual_url_generator.new_uri(path);
+        let wanted_line = |anchor: &str| {
+            source
+                .lines()
+                .position(|line| line.trim() == anchor)
+                .unwrap() as u32
+        };
+        let ambiguous = wanted_line("dispatch.New({}, inferred)");
+        let agreed = wanted_line("dispatch.NewCommon(inferred)");
+        let exact = wanted_line("Mesh.New({}, inferred)");
+        let wrong = wanted_line("Mesh.New({}, 31)");
+        let check = |w: &mut VirtualWorkspace, is_exact: bool| {
+            let guesses = diagnostics_for(w, file, DiagnosticCode::InferUnknown);
+            let guessing = |line: u32, name: &str| {
+                guesses
+                    .iter()
+                    .any(|d| d.range.start.line == line && d.message.contains(name))
+            };
+            assert_eq!(
+                guessing(ambiguous, "SolTemplateMesh"),
+                is_exact,
+                "{guesses:#?}"
+            );
+            assert_eq!(
+                guesses
+                    .iter()
+                    .filter(|d| d.range.start.line == ambiguous)
+                    .count(),
+                usize::from(is_exact),
+                "{guesses:#?}"
+            );
+            assert!(guessing(agreed, "SolTemplateShared"), "{guesses:#?}");
+            assert!(guessing(exact, "SolTemplateMesh"), "{guesses:#?}");
+            let unguarded = diagnostics_for(w, file, DiagnosticCode::InferUnguardedChild);
+            assert_eq!(
+                unguarded.iter().any(|d| d.range.start.line == ambiguous),
+                !is_exact,
+                "{unguarded:#?}"
+            );
+            let rejected = diagnostics_for(w, file, DiagnosticCode::ParamTypeMismatch);
+            assert!(
+                rejected.iter().any(|d| d.range.start.line == wrong
+                    && d.message.contains("SolTemplateMesh")
+                    && d.message.contains("31")),
+                "{rejected:#?}"
+            );
+        };
+        check(&mut ws, false);
+        let narrowed =
+            source.replacen("local dispatch = lookupClass()", "local dispatch = Mesh", 1);
+        ws.analysis
+            .update_file_by_uri(&uri, Some(narrowed))
+            .expect("prove concrete receiver");
+        check(&mut ws, true);
+        ws.analysis
+            .update_file_by_uri(&uri, Some(source.to_owned()))
+            .expect("revert ambiguous receiver");
+        check(&mut ws, false);
+    }
 }

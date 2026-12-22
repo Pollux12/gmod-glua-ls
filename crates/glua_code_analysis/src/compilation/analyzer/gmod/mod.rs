@@ -25,8 +25,9 @@ use crate::{
     GmodScriptedClassFileMetadata, GmodScriptedClassRegisterRoles, GmodVguiPanelCallRoles,
     GmodVguiParentCallMetadata, GmodVguiParentSource, InFiled, LuaCallArgRole, LuaDecl,
     LuaDeclExtra, LuaDeclId, LuaDeclTypeKind, LuaFunctionType, LuaInferCache, LuaMember,
-    LuaMemberFeature, LuaMemberId, LuaMemberKey, LuaSignature, LuaSignatureId, LuaType,
-    LuaTypeCache, LuaTypeDecl, LuaTypeDeclId, LuaTypeFlag, LuaTypeOwner,
+    LuaMemberFeature, LuaMemberId, LuaMemberKey, LuaOperator, LuaOperatorMetaMethod,
+    LuaOperatorOwner, LuaSignature, LuaSignatureId, LuaType, LuaTypeCache, LuaTypeDecl,
+    LuaTypeDeclId, LuaTypeFlag, LuaTypeOwner, OperatorFunction,
     compilation::analyzer::{
         AnalyzeContext,
         common::{TypeCacheWriteMode, write_type_cache},
@@ -40,9 +41,10 @@ use crate::{
         GmodLoadEdgeKind, GmodLoadRoot, GmodLoadRootKind, GmodLoadStatus, GmodNamedSiteMetadata,
         GmodNetReceiveSiteMetadata, GmodRealm, GmodRealmFileMetadata, GmodRealmRange,
         GmodScopedClassInfo, GmodStateMask, GmodSystemFileMetadata, GmodTimerKind,
-        GmodTimerSiteMetadata, LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NetFlowFrame,
-        NetFlowKind, NetNameExpansion, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow,
-        NetSendFlow, NetSendKind, TableNumericRangePopulation, WorkspaceKind,
+        GmodTimerSiteMetadata, LoaderClassBinding, LoaderClassContribution, LoaderClassShape,
+        LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NetFlowFrame, NetFlowKind,
+        NetNameExpansion, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow, NetSendFlow,
+        NetSendKind, TableNumericRangePopulation, WorkspaceKind,
     },
     infer_expr,
     semantic::find_latest_decl_write_before_position,
@@ -204,6 +206,22 @@ pub(crate) enum PendingCallSite {
     LoadScan(GmodFileLoadScan),
 }
 
+/// A whole load recipe publishes even an empty class-plan replacement. A
+/// separate class-site recipe, by contrast, has no authority over load plans.
+pub(crate) struct PendingAnnotatedCallSites {
+    sites: Vec<PendingCallSite>,
+    loader_classes: Option<Vec<LoaderClassContribution>>,
+}
+
+impl PendingAnnotatedCallSites {
+    fn new(include_load: bool) -> Self {
+        Self {
+            sites: Vec::new(),
+            loader_classes: include_load.then(Vec::new),
+        }
+    }
+}
+
 /// A file's own contribution to the load graph, scanned once from its text:
 /// its `CompileFile` execution-environment flow and its dynamic loaders. The
 /// GmodLoad fold resolves them against the workspace.
@@ -233,7 +251,7 @@ impl crate::db_index::derivation::DerivedFact for GmodFileLoadScan {
 fn collect_annotated_call_sites_with(
     db: &mut DbIndex,
     context: &mut AnalyzeContext,
-    annotated_global_call_roles: &AnnotatedGmodGlobalCallRoleMap,
+    roles: &GmodCallRoles,
     include_load: bool,
     include_class_calls: bool,
 ) {
@@ -243,13 +261,7 @@ fn collect_annotated_call_sites_with(
         .map(|in_filed_tree| in_filed_tree.file_id)
         .collect::<Vec<_>>();
     let per_file = super::parallel::map_files_collect(db, &file_ids, |db, file_id| {
-        file_annotated_call_sites(
-            db,
-            file_id,
-            annotated_global_call_roles,
-            include_load,
-            include_class_calls,
-        )
+        file_annotated_call_sites(db, file_id, roles, include_load, include_class_calls)
     });
     for (file_id, pending) in file_ids.iter().zip(per_file) {
         apply_annotated_call_sites(db, *file_id, pending);
@@ -263,32 +275,39 @@ pub(crate) fn compute_annotated_call_sites(
     file_id: FileId,
     include_load: bool,
     include_class_calls: bool,
-) -> Vec<PendingCallSite> {
+) -> PendingAnnotatedCallSites {
     if !db.get_emmyrc().gmod.enabled {
-        return Vec::new();
+        return PendingAnnotatedCallSites::new(include_load);
     }
     let roles = derive::call_role_entries(db);
-    file_annotated_call_sites(db, file_id, &roles.roles, include_load, include_class_calls)
+    file_annotated_call_sites(db, file_id, &roles, include_load, include_class_calls)
 }
 
 fn file_annotated_call_sites(
     db: &DbIndex,
     file_id: FileId,
-    annotated_global_call_roles: &AnnotatedGmodGlobalCallRoleMap,
+    roles: &GmodCallRoles,
     include_load: bool,
     include_class_calls: bool,
-) -> Vec<PendingCallSite> {
+) -> PendingAnnotatedCallSites {
+    let annotated_global_call_roles = &roles.roles;
     let formatted_hook_prefixes = &formatted_hook_prefixes(db, file_id);
-    let mut pending = Vec::new();
+    let mut pending = PendingAnnotatedCallSites::new(include_load);
     if include_load {
-        pending.push(PendingCallSite::LoadScan(GmodFileLoadScan {
-            flow: collect_compilefile_execution_environment_flow(
-                db,
-                file_id,
-                annotated_global_call_roles,
-            ),
-            dynamic_loaders: collect_file_dynamic_loaders(db, file_id, annotated_global_call_roles),
-        }));
+        pending
+            .sites
+            .push(PendingCallSite::LoadScan(GmodFileLoadScan {
+                flow: collect_compilefile_execution_environment_flow(
+                    db,
+                    file_id,
+                    annotated_global_call_roles,
+                ),
+                dynamic_loaders: collect_file_dynamic_loaders(
+                    db,
+                    file_id,
+                    annotated_global_call_roles,
+                ),
+            }));
     }
     let keywords = db
         .get_vfs()
@@ -318,6 +337,14 @@ fn file_annotated_call_sites(
 
     let annotated_call_roles =
         AnnotatedGmodCallRoleMap::build(db, file_id, &root, annotated_global_call_roles);
+    let class_load_source = ClassLoadSource {
+        db,
+        file: file_id,
+        root: &root,
+        roles,
+        annotated: &annotated_call_roles,
+        realms: std::cell::OnceCell::new(),
+    };
     for call_expr in root.descendants::<LuaCallExpr>() {
         if scan_class_calls {
             collect_annotated_scripted_class_call_metadata(
@@ -325,16 +352,23 @@ fn file_annotated_call_sites(
                 file_id,
                 &annotated_call_roles,
                 call_expr.clone(),
-                &mut pending,
+                &mut pending.sites,
             );
         }
-        if scan_load {
+        if let Some(classes) = pending.loader_classes.as_mut().filter(|_| scan_load) {
             collect_annotated_load_dependency_site(
                 db,
                 file_id,
                 &annotated_call_roles,
                 call_expr,
-                &mut pending,
+                &mut pending.sites,
+                |call, path, load, target| {
+                    if let Some(contribution) =
+                        class_load_source.contribution(call, path, load, target)
+                    {
+                        classes.push(contribution);
+                    }
+                },
             );
         }
     }
@@ -344,9 +378,19 @@ fn file_annotated_call_sites(
 pub(crate) fn apply_annotated_call_sites(
     db: &mut DbIndex,
     file_id: FileId,
-    pending: Vec<PendingCallSite>,
+    pending: PendingAnnotatedCallSites,
 ) {
-    for write in pending {
+    let PendingAnnotatedCallSites {
+        sites,
+        loader_classes,
+    } = pending;
+    if let Some(classes) = loader_classes
+        && (!classes.is_empty() || db.get_gmod_infer_index().has_loader_class_source(file_id))
+    {
+        db.get_gmod_infer_index_mut()
+            .publish_loader_class_plans(file_id, classes);
+    }
+    for write in sites {
         match write {
             PendingCallSite::VguiParent(call) => db
                 .get_gmod_class_metadata_index_mut()
@@ -369,32 +413,280 @@ fn collect_annotated_load_dependency_site(
     annotated_roles: &AnnotatedGmodCallRoleMap,
     call_expr: LuaCallExpr,
     pending: &mut Vec<PendingCallSite>,
+    mut record_load: impl FnMut(&LuaCallExpr, &str, LoadCall, FileId),
 ) -> Option<()> {
     let call_path = call_expr.get_access_path()?;
-    let (kind, path_arg_idx) = annotated_roles.load_call(db, file_id, &call_expr, &call_path)?;
-    let arg_expr = call_expr
-        .get_args_list()
-        .and_then(|args| args.get_args().nth(path_arg_idx))?;
-    let path = static_literal_string(&arg_expr);
-    let target_file_id = path
-        .as_deref()
-        .and_then(|path| resolve_load_dependency_target(db, file_id, kind, path));
-    let path_keys = path
-        .as_deref()
-        .map(|path| crate::dependency_site_path_keys(db, file_id, path))
-        .unwrap_or_default();
+    let loads = annotated_roles.load_calls(db, file_id, &call_expr, &call_path);
+    if loads.is_empty() {
+        return None;
+    }
+    let mut emitted = false;
+    for load in loads {
+        let Some(arg_expr) = call_expr
+            .get_args_list()
+            .and_then(|args| args.get_args().nth(load.path_arg_idx))
+        else {
+            continue;
+        };
+        let path = static_literal_string(&arg_expr);
+        let relative_to = load.path_origin.unwrap_or(file_id);
+        let target_file_id = path.as_deref().and_then(|path| {
+            resolve_load_dependency_target_from(db, file_id, relative_to, load.kind, path)
+        });
+        let path_keys = path
+            .as_deref()
+            .map(|path| crate::dependency_site_path_keys(db, relative_to, path))
+            .unwrap_or_default();
 
-    pending.push(PendingCallSite::Dependency(LuaDependencySite {
-        source_file_id: file_id,
-        target_file_id,
-        kind,
-        path,
-        path_keys,
-        original_expr: call_expr.syntax().text().to_string(),
-        call_range: call_expr.get_range(),
-        range: arg_expr.get_range(),
-    }));
-    Some(())
+        if let Some(target) = target_file_id {
+            record_load(&call_expr, &call_path, load, target);
+        }
+
+        pending.push(PendingCallSite::Dependency(LuaDependencySite {
+            source_file_id: file_id,
+            target_file_id,
+            path_origin: load.path_origin,
+            kind: load.kind,
+            realms: load.realms,
+            returns_result: load.returns_result,
+            path,
+            path_keys,
+            original_expr: call_expr.syntax().text().to_string(),
+            call_range: call_expr.get_range(),
+            range: arg_expr.get_range(),
+        }));
+        emitted = true;
+    }
+    emitted.then_some(())
+}
+
+struct ClassLoadSourceRealm {
+    states: GmodStateMask,
+    branches: Vec<GmodRealmRange>,
+    // Proven syntactic entry sites of named functions in this source, before
+    // a load graph (which has its own, different use of GmodPre) is available.
+    entries: HashMap<String, GmodStateMask>,
+}
+
+impl ClassLoadSourceRealm {
+    fn file_states(db: &DbIndex, file_id: FileId, root: &LuaChunk) -> GmodStateMask {
+        let config = &db.get_file_emmyrc(file_id).gmod;
+        let realm = collect_realm_annotation(root)
+            .or_else(|| {
+                config
+                    .detect_realm_from_filename
+                    .unwrap_or(true)
+                    .then(|| infer_realm_from_filename(db, file_id))
+                    .flatten()
+            })
+            .unwrap_or_else(|| gmod_config_default_realm(&config.default_realm));
+        realm.state_mask()
+    }
+
+    fn read(source: &ClassLoadSource<'_>) -> Self {
+        let ClassLoadSource {
+            db,
+            file: file_id,
+            root,
+            annotated,
+            ..
+        } = *source;
+        let states = Self::file_states(db, file_id, root);
+        // Read only source text/path/config. The folded load graph reads
+        // metadata written by target GmodPre and cannot be a dependency here.
+        let mut branches = Vec::new();
+        for statement in root.descendants::<LuaIfStat>() {
+            collect_unshadowed_if_realm_ranges(db, file_id, &statement, &mut branches);
+        }
+        let mut result = Self {
+            states,
+            branches,
+            entries: HashMap::default(),
+        };
+        for call in root.descendants::<LuaCallExpr>() {
+            if call.ancestors::<LuaClosureExpr>().next().is_some()
+                || call_expr_local_root_decl_id(db, file_id, &call).is_some()
+            {
+                continue;
+            }
+            let Some(path) = call.get_access_path() else {
+                continue;
+            };
+            let normalized = path.strip_prefix("_G.").unwrap_or(&path);
+            let states = result.at(call.get_position());
+            if states.is_empty() {
+                continue;
+            }
+            result
+                .entries
+                .entry(normalized.to_owned())
+                .or_default()
+                .insert(states);
+            // A recognized GMod hook registers a named callback in the
+            // state's actual branch; calling the callback itself is not
+            // required in the top-level source. A local hook isn't evidence.
+            if normalized == "hook.Add"
+                && let Some((GmodHookKind::Add, _, Some(i))) =
+                    annotated.hook_call(db, file_id, &call, &path)
+                && let Some(LuaExpr::NameExpr(callback)) =
+                    call.get_args_list().and_then(|args| args.get_args().nth(i))
+                && !name_expr_resolves_to_local(db, file_id, &callback)
+                && let Some(name) = callback.get_name_text()
+            {
+                result
+                    .entries
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(states);
+            }
+        }
+        result
+    }
+
+    fn at(&self, pos: TextSize) -> GmodStateMask {
+        self.branches
+            .iter()
+            .filter(|branch| branch.range.contains(pos))
+            .fold(self.states, |states, branch| {
+                states.intersection(branch.realm.state_mask())
+            })
+    }
+
+    fn call_states(&self, source: &ClassLoadSource<'_>, call: &LuaCallExpr) -> GmodStateMask {
+        let direct_states = self.at(call.get_position());
+        let Some(closure) = call.ancestors::<LuaClosureExpr>().next() else {
+            return direct_states;
+        };
+        // Do not promote a never-run declaration or treat a server-only
+        // invocation as a shared loader just because the file is shared.
+        if closure
+            .ancestors::<LuaClosureExpr>()
+            .any(|ancestor| ancestor != closure)
+        {
+            return GmodStateMask::EMPTY;
+        }
+        let signature = LuaSignatureId::from_closure(source.file, &closure);
+        let Some(path) = global_call_path_for_signature_closure(source.db, signature, &closure)
+        else {
+            return GmodStateMask::EMPTY;
+        };
+        let normalized = path.strip_prefix("_G.").unwrap_or(&path);
+        let Some(block) = closure.get_block() else {
+            return GmodStateMask::EMPTY;
+        };
+        let exact = (source.file, LuaSyntaxId::from_node(block.syntax()));
+        if source
+            .roles
+            .registry
+            .global(&GlobalId::new(normalized))
+            .copied()
+            != Some(exact)
+        {
+            return GmodStateMask::EMPTY;
+        }
+        self.entries
+            .get(normalized)
+            .copied()
+            .unwrap_or_default()
+            .intersection(direct_states)
+    }
+}
+
+fn collect_unshadowed_if_realm_ranges(
+    db: &DbIndex,
+    file_id: FileId,
+    statement: &LuaIfStat,
+    ranges: &mut Vec<GmodRealmRange>,
+) {
+    if statement
+        .get_condition_expr()
+        .as_ref()
+        .is_some_and(|expr| unshadowed_realm_condition(db, file_id, expr))
+        && statement.get_all_clause().all(|clause| match clause {
+            glua_parser::LuaIfClauseStat::ElseIf(clause) => {
+                clause.get_condition_expr().as_ref().is_none_or(|expr| {
+                    realm_from_condition(expr).is_none()
+                        || unshadowed_realm_condition(db, file_id, expr)
+                })
+            }
+            glua_parser::LuaIfClauseStat::Else(_) => true,
+        })
+    {
+        collect_if_realm_ranges(statement, ranges);
+    }
+}
+
+fn unshadowed_realm_condition(db: &DbIndex, file_id: FileId, expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::NameExpr(name) => {
+            realm_from_condition(expr).is_some() && !name_expr_resolves_to_local(db, file_id, name)
+        }
+        LuaExpr::ParenExpr(paren) => paren
+            .get_expr()
+            .as_ref()
+            .is_some_and(|inner| unshadowed_realm_condition(db, file_id, inner)),
+        LuaExpr::UnaryExpr(unary) if realm_from_condition(expr).is_some() => unary
+            .get_expr()
+            .as_ref()
+            .is_some_and(|inner| unshadowed_realm_condition(db, file_id, inner)),
+        _ => false,
+    }
+}
+
+struct ClassLoadSource<'a> {
+    db: &'a DbIndex,
+    file: FileId,
+    root: &'a LuaChunk,
+    roles: &'a GmodCallRoles,
+    annotated: &'a AnnotatedGmodCallRoleMap<'a>,
+    realms: std::cell::OnceCell<ClassLoadSourceRealm>,
+}
+
+impl ClassLoadSource<'_> {
+    fn contribution(
+        &self,
+        call: &LuaCallExpr,
+        path: &str,
+        load: LoadCall,
+        target: FileId,
+    ) -> Option<LoaderClassContribution> {
+        if load.kind != LuaDependencyKind::Include
+            || call.is_colon_call()
+            || call_expr_local_root_decl_id(self.db, self.file, call).is_some()
+        {
+            return None;
+        }
+        let path = path.strip_prefix("_G.").unwrap_or(path);
+        // This primitive itself does not provide a class slot; only a wrapper
+        // around it can have a plan. The common raw include avoids a role read.
+        if path == "include" {
+            return None;
+        }
+        let (spec, getters) = self.roles.class_loader(path)?;
+        if !spec.matches_class_load_site(call, load.path_arg_idx) {
+            return None;
+        }
+        let source_states = self
+            .realms
+            .get_or_init(|| ClassLoadSourceRealm::read(self))
+            .call_states(self, call);
+        let states = load.realms.map_or(source_states, |forwarded| {
+            source_states.intersection(forwarded)
+        });
+        if states.is_empty() {
+            return None;
+        }
+        Some(LoaderClassContribution {
+            target,
+            shape: LoaderClassShape {
+                slot: spec.slot_name.to_string(),
+                name: spec.name_var.to_string(),
+                base: spec.base_var.as_ref().map(ToString::to_string),
+                getters: getters.iter().cloned().collect(),
+            },
+            realm_bits: states.bits(),
+        })
+    }
 }
 
 /// Workspace-global registry of helper function definitions, stored as
@@ -457,11 +749,45 @@ type IndexedHelperDefinition = (
     Option<SmolStr>,
 );
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FileScopedClassLoaderSpec {
+    pub(super) wrapper_path: String,
+    pub(super) slot_name: SmolStr,
+    pub(super) name_var: SmolStr,
+    pub(super) base_var: Option<SmolStr>,
+    path_param_idx: usize,
+    slot_param_idx: Option<usize>,
+}
+
+impl FileScopedClassLoaderSpec {
+    fn matches_class_load_site(&self, call: &LuaCallExpr, path_arg_idx: usize) -> bool {
+        if path_arg_idx != self.path_param_idx {
+            return false;
+        }
+        let Some(slot_arg) = self
+            .slot_param_idx
+            .and_then(|idx| call.get_args_list()?.get_args().nth(idx))
+        else {
+            return true;
+        };
+        match slot_arg {
+            LuaExpr::LiteralExpr(literal)
+                if matches!(literal.get_literal(), Some(LuaLiteralToken::Nil(_))) =>
+            {
+                true
+            }
+            expr => static_literal_string(&expr).as_deref() == Some(self.slot_name.as_str()),
+        }
+    }
+}
+
 /// One file's contribution to the gmod call roles and net-helper registry.
 pub(crate) struct FileHelperScan {
     role_map: AnnotatedGmodGlobalCallRoleMap,
     definitions: Vec<IndexedHelperDefinition>,
     forwarded_calls: Vec<ForwardedCall>,
+    class_loader_specs: Vec<FileScopedClassLoaderSpec>,
+    slot_getters: Vec<(String, SmolStr)>,
 }
 
 impl crate::db_index::derivation::DerivedFact for FileHelperScan {
@@ -482,6 +808,8 @@ impl crate::db_index::derivation::DerivedFact for FileHelperScan {
             self.role_map.fingerprint(),
             definitions,
             &self.forwarded_calls,
+            &self.class_loader_specs,
+            &self.slot_getters,
         ))
     }
 }
@@ -615,6 +943,8 @@ fn call_role_mentions(db: &DbIndex, file_id: FileId, root: &LuaChunk) -> Arc<[Sm
 struct HelperRegistryBuilder {
     definitions: Vec<IndexedHelperDefinition>,
     forwarded_calls: Vec<ForwardedCall>,
+    class_loader_specs: Vec<FileScopedClassLoaderSpec>,
+    slot_getters: Vec<(String, SmolStr)>,
     /// Whether the scanned file contains any call expression at all. Computed
     /// once per file so annotation libraries full of empty stubs are rejected
     /// before resolving every signature back to a red-tree closure.
@@ -623,9 +953,6 @@ struct HelperRegistryBuilder {
 
 impl HelperRegistryBuilder {
     fn add_signature(&mut self, db: &DbIndex, signature_id: LuaSignatureId) {
-        if !self.file_has_calls {
-            return;
-        }
         let file_id = signature_id.get_file_id();
 
         let Some(closure) = closure_from_signature_id(db, signature_id) else {
@@ -634,18 +961,26 @@ impl HelperRegistryBuilder {
         let Some(block) = closure.get_block() else {
             return;
         };
-        // Annotation libraries contain thousands of empty function stubs, and
-        // pure getters/constructors contain no calls at all. Neither can be a
-        // wrapper body or net helper.
-        if block.get_stats().next().is_none() || block.descendants::<LuaCallExpr>().next().is_none()
-        {
+        // Annotation libraries contain thousands of empty function stubs.
+        if block.get_stats().next().is_none() {
             return;
         }
         let global_path = global_call_path_for_signature_closure(db, signature_id, &closure)
             .map(|path| path.strip_prefix("_G.").unwrap_or(&path).to_string());
+        if let Some(path) = &global_path
+            && let Some(slot_name) = detect_zero_arg_slot_getter(db, file_id, &closure, &block)
+        {
+            self.slot_getters.push((path.clone(), slot_name));
+        }
+        if !self.file_has_calls || block.descendants::<LuaCallExpr>().next().is_none() {
+            return;
+        }
         if let Some(path) = &global_path {
             self.forwarded_calls
                 .extend(collect_forwarded_calls(db, signature_id, &block, path));
+            if let Some(spec) = detect_file_scoped_class_loader(db, signature_id, &block, path) {
+                self.class_loader_specs.push(spec);
+            }
         }
         let global_id = global_path.as_deref().map(GlobalId::new);
         let local_member = global_id
@@ -662,14 +997,60 @@ impl HelperRegistryBuilder {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LoadRole {
+    kind: LuaDependencyKind,
+    arg: AnnotatedGmodCallArgRole,
+    // File containing the primitive load, not the caller of its wrapper.
+    path_origin: Option<FileId>,
+    realms: Option<GmodStateMask>,
+    returns_result: bool,
+}
+
+impl LoadRole {
+    fn new(kind: LuaDependencyKind, arg: AnnotatedGmodCallArgRole) -> Self {
+        Self {
+            kind,
+            arg,
+            path_origin: None,
+            realms: None,
+            returns_result: matches!(
+                kind,
+                LuaDependencyKind::Include
+                    | LuaDependencyKind::CompileFile
+                    | LuaDependencyKind::Require
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoadCall {
+    kind: LuaDependencyKind,
+    path_arg_idx: usize,
+    path_origin: Option<FileId>,
+    realms: Option<GmodStateMask>,
+    returns_result: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ForwardedReach {
+    Always(Option<GmodStateMask>),
+    Sometimes,
+}
+
 /// A call inside a global function that passes the function's parameters on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ForwardedCall {
     /// The path the function is called by.
     wrapper_path: String,
     callee_path: String,
+    body_file: FileId,
     callee_is_colon: bool,
     args: Vec<ForwardedArg>,
+    /// Whether the wrapper's body returns the call's result.
+    returned: bool,
+    reach: ForwardedReach,
 }
 
 /// An argument of a [`ForwardedCall`], written in terms of the function's
@@ -705,6 +1086,27 @@ fn collect_forwarded_calls(
     let Some(closure) = block.get_parent::<LuaClosureExpr>() else {
         return Vec::new();
     };
+    let Some(params) = closure.get_params_list() else {
+        return Vec::new();
+    };
+    // A same-spelled local or a rebound parameter may name a different
+    // file/table at runtime. Neither proves an identity forwarding role.
+    let param_ids: Vec<_> = params
+        .get_params()
+        .map(|param| LuaDeclId::new(file_id, param.get_position()))
+        .collect();
+    let param_index = |name: &LuaNameExpr| {
+        let decl = name_expr_local_decl_id(db, file_id, name)?;
+        let index = param_ids.iter().position(|param| *param == decl)?;
+        if db
+            .get_reference_index()
+            .decl_references(&decl)
+            .is_some_and(|refs| refs.mutable && refs.is_written_after_declaration(decl.position))
+        {
+            return None;
+        }
+        Some(index)
+    };
 
     let mut forwarded_calls = Vec::new();
     for call_expr in block.descendants::<LuaCallExpr>() {
@@ -722,7 +1124,7 @@ fn collect_forwarded_calls(
         };
         let args = args_list
             .get_args()
-            .map(|arg| forwarded_arg(&arg, &signature.params))
+            .map(|arg| forwarded_arg(&arg, &param_index))
             .collect::<Vec<_>>();
         if args.iter().all(|arg| matches!(arg, ForwardedArg::Other)) {
             continue;
@@ -730,28 +1132,749 @@ fn collect_forwarded_calls(
         forwarded_calls.push(ForwardedCall {
             wrapper_path: wrapper_path.to_string(),
             callee_path: callee_path.to_string(),
+            body_file: file_id,
             callee_is_colon: call_expr.is_colon_call(),
             args,
+            returned: wrapper_call_is_returned(&call_expr, &closure),
+            reach: forwarded_reach(db, file_id, &call_expr, &closure),
         });
     }
     forwarded_calls
 }
 
-fn forwarded_arg(expr: &LuaExpr, params: &[SmolStr]) -> ForwardedArg {
+fn wrapper_call_is_returned(call_expr: &LuaCallExpr, closure: &LuaClosureExpr) -> bool {
+    let mut node = call_expr.syntax().clone();
+    while let Some(parent) = node.parent() {
+        if &parent == closure.syntax() {
+            return false;
+        }
+        if let Some(return_stat) = glua_parser::LuaReturnStat::cast(parent.clone()) {
+            return return_stat.get_expr_list().next().is_some_and(|first| {
+                first
+                    .syntax()
+                    .text_range()
+                    .contains_range(call_expr.get_range())
+            });
+        }
+        if glua_parser::LuaParenExpr::can_cast(parent.kind().into()) {
+            node = parent;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn forwarded_reach(
+    db: &DbIndex,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    closure: &LuaClosureExpr,
+) -> ForwardedReach {
+    let position = call_expr.get_position();
+    let mut realms: Option<GmodStateMask> = None;
+
+    for node in call_expr
+        .syntax()
+        .ancestors()
+        .take_while(|node| node != closure.syntax())
+    {
+        if let Some(if_stat) = LuaIfStat::cast(node.clone()) {
+            let mut ranges = Vec::new();
+            collect_unshadowed_if_realm_ranges(db, file_id, &if_stat, &mut ranges);
+            let mut matched_realm: Option<GmodStateMask> = None;
+            for r in ranges {
+                if r.range.contains(position) {
+                    let mask = GmodStateMask::from_realm(r.realm);
+                    matched_realm = Some(match matched_realm {
+                        Some(existing) => existing.intersection(mask),
+                        None => mask,
+                    });
+                }
+            }
+            let Some(branch_mask) = matched_realm else {
+                return ForwardedReach::Sometimes;
+            };
+            let has_non_realm_earlier_clause = if_stat
+                .get_all_clause()
+                .take_while(|clause| clause.get_range().end() <= position)
+                .any(|clause| {
+                    clause
+                        .get_condition_expr()
+                        .as_ref()
+                        .is_none_or(|expr| !unshadowed_realm_condition(db, file_id, expr))
+                });
+            if has_non_realm_earlier_clause {
+                return ForwardedReach::Sometimes;
+            }
+            realms = Some(match realms {
+                Some(existing) => existing.intersection(branch_mask),
+                None => branch_mask,
+            });
+        } else if matches!(
+            node.kind().into(),
+            glua_parser::LuaSyntaxKind::WhileStat
+                | glua_parser::LuaSyntaxKind::RepeatStat
+                | glua_parser::LuaSyntaxKind::ForStat
+                | glua_parser::LuaSyntaxKind::ForRangeStat
+        ) || LuaBinaryExpr::cast(node.clone()).is_some_and(|binary| {
+            binary.get_op_token().is_some_and(|op| {
+                matches!(op.get_op(), BinaryOperator::OpAnd | BinaryOperator::OpOr)
+            })
+        }) {
+            return ForwardedReach::Sometimes;
+        }
+
+        if node.parent().and_then(LuaBlock::cast).is_some() {
+            for earlier in node.siblings(rowan::Direction::Prev).skip(1) {
+                if matches!(
+                    earlier.kind().into(),
+                    glua_parser::LuaSyntaxKind::ReturnStat | glua_parser::LuaSyntaxKind::GotoStat
+                ) {
+                    return ForwardedReach::Sometimes;
+                }
+                if let Some(earlier_if) = LuaIfStat::cast(earlier)
+                    && earlier_if
+                        .descendants::<glua_parser::LuaReturnStat>()
+                        .next()
+                        .is_some()
+                {
+                    let mut ranges = Vec::new();
+                    collect_unshadowed_if_realm_ranges(db, file_id, &earlier_if, &mut ranges);
+                    let mut matched_guard = false;
+                    for r in ranges {
+                        if r.range.contains(position) {
+                            let mask = GmodStateMask::from_realm(r.realm);
+                            realms = Some(match realms {
+                                Some(existing) => existing.intersection(mask),
+                                None => mask,
+                            });
+                            matched_guard = true;
+                        }
+                    }
+                    if !matched_guard {
+                        return ForwardedReach::Sometimes;
+                    }
+                }
+            }
+        }
+    }
+
+    ForwardedReach::Always(realms)
+}
+
+/// Detects a 0-param global function whose sole statement returns `_G["SLOT"]`,
+/// `_G.SLOT`, or a global `SLOT` (e.g. `function exmeta.New() return _G["META"] end`).
+fn detect_zero_arg_slot_getter(
+    db: &DbIndex,
+    file_id: FileId,
+    closure: &LuaClosureExpr,
+    block: &LuaBlock,
+) -> Option<SmolStr> {
+    if closure
+        .get_params_list()
+        .is_some_and(|params| params.get_params().next().is_some())
+    {
+        return None;
+    }
+    let mut stats = block.get_stats();
+    let (Some(LuaStat::ReturnStat(ret)), None) = (stats.next(), stats.next()) else {
+        return None;
+    };
+    let mut exprs = ret.get_expr_list();
+    let (Some(expr), None) = (exprs.next(), exprs.next()) else {
+        return None;
+    };
+    match expr {
+        LuaExpr::IndexExpr(idx) => {
+            let LuaExpr::NameExpr(prefix) = idx.get_prefix_expr()? else {
+                return None;
+            };
+            if !matches!(prefix.get_name_text().as_deref(), Some("_G" | "_ENV"))
+                || name_expr_resolves_to_local(db, file_id, &prefix)
+            {
+                return None;
+            }
+            match idx.get_index_key()? {
+                LuaIndexKey::Name(n) => Some(SmolStr::new(n.get_name_text())),
+                LuaIndexKey::String(s) => Some(SmolStr::new(s.get_value())),
+                _ => None,
+            }
+        }
+        LuaExpr::NameExpr(name) if !name_expr_resolves_to_local(db, file_id, &name) => {
+            Some(SmolStr::new(name.get_name_text()?))
+        }
+        _ => None,
+    }
+}
+
+/// Detects a global file-scoped class loader (generalizing `vgui.RegisterFile`):
+/// a function that resets a global table slot (`SLOT = {}` or `_G[tableParam] = {}`)
+/// and a global name variable (`NAME = nil`, optional `BASE = nil`), then calls
+/// `include(filename)`.
+fn detect_file_scoped_class_loader(
+    db: &DbIndex,
+    signature_id: LuaSignatureId,
+    block: &LuaBlock,
+    wrapper_path: &str,
+) -> Option<FileScopedClassLoaderSpec> {
+    let signature = db.get_signature_index().get_declared(&signature_id)?;
+    if signature.is_colon_define || signature.params.is_empty() {
+        return None;
+    }
+    let closure = block.get_parent::<LuaClosureExpr>()?;
+
+    let file_id = signature_id.get_file_id();
+    let parameters = closure.get_params_list()?;
+    let mut includes = block.descendants::<LuaCallExpr>().filter_map(|call| {
+        if call.ancestors::<LuaClosureExpr>().next().as_ref() != Some(&closure) {
+            return None;
+        }
+        let path = call.get_access_path()?;
+        let callee = path.strip_prefix("_G.").unwrap_or(&path);
+        if callee != "include" || call_expr_local_root_decl_id(db, file_id, &call).is_some() {
+            return None;
+        }
+        let arg = call.get_args_list()?.get_args().next()?;
+        let LuaExpr::NameExpr(arg_name) = arg else {
+            return None;
+        };
+        let declaration = name_expr_local_decl_id(db, file_id, &arg_name)?;
+        let index = parameters
+            .get_params()
+            .position(|param| LuaDeclId::new(file_id, param.get_position()) == declaration)?;
+        Some((call.get_position(), index))
+    });
+    let (include_pos, path_param_idx) = includes.next()?;
+    if includes.next().is_some() {
+        return None;
+    }
+
+    let mut slot_param_idx = None;
+    let mut param_defaults: HashMap<SmolStr, SmolStr> = HashMap::default();
+    let mut slot_name: Option<SmolStr> = None;
+    let mut nil_reset_vars: Vec<(SmolStr, bool)> = Vec::new();
+
+    for stat in block.get_stats() {
+        if stat.get_position() >= include_pos {
+            break;
+        }
+        let LuaStat::AssignStat(assign) = stat else {
+            continue;
+        };
+        let (vars, exprs) = assign.get_var_and_expr_list();
+        for (idx, var) in vars.iter().enumerate() {
+            let Some(rhs) = exprs.get(idx) else {
+                continue;
+            };
+            // `tableName = tableName or "META"`
+            if let LuaVarExpr::NameExpr(lhs) = var
+                && let Some(lhs_name) = lhs.get_name_text()
+                && signature.params.iter().any(|p| p.as_str() == lhs_name)
+                && let LuaExpr::BinaryExpr(bin) = rhs
+                && bin
+                    .get_op_token()
+                    .is_some_and(|op| op.get_op() == BinaryOperator::OpOr)
+                && let Some((_, right)) = bin.get_exprs()
+                && let Some(default_str) = static_literal_string(&right)
+            {
+                param_defaults.insert(lhs_name, SmolStr::new(default_str));
+                continue;
+            }
+
+            // Table slot reset: `SLOT = {}` or `_G["SLOT"] = {}` or `_G[tableName] = {}`
+            if let LuaExpr::TableExpr(tbl) = rhs
+                && tbl.is_empty()
+                && var_expr_has_global_root(db, file_id, var)
+            {
+                match var {
+                    LuaVarExpr::NameExpr(lhs) => {
+                        if let Some(name) = lhs.get_name_text()
+                            && !signature.params.iter().any(|p| p.as_str() == name)
+                        {
+                            slot_name = Some(SmolStr::new(name));
+                            slot_param_idx = None;
+                        }
+                    }
+                    LuaVarExpr::IndexExpr(idx_expr) => {
+                        if let Some(LuaExpr::NameExpr(prefix)) = idx_expr.get_prefix_expr()
+                            && let Some(prefix_name) = prefix.get_name_text()
+                            && matches!(prefix_name.as_str(), "_G" | "_ENV")
+                            // A global-table write can index its field's global
+                            // declaration at the prefix position. Resolve the
+                            // prefix itself through lexical declarations.
+                            && !db
+                                .get_decl_index()
+                                .get_decl_tree(&file_id)
+                                .and_then(|tree| {
+                                    tree.find_local_decl(&prefix_name, prefix.get_position())
+                                })
+                                .is_some_and(LuaDecl::is_local)
+                        {
+                            match idx_expr.get_index_key() {
+                                Some(LuaIndexKey::Name(n)) => {
+                                    slot_name = Some(SmolStr::new(n.get_name_text()));
+                                    slot_param_idx = None;
+                                }
+                                Some(LuaIndexKey::String(s)) => {
+                                    slot_name = Some(SmolStr::new(s.get_value()));
+                                    slot_param_idx = None;
+                                }
+                                Some(LuaIndexKey::Expr(LuaExpr::NameExpr(param_ref))) => {
+                                    if let Some(param_name) = param_ref.get_name_text()
+                                        && let Some(default_slot) = param_defaults.get(&param_name)
+                                        && let Some(declaration) =
+                                            name_expr_local_decl_id(db, file_id, &param_ref)
+                                        && let Some(index) =
+                                            parameters.get_params().position(|param| {
+                                                LuaDeclId::new(file_id, param.get_position())
+                                                    == declaration
+                                            })
+                                    {
+                                        slot_name = Some(default_slot.clone());
+                                        slot_param_idx = Some(index);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Global name/base reset: `NAME = nil` or `NAME, BASE = nil, nil`
+            if let LuaExpr::LiteralExpr(lit) = rhs
+                && matches!(lit.get_literal(), Some(LuaLiteralToken::Nil(_)))
+                && let LuaVarExpr::NameExpr(lhs) = var
+                && let Some(name) = lhs.get_name_text()
+                && !name.starts_with('_')
+                && !signature.params.iter().any(|p| p.as_str() == name)
+            {
+                let name = SmolStr::new(name);
+                if !nil_reset_vars.iter().any(|(previous, _)| *previous == name) {
+                    nil_reset_vars.push((name, !name_expr_resolves_to_local(db, file_id, lhs)));
+                }
+            }
+        }
+    }
+
+    let slot_name = slot_name?;
+    // Don't promote a later base reset to the name role if the first reset
+    // wrote private state that the included chunk cannot see.
+    let (name_var, true) = nil_reset_vars.first()? else {
+        return None;
+    };
+    let base_var = nil_reset_vars
+        .get(1)
+        .filter(|(_, global)| *global)
+        .map(|(name, _)| name.clone());
+    Some(FileScopedClassLoaderSpec {
+        wrapper_path: wrapper_path.to_string(),
+        slot_name,
+        name_var: name_var.clone(),
+        base_var,
+        path_param_idx,
+        slot_param_idx,
+    })
+}
+
+/// Materialize *only this file's* loaded class. The caller's load recipe
+/// publishes a semantic role but cannot write this file's types or members.
+pub(super) fn apply_file_scoped_loader_class(db: &mut DbIndex, file_id: FileId) {
+    let binding = file_scoped_loader_class(db, file_id);
+    if binding.is_some() || db.get_gmod_infer_index().has_loader_class_binding(file_id) {
+        db.get_gmod_infer_index_mut()
+            .publish_loader_class_binding(file_id, binding);
+    }
+}
+
+fn file_scoped_loader_class(
+    db: &mut DbIndex,
+    target_file_id: FileId,
+) -> Option<LoaderClassBinding> {
+    let infer = db.get_gmod_infer_index();
+    infer.observe_loader_class_plan(target_file_id);
+    if !infer.has_loader_class_target(target_file_id) {
+        return None;
+    }
+    let tree = db.get_vfs().get_syntax_tree(&target_file_id)?;
+    let chunk = tree.get_chunk_node();
+    let realm = ClassLoadSourceRealm::file_states(db, target_file_id, &chunk);
+    let selection = db
+        .get_gmod_infer_index()
+        .loader_class_plan(target_file_id, realm);
+    let spec = selection.definite_in(realm.bits())?;
+    let block = chunk.get_block()?;
+
+    let mut class_name: Option<(String, TextRange, TextRange)> = None;
+    let mut base_name: Option<(String, TextRange)> = None;
+
+    for stat in block.get_stats() {
+        let LuaStat::AssignStat(assign) = stat else {
+            continue;
+        };
+        let (vars, exprs) = assign.get_var_and_expr_list();
+        for (idx, var) in vars.iter().enumerate() {
+            let LuaVarExpr::NameExpr(lhs) = var else {
+                continue;
+            };
+            let Some(lhs_name) = lhs.get_name_text() else {
+                continue;
+            };
+            if name_expr_resolves_to_local(db, target_file_id, lhs) {
+                continue;
+            }
+            let value = exprs
+                .get(idx)
+                .and_then(|rhs| Some((static_literal_string(rhs)?, rhs.get_range())));
+            if lhs_name == spec.name {
+                class_name = value.map(|(val, range)| (val, assign.get_range(), range));
+            } else if spec.base.as_deref() == Some(lhs_name.as_str()) {
+                base_name = value.map(|(val, _)| (val, assign.get_range()));
+            }
+        }
+    }
+
+    let (class_name, name_range, literal_range) = class_name?;
+    let runtime_class = LuaTypeDeclId::global(&class_name);
+    let (getter_calls, immutable_getters) =
+        collect_file_scoped_getters(db, target_file_id, &chunk, spec);
+    let class_decl_id = if base_name.is_none() {
+        authored_loader_class_alias(db, target_file_id, &runtime_class, &immutable_getters)
+            .filter(|_| {
+                loader_base_has_no_observed_value(db, target_file_id, &block, spec.base.as_deref())
+            })
+            .unwrap_or(runtime_class)
+    } else {
+        runtime_class
+    };
+    let class_type = LuaType::Def(class_decl_id.clone());
+
+    if db
+        .get_type_index()
+        .get_source_type_decl(&class_decl_id)
+        .is_none()
+    {
+        db.get_type_index_mut().add_type_decl(
+            target_file_id,
+            LuaTypeDecl::new(
+                target_file_id,
+                name_range,
+                class_name.clone(),
+                LuaDeclTypeKind::Class,
+                LuaTypeFlag::AutoGenerated.into(),
+                class_decl_id.clone(),
+            )
+            .with_loader_name_assignment(),
+        );
+    }
+
+    if let Some((base, base_range)) = base_name {
+        let super_type = LuaType::Ref(LuaTypeDeclId::global(&base));
+        db.get_type_index_mut().add_super_type(
+            class_decl_id.clone(),
+            target_file_id,
+            base_range,
+            super_type,
+        );
+    }
+
+    // Publish `_G[class_name]` so other files can reference the class globally.
+    let has_global_in_file = db
+        .get_global_index()
+        .get_global_decl_ids(&class_name)
+        .is_some_and(|ids| ids.iter().any(|id| id.file_id == target_file_id));
+    if !has_global_in_file {
+        // Publish at the string literal, whose start cannot be a declaration's
+        // id: the `NAME = "..."` statement's own start is the `NAME` global
+        // declaration's id, and publishing there re-types that global
+        // workspace-wide.
+        let class_decl = LuaDecl::new(
+            &class_name,
+            target_file_id,
+            TextRange::empty(literal_range.start()),
+            LuaDeclExtra::Global {
+                kind: glua_parser::LuaSyntaxKind::NameExpr.into(),
+            },
+            None,
+        );
+        let decl_id = class_decl.get_id();
+        db.get_decl_index_mut().add_derived_decl(class_decl);
+        let file_order_key = db.get_vfs().file_order_key(&decl_id.file_id);
+        db.get_global_index_mut()
+            .add_global_decl(&class_name, decl_id, file_order_key);
+        bind_panel_table_decl(db, decl_id, &class_type);
+    }
+
+    let getter_locals = immutable_getters
+        .into_iter()
+        .filter_map(|(decl, syntax)| {
+            constructor_binding_agrees(db, target_file_id, decl, syntax, &class_decl_id)
+                .then_some(decl)
+        })
+        .collect::<HashSet<_>>();
+
+    // Actual member-producing statements now see a scoped type from the
+    // loader binding below and choose their own structural member owner.
+    // Reading or re-homing every global slot member here would reconnect all
+    // sibling targets through the shared temporary name.
+    install_file_scoped_class_call_operator(
+        db,
+        target_file_id,
+        &class_decl_id,
+        &block,
+        spec.slot.as_str(),
+        &getter_locals,
+    );
+
+    let mut prototype_locals: Vec<_> = getter_locals.into_iter().collect();
+    prototype_locals.sort_unstable_by_key(|decl| decl.position);
+    Some(LoaderClassBinding {
+        class: class_decl_id,
+        slot: spec.slot.clone(),
+        getter_calls,
+        prototype_locals,
+    })
+}
+
+fn collect_file_scoped_getters(
+    db: &DbIndex,
+    file: FileId,
+    chunk: &LuaChunk,
+    spec: &LoaderClassShape,
+) -> (Vec<LuaSyntaxId>, Vec<(LuaDeclId, LuaSyntaxId)>) {
+    let mut calls = Vec::new();
+    let mut immutable = Vec::new();
+    if spec.getters.is_empty() {
+        return (calls, immutable);
+    }
+
+    for call in chunk.descendants::<LuaCallExpr>() {
+        // A deferred function can run after the loader's temporary slot
+        // changed. A same-spelled lexical local also isn't the proven getter.
+        if call.is_colon_call()
+            || !call
+                .get_args_list()
+                .is_some_and(|args| args.get_args().next().is_none())
+            || call_expr_local_root_decl_id(db, file, &call).is_some()
+            || call.ancestors::<LuaClosureExpr>().next().is_some()
+        {
+            continue;
+        }
+        let Some(path) = call.get_access_path() else {
+            continue;
+        };
+        let normalized = path.strip_prefix("_G.").unwrap_or(&path);
+        if !spec.getters.contains(normalized) {
+            continue;
+        }
+        let syntax = call.get_syntax_id();
+        if let Some(decl) = directly_initialized_loader_local(file, &call)
+            && let Some(refs) = db.get_reference_index().get_decl_references(&file, &decl)
+        {
+            if !refs.mutable {
+                immutable.push((decl, syntax));
+            }
+        }
+        calls.push(syntax);
+    }
+    (calls, immutable)
+}
+
+/// A nonliteral BASE is not evidence that the loader kept its nil default.
+fn loader_base_has_no_observed_value(
+    db: &DbIndex,
+    file_id: FileId,
+    block: &LuaBlock,
+    base: Option<&str>,
+) -> bool {
+    let Some(base) = base else {
+        return true;
+    };
+    let writes_base = |var: &LuaVarExpr| {
+        let LuaVarExpr::NameExpr(name) = var else {
+            return false;
+        };
+        name.get_name_text().as_deref() == Some(base)
+            && !name_expr_resolves_to_local(db, file_id, name)
+    };
+    for node in block.syntax().descendants() {
+        if let Some(assign) = LuaAssignStat::cast(node.clone()) {
+            let (vars, values) = assign.get_var_and_expr_list();
+            if vars.iter().enumerate().any(|(i, var)| {
+                writes_base(var)
+                    && !values
+                        .get(i)
+                        .is_some_and(crate::compilation::analyzer::common::is_nil_literal_expr)
+            }) {
+                return false;
+            }
+        } else if let Some(function) = LuaFuncStat::cast(node)
+            && function
+                .get_func_name()
+                .is_some_and(|name| writes_base(&name))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// A file may explicitly declare its prototype under a different type name
+/// from the global registry entry installed by the loader. A unique authored
+/// class definition bound to the exact getter can identify that same table.
+/// A reference annotation or an explicitly declared registry name cannot.
+fn authored_loader_class_alias(
+    db: &DbIndex,
+    file: FileId,
+    runtime: &LuaTypeDeclId,
+    getters: &[(LuaDeclId, LuaSyntaxId)],
+) -> Option<LuaTypeDeclId> {
+    let [(decl, call)] = getters else {
+        return None;
+    };
+    let index = db.get_type_index();
+    let LuaTypeCache::DocType(LuaType::Def(authored)) =
+        index.same_file_source_binding(file, &LuaTypeOwner::from(*decl))?
+    else {
+        return None;
+    };
+    if authored == runtime
+        || !authored.is_global()
+        || index.get_source_type_decl(runtime).is_some()
+        || !index
+            .get_source_type_decl(authored)
+            .is_some_and(LuaTypeDecl::is_class)
+        || !constructor_binding_agrees(db, file, *decl, *call, authored)
+    {
+        return None;
+    }
+    Some(authored.clone())
+}
+
+fn directly_initialized_loader_local(file_id: FileId, call: &LuaCallExpr) -> Option<LuaDeclId> {
+    let local = call.get_parent::<LuaLocalStat>()?;
+    let i = local
+        .get_value_exprs()
+        .position(|value| value.get_range() == call.get_range())?;
+    let name = local.get_local_name_list().nth(i)?;
+    Some(LuaDeclId::new(file_id, name.get_position()))
+}
+
+fn constructor_binding_agrees(
+    db: &DbIndex,
+    file: FileId,
+    local: LuaDeclId,
+    call: LuaSyntaxId,
+    class: &LuaTypeDeclId,
+) -> bool {
+    let types = db.get_type_index();
+    [LuaTypeOwner::from(local), LuaTypeOwner::from(InFiled::new(file, call))]
+        .into_iter().all(|owner| {
+            types.same_file_source_binding(file, &owner).filter(|cache| cache.is_doc())
+                .is_none_or(|cache| matches!(cache.as_type(), LuaType::Def(id) | LuaType::Ref(id) if class == id))
+        })
+}
+
+/// Installs the loaded class's `__call` function as its constructor operator,
+/// so `ClassName(...)` resolves during the walk. Without it the call defers to
+/// the operator-unresolve round trip, and a member write whose value is such a
+/// call (the `self.Field = ClassName()` initializer idiom) can settle with no
+/// type at all.
+fn install_file_scoped_class_call_operator(
+    db: &mut DbIndex,
+    target_file_id: FileId,
+    class_decl_id: &LuaTypeDeclId,
+    block: &LuaBlock,
+    slot: &str,
+    getter_locals: &HashSet<LuaDeclId>,
+) {
+    for stat in block.get_stats() {
+        // A method definition inside a closure does not run when the file's
+        // loader does, merely because its syntax is a descendant.
+        let LuaStat::FuncStat(func_stat) = stat else {
+            continue;
+        };
+        let Some(LuaVarExpr::IndexExpr(func_name)) = func_stat.get_func_name() else {
+            continue;
+        };
+        let is_colon = func_name
+            .get_index_token()
+            .is_some_and(|token| token.is_colon());
+        let is_call = matches!(
+            func_name.get_index_key(),
+            Some(LuaIndexKey::Name(ref name)) if name.get_name_text() == "__call"
+        );
+        if !is_call {
+            continue;
+        }
+        let Some(LuaExpr::NameExpr(prefix)) = func_name.get_prefix_expr() else {
+            continue;
+        };
+        let prefix_names_class_table = match name_expr_local_decl_id(db, target_file_id, &prefix) {
+            Some(declaration) => getter_locals.contains(&declaration),
+            None => prefix.get_name_text().as_deref() == Some(slot),
+        };
+        if !prefix_names_class_table {
+            continue;
+        }
+        let Some(closure) = func_stat.get_closure() else {
+            continue;
+        };
+        if !is_colon {
+            // A dot-defined `__call` receives the class table through an
+            // explicitly declared first parameter; without one the arguments
+            // would bind to the wrong parameters.
+            let has_self_param = closure
+                .get_params_list()
+                .and_then(|params| params.get_params().next())
+                .and_then(|param| param.get_name_token())
+                .is_some_and(|token| token.get_name_text() == "self");
+            if !has_self_param {
+                continue;
+            }
+        }
+        let Some(name_token) = func_name.get_name_token() else {
+            continue;
+        };
+        let operator = LuaOperator::new(
+            LuaOperatorOwner::Type(class_decl_id.clone()),
+            LuaOperatorMetaMethod::Call,
+            target_file_id,
+            name_token.syntax().text_range(),
+            OperatorFunction::DefaultClassCtor {
+                id: LuaSignatureId::from_closure(target_file_id, &closure),
+                strip_self: true,
+                return_self: true,
+            },
+        );
+        db.add_operator(operator);
+        return;
+    }
+}
+
+fn forwarded_arg(
+    expr: &LuaExpr,
+    param_index: &impl Fn(&LuaNameExpr) -> Option<usize>,
+) -> ForwardedArg {
     enum Piece {
         Text(String),
         Param(usize, Vec<String>),
         Other,
     }
 
-    fn push_pieces(expr: &LuaExpr, params: &[SmolStr], pieces: &mut Vec<Piece>) {
-        let param_idx = |name: &str| params.iter().position(|param| param == name);
+    fn push_pieces(
+        expr: &LuaExpr,
+        param_index: &impl Fn(&LuaNameExpr) -> Option<usize>,
+        pieces: &mut Vec<Piece>,
+    ) {
         match expr {
             LuaExpr::LiteralExpr(_) => {
                 pieces.push(static_literal_string(expr).map_or(Piece::Other, Piece::Text));
             }
             LuaExpr::ParenExpr(paren_expr) => match paren_expr.get_expr() {
-                Some(inner) => push_pieces(&inner, params, pieces),
+                Some(inner) => push_pieces(&inner, param_index, pieces),
                 None => pieces.push(Piece::Other),
             },
             LuaExpr::BinaryExpr(binary_expr)
@@ -761,24 +1884,20 @@ fn forwarded_arg(expr: &LuaExpr, params: &[SmolStr]) -> ForwardedArg {
             {
                 match binary_expr.get_exprs() {
                     Some((left, right)) => {
-                        push_pieces(&left, params, pieces);
-                        push_pieces(&right, params, pieces);
+                        push_pieces(&left, param_index, pieces);
+                        push_pieces(&right, param_index, pieces);
                     }
                     None => pieces.push(Piece::Other),
                 }
             }
             LuaExpr::NameExpr(name_expr) => pieces.push(
-                name_expr
-                    .get_name_text()
-                    .and_then(|name| param_idx(&name))
-                    .map_or(Piece::Other, |idx| Piece::Param(idx, Vec::new())),
+                param_index(name_expr).map_or(Piece::Other, |idx| Piece::Param(idx, Vec::new())),
             ),
             LuaExpr::IndexExpr(index_expr) => {
                 pieces.push(match index_expr_root_and_field_path(index_expr) {
-                    Some((LuaExpr::NameExpr(root), field_path)) => root
-                        .get_name_text()
-                        .and_then(|name| param_idx(&name))
-                        .map_or(Piece::Other, |idx| Piece::Param(idx, field_path)),
+                    Some((LuaExpr::NameExpr(root), field_path)) => {
+                        param_index(&root).map_or(Piece::Other, |idx| Piece::Param(idx, field_path))
+                    }
                     _ => Piece::Other,
                 });
             }
@@ -787,7 +1906,7 @@ fn forwarded_arg(expr: &LuaExpr, params: &[SmolStr]) -> ForwardedArg {
     }
 
     let mut pieces = Vec::new();
-    push_pieces(expr, params, &mut pieces);
+    push_pieces(expr, param_index, &mut pieces);
     let mut prefix = String::new();
     let mut suffix = String::new();
     let mut param = None;
@@ -7794,7 +8913,7 @@ struct AnnotatedGmodCallRoleMap<'a> {
     file_id: FileId,
 }
 
-#[derive(Clone, Default, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct AnnotatedGmodCallArgRole {
     param_idx: usize,
     priority: i64,
@@ -7856,7 +8975,7 @@ struct AnnotatedGmodCallRoles {
     system_callback_roles: Vec<(GmodSystemCallKind, AnnotatedGmodCallArgRole)>,
     hook_roles: Vec<(GmodHookKind, AnnotatedGmodCallArgRole)>,
     hook_callback_roles: Vec<AnnotatedGmodCallArgRole>,
-    load_roles: Vec<(LuaDependencyKind, AnnotatedGmodCallArgRole)>,
+    load_roles: Vec<LoadRole>,
     compilefile_roles: Vec<AnnotatedGmodCallArgRole>,
     environment_target_roles: Vec<AnnotatedGmodCallArgRole>,
     environment_table_roles: Vec<AnnotatedGmodCallArgRole>,
@@ -7959,18 +9078,18 @@ impl AnnotatedGmodCallRoles {
             ("gmod.hook", "callback") => {
                 self.hook_callback_roles.push(arg_role);
             }
-            ("gmod.load", "require") => {
-                self.load_roles.push((LuaDependencyKind::Require, arg_role))
-            }
-            ("gmod.load", "include") => {
-                self.load_roles.push((LuaDependencyKind::Include, arg_role))
-            }
+            ("gmod.load", "require") => self
+                .load_roles
+                .push(LoadRole::new(LuaDependencyKind::Require, arg_role)),
+            ("gmod.load", "include") => self
+                .load_roles
+                .push(LoadRole::new(LuaDependencyKind::Include, arg_role)),
             ("gmod.load", "addcsluafile") | ("gmod.load", "add_cs_lua_file") => self
                 .load_roles
-                .push((LuaDependencyKind::AddCSLuaFile, arg_role)),
+                .push(LoadRole::new(LuaDependencyKind::AddCSLuaFile, arg_role)),
             ("gmod.load", "includecs") | ("gmod.load", "include_cs") => self
                 .load_roles
-                .push((LuaDependencyKind::IncludeCS, arg_role)),
+                .push(LoadRole::new(LuaDependencyKind::IncludeCS, arg_role)),
             ("gmod.load", "compilefile") => self.compilefile_roles.push(arg_role),
             ("gmod.environment", "target") => self.environment_target_roles.push(arg_role),
             ("gmod.environment", "environment") => self.environment_table_roles.push(arg_role),
@@ -8071,7 +9190,7 @@ impl AnnotatedGmodCallRoles {
         self.hook_roles.sort_by_key(|(_, role)| role.sort_key());
         self.hook_callback_roles
             .sort_by_key(AnnotatedGmodCallArgRole::sort_key);
-        self.load_roles.sort_by_key(|(_, role)| role.sort_key());
+        self.load_roles.sort_by_key(|role| role.arg.sort_key());
         self.compilefile_roles
             .sort_by_key(AnnotatedGmodCallArgRole::sort_key);
         self.environment_target_roles
@@ -8287,19 +9406,36 @@ impl AnnotatedGmodCallRoles {
         ))
     }
 
-    fn load_call(&self, is_colon_call: bool) -> Option<(LuaDependencyKind, usize)> {
-        self.load_roles
-            .first()
-            .and_then(|(kind, role)| {
-                Some((
-                    *kind,
-                    param_idx_to_call_arg_idx(role.param_idx, is_colon_call, self.is_colon_define)?,
-                ))
+    fn load_calls(&self, is_colon_call: bool) -> Vec<LoadCall> {
+        let mut calls: Vec<LoadCall> = self
+            .load_roles
+            .iter()
+            .filter_map(|role| {
+                Some(LoadCall {
+                    kind: role.kind,
+                    path_arg_idx: param_idx_to_call_arg_idx(
+                        role.arg.param_idx,
+                        is_colon_call,
+                        self.is_colon_define,
+                    )?,
+                    path_origin: role.path_origin,
+                    realms: role.realms,
+                    returns_result: role.returns_result,
+                })
             })
-            .or_else(|| {
-                self.compilefile_call(is_colon_call)
-                    .map(|path_arg_idx| (LuaDependencyKind::CompileFile, path_arg_idx))
-            })
+            .collect();
+        if calls.is_empty()
+            && let Some(path_arg_idx) = self.compilefile_call(is_colon_call)
+        {
+            calls.push(LoadCall {
+                kind: LuaDependencyKind::CompileFile,
+                path_arg_idx,
+                path_origin: None,
+                realms: None,
+                returns_result: true,
+            });
+        }
+        calls
     }
 
     fn compilefile_call(&self, is_colon_call: bool) -> Option<usize> {
@@ -8317,15 +9453,31 @@ impl AnnotatedGmodCallRoles {
     }
 
     fn load_alias(&self, is_colon_call: bool) -> Option<DynamicLoadAlias> {
-        self.load_call(is_colon_call)
-            .and_then(|(kind, path_arg_idx)| {
-                DynamicLoadAlias::from_dependency_kind(kind, path_arg_idx)
-            })
-            .or_else(|| {
-                self.overloads
-                    .iter()
-                    .find_map(|overload| overload.load_alias(is_colon_call))
-            })
+        let loads = self.load_calls(is_colon_call);
+        if !loads.is_empty() {
+            let mut alias: Option<DynamicLoadAlias> = None;
+            for load in loads {
+                if load.realms.is_some() && load.kind != LuaDependencyKind::AddCSLuaFile {
+                    return None;
+                }
+                let Some(load_alias) =
+                    DynamicLoadAlias::from_dependency_kind(load.kind, load.path_arg_idx)
+                else {
+                    if load.kind == LuaDependencyKind::Dispatched {
+                        return None;
+                    }
+                    continue;
+                };
+                match &mut alias {
+                    Some(existing) => existing.merge(load_alias),
+                    None => alias = Some(load_alias),
+                }
+            }
+            return alias;
+        }
+        self.overloads
+            .iter()
+            .find_map(|overload| overload.load_alias(is_colon_call))
     }
 
     fn file_find_call(&self, is_colon_call: bool) -> Option<(usize, usize)> {
@@ -8363,6 +9515,77 @@ impl AnnotatedGmodCallRoles {
                 )?,
             },
         ))
+    }
+
+    fn forwarded_load(&self, forward: &ForwardedCall) -> Option<Self> {
+        let load_roles = self
+            .load_roles
+            .iter()
+            .filter_map(|load| {
+                let (kind, realms) = match forward.reach {
+                    ForwardedReach::Always(realms) => (
+                        load.kind,
+                        match (load.realms, realms) {
+                            (Some(inner), Some(outer)) => Some(inner.intersection(outer)),
+                            (inner, outer) => inner.or(outer),
+                        },
+                    ),
+                    ForwardedReach::Sometimes => (LuaDependencyKind::Dispatched, None),
+                };
+                let arg_idx = param_idx_to_call_arg_idx(
+                    load.arg.param_idx,
+                    forward.callee_is_colon,
+                    self.is_colon_define,
+                )?;
+                let arg = forward
+                    .args
+                    .get(arg_idx)?
+                    .forward_role(&load.arg)
+                    .filter(|role| {
+                        role.field_path.is_empty()
+                            && role.prefix.is_empty()
+                            && role.suffix.is_empty()
+                    })?;
+                Some(LoadRole {
+                    kind,
+                    arg,
+                    path_origin: load.path_origin.or_else(|| {
+                        matches!(
+                            load.kind,
+                            LuaDependencyKind::Include | LuaDependencyKind::AddCSLuaFile
+                        )
+                        .then_some(forward.body_file)
+                    }),
+                    realms,
+                    returns_result: load.returns_result && forward.returned,
+                })
+            })
+            .collect::<Vec<_>>();
+        (!load_roles.is_empty()).then(|| Self {
+            load_roles,
+            ..Self::default()
+        })
+    }
+
+    fn add_loads(&mut self, other: Self) -> bool {
+        let before = self.load_roles.len();
+        for load in other.load_roles {
+            if !self.load_roles.contains(&load) {
+                self.load_roles.push(load);
+            }
+        }
+        self.load_roles.len() > before
+    }
+
+    fn add_vgui_panel_registration(&mut self, other: Self) -> bool {
+        if self.vgui_panel_kind.is_some() || other.vgui_panel_kind.is_none() {
+            return false;
+        }
+        self.vgui_panel_kind = other.vgui_panel_kind;
+        self.vgui_panel_define_roles = other.vgui_panel_define_roles;
+        self.vgui_panel_table_roles = other.vgui_panel_table_roles;
+        self.vgui_panel_base_roles = other.vgui_panel_base_roles;
+        true
     }
 
     /// The roles of a function that registers a panel by passing its
@@ -8711,6 +9934,8 @@ impl AnnotatedGmodGlobalCallRoleMap {
             role_map,
             definitions: builder.definitions,
             forwarded_calls: builder.forwarded_calls,
+            class_loader_specs: builder.class_loader_specs,
+            slot_getters: builder.slot_getters,
         }
     }
 
@@ -8984,15 +10209,16 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
             })
     }
 
-    fn load_call(
+    fn load_calls(
         &self,
         db: &DbIndex,
         file_id: FileId,
         call_expr: &LuaCallExpr,
         call_path: &str,
-    ) -> Option<(LuaDependencyKind, usize)> {
+    ) -> Vec<LoadCall> {
         self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.load_call(call_expr.is_colon_call()))
+            .map(|roles| roles.load_calls(call_expr.is_colon_call()))
+            .unwrap_or_default()
     }
 
     fn compilefile_call(
@@ -11726,6 +12952,7 @@ impl DynamicLoadAlias {
                 ..Self::default()
             }),
             LuaDependencyKind::Require | LuaDependencyKind::CompileFile => None,
+            LuaDependencyKind::Dispatched => None,
         }
     }
 
@@ -13507,7 +14734,13 @@ fn resolve_load_dependency_site(db: &DbIndex, mut site: LuaDependencySite) -> Lu
     let Some(path) = site.path.as_deref() else {
         return site;
     };
-    site.target_file_id = resolve_load_dependency_target(db, site.source_file_id, site.kind, path);
+    site.target_file_id = resolve_load_dependency_target_from(
+        db,
+        site.source_file_id,
+        site.path_base_file(),
+        site.kind,
+        path,
+    );
     site
 }
 
@@ -13519,6 +14752,22 @@ pub(crate) fn resolve_load_dependency_target(
     dependency_kind: LuaDependencyKind,
     dependency_path: &str,
 ) -> Option<FileId> {
+    resolve_load_dependency_target_from(
+        db,
+        source_file_id,
+        source_file_id,
+        dependency_kind,
+        dependency_path,
+    )
+}
+
+fn resolve_load_dependency_target_from(
+    db: &DbIndex,
+    source_file_id: FileId,
+    relative_to: FileId,
+    dependency_kind: LuaDependencyKind,
+    dependency_path: &str,
+) -> Option<FileId> {
     let module_index = db.get_module_index();
     match dependency_kind {
         LuaDependencyKind::Require => {
@@ -13527,8 +14776,9 @@ pub(crate) fn resolve_load_dependency_target(
         LuaDependencyKind::Include
         | LuaDependencyKind::CompileFile
         | LuaDependencyKind::AddCSLuaFile
-        | LuaDependencyKind::IncludeCS => {
-            resolve_load_include_target(db, source_file_id, dependency_path)
+        | LuaDependencyKind::IncludeCS
+        | LuaDependencyKind::Dispatched => {
+            resolve_load_include_target(db, source_file_id, relative_to, dependency_path)
                 .or_else(|| module_index.find_module_file_for_file(dependency_path, source_file_id))
         }
     }
@@ -13539,6 +14789,7 @@ pub(crate) fn resolve_load_dependency_target(
 fn resolve_load_include_target(
     db: &DbIndex,
     source_file_id: FileId,
+    relative_to: FileId,
     dependency_path: &str,
 ) -> Option<FileId> {
     let normalized_path = dependency_path.replace('\\', "/");
@@ -13550,7 +14801,7 @@ fn resolve_load_include_target(
     let module_index = db.get_module_index();
     if let Some(module_file_id) = db
         .get_vfs()
-        .get_file_path(&source_file_id)
+        .get_file_path(&relative_to)
         .and_then(|path| path.parent())
         .and_then(|parent_dir| {
             module_index.find_module_file_by_path_for_file(
@@ -13640,6 +14891,7 @@ fn load_site_sort_key(
         LuaDependencyKind::CompileFile => 2,
         LuaDependencyKind::AddCSLuaFile => 3,
         LuaDependencyKind::IncludeCS => 4,
+        LuaDependencyKind::Dispatched => 5,
     };
     (
         source_path,
@@ -13715,15 +14967,19 @@ fn apply_load_site(
             }
         }
         LuaDependencyKind::Include => {
-            if !source_states.is_empty() {
+            let effective_states = match site.realms {
+                Some(realms) => source_states.intersection(realms),
+                None => source_states,
+            };
+            if !effective_states.is_empty() {
                 changed |= target_info.mark_states(
-                    source_states,
+                    effective_states,
                     GmodLoadStatus::ReachableByLoadEdge,
                     GmodLoadConfidence::Static,
                 );
             }
         }
-        LuaDependencyKind::CompileFile => {}
+        LuaDependencyKind::CompileFile | LuaDependencyKind::Dispatched => {}
         LuaDependencyKind::IncludeCS => {
             target_info.client_send_available = true;
             changed |= target_info.mark_states(

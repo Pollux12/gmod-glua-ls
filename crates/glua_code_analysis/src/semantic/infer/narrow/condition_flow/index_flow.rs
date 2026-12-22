@@ -403,7 +403,12 @@ fn collect_field_exist_narrow_candidates(
     // Prefer reverse member-owner lookup over get_all_sub_types(Entity). Owners of
     // the key that are subtypes of an antecedent arm are the only useful candidates;
     // open bases must not fan out into every scripted subclass.
-    let reverse_owners = collect_reverse_member_owner_types(db, member_key);
+    let reverse_owners = match antecedent_arms.as_slice() {
+        // The antecedent loop already provides this exact Ref. There can be
+        // no strict candidate from another owner if the nominal type is a leaf.
+        [LuaType::Ref(id)] if db.get_type_index().is_nominal_leaf(id) => Vec::new(),
+        _ => collect_reverse_member_owner_types(db, member_key),
+    };
     let mut candidates = Vec::new();
     let mut seen = FxHashSet::default();
 
@@ -584,8 +589,13 @@ fn expand_surviving_subtypes_for_falsy_overrides(
     member_key: &LuaMemberKey,
     candidates: Vec<LuaType>,
 ) -> Vec<LuaType> {
+    if candidates.is_empty()
+        || matches!(candidates.as_slice(), [LuaType::Ref(id)] if db.get_type_index().is_nominal_leaf(id))
+    {
+        return candidates;
+    }
     let reverse_owners = collect_reverse_member_owner_types(db, member_key);
-    if reverse_owners.is_empty() || candidates.is_empty() {
+    if reverse_owners.is_empty() {
         return candidates;
     }
 

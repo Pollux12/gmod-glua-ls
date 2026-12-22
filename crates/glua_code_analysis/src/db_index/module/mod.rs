@@ -280,6 +280,7 @@ impl LuaModuleIndex {
             workspace_id,
             semantic_id: None,
             is_meta: false,
+            chunk_returns_value: false,
         };
 
         self.module_files.insert(&module_files_entry(&module_info));
@@ -357,8 +358,19 @@ impl LuaModuleIndex {
             let linked = export_files(info);
             info.export_type = None;
             info.semantic_id = None;
+            info.chunk_returns_value = false;
             note_module_fact_write(file_id);
             self.relink_export(file_id, linked);
+        }
+    }
+
+    /// Sets whether `file_id`'s chunk returns a value.
+    pub fn set_chunk_returns_value(&mut self, file_id: FileId, returns_value: bool) {
+        if let Some(module_info) = self.file_module_map.get_mut(&file_id)
+            && module_info.chunk_returns_value != returns_value
+        {
+            module_info.chunk_returns_value = returns_value;
+            derivation::note_write(|| FactKey::Module(file_id));
         }
     }
 

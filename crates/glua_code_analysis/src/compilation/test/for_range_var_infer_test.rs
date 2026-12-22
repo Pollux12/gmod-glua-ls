@@ -835,6 +835,56 @@ mod test {
             .map(|cache| cache.as_type().clone())
     }
 
+    #[test]
+    fn iterator_reassignment_reads_and_cache_survive_edit_and_revert() {
+        const PATH: &str = "lua/autorun/iterator_reassignment_edit.lua";
+        const SOURCE: &str = r#"
+local function render(options)
+    for optionName, option in SortedPairs(options) do
+        local before = option
+        if not istable(option) then
+            option = { option }
+            local after = option
+        end
+    end
+end
+"#;
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def_file(PATH, SOURCE);
+        let types = |ws: &mut VirtualWorkspace| {
+            let option = settled_assign_decl_cached_ty(ws, file_id, "option");
+            let before = ws.local_ty(file_id, "before");
+            let after = ws.local_ty(file_id, "after");
+            (option, before, after)
+        };
+        let expected = types(&mut ws);
+        assert_eq!(expected.0.clone(), Some(LuaType::Unknown));
+        assert_eq!(expected.1.clone(), LuaType::Unknown);
+        assert!(
+            matches!(expected.2.clone(), LuaType::Tuple(_)),
+            "post-assignment read: {:?}",
+            expected.2
+        );
+
+        let uri = ws.virtual_url_generator.new_uri(PATH);
+        let edited = SOURCE.replacen(
+            "local function render",
+            "-- shifted\nlocal function render",
+            1,
+        );
+        ws.analysis
+            .update_file_text_only(&uri, edited)
+            .expect("stage edit");
+        ws.analysis.reindex_files(vec![file_id]);
+        assert_eq!(types(&mut ws), expected, "edit stability");
+
+        ws.analysis
+            .update_file_text_only(&uri, SOURCE.to_string())
+            .expect("stage revert");
+        ws.analysis.reindex_files(vec![file_id]);
+        assert_eq!(types(&mut ws), expected, "revert stability");
+    }
+
     /// A widening replay must commit: `selected` is seeded with `string` up
     /// front, so the settled tail cannot take the loop's grown key union
     /// through the placeholder rules — only the structural widening gate (the

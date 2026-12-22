@@ -1054,11 +1054,57 @@ fn replace_files(
     let _recording = derivation::begin(derivation::DerivationId::workspace(
         derivation::DerivationKind::Source,
     ));
+    // The projected class load value lives across an ordinary text reset.
+    // A real removal drops the caller's own contribution; a target which
+    // was removed or moved cannot still be identified by its old path.
+    let mut recheck_loaders = HashSet::default();
+    for removed_file in file_ids.iter().filter(|id| !live_files.contains(id)) {
+        if db
+            .get_gmod_infer_index()
+            .has_loader_class_source(*removed_file)
+        {
+            db.get_gmod_infer_index_mut()
+                .publish_loader_class_plans(*removed_file, Vec::new());
+        }
+    }
+    for target in moved.iter().chain(repathed) {
+        if db.get_gmod_infer_index().has_loader_class_target(*target) {
+            recheck_loaders.extend(
+                db.get_gmod_infer_index_mut()
+                    .withdraw_loader_class_target(*target),
+            );
+        }
+    }
+    // A hard removal may no longer have a registered module path. Treat it
+    // as a lost target too, deduplicating with the move loop through the
+    // now-empty target lookup.
+    for target in file_ids.iter().filter(|id| !live_files.contains(id)) {
+        if db.get_gmod_infer_index().has_loader_class_target(*target) {
+            recheck_loaders.extend(
+                db.get_gmod_infer_index_mut()
+                    .withdraw_loader_class_target(*target),
+            );
+        }
+    }
     db.remove_index(file_ids.to_vec());
     let removal = derivation::end();
     touched.extend(removal.moved().cloned());
     let (_, _, removed) = removal.into_parts(|_| derivation::ABSENT);
     touched.extend(removed);
+    let mut recheck_loaders = recheck_loaders.into_iter().collect::<Vec<_>>();
+    recheck_loaders.sort_unstable();
+    for loader in recheck_loaders {
+        if replaced.contains(&loader) {
+            continue; // Its new source queue already includes this recipe.
+        }
+        if let Some(tree) = db.get_vfs().get_syntax_tree(&loader) {
+            engine.changed(derivation::DerivationId::new(
+                derivation::DerivationKind::GmodLoadCallSites,
+                loader,
+                LuaSyntaxId::from_node(&tree.get_red_root()),
+            ));
+        }
+    }
     // Files that only moved re-file their modules before any file registers,
     // so a load by path resolves against the workspace as it stands.
     for file_id in repathed {
@@ -1549,6 +1595,25 @@ fn resolve_early_member_owners(db: &mut DbIndex, context: &mut AnalyzeContext) -
             LuaType::Def(type_id) | LuaType::Ref(type_id) => type_id.clone(),
             _ => continue,
         };
+        // An annotation describes the declaration, but an earlier write
+        // can change which table this particular method is defined on. The
+        // statement pass can see the reaching receiver; a provisional
+        // nominal listing here could survive even after it homes the method
+        // on a different table. A later rebinding doesn't affect this site.
+        let position = member_id.get_position();
+        if db
+            .get_reference_index()
+            .decl_references(&decl_id)
+            .is_some_and(|refs| {
+                refs.mutable
+                    && refs.cells.iter().any(|cell| {
+                        let write = cell.range.start();
+                        cell.is_write && decl_id.position < write && write < position
+                    })
+            })
+        {
+            continue;
+        }
         common::add_member(db, LuaMemberOwner::Type(type_id), member_id);
         resolved += 1;
     }

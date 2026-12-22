@@ -38,7 +38,10 @@ use crate::{
     infer_self_type, instantiate_func_generic, instantiate_func_generic_with_bindings,
     semantic::infer_expr,
 };
-use infer_require::infer_require_call;
+use infer_require::{
+    infer_loaded_file_call, infer_require_call, load_call_result_is_unspecified,
+    loaded_file_of_call,
+};
 pub(crate) use infer_setmetatable::{
     LocalMetatable, MetatableIndexCandidate, StatementMetatableType,
     classify_metatable_index_candidate, infer_setmetatable_statement_type, local_metatable_at_use,
@@ -2714,15 +2717,32 @@ pub fn infer_call_expr(
     call_expr: LuaCallExpr,
 ) -> InferResult {
     if call_expr.is_require() {
-        return infer_require_call(db, cache, call_expr);
+        return infer_require_call(db, cache, &call_expr);
     } else if call_expr.is_setmetatable() {
         return infer_setmetatable_call(db, cache, call_expr);
     } else if let Some(metatable) = infer_getmetatable_call(db, cache, &call_expr) {
         return Ok(metatable);
     } else if let Some(proxy) = infer_newproxy_call(db, cache, &call_expr) {
         return Ok(proxy);
+    } else if let Some(loaded) = loaded_file_of_call(db, cache.get_file_id(), &call_expr)
+        && load_call_result_is_unspecified(db, cache, &call_expr)
+    {
+        return infer_loaded_file_call(db, cache, &call_expr, loaded);
     }
 
+    // infer_expr_miss has already honored the source's explicit @as. A
+    // proven file-scoped getter is more specific than its generic return.
+    if db.get_emmyrc().gmod.enabled
+        && !call_expr.is_colon_call()
+        && call_expr
+            .get_args_list()
+            .is_some_and(|args| args.get_args().next().is_none())
+        && let Some(class) = db
+            .get_gmod_infer_index()
+            .loader_binding_for_call(cache.get_file_id(), call_expr.get_syntax_id())
+    {
+        return Ok(LuaType::Def(class.clone()));
+    }
     check_can_infer(db, cache, &call_expr)?;
 
     let prefix_expr = call_expr.get_prefix_expr().ok_or(InferFailReason::None)?;

@@ -19,6 +19,7 @@ pub struct LuaMemberSyntaxFlags(u8);
 impl LuaMemberSyntaxFlags {
     const KEY_WRITTEN_LITERALLY: u8 = 1 << 0;
     const IN_FOR_RANGE_INDEX_WRITE: u8 = 1 << 1;
+    const LOADER_DEFAULT: u8 = 1 << 2;
 
     pub const DEFAULT: Self = Self(Self::KEY_WRITTEN_LITERALLY);
 
@@ -90,6 +91,20 @@ impl LuaMember {
     pub fn with_syntax_flags(mut self, syntax_flags: LuaMemberSyntaxFlags) -> Self {
         self.syntax_flags = syntax_flags;
         self
+    }
+
+    /// Whether this assignment describes a scoped loader prototype's
+    /// default, not every initialized instance's value.
+    pub fn is_loader_default(&self) -> bool {
+        self.syntax_flags.0 & LuaMemberSyntaxFlags::LOADER_DEFAULT != 0
+    }
+
+    pub(crate) fn set_loader_default(&mut self, is_default: bool) {
+        if is_default {
+            self.syntax_flags.0 |= LuaMemberSyntaxFlags::LOADER_DEFAULT;
+        } else {
+            self.syntax_flags.0 &= !LuaMemberSyntaxFlags::LOADER_DEFAULT;
+        }
     }
 
     pub fn get_syntax_flags(&self) -> LuaMemberSyntaxFlags {

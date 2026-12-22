@@ -29,6 +29,7 @@ use rowan::{TextRange, TextSize};
 // hashing alone was 3.9% of all CPU under the default SipHash.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
+use type_decl::LuaLocationOrigin;
 pub use type_decl::{LuaDeclLocation, LuaDeclTypeKind, LuaTypeDecl, LuaTypeDeclId, LuaTypeFlag};
 pub(crate) use type_decl::{LuaTypeExtra, clear_type_decl_id_intern_cache};
 pub use type_ops::TypeOps;
@@ -1332,24 +1333,41 @@ fn distinct_super_types(entries: &[InFiled<LuaSuperType>]) -> impl Iterator<Item
         })
 }
 
-/// The bases `supers` names a direct subclass of.
+/// Reverse indices with different public lookup contracts. The legacy class
+/// enumeration follows Ref edges; a leaf proof must account for the additional
+/// Generic and primitive terminal edges considered by is_sub_type_of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ReverseBase {
+    Ref,
+    Other,
+}
+
+fn reverse_base(typ: &LuaType) -> Option<(ReverseBase, LuaTypeDeclId)> {
+    match typ {
+        LuaType::Ref(id) => Some((ReverseBase::Ref, id.clone())),
+        LuaType::Generic(generic) => {
+            Some((ReverseBase::Other, generic.get_base_type_id_ref().clone()))
+        }
+        typ => crate::semantic::get_base_type_id(typ).map(|id| (ReverseBase::Other, id)),
+    }
+}
+
 fn super_bases(
     supers: Option<&Vec<InFiled<LuaSuperType>>>,
-) -> impl Iterator<Item = &LuaTypeDeclId> {
+) -> impl Iterator<Item = (ReverseBase, LuaTypeDeclId)> {
     supers
         .into_iter()
         .flatten()
-        .filter_map(|entry| match &entry.value.typ {
-            LuaType::Ref(base_id) => Some(base_id),
-            _ => None,
-        })
+        .filter_map(|entry| reverse_base(&entry.value.typ))
 }
+
+type ReverseSuperBases = HashSet<(ReverseBase, LuaTypeDeclId)>;
 
 /// What a task install rebuilds of the type index from the merged state.
 pub(crate) struct DerivedToRebuild {
     /// Each declaration whose super edges the fork changed, with every base
     /// its edges named before or after.
-    subclasses: Vec<(LuaTypeDeclId, HashSet<LuaTypeDeclId>)>,
+    subclasses: Vec<(LuaTypeDeclId, ReverseSuperBases)>,
     decl_scan: bool,
 }
 
@@ -1568,6 +1586,8 @@ pub struct LuaTypeIndex {
     /// [`LuaTypeIndex::get_sub_types`] is a lookup instead of a scan over
     /// every inheritance edge in the workspace.
     sub_types: CowShards<LuaTypeDeclId, Vec<LuaTypeDeclId>>,
+    /// The additional reverse edges used only to prove a nominal type a leaf.
+    other_sub_types: CowShards<LuaTypeDeclId, Vec<LuaTypeDeclId>>,
     /// Which class each table-literal declaration's stored type names. Backs
     /// `local_class_table_member_ids`: finding the table literals that back
     /// a class is a lookup of the declarations bound to it instead of a scan
@@ -1620,10 +1640,9 @@ pub struct LuaTypeIndex {
     /// The declaration locations and super edges each derivation added, so
     /// they are retracted before it runs again.
     derived_contributions: CowShards<DerivationId, Vec<TypeContribution>>,
-    /// Who holds each declaration location, with the flags it gave. A
-    /// location's flags are its holders' union; it leaves with its last one.
-    location_holders:
-        CowShards<(LuaTypeDeclId, FileId, TextRange), Vec<(Holder, FlagSet<LuaTypeFlag>)>>,
+    /// Who holds each declaration location, with its flags and source proof.
+    /// A location can name loader syntax only while a live holder proves it.
+    location_holders: CowShards<(LuaTypeDeclId, FileId, TextRange), Vec<LocationHolder>>,
     /// The kind each declaration location declares. A declaration is of the
     /// kind of its first location in canonical order, whichever arrived first.
     location_kinds: CowShards<(LuaTypeDeclId, FileId, TextRange), LuaDeclTypeKind>,
@@ -1678,10 +1697,15 @@ fn current_holder() -> Holder {
     }
 }
 
-fn union_flags(holders: &[(Holder, FlagSet<LuaTypeFlag>)]) -> FlagSet<LuaTypeFlag> {
-    holders
-        .iter()
-        .fold(FlagSet::default(), |flags, (_, flag)| flags | *flag)
+type LocationHolder = (Holder, FlagSet<LuaTypeFlag>, LuaLocationOrigin);
+
+fn fold_location_holders(holders: &[LocationHolder]) -> (FlagSet<LuaTypeFlag>, LuaLocationOrigin) {
+    holders.iter().fold(
+        (FlagSet::default(), LuaLocationOrigin::Range),
+        |(flags, origin), (_, held_flags, held_origin)| {
+            (flags | *held_flags, origin.max(*held_origin))
+        },
+    )
 }
 
 /// A type-index entry a derivation added on top of the source layer.
@@ -1720,6 +1744,7 @@ impl LuaTypeIndex {
             supers: Default::default(),
             supers_by_file: Default::default(),
             sub_types: Default::default(),
+            other_sub_types: Default::default(),
             decl_type_binds: Default::default(),
             type_bound_decls: Default::default(),
             table_literal_decls: Default::default(),
@@ -1833,10 +1858,11 @@ impl LuaTypeIndex {
     ) {
         let site = (decl_id.clone(), location.file_id, location.range);
         self.location_kinds.insert(site.clone(), kind);
-        self.location_holders
-            .entry(site)
-            .or_default()
-            .push((holder, location.flag));
+        self.location_holders.entry(site).or_default().push((
+            holder,
+            location.flag,
+            location.origin,
+        ));
     }
 
     /// Makes `decl_id` of the kind its first location in canonical order
@@ -1886,11 +1912,14 @@ impl LuaTypeIndex {
         let Some(holders) = self.location_holders.get_mut(&site) else {
             return;
         };
-        let Some(at) = holders.iter().position(|(existing, _)| *existing == holder) else {
+        let Some(at) = holders
+            .iter()
+            .position(|(existing, _, _)| *existing == holder)
+        else {
             return;
         };
         holders.remove(at);
-        let remaining = (!holders.is_empty()).then(|| union_flags(holders));
+        let remaining = (!holders.is_empty()).then(|| fold_location_holders(holders));
         if remaining.is_none() {
             self.location_holders.remove(&site);
             self.location_kinds.remove(&site);
@@ -1905,11 +1934,12 @@ impl LuaTypeIndex {
         else {
             return;
         };
-        if let Some(flag) = remaining {
-            if locations[at].flag != flag {
+        if let Some((flag, origin)) = remaining {
+            if locations[at].flag != flag || locations[at].origin != origin {
                 let non_auto_changed = locations[at].flag.contains(LuaTypeFlag::AutoGenerated)
                     != flag.contains(LuaTypeFlag::AutoGenerated);
                 locations[at].flag = flag;
+                locations[at].origin = origin;
                 note_decl_written(decl_id);
                 if non_auto_changed {
                     note_decl_non_auto_written(decl_id);
@@ -1965,20 +1995,63 @@ impl LuaTypeIndex {
             self.supers.remove(decl_id);
         }
         note_supers_written(decl_id, entry.file_id);
-        if let LuaType::Ref(base_id) = &entry.value.typ {
-            let still_derives = self.supers.get(decl_id).is_some_and(|supers| {
-                supers
-                    .iter()
-                    .any(|other| matches!(&other.value.typ, LuaType::Ref(base) if base == base_id))
-            });
-            if !still_derives && let Some(children) = self.sub_types.get_mut(base_id) {
-                children.retain(|child| child != decl_id);
-                if children.is_empty() {
-                    self.sub_types.remove(base_id);
-                    derivation::note_write(|| FactKey::HasSubTypes(base_id.clone()));
-                }
-                derivation::note_write(|| FactKey::SubTypes(base_id.clone()));
+        if let Some((kind, base)) = reverse_base(&entry.value.typ)
+            && !super_bases(self.supers.get(decl_id)).any(|derived| derived == (kind, base.clone()))
+        {
+            self.remove_reverse_edge(kind, &base, decl_id);
+        }
+    }
+
+    fn reverse_edges_mut(
+        &mut self,
+        kind: ReverseBase,
+    ) -> &mut CowShards<LuaTypeDeclId, Vec<LuaTypeDeclId>> {
+        match kind {
+            ReverseBase::Ref => &mut self.sub_types,
+            ReverseBase::Other => &mut self.other_sub_types,
+        }
+    }
+
+    fn note_reverse_edge_changed(kind: ReverseBase, base: &LuaTypeDeclId, presence_changed: bool) {
+        if kind == ReverseBase::Ref {
+            derivation::note_write(|| FactKey::SubTypes(base.clone()));
+            if presence_changed {
+                derivation::note_write(|| FactKey::HasSubTypes(base.clone()));
             }
+        }
+        if presence_changed {
+            derivation::note_write(|| FactKey::HasNominalSubtypeEvidence(base.clone()));
+        }
+    }
+
+    fn add_reverse_edge(&mut self, kind: ReverseBase, base: LuaTypeDeclId, child: &LuaTypeDeclId) {
+        let children = self
+            .reverse_edges_mut(kind)
+            .entry(base.clone())
+            .or_default();
+        if !children.contains(child) {
+            let first = children.is_empty();
+            children.push(child.clone());
+            Self::note_reverse_edge_changed(kind, &base, first);
+        }
+    }
+
+    fn remove_reverse_edge(
+        &mut self,
+        kind: ReverseBase,
+        base: &LuaTypeDeclId,
+        child: &LuaTypeDeclId,
+    ) {
+        let edges = self.reverse_edges_mut(kind);
+        if let Some(children) = edges.get_mut(base)
+            && let Some(at) = children.iter().position(|entry| entry == child)
+        {
+            children.remove(at);
+            let last = children.is_empty();
+            if last {
+                edges.remove(base);
+            }
+            Self::note_reverse_edge_changed(kind, base, last);
         }
     }
 
@@ -2425,10 +2498,7 @@ impl LuaTypeIndex {
         // analysed in: an incremental re-analysis visits the declaring files in
         // a different order than a cold build, and the first entry decides
         // which declaration a consumer resolves against.
-        let base_id = match &super_type {
-            LuaType::Ref(base_id) => Some(base_id.clone()),
-            _ => None,
-        };
+        let base = reverse_base(&super_type);
         let entry = InFiled::new(
             file_id,
             LuaSuperType {
@@ -2462,16 +2532,8 @@ impl LuaTypeIndex {
             super_entry_sort_key(existing) <= super_entry_sort_key(&entry)
         });
         supers.insert(at, entry);
-        if let Some(base_id) = base_id {
-            let children = self.sub_types.entry(base_id.clone()).or_default();
-            if !children.contains(&decl_id) {
-                let was_empty = children.is_empty();
-                children.push(decl_id.clone());
-                derivation::note_write(|| FactKey::SubTypes(base_id.clone()));
-                if was_empty {
-                    derivation::note_write(|| FactKey::HasSubTypes(base_id.clone()));
-                }
-            }
+        if let Some((kind, base)) = base {
+            self.add_reverse_edge(kind, base, &decl_id);
         }
         true
     }
@@ -2574,6 +2636,23 @@ impl LuaTypeIndex {
                 self.type_bound_decls.remove(&type_id);
             }
         }
+    }
+
+    fn has_nominal_subtype_evidence(&self, id: &LuaTypeDeclId) -> bool {
+        self.sub_types
+            .get(id)
+            .is_some_and(|children| !children.is_empty())
+            || self
+                .other_sub_types
+                .get(id)
+                .is_some_and(|children| !children.is_empty())
+    }
+
+    /// A negative answer rules out every proper subtype, without enumerating
+    /// unrelated owners of a field. Absence is tracked for future super edges.
+    pub(crate) fn is_nominal_leaf(&self, id: &LuaTypeDeclId) -> bool {
+        derivation::note_read(|| FactKey::HasNominalSubtypeEvidence(id.clone()));
+        !self.has_nominal_subtype_evidence(id)
     }
 
     pub fn has_direct_sub_types(&self, decl_id: &LuaTypeDeclId) -> bool {
@@ -2946,6 +3025,22 @@ impl LuaTypeIndex {
 
     pub fn get_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
         self.read_type_cache(owner)
+    }
+
+    /// The source-layer binding used to check an annotation on a
+    /// pre-statement file-local construct. Do not use the ordinary cache:
+    /// whether an inferred type has landed is not source evidence.
+    pub(crate) fn same_file_source_binding(
+        &self,
+        file: FileId,
+        owner: &LuaTypeOwner,
+    ) -> Option<&LuaTypeCache> {
+        if owner.get_file_id() != file {
+            return None;
+        }
+        derivation::note_read(|| FactKey::FileText(file));
+        let key = CompactTypeOwner::from_owner(owner);
+        self.source_types.get(&key).map(|(cache, _)| cache)
     }
 
     fn read_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
@@ -3841,7 +3936,6 @@ impl LuaTypeIndex {
                 let bases = [self, frozen, fork]
                     .into_iter()
                     .flat_map(|index| super_bases(index.supers.get(&decl_id)))
-                    .cloned()
                     .collect();
                 (decl_id, bases)
             })
@@ -3869,7 +3963,7 @@ impl LuaTypeIndex {
         frozen: &Self,
         forks: &mut [(usize, Self)],
     ) -> DerivedToRebuild {
-        let mut subclasses: HashMap<LuaTypeDeclId, HashSet<LuaTypeDeclId>> = HashMap::default();
+        let mut subclasses: HashMap<LuaTypeDeclId, ReverseSuperBases> = HashMap::default();
         let mut decl_scan = false;
         for (_, fork) in forks {
             let planned = self.derived_to_rebuild(frozen, fork);
@@ -3899,27 +3993,12 @@ impl LuaTypeIndex {
 
     fn rebuild_derived(&mut self, rebuild: DerivedToRebuild) {
         for (decl_id, bases) in rebuild.subclasses {
-            let derives = super_bases(self.supers.get(&decl_id))
-                .cloned()
-                .collect::<HashSet<_>>();
-            for base_id in bases {
-                let listed = self
-                    .sub_types
-                    .get(&base_id)
-                    .is_some_and(|children| children.contains(&decl_id));
-                if derives.contains(&base_id) && !listed {
-                    self.sub_types
-                        .entry(base_id)
-                        .or_default()
-                        .push(decl_id.clone());
-                } else if !derives.contains(&base_id)
-                    && listed
-                    && let Some(children) = self.sub_types.get_mut(&base_id)
-                {
-                    children.retain(|child| *child != decl_id);
-                    if children.is_empty() {
-                        self.sub_types.remove(&base_id);
-                    }
+            let derives = super_bases(self.supers.get(&decl_id)).collect::<ReverseSuperBases>();
+            for (kind, base) in bases {
+                if derives.contains(&(kind, base.clone())) {
+                    self.add_reverse_edge(kind, base, &decl_id);
+                } else {
+                    self.remove_reverse_edge(kind, &base, &decl_id);
                 }
             }
         }
@@ -4055,6 +4134,13 @@ impl LuaTypeIndex {
             }
             FactKey::TypeGenericParams(decl_id) => {
                 derivation::fingerprint_opt(self.generic_params.get(decl_id))
+            }
+            FactKey::HasNominalSubtypeEvidence(decl_id) => {
+                if self.has_nominal_subtype_evidence(decl_id) {
+                    derivation::fingerprint_of(&true)
+                } else {
+                    derivation::ABSENT
+                }
             }
             FactKey::HasSubTypes(decl_id) => {
                 if self
@@ -4343,7 +4429,7 @@ impl LuaIndex for LuaTypeIndex {
         // Only the edges the removed files declared are visited, through the
         // declaring-file index, instead of retaining over every edge.
         let mut pruned_edges = 0;
-        let mut affected_bases: HashSet<LuaTypeDeclId> = HashSet::default();
+        let mut affected_bases = ReverseSuperBases::default();
         for file_id in ordered_removed {
             let Some(records) = self.supers_by_file.remove(&file_id) else {
                 continue;
@@ -4359,8 +4445,8 @@ impl LuaIndex for LuaTypeIndex {
                     }
                     self.super_holders.remove(&edge);
                 }
-                if let LuaType::Ref(base_id) = &entry.value.typ {
-                    affected_bases.insert(base_id.clone());
+                if let Some(base) = reverse_base(&entry.value.typ) {
+                    affected_bases.insert(base);
                 }
                 let Some(supers) = self.supers.get_mut(&child_id) else {
                     continue;
@@ -4380,23 +4466,33 @@ impl LuaIndex for LuaTypeIndex {
             // leaves a base's list only when no surviving edge names it, and
             // each touched list is re-sorted, matching the rebuilt index.
             let mut bases = affected_bases.into_iter().collect::<Vec<_>>();
-            bases.sort_by(LuaTypeDeclId::stable_cmp);
-            for base_id in bases {
-                if let Some(children) = self.sub_types.get_mut(&base_id) {
-                    children.retain(|child_id| {
-                        self.supers.get(child_id).is_some_and(|supers| {
-                            supers.iter().any(|entry| {
-                                matches!(&entry.value.typ, LuaType::Ref(base) if base == &base_id)
-                            })
-                        })
-                    });
-                    children.sort_by(LuaTypeDeclId::stable_cmp);
-                    if children.is_empty() {
-                        self.sub_types.remove(&base_id);
-                        derivation::note_write(|| FactKey::HasSubTypes(base_id.clone()));
-                    }
+            bases.sort_by(|(left_kind, left), (right_kind, right)| {
+                left_kind
+                    .cmp(right_kind)
+                    .then_with(|| left.stable_cmp(right))
+            });
+            for (kind, base) in bases {
+                let map = match kind {
+                    ReverseBase::Ref => &self.sub_types,
+                    ReverseBase::Other => &self.other_sub_types,
+                };
+                let removed = map
+                    .get(&base)
+                    .into_iter()
+                    .flatten()
+                    .filter(|child| {
+                        !super_bases(self.supers.get(child))
+                            .any(|edge| edge == (kind, base.clone()))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+
+                for child in removed {
+                    self.remove_reverse_edge(kind, &base, &child);
                 }
-                derivation::note_write(|| FactKey::SubTypes(base_id.clone()));
+                if let Some(children) = self.reverse_edges_mut(kind).get_mut(&base) {
+                    children.sort_by(LuaTypeDeclId::stable_cmp);
+                }
             }
             // Pruning dropped an edge the cached map may have been derived
             // from; the next read rebuilds it lazily.
@@ -4436,6 +4532,7 @@ impl LuaIndex for LuaTypeIndex {
         self.supers.clear();
         self.supers_by_file.clear();
         self.sub_types.clear();
+        self.other_sub_types.clear();
         self.types.clear();
         self.source_types.clear();
         self.source_decl_locations.clear();
@@ -4518,13 +4615,13 @@ impl LuaTypeIndex {
                             location_kinds.remove(&site);
                             return false;
                         };
-                        holders.retain(|(holder, _)| holder.is_some());
+                        holders.retain(|(holder, _, _)| holder.is_some());
                         if holders.is_empty() {
                             location_holders.remove(&site);
                             location_kinds.remove(&site);
                             return false;
                         }
-                        loc.flag = union_flags(holders);
+                        (loc.flag, loc.origin) = fold_location_holders(holders);
                         true
                     });
                     if decl.get_mut_locations().is_empty() {
@@ -4639,8 +4736,10 @@ impl LuaTypeIndex {
             derivation::note_write(|| FactKey::TypeGenericParams(decl_id.clone()));
         }
         for decl_id in self.sub_types.keys() {
-            derivation::note_write(|| FactKey::SubTypes(decl_id.clone()));
-            derivation::note_write(|| FactKey::HasSubTypes(decl_id.clone()));
+            Self::note_reverse_edge_changed(ReverseBase::Ref, decl_id, true);
+        }
+        for decl_id in self.other_sub_types.keys() {
+            Self::note_reverse_edge_changed(ReverseBase::Other, decl_id, true);
         }
         for (type_id, decls) in &self.type_bound_decls {
             for decl_id in decls {
@@ -4823,10 +4922,14 @@ fn plain_cache_fact(cache: &LuaTypeCache) -> LuaTypeFact {
 }
 
 pub fn get_real_type<'a>(db: &'a DbIndex, typ: &'a LuaType) -> Option<&'a LuaType> {
-    get_real_type_with_depth(db, typ, 0)
+    get_real_type_with_depth::<false>(db, typ, 0)
 }
 
-fn get_real_type_with_depth<'a>(
+fn get_source_real_type<'a>(db: &'a DbIndex, typ: &'a LuaType) -> Option<&'a LuaType> {
+    get_real_type_with_depth::<true>(db, typ, 0)
+}
+
+fn get_real_type_with_depth<'a, const SOURCE_ONLY: bool>(
     db: &'a DbIndex,
     typ: &'a LuaType,
     depth: u32,
@@ -4839,9 +4942,23 @@ fn get_real_type_with_depth<'a>(
 
     match typ {
         LuaType::Ref(type_decl_id) => {
-            let type_decl = db.get_type_index().get_type_decl(type_decl_id)?;
+            let types = db.get_type_index();
+            let type_decl = if SOURCE_ONLY {
+                types.get_source_type_decl(type_decl_id)?
+            } else {
+                types.get_type_decl(type_decl_id)?
+            };
             if type_decl.is_alias() {
-                return get_real_type_with_depth(db, type_decl.get_alias_ref()?, depth + 1);
+                if SOURCE_ONLY {
+                    // SourceTypeDecl covers the authored kind, not the alias body.
+                    // Depend on that body only after proving an authored alias.
+                    derivation::note_type_decl_read(type_decl_id);
+                }
+                return get_real_type_with_depth::<SOURCE_ONLY>(
+                    db,
+                    type_decl.get_alias_ref()?,
+                    depth + 1,
+                );
             }
             Some(typ)
         }
@@ -4964,6 +5081,114 @@ mod super_type_tests {
             (installed_state(&by_field), by_field_conflicts),
             (installed_state(&one_by_one), one_by_one_conflicts)
         );
+    }
+
+    #[test]
+    fn nominal_leaf_observes_direct_generic_and_primitive_super_edges() {
+        let mut index = LuaTypeIndex::new();
+        let base = LuaTypeDeclId::global("LeafProof");
+        let boolean = LuaTypeDeclId::global("boolean");
+        let probe = FactKey::HasNominalSubtypeEvidence(base.clone());
+        let add = |index: &mut LuaTypeIndex, name: &str, file, typ| {
+            assert!(index.add_super_type(
+                LuaTypeDeclId::global(name),
+                FileId::new(file),
+                TextRange::default(),
+                typ,
+            ));
+        };
+        assert!(index.is_nominal_leaf(&base));
+        assert_eq!(index.fact_fingerprint(&probe), derivation::ABSENT);
+        add(
+            &mut index,
+            "GenericLeafChild",
+            2,
+            LuaType::Generic(Arc::new(crate::LuaGenericType::new(
+                base.clone(),
+                vec![LuaType::String],
+            ))),
+        );
+        add(&mut index, "RefLeafChild", 3, LuaType::Ref(base.clone()));
+        add(&mut index, "BoolLeafChild", 4, LuaType::Boolean);
+        assert!(!index.is_nominal_leaf(&base));
+        assert!(!index.is_nominal_leaf(&boolean));
+        assert_ne!(index.fact_fingerprint(&probe), derivation::ABSENT);
+        index.remove(FileId::new(3));
+        assert!(!index.has_direct_sub_types(&base));
+        assert!(!index.is_nominal_leaf(&base));
+        index.remove(FileId::new(4));
+        assert!(index.is_nominal_leaf(&boolean));
+        index.remove(FileId::new(2));
+        assert!(index.is_nominal_leaf(&base));
+        assert_eq!(index.fact_fingerprint(&probe), derivation::ABSENT);
+    }
+
+    #[test]
+    fn nominal_leaf_keeps_a_surviving_generic_edge_after_two_task_installs() {
+        let base = LuaTypeDeclId::global("RebuiltLeafBase");
+        let mut index = LuaTypeIndex::new();
+        let add = |index: &mut LuaTypeIndex, file| {
+            let _recording = derivation::begin(derivation_in(file));
+            assert!(index.add_super_type(
+                LuaTypeDeclId::global("GenericLeafChild"),
+                FileId::new(file),
+                TextRange::default(),
+                LuaType::Generic(Arc::new(crate::LuaGenericType::new(
+                    base.clone(),
+                    vec![LuaType::String],
+                ))),
+            ));
+            derivation::end();
+        };
+        add(&mut index, 1);
+        let frozen = index.task_fork();
+        let mut dropping = frozen.task_fork();
+        dropping.retract_contributions(&derivation_in(1));
+        let mut adding = frozen.task_fork();
+        add(&mut adding, 2);
+        let mut conflicts = vec![Vec::new(); 2];
+        index.install_tasks_reporting(&frozen, vec![(0, dropping), (1, adding)], &mut conflicts);
+        assert!(conflicts.iter().all(Vec::is_empty), "{conflicts:?}");
+        assert!(!index.has_direct_sub_types(&base));
+        assert!(!index.is_nominal_leaf(&base));
+        index.retract_contributions(&derivation_in(2));
+        assert!(index.is_nominal_leaf(&base));
+    }
+
+    #[test]
+    fn loader_support_origin_leaves_with_its_last_proven_holder() {
+        let file = FileId::new(1);
+        let id = LuaTypeDeclId::global("LoaderSupport");
+        let key = FactKey::TypeDeclLocations(id.clone());
+        let new_decl = || {
+            LuaTypeDecl::new(
+                file,
+                TextRange::new(4.into(), 24.into()),
+                "LoaderSupport".into(),
+                LuaDeclTypeKind::Class,
+                LuaTypeFlag::None.into(),
+                id.clone(),
+            )
+        };
+
+        let mut index = LuaTypeIndex::new();
+        index.add_type_decl(file, new_decl());
+        let old = index.fact_fingerprint(&key);
+        for holder in [derivation_in(2), derivation_in(3)] {
+            let _recording = derivation::begin(holder);
+            index.add_type_decl(file, new_decl().with_loader_name_assignment());
+            derivation::end();
+        }
+        assert_ne!(index.fact_fingerprint(&key), old);
+        let origin = |index: &LuaTypeIndex| {
+            index.get_type_decl(&id).unwrap().get_locations()[0].support_syntax_kind()
+        };
+        assert_eq!(origin(&index), glua_parser::LuaSyntaxKind::AssignStat);
+        index.retract_contributions(&derivation_in(2));
+        assert_eq!(origin(&index), glua_parser::LuaSyntaxKind::AssignStat);
+        index.retract_contributions(&derivation_in(3));
+        assert_eq!(origin(&index), glua_parser::LuaSyntaxKind::DocTagClass);
+        assert_eq!(index.fact_fingerprint(&key), old);
     }
 
     /// Adds `child : Base` declared in `file`, as that file's derivation.
@@ -5417,6 +5642,7 @@ mod super_type_tests {
                 file_id: FileId::new(2),
                 range: TextRange::new(0.into(), 5.into()),
                 flag: LuaTypeFlag::Partial.into(),
+                origin: LuaLocationOrigin::Range,
             },
         );
         derivation::end();
@@ -5993,6 +6219,7 @@ crate::db_index::cow_shards::task_fork_fields!(LuaTypeIndex {
     supers => merge_super_entries,
     supers_by_file,
     sub_types => crate::db_index::cow_shards::rebuilt,
+    other_sub_types => crate::db_index::cow_shards::rebuilt,
     decl_type_binds,
     type_bound_decls => crate::db_index::cow_shards::merge_set,
     table_literal_decls,
