@@ -14,7 +14,10 @@ use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use super::{call_site_params, dynamic_field};
+use super::{
+    call_site_params::{self, FormalActual, formal_actual_status},
+    dynamic_field,
+};
 use crate::db_index::derivation::{
     DerivedFact, FactKey, Fingerprint, fingerprint_of, hash_local, in_file,
 };
@@ -86,6 +89,8 @@ pub(crate) enum InstallerRhsSource {
         field: SmolStr,
     },
     Nil,
+    /// A known write whose value cannot be recovered from the call site.
+    Unknown,
     Definition {
         range: TextRange,
         content: Fingerprint,
@@ -99,6 +104,7 @@ impl InstallerRhsSource {
             Self::Nil => 1,
             Self::Definition { .. } => 2,
             Self::ParamField { .. } => 3,
+            Self::Unknown => 4,
         }
     }
 }
@@ -216,6 +222,7 @@ fn hash_installer_rhs<H: Hasher>(rhs: &InstallerRhsSource, state: &mut H) {
             field.hash(state);
         }
         InstallerRhsSource::Nil => 1u8.hash(state),
+        InstallerRhsSource::Unknown => 4u8.hash(state),
         InstallerRhsSource::Definition { range, content } => {
             2u8.hash(state);
             range.len().hash(state);
@@ -1425,25 +1432,30 @@ fn map_forward_rhs(
     call_expr: &glua_parser::LuaCallExpr,
     call_args: &[LuaExpr],
 ) -> Option<InstallerRhsSource> {
+    let actual =
+        |param_idx| formal_actual_status(call_expr, call_args, callee_signature, param_idx);
     match source {
-        InstallerRhsSource::Param { param_idx } => {
-            let Some(actual) =
-                formal_actual_expr_syntax(call_expr, call_args, callee_signature, param_idx)
-            else {
-                return Some(InstallerRhsSource::Nil);
-            };
-            extractor.extract_rhs(&actual)
-        }
+        InstallerRhsSource::Param { param_idx } => match actual(param_idx) {
+            FormalActual::Present(actual) => extractor.extract_rhs(&actual),
+            FormalActual::DefinitelyNil => Some(InstallerRhsSource::Nil),
+            FormalActual::PossiblyExpanded => Some(InstallerRhsSource::Unknown),
+        },
         InstallerRhsSource::ParamField { param_idx, field } => {
-            let Some(actual) =
-                formal_actual_expr_syntax(call_expr, call_args, callee_signature, param_idx)
-            else {
-                return Some(InstallerRhsSource::Nil);
+            let actual = match actual(param_idx) {
+                FormalActual::Present(actual) => unparenthesized_expr_owned(actual),
+                FormalActual::DefinitelyNil => return Some(InstallerRhsSource::Nil),
+                FormalActual::PossiblyExpanded => return Some(InstallerRhsSource::Unknown),
             };
-            let actual = unparenthesized_expr_owned(actual);
             match &actual {
                 LuaExpr::NameExpr(_) => {
                     let param_idx = extractor.resolve_param_index(&actual)?;
+                    if extractor.parameter_field_written_before(
+                        param_idx,
+                        &field,
+                        call_expr.get_range().start(),
+                    ) {
+                        return Some(InstallerRhsSource::Unknown);
+                    }
                     Some(InstallerRhsSource::ParamField { param_idx, field })
                 }
                 LuaExpr::TableExpr(table_expr) => {
@@ -1453,7 +1465,9 @@ fn map_forward_rhs(
                 _ => None,
             }
         }
-        InstallerRhsSource::Nil | InstallerRhsSource::Definition { .. } => Some(source),
+        InstallerRhsSource::Nil
+        | InstallerRhsSource::Unknown
+        | InstallerRhsSource::Definition { .. } => Some(source),
     }
 }
 
@@ -2161,6 +2175,13 @@ impl<'a> InstallerExtractor<'a> {
                     LuaIndexKey::String(token) => SmolStr::new(token.get_value()),
                     _ => return None,
                 };
+                if self.parameter_field_written_before(
+                    param_idx,
+                    &field,
+                    index_expr.get_range().start(),
+                ) {
+                    return Some(InstallerRhsSource::Unknown);
+                }
                 return Some(InstallerRhsSource::ParamField { param_idx, field });
             }
         }
