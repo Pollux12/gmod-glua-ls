@@ -903,18 +903,21 @@ fn get_type_at_flow_walk(
                 // Only an argument can be asserted, and the binder records
                 // what call statements pass: a call passing nothing naming the
                 // variable is passed by without resolving what it calls.
-                if *passed_to_call.get_or_init(|| {
-                    var_ref_passed_to_call(db, tree.get_narrowing_capability(), var_ref_id)
-                }) && let Some(asserted_type) = get_type_after_asserting_call(
-                    db,
-                    tree,
-                    cache,
-                    root,
-                    var_ref_id,
-                    flow_node,
-                    &call_expr,
-                    policy.clone(),
-                )? {
+                if (policy.is_normal() || is_immutable_direct_lexical_decl(db, var_ref_id))
+                    && *passed_to_call.get_or_init(|| {
+                        var_ref_passed_to_call(db, tree.get_narrowing_capability(), var_ref_id)
+                    })
+                    && let Some(asserted_type) = get_type_after_asserting_call(
+                        db,
+                        tree,
+                        cache,
+                        root,
+                        var_ref_id,
+                        flow_node,
+                        &call_expr,
+                        policy.clone(),
+                    )?
+                {
                     return Ok(asserted_type);
                 }
 

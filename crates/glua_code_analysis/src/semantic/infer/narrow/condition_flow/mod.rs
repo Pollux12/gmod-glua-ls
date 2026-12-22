@@ -45,6 +45,14 @@ pub(crate) fn condition_has_concrete_type_evidence(
         crate::FlowNodeKind::FalseCondition(condition) => {
             (condition, InferConditionFlow::FalseCondition)
         }
+        crate::FlowNodeKind::Call(call) => {
+            return call.to_node(root).is_some_and(|call| {
+                asserted_call_type(db, cache, root, var_ref_id, &call).is_some_and(|typ| {
+                    let nominal = condition_nominal_type(db, typ);
+                    !nominal.is_never() && !nominal.is_unknown() && !nominal.is_any()
+                })
+            });
+        }
         _ => return false,
     };
     let Some(condition) = condition.to_node(root) else {

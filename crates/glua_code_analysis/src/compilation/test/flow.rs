@@ -4194,6 +4194,118 @@ _2 = a[1]
         );
     }
 
+    #[gtest]
+    fn review124_asserting_helper_keeps_nil_as_the_only_surviving_arm() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+            ---@param x string|number|nil
+            local function forbid_number(x)
+                if type(x) == "number" then error("no numbers") end
+            end
+            ---@param n number?
+            local function use(n)
+                forbid_number(n)
+                local observed = n
+                print(observed)
+            end
+        "#,
+        );
+        assert_eq!(
+            nth_name_expr_type_from_end(&mut ws, id, "observed", 0),
+            LuaType::Nil
+        );
+    }
+
+    #[gtest]
+    fn review124_asserting_helper_does_not_narrow_mutable_captures() {
+        let mut ws = VirtualWorkspace::new();
+        set_gmod_enabled(&mut ws);
+        def_isvalid_guard(&mut ws);
+        let id = ws.def(&format!(
+            r#"
+            {ASSERT_VALID}
+            ---@param value Entity?
+            local function mutable(value)
+                AssertValid(value)
+                local callback = function()
+                    local mutated_capture = value
+                    print(mutated_capture)
+                end
+                local current = value
+                print(current)
+                value = nil
+                return callback
+            end
+            ---@param value Entity?
+            local function immutable(value)
+                AssertValid(value)
+                return function()
+                    local stable_capture = value
+                    print(stable_capture)
+                end
+            end
+        "#
+        ));
+        for (name, expected) in [
+            ("current", "Entity"),
+            ("stable_capture", "Entity"),
+            ("mutated_capture", "Entity?"),
+        ] {
+            let actual = nth_name_expr_type_from_end(&mut ws, id, name, 0);
+            assert_eq!(ws.humanize_type(actual), expected, "{name}");
+        }
+    }
+
+    #[gtest]
+    fn review124_asserting_helper_makes_a_guessed_parameter_mismatch_concrete() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        set_gmod_enabled(&mut ws);
+        ws.def("---@class IMaterial");
+        let id = ws.def(
+            r#"
+            local function CheckNumber(x)
+                assert(type(x) == "number")
+            end
+            ---@param value table
+            local function takes_table(value) end
+            function use(mat)
+                CheckNumber(mat)
+                takes_table(mat)
+            end
+        "#,
+        );
+        assert!(file_has_diagnostic(
+            &mut ws,
+            id,
+            DiagnosticCode::ParamTypeMismatch
+        ));
+    }
+
+    #[gtest]
+    fn review124_boolean_alias_keeps_the_false_arm_of_a_returned_and() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+            ---@alias Flag boolean
+            ---@param enabled Flag
+            local function select_label(enabled)
+                return enabled and "ok"
+            end
+            ---@type Flag
+            local flag
+            local observed = select_label(flag)
+            print(observed)
+        "#,
+        );
+        let observed = nth_name_expr_type_from_end(&mut ws, id, "observed", 0);
+        let actual = ws.humanize_type(observed);
+        assert!(
+            actual.contains("false") && actual.contains("ok"),
+            "{actual}"
+        );
+    }
+
     /// A helper that other calls pass a nilable value to narrows each caller's
     /// own argument, not by what the other calls passed.
     #[gtest]

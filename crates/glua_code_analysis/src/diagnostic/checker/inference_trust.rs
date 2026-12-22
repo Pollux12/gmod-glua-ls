@@ -477,7 +477,9 @@ fn local_flow_evidence_reaches(
                     return true;
                 }
             }
-            FlowNodeKind::TrueCondition(_) | FlowNodeKind::FalseCondition(_) => {
+            FlowNodeKind::TrueCondition(_)
+            | FlowNodeKind::FalseCondition(_)
+            | FlowNodeKind::Call(_) => {
                 if condition_has_concrete_type_evidence(
                     semantic_model.get_db(),
                     flow_tree,
