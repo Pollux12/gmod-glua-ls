@@ -2211,6 +2211,63 @@ impl DynamicFieldIndex {
         self.has_string_field(owner, field_name, Some(file_id), false)
     }
 
+    /// For diagnostic suppression, keep legacy named writes owner-wide but
+    /// require installed writes to originate in the caller file when scoped.
+    pub(crate) fn has_diagnostic_field(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        caller_file: Option<FileId>,
+        direct: bool,
+    ) -> bool {
+        let Some(caller_file) = caller_file else {
+            return self.has_string_field(owner, field_name, None, direct);
+        };
+        derivation::note_dynamic_field_read(owner, Some(field_name));
+        let definitions = if direct {
+            &self.direct_field_definitions
+        } else {
+            &self.field_definitions
+        };
+        derivation::note_installed_field_read(owner, field_name);
+        let installed = self.installed_fields.get(owner);
+        let raw_slot = installed.and_then(|fields| fields.fields.get(field_name));
+        let escaped = installed_string_key_has_sentinel(field_name);
+        if definitions
+            .get(owner)
+            .and_then(|fields| fields.get(field_name))
+            .is_some_and(|defs| {
+                defs.iter().any(|definition| {
+                    raw_slot.is_none_or(|slot| {
+                        let mut at_definition = slot
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.definition == *definition);
+                        at_definition.next().is_none_or(|first| {
+                            !escaped
+                                && (first.site.file_id == caller_file
+                                    || at_definition.any(|entry| entry.site.file_id == caller_file))
+                        })
+                    })
+                })
+            })
+        {
+            return true;
+        }
+        if !escaped {
+            return false;
+        }
+        let encoded = encode_installed_string_key(field_name);
+        derivation::note_installed_field_read(owner, encoded.as_str());
+        installed
+            .and_then(|fields| fields.fields.get(encoded.as_str()))
+            .is_some_and(|slot| {
+                slot.entries
+                    .iter()
+                    .any(|entry| entry.site.file_id == caller_file)
+            })
+    }
+
     fn has_string_field(
         &self,
         owner: &DynamicFieldOwner,
