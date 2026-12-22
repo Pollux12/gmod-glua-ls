@@ -1123,6 +1123,62 @@ end
     }
 
     #[gtest]
+    fn test_net_payload_snapshot_excludes_writes_after_serialization() {
+        const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#;
+        let send = |before: &str, after_write: &str, after_send: &str| {
+            let source = format!(
+                r#"local payload = {{ stable = true }}
+                {before}
+                net.Start("Msg")
+                net.WriteTable(payload)
+                {after_write}
+                net.Broadcast()
+                {after_send}"#
+            );
+            received(&[&source], RECEIVE, "ret")
+        };
+
+        let missing = send("", "", "");
+        expect_that!(missing.as_str(), not(eq("9")));
+        expect_that!(send("", "", "payload.count = 9"), eq(missing.as_str()));
+        expect_that!(send("", "payload.count = 9", ""), eq(missing.as_str()));
+        expect_that!(
+            send("", "", "if Flag then payload.count = 9 end"),
+            eq(missing.as_str())
+        );
+
+        expect_that!(send("payload.count = 9", "", ""), eq("9"));
+        let conditional = send("if Flag then payload.count = 9 end", "", "");
+        expect_that!(conditional.contains("9"), eq(true), "{conditional}");
+        expect_that!(
+            conditional.contains("nil") || conditional.ends_with('?'),
+            eq(true),
+            "{conditional}"
+        );
+        expect_that!(
+            send("payload.count = 9", "", r#"payload.count = "local only""#),
+            eq("9")
+        );
+    }
+
+    #[gtest]
+    fn test_net_payload_snapshot_keeps_reused_loop_fields_optional() {
+        const SEND: &str = r#"
+            local payload = {}
+            for i = 1, 2 do
+                net.Start("Msg")
+                net.WriteTable(payload)
+                net.Broadcast()
+                payload.count = 9
+            end
+        "#;
+        const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#;
+        let typ = received(&[SEND], RECEIVE, "ret");
+        expect_that!(typ.contains('9'), eq(true), "{typ}");
+        expect_that!(typ.contains("nil") || typ.ends_with('?'), eq(true), "{typ}");
+    }
+
+    #[gtest]
     fn test_net_review3_nested_metatables_keep_only_raw_fields() {
         const EMPTY: &str = r#"
             local prototype = { inherited = 9 }

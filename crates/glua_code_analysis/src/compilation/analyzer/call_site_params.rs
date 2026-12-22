@@ -48,6 +48,7 @@ struct IncludeReturnedMembers {
     reachable: Vec<LuaSignatureId>,
     concrete: Option<Vec<LuaSignatureId>>,
     unreachable: Vec<LuaSignatureId>,
+    optional_receiver: Option<LuaSignatureId>,
 }
 
 #[derive(Debug)]
@@ -3062,8 +3063,13 @@ fn signature_ids_from_call_prefix(
                         concrete
                     };
                     installer_signature_ids = Some(installer);
+                } else if include.optional_receiver.is_some() {
+                    // The separately proved replacement is receiver evidence,
+                    // not an included installer target.
+                    installer_signature_ids = Some(include.reachable.clone());
                 }
                 signature_ids = include.reachable;
+                signature_ids.extend(include.optional_receiver);
                 lookup_kind = SignatureLookupKind::IncludeReturnedMember;
             }
             sort_dedup_signature_ids(&mut signature_ids);
@@ -3236,6 +3242,7 @@ fn include_returned_members(
     else {
         return IncludeReturnedMembers::default();
     };
+    let mut optional_receiver = None;
     let reassigned = file_refs
         .get_decl_references(&decl_id)
         .is_some_and(|references| {
@@ -3245,18 +3252,34 @@ fn include_returned_members(
                     && cell.range.start() < call_position
                     && !write_only_replaces_absent_callback(&root, cell.range, name_expr)
             });
-            replacements.next().is_some_and(|write| {
-                replacements.next().is_some()
-                    || !optional_callback_write_keeps_initializer(
-                        db,
-                        cache,
-                        name_expr,
-                        decl_id,
-                        &root,
-                        write.range,
-                        call_position,
-                    )
-            })
+            let Some(write) = replacements.next() else {
+                return false;
+            };
+            if replacements.next().is_some() {
+                return true;
+            }
+            let Some(assignment) = optional_callback_write_preserving_initializer(
+                db,
+                cache,
+                name_expr,
+                decl_id,
+                &root,
+                write.range,
+                call_position,
+            ) else {
+                return true;
+            };
+            let (vars, values) = assignment.get_var_and_expr_list();
+            if let ([_], [LuaExpr::ClosureExpr(replacement)]) = (vars.as_slice(), values.as_slice())
+                && replacement
+                    .get_params_list()
+                    .and_then(|params| params.get_params().next())
+                    .and_then(|param| param.get_name_token())
+                    .is_some_and(|token| token.get_name_text() == "self")
+            {
+                optional_receiver = Some(LuaSignatureId::from_closure(file_id, replacement));
+            }
+            false
         });
     let Some(index_key) = index_expr.get_index_key() else {
         return IncludeReturnedMembers::default();
@@ -3353,6 +3376,7 @@ fn include_returned_members(
             }
         }
     }
+    members.optional_receiver = optional_receiver;
     members
 }
 
@@ -3512,9 +3536,9 @@ fn unmodified_parameter_signature(
     .then_some(signature_id)
 }
 
-/// Require both a syntactic proof of an optional replacement and the
-/// initializer's reaching definition at this exact call site.
-fn optional_callback_write_keeps_initializer(
+/// Returns the optional replacement assignment only when the original
+/// initializer also reaches this exact call site.
+fn optional_callback_write_preserving_initializer(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     callback: &LuaNameExpr,
@@ -3522,24 +3546,15 @@ fn optional_callback_write_keeps_initializer(
     root: &glua_parser::LuaSyntaxNode,
     write_range: TextRange,
     call_position: TextSize,
-) -> bool {
-    let Some(write) = root
+) -> Option<LuaAssignStat> {
+    let write = root
         .covering_element(write_range)
         .ancestors()
         .find_map(LuaNameExpr::cast)
-        .filter(|name| name.get_range() == write_range)
-    else {
-        return false;
-    };
-    let (Some(assignment), Some(closure)) = (
-        write.ancestors::<LuaAssignStat>().next(),
-        callback.ancestors::<LuaClosureExpr>().next(),
-    ) else {
-        return false;
-    };
-    let Some(body) = closure.get_block() else {
-        return false;
-    };
+        .filter(|name| name.get_range() == write_range)?;
+    let assignment = write.ancestors::<LuaAssignStat>().next()?;
+    let closure = callback.ancestors::<LuaClosureExpr>().next()?;
+    let body = closure.get_block()?;
     let may_skip_write = if let Some(branch) = assignment.ancestors::<LuaIfStat>().next() {
         branch.get_range().end() <= call_position
             && branch.get_else_clause().is_none()
@@ -3566,16 +3581,13 @@ fn optional_callback_write_keeps_initializer(
         optional_local_callback_writer(db, cache, decl_id, &closure, &body, &assignment, callback)
     };
     if !may_skip_write {
-        return false;
+        return None;
     }
-    let Some(tree) = db.get_flow_index().get_flow_tree(&decl_id.file_id) else {
-        return false;
-    };
-    let Some(flow) = tree.get_flow_id(callback.get_syntax_id()) else {
-        return false;
-    };
+    let tree = db.get_flow_index().get_flow_tree(&decl_id.file_id)?;
+    let flow = tree.get_flow_id(callback.get_syntax_id())?;
     tree.reaching_definitions(decl_id, flow)
         .contains(&crate::LuaDefinitionId::Declaration(decl_id))
+        .then_some(assignment)
 }
 
 fn is_only_statement(block: &LuaBlock, range: TextRange) -> bool {
