@@ -3307,6 +3307,51 @@ Menu.Show(42)",
     }
 
     #[test]
+    fn review_round6_126_ordinary_shared_function_includes_narrowed_caller_realms() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let caller = "lua/autorun/sh_branch_callers.lua";
+        let provider = "lua/autorun/sh_branch_provider.lua";
+        let server_provider = "lua/autorun/sh_server_branch_provider.lua";
+        let unguarded = "ReceiveBranchValue(1)\nReceiveServerValue(9)";
+        let branch = r#"
+            if CLIENT then
+                ReceiveBranchValue("client")
+                ReceiveServerValue("not a server call")
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                provider,
+                "function ReceiveBranchValue(value) local shared_value = value end",
+            ),
+            (
+                server_provider,
+                "---@realm server\nfunction ReceiveServerValue(value) local server_value = value end",
+            ),
+            (caller, unguarded),
+        ]);
+        let file = fixture_file(&ws, provider);
+        let server = fixture_file(&ws, server_provider);
+        assert_eq!(ws.local_ty(file, "shared_value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(server, "server_value"), LuaType::Integer);
+
+        let source = format!("{unguarded}\n{branch}");
+        let expected = LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]);
+        ws.def_file(caller, &source);
+        assert_eq!(ws.local_ty(file, "shared_value"), expected);
+        assert_eq!(ws.local_ty(server, "server_value"), LuaType::Integer);
+
+        ws.def_file(caller, unguarded);
+        assert_eq!(ws.local_ty(file, "shared_value"), LuaType::Integer);
+
+        ws.def_file(caller, &source);
+        assert_eq!(ws.local_ty(file, "shared_value"), expected);
+    }
+
+    #[test]
     fn named_callback_evidence_respects_registrar_and_handler_realms() {
         let mut ws = VirtualWorkspace::new();
         let mut config = Emmyrc::default();

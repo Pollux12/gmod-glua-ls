@@ -731,8 +731,13 @@ fn collect_ordinary_params(
         return;
     }
     let realms = db.get_gmod_infer_index();
-    if realms.get_state_mask_at_offset(&file, call.get_position())
-        != realms.get_state_mask_at_offset(&id.get_file_id(), id.get_position())
+    let caller = realms.get_state_mask_at_offset(&file, call.get_position());
+    let callee = realms.get_state_mask_at_offset(&id.get_file_id(), id.get_position());
+    // A realm-specific caller can still reach a shared function. Keep the
+    // effective annotation check below so a lexical match cannot cross realms.
+    if caller != callee
+        && !(matches!(caller, GmodStateMask::CLIENT | GmodStateMask::SERVER)
+            && callee == GmodStateMask::SHARED)
     {
         return;
     }
