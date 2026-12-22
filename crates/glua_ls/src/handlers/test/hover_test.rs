@@ -4916,4 +4916,111 @@ Config.StartingMoney = 100
         verify_that!(updated, contains_substring("= 5"))?;
         Ok(())
     }
+
+    fn flow_hover_workspace() -> ProviderVirtualWorkspace {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = ws.get_emmyrc();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def(
+            r#"
+                ---@class Entity
+                ---@class NULL : Entity
+            "#,
+        );
+        ws.def(
+            r#"
+                ---@param value any
+                ---@return TypeGuard<any>
+                ---@return_cast value -NULL
+                ---@[valid_guard]
+                function IsValid(value) end
+            "#,
+        );
+        ws
+    }
+
+    #[gtest]
+    fn conditional_helper_hover_narrowing_follows_helper_edits() -> Result<()> {
+        const HELPER: &str = "lua/autorun/sh_conditional.lua";
+        const CONDITIONAL: &str = "function HelperOkay(ent) return IsValid(ent) end";
+        let mut ws = flow_hover_workspace();
+        ws.def_file(HELPER, CONDITIONAL);
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                ---@return Entity?
+                local function find() end
+
+                local function use()
+                    local value = find()
+                    if HelperOkay(value) then
+                        print(<??>value)
+                    end
+                end
+            "#,
+        )?;
+        let file_id = ws.def_file("lua/autorun/sh_conditional_use.lua", &content);
+        let hover = |ws: &ProviderVirtualWorkspace| extract_hover_markdown(ws, file_id, position);
+
+        let narrowed = hover(&ws);
+        assert!(
+            narrowed.contains("local value: Entity") && !narrowed.contains("local value: Entity?"),
+            "conditional helper should narrow hover, got: {narrowed}"
+        );
+        ws.def_file(HELPER, "function HelperOkay(ent) print(ent) end");
+        let edited = hover(&ws);
+        assert!(
+            edited.contains("local value: Entity?"),
+            "editing away the guard should restore the nullable hover, got: {edited}"
+        );
+        ws.def_file(HELPER, CONDITIONAL);
+        let reverted = hover(&ws);
+        assert!(
+            reverted.contains("local value: Entity") && !reverted.contains("local value: Entity?"),
+            "reverting the helper should restore narrowing, got: {reverted}"
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn asserting_helper_hover_narrowing_follows_helper_edits() -> Result<()> {
+        const HELPER: &str = "lua/autorun/sh_assert.lua";
+        const ASSERTING: &str = "function AssertValid(ent) assert(IsValid(ent)) end";
+        let mut ws = flow_hover_workspace();
+        ws.def_file(HELPER, ASSERTING);
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                ---@return Entity?
+                local function find() end
+
+                local function use()
+                    local value = find()
+                    AssertValid(value)
+                    print(<??>value)
+                end
+            "#,
+        )?;
+        let file_id = ws.def_file("lua/autorun/sh_assert_use.lua", &content);
+        let hover = |ws: &ProviderVirtualWorkspace| extract_hover_markdown(ws, file_id, position);
+
+        let narrowed = hover(&ws);
+        assert!(
+            narrowed.contains("local value: Entity") && !narrowed.contains("local value: Entity?"),
+            "asserting helper should narrow hover, got: {narrowed}"
+        );
+        ws.def_file(HELPER, "function AssertValid(ent) print(ent) end");
+        let edited = hover(&ws);
+        assert!(
+            edited.contains("local value: Entity?"),
+            "editing away the assertion should restore the nullable hover, got: {edited}"
+        );
+        ws.def_file(HELPER, ASSERTING);
+        let reverted = hover(&ws);
+        assert!(
+            reverted.contains("local value: Entity") && !reverted.contains("local value: Entity?"),
+            "reverting the helper should restore narrowing, got: {reverted}"
+        );
+        Ok(())
+    }
 }

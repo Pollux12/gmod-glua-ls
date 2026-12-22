@@ -3,7 +3,8 @@ mod call_flow;
 mod index_flow;
 
 pub(crate) use binary_flow::type_name_test;
-pub(crate) use call_flow::presence_guard_target;
+pub(super) use call_flow::{asserted_call_type, get_type_after_asserting_call};
+pub(crate) use call_flow::{presence_guard_target, type_guard_target_expr};
 
 use std::sync::Arc;
 
@@ -43,6 +44,14 @@ pub(crate) fn condition_has_concrete_type_evidence(
         }
         crate::FlowNodeKind::FalseCondition(condition) => {
             (condition, InferConditionFlow::FalseCondition)
+        }
+        crate::FlowNodeKind::Call(call) => {
+            return call.to_node(root).is_some_and(|call| {
+                asserted_call_type(db, cache, root, var_ref_id, &call).is_some_and(|typ| {
+                    let nominal = condition_nominal_type(db, typ);
+                    !nominal.is_never() && !nominal.is_unknown() && !nominal.is_any()
+                })
+            });
         }
         _ => return false,
     };

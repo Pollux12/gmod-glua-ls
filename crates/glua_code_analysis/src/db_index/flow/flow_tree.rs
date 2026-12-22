@@ -86,6 +86,13 @@ pub struct FileNarrowingCapability {
     /// respectively to stay sound.
     pub has_opaque_name_target: bool,
     pub has_opaque_index_target: bool,
+    /// Names a call statement passes as an argument, which a callee that
+    /// asserts it narrows once the call returns. Separate from
+    /// `referenced_names` so a call passing a name never widens what a
+    /// condition is taken to narrow.
+    pub call_argument_names: CompactNameSet,
+    /// Access paths a call statement passes as an argument.
+    pub call_argument_paths: CompactNameSet,
 }
 
 /// Names hash by their text: an interned name hashes its pointer, which a name
@@ -97,6 +104,10 @@ impl Hash for FileNarrowingCapability {
             .hash(state);
         self.has_opaque_name_target.hash(state);
         self.has_opaque_index_target.hash(state);
+        unordered_fingerprint(self.call_argument_names.iter().map(|name| name.as_str()))
+            .hash(state);
+        unordered_fingerprint(self.call_argument_paths.iter().map(|path| path.as_str()))
+            .hash(state);
     }
 }
 
@@ -112,7 +123,20 @@ impl FileNarrowingCapability {
             referenced_index_paths,
             has_opaque_name_target,
             has_opaque_index_target,
+            call_argument_names: CompactNameSet::default(),
+            call_argument_paths: CompactNameSet::default(),
         }
+    }
+
+    /// The same capability, also recording what call statements pass.
+    pub fn with_call_arguments(
+        mut self,
+        call_argument_names: CompactNameSet,
+        call_argument_paths: CompactNameSet,
+    ) -> Self {
+        self.call_argument_names = call_argument_names;
+        self.call_argument_paths = call_argument_paths;
+        self
     }
 
     /// Whether a bare-name reference (`VarRef`/`SelfRef`/`GlobalName`) named
@@ -129,6 +153,17 @@ impl FileNarrowingCapability {
     /// Whether an index reference with access `path` could be narrowed.
     pub fn index_path_can_be_narrowed(&self, path: &ArcIntern<SmolStr>) -> bool {
         self.has_opaque_index_target || self.referenced_index_paths.contains(path)
+    }
+
+    /// Whether a call statement passes the bare name `name`, so a callee that
+    /// asserts it could narrow it.
+    pub fn name_is_passed_to_call(&self, name: &str) -> bool {
+        self.call_argument_names.contains_str(name)
+    }
+
+    /// Whether a call statement passes the access path `path`.
+    pub fn path_is_passed_to_call(&self, path: &ArcIntern<SmolStr>) -> bool {
+        self.call_argument_paths.contains(path)
     }
 }
 
