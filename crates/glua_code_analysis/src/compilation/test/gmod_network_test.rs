@@ -1162,6 +1162,34 @@ end
     }
 
     #[gtest]
+    fn test_net_payload_snapshot_requires_execution_evidence_for_helper_writes() {
+        const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#;
+        let helper = r#"
+            local payload = {}
+            local function fill()
+                payload.count = 9
+            end
+            net.Start("Msg")
+            net.WriteTable(payload)
+            net.Broadcast()
+        "#;
+        let optional = received(&[helper], RECEIVE, "ret");
+        expect_that!(
+            optional.contains("nil") || optional.ends_with('?'),
+            eq(true),
+            "{optional}"
+        );
+
+        // A direct write still gives the receiver a required field.
+        const DIRECT: &str = r#"
+            local payload = {}
+            payload.count = 9
+            net.Start("Msg") net.WriteTable(payload) net.Broadcast()
+        "#;
+        expect_that!(received(&[DIRECT], RECEIVE, "ret"), eq("9"));
+    }
+
+    #[gtest]
     fn test_net_payload_snapshot_keeps_reused_loop_fields_optional() {
         const SEND: &str = r#"
             local payload = {}
