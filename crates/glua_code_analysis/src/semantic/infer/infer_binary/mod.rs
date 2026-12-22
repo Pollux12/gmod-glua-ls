@@ -410,18 +410,30 @@ fn infer_binary_expr_add(
         };
     }
 
-    // A value we know nothing about takes the other operand's type, unless that
-    // operand's own `__add` is what runs for a `nil`.
-    let nil_has_operator = |nil_side: &LuaType, other: &LuaType| {
-        nil_side.is_nil() && has_operator_taking_nil(db, other, BinaryOperator::OpAdd)
+    let sum_with_unknown = |unknown_side: &LuaType, other: &LuaType| {
+        if unknown_side.is_nil() && has_operator_taking_nil(db, other, BinaryOperator::OpAdd) {
+            None
+        } else if other.is_number()
+            || matches!(other, LuaType::DocIntegerConst(_))
+            || other.is_custom_type()
+        {
+            Some(other.clone())
+        } else if other.is_string() {
+            Some(LuaType::Number)
+        } else {
+            Some(LuaType::Unknown)
+        }
     };
-    match (
+    let sum = match (
         left.is_nil() || left.is_any() || left.is_unknown(),
         right.is_nil() || right.is_any() || right.is_unknown(),
     ) {
-        (true, false) if !nil_has_operator(&left, &right) => return Ok(right),
-        (false, true) if !nil_has_operator(&right, &left) => return Ok(left),
-        _ => {}
+        (true, false) => sum_with_unknown(&left, &right),
+        (false, true) => sum_with_unknown(&right, &left),
+        _ => None,
+    };
+    if let Some(sum) = sum {
+        return Ok(sum);
     }
 
     infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Add, site)

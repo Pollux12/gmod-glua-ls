@@ -120,12 +120,27 @@ fn instantiate_merge_call(db: &DbIndex, operands: &[LuaType]) -> LuaType {
         right_map.entry(member.key).or_insert(member.typ);
     }
 
+    // Tuple enumeration describes the open tail as an integer index, not a
+    // literal field. Keep it readable by both ordinary indexing and RawGet.
+    let tail_key = LuaMemberKey::ExprType(Box::new(LuaType::Integer));
+    let left_tail = matches!(operands[0], LuaType::Tuple(_))
+        .then(|| left_map.remove(&tail_key))
+        .flatten();
+    let right_tail = matches!(operands[1], LuaType::Tuple(_))
+        .then(|| right_map.remove(&tail_key))
+        .flatten();
+
     let mut fields = left_map;
     for (k, v) in right_map {
         fields.insert(k, v);
     }
+    let index_access = right_tail
+        .or(left_tail)
+        .map(|tail| (LuaType::Integer, tail))
+        .into_iter()
+        .collect();
 
-    LuaType::Object(LuaObjectType::new_with_fields(fields, Vec::new()).into())
+    LuaType::Object(LuaObjectType::new_with_fields(fields, index_access).into())
 }
 
 fn resolve_literal_operand(
@@ -292,6 +307,22 @@ fn instantiate_unpack_call(db: &DbIndex, operands: &[LuaType]) -> LuaType {
                 } else {
                     break;
                 }
+            }
+            let open = members
+                .iter()
+                .filter(|(key, _)| {
+                    matches!(
+                        key,
+                        LuaMemberKey::ExprType(t)
+                            if matches!(t.as_ref(), LuaType::Integer | LuaType::Number)
+                    )
+                })
+                .flat_map(|(_, infos)| infos.iter().map(|info| info.typ.clone()))
+                .reduce(|left, right| TypeOps::Union.apply(db, &left, &right));
+            if let Some(open) = open {
+                multi_types.push(LuaType::Variadic(
+                    VariadicType::Base(TypeOps::Union.apply(db, &open, &LuaType::Nil)).into(),
+                ));
             }
 
             LuaType::Variadic(VariadicType::Multi(multi_types).into())

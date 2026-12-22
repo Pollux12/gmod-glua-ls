@@ -1722,6 +1722,26 @@ return t
         ));
     }
 
+    #[test]
+    fn test_union_with_unknown_checks_local_initializer_concrete_members() {
+        for (expected, mismatch) in [("boolean", true), ("string", false)] {
+            let mut ws = VirtualWorkspace::new();
+            let code = format!(
+                r#"
+                ---@type string|unknown
+                local value
+                ---@type {expected}
+                local target = value
+                "#
+            );
+            assert_eq!(
+                ws.check_code_for(DiagnosticCode::AssignTypeMismatch, &code),
+                !mismatch,
+                "expected {expected}"
+            );
+        }
+    }
+
     // A local first assigned after the closure is declared must not be treated as nil inside it; binding it to nil made `active.fade` resolve to `never` and report a false mismatch.
     #[test]
     fn test_rc2_upvalue_assigned_after_closure_decl() {
