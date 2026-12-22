@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod test {
+    use glua_parser::LuaAstNode;
     use lsp_types::NumberOrString;
     use rowan::{TextRange, TextSize};
     use tokio_util::sync::CancellationToken;
@@ -463,7 +464,8 @@ local missing = Registry.Missing
         };
         let _ = lib_id;
 
-        ws.def_file(lib_path, &source.replace("return x + 1", "return x + 2"));
+        let edited_source = source.replace("return x + 1", "return x + 2");
+        ws.def_file(lib_path, &edited_source);
         assert_eq!(
             ws.analysis
                 .compilation
@@ -473,10 +475,11 @@ local missing = Registry.Missing
             "editing an unrelated closure must not replay call-site params"
         );
 
-        let unrelated_installer = source.replace(
+        let unrelated_installer = edited_source.replace(
             "local function Unrelated(x)\n    return x + 2\nend",
             "local function Unrelated(x)\n    Registry[x.Name] = x\n    return x + 2\nend",
         );
+        assert_ne!(unrelated_installer, edited_source);
         ws.def_file(lib_path, &unrelated_installer);
         assert_eq!(
             ws.analysis
@@ -1507,6 +1510,10 @@ local in_caller = M.Registry.Siren.Volume
             "the call-site file should list the installed field"
         );
         assert!(
+            !names_for(lib_id).contains(&"Siren".to_string()),
+            "the definition file must not list the caller's installed field"
+        );
+        assert!(
             !names_for(other_id).contains(&"Siren".to_string()),
             "another file must not list the installed field when dynamic_fields_global=false"
         );
@@ -1590,7 +1597,7 @@ local missing = META.Part
 local function Register(data)
     Registry[data.Name] = data
 end
-local before = Registry.Siren
+local before = Registry.Siren.Volume
 Register({ Name = "Siren", Volume = 10 })
 local after = Registry.Siren.Volume
 "#;
@@ -2341,6 +2348,168 @@ local volume = Registry.Maybe.Volume
             type_contains_integer_literal(&volume_type, 10),
             "conditional registration should still resolve its value: {volume_type:?}"
         );
+    }
+    #[test]
+    fn review_122_conditional_calls_keep_installed_entries_optional() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_review122_conditional.lua",
+            r#"
+            local Registry = {}
+            local function Put(key, value)
+                Registry[key] = value
+            end
+            local function ForwardWithReturn(key, value, skip)
+                if skip then return end
+                Put(key, value)
+            end
+            local function ForwardWithGuard(key, value, enabled)
+                local ignored = enabled and Put(key, value)
+            end
+            ForwardWithReturn("Early", { Value = 1 }, unknown_flag)
+            ForwardWithGuard("Guard", { Value = 2 }, unknown_flag)
+            local ignored = unknown_flag and Put("Direct", { Value = 3 })
+            Put("Certain", { Value = 4 })
+            local early = Registry.Early
+            local guard = Registry.Guard
+            local short = Registry.Direct
+            local certain = Registry.Certain
+            if unknown_flag then return end
+            Put("Chunk", { Value = 5 })
+            "#,
+        );
+        for label in ["early", "guard", "short"] {
+            let typ = ws.local_ty(file, label);
+            assert!(typ.is_nullable(), "{label}: {typ:?}");
+        }
+        let control = ws.local_ty(file, "certain");
+        assert!(!control.is_nullable(), "{control:?}");
+        let db = ws.analysis.compilation.get_db();
+        let i = db.get_dynamic_field_index();
+        let syntax = db.get_vfs().get_syntax_tree(&file).unwrap();
+        let chunk_call = syntax
+            .get_red_root()
+            .descendants()
+            .filter_map(glua_parser::LuaCallExpr::cast)
+            .find(|call| call.get_text().contains("Put(\"Chunk\""))
+            .unwrap();
+        let site = crate::InFiled::new(file, chunk_call.get_range());
+        let record = i.get_installed_site(&site).expect("chunk call recorded");
+        assert!(
+            record
+                .bindings
+                .iter()
+                .any(|binding| binding.field_name == "Chunk" && binding.conditional)
+        );
+    }
+
+    #[test]
+    fn review_122_rebound_key_is_not_substituted_with_the_original_argument() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_review122_rebind.lua",
+            r#"
+            local Registry = {}
+            local function Register(key, value)
+                key = "actual"
+                Registry[key] = value
+            end
+            Register("requested", 12)
+            local requested = Registry.requested
+            "#,
+        );
+        let ty = ws.local_ty(file, "requested");
+        assert!(!type_contains_integer_literal(&ty, 12), "{ty:?}");
+    }
+
+    #[test]
+    fn review_122_mixed_key_union_retains_absent_alternative() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_review122_mixed_keys.lua",
+            r#"
+            local Slots = {}
+            local function Put(key, value)
+                Slots[key] = value
+            end
+            Put(1, { Value = 10 })
+            ---@type 1|true
+            local key
+            local maybe = Slots[key]
+            Put(true, { Value = 20 })
+            local both = Slots[key]
+            local numbered = Slots[1].Value
+            "#,
+        );
+        let maybe = ws.local_ty(file, "maybe");
+        assert!(maybe.is_nullable(), "{maybe:?}");
+        let both = ws.local_ty(file, "both");
+        assert!(!both.is_nullable(), "{both:?}");
+        let numbered = ws.local_ty(file, "numbered");
+        assert!(type_contains_integer_literal(&numbered, 10), "{numbered:?}");
+    }
+
+    #[test]
+    fn review_122_type_guard_can_exclude_installed_field_alternatives() {
+        let mut ws = workspace();
+        ws.def_gmod_type_predicates();
+        let file = ws.def_file(
+            "lua/autorun/sh_review122_guard.lua",
+            r#"
+            local Registry = { Value = 10 }
+            local function Put(key, value)
+                Registry[key] = value
+            end
+            if unknown_flag then Put("Value", "text") end
+            local unguarded = Registry.Value
+            if isnumber(Registry.Value) then
+                local number_only = Registry.Value
+            end
+            "#,
+        );
+        let unguarded = ws.humanize_type(ws.local_ty(file, "unguarded"));
+        assert!(
+            unguarded.contains("text") || unguarded.contains("string"),
+            "{unguarded}"
+        );
+        let guarded = ws.humanize_type(ws.local_ty(file, "number_only"));
+        assert!(
+            !guarded.contains("text") && !guarded.contains("string"),
+            "{guarded}"
+        );
+        assert!(
+            guarded.contains("10") || guarded.contains("number") || guarded.contains("integer"),
+            "{guarded}"
+        );
+    }
+    #[test]
+    fn review_122_projected_installer_value_respects_the_call_realm() {
+        let mut ws = workspace();
+        ws.def_file(
+            "lua/autorun/sh_review122_projection.lua",
+            r#"
+            ReviewData = {}
+            ReviewRegistry = {}
+            function ReviewRegister(key, payload)
+                ReviewRegistry[key] = payload.Value
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/client/review122_projection.lua",
+            "ReviewData.Value = \"client\"",
+        );
+        let file = ws.def_file(
+            "lua/autorun/server/review122_projection.lua",
+            r#"
+            ReviewData.Value = 42
+            ReviewRegister("Server", ReviewData)
+            local value = ReviewRegistry.Server
+            "#,
+        );
+        let value = ws.local_ty(file, "value");
+        assert!(type_contains_integer_literal(&value, 42), "{value:?}");
+        assert!(!ws.humanize_type(value).contains("client"));
     }
 }
 
@@ -4340,7 +4509,7 @@ function WorldToLocal(pos, ang, pos2, ang2) end
         let with_jump = PAC3_VIEW.replacen(
             position_install,
             &format!(
-                "if RuntimeSetting then goto after_pos end\\n{position_install}\\n::after_pos::"
+                "if RuntimeSetting then goto after_pos end\n{position_install}\n::after_pos::"
             ),
             1,
         );
@@ -4352,6 +4521,14 @@ function WorldToLocal(pos, ang, pos2, ang2) end
             "an earlier direct chunk installer must make the read nonnil: {direct:?}"
         );
         let (jumped, jumped_file, _) = build_pac3(&with_jump);
+        let tree = jumped
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_syntax_tree(&jumped_file)
+            .unwrap();
+        assert!(tree.get_errors().is_empty(), "{:?}", tree.get_errors());
         let skipped = jumped.local_ty(jumped_file, "update_read_pos");
         assert!(
             !mentions_type(&skipped, "Vector") || skipped.is_nullable(),

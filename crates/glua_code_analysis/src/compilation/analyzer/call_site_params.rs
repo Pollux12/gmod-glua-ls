@@ -1612,6 +1612,120 @@ impl InstallerKeyEval {
     }
 }
 
+// An over-budget result is open, never a truncated finite set of keys.
+const MAX_INSTALLER_CONCAT_KEYS: usize = 128;
+const MAX_INSTALLER_CONCAT_BYTES: usize = 64 * 1024;
+
+fn concat_installer_keys(parts: impl IntoIterator<Item = InstallerKeyEval>) -> InstallerKeyEval {
+    let mut prefixes = vec![smol_str::SmolStr::new("")];
+    let mut open = false;
+    for part in parts {
+        open |= part.open;
+        if prefixes.is_empty() {
+            continue;
+        }
+        let mut suffixes = part
+            .values
+            .iter()
+            .filter_map(InstallerKeyValue::concat_text)
+            .take(MAX_INSTALLER_CONCAT_KEYS + 1)
+            .collect::<Vec<_>>();
+        if suffixes.len() > MAX_INSTALLER_CONCAT_KEYS {
+            return InstallerKeyEval::unknown();
+        }
+        suffixes.sort_unstable();
+        suffixes.dedup();
+        if suffixes.is_empty() {
+            prefixes.clear();
+            continue;
+        }
+        let Some(capacity) = installer_concat_capacity(&prefixes, &suffixes) else {
+            return InstallerKeyEval::unknown();
+        };
+        let mut result = Vec::with_capacity(capacity);
+        for prefix in &prefixes {
+            for suffix in &suffixes {
+                let mut value = String::with_capacity(prefix.len() + suffix.len());
+                value.push_str(prefix.as_str());
+                value.push_str(suffix.as_str());
+                result.push(smol_str::SmolStr::new(value));
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        prefixes = result;
+    }
+    InstallerKeyEval {
+        values: prefixes
+            .into_iter()
+            .map(InstallerKeyValue::String)
+            .collect(),
+        may_be_nil: false,
+        open,
+    }
+}
+
+fn installer_concat_capacity(
+    prefixes: &[smol_str::SmolStr],
+    suffixes: &[smol_str::SmolStr],
+) -> Option<usize> {
+    let count = prefixes.len().checked_mul(suffixes.len())?;
+    if count > MAX_INSTALLER_CONCAT_KEYS {
+        return None;
+    }
+    let bytes = |parts: &[smol_str::SmolStr]| {
+        parts
+            .iter()
+            .try_fold(0usize, |total, part| total.checked_add(part.len()))
+    };
+    let bytes_from_prefixes = bytes(prefixes)?.checked_mul(suffixes.len())?;
+    let bytes_from_suffixes = bytes(suffixes)?.checked_mul(prefixes.len())?;
+    (bytes_from_prefixes.checked_add(bytes_from_suffixes)? <= MAX_INSTALLER_CONCAT_BYTES)
+        .then_some(count)
+}
+
+#[cfg(test)]
+mod installer_concat_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_concatenation_retains_all_keys() {
+        let keys = |part: &[&str]| {
+            InstallerKeyEval::values(
+                part.iter()
+                    .map(|word| InstallerKeyValue::String((*word).into()))
+                    .collect(),
+            )
+        };
+        let result = concat_installer_keys([keys(&["CAR_", "BUS_"]), keys(&["red", "blue"])]);
+        assert!(!result.open);
+        assert_eq!(
+            result.values,
+            ["BUS_blue", "BUS_red", "CAR_blue", "CAR_red"]
+                .map(|key| InstallerKeyValue::String(key.into()))
+        );
+    }
+
+    #[test]
+    fn concats_over_the_key_budget_remain_open_without_partial_keys() {
+        let mut prefixes = vec!["prefix".into(); MAX_INSTALLER_CONCAT_KEYS];
+        let suffixes = vec!["suffix".into()];
+        assert_eq!(
+            installer_concat_capacity(&prefixes, &suffixes),
+            Some(MAX_INSTALLER_CONCAT_KEYS)
+        );
+        prefixes.push("extra".into());
+        assert!(installer_concat_capacity(&prefixes, &suffixes).is_none());
+        let alternatives = InstallerKeyEval::values(
+            (0..=MAX_INSTALLER_CONCAT_KEYS)
+                .map(|key| InstallerKeyValue::Integer(key as i64))
+                .collect(),
+        );
+        let result = concat_installer_keys([alternatives]);
+        assert!(result.open && result.values.is_empty());
+    }
+}
+
 fn installer_key_eval_for_source(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1649,47 +1763,9 @@ fn installer_key_eval_for_source(
                 FormalActual::PossiblyExpanded => InstallerKeyEval::unknown(),
             }
         }
-        InstallerKeySource::Concat { parts } => {
-            let mut prefix_values: Vec<smol_str::SmolStr> = vec![smol_str::SmolStr::new("")];
-            let mut open = false;
-            for part in parts {
-                let eval = installer_key_eval_for_source(
-                    db, cache, file_id, call_expr, call_args, signature, part,
-                );
-                open |= eval.open;
-                let texts = eval
-                    .values
-                    .iter()
-                    .filter_map(InstallerKeyValue::concat_text)
-                    .collect::<Vec<_>>();
-                if texts.is_empty() {
-                    prefix_values.clear();
-                    continue;
-                }
-                if prefix_values.is_empty() {
-                    continue;
-                }
-                let mut combined =
-                    Vec::with_capacity(prefix_values.len().saturating_mul(texts.len()));
-                for prefix in &prefix_values {
-                    for suffix in &texts {
-                        let mut value = String::with_capacity(prefix.len() + suffix.len());
-                        value.push_str(prefix.as_str());
-                        value.push_str(suffix.as_str());
-                        combined.push(smol_str::SmolStr::new(value));
-                    }
-                }
-                prefix_values = combined;
-            }
-            InstallerKeyEval {
-                values: prefix_values
-                    .into_iter()
-                    .map(InstallerKeyValue::String)
-                    .collect(),
-                may_be_nil: false,
-                open,
-            }
-        }
+        InstallerKeySource::Concat { parts } => concat_installer_keys(parts.iter().map(|part| {
+            installer_key_eval_for_source(db, cache, file_id, call_expr, call_args, signature, part)
+        })),
         InstallerKeySource::ToString { inner } => {
             let eval = installer_key_eval_for_source(
                 db, cache, file_id, call_expr, call_args, signature, inner,
