@@ -1663,7 +1663,26 @@ fn payload_metatable_backing(db: &DbIndex, file_id: FileId, value: &LuaExpr) -> 
     backing
 }
 
-fn payload_metatable_operand(db: &DbIndex, file_id: FileId, mut value: LuaExpr) -> Option<LuaExpr> {
+fn payload_metatable_operand(db: &DbIndex, file_id: FileId, value: LuaExpr) -> Option<LuaExpr> {
+    let LuaExpr::CallExpr(call) = stable_payload_value(db, file_id, value)? else {
+        return None;
+    };
+    if !crate::compilation::analyzer::is_bound_setmetatable_call(db, file_id, &call) {
+        return None;
+    }
+    if let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr()
+        && !crate::compilation::analyzer::is_unshadowed_metatable_name(db, file_id, &name)
+    {
+        return None;
+    }
+    let args = call.get_args_list()?;
+    let mut args = args.get_args();
+    let backing = args.next()?;
+    args.next()?;
+    args.next().is_none().then_some(backing)
+}
+
+fn stable_payload_value(db: &DbIndex, file_id: FileId, mut value: LuaExpr) -> Option<LuaExpr> {
     let refs = db.get_reference_index();
     loop {
         match value {
@@ -1685,26 +1704,46 @@ fn payload_metatable_operand(db: &DbIndex, file_id: FileId, mut value: LuaExpr) 
                 }
                 value = initializer;
             }
-            LuaExpr::CallExpr(call) => {
-                if !crate::compilation::analyzer::is_bound_setmetatable_call(db, file_id, &call) {
-                    return None;
-                }
-                if let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr()
-                    && !crate::compilation::analyzer::is_unshadowed_metatable_name(
-                        db, file_id, &name,
-                    )
-                {
-                    return None;
-                }
-                let args = call.get_args_list()?;
-                let mut args = args.get_args();
-                let backing = args.next()?;
-                args.next()?;
-                return args.next().is_none().then_some(backing);
-            }
-            _ => return None,
+            _ => return Some(value),
         }
     }
+}
+
+/// A stable payload initialized in the write's own block is fresh for each
+/// execution of that block. Do not assume source order for tables reused by
+/// a closure or an outer loop, or where a label can skip the initialization.
+fn payload_is_fresh_in_write_block(
+    db: &DbIndex,
+    file_id: FileId,
+    call: &LuaCallExpr,
+    range: &InFiled<TextRange>,
+) -> bool {
+    if range.file_id != file_id || range.value.end() > call.get_position() {
+        return false;
+    }
+    let Some((block, stat)) = call_stat_in_block(call) else {
+        return false;
+    };
+    if !block.get_range().contains_range(range.value) {
+        return false;
+    }
+    let Some(value) = call
+        .get_args_list()
+        .and_then(|args| args.get_args().next())
+        .and_then(|value| stable_payload_value(db, file_id, value))
+    else {
+        return false;
+    };
+    let value = payload_metatable_backing(db, file_id, &value).unwrap_or(value);
+    let Some(LuaExpr::TableExpr(literal)) = stable_payload_value(db, file_id, value) else {
+        return false;
+    };
+    if literal.get_range() != range.value || literal.ancestors::<LuaBlock>().next() != Some(block) {
+        return false;
+    }
+    !std::iter::successors(stat.syntax().prev_sibling(), |node| node.prev_sibling())
+        .take_while(|node| node.text_range().start() >= range.value.end())
+        .any(|node| matches!(LuaStat::cast(node), Some(LuaStat::LabelStat(_))))
 }
 
 fn snapshot_payload_type(
@@ -1728,12 +1767,33 @@ fn snapshot_payload_type(
             // A cyclic table cannot be copied over the wire.
             memo.insert(typ.clone(), LuaType::Table);
             let mut own = std::collections::BTreeMap::<_, (Vec<_>, bool)>::new();
+            let mut fresh_in_write_block = None;
             for member in db
                 .get_member_index()
                 .get_members(&crate::LuaMemberOwner::Element(range.clone()))
                 .into_iter()
                 .flatten()
             {
+                let later_in_source = member.is_assignment_define()
+                    && member.get_file_id() == file_id
+                    && member.get_range().start() >= call.get_range().end();
+                if later_in_source
+                    && *fresh_in_write_block.get_or_insert_with(|| {
+                        payload_is_fresh_in_write_block(db, file_id, call, range)
+                    })
+                    && db
+                        .get_member_index()
+                        .member_function_scope_range(member.get_id())
+                        == call
+                            .ancestors::<LuaClosureExpr>()
+                            .next()
+                            .map(|expr| expr.get_range())
+                {
+                    // WriteTable copies the current bytes, not the table's
+                    // state when the message is eventually broadcast.
+                    continue;
+                }
+
                 let typ = db
                     .get_type_index()
                     .get_type_cache(&member.get_id().into())
@@ -1741,7 +1801,8 @@ fn snapshot_payload_type(
                     .unwrap_or(LuaType::Unknown);
                 let (types, present) = own.entry(member.get_key().clone()).or_default();
                 types.push(typ);
-                *present = *present || payload_member_is_present(db, member, file_id, call);
+                *present = *present
+                    || (!later_in_source && payload_member_is_present(db, member, file_id, call));
             }
             let mut fields = std::collections::BTreeMap::new();
             let mut index_access = Vec::new();
