@@ -1398,7 +1398,18 @@ fn detect_file_scoped_class_loader(
                     }
                     LuaVarExpr::IndexExpr(idx_expr) => {
                         if let Some(LuaExpr::NameExpr(prefix)) = idx_expr.get_prefix_expr()
-                            && matches!(prefix.get_name_text().as_deref(), Some("_G" | "_ENV"))
+                            && let Some(prefix_name) = prefix.get_name_text()
+                            && matches!(prefix_name.as_str(), "_G" | "_ENV")
+                            // A global-table write can index its field's global
+                            // declaration at the prefix position. Resolve the
+                            // prefix itself through lexical declarations.
+                            && !db
+                                .get_decl_index()
+                                .get_decl_tree(&file_id)
+                                .and_then(|tree| {
+                                    tree.find_local_decl(&prefix_name, prefix.get_position())
+                                })
+                                .is_some_and(LuaDecl::is_local)
                         {
                             match idx_expr.get_index_key() {
                                 Some(LuaIndexKey::Name(n)) => {
