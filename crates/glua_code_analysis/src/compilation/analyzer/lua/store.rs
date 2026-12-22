@@ -160,7 +160,9 @@ pub(in crate::compilation::analyzer) enum SignatureChange {
 
 impl SignatureChange {
     fn apply(&self, db: &mut DbIndex, signature_id: LuaSignatureId) {
-        let signature = db.get_signature_index_mut().get_or_create(signature_id);
+        let signature = db
+            .get_signature_index_mut()
+            .get_or_create_for_body(signature_id);
         match self {
             SignatureChange::DirectParamReturnAlias(param_idx) => {
                 signature.set_direct_param_return_alias(*param_idx);
@@ -225,7 +227,7 @@ impl SignatureChange {
                 correlations,
             } => {
                 signature.resolve_return = SignatureReturnStatus::InferResolve;
-                signature.return_docs = returns.clone();
+                signature.set_body_returns(signature_id, returns.clone());
                 signature.set_return_correlations(correlations.clone());
                 db.get_signature_index_mut().note_return_write(signature_id);
             }

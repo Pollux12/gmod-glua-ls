@@ -15,7 +15,8 @@ use crate::{
         initializer_may_improve_after_resolve, is_provably_builtin_iterator_call,
         writes_own_pairs_key,
     },
-    db_index::derivation, get_member_map, infer_expr, instantiate_doc_function,
+    db_index::derivation,
+    get_member_map, infer_expr, instantiate_doc_function,
     semantic::get_buildin_type_map_type_id,
     tpl_pattern_match_args,
 };

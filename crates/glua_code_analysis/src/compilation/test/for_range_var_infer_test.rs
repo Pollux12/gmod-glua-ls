@@ -695,7 +695,7 @@ mod test {
     fn pairs_value_var_write_is_read_back_through_the_registry_path() {
         let mut ws = load_registry("REGREAD", "REGREAD", false);
         let ty = ws.expr_ty("REGREAD_Read('alpha', 'door')");
-        assert_eq!(ws.humanize_type(ty), "table");
+        assert_eq!(ws.humanize_type(ty), "table?");
     }
 
     /// Same member, reached through a second loop's value variable. Nullable

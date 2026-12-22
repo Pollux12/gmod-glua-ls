@@ -4949,9 +4949,7 @@ mod test {
             .map(|diagnostic| diagnostic.message)
             .collect::<Vec<_>>();
         assert!(
-            messages
-                .iter()
-                .any(|message| message.contains("data")),
+            messages.iter().any(|message| message.contains("data")),
             "the 0-arg call must check the declared __call params: {messages:?}"
         );
         assert_eq!(ws.local_ty(file_id, "ok"), LuaType::Number);
@@ -5229,9 +5227,24 @@ mod test {
             no_add = obj + 1
         "#,
         );
-        let actual = ["original_add", "original_call", "new_add", "new_call", "second_add"]
-            .map(|name| humanized_expr(&mut ws, name));
-        assert_eq!(actual, ["\"original\"", "31", "\"new writer\"", "32", "\"second table\""]);
+        let actual = [
+            "original_add",
+            "original_call",
+            "new_add",
+            "new_call",
+            "second_add",
+        ]
+        .map(|name| humanized_expr(&mut ws, name));
+        assert_eq!(
+            actual,
+            [
+                "\"original\"",
+                "31",
+                "\"new writer\"",
+                "32",
+                "\"second table\""
+            ]
+        );
         assert_ne!(humanized_expr(&mut ws, "no_add"), "\"second table\"");
     }
 

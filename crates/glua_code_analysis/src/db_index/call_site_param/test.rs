@@ -51,6 +51,30 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_param_fold_matches_existing_types_without_copying_provenance() {
+        let i = LuaTypeFact::certain(LuaType::Integer);
+        let s = LuaTypeFact::certain(LuaType::String);
+        let nil = LuaTypeFact::certain(LuaType::Nil);
+        for facts in [
+            vec![&i],
+            vec![&i, &i, &i],
+            vec![&i, &nil, &i, &s],
+            vec![&s, &i, &nil, &s],
+        ] {
+            let mut prior = CallSiteParamAccumulator::new(facts[0]);
+            for fact in &facts[1..] {
+                prior.push(fact);
+            }
+            let prior = prior.finish();
+            let result = fold_ordinary_param(facts.into_iter().map(Some)).unwrap();
+            assert_eq!(prior.typ(), result.typ());
+            assert_eq!(prior.confidence(), result.confidence());
+            assert!(result.provenance().is_empty());
+        }
+        assert!(fold_ordinary_param([Some(&i), None, Some(&s)].into_iter()).is_none());
+    }
+
+    #[test]
     fn inferred_param_union_order_is_stable_across_file_insertion_order() {
         let lower_file_id = FileId::new(1);
         let higher_file_id = FileId::new(2);

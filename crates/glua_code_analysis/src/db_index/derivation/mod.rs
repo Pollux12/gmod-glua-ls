@@ -679,11 +679,9 @@ pub enum FactKey {
     GmodRealmAt(FileId, TextSize),
     /// A signature as declared: its params with their docs and attributes,
     /// overloads, generic params and colon and vararg flags, and the local
-    /// function declaration it is bound to. Read out of its
-    /// [`FactKey::Signature`], which also holds what inference resolved.
+    /// function declaration it is bound to.
     SignatureDecl(LuaSignatureId),
-    /// Whether a signature returns `never`. Read out of its
-    /// [`FactKey::Signature`].
+    /// Whether a signature returns `never`.
     SignatureReturnsNever(LuaSignatureId),
     /// Whether a signature takes special-call params (string-template or
     /// constructor params, out-params, return aliases). Read out of its
@@ -812,6 +810,9 @@ pub enum FactKey {
     ReceiverAuthority(LuaSignatureId),
     /// What a function passes to each callback parameter it calls.
     CallbackParams(LuaSignatureId),
+    OrdinaryParam(LuaSignatureId, u32),
+    CallbackParam(LuaSignatureId, u32),
+    RegistryPayload(LuaSignatureId, u32),
 }
 
 const _: () = assert!(std::mem::size_of::<FactKey>() == 16);
@@ -1316,6 +1317,9 @@ impl FactKey {
                 | K::MemberOwnerExprKeys(_)
                 | K::MemberOwnerFields(_)
                 | K::Contrib(..)
+                | K::OrdinaryParam(..)
+                | K::CallbackParam(..)
+                | K::RegistryPayload(..)
                 | K::CallSiteFile(_)
                 | K::CallSiteParam(_)
                 | K::CallSiteCallbacks(_)
@@ -1384,6 +1388,9 @@ impl FactKey {
                 | K::DynamicFieldFinite(_)
                 | K::InstalledField(..)
                 | K::Contrib(..)
+                | K::OrdinaryParam(..)
+                | K::CallbackParam(..)
+                | K::RegistryPayload(..)
                 | K::CallRole(_)
                 | K::GmodRealm(_)
                 | K::GmodLoadFile(_)
@@ -1453,8 +1460,6 @@ impl FactKey {
                 | FactKey::GmodMemberRealmAt(_, _)
                 | FactKey::GmodRealmInputs(_)
                 | FactKey::GmodHookEmits(_)
-                | FactKey::SignatureDecl(_)
-                | FactKey::SignatureReturnsNever(_)
                 | FactKey::SpecialCallSignature(_)
                 | FactKey::MemberObject(_)
                 | FactKey::MemberMarks(_)
@@ -1481,11 +1486,7 @@ impl FactKey {
             FactKey::GmodMemberRealmAt(file_id, _)
             | FactKey::GmodRealmInputs(file_id)
             | FactKey::GmodHookEmits(file_id) => Some(FactKey::GmodInferFile(*file_id)),
-            FactKey::SignatureDecl(signature_id)
-            | FactKey::SignatureReturnsNever(signature_id)
-            | FactKey::SpecialCallSignature(signature_id) => {
-                Some(FactKey::Signature(*signature_id))
-            }
+            FactKey::SpecialCallSignature(signature_id) => Some(FactKey::Signature(*signature_id)),
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
             }
@@ -1562,6 +1563,9 @@ impl FactKey {
             | K::ValidGuard(signature_id)
             | K::InferredGuard(signature_id)
             | K::Contrib(signature_id, _)
+            | K::OrdinaryParam(signature_id, _)
+            | K::CallbackParam(signature_id, _)
+            | K::RegistryPayload(signature_id, _)
             | K::ReceiverAuthority(signature_id)
             | K::CallbackParams(signature_id)
             | K::InstallerSummary(signature_id) => Some(signature_id.get_file_id()),

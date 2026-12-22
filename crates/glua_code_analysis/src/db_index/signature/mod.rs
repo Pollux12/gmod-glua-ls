@@ -270,7 +270,9 @@ impl LuaSignatureIndex {
     /// Records a parameter-contract change. Callers note only when the write
     /// added a novel fact.
     pub(crate) fn note_param_write(&mut self, signature_id: LuaSignatureId) {
-        derivation::note_write(|| FactKey::Signature(signature_id));
+        derivation::note_write(|| FactKey::SignatureDecl(signature_id));
+        derivation::note_write(|| FactKey::SignatureReturnsNever(signature_id));
+        self.note_return_write(signature_id);
     }
 
     pub fn new() -> Self {
@@ -338,6 +340,8 @@ impl LuaSignatureIndex {
         let Some(source) = self.source_signatures.remove(signature_id) else {
             return;
         };
+        derivation::note_write(|| FactKey::SignatureDecl(*signature_id));
+        derivation::note_write(|| FactKey::SignatureReturnsNever(*signature_id));
         match source {
             Some(signature) => {
                 self.signatures.insert(*signature_id, signature);
@@ -349,11 +353,22 @@ impl LuaSignatureIndex {
     }
 
     pub fn get_or_create(&mut self, signature_id: LuaSignatureId) -> &mut LuaSignature {
+        derivation::note_write(|| FactKey::SignatureDecl(signature_id));
+        derivation::note_write(|| FactKey::SignatureReturnsNever(signature_id));
+        self.get_or_create_for_body(signature_id)
+    }
+
+    pub(crate) fn get_or_create_for_body(
+        &mut self,
+        signature_id: LuaSignatureId,
+    ) -> &mut LuaSignature {
         self.snapshot_source(signature_id);
         derivation::note_write(|| FactKey::Signature(signature_id));
         match self.signatures.entry(signature_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
+                derivation::note_write(|| FactKey::SignatureDecl(signature_id));
+                derivation::note_write(|| FactKey::SignatureReturnsNever(signature_id));
                 derivation::note_write(|| FactKey::SignatureFile(signature_id.get_file_id()));
                 entry.insert(LuaSignature::default())
             }
@@ -395,6 +410,15 @@ impl LuaSignatureIndex {
     }
 
     pub fn get_mut(&mut self, signature_id: &LuaSignatureId) -> Option<&mut LuaSignature> {
+        derivation::note_write(|| FactKey::SignatureDecl(*signature_id));
+        derivation::note_write(|| FactKey::SignatureReturnsNever(*signature_id));
+        self.get_mut_for_body(signature_id)
+    }
+
+    pub(crate) fn get_mut_for_body(
+        &mut self,
+        signature_id: &LuaSignatureId,
+    ) -> Option<&mut LuaSignature> {
         self.snapshot_source(*signature_id);
         derivation::note_write(|| FactKey::Signature(*signature_id));
         self.signatures.get_mut(signature_id)
@@ -414,7 +438,7 @@ impl LuaSignatureIndex {
             self.local_func_decls.insert(signature_id, decl_id);
             // `local_func_decl_for` records a declaration read: the write
             // lands on that signature's declaration.
-            self.note_return_write(signature_id);
+            self.note_param_write(signature_id);
         }
     }
 
@@ -821,7 +845,7 @@ impl LuaSignatureIndex {
             }
             let (signature_ids, fact_owners) = self.holder_payload_keys(holder);
             for signature_id in signature_ids {
-                derivation::note_write(|| FactKey::Signature(signature_id));
+                self.note_param_write(signature_id);
                 derivation::note_write(|| FactKey::InferredGuard(signature_id));
                 if let Some(signature) = self.signatures.get_mut(&signature_id) {
                     let outcome = signature.remap_payload_types(remap);
@@ -1032,15 +1056,10 @@ impl LuaIndex for LuaSignatureIndex {
             derivation::note_write(|| FactKey::SignatureFile(file_id));
             signature_ids.sort_unstable_by_key(|id| id.get_position());
             for signature_id in signature_ids {
-                derivation::note_write(|| FactKey::Signature(signature_id));
+                self.note_param_write(signature_id);
                 self.source_signatures.remove(&signature_id);
-                if self.signatures.remove(&signature_id).is_some() {
-                    self.note_return_write(signature_id);
-                    self.note_param_write(signature_id);
-                }
-                if self.local_func_decls.remove(&signature_id).is_some() {
-                    self.note_return_write(signature_id);
-                }
+                self.signatures.remove(&signature_id);
+                self.local_func_decls.remove(&signature_id);
             }
         }
         // Drop this file's valid-guard contributions explicitly and re-derive
@@ -1083,7 +1102,7 @@ impl LuaIndex for LuaSignatureIndex {
             keep
         });
         for signature_id in dropped_binds {
-            self.note_return_write(signature_id);
+            self.note_param_write(signature_id);
         }
     }
 
@@ -1098,6 +1117,8 @@ impl LuaIndex for LuaSignatureIndex {
                 }
             }
             for signature_id in self.signatures.keys().chain(self.local_func_decls.keys()) {
+                derivation::note_write(|| FactKey::SignatureDecl(*signature_id));
+                derivation::note_write(|| FactKey::SignatureReturnsNever(*signature_id));
                 derivation::note_write(|| FactKey::Signature(*signature_id));
             }
             for signature_id in self.effective_valid_guard_signatures.keys() {
@@ -1237,7 +1258,7 @@ mod tests {
             panic!("expected one read, got {reads:?}");
         };
         let signature = FactKey::Signature(signature_id);
-        assert_eq!(read.base(), Some(signature.clone()));
+        assert_eq!(read.key(), &FactKey::SignatureReturnsNever(signature_id));
         let fingerprint = |index: &LuaSignatureIndex, key: &FactKey| {
             derivation::in_file(Some(file_id), || index.fact_fingerprint(key))
         };

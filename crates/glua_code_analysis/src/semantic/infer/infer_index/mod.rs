@@ -3204,6 +3204,7 @@ fn infer_owner_expr_key_member_type(
     key: &LuaMemberKey,
     access_file_id: FileId,
     access_position: TextSize,
+    source_min_position: Option<&InFiled<TextSize>>,
 ) -> Result<Option<LuaType>, InferFailReason> {
     let Some(access_key_type) = member_key_as_type(key) else {
         return Ok(None);
@@ -3230,7 +3231,13 @@ fn infer_owner_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        match member_item.resolve_type_with_realm_at_offset(db, &access_file_id, access_position) {
+        match resolve_member_item_with_realm(
+            db,
+            &member_item,
+            access_file_id,
+            Some(access_position),
+            source_min_position,
+        ) {
             Ok(member_type) => {
                 saw_match = true;
                 member_types.push(member_type);
@@ -3968,6 +3975,7 @@ fn infer_custom_type_member(
             &key,
             cache.get_file_id(),
             access_position,
+            None,
         )?
     {
         return join_installed_field_type_as(
@@ -4052,6 +4060,7 @@ fn infer_custom_type_member(
                 &key,
                 cache.get_file_id(),
                 access_position,
+                None,
             )?
         {
             return join_installed_field_type_as(
@@ -5431,14 +5440,30 @@ fn infer_global_path_member(
     };
 
     let owner = LuaMemberOwner::GlobalPath(GlobalId::new(&prefix_path));
-    resolve_global_path_member(
+    let file_id = cache.get_file_id();
+    let position = index_expr.get_position();
+    let exact = resolve_global_path_member(
         db,
         &owner,
         &member_key,
-        cache.get_file_id(),
-        index_expr.get_position(),
+        file_id,
+        position,
         source_min_position.as_ref(),
-    )
+    );
+    if matches!(exact, Err(InferFailReason::FieldNotFound))
+        && matches!(member_key, LuaMemberKey::ExprType(_))
+        && let Some(typ) = infer_owner_expr_key_member_type(
+            db,
+            &owner,
+            &member_key,
+            file_id,
+            position,
+            source_min_position.as_ref(),
+        )?
+    {
+        return Ok(nullable_if_needed(db, typ));
+    }
+    exact
 }
 
 fn resolve_global_path_member(

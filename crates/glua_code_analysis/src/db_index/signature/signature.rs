@@ -46,9 +46,8 @@ pub struct LuaSignature {
     /// returns may be refreshed when the inherited contract settles; explicit
     /// doc-tag returns may not.
     pub return_filled_from_slot: bool,
-    /// Whether the closure body contains any direct call `param(...)` to one of
-    /// its own parameter names; used to skip `CallbackParamsQuery` on functions
-    /// that never invoke a callback parameter (e.g. annotation stubs).
+    /// Whether syntax suggests a direct or protected call to a formal parameter.
+    /// Skips `CallbackParamsQuery` for functions that never invoke a callback.
     pub calls_param: bool,
     /// Doc-annotation fields few signatures carry (`@generic`, `@overload`,
     /// `@out`, `@nodiscard`); `None` exactly when all are empty.
@@ -755,7 +754,19 @@ impl LuaSignature {
 
     /// Whether [`Self::get_return_type`] is `never`.
     pub fn returns_never(&self) -> bool {
-        matches!(self.return_docs.as_slice(), [only] if only.type_ref.is_never())
+        Self::docs_return_never(&self.return_docs)
+    }
+
+    pub(crate) fn set_body_returns(&mut self, id: LuaSignatureId, docs: Vec<LuaDocReturnInfo>) {
+        use crate::db_index::derivation::{self, FactKey};
+        if self.returns_never() || Self::docs_return_never(&docs) {
+            derivation::note_write(|| FactKey::SignatureReturnsNever(id));
+        }
+        self.return_docs = docs;
+    }
+
+    fn docs_return_never(docs: &[LuaDocReturnInfo]) -> bool {
+        matches!(docs, [only] if only.type_ref.is_never())
     }
 
     pub fn get_return_type(&self) -> LuaType {

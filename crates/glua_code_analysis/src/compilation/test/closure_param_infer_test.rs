@@ -372,7 +372,7 @@ mod test {
                 .clone()
         };
 
-        assert_eq!(param_type("ok"), LuaType::Unknown);
+        assert_eq!(param_type("ok"), LuaType::Boolean);
         let proc_expr = semantic_model
             .get_root()
             .descendants::<LuaIndexExpr>()
@@ -384,7 +384,7 @@ mod test {
                 .expect("callback proc type"),
             expected_entity
         );
-        assert_eq!(param_type("err"), LuaType::Unknown);
+        assert_eq!(ws.humanize_type(param_type("err")), "string?");
     }
 
     #[test]
@@ -2619,5 +2619,1598 @@ mod test {
         assert_eq!(ws.expr_ty("color_param"), LuaType::Table);
         assert_eq!(ws.expr_ty("remove_param"), LuaType::Any);
         assert_ne!(ws.expr_ty("undocumented_param"), LuaType::Number);
+    }
+
+    #[test]
+    fn a_documented_callback_types_its_named_registration_and_retracts_on_edit() {
+        let mut ws = VirtualWorkspace::new();
+        let files = ws.def_files(vec![
+            (
+                "api.lua",
+                r#"
+                ---@meta
+                ---@class CommandSender
+                Commands = {}
+                ---@param name string
+                ---@param callback fun(sender: CommandSender, args: string[])
+                function Commands.Add(name, callback) end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_handlers.lua",
+                r#"
+                function HandleOpen(sender, args)
+                    local caller = sender
+                    local words = args
+                    local maybe_word = args[2]
+                    if #args >= 2 then
+                        local in_bounds = args[2]
+                        _G.checked_callback_word = in_bounds
+                    end
+                end
+                function HandleOther(sender, args)
+                    local other = sender
+                end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_register.lua",
+                r#"Commands.Add("open", HandleOpen)"#,
+            ),
+        ]);
+        assert_eq!(ws.local_ty(files[1], "caller"), ws.ty("CommandSender"));
+        assert_eq!(ws.humanize_type(ws.local_ty(files[1], "words")), "string[]");
+        assert_eq!(
+            ws.humanize_type(ws.local_ty(files[1], "maybe_word")),
+            "string?"
+        );
+        assert_eq!(ws.expr_ty("checked_callback_word"), LuaType::String);
+        assert!(ws.local_ty(files[1], "other").is_unknown());
+        ws.def_file(
+            "lua/autorun/sh_register.lua",
+            r#"
+                local Commands = { Add = function() end }
+                Commands.Add("open", HandleOpen)
+            "#,
+        );
+        assert!(ws.local_ty(files[1], "caller").is_unknown());
+        ws.def_file(
+            "lua/autorun/sh_register.lua",
+            r#"Commands.Add("other", HandleOther)"#,
+        );
+        assert!(ws.local_ty(files[1], "caller").is_unknown());
+        assert_eq!(ws.local_ty(files[1], "other"), ws.ty("CommandSender"));
+    }
+
+    #[test]
+    fn caller_evidence_ignores_unreachable_ordinary_calls_and_named_registrations() {
+        let mut ws = VirtualWorkspace::new();
+        let caller = "lua/autorun/sh_reachability_callers.lua";
+        let source = r#"
+            Accept(1)
+            RegisterText(Handle)
+            if false then
+                Accept("inactive")
+                RegisterFlag(Handle)
+            end
+            local function Unreachable()
+                do return end
+                Accept("after return")
+                RegisterFlag(Handle)
+            end
+        "#;
+        let target_path = "lua/autorun/sh_reachability_targets.lua";
+        ws.def_files(vec![
+            (
+                target_path,
+                r#"
+                    function Accept(value) local accepted = value end
+                    function Handle(value) local handled = value end
+                    ---@param callback fun(payload: string)
+                    function RegisterText(callback) end
+                    ---@param callback fun(payload: boolean)
+                    function RegisterFlag(callback) end
+                "#,
+            ),
+            (caller, source),
+        ]);
+        let targets = fixture_file(&ws, target_path);
+        assert_eq!(ws.local_ty(targets, "accepted"), LuaType::Integer);
+        assert_eq!(ws.local_ty(targets, "handled"), LuaType::String);
+        ws.def_file(caller, &source.replace("if false", "if true"));
+        assert_eq!(
+            ws.local_ty(targets, "accepted"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        assert_eq!(
+            ws.local_ty(targets, "handled"),
+            LuaType::from_inferred_vec(vec![LuaType::String, LuaType::Boolean])
+        );
+        ws.def_file(caller, source);
+        assert_eq!(ws.local_ty(targets, "accepted"), LuaType::Integer);
+        assert_eq!(ws.local_ty(targets, "handled"), LuaType::String);
+    }
+
+    #[test]
+    fn review126_ordinary_calls_do_not_type_an_ambiguous_member_body() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/sh_replaced_method.lua";
+        let one = r#"
+            local Menu = {}
+            function Menu.Show(value) local first = value end
+            Menu.Show(42)
+        "#;
+        let two = one.replace(
+            "Menu.Show(42)",
+            "function Menu.Show(value) local replacement = value end
+Menu.Show(42)",
+        );
+        let id = ws.def_file(path, &two);
+        assert!(ws.local_ty(id, "first").is_unknown());
+        ws.def_file(path, one);
+        assert_eq!(ws.local_ty(id, "first"), LuaType::Integer);
+        ws.def_file(path, &two);
+        assert!(ws.local_ty(id, "first").is_unknown());
+    }
+
+    #[test]
+    fn review126_direct_callback_evidence_requires_a_live_registration() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/sh_direct_registration.lua";
+        let source = r#"
+            local function Deliver(cb) cb(1) end
+            Deliver(function(value) local live = value end)
+            if false then
+                Deliver(function(value) local gated = value end)
+            end
+        "#;
+        let id = ws.def_file(path, source);
+        assert_eq!(ws.local_ty(id, "live"), LuaType::Integer);
+        assert!(ws.local_ty(id, "gated").is_unknown());
+        ws.def_file(path, &source.replace("if false", "if true"));
+        assert_eq!(ws.local_ty(id, "gated"), LuaType::Integer);
+        ws.def_file(path, source);
+        assert!(ws.local_ty(id, "gated").is_unknown());
+    }
+
+    #[test]
+    fn review126_protected_formal_callback_preserves_all_payloads() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let path = "lua/autorun/sh_protected_callback.lua";
+        let source = r#"
+            local function Deliver(cb)
+                cb(1)
+                pcall(cb, "text")
+            end
+            Deliver(function(value) local received = value end)
+        "#;
+        let id = ws.def_file(path, source);
+        assert_eq!(
+            ws.local_ty(id, "received"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+
+        ws.def_file(path, &source.replace("cb(1)", ""));
+        assert_eq!(ws.local_ty(id, "received"), LuaType::String);
+
+        ws.def_file(
+            path,
+            &source.replace(r#"pcall(cb, "text")"#, "pcall(cb, UnknownValue)"),
+        );
+        assert!(ws.local_ty(id, "received").is_unknown());
+
+        ws.def_file(
+            path,
+            &format!(
+                "local function pcall(fn, ...) end
+{source}"
+            ),
+        );
+        assert_eq!(ws.local_ty(id, "received"), LuaType::Integer);
+
+        ws.def_file(
+            path,
+            &source.replace(
+                r#"pcall(cb, "text")"#,
+                r#"if false then pcall(cb, "text") end"#,
+            ),
+        );
+        assert_eq!(ws.local_ty(id, "received"), LuaType::Integer);
+        ws.def_file(path, source);
+        assert_eq!(
+            ws.local_ty(id, "received"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+    }
+
+    #[test]
+    fn review126_callback_alias_of_array_union_retains_optional_elements() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+            ---@alias ChoiceList string[]|integer[]
+            ---@param callback fun(args: ChoiceList)
+            function Register(callback) end
+            function Handler(args)
+                local union_item = args[1]
+            end
+            Register(Handler)
+
+            ---@param args ChoiceList
+            function Ordinary(args) local ordinary_item = args[1] end
+        "#,
+        );
+        assert_eq!(
+            ws.local_ty(id, "union_item"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String, LuaType::Nil])
+        );
+        assert_eq!(
+            ws.local_ty(id, "ordinary_item"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+    }
+
+    #[test]
+    fn caller_evidence_ignores_unreachable_registry_dispatches() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let dispatch = "lua/autorun/sh_registry_dispatch.lua";
+        let source = r#"
+            ---@param name string
+            function Dispatch(name)
+                Handlers[name](42)
+                if false then pcall(Handlers[name], "inactive") end
+                do return end
+                Handlers[name]("after return")
+            end
+        "#;
+        let register_path = "lua/autorun/sh_registry_register.lua";
+        ws.def_files(vec![
+            (
+                register_path,
+                r#"
+                    Handlers = {}
+                    ---@param name string
+                    function Register(name, callback) Handlers[name] = callback end
+                    Register("one", function(value) local payload = value end)
+                "#,
+            ),
+            (dispatch, source),
+        ]);
+        let register = fixture_file(&ws, register_path);
+        assert_eq!(ws.local_ty(register, "payload"), LuaType::Integer);
+        ws.def_file(dispatch, &source.replace("if false", "if true"));
+        assert_eq!(
+            ws.local_ty(register, "payload"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        ws.def_file(dispatch, source);
+        assert_eq!(ws.local_ty(register, "payload"), LuaType::Integer);
+    }
+
+    #[test]
+    fn caller_evidence_rejects_rebound_local_callback_parameters() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                local function Redirect(cb)
+                    cb = function() end
+                    cb(1)
+                end
+                Redirect(function(value) local redirected = value end)
+
+                local function Deliver(cb)
+                    do
+                        local cb
+                        cb = function() end
+                        cb("not the parameter")
+                    end
+                    cb(1)
+                end
+                Deliver(function(value) local delivered = value end)
+            "#,
+        );
+        assert!(ws.local_ty(id, "redirected").is_unknown());
+        assert_eq!(ws.local_ty(id, "delivered"), LuaType::Integer);
+    }
+
+    #[test]
+    fn caller_evidence_preserves_callback_array_optionality_through_length_guards() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                ---@param callback fun(args: string[])
+                function Register(callback) end
+                function Handler(args)
+                    ---@type 2
+                    local second = 2
+                    if #args >= 1 then
+                        local checked_first = args[1]
+                        local unchecked_second = args[2]
+                        local unchecked_expression = args[second]
+                    end
+                    if #args == 2 then
+                        local checked_second = args[2]
+                        local unchecked_third = args[3]
+                    end
+                    for i = 1, #args do
+                        if i == 1 then
+                            local checked_loop_index = args[i]
+                        end
+                    end
+                end
+                Register(Handler)
+
+                ---@param ordinary string[]
+                function NonCallback(ordinary)
+                    if #ordinary >= 1 then
+                        local ordinary_second = ordinary[2]
+                    end
+                end
+            "#,
+        );
+        for variable in [
+            "checked_first",
+            "checked_second",
+            "ordinary_second",
+            "checked_loop_index",
+        ] {
+            assert_eq!(ws.local_ty(id, variable), LuaType::String, "{variable}");
+        }
+        for variable in [
+            "unchecked_second",
+            "unchecked_third",
+            "unchecked_expression",
+        ] {
+            assert_eq!(
+                ws.humanize_type(ws.local_ty(id, variable)),
+                "string?",
+                "{variable}"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_evidence_preserves_optionality_in_direct_callback_array_unions() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                ---@param callback fun(args: string[]|integer[])
+                function Register(callback) end
+                function Handler(args)
+                    local union_item = args[1]
+                end
+                Register(Handler)
+            "#,
+        );
+        assert_eq!(
+            ws.local_ty(id, "union_item"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String, LuaType::Nil])
+        );
+    }
+
+    #[test]
+    fn caller_evidence_normalizes_callback_array_aliases_without_changing_other_aliases() {
+        let mut ws = VirtualWorkspace::new();
+        let aliases = "lua/autorun/sh_callback_aliases.lua";
+        let callers = "lua/autorun/sh_callback_aliases_callers.lua";
+        let definitions =
+            "---@alias WordList string[]\n---@alias CommandArgs WordList\n---@alias Word string";
+        ws.def_files(vec![
+            (aliases, definitions),
+            (
+                callers,
+                r#"
+                    ---@param callback fun(args: CommandArgs, choices: CommandArgs|integer[], word: Word)
+                    function Register(callback) end
+                    function Handler(args, choices, word)
+                        local maybe_arg = args[1]
+                        local maybe_choice = choices[1]
+                        local scalar = word
+                    end
+                    Register(Handler)
+
+                    ---@param args CommandArgs
+                    function Ordinary(args) local ordinary_arg = args[1] end
+                "#,
+            ),
+        ]);
+        let id = fixture_file(&ws, callers);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "maybe_arg")), "string?");
+        assert_eq!(
+            ws.local_ty(id, "maybe_choice"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String, LuaType::Nil])
+        );
+        assert_eq!(ws.local_ty(id, "scalar"), ws.ty("Word"));
+        assert_eq!(ws.local_ty(id, "ordinary_arg"), LuaType::String);
+        ws.def_file(aliases, &definitions.replace("string[]", "integer[]"));
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "maybe_arg")), "integer?");
+        ws.def_file(aliases, definitions);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "maybe_arg")), "string?");
+    }
+
+    #[test]
+    fn caller_evidence_only_types_reachable_registry_registrations() {
+        let mut ws = VirtualWorkspace::new();
+        let registrations = "lua/autorun/sh_registry_array_callbacks.lua";
+        let source = r#"
+            Register("one", function(value) local live_word = value[1] end)
+            if false then
+                Register("one", function(value)
+                    local gated_value = value
+                    local gated_word = value[1]
+                end)
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_registry_array_api.lua",
+                r#"
+                    ---@alias RegistryWords string[]
+                    Handlers = {}
+                    ---@param name string
+                    function Register(name, callback) Handlers[name] = callback end
+                    ---@param name string
+                    ---@param words RegistryWords
+                    function Dispatch(name, words) Handlers[name](words) end
+                "#,
+            ),
+            (registrations, source),
+        ]);
+        let id = fixture_file(&ws, registrations);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "live_word")), "string?");
+        assert!(ws.local_ty(id, "gated_value").is_unknown());
+        ws.def_file(registrations, &source.replace("if false", "if true"));
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "gated_word")), "string?");
+        ws.def_file(registrations, source);
+        assert!(ws.local_ty(id, "gated_value").is_unknown());
+    }
+
+    #[test]
+    fn named_callbacks_infer_missing_fixed_slots_but_not_variadic_slots() {
+        let mut ws = VirtualWorkspace::new();
+        let id = ws.def(
+            r#"
+                ---@param cb fun(payload: string)
+                function RegisterText(cb) end
+                ---@param cb fun()
+                function RegisterNoPayload(cb) end
+                ---@param cb fun(...: any)
+                function RegisterVariadic(cb) end
+
+                function FixedHandler(payload) local fixed_payload = payload end
+                function VariadicHandler(payload) local variadic_payload = payload end
+
+                RegisterText(FixedHandler)
+                RegisterNoPayload(FixedHandler)
+                RegisterText(VariadicHandler)
+                RegisterVariadic(VariadicHandler)
+            "#,
+        );
+        assert_eq!(ws.local_ty(id, "variadic_payload"), LuaType::String);
+        assert_eq!(
+            ws.humanize_type(ws.local_ty(id, "fixed_payload")),
+            "string?"
+        );
+    }
+
+    #[test]
+    fn callback_array_reads_stay_optional_after_in_place_ipairs_transform() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.strict.array_index = false;
+        ws.update_emmyrc(config);
+        let id = ws.def(
+            r#"
+                ---@param callback fun(args: string[])
+                function Register(callback) end
+                function Handler(args)
+                    local items = args
+                    local before = items[1]
+                    for i, value in ipairs(items) do
+                        items[i] = #value
+                    end
+                    local after = items[1]
+                    if #items >= 1 then
+                        local checked = items[1]
+                    end
+                end
+                Register(Handler)
+            "#,
+        );
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "before")), "string?");
+        assert_eq!(ws.local_ty(id, "checked"), LuaType::Integer);
+        assert_eq!(ws.humanize_type(ws.local_ty(id, "after")), "integer?");
+    }
+
+    #[test]
+    fn a_named_callback_vararg_contract_does_not_publish_unbounded_any() {
+        let mut ws = VirtualWorkspace::new();
+        let files = ws.def_files(vec![
+            (
+                "api.lua",
+                r#"
+                ---@meta
+                Events = {}
+                ---@param callback fun(id: number, ...: any)
+                function Events.Add(callback) end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_handler.lua",
+                r#"
+                function HandleEvent(id, value)
+                    local concrete = id
+                    local unbounded = value
+                end
+                Events.Add(HandleEvent)
+            "#,
+            ),
+        ]);
+        assert_eq!(ws.local_ty(files[1], "concrete"), LuaType::Number);
+        assert!(ws.local_ty(files[1], "unbounded").is_unknown());
+        let graph = ws.analysis.compilation.get_db().reader_graph();
+        use crate::db_index::derivation::{DerivationKind, FactKey};
+        assert!(
+            !files
+                .iter()
+                .flat_map(|file| graph.derivations_of_file(*file))
+                .any(|id| {
+                    id.kind == DerivationKind::CallTarget
+                        && graph
+                            .reads_of(id)
+                            .any(|key| matches!(key, FactKey::CallbackParam(..)))
+                })
+        );
+    }
+
+    #[test]
+    fn a_helper_callback_infers_scalars_and_only_proven_omission() {
+        let mut ws = VirtualWorkspace::new();
+        let provider = "lua/autorun/sh_helper.lua";
+        let full = "function Deliver(cb) cb(1, 'ready'); cb(2) end";
+        let ids = ws.def_files(vec![
+            (provider, full),
+            (
+                "lua/autorun/sh_receiver.lua",
+                r#"
+                Deliver(function(n, label)
+                    local count = n
+                    local message = label
+                end)
+            "#,
+            ),
+        ]);
+        assert_eq!(ws.local_ty(ids[1], "count"), LuaType::Integer);
+        assert_eq!(ws.humanize_type(ws.local_ty(ids[1], "message")), "string?");
+        ws.def_file(
+            provider,
+            "function Deliver(cb) cb(1, 'ready'); cb(2, opaque) end",
+        );
+        assert_eq!(ws.local_ty(ids[1], "count"), LuaType::Integer);
+        assert!(ws.local_ty(ids[1], "message").is_unknown());
+        ws.def_file(
+            provider,
+            "function Deliver(cb) cb(1, 'ready'); cb(2, unfold()) end",
+        );
+        assert_eq!(ws.local_ty(ids[1], "count"), LuaType::Integer);
+        assert!(ws.local_ty(ids[1], "message").is_unknown());
+        ws.def_file(provider, full);
+        assert_eq!(ws.humanize_type(ws.local_ty(ids[1], "message")), "string?");
+    }
+
+    #[test]
+    fn helper_callback_uses_only_reachable_calls_in_the_registration_realm() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let helper = "lua/autorun/sh_deliver.lua";
+        let provider = r#"
+            function Deliver(cb)
+                if false then cb(true) end
+                if SERVER then cb("server") else cb(11) end
+            end
+        "#;
+        let files = ws.def_files(vec![
+            (helper, provider),
+            (
+                "lua/autorun/sh_receive.lua",
+                r#"
+                if CLIENT then
+                    Deliver(function(v) local client_value = v end)
+                end
+                if SERVER then
+                    Deliver(function(v) local server_value = v end)
+                end
+                Deliver(function(v) local shared_value = v end)
+                "#,
+            ),
+        ]);
+        let receiver = files[1];
+        assert_eq!(ws.local_ty(receiver, "client_value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(receiver, "server_value"), LuaType::String);
+        assert_eq!(
+            ws.local_ty(receiver, "shared_value"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        ws.def_file(helper, &provider.replace("if false", "if true"));
+        assert_eq!(
+            ws.local_ty(receiver, "client_value"),
+            LuaType::from_inferred_vec(vec![LuaType::BooleanConst(true), LuaType::Integer])
+        );
+        ws.def_file(helper, provider);
+        assert_eq!(ws.local_ty(receiver, "client_value"), LuaType::Integer);
+
+        let server = ws.def_file(
+            "lua/autorun/server/sv_deliver.lua",
+            r#"
+            function DeliverToServer(cb)
+                if CLIENT then cb("unreachable") end
+                cb(11)
+            end
+            DeliverToServer(function(v) local result = v end)
+            "#,
+        );
+        assert_eq!(ws.local_ty(server, "result"), LuaType::Integer);
+    }
+
+    #[test]
+    fn ordinary_call_evidence_respects_function_realm_annotations() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let callers = "lua/autorun/sh_annotated_callers.lua";
+        let source = r#"
+            ---@realm client
+            function ClientUse()
+                ReceiveRealmEvidence(42)
+                RealmApi.Receive(42)
+            end
+
+            ---@realm server
+            function ServerUse()
+                ReceiveRealmEvidence("ok")
+                RealmApi.Receive("ok")
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_annotated_receivers.lua",
+                r#"
+                    ---@realm server
+                    function ReceiveRealmEvidence(payload) local received = payload end
+
+                    RealmApi = {}
+                    ---@realm server
+                    function RealmApi.Receive(payload) local member_received = payload end
+                "#,
+            ),
+            (callers, source),
+        ]);
+        let file = fixture_file(&ws, "lua/autorun/sh_annotated_receivers.lua");
+        for variable in ["received", "member_received"] {
+            assert_eq!(ws.local_ty(file, variable), LuaType::String, "{variable}");
+        }
+        ws.def_file(callers, &source.replace("realm client", "realm server"));
+        for variable in ["received", "member_received"] {
+            assert_eq!(
+                ws.local_ty(file, variable),
+                LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]),
+                "{variable}"
+            );
+        }
+        ws.def_file(callers, source);
+        for variable in ["received", "member_received"] {
+            assert_eq!(ws.local_ty(file, variable), LuaType::String, "{variable}");
+        }
+    }
+
+    #[test]
+    fn review_round6_126_ordinary_shared_function_includes_narrowed_caller_realms() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let caller = "lua/autorun/sh_branch_callers.lua";
+        let provider = "lua/autorun/sh_branch_provider.lua";
+        let server_provider = "lua/autorun/sh_server_branch_provider.lua";
+        let unguarded = "ReceiveBranchValue(1)\nReceiveServerValue(9)";
+        let branch = r#"
+            if CLIENT then
+                ReceiveBranchValue("client")
+                ReceiveServerValue("not a server call")
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                provider,
+                "function ReceiveBranchValue(value) local shared_value = value end",
+            ),
+            (
+                server_provider,
+                "---@realm server\nfunction ReceiveServerValue(value) local server_value = value end",
+            ),
+            (caller, unguarded),
+        ]);
+        let file = fixture_file(&ws, provider);
+        let server = fixture_file(&ws, server_provider);
+        assert_eq!(ws.local_ty(file, "shared_value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(server, "server_value"), LuaType::Integer);
+
+        let source = format!("{unguarded}\n{branch}");
+        let expected = LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]);
+        ws.def_file(caller, &source);
+        assert_eq!(ws.local_ty(file, "shared_value"), expected);
+        assert_eq!(ws.local_ty(server, "server_value"), LuaType::Integer);
+
+        ws.def_file(caller, unguarded);
+        assert_eq!(ws.local_ty(file, "shared_value"), LuaType::Integer);
+
+        ws.def_file(caller, &source);
+        assert_eq!(ws.local_ty(file, "shared_value"), expected);
+    }
+
+    #[test]
+    fn named_callback_evidence_respects_registrar_and_handler_realms() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let caller = "lua/autorun/sh_callback_annotated_callers.lua";
+        let source = r#"
+            ---@realm client
+            function ClientRegister()
+                RegisterServerCallback(SharedCallback)
+                RegisterSharedCallback(ServerCallback)
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_callback_annotated_definitions.lua",
+                r#"
+                    ---@realm server
+                    ---@param callback fun(payload: string)
+                    function RegisterServerCallback(callback) end
+
+                    ---@param callback fun(payload: string)
+                    function RegisterSharedCallback(callback) end
+
+                    ---@realm server
+                    function ServerCallback(payload) local server_received = payload end
+
+                    function SharedCallback(payload) local shared_received = payload end
+                "#,
+            ),
+            (caller, source),
+        ]);
+        let file = fixture_file(&ws, "lua/autorun/sh_callback_annotated_definitions.lua");
+        for variable in ["server_received", "shared_received"] {
+            assert!(ws.local_ty(file, variable).is_unknown(), "{variable}");
+        }
+        ws.def_file(caller, &source.replace("realm client", "realm server"));
+        for variable in ["server_received", "shared_received"] {
+            assert_eq!(ws.local_ty(file, variable), LuaType::String, "{variable}");
+        }
+    }
+
+    #[test]
+    fn named_callback_evidence_resolves_aliases_but_not_ambiguous_contracts() {
+        let mut ws = VirtualWorkspace::new();
+        let alias_path = "lua/autorun/sh_callback_contract_aliases.lua";
+        let aliases = r#"
+            ---@alias StringHandler fun(payload: string)
+            ---@alias IntegerHandler fun(payload: integer)
+        "#;
+        ws.def_files(vec![
+            (alias_path, aliases),
+            (
+                "lua/autorun/sh_callback_contract_registrations.lua",
+                r#"
+                    ---@param callback StringHandler
+                    function RegisterAlias(callback) end
+                    ---@param callback StringHandler|nil
+                    function RegisterNullable(callback) end
+                    ---@param callback StringHandler|IntegerHandler|nil
+                    function RegisterAmbiguous(callback) end
+
+                    function AliasHandler(payload) local aliased = payload end
+                    function NullableHandler(payload) local optional = payload end
+                    function AmbiguousHandler(payload) local ambiguous = payload end
+                    RegisterAlias(AliasHandler)
+                    RegisterNullable(NullableHandler)
+                    RegisterAmbiguous(AmbiguousHandler)
+                "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, "lua/autorun/sh_callback_contract_registrations.lua");
+        assert_eq!(ws.local_ty(file, "aliased"), LuaType::String);
+        assert_eq!(ws.local_ty(file, "optional"), LuaType::String);
+        assert!(ws.local_ty(file, "ambiguous").is_unknown());
+        ws.def_file(
+            alias_path,
+            &aliases.replace("payload: string", "payload: boolean"),
+        );
+        assert_eq!(ws.local_ty(file, "aliased"), LuaType::Boolean);
+        assert_eq!(ws.local_ty(file, "optional"), LuaType::Boolean);
+        assert!(ws.local_ty(file, "ambiguous").is_unknown());
+    }
+
+    #[test]
+    fn named_callback_registration_keeps_ordinary_call_evidence() {
+        let mut ws = VirtualWorkspace::new();
+        let api = r#"
+            ---@param n number
+            function NeedsNumber(n) end
+
+            ---@param cb fun(payload: number)
+            function Register(cb) end
+        "#;
+        let receiver = r#"
+            function Receiver(payload)
+                local observed = payload
+                NeedsNumber(observed)
+            end
+        "#;
+        let call_path = "lua/autorun/sh_review_call.lua";
+        ws.def_files(vec![
+            ("lua/autorun/sh_review_api.lua", api),
+            ("lua/autorun/sh_review_receiver.lua", receiver),
+            (call_path, r#"Receiver("bad")"#),
+        ]);
+        let id = fixture_file(&ws, "lua/autorun/sh_review_receiver.lua");
+        assert_eq!(param_mismatches(&mut ws, id), 1);
+        ws.def_file(call_path, "Receiver(\"bad\")\nRegister(Receiver)");
+        assert_eq!(param_mismatches(&mut ws, id), 1);
+        ws.def_file(call_path, "Register(Receiver)");
+        assert_eq!(ws.local_ty(id, "observed"), LuaType::Number);
+        assert_eq!(param_mismatches(&mut ws, id), 0);
+
+        let mut ws = VirtualWorkspace::new();
+        let local = ws.def(&format!(
+            "{api}\nlocal {receiver}\nReceiver(\"bad\")\nRegister(Receiver)"
+        ));
+        assert_eq!(param_mismatches(&mut ws, local), 1);
+    }
+
+    #[test]
+    fn ordinary_params_cross_file_methods_and_globals_follow_caller_edits() {
+        let mut ws = VirtualWorkspace::new();
+        let files = ws.def_files(vec![
+            (
+                "lua/autorun/sh_money.lua",
+                r#"
+                Money = {}
+                function Money:SetAmount(amount)
+                    local stored = amount
+                end
+                function Describe(label)
+                    local shown = label
+                end
+                "#,
+            ),
+            (
+                "lua/autorun/sh_use.lua",
+                r#"Money:SetAmount(5); Describe("cash")"#,
+            ),
+        ]);
+        let (callee, caller) = (files[0], files[1]);
+        assert_eq!(ws.local_ty(callee, "stored"), LuaType::Integer);
+        assert_eq!(ws.local_ty(callee, "shown"), LuaType::String);
+        ws.def_file(
+            "lua/autorun/sh_use.lua",
+            r#"Money:SetAmount("five"); Describe(true)"#,
+        );
+        assert_eq!(ws.local_ty(callee, "stored"), LuaType::String);
+        assert_eq!(ws.local_ty(callee, "shown"), LuaType::BooleanConst(true));
+
+        let uri = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_uri(&caller)
+            .unwrap();
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(ws.local_ty(callee, "stored").is_unknown());
+        assert!(ws.local_ty(callee, "shown").is_unknown());
+
+        ws.def_file("lua/autorun/sh_use.lua", "Money:SetAmount(10)");
+        assert_eq!(ws.local_ty(callee, "stored"), LuaType::Integer);
+    }
+
+    #[test]
+    fn ordinary_params_preserve_false_defaulting_and_true_negative() {
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_api.lua";
+        let use_file = "lua/autorun/sh_caller.lua";
+        let provider = r#"
+            ---@param id number
+            local function accepts_id(id) end
+            function Store(id)
+                local saved = id or 42
+                accepts_id(saved)
+            end
+        "#;
+        ws.def_files(vec![(api, provider), (use_file, "Store(false)")]);
+        assert!(ws.check_file_for(crate::DiagnosticCode::ParamTypeMismatch, api, provider));
+        ws.def_file(use_file, "Store(true)");
+        assert!(!ws.check_file_for(crate::DiagnosticCode::ParamTypeMismatch, api, provider));
+        ws.def_file(use_file, "Store(false)");
+        assert!(ws.check_file_for(crate::DiagnosticCode::ParamTypeMismatch, api, provider));
+    }
+
+    #[test]
+    fn ordinary_params_follow_an_inline_closure_value_and_retract_it() {
+        let mut ws = VirtualWorkspace::new();
+        let provider = "lua/autorun/sh_install.lua";
+        let caller = "lua/autorun/sh_install_caller.lua";
+        let source = "Install(function() end)";
+        let files = ws.def_files(vec![
+            (
+                provider,
+                "function Install(onclose) local saved = onclose end",
+            ),
+            (caller, source),
+        ]);
+        assert!(matches!(
+            ws.local_ty(files[0], "saved"),
+            LuaType::Signature(_)
+        ));
+        ws.def_file(caller, "Install(42)");
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::Integer);
+        ws.def_file(caller, source);
+        assert!(matches!(
+            ws.local_ty(files[0], "saved"),
+            LuaType::Signature(_)
+        ));
+        ws.def_file(caller, "");
+        assert!(ws.local_ty(files[0], "saved").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_observed_table_is_not_a_closed_contract() {
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_api.lua";
+        let use_file = "lua/autorun/sh_caller.lua";
+        let provider = r#"
+            function Paint(options)
+                local known = options.label
+                local optional = options.parent
+            end
+        "#;
+        let files = ws.def_files(vec![(api, provider), (use_file, "Paint({ label = 'ok' })")]);
+        assert!(ws.check_type(&LuaType::String, &ws.local_ty(files[0], "known")));
+        assert!(ws.check_file_for(crate::DiagnosticCode::UndefinedField, api, provider));
+        ws.def_file(use_file, "Paint({ label = 42 })");
+        assert!(ws.check_type(&LuaType::Integer, &ws.local_ty(files[0], "known")));
+        assert!(!ws.check_code_for(
+            crate::DiagnosticCode::UndefinedField,
+            "local closed = {label = 42}; local bad = closed.parent"
+        ));
+    }
+
+    #[test]
+    fn ordinary_params_local_table_calls_respect_shadowing_and_receiver_slots() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            local T = {}
+            function T.foo(x)
+                local outer = x
+            end
+            do
+                local T = {}
+                function T:foo(x)
+                    local inner = x
+                end
+                T:foo("inside")
+            end
+            T.foo(42)
+        "#,
+        );
+        assert_eq!(ws.local_ty(file, "outer"), LuaType::Integer);
+        assert!(ws.check_type(&LuaType::String, &ws.local_ty(file, "inner")));
+    }
+
+    #[test]
+    fn ordinary_params_follow_producer_removal_and_callee_shift() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/server/collect.lua";
+        let source = "function Collect(value) local result = value end";
+        let callee = ws.def_file(path, source);
+        assert!(ws.local_ty(callee, "result").is_unknown());
+        ws.def_file("lua/autorun/client/other.lua", "Collect(false)");
+        ws.def_file("lua/autorun/server/one.lua", "Collect(1)");
+        assert_eq!(ws.local_ty(callee, "result"), LuaType::Integer);
+        ws.def_file("lua/autorun/server/two.lua", "Collect('money')");
+        assert!(matches!(ws.local_ty(callee, "result"), LuaType::Union(_)));
+        ws.def_file(path, &format!("local shifted = true\n{source}"));
+        ws.def_file("lua/autorun/server/two.lua", "");
+        assert_eq!(ws.local_ty(callee, "result"), LuaType::Integer);
+        ws.def_file("lua/autorun/server/one.lua", "");
+        assert!(ws.local_ty(callee, "result").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_keep_docs_and_retract_incomplete_evidence() {
+        let mut ws = VirtualWorkspace::new();
+        let callee = ws.def_file(
+            "lua/autorun/sh_sink.lua",
+            r#"
+            ---@param label string
+            function Store(label, value)
+                local documented = label
+                local saved = value
+            end
+            Store(false, 1)
+            "#,
+        );
+        let caller = "lua/autorun/sh_writer.lua";
+        ws.def_file(caller, "Store(false, dynamic)");
+        assert_eq!(ws.local_ty(callee, "documented"), LuaType::String);
+        assert!(ws.local_ty(callee, "saved").is_unknown());
+        ws.def_file(caller, "Store(false, 2)");
+        assert_eq!(ws.local_ty(callee, "saved"), LuaType::Integer);
+        ws.def_file(caller, "Store(false)");
+        assert!(ws.local_ty(callee, "saved").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_revise_body_and_return_without_owning_the_declaration() {
+        use crate::db_index::derivation::{DerivationKind, FactKey};
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_record.lua";
+        let caller = "lua/autorun/sh_record_one.lua";
+        let source = "function Record(value) local saved = value return saved end";
+        let files = ws.def_files(vec![
+            (api, source),
+            (caller, "local first = Record(1)"),
+            ("lua/autorun/sh_record_two.lua", "local second = Record(2)"),
+        ]);
+        let check = |ws: &VirtualWorkspace, expected: LuaType| {
+            assert_eq!(ws.local_ty(files[0], "saved"), expected);
+            assert_eq!(ws.local_ty(files[2], "second"), expected);
+        };
+        check(&ws, LuaType::Integer);
+        let db = ws.analysis.compilation.get_db();
+        let graph = db.reader_graph();
+        let ordinary = graph
+            .derivations_of_file(files[0])
+            .flat_map(|id| graph.reads_of(id))
+            .find(|k| matches!(k, FactKey::OrdinaryParam(..)))
+            .unwrap()
+            .clone();
+        let FactKey::OrdinaryParam(id, _) = ordinary else {
+            unreachable!()
+        };
+        let decl = FactKey::SignatureDecl(id);
+        assert!(
+            graph
+                .producers_of_fact(&decl)
+                .any(|d| d.kind == DerivationKind::Source)
+        );
+        assert!(
+            !graph
+                .producers_of_fact(&decl)
+                .any(|d| d.kind == DerivationKind::Closure)
+        );
+        let before = db.fact_fingerprint(&ordinary);
+        ws.def_file(caller, "");
+        assert_eq!(
+            ws.analysis.compilation.get_db().fact_fingerprint(&ordinary),
+            before
+        );
+        check(&ws, LuaType::Integer);
+        ws.def_file(caller, "Record('hi')");
+        assert!(matches!(ws.local_ty(files[0], "saved"), LuaType::Union(_)));
+        ws.def_file(caller, "");
+        check(&ws, LuaType::Integer);
+        ws.def_file(
+            "lua/autorun/sh_record_two.lua",
+            "local second = Record('ok')",
+        );
+        check(&ws, LuaType::String);
+        ws.def_file("lua/autorun/sh_record_two.lua", "");
+        assert!(ws.local_ty(files[0], "saved").is_unknown());
+    }
+
+    #[test]
+    fn ordinary_params_follow_contract_and_returned_callable_edits() {
+        let mut ws = VirtualWorkspace::new();
+        let api = "lua/autorun/sh_api.lua";
+        let source = "---@param value string\nfunction Store(value) local saved = value end\nfunction Factory() return function() return 1 end end";
+        let files = ws.def_files(vec![
+            (api, source),
+            (
+                "lua/autorun/sh_client.lua",
+                "Store(true) local callback = Factory() local result = callback()",
+            ),
+        ]);
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::String);
+        assert!(ws.check_type(&LuaType::Integer, &ws.local_ty(files[1], "result")));
+        ws.def_file(
+            api,
+            &source
+                .replace("string", "number")
+                .replace("return 1", "return 'a'"),
+        );
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::Number);
+        assert!(ws.check_type(&LuaType::String, &ws.local_ty(files[1], "result")));
+        let plain = "function Store(value, other) local saved = value end";
+        ws.def_file(api, plain);
+        assert_eq!(ws.local_ty(files[0], "saved"), LuaType::BooleanConst(true));
+        ws.def_file(api, &plain.replace("value, other", "other, value"));
+        assert!(ws.local_ty(files[0], "saved").is_unknown());
+        let uri = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_uri(&files[0])
+            .unwrap();
+        ws.analysis.update_file_by_uri(&uri, None);
+        let reopened = ws.def_file(api, plain);
+        assert_eq!(ws.local_ty(reopened, "saved"), LuaType::BooleanConst(true));
+    }
+
+    fn fixture_file(ws: &VirtualWorkspace, path: &str) -> crate::FileId {
+        ws.analysis
+            .get_file_id(&ws.virtual_url_generator.new_uri(path))
+            .expect("registry fixture path must be loaded")
+    }
+
+    fn assert_registry_payload_writer(ws: &VirtualWorkspace, path: &str) {
+        use crate::db_index::derivation::FactKey;
+        let file = fixture_file(ws, path);
+        let db = ws.analysis.compilation.get_db();
+        let graph = db.reader_graph();
+        assert!(
+            graph.derivations_of_file(file).any(|id| graph
+                .outputs_of(id)
+                .any(|key| matches!(key, FactKey::RegistryPayload(..)))),
+            "dispatch did not publish a registry payload: {path}"
+        );
+    }
+
+    #[test]
+    fn registry_dispatch_callback_payload_retracts_and_preserves_independent_scopes() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let register = r#"
+            Registered = {}
+            Others = {}
+            ---@param name string
+            function Register(name, callback) Registered[name] = callback end
+            ---@param name string
+            function RegisterOther(name, callback) Others[name] = callback end
+        "#;
+        let direct = r#"
+            ---@param name string
+            function DeliverByName(name) Registered[name](42, 'ok') end
+        "#;
+        let dispatch = "registry_dispatch.lua";
+        ws.def_files(vec![
+            ("registry_register.lua", register),
+            (dispatch, direct),
+            (
+                "registry_consumer.lua",
+                r#"
+                Register("one", function(a, b)
+                    local value = a
+                    local label = b
+                end)
+                RegisterOther("one", function(a)
+                    local unrelated = a
+                end)
+            "#,
+            ),
+        ]);
+        let consumer = fixture_file(&ws, "registry_consumer.lua");
+        assert_registry_payload_writer(&ws, dispatch);
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(consumer, "label"), LuaType::String);
+        assert!(ws.local_ty(consumer, "unrelated").is_unknown());
+        ws.def_file(
+            "registry_second_dispatch.lua",
+            r#"
+            ---@param name string
+            function AlsoByName(name) Registered[name](10) end
+        "#,
+        );
+        assert_eq!(ws.humanize_type(ws.local_ty(consumer, "label")), "string?");
+        ws.def_file(dispatch, "");
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert!(ws.local_ty(consumer, "label").is_nil());
+        ws.def_file("registry_second_dispatch.lua", "");
+        assert!(ws.local_ty(consumer, "value").is_unknown());
+        ws.def_file(dispatch, direct);
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert_eq!(ws.local_ty(consumer, "label"), LuaType::String);
+        ws.def_file(
+            dispatch,
+            r#"
+            ---@param name string
+            function DeliverByName(name, ...) Registered[name](42, ...) end
+        "#,
+        );
+        assert_eq!(ws.local_ty(consumer, "value"), LuaType::Integer);
+        assert!(ws.local_ty(consumer, "label").is_unknown());
+    }
+
+    #[test]
+    fn protected_registry_dispatch_uses_the_exact_stored_callback_and_payload() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let dispatcher = r#"
+            ---@param name string
+            ---@param sender RegistrySender
+            ---@param args string[]
+            function DispatchRegistry(name, sender, args)
+                pcall(RegistryCallbacks[name].callback, sender, args)
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "registry_declare.lua",
+                r#"
+                ---@class RegistrySender
+                ---@field label string
+                RegistryCallbacks = {}
+                ---@param name string
+                function AddRegistryCallback(name, fn)
+                    RegistryCallbacks[name] = { callback = fn, other = function(...) end }
+                end
+            "#,
+            ),
+            ("registry_protected.lua", dispatcher),
+            (
+                "registry_handle.lua",
+                r#"
+                AddRegistryCallback("go", function(sender, args)
+                    local delivered = sender
+                    local tokens = args
+                end)
+            "#,
+            ),
+        ]);
+        let handler = fixture_file(&ws, "registry_handle.lua");
+        assert_registry_payload_writer(&ws, "registry_protected.lua");
+        assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
+        assert_eq!(ws.humanize_type(ws.local_ty(handler, "tokens")), "string[]");
+        ws.def_file(
+            "registry_protected.lua",
+            &format!("local function pcall(handler, ...) end\n{dispatcher}"),
+        );
+        assert!(ws.local_ty(handler, "delivered").is_unknown());
+        ws.def_file("registry_protected.lua", dispatcher);
+        assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
+
+        // The editor selects the real GMod meta declaration ahead of Lua std.
+        // The same declaration from a library not selected as the annotation
+        // source is not a trusted runtime override.
+        let library = ws
+            .virtual_url_generator
+            .new_path("__test_registry_engine_meta");
+        ws.analysis.add_library_workspace(library.clone());
+        ws.analysis.update_files_by_path(vec![(
+            library.join("global.lua"),
+            Some(
+                r#"---@meta
+---@generic T, R, R1
+---@param f sync fun(...: T...): R1, R...
+---@param ... T...
+---@return boolean, R1|string, R...
+function _G.pcall(f, ...) end"#
+                    .to_owned(),
+            ),
+        )]);
+        assert!(ws.local_ty(handler, "delivered").is_unknown());
+        let mut config = ws.get_emmyrc();
+        config.prioritize_gmod_annotations_library(library.to_string_lossy().into_owned());
+        ws.update_emmyrc(config);
+        assert_registry_payload_writer(&ws, "registry_protected.lua");
+        assert_eq!(ws.local_ty(handler, "delivered"), ws.ty("RegistrySender"));
+    }
+
+    #[test]
+    fn registry_payload_follows_the_dispatch_selector_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let dispatch = r#"
+            ---@param key string
+            function DispatchReview(key) pcall(RegistryReview[key].callback, "text") end
+        "#;
+        ws.def_files(vec![
+            (
+                "registry_review.lua",
+                r#"
+                RegistryReview = {}
+                ---@param key string|integer
+                function StoreReview(key, cb) RegistryReview[key] = { callback = cb } end
+                "#,
+            ),
+            ("registry_review_dispatch.lua", dispatch),
+            (
+                "registry_review_consumers.lua",
+                r#"
+                local key = 123
+                StoreReview(key, function(v) local numeric = v end)
+                StoreReview("id", function(v) local textual = v end)
+                "#,
+            ),
+        ]);
+        let consumer = fixture_file(&ws, "registry_review_consumers.lua");
+        assert_eq!(ws.local_ty(consumer, "textual"), LuaType::String);
+        assert!(ws.local_ty(consumer, "numeric").is_unknown());
+        ws.def_file(
+            "registry_review_dispatch.lua",
+            &format!(
+                r#"{dispatch}
+                ---@param key integer
+                function DispatchNumericReview(key) RegistryReview[key].callback(7) end"#
+            ),
+        );
+        assert_eq!(ws.local_ty(consumer, "numeric"), LuaType::Integer);
+        assert_eq!(ws.local_ty(consumer, "textual"), LuaType::String);
+        ws.def_file("registry_review_dispatch.lua", dispatch);
+        assert!(ws.local_ty(consumer, "numeric").is_unknown());
+    }
+
+    #[test]
+    fn registry_callback_payload_does_not_cross_realms() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        ws.def_files(vec![
+            (
+                "lua/autorun/server/sv_reg.lua",
+                r#"
+                RegistryRealm = {}
+                ---@param name string
+                function RegisterRealm(name, handler) RegistryRealm[name] = handler end
+            "#,
+            ),
+            (
+                "lua/autorun/client/cl_emit.lua",
+                r#"
+                ---@param name string
+                function EmitOtherRealm(name) RegistryRealm[name]("wrong") end
+            "#,
+            ),
+            (
+                "lua/autorun/server/sv_handle.lua",
+                r#"
+                RegisterRealm("go", function(arg) local captured = arg end)
+            "#,
+            ),
+        ]);
+        let handler = fixture_file(&ws, "lua/autorun/server/sv_handle.lua");
+        assert!(ws.local_ty(handler, "captured").is_unknown());
+        ws.def_file(
+            "lua/autorun/server/sv_emit.lua",
+            r#"
+            ---@param name string
+            function EmitMyRealm(name) RegistryRealm[name](9) end
+        "#,
+        );
+        assert_registry_payload_writer(&ws, "lua/autorun/server/sv_emit.lua");
+        assert_eq!(ws.local_ty(handler, "captured"), LuaType::Integer);
+    }
+
+    #[test]
+    fn registry_dispatch_keeps_guarded_payloads_for_shared_registrations() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let dispatch = "lua/autorun/sh_guarded_registry_dispatch.lua";
+        let consumers = "lua/autorun/sh_guarded_registry_consumers.lua";
+        let ordinary = r#"
+            ---@param key string
+            function DispatchGuarded(key)
+                GuardedHandlers[key](1)
+            end
+        "#;
+        let guarded = r#"
+            ---@param key string
+            function DispatchGuarded(key)
+                GuardedHandlers[key](1)
+                if CLIENT then
+                    if key == "special" then
+                        GuardedHandlers[key]("text")
+                    end
+                end
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_guarded_registry.lua",
+                r#"
+                GuardedHandlers = {}
+                ---@param key string
+                function RegisterGuarded(key, callback)
+                    GuardedHandlers[key] = callback
+                end
+                "#,
+            ),
+            (dispatch, ordinary),
+            (
+                consumers,
+                r#"
+                RegisterGuarded("special", function(value) local selected_value = value end)
+                RegisterGuarded("other", function(value) local other_value = value end)
+                "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, consumers);
+        let check = |ws: &VirtualWorkspace, selected: LuaType| {
+            assert_eq!(ws.local_ty(file, "other_value"), LuaType::Integer);
+            assert_eq!(ws.local_ty(file, "selected_value"), selected);
+        };
+        check(&ws, LuaType::Integer);
+        ws.def_file(dispatch, guarded);
+        check(
+            &ws,
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]),
+        );
+
+        let uri = ws.virtual_url_generator.new_uri(dispatch);
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(ws.local_ty(file, "selected_value").is_unknown());
+        assert!(ws.local_ty(file, "other_value").is_unknown());
+        ws.def_file(dispatch, ordinary);
+        check(&ws, LuaType::Integer);
+    }
+
+    #[test]
+    fn registry_dispatch_respects_explicit_member_realms_in_shared_files() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_registry_realm.lua",
+                r#"
+                RegistrySides = {}
+                ---@realm server
+                ---@param name string
+                function RegisterSide(name, handler) RegistrySides[name] = handler end
+            "#,
+            ),
+            (
+                "lua/autorun/sh_registry_cross.lua",
+                r#"
+                ---@realm client
+                ---@param name string
+                function CrossRealm(name) RegistrySides[name]("wrong") end
+            "#,
+            ),
+            (
+                "lua/autorun/server/sv_registry_consumer.lua",
+                r#"
+                RegisterSide("go", function(arg) local observed = arg end)
+            "#,
+            ),
+        ]);
+        let consumer = fixture_file(&ws, "lua/autorun/server/sv_registry_consumer.lua");
+        assert!(ws.local_ty(consumer, "observed").is_unknown());
+        ws.def_file(
+            "lua/autorun/sh_registry_ok.lua",
+            r#"
+            ---@realm server
+            ---@param name string
+            function CorrectRealm(name) RegistrySides[name](9) end
+        "#,
+        );
+        assert_registry_payload_writer(&ws, "lua/autorun/sh_registry_ok.lua");
+        assert_eq!(ws.local_ty(consumer, "observed"), LuaType::Integer);
+    }
+
+    #[test]
+    fn review_round5_126_registry_callback_includes_narrowed_key_payload() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let common = r#"
+            ---@param key string
+            function DispatchNarrowed(key)
+                NarrowedHandlers[key](1)
+            end
+        "#;
+        let narrowed = r#"
+            ---@param key string
+            function DispatchNarrowed(key)
+                NarrowedHandlers[key](1)
+                if key == "special" then
+                    NarrowedHandlers[key]("text")
+                end
+            end
+        "#;
+        let dispatch = "registry_narrowed_dispatch.lua";
+        let handlers = "registry_narrowed_handlers.lua";
+        ws.def_files(vec![
+            (
+                "registry_narrowed_source.lua",
+                r#"
+                NarrowedHandlers = {}
+                ---@param key string
+                function RegisterNarrowed(key, handler)
+                    NarrowedHandlers[key] = handler
+                end
+            "#,
+            ),
+            (dispatch, common),
+            (
+                handlers,
+                r#"
+                RegisterNarrowed("special", function(value) local selected_value = value end)
+                RegisterNarrowed("other", function(value) local other_value = value end)
+                local alternate = "alternate"
+                RegisterNarrowed(alternate, function(value) local alternate_value = value end)
+            "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, handlers);
+        let assert_unrelated = |ws: &VirtualWorkspace| {
+            assert_eq!(ws.local_ty(file, "other_value"), LuaType::Integer);
+            assert_eq!(ws.local_ty(file, "alternate_value"), LuaType::Integer);
+        };
+        assert_eq!(ws.local_ty(file, "selected_value"), LuaType::Integer);
+        assert_unrelated(&ws);
+
+        ws.def_file(dispatch, narrowed);
+        assert_eq!(
+            ws.local_ty(file, "selected_value"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        assert_unrelated(&ws);
+
+        ws.def_file(dispatch, common);
+        assert_eq!(ws.local_ty(file, "selected_value"), LuaType::Integer);
+        assert_unrelated(&ws);
+    }
+
+    #[test]
+    fn protected_registry_subset_does_not_type_an_unrelated_key() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "registry_subset_source.lua",
+                r#"
+                RegistrySubset = {}
+                ---@param name string
+                function StoreSubset(name, callback)
+                    RegistrySubset[name] = { callback = callback }
+                end
+            "#,
+            ),
+            (
+                "registry_subset_dispatch.lua",
+                r#"
+                ---@param name string
+                function DispatchSubset(name)
+                    if name == "selected" then
+                        pcall(RegistrySubset[name].callback, 42)
+                    end
+                end
+            "#,
+            ),
+            (
+                "registry_subset_handlers.lua",
+                r#"
+                StoreSubset("other", function(value) local unrelated_value = value end)
+            "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, "registry_subset_handlers.lua");
+        assert!(ws.local_ty(file, "unrelated_value").is_unknown());
+        ws.def_file(
+            "registry_subset_dispatch.lua",
+            r#"
+            ---@param name string
+            function DispatchSubset(name)
+                pcall(RegistrySubset[name].callback, 42)
+            end
+        "#,
+        );
+        assert_eq!(ws.local_ty(file, "unrelated_value"), LuaType::Integer);
     }
 }
