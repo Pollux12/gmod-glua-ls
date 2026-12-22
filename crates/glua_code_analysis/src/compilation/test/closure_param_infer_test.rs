@@ -3997,6 +3997,68 @@ function _G.pcall(f, ...) end"#
     }
 
     #[test]
+    fn review_round5_126_registry_callback_includes_narrowed_key_payload() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let common = r#"
+            ---@param key string
+            function DispatchNarrowed(key)
+                NarrowedHandlers[key](1)
+            end
+        "#;
+        let narrowed = r#"
+            ---@param key string
+            function DispatchNarrowed(key)
+                NarrowedHandlers[key](1)
+                if key == "special" then
+                    NarrowedHandlers[key]("text")
+                end
+            end
+        "#;
+        let dispatch = "registry_narrowed_dispatch.lua";
+        let handlers = "registry_narrowed_handlers.lua";
+        ws.def_files(vec![
+            (
+                "registry_narrowed_source.lua",
+                r#"
+                NarrowedHandlers = {}
+                ---@param key string
+                function RegisterNarrowed(key, handler)
+                    NarrowedHandlers[key] = handler
+                end
+            "#,
+            ),
+            (dispatch, common),
+            (
+                handlers,
+                r#"
+                RegisterNarrowed("special", function(value) local selected_value = value end)
+                RegisterNarrowed("other", function(value) local other_value = value end)
+                local alternate = "alternate"
+                RegisterNarrowed(alternate, function(value) local alternate_value = value end)
+            "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, handlers);
+        let assert_unrelated = |ws: &VirtualWorkspace| {
+            assert_eq!(ws.local_ty(file, "other_value"), LuaType::Integer);
+            assert_eq!(ws.local_ty(file, "alternate_value"), LuaType::Integer);
+        };
+        assert_eq!(ws.local_ty(file, "selected_value"), LuaType::Integer);
+        assert_unrelated(&ws);
+
+        ws.def_file(dispatch, narrowed);
+        assert_eq!(
+            ws.local_ty(file, "selected_value"),
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String])
+        );
+        assert_unrelated(&ws);
+
+        ws.def_file(dispatch, common);
+        assert_eq!(ws.local_ty(file, "selected_value"), LuaType::Integer);
+        assert_unrelated(&ws);
+    }
+
+    #[test]
     fn protected_registry_subset_does_not_type_an_unrelated_key() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_files(vec![

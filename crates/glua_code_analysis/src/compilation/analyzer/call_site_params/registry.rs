@@ -5,8 +5,9 @@ use super::{
 };
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclExtra, LuaInferCache, LuaInferenceProvenanceKind,
-    LuaSemanticDeclId, LuaSignatureId, LuaTupleStatus, LuaTupleType, LuaType, TypeOps,
-    VariadicType, WorkspaceId, db_index::CallSiteParamRole, infer_expr, infer_expr_semantic_decl,
+    LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureId, LuaTupleStatus, LuaTupleType,
+    LuaType, TypeOps, VariadicType, WorkspaceId, db_index::CallSiteParamRole, infer_expr,
+    infer_expr_semantic_decl,
 };
 use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey,
@@ -40,7 +41,7 @@ pub(super) fn collect_dispatch(
     if let Some(name) = protected {
         exact_pcall(db, cache, name)?;
     }
-    let (id, idx, key_slot) = param_stored_in(db, cache, field)?;
+    let (id, idx, key_slot) = param_stored_in(db, cache, field, &selector)?;
     if !same_realm(db, file, call.get_position(), id)
         || call_is_unreachable(
             db.get_flow_index().get_flow_tree(&file),
@@ -344,19 +345,42 @@ fn dispatch_key(db: &DbIndex, cache: &mut LuaInferCache, field: &LuaIndexExpr) -
         return None;
     };
     immutable_param(db, cache.get_file_id(), &key)?;
-    // A literal/refined selector can reach just a subset of registry entries.
-    // This aggregate cannot assign that dispatch's payload to unrelated keys.
-    let selector = infer_expr(db, cache, LuaExpr::NameExpr(key)).ok()?;
+    // Carry the proven string restriction to registration rather than dropping
+    // this dispatch or widening its payload to every string key.
+    let selector = normalize_key_type(infer_expr(db, cache, LuaExpr::NameExpr(key)).ok()?);
     matches!(
         selector,
         LuaType::Any
             | LuaType::Unknown
             | LuaType::String
+            | LuaType::StringConst(_)
             | LuaType::Integer
             | LuaType::Number
             | LuaType::Boolean
     )
     .then_some(selector)
+}
+
+fn normalize_key_type(ty: LuaType) -> LuaType {
+    match ty {
+        LuaType::DocStringConst(value) => LuaType::StringConst(value),
+        _ => ty,
+    }
+}
+
+fn registration_key_value(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    arg: &LuaExpr,
+) -> Option<LuaType> {
+    if let LuaExpr::LiteralExpr(lit) = unparenthesized_expr(arg)
+        && matches!(lit.get_literal(), Some(LuaLiteralToken::String(_)))
+    {
+        // Payload literals widen to parameter types; keys must retain their
+        // value to prove two named registrations disjoint.
+        return crate::semantic::infer_literal_expr(db, cache, lit).ok();
+    }
+    payload_type(db, cache, arg).map(normalize_key_type)
 }
 
 fn registration_key_type(
@@ -365,7 +389,7 @@ fn registration_key_type(
     arg: &LuaExpr,
 ) -> Option<LuaType> {
     // Prove disjoint keys from source facts, not later callback inference.
-    payload_type(db, cache, arg).or_else(|| {
+    registration_key_value(db, cache, arg).or_else(|| {
         let LuaExpr::NameExpr(name) = unparenthesized_expr(arg) else {
             return None;
         };
@@ -379,7 +403,7 @@ fn registration_key_type(
         let (0, init) = crate::semantic::local_initializer_expr(db, decl)? else {
             return None;
         };
-        payload_type(db, cache, &init)
+        registration_key_value(db, cache, &init)
     })
 }
 
@@ -398,6 +422,7 @@ fn param_stored_in(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     field: &LuaIndexExpr,
+    selector: &LuaType,
 ) -> Option<(LuaSignatureId, usize, usize)> {
     // Navigation returns the first declared member of a union. That is not
     // an exact registry owner when multiple table values can be read.
@@ -419,7 +444,29 @@ fn param_stored_in(
         LuaExpr::IndexExpr(field.clone()),
         Default::default(),
         Default::default(),
-    ) else {
+    )
+    .or_else(|| {
+        // A refined direct access first looks for a concrete named member.
+        // When there is none, use only the same table's proved dynamic slot.
+        let (LuaType::StringConst(_), LuaType::TableConst(origin)) = (selector, scope) else {
+            return None;
+        };
+        let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = field.get_index_key()? else {
+            return None;
+        };
+        let file = cache.get_file_id();
+        let (id, idx) = immutable_param(db, file, &key)?;
+        let sig = db.get_signature_index().get_declared(&id)?;
+        if sig.param_docs.get(&idx)?.type_ref != LuaType::String {
+            return None;
+        }
+        db.get_member_index()
+            .get_member_item(
+                &LuaMemberOwner::Element(origin),
+                &LuaMemberKey::ExprType(Box::new(LuaType::String)),
+            )?
+            .resolve_semantic_decl_with_realm_at_offset(db, &file, field.get_position())
+    }) else {
         return None;
     };
     let member_file = member.file_id;
