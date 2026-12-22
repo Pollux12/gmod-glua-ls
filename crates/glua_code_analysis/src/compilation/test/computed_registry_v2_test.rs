@@ -3121,6 +3121,114 @@ mod test_i2a_more {
     }
 
     #[test]
+    fn review_round5_122_mutated_rhs_field_does_not_use_stale_input() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_registry_rhs_mutation.lua",
+            r#"
+                local Registry = {}
+                local function Register(data)
+                    local source = data
+                    source.Value = nil
+                    Registry[data.Name] = data.Value
+                end
+                local function Stable(data)
+                    data.Other = true
+                    Registry[data.Name] = data.Value
+                end
+                Register({Name = "Cleared", Value = 17})
+                Stable({Name = "Stable", Value = 23})
+                local cleared = Registry.Cleared
+                local stable = Registry.Stable
+            "#,
+        );
+        let stable = ws.local_ty(file, "stable");
+        assert!(is_integer_literal(&stable, 23), "{stable:?}");
+        let cleared = ws.local_ty(file, "cleared");
+        assert!(
+            !type_contains_integer_literal(&cleared, 17),
+            "the installer cleared the field before reading it: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn review_round5_122_forwarded_mutated_rhs_field_does_not_use_stale_input() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_registry_forwarded_rhs_mutation.lua",
+            r#"
+                local Registry = {}
+                local function Install(data)
+                    Registry[data.Name] = data.Value
+                end
+                local function ClearThenInstall(data)
+                    data.Value = nil
+                    Install(data)
+                end
+                local function InstallStable(data)
+                    data.Other = true
+                    Install(data)
+                end
+                ClearThenInstall({Name = "Cleared", Value = 17})
+                InstallStable({Name = "Stable", Value = 23})
+                local cleared = Registry.Cleared
+                local stable = Registry.Stable
+            "#,
+        );
+        let stable = ws.local_ty(file, "stable");
+        assert!(is_integer_literal(&stable, 23), "{stable:?}");
+        let cleared = ws.local_ty(file, "cleared");
+        assert!(
+            !type_contains_integer_literal(&cleared, 17),
+            "the forwarder cleared the field before calling Install: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn review_round5_122_forwarded_expanded_slot_is_not_definitely_nil() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_registry_forwarded_tail_slots.lua",
+            r#"
+                local Registry = {}
+                local function Put(key, filler, first, second)
+                    Registry[key] = second
+                end
+                local function Provide()
+                    return 10, 42
+                end
+                local function WrapExpanded(key)
+                    Put(key, 0, Provide())
+                end
+                local function WrapScalar(key)
+                    Put(key, 0, (Provide()))
+                end
+                local function WrapKnown(key, value)
+                    Put(key, 0, 1, value)
+                end
+                WrapExpanded("Expanded")
+                WrapScalar("Definite")
+                WrapKnown("Known", 23)
+                local definite = Registry.Definite
+                local known = Registry.Known
+                local expanded = Registry.Expanded
+            "#,
+        );
+        let definite = ws.local_ty(file, "definite");
+        assert!(
+            type_is_nil(&definite),
+            "parenthesized call is scalar: {definite:?}"
+        );
+        let known = ws.local_ty(file, "known");
+        assert!(is_integer_literal(&known, 23), "{known:?}");
+        let expanded = ws.local_ty(file, "expanded");
+        assert!(
+            !type_is_nil(&expanded),
+            "an expanded slot must not be treated as definitely nil: {expanded:?}"
+        );
+    }
+
+    #[test]
     fn correlated_union_arm_binds_matching_key_and_value_fields() {
         let mut ws = workspace();
         let file_id = ws.def_file(
