@@ -633,6 +633,7 @@ fn collect_installer_summaries<'a>(
             allowed_cells: FxHashMap::default(),
             receiver_decls: FxHashSet::default(),
             written_receivers: Vec::new(),
+            parameter_field_writes: Vec::new(),
             effects: Vec::new(),
             unaccounted_writes: false,
             ordinal: 0,
@@ -658,6 +659,11 @@ fn collect_installer_summaries<'a>(
                 let Some(receiver_expr) = index_expr.get_prefix_expr() else {
                     continue;
                 };
+                extractor.record_parameter_field_write(
+                    &receiver_expr,
+                    index_expr.get_index_key(),
+                    assign.get_range().end(),
+                );
                 let Some(resolved) = extractor.resolve_receiver(&receiver_expr) else {
                     continue;
                 };
@@ -914,6 +920,16 @@ fn propagate_forwarded_installers<'a>(
             let Some(callee_decl) = works[callee_idx].decl_id else {
                 continue;
             };
+            // The reference index identifies the lexical slot, not the
+            // function that reaches a call through a captured mutable slot.
+            if refs
+                .get_decl_references(&callee_decl)
+                .is_some_and(|references| {
+                    references.is_written_after_declaration(callee_decl.position)
+                })
+            {
+                continue;
+            }
             let mut ref_queue = vec![callee_decl];
             let mut visited_decls: FxHashSet<LuaDeclId> = FxHashSet::default();
             while let Some(ref_decl) = ref_queue.pop() {
@@ -1126,6 +1142,8 @@ fn compose_forwarded_summary(
             call_expr,
             &call_args,
         ) else {
+            extractor.unaccounted_writes = true;
+            extractor.written_receivers.push(receiver);
             continue;
         };
         let Some(rhs) = map_forward_rhs(
@@ -1286,6 +1304,13 @@ fn map_forward_key(
             match &actual {
                 LuaExpr::NameExpr(_) => {
                     let param_idx = extractor.resolve_param_index(&actual)?;
+                    if extractor.parameter_field_written_before(
+                        param_idx,
+                        field,
+                        call_expr.get_range().start(),
+                    ) {
+                        return None;
+                    }
                     Some(InstallerKeySource::ParamField {
                         param_idx,
                         field: field.clone(),
@@ -1578,6 +1603,7 @@ struct InstallerExtractor<'a> {
     allowed_cells: FxHashMap<LuaDeclId, FxHashSet<TextRange>>,
     receiver_decls: FxHashSet<LuaDeclId>,
     written_receivers: Vec<InstallerReceiver>,
+    parameter_field_writes: Vec<(u16, Option<SmolStr>, TextSize)>,
     effects: Vec<InstallerEffect>,
     unaccounted_writes: bool,
     ordinal: u32,
@@ -1588,6 +1614,39 @@ impl<'a> InstallerExtractor<'a> {
         self.refs
             .get_decl_references(&decl_id)
             .is_none_or(|references| !references.is_written_after_declaration(decl_id.position))
+    }
+
+    fn record_parameter_field_write(
+        &mut self,
+        receiver: &LuaExpr,
+        key: Option<LuaIndexKey>,
+        end: TextSize,
+    ) {
+        if self.params.is_empty() {
+            return;
+        }
+        let Some(param_idx) = self.resolve_param_index(receiver) else {
+            return;
+        };
+        let field = match key {
+            Some(LuaIndexKey::Name(token)) => Some(SmolStr::new(token.get_name_text())),
+            Some(LuaIndexKey::String(token)) => Some(SmolStr::new(token.get_value())),
+            Some(LuaIndexKey::Integer(_) | LuaIndexKey::Idx(_)) => return,
+            // A dynamic index may name any projected field.
+            _ => None,
+        };
+        self.parameter_field_writes.push((param_idx, field, end));
+    }
+
+    fn parameter_field_written_before(
+        &self,
+        param_idx: u16,
+        field: &str,
+        read_start: TextSize,
+    ) -> bool {
+        self.parameter_field_writes.iter().any(|(idx, key, end)| {
+            *idx == param_idx && *end <= read_start && key.as_deref().is_none_or(|key| key == field)
+        })
     }
 
     fn account_receiver_use(&mut self, resolved: &ReceiverResolution) {
@@ -2002,6 +2061,13 @@ impl<'a> InstallerExtractor<'a> {
                     LuaIndexKey::String(token) => SmolStr::new(token.get_value()),
                     _ => return None,
                 };
+                if self.parameter_field_written_before(
+                    param_idx,
+                    &field,
+                    index_expr.get_range().start(),
+                ) {
+                    return None;
+                }
                 Some(InstallerKeySource::ParamField { param_idx, field })
             }
             LuaExpr::BinaryExpr(binary) => {
