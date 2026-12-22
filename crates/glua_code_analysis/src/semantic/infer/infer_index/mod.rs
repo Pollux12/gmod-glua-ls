@@ -933,7 +933,16 @@ fn infer_index_result_pass_flow(
         } else {
             installed.typ
         };
-        return Ok(TypeOps::Union.apply(db, &flow_type, &installed_type));
+        // Legacy assignments and installed evidence both contribute values.
+        // Seed the walk with the installed alternatives so guards can narrow
+        // both sources instead of restoring an excluded value afterwards.
+        return infer_member_type_pass_flow_inner(
+            db,
+            cache,
+            &index_expr,
+            TypeOps::Union.apply(db, &flow_type, &installed_type),
+            FlowOrigin::WithInstalledAlternatives,
+        );
     }
     Ok(flow_type)
 }
@@ -943,6 +952,16 @@ fn infer_member_type_pass_flow(
     cache: &mut LuaInferCache,
     index_expr: &LuaIndexExpr,
     member_type: LuaType,
+) -> InferResult {
+    infer_member_type_pass_flow_inner(db, cache, index_expr, member_type, FlowOrigin::Real)
+}
+
+fn infer_member_type_pass_flow_inner(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    index_expr: &LuaIndexExpr,
+    member_type: LuaType,
+    origin: FlowOrigin,
 ) -> InferResult {
     if !index_expr_has_flow_node(db, cache, index_expr) {
         return Ok(member_type);
@@ -962,7 +981,15 @@ fn infer_member_type_pass_flow(
     };
     let previous_origin = cache
         .replace_index_ref_origin_type_cache(&var_ref_id, CacheEntry::Cache(member_type.clone()));
-    let result = if can_narrow {
+    let result = if can_narrow && origin == FlowOrigin::WithInstalledAlternatives {
+        crate::semantic::infer::narrow::infer_expr_narrow_type_with_flow_origin(
+            db,
+            cache,
+            LuaExpr::IndexExpr(index_expr.clone()),
+            var_ref_id.clone(),
+            origin,
+        )
+    } else if can_narrow {
         infer_expr_narrow_type(
             db,
             cache,
@@ -2045,6 +2072,7 @@ fn installed_field_type(
     let mut installed_types = Vec::new();
     let mut base_types = Vec::new();
     let mut slot_absent_without_runtime = false;
+    let mut missing_key = false;
     for lookup_key in lookup_keys {
         let Some(resolution) = resolve_installed_dynamic_field_member_as(
             db,
@@ -2055,6 +2083,7 @@ fn installed_field_type(
             inherited,
         )?
         else {
+            missing_key = true;
             continue;
         };
         if matches!(
@@ -2069,6 +2098,10 @@ fn installed_field_type(
     }
     if installed_types.is_empty() {
         return Ok(None);
+    }
+    if missing_key {
+        installed_types.push(LuaType::Nil);
+        slot_absent_without_runtime = true;
     }
     Ok(Some(InstalledFieldTypes {
         typ: TypeOps::union_all(db, installed_types),

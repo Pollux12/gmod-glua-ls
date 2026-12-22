@@ -1526,12 +1526,6 @@ impl DynamicFieldIndex {
             .unwrap_or_default()
     }
 
-    fn installed_owner_open(&self, owner: &DynamicFieldOwner) -> bool {
-        self.installed_fields
-            .get(owner)
-            .is_some_and(|entries| !entries.open_sites.is_empty())
-    }
-
     fn installed_open_sites(&self, owner: &DynamicFieldOwner) -> Vec<InFiled<TextRange>> {
         let mut sites = self
             .installed_fields
@@ -2205,24 +2199,7 @@ impl DynamicFieldIndex {
     }
 
     pub fn has_field(&self, owner: &DynamicFieldOwner, field_name: &str) -> bool {
-        derivation::note_dynamic_field_read(owner, Some(field_name));
-        if self
-            .field_definitions
-            .get(owner)
-            .is_some_and(|fields| fields.contains_key(field_name))
-        {
-            return true;
-        }
-        if installed_string_key_has_sentinel(field_name) {
-            let installed_name = encode_installed_string_key(field_name);
-            derivation::note_dynamic_field_read(owner, Some(installed_name.as_str()));
-            return self
-                .installed_fields
-                .get(owner)
-                .and_then(|entries| entries.fields.get(installed_name.as_str()))
-                .is_some_and(|slot| !slot.entries.is_empty());
-        }
-        false
+        self.has_string_field(owner, field_name, None, false)
     }
 
     pub fn has_field_in_file(
@@ -2231,44 +2208,75 @@ impl DynamicFieldIndex {
         field_name: &str,
         file_id: FileId,
     ) -> bool {
-        derivation::note_dynamic_field_read(owner, Some(field_name));
-        if self.field_in_file(owner, field_name, file_id) {
-            return true;
-        }
-        if installed_string_key_has_sentinel(field_name) {
-            let installed_name = encode_installed_string_key(field_name);
-            derivation::note_dynamic_field_read(owner, Some(installed_name.as_str()));
-            return self.field_in_file(owner, installed_name.as_str(), file_id);
-        }
-        false
+        self.has_string_field(owner, field_name, Some(file_id), false)
     }
 
-    fn field_in_file(&self, owner: &DynamicFieldOwner, field_name: &str, file_id: FileId) -> bool {
-        let installed = self
-            .installed_fields
-            .get(owner)
-            .and_then(|entries| entries.fields.get(field_name));
-        let legacy = self
-            .field_definitions
+    fn has_string_field(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+        file_id: Option<FileId>,
+        direct: bool,
+    ) -> bool {
+        derivation::note_dynamic_field_read(owner, Some(field_name));
+        if !installed_string_key_has_sentinel(field_name) {
+            if let Some(file_id) = file_id {
+                return self.field_in_file(owner, field_name, file_id);
+            }
+            let definitions = if direct {
+                &self.direct_field_definitions
+            } else {
+                &self.field_definitions
+            };
+            return definitions
+                .get(owner)
+                .is_some_and(|fields| fields.contains_key(field_name));
+        }
+        // The raw name can name a legacy Lua string, but an installed entry
+        // using that encoding belongs to a different (typed) key.
+        let definitions = if direct {
+            &self.direct_field_definitions
+        } else {
+            &self.field_definitions
+        };
+        if definitions
             .get(owner)
             .and_then(|fields| fields.get(field_name))
             .is_some_and(|defs| {
-                defs.iter().any(|definition| {
-                    definition.file_id == file_id
-                        && installed.is_none_or(|slot| {
-                            !slot
-                                .entries
-                                .iter()
-                                .any(|entry| entry.definition == *definition)
-                        })
+                defs.iter().any(|def| {
+                    file_id.is_none_or(|file| def.file_id == file)
+                        && self
+                            .installed_fields
+                            .get(owner)
+                            .and_then(|entries| entries.fields.get(field_name))
+                            .is_none_or(|slot| {
+                                !slot.entries.iter().any(|entry| entry.definition == *def)
+                            })
                 })
-            });
-        let installed_site = installed.is_some_and(|slot| {
-            slot.entries
-                .iter()
-                .any(|entry| entry.site.file_id == file_id)
-        });
-        legacy || installed_site
+            })
+        {
+            return true;
+        }
+        let encoded = encode_installed_string_key(field_name);
+        derivation::note_dynamic_field_read(owner, Some(encoded.as_str()));
+        self.installed_fields
+            .get(owner)
+            .and_then(|entries| entries.fields.get(encoded.as_str()))
+            .is_some_and(|slot| {
+                slot.entries
+                    .iter()
+                    .any(|entry| file_id.is_none_or(|id| entry.site.file_id == id))
+            })
+    }
+
+    fn field_in_file(&self, owner: &DynamicFieldOwner, field_name: &str, file_id: FileId) -> bool {
+        self.field_definitions
+            .get(owner)
+            .and_then(|fields| fields.get(field_name))
+            .is_some_and(|defs| {
+                defs.iter()
+                    .any(|def| self.definition_in_file(owner, field_name, def, file_id))
+            })
     }
 
     /// Whether `definition`, as listed for `field_name` on `owner`, is visible
@@ -2306,24 +2314,7 @@ impl DynamicFieldIndex {
     /// Whether `owner` has a direct definition of `field_name`: read as that
     /// field alone, not the owner's whole field set.
     pub fn has_direct_field(&self, owner: &DynamicFieldOwner, field_name: &str) -> bool {
-        derivation::note_dynamic_field_read(owner, Some(field_name));
-        if self
-            .direct_field_definitions
-            .get(owner)
-            .is_some_and(|fields| fields.contains_key(field_name))
-        {
-            return true;
-        }
-        if installed_string_key_has_sentinel(field_name) {
-            let installed_name = encode_installed_string_key(field_name);
-            derivation::note_dynamic_field_read(owner, Some(installed_name.as_str()));
-            return self
-                .installed_fields
-                .get(owner)
-                .and_then(|entries| entries.fields.get(installed_name.as_str()))
-                .is_some_and(|slot| !slot.entries.is_empty());
-        }
-        false
+        self.has_string_field(owner, field_name, None, true)
     }
 
     pub fn get_direct_fields(
@@ -2403,12 +2394,8 @@ impl DynamicFieldIndex {
             .get(owner)
             .map(|fields| {
                 fields
-                    .iter()
-                    .filter_map(|(name, defs)| {
-                        (defs.iter().any(|def| def.file_id == file_id)
-                            || self.field_in_file(owner, name.as_str(), file_id))
-                        .then_some(name)
-                    })
+                    .keys()
+                    .filter(|name| self.field_in_file(owner, name.as_str(), file_id))
                     .collect()
             })
             .unwrap_or_default()
@@ -2457,11 +2444,26 @@ impl DynamicFieldIndex {
     }
 
     pub fn has_wildcard_definitions(&self, owner: &DynamicFieldOwner) -> bool {
+        self.has_wildcard_definitions_in_scope(owner, None)
+    }
+
+    /// Legacy wildcards retain their existing owner-wide visibility. Installed
+    /// wildcards, like installed named fields, respect the call-site file.
+    pub(crate) fn has_wildcard_definitions_in_scope(
+        &self,
+        owner: &DynamicFieldOwner,
+        caller_file: Option<FileId>,
+    ) -> bool {
         derivation::note_read(|| FactKey::dynamic_field_wildcards(owner.clone()));
         self.wildcard_definitions
             .get(owner)
             .is_some_and(|definitions| !definitions.is_empty())
-            || self.installed_owner_open(owner)
+            || self.installed_fields.get(owner).is_some_and(|entries| {
+                entries
+                    .open_sites
+                    .iter()
+                    .any(|site| caller_file.is_none_or(|file| site.file_id == file))
+            })
     }
 
     /// Every owner's field-definition sites, for whole-index snapshots.
@@ -3970,6 +3972,39 @@ mod tests {
     }
 
     #[test]
+    fn installed_typed_fields_are_not_raw_sentinel_strings() {
+        let file = FileId::new(1);
+        let owner = DynamicFieldOwner::Table(InFiled::new(file, range(0, 10)));
+        let site = InFiled::new(file, range(20, 40));
+        let definition = InFiled::new(file, range(45, 55));
+        let typed = encode_installed_integer_key(1);
+        let mut index = DynamicFieldIndex::new();
+        index.set_installed_site(
+            &site,
+            InstalledSiteRecord {
+                bindings: vec![installed_binding(
+                    &owner,
+                    typed.as_str(),
+                    file,
+                    1,
+                    definition,
+                    None,
+                )],
+                open_owners: Vec::new(),
+            },
+        );
+        assert!(!index.has_field(&owner, typed.as_str()));
+        assert!(!index.has_field_in_file(&owner, typed.as_str(), file));
+        assert!(!index.has_direct_field(&owner, typed.as_str()));
+        assert_eq!(
+            index
+                .installed_bindings_for_slot(&owner, typed.as_str())
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn installed_site_lifecycle_keeps_slot_fingerprints_and_referencing() {
         let caller = FileId::new(1);
         let lib = FileId::new(2);
@@ -4043,6 +4078,9 @@ mod tests {
         record.open_owners = vec![owner.clone()];
         index.set_installed_site(&site, record.clone());
         assert!(index.has_wildcard_definitions(&owner));
+        assert!(index.has_wildcard_definitions_in_scope(&owner, Some(caller)));
+        assert!(!index.has_wildcard_definitions_in_scope(&owner, Some(lib)));
+        assert!(index.get_fields_in_file(&owner, lib).is_empty());
         assert_eq!(index.get_wildcard_definitions(&owner), vec![site.clone()]);
         assert!(
             index.fact_fingerprint(&FactKey::dynamic_field_wildcards(owner.clone()))

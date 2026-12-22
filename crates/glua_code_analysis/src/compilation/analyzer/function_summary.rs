@@ -649,7 +649,7 @@ fn collect_installer_summaries<'a>(
             .collect::<Vec<_>>();
         assigns.sort_by_key(|assign| (assign.get_range().start(), assign.get_range().end()));
         for assign in assigns {
-            let conditional = assign_is_conditional(&closure, &assign);
+            let conditional = node_is_conditional(assign.syntax());
             let (vars, exprs) = assign.get_var_and_expr_list();
             for (var_idx, var) in vars.iter().enumerate() {
                 let LuaVarExpr::IndexExpr(index_expr) = var else {
@@ -807,9 +807,6 @@ fn collect_installer_summaries<'a>(
                     if resolved.receiver != effect.receiver {
                         continue;
                     }
-                    closure_writes
-                        .entry(index_expr.get_range())
-                        .or_insert(*position);
                     let key = match index_expr.get_index_key() {
                         Some(LuaIndexKey::Expr(expr)) => outer_extractor.extract_key(&expr),
                         Some(LuaIndexKey::Name(token)) => Some(InstallerKeySource::Literal(
@@ -832,6 +829,9 @@ fn collect_installer_summaries<'a>(
                     let Some(key) = key else {
                         continue;
                     };
+                    closure_writes
+                        .entry(index_expr.get_range())
+                        .or_insert(*position);
                     nested_effects.push(NestedInstallerEffect {
                         receiver: resolved.receiver,
                         key,
@@ -1008,7 +1008,6 @@ fn propagate_forwarded_installers<'a>(
                 compose_forwarded_summary(
                     db,
                     file_id,
-                    &caller_work.closure,
                     caller_work.signature_id,
                     &mut extractor,
                     callee_signature_id,
@@ -1093,7 +1092,6 @@ fn call_expr_at_range(
 fn compose_forwarded_summary(
     db: &DbIndex,
     file_id: FileId,
-    caller_closure: &LuaClosureExpr,
     caller_signature_id: LuaSignatureId,
     extractor: &mut InstallerExtractor,
     callee_signature_id: LuaSignatureId,
@@ -1107,7 +1105,7 @@ fn compose_forwarded_summary(
         return;
     };
     let call_args = args_list.get_args().collect::<Vec<_>>();
-    let call_conditional = node_is_conditional(caller_closure, call_expr.syntax());
+    let call_conditional = node_is_conditional(call_expr.syntax());
     for effect in &callee_summary.effects {
         if effect.chain.contains(&caller_signature_id) {
             continue;
@@ -1506,22 +1504,13 @@ fn build_summary_from_extractor(
 /// Whether a call expression only executes conditionally within its enclosing
 /// function or chunk.
 pub(crate) fn call_is_conditional(call_expr: &glua_parser::LuaCallExpr) -> bool {
-    let node = call_expr.syntax().clone();
-    let enclosing = node.ancestors().find_map(LuaClosureExpr::cast);
-    node_is_conditional_in(
-        enclosing.as_ref(),
-        &node,
-        enclosing.as_ref().map(|closure| closure.get_range()),
-    )
+    node_is_conditional(call_expr.syntax())
 }
 
-fn node_is_conditional_in(
-    closure: Option<&LuaClosureExpr>,
-    node: &glua_parser::LuaSyntaxNode,
-    closure_range: Option<TextRange>,
-) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
+fn node_is_conditional(node: &glua_parser::LuaSyntaxNode) -> bool {
+    let closure = node.ancestors().find_map(LuaClosureExpr::cast);
+    let mut current = node.clone();
+    while let Some(parent) = current.parent() {
         if matches!(
             parent.kind().into(),
             glua_parser::LuaSyntaxKind::Chunk | glua_parser::LuaSyntaxKind::ClosureExpr
@@ -1540,75 +1529,36 @@ fn node_is_conditional_in(
         ) {
             return true;
         }
-        current = parent.parent();
-    }
-    let Some(closure) = closure else {
-        let _ = closure_range;
-        return false;
-    };
-    node_is_after_early_return(closure, node)
-}
-
-fn node_is_after_early_return(closure: &LuaClosureExpr, node: &glua_parser::LuaSyntaxNode) -> bool {
-    let mut current = node.clone();
-    while let Some(parent) = current.parent() {
-        if LuaClosureExpr::cast(parent.clone())
-            .is_some_and(|enclosing| enclosing.get_range() == closure.get_range())
+        if let Some(binary) = glua_parser::LuaBinaryExpr::cast(parent.clone())
+            && binary.get_op_token().is_some_and(|op| {
+                matches!(
+                    op.get_op(),
+                    glua_parser::BinaryOperator::OpAnd | glua_parser::BinaryOperator::OpOr
+                )
+            })
+            && binary
+                .get_exprs()
+                .is_some_and(|(_, rhs)| rhs.get_range().contains_range(current.text_range()))
         {
-            break;
+            return true;
         }
-        if let Some(block) = LuaBlock::cast(parent.clone()) {
-            for stat in block.get_stats() {
-                if stat.get_range() == current.text_range() {
-                    break;
-                }
-                if stat.get_range().end() > current.text_range().start() {
-                    continue;
-                }
-                if stat.descendants::<LuaReturnStat>().any(|ret| {
-                    ret.ancestors::<LuaClosureExpr>()
-                        .next()
-                        .is_some_and(|owner| owner.get_range() == closure.get_range())
-                }) {
-                    return true;
-                }
-            }
+        if let Some(block) = LuaBlock::cast(parent.clone())
+            && block
+                .get_stats()
+                .take_while(|stat| stat.get_range().end() <= current.text_range().start())
+                .any(|stat| {
+                    stat.descendants::<LuaReturnStat>().any(|ret| {
+                        let owner = ret.ancestors::<LuaClosureExpr>().next();
+                        owner.as_ref().map(LuaClosureExpr::get_range)
+                            == closure.as_ref().map(LuaClosureExpr::get_range)
+                    })
+                })
+        {
+            return true;
         }
         current = parent;
     }
     false
-}
-
-fn node_is_conditional(closure: &LuaClosureExpr, node: &glua_parser::LuaSyntaxNode) -> bool {
-    let Some(block) = closure.get_block() else {
-        return true;
-    };
-    let block_range = block.get_range();
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        if parent.text_range() == block_range || !block_range.contains_range(parent.text_range()) {
-            break;
-        }
-        if matches!(
-            LuaStat::cast(parent.clone()),
-            Some(
-                LuaStat::IfStat(_)
-                    | LuaStat::ForStat(_)
-                    | LuaStat::ForRangeStat(_)
-                    | LuaStat::WhileStat(_)
-                    | LuaStat::RepeatStat(_)
-            )
-        ) {
-            return true;
-        }
-        current = parent.parent();
-    }
-    false
-}
-
-fn assign_is_conditional(closure: &LuaClosureExpr, assign: &LuaAssignStat) -> bool {
-    node_is_conditional(closure, assign.syntax())
-        || node_is_after_early_return(closure, assign.syntax())
 }
 
 struct ReceiverResolution {
@@ -1634,6 +1584,12 @@ struct InstallerExtractor<'a> {
 }
 
 impl<'a> InstallerExtractor<'a> {
+    fn parameter_is_unrebound(&self, decl_id: LuaDeclId) -> bool {
+        self.refs
+            .get_decl_references(&decl_id)
+            .is_none_or(|references| !references.is_written_after_declaration(decl_id.position))
+    }
+
     fn account_receiver_use(&mut self, resolved: &ReceiverResolution) {
         for decl in &resolved.decls {
             self.receiver_decls.insert(*decl);
@@ -1710,6 +1666,7 @@ impl<'a> InstallerExtractor<'a> {
             });
         };
         if let Some(param_idx) = self.params.get(&decl_id).copied() {
+            self.parameter_is_unrebound(decl_id).then_some(())?;
             validate_param_decl(self.db, &decl_id, param_idx)?;
             return Some(ReceiverResolution {
                 receiver: InstallerReceiver::Param {
@@ -1721,6 +1678,7 @@ impl<'a> InstallerExtractor<'a> {
         }
         let decl = self.db.get_decl_index().get_decl(&decl_id)?;
         if decl.is_implicit_self() {
+            self.parameter_is_unrebound(decl_id).then_some(())?;
             return Some(ReceiverResolution {
                 receiver: InstallerReceiver::ImplicitSelf,
                 decls: Vec::new(),
@@ -1922,6 +1880,7 @@ impl<'a> InstallerExtractor<'a> {
                 let range = name_expr.get_range();
                 let decl_id = self.refs.get_decl_id(&range)?;
                 if let Some(param_idx) = self.params.get(&decl_id).copied() {
+                    self.parameter_is_unrebound(decl_id).then_some(())?;
                     validate_param_decl(self.db, &decl_id, param_idx)?;
                     return u16::try_from(param_idx).ok();
                 }
@@ -2005,6 +1964,7 @@ impl<'a> InstallerExtractor<'a> {
             LuaExpr::NameExpr(name_expr) => {
                 let decl_id = self.refs.get_decl_id(&name_expr.get_range())?;
                 if let Some(param_idx) = self.params.get(&decl_id).copied() {
+                    self.parameter_is_unrebound(decl_id).then_some(())?;
                     validate_param_decl(self.db, &decl_id, param_idx)?;
                     return Some(InstallerKeySource::Param {
                         param_idx: u16::try_from(param_idx).ok()?,

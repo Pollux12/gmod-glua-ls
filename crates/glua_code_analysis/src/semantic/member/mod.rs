@@ -1653,7 +1653,7 @@ fn installed_binding_type_inner(
         }
         None => typ,
     };
-    let typ = apply_installed_rhs_access(db, &installed.binding, typ);
+    let typ = apply_installed_rhs_access(db, &installed.binding, call_realm, typ);
     Some(typ)
 }
 
@@ -1734,31 +1734,39 @@ fn give_constructed_rhs_call_identity(
 fn apply_installed_rhs_access(
     db: &DbIndex,
     binding: &crate::InstalledBinding,
+    realm: crate::GmodRealm,
     typ: LuaType,
 ) -> LuaType {
     match &binding.rhs_access {
         crate::InstalledRhsAccess::Whole | crate::InstalledRhsAccess::KeyValue => typ,
-        crate::InstalledRhsAccess::Field(field) => project_installed_rhs_type(db, &typ, field),
+        crate::InstalledRhsAccess::Field(field) => {
+            project_installed_rhs_type(db, &typ, field, realm)
+        }
         crate::InstalledRhsAccess::CorrelatedArm {
             key_field,
             rhs_field,
         } => {
             let filtered =
-                filter_installed_rhs_arms_by_key(db, &typ, key_field, &binding.field_name);
+                filter_installed_rhs_arms_by_key(db, &typ, key_field, &binding.field_name, realm);
             match rhs_field {
-                Some(field) => project_installed_rhs_type(db, &filtered, field),
+                Some(field) => project_installed_rhs_type(db, &filtered, field, realm),
                 None => filtered,
             }
         }
     }
 }
 
-fn project_installed_rhs_type(db: &DbIndex, typ: &LuaType, field: &str) -> LuaType {
+fn project_installed_rhs_type(
+    db: &DbIndex,
+    typ: &LuaType,
+    field: &str,
+    realm: crate::GmodRealm,
+) -> LuaType {
     match typ {
         LuaType::Union(union_type) => {
             let projected = union_type
                 .types()
-                .map(|member| project_installed_rhs_type(db, member, field))
+                .map(|member| project_installed_rhs_type(db, member, field, realm))
                 .collect::<Vec<_>>();
             TypeOps::union_all(db, projected)
         }
@@ -1766,23 +1774,42 @@ fn project_installed_rhs_type(db: &DbIndex, typ: &LuaType, field: &str) -> LuaTy
             let projected = union_type
                 .get_unions()
                 .iter()
-                .map(|(member, _)| project_installed_rhs_type(db, member, field))
+                .map(|(member, _)| project_installed_rhs_type(db, member, field, realm))
                 .collect::<Vec<_>>();
             TypeOps::union_all(db, projected)
         }
-        LuaType::TypeGuard(inner) => project_installed_rhs_type(db, inner, field),
+        LuaType::TypeGuard(inner) => project_installed_rhs_type(db, inner, field, realm),
         LuaType::Nil => LuaType::Nil,
         LuaType::Any | LuaType::Unknown => LuaType::Unknown,
         _ => {
-            let Some(infos) = find_members_with_key(db, typ, LuaMemberKey::name(field), true)
-            else {
+            let infos = find_members_with_key(db, typ, LuaMemberKey::name(field), true);
+            let Some(infos) = infos else {
                 return LuaType::Unknown;
             };
             if infos.is_empty() {
                 return LuaType::Nil;
             }
-            let types = infos.into_iter().map(|info| info.typ).collect::<Vec<_>>();
-            TypeOps::union_all(db, types)
+            let types = infos
+                .into_iter()
+                .filter(|info| {
+                    if realm == crate::GmodRealm::Unknown {
+                        return true;
+                    }
+                    let Some(LuaSemanticDeclId::Member(id)) = info.property_owner_id else {
+                        return true;
+                    };
+                    let provider = db
+                        .get_gmod_infer_index()
+                        .get_realm_at_offset(&id.file_id, id.get_syntax_id().get_range().start());
+                    realm.is_compatible_with(provider)
+                })
+                .map(|info| info.typ)
+                .collect::<Vec<_>>();
+            if types.is_empty() {
+                LuaType::Nil
+            } else {
+                TypeOps::union_all(db, types)
+            }
         }
     }
 }
@@ -1792,6 +1819,7 @@ fn filter_installed_rhs_arms_by_key(
     typ: &LuaType,
     key_field: &str,
     key_field_name: &str,
+    realm: crate::GmodRealm,
 ) -> LuaType {
     let key_literal = crate::decode_installed_field_name(key_field_name);
     match typ {
@@ -1799,7 +1827,7 @@ fn filter_installed_rhs_arms_by_key(
             let kept = union_type
                 .types()
                 .filter(|arm| {
-                    let projected = project_installed_rhs_type(db, arm, key_field);
+                    let projected = project_installed_rhs_type(db, arm, key_field, realm);
                     installed_key_may_match_type(&projected, &key_literal)
                 })
                 .cloned()
@@ -1815,7 +1843,7 @@ fn filter_installed_rhs_arms_by_key(
                 .get_unions()
                 .iter()
                 .filter(|(arm, _)| {
-                    let projected = project_installed_rhs_type(db, arm, key_field);
+                    let projected = project_installed_rhs_type(db, arm, key_field, realm);
                     installed_key_may_match_type(&projected, &key_literal)
                 })
                 .map(|(arm, _)| arm.clone())
@@ -1827,7 +1855,7 @@ fn filter_installed_rhs_arms_by_key(
             }
         }
         LuaType::TypeGuard(inner) => {
-            filter_installed_rhs_arms_by_key(db, inner, key_field, key_field_name)
+            filter_installed_rhs_arms_by_key(db, inner, key_field, key_field_name, realm)
         }
         _ => typ.clone(),
     }
