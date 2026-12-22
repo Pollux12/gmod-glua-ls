@@ -4,10 +4,10 @@ use super::{
     is_installer_param, is_param_mutated, unparenthesized_expr,
 };
 use crate::{
-    DbIndex, FileId, InFiled, LuaDeclExtra, LuaInferCache, LuaInferenceProvenanceKind,
-    LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureId, LuaTupleStatus, LuaTupleType,
-    LuaType, TypeOps, VariadicType, WorkspaceId, db_index::CallSiteParamRole, infer_expr,
-    infer_expr_semantic_decl,
+    DbIndex, FileId, GmodStateMask, InFiled, LuaDeclExtra, LuaInferCache,
+    LuaInferenceProvenanceKind, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureId,
+    LuaTupleStatus, LuaTupleType, LuaType, TypeOps, VariadicType, WorkspaceId,
+    db_index::CallSiteParamRole, infer_expr, infer_expr_semantic_decl,
 };
 use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey,
@@ -42,7 +42,14 @@ pub(super) fn collect_dispatch(
         exact_pcall(db, cache, name)?;
     }
     let (id, idx, key_slot) = param_stored_in(db, cache, field, &selector)?;
-    if !same_realm(db, file, call.get_position(), id)
+    let dispatcher = callback_realm(db, file, call.get_position())?;
+    let registrar = callback_realm(db, id.get_file_id(), id.get_position())?;
+    // A shared registration can receive a dispatch in either runtime realm.
+    // Keep the registration-side equality check: payloads are pooled per slot.
+    let reaches_registrar = dispatcher == registrar
+        || (registrar == GmodStateMask::SHARED
+            && matches!(dispatcher, GmodStateMask::CLIENT | GmodStateMask::SERVER));
+    if !reaches_registrar
         || call_is_unreachable(
             db.get_flow_index().get_flow_tree(&file),
             call,

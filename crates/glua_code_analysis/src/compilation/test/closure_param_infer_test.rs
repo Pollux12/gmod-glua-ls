@@ -3997,6 +3997,71 @@ function _G.pcall(f, ...) end"#
     }
 
     #[test]
+    fn registry_dispatch_keeps_guarded_payloads_for_shared_registrations() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let dispatch = "lua/autorun/sh_guarded_registry_dispatch.lua";
+        let consumers = "lua/autorun/sh_guarded_registry_consumers.lua";
+        let ordinary = r#"
+            ---@param key string
+            function DispatchGuarded(key)
+                GuardedHandlers[key](1)
+            end
+        "#;
+        let guarded = r#"
+            ---@param key string
+            function DispatchGuarded(key)
+                GuardedHandlers[key](1)
+                if CLIENT then
+                    if key == "special" then
+                        GuardedHandlers[key]("text")
+                    end
+                end
+            end
+        "#;
+        ws.def_files(vec![
+            (
+                "lua/autorun/sh_guarded_registry.lua",
+                r#"
+                GuardedHandlers = {}
+                ---@param key string
+                function RegisterGuarded(key, callback)
+                    GuardedHandlers[key] = callback
+                end
+                "#,
+            ),
+            (dispatch, ordinary),
+            (
+                consumers,
+                r#"
+                RegisterGuarded("special", function(value) local selected_value = value end)
+                RegisterGuarded("other", function(value) local other_value = value end)
+                "#,
+            ),
+        ]);
+        let file = fixture_file(&ws, consumers);
+        let check = |ws: &VirtualWorkspace, selected: LuaType| {
+            assert_eq!(ws.local_ty(file, "other_value"), LuaType::Integer);
+            assert_eq!(ws.local_ty(file, "selected_value"), selected);
+        };
+        check(&ws, LuaType::Integer);
+        ws.def_file(dispatch, guarded);
+        check(
+            &ws,
+            LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]),
+        );
+
+        let uri = ws.virtual_url_generator.new_uri(dispatch);
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(ws.local_ty(file, "selected_value").is_unknown());
+        assert!(ws.local_ty(file, "other_value").is_unknown());
+        ws.def_file(dispatch, ordinary);
+        check(&ws, LuaType::Integer);
+    }
+
+    #[test]
     fn registry_dispatch_respects_explicit_member_realms_in_shared_files() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut config = Emmyrc::default();
