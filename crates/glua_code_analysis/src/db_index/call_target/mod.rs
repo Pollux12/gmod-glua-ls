@@ -349,8 +349,7 @@ impl LuaCallTargetIndex {
             .map(StoredCallTarget::to_target)
     }
 
-    /// The declared signature of the call at `range` of `file_id`, only when
-    /// that signature carries `@[call_arg]` metadata.
+    /// The signature selected for its `@[call_arg]` metadata at `range` of `file_id`.
     pub fn role_target(&self, file_id: FileId, range: TextRange) -> Option<LuaSignatureId> {
         derivation::note_read(|| FactKey::CallTargetRole(InFiled::new(file_id, range)));
         self.files.get(&file_id)?.role_targets.get(&range).copied()
@@ -418,11 +417,13 @@ impl LuaCallTargetIndex {
                     ));
                 }
                 if changed {
-                    let role = held
-                        .role_targets
-                        .contains_key(range)
-                        .then_some(remapped.declared)
-                        .flatten();
+                    let role = held.role_targets.get(range).and_then(|&selected| {
+                        match remap.signature_id(selected) {
+                            crate::Remap::Moved(new) => Some(new),
+                            crate::Remap::Unrelated => Some(selected),
+                            crate::Remap::Lost => None,
+                        }
+                    });
                     moved.push((*range, remapped, role));
                 }
             }
@@ -570,6 +571,34 @@ mod tests {
         assert_referencing_matches_a_scan(&index);
         index.remove(holder);
         assert!(index.referencing.is_empty());
+    }
+
+    #[test]
+    fn test_net_review3_remap_preserves_selected_call_role() {
+        let (callee, holder) = (FileId::new(1), FileId::new(2));
+        let selected = LuaSignatureId::new(callee, TextSize::new(1));
+        let moved = LuaSignatureId::new(callee, TextSize::new(2));
+        let declared = LuaSignatureId::new(holder, TextSize::new(15));
+        let mut index = LuaCallTargetIndex::new();
+
+        for (start, declared) in [(0, Some(declared)), (5, None)] {
+            let call = TextRange::new(TextSize::new(start), TextSize::new(start + 4));
+            index.set_target(
+                holder,
+                call,
+                LuaCallTarget::new(declared, Some(&crate::LuaType::Signature(selected))),
+                Some(selected),
+            );
+        }
+        let lost = index.remap_file_identities(&FileRemap::unvalidated(
+            callee,
+            PositionMap::new("abc", "\nabc"),
+        ));
+        assert!(lost.is_empty());
+        for start in [0, 5] {
+            let call = TextRange::new(TextSize::new(start), TextSize::new(start + 4));
+            assert_eq!(index.role_target(holder, call), Some(moved));
+        }
     }
 
     #[test]
