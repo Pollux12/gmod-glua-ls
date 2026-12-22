@@ -104,6 +104,47 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn unresolved_load_does_not_fall_back_to_another_roots_assets() {
+        let mut ws = gmod_workspace();
+        let mut emmyrc = ws.get_emmyrc();
+        emmyrc.workspace.enable_isolation = true;
+        ws.update_emmyrc(emmyrc);
+        let root = crate::util::TempDir::new("glua_ls_links_other_root");
+        let lua_file = root.join("ui/shared.lua");
+        std::fs::create_dir_all(lua_file.parent().unwrap()).unwrap();
+        std::fs::write(&lua_file, "return {}").unwrap();
+        std::fs::write(root.join("ui/icon.png"), "").unwrap();
+        ws.analysis.add_main_workspace(root.to_path_buf());
+        ws.analysis
+            .update_file_by_uri(
+                &glua_code_analysis::file_path_to_uri(&lua_file).unwrap(),
+                Some("return {}".into()),
+            )
+            .unwrap();
+
+        let file_id = ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("ui/shared.lua")
+            local icon = "ui/icon.png"
+            "#,
+        );
+        let token = string_value_at(&ws, file_id, "ui/shared.lua");
+        assert_eq!(
+            crate::handlers::document_link::linked_file(
+                ws.analysis.compilation.get_db(),
+                file_id,
+                &token,
+            ),
+            None,
+            "include must not resolve to another isolated main workspace"
+        );
+        let targets = links_at(&ws, file_id);
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert!(targets[0].ends_with("/ui/icon.png"), "{targets:?}");
+    }
+
     #[gtest]
     fn compilefile_path_links_to_its_target() -> Result<()> {
         let mut ws = gmod_workspace();
