@@ -1446,6 +1446,72 @@ local result = M.Run(Data)
     }
 
     #[test]
+    fn installer_key_uses_the_reaching_table_field_write() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_reassigned_registry_key.lua",
+            r#"
+local Registry = {}
+local function Register(data)
+    Registry[data.Name] = data
+end
+local data = { Name = "Old", Volume = 17 }
+data.Name = "New"
+Register(data)
+data.Name = "Later"
+local value = Registry.New.Volume
+local missing_old = Registry.Old
+local missing_later = Registry.Later
+
+local other = { Name = "Initial", Volume = 23 }
+Register(other)
+other.Name = "After"
+local original = Registry.Initial.Volume
+"#,
+        );
+        assert!(is_integer_literal(&ws.local_ty(file, "value"), 17));
+        assert!(is_integer_literal(&ws.local_ty(file, "original"), 23));
+        let diagnostics = undefined_fields(&mut ws, file);
+        for absent in ["Old", "Later"] {
+            assert!(
+                diagnostics.iter().any(|message| message.contains(absent)),
+                "{absent} was not registered: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn installer_writes_to_alternative_receivers_are_optional() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_receiver_alternatives.lua",
+            r#"
+local function Put(t, k, v)
+    t[k] = v
+end
+local A, B, C = {}, {}, {}
+---@type boolean
+local flag = GetConVar("some_setting"):GetBool()
+local target = flag and A or B
+Put(target, "X", 17)
+Put(C, "X", 23)
+local a = A.X
+local b = B.X
+local c = C.X
+"#,
+        );
+        for name in ["a", "b"] {
+            let typ = ws.local_ty(file, name);
+            assert!(type_contains_integer_literal(&typ, 17), "{name}: {typ:?}");
+            assert!(
+                typ.is_nullable(),
+                "{name} may not receive the write: {typ:?}"
+            );
+        }
+        assert!(is_integer_literal(&ws.local_ty(file, "c"), 23));
+    }
+
+    #[test]
     fn installed_fields_respect_file_scope_when_dynamic_fields_not_global() {
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = Emmyrc::default();

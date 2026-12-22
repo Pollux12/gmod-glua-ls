@@ -3363,12 +3363,21 @@ fn returned_value_type(
     let Some((left, right)) = and_operands else {
         return infer_expr(db, cache, expr.clone());
     };
+    // This path recurses outside infer_expr's stack reserve check.
+    if crate::analysis_stack_exhausted() {
+        crate::db_index::derivation::taint();
+        return Err(InferFailReason::RecursiveInfer);
+    }
     let left_type = returned_value_type(db, cache, &left)?;
     let right_type = match missing_member_read_under(db, cache, &right, expr) {
         Some(member_type) => TypeOps::Union.apply(db, &member_type, &LuaType::Nil),
         None => infer_expr(db, cache, right)?,
     };
-    crate::semantic::infer_binary_expr_and(db, left_type, right_type)
+    let resolve_alias = |typ| match typ {
+        LuaType::Ref(_) => crate::get_real_type(db, &typ).cloned().unwrap_or(typ),
+        _ => typ,
+    };
+    crate::semantic::infer_binary_expr_and(db, resolve_alias(left_type), resolve_alias(right_type))
 }
 
 /// The type of the member `read` names on the class `condition` narrows its
