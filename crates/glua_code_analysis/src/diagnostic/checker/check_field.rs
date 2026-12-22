@@ -3037,7 +3037,7 @@ fn has_dynamic_field_for_type_inner(
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => {
             let owner = crate::DynamicFieldOwner::Type(id.clone());
-            if index.has_field(&owner, field_name)
+            if index.has_diagnostic_field(&owner, field_name, file_scope, false)
                 || owner_wildcard_covers_any_field(db, &owner, file_scope)
             {
                 return true;
@@ -3051,7 +3051,7 @@ fn has_dynamic_field_for_type_inner(
             super_types.iter().any(|super_type| {
                 if let LuaType::Ref(super_id) | LuaType::Def(super_id) = super_type {
                     let owner = crate::DynamicFieldOwner::Type(super_id.clone());
-                    index.has_direct_field(&owner, field_name)
+                    index.has_diagnostic_field(&owner, field_name, file_scope, true)
                         || owner_wildcard_covers_any_field(db, &owner, file_scope)
                 } else {
                     false
@@ -3063,12 +3063,8 @@ fn has_dynamic_field_for_type_inner(
                 db,
                 crate::DynamicFieldOwner::Table(table_range.clone()),
             );
-            let has_field = if direct_only {
-                index.has_direct_field(&owner, field_name)
-            } else {
-                index.has_field(&owner, field_name)
-            };
-            has_field || owner_wildcard_covers_any_field(db, &owner, file_scope)
+            index.has_diagnostic_field(&owner, field_name, file_scope, direct_only)
+                || owner_wildcard_covers_any_field(db, &owner, file_scope)
         }
         // A table one call made, or a copy of one, has its own writes and
         // those into the table it was made from, not those into the other
@@ -3078,7 +3074,7 @@ fn has_dynamic_field_for_type_inner(
                 db,
                 crate::DynamicFieldOwner::Table(instance.get_range().clone()),
             );
-            index.has_field(&owner, field_name)
+            index.has_diagnostic_field(&owner, field_name, file_scope, false)
                 || owner_wildcard_covers_any_field(db, &owner, file_scope)
                 || has_dynamic_field_for_type_inner(
                     db,
@@ -3209,6 +3205,52 @@ mod tests {
             &owner,
             Some(crate::FileId::new(2))
         ));
+    }
+
+    #[test]
+    fn review_122_diagnostic_named_field_respects_the_installer_scope() {
+        let mut db = DbIndex::new();
+        let ty = crate::LuaTypeDeclId::global("Registry");
+        let owner = crate::DynamicFieldOwner::Type(ty.clone());
+        let range = rowan::TextRange::new(0.into(), 1.into());
+        let caller = crate::FileId::new(1);
+        let definition_file = crate::FileId::new(2);
+        let outside = crate::FileId::new(3);
+        let site = crate::InFiled::new(caller, range);
+        let definition = crate::InFiled::new(definition_file, range);
+        let index = db.get_dynamic_field_index_mut();
+        index.set_installed_site(
+            &site,
+            crate::InstalledSiteRecord {
+                bindings: vec![crate::InstalledBinding {
+                    owner: owner.clone(),
+                    field_name: "Siren".into(),
+                    signature_id: crate::LuaSignatureId::new(definition_file, 0.into()),
+                    write_ordinal: 0,
+                    definition: definition.clone(),
+                    rhs: None,
+                    rhs_access: crate::InstalledRhsAccess::Whole,
+                    rhs_unknown: false,
+                    prior_element: None,
+                    conditional: false,
+                    deferred: false,
+                    forwarding: Vec::new(),
+                }],
+                open_owners: Vec::new(),
+            },
+        );
+        index.add_field(&definition, owner.clone(), "Legacy".into(), range);
+        let index = db.get_dynamic_field_index();
+        let receiver = LuaType::Ref(ty);
+        let available = |field: &str, file| {
+            super::has_dynamic_field_for_type(&db, index, &receiver, &field.into(), file)
+        };
+        assert!(available("Siren", None));
+        assert!(available("Siren", Some(caller)));
+        assert!(!available("Siren", Some(definition_file)));
+        assert!(!available("Siren", Some(outside)));
+        assert!(available("Legacy", Some(outside)));
+        assert!(!index.has_diagnostic_field(&owner, "Siren", Some(outside), true));
     }
 
     #[test]

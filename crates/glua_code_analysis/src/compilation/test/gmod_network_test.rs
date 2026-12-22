@@ -1027,6 +1027,80 @@ end
     }
 
     #[gtest]
+    fn test_net_read_known_local_send_wrapper_preserves_other_messages() {
+        const DIRECT: &str = r#"net.Start("Msg") net.WriteTable({ count = 9 }) net.Broadcast()"#;
+        const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#;
+        const WRAPPER: &str = r#"
+            local function send(name)
+                net.Start(name)
+                net.WriteTable({ count = 4 })
+                net.Broadcast()
+            end
+            send("Other")
+        "#;
+        expect_that!(received(&[DIRECT, WRAPPER], RECEIVE, "ret"), eq("9"));
+    }
+
+    #[gtest]
+    fn test_net_read_unknown_local_send_wrapper_stays_conservative() {
+        const DIRECT: &str = r#"net.Start("Msg") net.WriteTable({ count = 9 }) net.Broadcast()"#;
+        const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable() end)"#;
+        const WRAPPER: &str = r#"
+            local function send(name)
+                net.Start(name)
+                net.WriteTable({ count = 4 })
+                net.Broadcast()
+            end
+            send("Other")
+            send(UnknownName)
+        "#;
+        expect_that!(received(&[DIRECT, WRAPPER], RECEIVE, "ret"), eq("table"));
+    }
+
+    #[gtest]
+    fn test_net_read_does_not_copy_metatable_fallback_fields() {
+        const RECEIVE: &str = r#"
+            net.Receive("Msg", function()
+                local payload = net.ReadTable()
+                ret = payload.inherited
+            end)
+        "#;
+        for writer in [
+            r#"
+            local prototype = { inherited = 9 }
+            local payload = setmetatable({}, { __index = prototype })
+            net.Start("Msg")
+            net.WriteTable(payload)
+            net.Broadcast()
+            "#,
+            r#"
+            local prototype = { inherited = 9 }
+            net.Start("Msg")
+            net.WriteTable(setmetatable({}, { __index = prototype }))
+            net.Broadcast()
+            "#,
+        ] {
+            expect_that!(received(&[writer], RECEIVE, "ret"), not(eq("9")));
+        }
+    }
+
+    #[gtest]
+    fn test_net_read_copies_own_fields_of_metatable_backed_payload() {
+        let typ = received(
+            &[r#"
+            local prototype = { count = 9 }
+            local payload = setmetatable({ count = 2 }, { __index = prototype })
+            net.Start("Msg")
+            net.WriteTable(payload)
+            net.Broadcast()
+            "#],
+            r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#,
+            "ret",
+        );
+        expect_that!(typ.as_str(), eq("2"));
+    }
+
+    #[gtest]
     fn test_net_read_holds_what_every_sender_writes() {
         let typ = received(
             &[
