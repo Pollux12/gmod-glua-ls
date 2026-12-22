@@ -135,6 +135,8 @@ pub enum FlowOrigin {
     NilCounterfactual,
     /// A table's shape before the call, without an earlier statement binding.
     WithoutStatementMetatable,
+    /// Follow flow guards without losing installed alternatives at a legacy field write.
+    WithInstalledAlternatives,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

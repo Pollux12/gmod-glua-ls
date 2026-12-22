@@ -736,6 +736,12 @@ fn get_type_at_flow_walk(
                 )?;
 
                 if let ResultTypeOrContinue::Result(assign_type) = result_or_continue {
+                    if policy.origin == FlowOrigin::WithInstalledAlternatives
+                        && let Some(CacheEntry::Cache(installed)) =
+                            cache.get_index_ref_origin_type_cache(var_ref_id)
+                    {
+                        return Ok(TypeOps::Union.apply(db, &assign_type, installed));
+                    }
                     return Ok(assign_type);
                 } else {
                     if let Some(merged_type) = try_get_multi_antecedent_type(
