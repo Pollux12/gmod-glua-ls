@@ -2486,6 +2486,174 @@ mod test {
     }
 
     #[test]
+    fn forwarded_load_only_claims_unchanged_parameters() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        let target = ws.def_file("lua/autorun/settings.lua", "return { value = 123 }");
+        ws.def_file("lua/configs/settings.lua", "return { value = 456 }");
+        let loader = ws.def_file(
+            "lua/autorun/sh_loader.lua",
+            r#"
+            function Passthrough(path)
+                return include(path)
+            end
+            function Rebased(path)
+                path = "configs/" .. path
+                return include(path)
+            end
+            function Shadowed(path)
+                local path = "configs/settings.lua"
+                return include(path)
+            end
+            out_unchanged = Passthrough("settings.lua").value
+            local rebased = Rebased("settings.lua")
+            local shadowed = Shadowed("settings.lua")
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_unchanged"), "123");
+        let sites = ws
+            .get_db_mut()
+            .get_file_dependencies_index()
+            .get_dependency_sites(&loader)
+            .unwrap();
+        assert!(sites.iter().any(|site| {
+            site.target_file_id == Some(target) && site.original_expr.starts_with("Passthrough(")
+        }));
+        assert!(
+            !sites.iter().any(|site| {
+                site.target_file_id == Some(target)
+                    && (site.original_expr.starts_with("Rebased(")
+                        || site.original_expr.starts_with("Shadowed("))
+            }),
+            "the caller's path does not identify the file actually loaded: {sites:?}"
+        );
+    }
+
+    #[test]
+    fn file_scoped_loader_does_not_claim_getter_of_same_named_upvalue() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/addon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New() return _G.META end
+            function exmeta.LoadFile(path)
+                NAME = nil
+                META = {}
+                include(path)
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/addon/sh_other.lua",
+            r#"
+            local META = { unrelated = "other" }
+            Other = {}
+            function Other.Get() return META end
+            "#,
+        );
+        ws.def_file(
+            "lua/addon/meta/base.lua",
+            r#"
+            NAME = "LoadedPrototype"
+            local prototype = exmeta.New()
+            prototype.loaded = 3
+            local state = Other.Get()
+            state.foreign = "state"
+            out_unrelated = state.unrelated
+            "#,
+        );
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("addon/sh_loader.lua")
+            include("addon/sh_other.lua")
+            exmeta.LoadFile("addon/meta/base.lua")
+            out_loaded = LoadedPrototype.loaded
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_loaded"), "3");
+        assert_eq!(humanized_expr(&mut ws, "out_unrelated"), "\"other\"");
+        let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("LoadedPrototype"));
+        let members = ws
+            .get_db_mut()
+            .get_member_index()
+            .get_members(&owner)
+            .unwrap();
+        assert!(
+            !members
+                .iter()
+                .any(|member| member.get_key() == &LuaMemberKey::name("foreign"))
+        );
+    }
+
+    #[test]
+    fn forwarded_load_resolves_relative_to_the_primitive_call_file() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        let target = ws.def_file("lua/lib/settings.lua", "return { value = 123 }");
+        let decoy = ws.def_file("lua/autorun/settings.lua", "return { value = 789 }");
+        ws.def_file("lua/outer/settings.lua", "return { value = 456 }");
+        ws.def_file(
+            "lua/lib/loader.lua",
+            r#"
+            function LoadSettings(path)
+                if SERVER then AddCSLuaFile(path) end
+                return include(path)
+            end
+            "#,
+        );
+        ws.def_file(
+            "lua/outer/wrapper.lua",
+            "function LoadWrapped(path) return LoadSettings(path) end",
+        );
+        let caller = ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("lib/loader.lua")
+            include("outer/wrapper.lua")
+            out_settings = LoadWrapped("settings.lua").value
+            "#,
+        );
+        assert_eq!(humanized_expr(&mut ws, "out_settings"), "123");
+        let db = ws.get_db_mut();
+        let deps = db.get_file_dependencies_index();
+        let kinds = deps.get_dependency_kinds(&caller, &target).unwrap();
+        assert!(kinds.contains(&crate::LuaDependencyKind::Include));
+        assert!(kinds.contains(&crate::LuaDependencyKind::AddCSLuaFile));
+        assert!(deps.get_dependency_kinds(&caller, &decoy).is_none());
+        let loads = db.get_gmod_load_index();
+        let loaded = loads.get_file_info(&target).unwrap();
+        assert!(
+            loaded
+                .incoming_edges
+                .iter()
+                .any(|edge| edge.source_file_id == caller)
+        );
+        assert!(
+            !loads
+                .get_file_info(&decoy)
+                .unwrap()
+                .incoming_edges
+                .iter()
+                .any(|edge| edge.source_file_id == caller)
+        );
+
+        ws.def_file("lua/lib/settings.lua", "return { value = 234 }");
+        assert_eq!(humanized_expr(&mut ws, "out_settings"), "234");
+    }
+
+    #[test]
     fn test_phase2_realm_narrowed_wrapper_load_skips_other_realm_caller() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = Emmyrc::default();
