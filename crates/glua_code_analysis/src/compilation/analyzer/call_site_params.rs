@@ -1036,7 +1036,7 @@ fn collect_installed_site_bindings(
             continue;
         };
         for effect in &summary.effects {
-            let owners = installed_receiver_owners(
+            let (owners, receiver_conditional) = installed_receiver_owners(
                 db,
                 cache,
                 file_id,
@@ -1067,7 +1067,7 @@ fn collect_installed_site_bindings(
                 record.open_owners.extend(owners.iter().cloned());
             }
             for nested in &effect.nested {
-                let nested_owners = installed_receiver_owners(
+                let (nested_owners, nested_receiver_conditional) = installed_receiver_owners(
                     db,
                     cache,
                     file_id,
@@ -1112,7 +1112,7 @@ fn collect_installed_site_bindings(
                                 rhs_access: crate::InstalledRhsAccess::Whole,
                                 rhs_unknown: true,
                                 prior_element: None,
-                                conditional: nested_conditional,
+                                conditional: nested_conditional || nested_receiver_conditional,
                                 deferred: true,
                                 forwarding: Vec::new(),
                             },
@@ -1186,6 +1186,7 @@ fn collect_installed_site_bindings(
             for owner in &owners {
                 for field_name in &field_names {
                     let conditional = effect.conditional
+                        || receiver_conditional
                         || key_conditional
                         || *call_conditional.get_or_insert_with(|| {
                             function_summary::call_is_conditional(call_expr)
@@ -1218,7 +1219,7 @@ fn collect_installed_site_bindings(
                 ) {
                     continue;
                 }
-                let owners = installed_receiver_owners(
+                let (owners, _) = installed_receiver_owners(
                     db,
                     cache,
                     file_id,
@@ -1715,7 +1716,7 @@ fn installer_key_eval_for_field(
         return installer_table_expr_field_eval(db, cache, file_id, table_expr, field);
     }
     match infer_expr(db, cache, arg.clone()) {
-        Ok(typ) => installer_key_eval_for_field_type(db, cache, &typ, field),
+        Ok(typ) => installer_key_eval_for_field_type(db, cache, &typ, field, arg.get_position()),
         Err(_) => InstallerKeyEval::unknown(),
     }
 }
@@ -1780,24 +1781,36 @@ fn installer_key_eval_for_field_type(
     cache: &mut LuaInferCache,
     typ: &LuaType,
     field: &str,
+    position: TextSize,
 ) -> InstallerKeyEval {
     match typ {
-        LuaType::Union(union_type) => union_type
-            .types()
-            .fold(InstallerKeyEval::default(), |eval, member| {
-                eval.merge(installer_key_eval_for_field_type(db, cache, member, field))
-            }),
+        LuaType::Union(union_type) => {
+            union_type
+                .types()
+                .fold(InstallerKeyEval::default(), |eval, member| {
+                    eval.merge(installer_key_eval_for_field_type(
+                        db, cache, member, field, position,
+                    ))
+                })
+        }
         LuaType::MultiLineUnion(union_type) => {
             union_type
                 .get_unions()
                 .iter()
                 .fold(InstallerKeyEval::default(), |eval, (member, _)| {
-                    eval.merge(installer_key_eval_for_field_type(db, cache, member, field))
+                    eval.merge(installer_key_eval_for_field_type(
+                        db, cache, member, field, position,
+                    ))
                 })
         }
-        LuaType::TypeGuard(inner) => installer_key_eval_for_field_type(db, cache, inner, field),
+        LuaType::TypeGuard(inner) => {
+            installer_key_eval_for_field_type(db, cache, inner, field, position)
+        }
         LuaType::Nil => InstallerKeyEval::nil(),
         LuaType::TableConst(table) => {
+            if let Some(eval) = installer_assigned_key_eval(db, cache, table, field, position) {
+                return eval;
+            }
             if let Some(table_expr) = table_literal_expr(db, table) {
                 return installer_table_expr_field_eval(
                     db,
@@ -1829,6 +1842,46 @@ fn installer_key_eval_for_field_type(
             open: true,
         },
     }
+}
+
+// The original constructor is exact only if no assignment to this slot
+// reaches the call. Consult the normal member history before using its syntax.
+fn installer_assigned_key_eval(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    table: &InFiled<TextRange>,
+    field: &str,
+    position: TextSize,
+) -> Option<InstallerKeyEval> {
+    let member_index = db.get_member_index();
+    let owner = LuaMemberOwner::Element(table.clone());
+    let member_item = member_index.get_member_item(&owner, &LuaMemberKey::name(field))?;
+    let file_id = cache.get_file_id();
+    let visible = member_item.visible_member_ids_with_realm_at_offset(db, &file_id, position);
+    if !visible
+        .iter()
+        .any(|id| id.get_syntax_id().get_kind() == glua_parser::LuaSyntaxKind::IndexExpr)
+    {
+        return None;
+    }
+    Some(
+        visible
+            .into_iter()
+            .fold(InstallerKeyEval::default(), |eval, id| {
+                let key = if id.file_id == file_id {
+                    get_member_value_expr(db, id)
+                        .map(|expr| installer_key_eval_for_arg(db, cache, &expr))
+                } else {
+                    None
+                };
+                eval.merge(key.unwrap_or_else(|| {
+                    LuaMemberIndexItem::One(id)
+                        .resolve_type(db)
+                        .map(|typ| installer_key_eval_from_type(&typ))
+                        .unwrap_or_else(|_| InstallerKeyEval::unknown())
+                }))
+            }),
+    )
 }
 
 fn table_literal_expr(
@@ -1937,14 +1990,19 @@ fn installed_receiver_owners(
     call_args: &[LuaExpr],
     signature: &crate::LuaSignature,
     receiver: &super::function_summary::InstallerReceiver,
-) -> Vec<crate::DynamicFieldOwner> {
+) -> (Vec<crate::DynamicFieldOwner>, bool) {
     use super::function_summary::InstallerReceiver;
     match receiver {
-        InstallerReceiver::Captured { table, .. } => vec![crate::canonical_dynamic_field_owner(
-            db,
-            crate::DynamicFieldOwner::Table(table.clone()),
-        )],
-        InstallerReceiver::Path { path } => installed_path_owner(db, path).into_iter().collect(),
+        InstallerReceiver::Captured { table, .. } => (
+            vec![crate::canonical_dynamic_field_owner(
+                db,
+                crate::DynamicFieldOwner::Table(table.clone()),
+            )],
+            false,
+        ),
+        InstallerReceiver::Path { path } => {
+            (installed_path_owner(db, path).into_iter().collect(), false)
+        }
         InstallerReceiver::Param { param_idx } => {
             formal_actual_expr(call_expr, call_args, signature, *param_idx)
                 .map(|expr| installed_owners_from_expr(db, cache, file_id, &expr))
@@ -1969,14 +2027,17 @@ fn installed_owners_from_expr(
     cache: &mut LuaInferCache,
     file_id: FileId,
     expr: &LuaExpr,
-) -> Vec<crate::DynamicFieldOwner> {
+) -> (Vec<crate::DynamicFieldOwner>, bool) {
     let unparenthesized = unparenthesized_expr(expr);
     match &unparenthesized {
         LuaExpr::TableExpr(table_expr) => {
-            return vec![crate::canonical_dynamic_field_owner(
-                db,
-                crate::DynamicFieldOwner::Table(InFiled::new(file_id, table_expr.get_range())),
-            )];
+            return (
+                vec![crate::canonical_dynamic_field_owner(
+                    db,
+                    crate::DynamicFieldOwner::Table(InFiled::new(file_id, table_expr.get_range())),
+                )],
+                false,
+            );
         }
         LuaExpr::NameExpr(name_expr) => {
             if let Some(refs) = db.get_reference_index().get_local_reference(&file_id)
@@ -1992,10 +2053,13 @@ fn installed_owners_from_expr(
                 {
                     if let Some(root) = db.get_vfs().get_syntax_tree(&file_id) {
                         if let Some(range) = syntax_range_in_file_root(root, table_syntax) {
-                            return vec![crate::canonical_dynamic_field_owner(
-                                db,
-                                crate::DynamicFieldOwner::Table(InFiled::new(file_id, range)),
-                            )];
+                            return (
+                                vec![crate::canonical_dynamic_field_owner(
+                                    db,
+                                    crate::DynamicFieldOwner::Table(InFiled::new(file_id, range)),
+                                )],
+                                false,
+                            );
                         }
                     }
                 }
@@ -2005,33 +2069,34 @@ fn installed_owners_from_expr(
                 } else if let Some(owner) =
                     installed_literal_global_path_owner(db, file_id, &unparenthesized)
                 {
-                    return vec![owner];
+                    return (vec![owner], false);
                 }
             } else if let Some(owner) =
                 installed_literal_global_path_owner(db, file_id, &unparenthesized)
             {
-                return vec![owner];
+                return (vec![owner], false);
             }
         }
         LuaExpr::IndexExpr(_) => {
             if let Some(owner) = installed_literal_global_path_owner(db, file_id, &unparenthesized)
             {
-                return vec![owner];
+                return (vec![owner], false);
             }
         }
         _ => {}
     }
     let mut owners = Vec::new();
+    let mut conditional = false;
     if let Ok(typ) = infer_expr(db, cache, unparenthesized.clone()) {
         let mut visited = HashSet::default();
-        collect_installed_owners_for_type(db, &typ, &mut owners, &mut visited);
+        collect_installed_owners_for_type(db, &typ, &mut owners, &mut conditional, &mut visited);
     }
     if owners.is_empty() {
         if let Some(owner) = installed_literal_global_path_owner(db, file_id, &unparenthesized) {
             owners.push(owner);
         }
     }
-    owners
+    (owners, conditional)
 }
 
 fn syntax_range_in_file_root(
@@ -2090,6 +2155,7 @@ fn collect_installed_owners_for_type(
     db: &DbIndex,
     typ: &LuaType,
     owners: &mut Vec<crate::DynamicFieldOwner>,
+    conditional: &mut bool,
     visited: &mut HashSet<LuaType>,
 ) {
     if !visited.insert(typ.clone()) {
@@ -2122,28 +2188,44 @@ fn collect_installed_owners_for_type(
                 ),
             );
             if instance.get_kind() == crate::LuaInstanceKind::Made {
-                collect_installed_owners_for_type(db, instance.get_base(), owners, visited);
+                collect_installed_owners_for_type(
+                    db,
+                    instance.get_base(),
+                    owners,
+                    conditional,
+                    visited,
+                );
             }
         }
         LuaType::Instance(instance) => {
-            collect_installed_owners_for_type(db, instance.get_base(), owners, visited);
+            collect_installed_owners_for_type(
+                db,
+                instance.get_base(),
+                owners,
+                conditional,
+                visited,
+            );
         }
         LuaType::TableOf(inner) => {
-            collect_installed_owners_for_type(db, inner, owners, visited);
+            collect_installed_owners_for_type(db, inner, owners, conditional, visited);
         }
         LuaType::Union(union_type) => {
+            // Unlike a merged shape or a made instance and its base, these
+            // owners are alternative runtime receivers, not simultaneous writes.
+            *conditional |= union_type.types().nth(1).is_some();
             for member in union_type.types() {
-                collect_installed_owners_for_type(db, member, owners, visited);
+                collect_installed_owners_for_type(db, member, owners, conditional, visited);
             }
         }
         LuaType::MultiLineUnion(union_type) => {
+            *conditional |= union_type.get_unions().len() > 1;
             for (member, _) in union_type.get_unions() {
-                collect_installed_owners_for_type(db, member, owners, visited);
+                collect_installed_owners_for_type(db, member, owners, conditional, visited);
             }
         }
         LuaType::MergedTable(merged) => {
             for member in merged.get_types() {
-                collect_installed_owners_for_type(db, member, owners, visited);
+                collect_installed_owners_for_type(db, member, owners, conditional, visited);
             }
         }
         _ => {}
