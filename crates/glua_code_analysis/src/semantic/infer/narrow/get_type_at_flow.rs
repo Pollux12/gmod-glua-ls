@@ -2432,6 +2432,9 @@ fn infer_assigned_value_type_at(
         .get(value_idx)
         .is_some_and(|expr| expr_reads_undefined_global(db, cache, expr));
     match infer_expr_list_value_type_at(db, cache, exprs, value_idx) {
+        // Lua pads a complete but short RHS with nil. An empty expression
+        // list is an unfinished edit, so don't replace its antecedent type.
+        Ok(None) if !exprs.is_empty() => Ok(Some(LuaType::Nil)),
         Err(InferFailReason::None) if is_undefined_global => Ok(Some(LuaType::Nil)),
         Ok(Some(typ)) if typ.is_unknown() && is_undefined_global => Ok(Some(LuaType::Nil)),
         Err(InferFailReason::FieldNotFound)

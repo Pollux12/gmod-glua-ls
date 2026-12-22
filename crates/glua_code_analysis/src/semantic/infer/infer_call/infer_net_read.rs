@@ -34,18 +34,11 @@ pub(super) fn infer_net_read_call(
     let mut registrations = FxHashSet::default();
     let mut received = Vec::new();
     for (receive_file, flow, place) in reads {
-        let read = &flow.reads[place];
-        if !fixed_through(&flow.reads, place) {
-            return None;
-        }
         for sender in network.client_payload_senders(realms, receive_file, flow)? {
-            if !fixed_through(&sender.writes, place) {
+            if !fixed_wire_prefix(&sender.writes, &flow.reads[..=place]) {
                 return None;
             }
             let write = &sender.writes[place];
-            if !write.op.pairs_with(&read.op) {
-                return None;
-            }
             let written = network.write_value_type(write)?;
             let written = if declared.is_optional() {
                 written.clone()
@@ -85,9 +78,18 @@ fn snapshot_fits_unconstrained_table(declared: &LuaType, written: &LuaType) -> b
     }
 }
 
-fn fixed_through(ops: &[NetOpEntry], place: usize) -> bool {
-    ops.get(..=place)
-        .is_some_and(|prefix| prefix.iter().all(|op| !op.dynamic))
+fn fixed_wire_prefix(writes: &[NetOpEntry], reads: &[NetOpEntry]) -> bool {
+    writes.get(..reads.len()).is_some_and(|prefix| {
+        prefix.iter().zip(reads).all(|(write, read)| {
+            !write.dynamic
+                && !read.dynamic
+                && write.op.pairs_with(&read.op)
+                // Earlier fields must consume the same bits, not just have
+                // the same operation kind.
+                && ((!write.has_bits_param && !read.has_bits_param)
+                    || (write.bits.is_some() && write.bits == read.bits))
+        })
+    })
 }
 
 fn callers_covered(

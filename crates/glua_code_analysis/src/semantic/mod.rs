@@ -52,7 +52,9 @@ pub(crate) use infer::check_iter_var_range;
 pub(crate) use infer::get_prefix_expr_signature_id;
 pub(crate) use infer::infer_binary_expr_and;
 pub(crate) use infer::infer_bind_value_type;
+use infer::infer_call_arg_expr_list_types;
 pub(crate) use infer::infer_expr_list_types;
+pub(crate) use infer::infer_expr_list_value_type_at;
 pub use infer::infer_index_expr;
 pub(crate) use infer::infer_local_context_value_type;
 pub(crate) use infer::infer_member_by_member_key;
@@ -78,7 +80,6 @@ pub(crate) use infer::{
 };
 pub(crate) use infer::{code_index_function, index_function_is_open};
 pub(crate) use infer::{declaring_for_range, try_infer_enclosing_for_range_iter_type};
-use infer::{infer_call_arg_expr_list_types, infer_expr_list_value_type_at};
 pub use infer::{infer_table_field_value_should_be, infer_table_should_be};
 use lsp_types::Uri;
 pub use member::LuaMemberInfo;

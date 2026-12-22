@@ -21,9 +21,10 @@ use crate::{
     compilation::analyzer::AnalyzeContext,
     semantic::{
         LuaInferCache, VarRefId, VarRefRootId, dynamic_field_type_without, get_var_expr_var_ref_id,
-        get_var_ref_type, infer_expr, infer_local_context_value_type,
-        infer_true_condition_narrowing, infer_var_type_at_closure_end, infer_var_type_at_node,
-        resolve_dynamic_field_member, type_name_test,
+        get_var_ref_type, infer_expr, infer_expr_list_value_type_at,
+        infer_local_context_value_type, infer_true_condition_narrowing,
+        infer_var_type_at_closure_end, infer_var_type_at_node, resolve_dynamic_field_member,
+        type_name_test,
     },
 };
 
@@ -220,20 +221,13 @@ fn definition_is_guessed(
             };
             let exprs = assign.get_var_and_expr_list().1;
             let target_idx = usize::from(*target_idx);
-            let (expr, ret_idx) = match exprs.get(target_idx) {
-                Some(expr) => (expr.clone(), 0),
-                None => match exprs.last() {
-                    Some(last) => (last.clone(), target_idx + 1 - exprs.len()),
-                    None => return false,
-                },
-            };
-            let value = match infer_expr(db, cache, expr) {
-                Ok(LuaType::Variadic(multi)) => multi.get_type(ret_idx).cloned(),
-                Ok(typ) if ret_idx == 0 => Some(typ),
-                Ok(_) => None,
-                Err(_) => Some(LuaType::Unknown),
-            };
-            value.is_none_or(|value| super::is_uninformative_or_template_leak(&value))
+            match infer_expr_list_value_type_at(db, cache, &exprs, target_idx) {
+                Ok(Some(typ)) => super::is_uninformative_or_template_leak(&typ),
+                // A complete expression list with no value for this target
+                // assigns nil, rather than a value inferred from later uses.
+                Ok(None) => false,
+                Err(_) => true,
+            }
         }
     }
 }
