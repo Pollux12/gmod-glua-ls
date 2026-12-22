@@ -2405,17 +2405,31 @@ mod test {
             .get_signature_index()
             .get(&crate::LuaSignatureId::from_closure(file, &closure))
             .expect("override signature");
-        assert_eq!(
-            signature.return_docs.len(),
-            2,
-            "{:?}",
-            signature.return_docs
+        // Calls consume the public return pack, not the internal number of
+        // documented return records.
+        let return_type = signature.get_return_type();
+        let LuaType::Variadic(returns) = &return_type else {
+            panic!("expected two return slots, got {return_type:?}");
+        };
+        let crate::VariadicType::Multi(slots) = returns.as_ref() else {
+            panic!("expected finite return slots, got {returns:?}");
+        };
+        assert!(matches!(
+            slots.as_slice(),
+            [
+                LuaType::Integer | LuaType::IntegerConst(7),
+                LuaType::Unknown | LuaType::Any
+            ]
+        ));
+
+        let caller = ws.def_file(
+            "lua/autorun/sh_caller.lua",
+            "local first, second = Review121Api({})",
         );
         assert!(matches!(
-            signature.return_docs[0].type_ref,
+            ws.local_ty(caller, "first"),
             LuaType::Integer | LuaType::IntegerConst(7)
         ));
-        assert_eq!(signature.return_docs[1].type_ref, LuaType::Any);
     }
 
     fn workspace_with_review121_realm_contracts() -> VirtualWorkspace {
