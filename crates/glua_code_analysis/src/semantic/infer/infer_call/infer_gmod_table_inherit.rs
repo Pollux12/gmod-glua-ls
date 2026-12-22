@@ -6,8 +6,9 @@ use glua_parser::{
 };
 
 use crate::{
-    DbIndex, LuaFunctionType, LuaInferCache, LuaMemberKey, LuaObjectType, LuaSignatureId, LuaType,
-    find_signature_attribute_use, infer_expr, semantic::decl::value::local_initializer_expr,
+    DbIndex, InFiled, LuaFunctionType, LuaInferCache, LuaInstanceKind, LuaInstanceType,
+    LuaMemberKey, LuaObjectType, LuaSignatureId, LuaType, find_signature_attribute_use, infer_expr,
+    semantic::decl::value::local_initializer_expr,
 };
 
 type Fields = BTreeMap<LuaMemberKey, LuaType>;
@@ -117,8 +118,12 @@ pub(super) fn infer_inherit_result(
         value => value,
     };
     fields.insert(LuaMemberKey::name("BaseClass"), base);
-    Some(LuaType::Object(
-        LuaObjectType::new_with_fields(fields, Vec::new()).into(),
+    // The fresh target escapes through this call. Preserve its identity so
+    // member writes through any alias extend the one table, not its base.
+    let initial_fields = LuaType::Object(LuaObjectType::new_with_fields(fields, Vec::new()).into());
+    let range = InFiled::new(cache.get_file_id(), call.get_range());
+    Some(LuaType::Instance(
+        LuaInstanceType::with_kind(initial_fields, range, LuaInstanceKind::Copy).into(),
     ))
 }
 
@@ -165,6 +170,67 @@ fn plain_literal_fields(
 #[cfg(test)]
 mod tests {
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
+
+    #[test]
+    fn tagged_plain_inherit_result_stays_mutable_through_aliases() {
+        use lsp_types::NumberOrString;
+        use tokio_util::sync::CancellationToken;
+
+        let mut ws = VirtualWorkspace::new();
+        let mut config = Emmyrc::default();
+        config.gmod.enabled = true;
+        ws.update_emmyrc(config);
+        let id = ws.def_file(
+            "lua/autorun/sh_inherit_mutable.lua",
+            r#"
+            table = {}
+            ---@attribute builtin_alias(name: string)
+            ---@param target table
+            ---@param base table
+            ---@return table
+            ---@[builtin_alias("table.Inherit")]
+            function table.Inherit(target, base) end
+
+            local derived = table.Inherit({}, { Count = 1, Copied = true })
+            local alias = derived
+            alias.Extra = "added"
+            derived.Count = "replaced"
+            local added = derived.Extra
+            local replaced = alias.Count
+            local copied = derived.Copied
+            alias.Copied = nil
+            local removed = derived.Copied
+            local missing = derived.DefinitelyMissing
+            "#,
+        );
+
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(id, CancellationToken::new())
+            .expect("diagnostics for inherited table");
+        let field_diagnostics = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(&d.code, Some(NumberOrString::String(code))
+                    if code == DiagnosticCode::InjectField.get_name()
+                        || code == DiagnosticCode::UndefinedField.get_name())
+            })
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>();
+        let added = ws.local_ty(id, "added");
+        let replaced = ws.local_ty(id, "replaced");
+        let copied = ws.local_ty(id, "copied");
+        let removed = ws.local_ty(id, "removed");
+        assert!(
+            added.is_string()
+                && replaced.is_string()
+                && copied.is_boolean()
+                && removed.is_nil()
+                && field_diagnostics.len() == 1
+                && field_diagnostics[0].contains("DefinitelyMissing"),
+            "expected tracked writes, retained initial fields, and only the missing-field diagnostic: added={added:?}, replaced={replaced:?}, copied={copied:?}, removed={removed:?}, {field_diagnostics:?}"
+        );
+    }
 
     #[test]
     fn tagged_plain_inherit_keeps_overlap_and_own_methods() {
