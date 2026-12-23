@@ -74,8 +74,8 @@ pub use gmod_network::SortedSendFlowCache;
 pub use gmod_network::precompute_sorted_send_flows;
 pub use gmod_realm_misuse::{
     FileCalleeRealms, FileRealmAccessPaths, GmMethodRealmMap, PrecomputedCalleeRealmMap,
-    PrecomputedRealmCallCandidates, fold_gm_method_realms, gm_method_realm_annotations,
-    resolve_file_callee_realms,
+    PrecomputedRealmCallCandidates, fold_gm_method_realms, gm_method_access_paths,
+    gm_method_realm_annotations, resolve_file_callee_realms,
 };
 pub use missing_fields::{
     OwnFieldRequirements, fold_required_fields, own_field_requirements, own_fields_owner,

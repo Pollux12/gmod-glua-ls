@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glua_parser::{LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, PathTrait};
+use rayon::prelude::*;
 use rowan::{NodeOrToken, TextRange, TextSize};
+use smol_str::SmolStr;
 
 use crate::{
     DiagnosticCode, FileId, GmodRealm, GmodRealmFileMetadata, GmodStateMask, LuaDeclarationTree,
@@ -21,10 +23,10 @@ pub type FileCalleeRealms = FxHashMap<LuaSemanticDeclId, ResolvedRealm>;
 
 /// The global access paths one file's declarations and members can be called
 /// by, each with its realm, in source order.
-pub type FileRealmAccessPaths = Vec<(String, ResolvedRealm)>;
+pub type FileRealmAccessPaths = Vec<(SmolStr, ResolvedRealm)>;
 
 /// Immutable, workspace-scoped callee realms, held per declaring file.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct PrecomputedCalleeRealmMap {
     by_file: FxHashMap<FileId, Arc<FileCalleeRealms>>,
 }
@@ -42,41 +44,90 @@ impl PrecomputedCalleeRealmMap {
     }
 }
 
-#[derive(Debug, Default)]
+/// How many of the contributions to an access path have each realm.
+type RealmCounts = Vec<(ResolvedRealm, u32)>;
+
+/// The realms each access path can resolve to, sharded by path so replacing
+/// one file's contribution copies only the shards its paths fall in.
+#[derive(Debug, Clone)]
 pub struct PrecomputedRealmCallCandidates {
-    realms_by_access_path: FxHashMap<String, Vec<ResolvedRealm>>,
+    shards: Vec<Arc<FxHashMap<SmolStr, RealmCounts>>>,
+}
+
+const CANDIDATE_SHARDS: usize = 256;
+
+impl Default for PrecomputedRealmCallCandidates {
+    fn default() -> Self {
+        Self {
+            shards: vec![Arc::default(); CANDIDATE_SHARDS],
+        }
+    }
 }
 
 impl PrecomputedRealmCallCandidates {
-    /// The candidates of the files' access paths, in file order, and of the
-    /// annotated gamemode methods.
-    pub fn from_access_paths<'a>(
-        files: impl IntoIterator<Item = &'a FileRealmAccessPaths>,
-        gm_method_realms: &GmMethodRealmMap,
-    ) -> Self {
-        let mut candidates = Self::default();
-        for (access_path, realm) in files.into_iter().flatten() {
-            candidates.insert_access_path(access_path, *realm);
+    /// The candidates `parts` contribute between them.
+    pub fn from_access_paths(parts: &[&FileRealmAccessPaths]) -> Self {
+        let mut paths = parts
+            .par_iter()
+            .flat_map_iter(|part| part.iter())
+            .map(|(path, realm)| (Self::shard_of(path), path, *realm))
+            .collect::<Vec<_>>();
+        paths.par_sort_unstable_by_key(|(shard, ..)| *shard);
+        Self {
+            shards: (0..CANDIDATE_SHARDS)
+                .into_par_iter()
+                .map(|shard| {
+                    let start = paths.partition_point(|(at, ..)| *at < shard);
+                    let mut held = FxHashMap::default();
+                    for (_, path, realm) in
+                        paths[start..].iter().take_while(|(at, ..)| *at == shard)
+                    {
+                        Self::count(&mut held, path, *realm, 1);
+                    }
+                    Arc::new(held)
+                })
+                .collect(),
         }
-        candidates.insert_gm_method_realms(gm_method_realms);
-        candidates
     }
 
-    pub fn insert_access_path(&mut self, access_path: &str, realm: ResolvedRealm) {
-        match self.realms_by_access_path.get_mut(access_path) {
-            Some(realms) => push_unique_realm(realms, realm),
-            None => {
-                self.realms_by_access_path
-                    .insert(access_path.to_string(), vec![realm]);
-            }
+    fn shard_of(path: &str) -> usize {
+        use std::hash::BuildHasher;
+        (rustc_hash::FxBuildHasher.hash_one(path) >> 32) as usize % CANDIDATE_SHARDS
+    }
+
+    fn count(
+        shard: &mut FxHashMap<SmolStr, RealmCounts>,
+        path: &SmolStr,
+        realm: ResolvedRealm,
+        change: i32,
+    ) {
+        let counts = match shard.get_mut(path) {
+            Some(counts) => counts,
+            None => shard.entry(path.clone()).or_default(),
+        };
+        match counts.iter_mut().find(|(held, _)| *held == realm) {
+            Some((_, count)) => *count = count.saturating_add_signed(change),
+            None => counts.push((realm, u32::try_from(change).unwrap_or(0))),
+        }
+        counts.retain(|(_, count)| *count > 0);
+        if counts.is_empty() {
+            shard.remove(path);
         }
     }
 
-    pub fn insert_gm_method_realms(&mut self, gm_method_realms: &GmMethodRealmMap) {
-        for (method_name, realms) in gm_method_realms {
-            for realm in realms {
-                self.insert_access_path(&format!("GM.{method_name}"), *realm);
-                self.insert_access_path(&format!("GAMEMODE.{method_name}"), *realm);
+    /// Takes the contribution `old` out and puts `new` in.
+    pub fn replace(&mut self, old: &FileRealmAccessPaths, new: &FileRealmAccessPaths) {
+        let mut changes = FxHashMap::<&(SmolStr, ResolvedRealm), i32>::default();
+        for path in new {
+            *changes.entry(path).or_default() += 1;
+        }
+        for path in old {
+            *changes.entry(path).or_default() -= 1;
+        }
+        for ((path, realm), change) in changes {
+            if change != 0 {
+                let shard = Arc::make_mut(&mut self.shards[Self::shard_of(path)]);
+                Self::count(shard, path, *realm, change);
             }
         }
     }
@@ -86,26 +137,62 @@ impl PrecomputedRealmCallCandidates {
         call_realm: ResolvedRealm,
         access_path: &str,
     ) -> Option<bool> {
-        self.realms_by_access_path
+        self.shards[Self::shard_of(access_path)]
             .get(access_path)
-            .map(|realms| should_check_candidate_realms(call_realm, realms))
+            .map(|realms| {
+                should_check_candidate_realms(call_realm, realms.iter().map(|(realm, _)| *realm))
+            })
+    }
+
+    /// Each access path's realms, in an order that does not depend on how the
+    /// candidates were built.
+    #[cfg(test)]
+    pub(crate) fn sorted(&self) -> std::collections::BTreeMap<&str, Vec<String>> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.iter())
+            .map(|(path, counts)| {
+                let mut counts = counts
+                    .iter()
+                    .map(|count| format!("{count:?}"))
+                    .collect::<Vec<_>>();
+                counts.sort_unstable();
+                (path.as_str(), counts)
+            })
+            .collect()
     }
 }
 
-fn should_check_candidate_realms(call_realm: ResolvedRealm, realms: &[ResolvedRealm]) -> bool {
-    if realms.is_empty() {
+/// The access paths the annotated gamemode methods can be called by.
+pub fn gm_method_access_paths(gm_method_realms: &GmMethodRealmMap) -> FileRealmAccessPaths {
+    gm_method_realms
+        .iter()
+        .flat_map(|(method_name, realms)| {
+            realms.iter().flat_map(move |realm| {
+                ["GM", "GAMEMODE"]
+                    .map(|table| (smol_str::format_smolstr!("{table}.{method_name}"), *realm))
+            })
+        })
+        .collect()
+}
+
+fn should_check_candidate_realms(
+    call_realm: ResolvedRealm,
+    mut realms: impl ExactSizeIterator<Item = ResolvedRealm>,
+) -> bool {
+    if realms.len() == 0 {
         return true;
     }
 
     if call_realm.realm == GmodRealm::Unknown && call_realm.evidence == RealmEvidence::Unknown {
-        return realms.iter().any(|callee| {
+        return realms.any(|callee| {
             matches!(callee.realm, GmodRealm::Client | GmodRealm::Server)
                 && supports_unknown_realm_diagnostic(callee.evidence)
         });
     }
 
-    realms.iter().any(|callee| {
-        is_known_evidence(callee.evidence) && is_cross_realm_misuse(call_realm, *callee)
+    realms.any(|callee| {
+        is_known_evidence(callee.evidence) && is_cross_realm_misuse(call_realm, callee)
     })
 }
 
@@ -406,7 +493,7 @@ impl GmodRealmMisuseProfile {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RealmEvidence {
     ExplicitBranch,
     ExplicitAnnotation,
@@ -416,7 +503,7 @@ pub(crate) enum RealmEvidence {
     Unknown,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvedRealm {
     pub(crate) realm: GmodRealm,
     pub(crate) state_mask: GmodStateMask,
@@ -1606,7 +1693,7 @@ pub fn resolve_file_callee_realms(
             let semantic_decl = LuaSemanticDeclId::LuaDecl(decl.get_id());
             if let Some(realm) = resolve_precomputed_decl_realm(db, &semantic_decl) {
                 if decl.is_global() {
-                    access_paths.push((decl.get_name().to_string(), realm));
+                    access_paths.push((SmolStr::new(decl.get_name()), realm));
                 }
                 callee_realms.insert(semantic_decl, realm);
             }
@@ -1618,7 +1705,7 @@ pub fn resolve_file_callee_realms(
         let semantic_decl = LuaSemanticDeclId::Member(member.get_id());
         if let Some(realm) = resolve_precomputed_decl_realm(db, &semantic_decl) {
             if let Some(global_id) = member.get_key().get_name().and(member.get_global_id()) {
-                access_paths.push((global_id.get_name().to_string(), realm));
+                access_paths.push((SmolStr::new(global_id.get_name()), realm));
             }
             callee_realms.insert(semantic_decl, realm);
         }
@@ -1637,17 +1724,17 @@ pub fn resolve_file_callee_realms(
 }
 
 /// Every file's GM method realm annotations, in the index's order.
-pub fn gm_method_realm_annotations(db: &crate::DbIndex) -> Vec<(FileId, Vec<(String, GmodRealm)>)> {
+pub fn gm_method_realm_annotations(db: &crate::DbIndex) -> Vec<(FileId, &[(String, GmodRealm)])> {
     db.get_gmod_infer_index()
         .iter_gm_method_realm_annotations()
-        .map(|(file_id, method_realms)| (*file_id, method_realms.clone()))
+        .map(|(file_id, method_realms)| (*file_id, method_realms.as_slice()))
         .collect()
 }
 
 /// The GM method realm annotations of the files `includes` admits, folded in
 /// the annotations' order.
 pub fn fold_gm_method_realms(
-    annotations: &[(FileId, Vec<(String, GmodRealm)>)],
+    annotations: &[(FileId, &[(String, GmodRealm)])],
     includes: impl Fn(FileId) -> bool,
 ) -> GmMethodRealmMap {
     let mut gm_method_realms = GmMethodRealmMap::default();
@@ -1655,7 +1742,7 @@ pub fn fold_gm_method_realms(
         if !includes(*file_id) {
             continue;
         }
-        for (method_name, realm) in method_realms {
+        for (method_name, realm) in *method_realms {
             let entry = gm_method_realms
                 .entry(method_name.clone())
                 .or_insert_with(Vec::new);
@@ -1671,6 +1758,7 @@ pub fn fold_gm_method_realms(
 #[cfg(test)]
 mod tests {
     use googletest::prelude::*;
+    use smol_str::SmolStr;
 
     use super::{
         PrecomputedRealmCallCandidates, RealmEvidence, ResolvedRealm, pick_best_mismatch_candidate,
@@ -1729,15 +1817,17 @@ mod tests {
 
     #[gtest]
     fn precomputed_realm_call_candidates_skip_only_known_compatible_access_paths() {
-        let mut candidates = PrecomputedRealmCallCandidates::default();
-        candidates.insert_access_path(
-            "SharedOnly",
-            ResolvedRealm::new(GmodRealm::Shared, RealmEvidence::InferredDependency),
-        );
-        candidates.insert_access_path(
-            "ClientOnly",
-            ResolvedRealm::new(GmodRealm::Client, RealmEvidence::InferredFilename),
-        );
+        let paths = vec![
+            (
+                SmolStr::new("SharedOnly"),
+                ResolvedRealm::new(GmodRealm::Shared, RealmEvidence::InferredDependency),
+            ),
+            (
+                SmolStr::new("ClientOnly"),
+                ResolvedRealm::new(GmodRealm::Client, RealmEvidence::InferredFilename),
+            ),
+        ];
+        let candidates = PrecomputedRealmCallCandidates::from_access_paths(&[&paths]);
         let server_call = ResolvedRealm::new(GmodRealm::Server, RealmEvidence::InferredFilename);
 
         assert_that!(

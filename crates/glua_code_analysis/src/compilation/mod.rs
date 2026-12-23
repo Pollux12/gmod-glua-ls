@@ -69,55 +69,22 @@ pub(crate) struct IndexDelta {
     pub(crate) edited_files: rustc_hash::FxHashSet<FileId>,
 }
 
-impl IndexDelta {
-    pub(crate) fn may_have_moved(&self, key: &derivation::HashedKey) -> bool {
-        if self.touched_keys.contains(key) {
-            return true;
-        }
-        if let Some(base) = key.base()
-            && self
-                .touched_keys
-                .contains(&derivation::HashedKey::new(base))
-        {
-            return true;
-        }
-        match key.key() {
-            derivation::FactKey::Member(id) => {
-                if self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::MemberHome(*id),
-                )) || self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::MemberObject(*id),
-                )) || self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::MemberMarks(*id),
-                )) {
-                    return true;
-                }
-            }
-            derivation::FactKey::GmodInferFile(file_id) => {
-                if self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::GmodRealm(*file_id),
-                )) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        key.positional_file()
-            .is_some_and(|file_id| self.edited_files.contains(&file_id))
-            || key
-                .owning_file()
-                .is_some_and(|file_id| self.edited_files.contains(&file_id))
-    }
-}
-
 /// A contiguous chain of [`IndexDelta`] steps from some earlier revision to the
 /// compilation's current `index_revision`.
 #[derive(Clone, Copy)]
 pub(crate) struct IndexDeltaSlice<'a>(&'a [IndexDelta]);
 
-impl IndexDeltaSlice<'_> {
-    pub(crate) fn may_have_moved(&self, key: &derivation::HashedKey) -> bool {
-        self.0.iter().any(|delta| delta.may_have_moved(key))
+impl<'a> IndexDeltaSlice<'a> {
+    /// The facts that moved, each perhaps more than once. A fact of an edited
+    /// file may have moved without being named.
+    pub(crate) fn touched_keys(&self) -> impl Iterator<Item = &'a derivation::HashedKey> {
+        self.0.iter().flat_map(|delta| &delta.touched_keys)
+    }
+
+    pub(crate) fn edited_files(&self) -> impl Iterator<Item = FileId> {
+        self.0
+            .iter()
+            .flat_map(|delta| delta.edited_files.iter().copied())
     }
 }
 

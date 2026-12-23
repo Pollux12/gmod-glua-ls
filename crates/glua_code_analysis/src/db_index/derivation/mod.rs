@@ -1515,6 +1515,16 @@ impl FactKey {
         }
     }
 
+    /// One key for every key whose values can move together: a key, those read
+    /// out of it ([`Self::base`]), and the parts its value is made of.
+    pub(crate) fn moves_with(&self) -> FactKey {
+        match self.base().unwrap_or_else(|| self.clone()) {
+            FactKey::MemberHome(member_id) => FactKey::Member(member_id),
+            FactKey::GmodRealm(file_id) => FactKey::GmodInferFile(file_id),
+            key => key,
+        }
+    }
+
     /// The file whose slot the key names, or `None` for a workspace-wide key.
     /// Removing that file's facts removes whatever any derivation stored under
     /// the key.
