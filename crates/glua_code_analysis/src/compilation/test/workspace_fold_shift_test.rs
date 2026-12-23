@@ -431,4 +431,43 @@ mod test {
         assert!(evaluations(&ws, DerivationKind::VguiChains) > 0);
         assert_settled_as_cold(&ws, &texts, "dot turned into colon");
     }
+
+    #[test]
+    fn prepending_to_module_file_does_not_rerun_cross_file_call_site_params() {
+        let base_files: Vec<(&str, &str)> = vec![
+            (
+                "lua/includes/modules/myhook.lua",
+                r#"
+                module("myhook", package.seeall)
+                local handlers = {}
+                function Add(event_name, id, fn)
+                    handlers[event_name] = handlers[event_name] or {}
+                    handlers[event_name][id] = fn
+                end
+                "#,
+            ),
+            (
+                "lua/autorun/sh_caller.lua",
+                r#"
+                myhook.Add("Think", "id1", function(a) return a end)
+                "#,
+            ),
+        ];
+        let mut ws = workspace(&base_files);
+        let mut texts: Vec<(&str, String)> = base_files
+            .iter()
+            .map(|(path, text)| (*path, text.to_string()))
+            .collect();
+
+        texts[0]
+            .1
+            .insert_str(0, "function PrependedHelper(x) return x end\n");
+        ws.def_file(texts[0].0, &texts[0].1);
+        assert_eq!(
+            evaluations(&ws, DerivationKind::CallSiteParam),
+            1,
+            "prepending an unrelated function should only evaluate the edited file's own CallSiteParam, not callers in other files"
+        );
+        assert_settled_as_cold(&ws, &texts, "prepended helper in module file");
+    }
 }

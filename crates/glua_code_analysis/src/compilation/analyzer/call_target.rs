@@ -100,31 +100,21 @@ pub(super) fn ambiguous_declared_member_signature_ids(
         return None;
     }
     let signature_file = signature_id.get_file_id();
-    let Some(tree) = db.get_vfs().syntax_tree_unread(&signature_file) else {
-        db.get_member_index().note_member_file_read(signature_file);
+    let Some(tree) = db.get_vfs().syntax_tree_at_statement(
+        &signature_file,
+        rowan::TextRange::empty(signature_id.get_position()),
+    ) else {
+        crate::db_index::derivation::note_file_read(signature_file);
         return None;
     };
-    let Some(leaf) = tree
+    let leaf = tree
         .get_red_root()
         .token_at_offset(signature_id.get_position())
-        .right_biased()
-    else {
-        db.get_member_index().note_member_file_read(signature_file);
-        return None;
-    };
-    let Some(func_stat) = leaf
+        .right_biased()?;
+    let func_stat = leaf
         .parent_ancestors()
-        .find_map(glua_parser::LuaFuncStat::cast)
-    else {
-        db.get_member_index().note_member_file_read(signature_file);
-        return None;
-    };
-    let Some(func_name) = func_stat.get_func_name() else {
-        db.get_member_index().note_member_file_read(signature_file);
-        return None;
-    };
-    let glua_parser::LuaVarExpr::IndexExpr(func_name) = func_name else {
-        db.get_member_index().note_member_file_read(signature_file);
+        .find_map(glua_parser::LuaFuncStat::cast)?;
+    let glua_parser::LuaVarExpr::IndexExpr(func_name) = func_stat.get_func_name()? else {
         return None;
     };
     let member_id = crate::LuaMemberId::new(func_name.get_syntax_id(), signature_id.get_file_id());
