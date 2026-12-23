@@ -4874,11 +4874,11 @@ impl ReaderGraph {
     pub fn read_loops(
         &self,
         roots: impl IntoIterator<Item = DerivationId>,
-        follows: impl Fn(DerivationKind) -> bool,
+        follows: impl Fn(DerivationKind) -> bool + Sync,
         mut selects: impl FnMut(&[DerivationId]) -> bool,
     ) -> Vec<Vec<DerivationId>> {
         if loops_along_writes() {
-            return self.read_loops_along_writes(roots, follows, selects);
+            return self.read_loops_along_writes(roots, follows, selects, NODES_PER_JOB);
         }
         // Tarjan's algorithm along reads, from each root not yet visited,
         // restricted to derivations downstream of `roots`. Forward BFS uses
@@ -5120,20 +5120,18 @@ impl ReaderGraph {
         loops
     }
 
-    /// [`Self::read_loops`] in one walk along what each derivation writes:
-    /// the derivations downstream of `roots` are visited once, and only two or
-    /// more selected loops need a second walk to order them.
+    /// [`Self::read_loops`] along what each derivation writes: worker threads
+    /// list what the derivations downstream of `roots` reach, at least
+    /// `per_job` of them each, and one walk over the lists finds the loops.
     fn read_loops_along_writes(
         &self,
         roots: impl IntoIterator<Item = DerivationId>,
-        follows: impl Fn(DerivationKind) -> bool,
+        follows: impl Fn(DerivationKind) -> bool + Sync,
         mut selects: impl FnMut(&[DerivationId]) -> bool,
+        per_job: usize,
     ) -> Vec<Vec<DerivationId>> {
         const UNVISITED: u32 = 0;
         const FINISHED: u32 = u32::MAX;
-        const SKIPPED: u32 = u32::MAX;
-        const ROOT: u32 = u32::MAX - 1;
-        const SHARED: DerivIdx = DerivIdx::MAX;
         let roots = roots
             .into_iter()
             .filter_map(|root| self.deriv_slot(&root))
@@ -5141,110 +5139,190 @@ impl ReaderGraph {
         if roots.is_empty() {
             return Vec::new();
         }
-        // Tarjan's algorithm over the derivations and, so that each of their
-        // readers is reached once, the keys several of them write. A node is
-        // numbered as it is visited, from one, and `low` holds each number's
-        // lowest number reached, or `FINISHED` once its component is known.
-        let mut derivs = vec![UNVISITED; self.derivations.len()];
-        for root in &roots {
-            derivs[*root as usize] = ROOT;
-        }
-        let mut shared_keys = FxHashMap::<KeyIdx, u32>::default();
-        let mut low = vec![FINISHED];
-        let mut stack = Vec::<(u32, DerivIdx)>::new();
-        let mut calls = Vec::new();
-        let mut members = Vec::new();
-        let mut selected = Vec::<Vec<DerivIdx>>::new();
+        let walk = self.walk_along_writes(&roots, follows, per_job);
+        // Tarjan's algorithm: a row is numbered as it is visited, from one,
+        // until its component is known, and `low` holds the lowest number it
+        // reaches.
+        let mut numbers = vec![UNVISITED; walk.nodes.len()];
+        let mut low = vec![UNVISITED; walk.nodes.len()];
+        let mut last_number = UNVISITED;
+        let mut stack = Vec::<usize>::new();
+        let mut calls = Vec::<(usize, usize)>::new();
+        let mut selected = Vec::<Vec<usize>>::new();
         let mut loops = Vec::new();
-        for root in roots {
-            if derivs[root as usize] != ROOT {
+        for root in 0..walk.nodes.len() {
+            if numbers[root] != UNVISITED {
                 continue;
             }
-            let mut next = Some(Reached::Reader(root));
+            let mut next = Some(root);
             loop {
-                if let Some(reached) = next.take() {
-                    let number = u32::try_from(low.len()).expect("fewer than 2^32 nodes");
-                    low.push(number);
-                    match reached {
-                        Reached::Reader(deriv) => {
-                            derivs[deriv as usize] = number;
-                            stack.push((number, deriv));
-                        }
-                        Reached::Shared(slot) => {
-                            shared_keys.insert(slot, number);
-                            stack.push((number, SHARED));
-                        }
-                    }
-                    calls.push((number, self.reached_from(reached)));
+                if let Some(row) = next.take() {
+                    last_number += 1;
+                    numbers[row] = last_number;
+                    low[row] = last_number;
+                    stack.push(row);
+                    calls.push((row, walk.reached_by(row).start));
                 }
-                let Some((number, reached)) = calls.last_mut() else {
+                let Some((row, at)) = calls.last_mut() else {
                     break;
                 };
-                let number = *number as usize;
-                if let Some(reached) = reached.next() {
-                    let visited = match reached {
-                        Reached::Reader(deriv) => match derivs[deriv as usize] {
-                            SKIPPED => continue,
-                            UNVISITED if !follows(self.derivations[deriv as usize].id.kind) => {
-                                derivs[deriv as usize] = SKIPPED;
-                                continue;
-                            }
-                            UNVISITED | ROOT => None,
-                            visited => Some(visited),
-                        },
-                        Reached::Shared(slot) => shared_keys.get(&slot).copied(),
-                    };
-                    match visited {
-                        None => next = Some(reached),
-                        Some(visited) if low[visited as usize] != FINISHED => {
-                            low[number] = low[number].min(visited);
+                let row = *row;
+                if *at < walk.ends[row] {
+                    let reached = walk.reached[*at] as usize;
+                    *at += 1;
+                    match numbers[reached] {
+                        UNVISITED if walk.reached_by(reached).is_empty() => {
+                            numbers[reached] = FINISHED;
                         }
-                        Some(_) => {}
+                        UNVISITED => next = Some(reached),
+                        FINISHED => {}
+                        number => low[row] = low[row].min(number),
                     }
                     continue;
                 }
                 calls.pop();
-                let lowest = low[number];
-                if lowest as usize != number {
+                if low[row] != numbers[row] {
                     if let Some((parent, _)) = calls.last() {
-                        let parent = &mut low[*parent as usize];
-                        *parent = (*parent).min(lowest);
+                        low[*parent] = low[*parent].min(low[row]);
                     }
                     continue;
                 }
-                members.clear();
-                while let Some((member, deriv)) = stack.pop() {
-                    low[member as usize] = FINISHED;
-                    if deriv != SHARED {
-                        members.push(deriv);
-                    }
-                    if member as usize == number {
-                        break;
-                    }
-                }
-                if members.len() < 2 {
-                    continue;
+                let first = stack
+                    .iter()
+                    .rposition(|member| *member == row)
+                    .expect("on the stack");
+                let members = &stack[first..];
+                for member in members {
+                    numbers[*member] = FINISHED;
                 }
                 let mut component = members
                     .iter()
-                    .map(|member| self.derivations[*member as usize].id)
+                    .filter_map(|member| match Reached::from_code(walk.nodes[*member]) {
+                        Reached::Reader(deriv) => Some(self.derivations[deriv as usize].id),
+                        Reached::Shared(_) => None,
+                    })
                     .collect::<Vec<_>>();
-                component.sort_unstable();
-                if selects(&component) {
-                    selected.push(members.clone());
-                    loops.push(component);
+                if component.len() > 1 {
+                    component.sort_unstable();
+                    if selects(&component) {
+                        selected.push(members.to_vec());
+                        loops.push(component);
+                    }
                 }
+                stack.truncate(first);
             }
         }
         if loops.len() > 1 {
-            let downstream = self.loops_downstream_of_others(&selected, |deriv| {
-                !matches!(derivs[deriv as usize], UNVISITED | SKIPPED)
-            });
-            let mut downstream = downstream.into_iter();
+            let mut downstream = walk.downstream_of_others(&selected).into_iter();
             loops.retain(|_| !downstream.next().expect("an answer per loop"));
         }
         loops.sort_unstable();
         loops
+    }
+
+    /// What `roots` reach along what each derivation writes, through
+    /// derivations of the kinds `follows` accepts: worker threads take at
+    /// least `per_job` of those each step reaches first.
+    fn walk_along_writes(
+        &self,
+        roots: &[DerivIdx],
+        follows: impl Fn(DerivationKind) -> bool + Sync,
+        per_job: usize,
+    ) -> WrittenWalk {
+        use rayon::prelude::*;
+        use std::collections::hash_map::Entry;
+        assert!(
+            self.derivations.len().max(self.table.keys.len()) <= SHARED_NODE as usize,
+            "every slot fits a node code"
+        );
+        let claims = (0..self.derivations.len().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>();
+        let claimed = |deriv: DerivIdx| {
+            claims[deriv as usize >> 6].load(Ordering::Relaxed) & (1u64 << (deriv & 63)) != 0
+        };
+        let claim = |deriv: DerivIdx| {
+            let mask = 1u64 << (deriv & 63);
+            claims[deriv as usize >> 6].fetch_or(mask, Ordering::Relaxed) & mask == 0
+        };
+        let expand = |nodes: &[u32]| {
+            let mut step = WalkStep::default();
+            for node in nodes {
+                for next in self.reached_from(Reached::from_code(*node)) {
+                    match next {
+                        Reached::Reader(reader) => {
+                            if !claimed(reader) {
+                                if !follows(self.derivations[reader as usize].id.kind) {
+                                    continue;
+                                }
+                                if claim(reader) {
+                                    step.claimed.push(reader);
+                                }
+                            }
+                        }
+                        Reached::Shared(slot) => step.shared.push(slot),
+                    }
+                    step.reached.push(next.code());
+                }
+                step.ends.push(step.reached.len());
+            }
+            step
+        };
+        let mut nodes = Vec::new();
+        let mut deriv_rows = vec![0u32; self.derivations.len()];
+        let mut shared_rows = FxHashMap::<KeyIdx, u32>::default();
+        let row_of_next =
+            |nodes: &Vec<u32>| u32::try_from(nodes.len()).expect("fewer than 2^32 nodes");
+        for root in roots {
+            if claim(*root) {
+                deriv_rows[*root as usize] = row_of_next(&nodes);
+                nodes.push(Reached::Reader(*root).code());
+            }
+        }
+        let mut ends = Vec::new();
+        let mut reached = Vec::new();
+        while ends.len() < nodes.len() {
+            let frontier = &nodes[ends.len()..];
+            let steps = if frontier.len() <= per_job {
+                vec![expand(frontier)]
+            } else {
+                frontier.par_chunks(per_job).map(&expand).collect()
+            };
+            for step in steps {
+                let start = reached.len();
+                ends.extend(step.ends.iter().map(|end| start + end));
+                reached.extend(step.reached);
+                for deriv in step.claimed {
+                    deriv_rows[deriv as usize] = row_of_next(&nodes);
+                    nodes.push(Reached::Reader(deriv).code());
+                }
+                for slot in step.shared {
+                    if let Entry::Vacant(entry) = shared_rows.entry(slot) {
+                        entry.insert(row_of_next(&nodes));
+                        nodes.push(Reached::Shared(slot).code());
+                    }
+                }
+            }
+        }
+        let to_row = |node: &mut u32| {
+            *node = match Reached::from_code(*node) {
+                Reached::Reader(deriv) => deriv_rows[deriv as usize],
+                Reached::Shared(slot) => shared_rows[&slot],
+            };
+        };
+        if reached.len() <= NODES_RENAMED_PER_JOB {
+            reached.iter_mut().for_each(to_row);
+        } else {
+            reached
+                .par_iter_mut()
+                .with_min_len(NODES_RENAMED_PER_JOB)
+                .for_each(to_row);
+        }
+        WrittenWalk {
+            nodes,
+            ends,
+            reached,
+        }
     }
 
     /// What `from` writes reaches: the readers of each key it writes and of
@@ -5282,66 +5360,6 @@ impl ReaderGraph {
                     .into_iter()
                     .chain(readers.into_iter().flatten())
             })
-    }
-
-    /// For each of `loops`, disjoint and each strongly connected, whether
-    /// another reaches it through derivations `within` accepts.
-    fn loops_downstream_of_others(
-        &self,
-        loops: &[Vec<DerivIdx>],
-        within: impl Fn(DerivIdx) -> bool,
-    ) -> Vec<bool> {
-        const OUTSIDE: u32 = u32::MAX;
-        let mut downstream = vec![false; loops.len()];
-        let mut loop_of = FxHashMap::<DerivIdx, u32>::default();
-        let mut reached = vec![0u64; self.derivations.len().div_ceil(64)];
-        let mut pending = Vec::new();
-        for (at, members) in loops.iter().enumerate() {
-            let at = u32::try_from(at).expect("fewer than 2^32 loops");
-            for member in members {
-                loop_of.insert(*member, at);
-                reached[*member as usize >> 6] |= 1u64 << (member & 63);
-                pending.push((at, Reached::Reader(*member)));
-            }
-        }
-        // The loop a shared key was first reached from, and whether it was
-        // reached from elsewhere too: its readers are then walked again, as
-        // the first walk took those in that loop for part of it.
-        let mut shared_from = FxHashMap::<KeyIdx, (u32, bool)>::default();
-        while let Some((from, node)) = pending.pop() {
-            for next in self.reached_from(node) {
-                match next {
-                    Reached::Shared(slot) => match shared_from.entry(slot) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert((from, false));
-                            pending.push((from, next));
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            let (first, again) = *entry.get();
-                            if first != from && !again {
-                                entry.insert((first, true));
-                                pending.push((from, next));
-                            }
-                        }
-                    },
-                    Reached::Reader(reader) => {
-                        if let Some(at) = loop_of.get(&reader) {
-                            if *at != from {
-                                downstream[*at as usize] = true;
-                            }
-                            continue;
-                        }
-                        let word = &mut reached[reader as usize >> 6];
-                        let mask = 1u64 << (reader & 63);
-                        if *word & mask == 0 && within(reader) {
-                            *word |= mask;
-                            pending.push((OUTSIDE, next));
-                        }
-                    }
-                }
-            }
-        }
-        downstream
     }
 
     /// Of `loops`, each with a stamp, the latest stamp of the others each
@@ -5917,6 +5935,88 @@ impl ReaderGraph {
 enum Reached {
     Reader(DerivIdx),
     Shared(KeyIdx),
+}
+
+/// Set in the code of a [`Reached::Shared`] node.
+const SHARED_NODE: u32 = 1 << 31;
+
+impl Reached {
+    fn code(self) -> u32 {
+        match self {
+            Self::Reader(deriv) => deriv,
+            Self::Shared(slot) => slot | SHARED_NODE,
+        }
+    }
+
+    fn from_code(code: u32) -> Self {
+        if code & SHARED_NODE == 0 {
+            Self::Reader(code)
+        } else {
+            Self::Shared(code & !SHARED_NODE)
+        }
+    }
+}
+
+/// The fewest nodes one worker job lists what they reach.
+const NODES_PER_JOB: usize = 64;
+
+/// The fewest reached nodes one worker job looks up the rows of.
+const NODES_RENAMED_PER_JOB: usize = 1 << 14;
+
+/// What a run of nodes reaches: node codes, up to an end per node, with the
+/// derivations the run is the first to reach and the shared keys it reaches.
+#[derive(Default)]
+struct WalkStep {
+    ends: Vec<usize>,
+    reached: Vec<u32>,
+    claimed: Vec<DerivIdx>,
+    shared: Vec<KeyIdx>,
+}
+
+/// The nodes a walk along writes reaches, a row each: its code, and the rows
+/// it reaches, which end in `reached` at its entry of `ends`. The order of the
+/// rows depends on the schedule.
+struct WrittenWalk {
+    nodes: Vec<u32>,
+    ends: Vec<usize>,
+    reached: Vec<u32>,
+}
+
+impl WrittenWalk {
+    /// Where `reached` holds the rows `row` reaches.
+    fn reached_by(&self, row: usize) -> std::ops::Range<usize> {
+        let start = row.checked_sub(1).map_or(0, |before| self.ends[before]);
+        start..self.ends[row]
+    }
+
+    /// For each of `loops`, the rows of distinct strongly connected
+    /// components, whether another reaches it.
+    fn downstream_of_others(&self, loops: &[Vec<usize>]) -> Vec<bool> {
+        let mut downstream = vec![false; loops.len()];
+        let mut loop_of = vec![None; self.nodes.len()];
+        let mut visited = vec![false; self.nodes.len()];
+        let mut pending = Vec::new();
+        for (at, members) in loops.iter().enumerate() {
+            for row in members {
+                loop_of[*row] = Some(at);
+            }
+            pending.extend_from_slice(members);
+        }
+        while let Some(row) = pending.pop() {
+            for next in &self.reached[self.reached_by(row)] {
+                let next = *next as usize;
+                match loop_of[next] {
+                    Some(at) => downstream[at] |= loop_of[row] != Some(at),
+                    None if !visited[next] => {
+                        visited[next] = true;
+                        pending.push(next);
+                    }
+                    None => {}
+                }
+            }
+        }
+        downstream
+    }
 }
 
 fn loops_along_writes() -> bool {
@@ -8097,14 +8197,17 @@ mod tests {
             found += expected.len();
             ordered += loops.len() - expected.len();
 
-            assert_eq!(
-                graph.read_loops_along_writes(
-                    roots.iter().map(|root| ids[*root]),
-                    follows,
-                    selects
-                ),
-                expected
-            );
+            for per_job in [1, NODES] {
+                assert_eq!(
+                    graph.read_loops_along_writes(
+                        roots.iter().map(|root| ids[*root]),
+                        follows,
+                        selects,
+                        per_job
+                    ),
+                    expected
+                );
+            }
         }
         assert!(
             found > 500 && ordered > 20,
