@@ -1,4 +1,6 @@
-use rowan::{GreenNode, NodeCache};
+use std::sync::Arc;
+
+use rowan::SyntaxTree;
 
 use crate::{
     kind::{LuaSyntaxKind, LuaTokenKind},
@@ -6,33 +8,20 @@ use crate::{
     text::SourceRange,
 };
 
-use super::lua_green_builder::LuaGreenNodeBuilder;
+use super::lua_node_builder::LuaNodeBuilder;
 
 #[derive(Debug)]
-pub struct LuaTreeBuilder<'a> {
-    text: &'a str,
+pub struct LuaTreeBuilder {
     events: Vec<MarkEvent>,
-    green_builder: LuaGreenNodeBuilder<'a>,
+    node_builder: LuaNodeBuilder,
 }
 
-impl<'a> LuaTreeBuilder<'a> {
-    pub fn new(
-        text: &'a str,
-        events: Vec<MarkEvent>,
-        node_cache: Option<&'a mut NodeCache>,
-    ) -> Self {
-        let event_count = events.len();
-        match node_cache {
-            Some(cache) => LuaTreeBuilder {
-                text,
-                events,
-                green_builder: LuaGreenNodeBuilder::with_cache_and_capacity(cache, event_count),
-            },
-            None => LuaTreeBuilder {
-                text,
-                events,
-                green_builder: LuaGreenNodeBuilder::with_capacity(event_count),
-            },
+impl LuaTreeBuilder {
+    pub fn new(events: Vec<MarkEvent>) -> Self {
+        let node_builder = LuaNodeBuilder::with_capacity(events.len());
+        LuaTreeBuilder {
+            events,
+            node_builder,
         }
     }
 
@@ -79,18 +68,18 @@ impl<'a> LuaTreeBuilder<'a> {
     }
 
     fn token(&mut self, kind: LuaTokenKind, range: SourceRange) {
-        self.green_builder.token(kind, range);
+        self.node_builder.token(kind, range);
     }
 
     fn start_node(&mut self, kind: LuaSyntaxKind) {
-        self.green_builder.start_node(kind);
+        self.node_builder.start_node(kind);
     }
 
     fn finish_node(&mut self) {
-        self.green_builder.finish_node();
+        self.node_builder.finish_node();
     }
 
-    pub fn finish(self) -> GreenNode {
-        self.green_builder.finish(self.text)
+    pub fn finish(self, text: &Arc<String>) -> SyntaxTree {
+        self.node_builder.finish(text)
     }
 }

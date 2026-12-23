@@ -19,8 +19,7 @@ pub use description_trait::*;
 
 /// Typed walks from a syntax node.
 pub trait LuaSyntaxNodeExt {
-    /// The descendants of type `N`, this node included, in preorder. Only
-    /// they and their ancestors get syntax nodes of their own.
+    /// The descendants of type `N`, this node included, in preorder.
     fn descendants_of<N: LuaAstNode>(&self) -> impl Iterator<Item = N>;
 }
 
@@ -112,7 +111,7 @@ pub trait LuaAstNode {
     }
 
     fn get_text(&self) -> String {
-        format!("{}", self.syntax().text())
+        self.syntax().text().to_owned()
     }
 
     fn dump(&self) -> String {
@@ -266,7 +265,7 @@ Config.Money = helper(1, "text") .. tostring(nil)
 "#;
 
     /// The nodes of type `N` under `node`, as the plain preorder walk and the
-    /// green-guided walk each find them.
+    /// walk that matches kinds each find them.
     fn both<N: LuaAstNode>(node: &LuaSyntaxNode) -> (Vec<LuaSyntaxNode>, Vec<LuaSyntaxNode>) {
         let plain = node
             .descendants()
@@ -291,14 +290,14 @@ Config.Money = helper(1, "text") .. tostring(nil)
         assert_eq!(guided, plain, "{}", std::any::type_name::<N>());
         for (guided, plain) in guided.iter().zip(&plain) {
             assert_eq!(
-                (guided.parent(), guided.index(), guided.text_range()),
-                (plain.parent(), plain.index(), plain.text_range())
+                (guided.parent(), guided.text_range()),
+                (plain.parent(), plain.text_range())
             );
         }
     }
 
     #[test]
-    fn the_green_guided_walk_finds_what_the_preorder_walk_finds() {
+    fn the_matching_walk_finds_what_the_preorder_walk_finds() {
         let root = LuaParser::parse(SAMPLE, ParserConfig::default()).get_red_root();
         assert_same::<LuaAst>(&root);
         assert_same::<LuaStat>(&root);
@@ -317,7 +316,7 @@ Config.Money = helper(1, "text") .. tostring(nil)
     }
 
     #[test]
-    fn the_green_guided_walk_starts_at_an_inner_node() {
+    fn the_matching_walk_starts_at_an_inner_node() {
         let root = LuaParser::parse(SAMPLE, ParserConfig::default()).get_red_root();
         let func_stat = root
             .descendants()

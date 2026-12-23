@@ -12,7 +12,7 @@
 //!   already shares `&analysis` (hence `&DbIndex`) across 16 threads, so the
 //!   read paths used here are concurrency-safe.
 //! - rowan red trees are `!Send`; workers therefore never receive a red tree.
-//!   The per-file closure rebuilds the red tree locally from the (Send) green
+//!   The per-file closure takes the root locally from the (Send) syntax
 //!   tree stored in the VFS.
 //! - Results are written back to the db on the caller's thread in deterministic
 //!   file order, preserving identical behavior to the sequential version.
@@ -254,14 +254,9 @@ where
 }
 
 /// Run `f` for every item concurrently and collect the results into a `Vec`
-/// aligned with `items`. Each rayon task builds its own scratch state with
-/// `init` and reuses it across the items it runs. `None` when the batch is
-/// better run on the caller's thread, see [`runs_inline`].
-pub fn map_items_init<T, S, R>(
-    items: &[T],
-    init: impl Fn() -> S + Sync + Send,
-    f: impl Fn(&mut S, &T) -> R + Sync + Send,
-) -> Option<Vec<R>>
+/// aligned with `items`. `None` when the batch is better run on the caller's
+/// thread, see [`runs_inline`].
+pub fn map_items<T, R>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Option<Vec<R>>
 where
     T: Sync,
     R: Send,
@@ -274,10 +269,7 @@ where
     init_pool();
     let mut results = Vec::new();
     rayon::in_place_scope(|_| {
-        results = items
-            .par_iter()
-            .map_init(&init, |state, item| f(state, item))
-            .collect();
+        results = items.par_iter().map(&f).collect();
     });
     Some(results)
 }

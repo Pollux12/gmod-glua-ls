@@ -81,12 +81,10 @@ pub(crate) fn analysis_stack_exhausted() -> bool {
     }
 }
 
-/// Drops thread-local caches held on the calling thread (syntax resolver
-/// memo, type-detail hash memo, and per-thread interner front-caches).
+/// Drops thread-local caches held on the calling thread (type-detail hash memo
+/// and per-thread interner front-caches).
 pub fn release_thread_caches() {
-    glua_parser::clear_syntax_resolver_memo();
     db_index::clear_thread_caches();
-    rowan::clear_node_pool();
 }
 
 /// Drops thread-local analysis caches on every worker in the global Rayon

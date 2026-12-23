@@ -278,7 +278,6 @@ fn infer_local_decl_name_type(
     let result =
         infer_expr_narrow_type(db, cache, LuaExpr::NameExpr(name_expr.clone()), var_ref_id);
 
-    let file_id = cache.get_file_id();
     let is_global = db
         .get_decl_index()
         .get_decl(&decl_id)
@@ -286,7 +285,7 @@ fn infer_local_decl_name_type(
 
     if is_global
         && let Ok(typ) = &result
-        && let Some(global_type) = positional_global_table_fallback(db, file_id, name_expr, typ)
+        && let Some(global_type) = positional_global_table_fallback(db, cache, name_expr, typ)
     {
         return Ok(global_type);
     }
@@ -302,7 +301,7 @@ fn infer_local_decl_name_type(
     {
         if is_global
             && let Some(global_type) =
-                positional_global_table_fallback(db, file_id, name_expr, &initializer_type)
+                positional_global_table_fallback(db, cache, name_expr, &initializer_type)
         {
             return Ok(global_type);
         }

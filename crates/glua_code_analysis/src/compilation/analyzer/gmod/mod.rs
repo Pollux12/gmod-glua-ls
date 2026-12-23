@@ -694,7 +694,7 @@ impl ClassLoadSource<'_> {
 /// `(FileId, LuaSyntaxId)` rather than live red-tree nodes so the registry is
 /// `Send + Sync` and can be shared across the parallel per-file collection
 /// workers. Each entry is resolved back to a `(LuaBlock, LuaChunk)` on demand by
-/// rebuilding the owning file's red tree from the (Send) green tree in the VFS.
+/// rebuilding the owning file's nodes from the (Send) tree in the VFS.
 #[derive(Default, Clone)]
 pub(crate) struct HelperRegistry {
     /// Function bodies keyed by the language server's canonical global symbol
@@ -2329,7 +2329,7 @@ fn collect_file_gmod_metadata(
         })
         .unwrap_or_default();
 
-    // Rebuild the red tree locally from the (Send) green tree so no non-Send
+    // Take the root locally from the (Send) tree so no non-Send
     // rowan node crosses the thread boundary.
     let Some(root) = db
         .get_vfs()

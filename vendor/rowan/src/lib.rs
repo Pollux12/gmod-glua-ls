@@ -1,42 +1,22 @@
-//! A generic library for lossless syntax trees.
-//! See `examples/s_expressions.rs` for a tutorial.
-#![forbid(
-    // missing_debug_implementations,
-    unconditional_recursion,
-    future_incompatible,
-    // missing_docs,
-)]
-#![deny(unsafe_code)]
+//! Lossless syntax trees stored as one flat array.
+//!
+//! [`SyntaxTree`] holds a whole file's tree and is `Send + Sync`.
+//! [`SyntaxNode`] and [`SyntaxToken`] are handles into it for one thread:
+//! stepping from one to another reads the array and allocates nothing.
+#![forbid(unsafe_code, unconditional_recursion, future_incompatible)]
 
-#[allow(unsafe_code)]
-mod green;
-#[allow(unsafe_code)]
-pub mod cursor;
-
-pub mod api;
-mod syntax_text;
+mod api;
+mod cursor;
+mod tree;
 mod utility_types;
-
-mod cow_mut;
-#[allow(unsafe_code)]
-mod sll;
-#[allow(unsafe_code)]
-mod arc;
-#[cfg(feature = "serde1")]
-mod serde_impls;
-pub mod ast;
 
 pub use text_size::{TextLen, TextRange, TextSize};
 
 pub use crate::{
     api::{
-        Language, SyntaxElement, SyntaxElementChildren, SyntaxNode, SyntaxNodeChildren, SyntaxToken,
+        Language, Preorder, PreorderWithTokens, SyntaxElement, SyntaxElementChildren, SyntaxNode,
+        SyntaxNodeChildren, SyntaxToken,
     },
-    cursor::clear_node_pool,
-    green::{
-        Checkpoint, Children, GreenNode, GreenNodeBuilder, GreenNodeData, GreenToken,
-        GreenTokenData, NodeCache, SyntaxKind,
-    },
-    syntax_text::SyntaxText,
+    tree::{SyntaxKind, SyntaxTree, TreeBuilder},
     utility_types::{Direction, NodeOrToken, TokenAtOffset, WalkEvent},
 };

@@ -6,7 +6,6 @@ use lsp_types::{
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     VersionedTextDocumentIdentifier,
 };
-use rowan::NodeCache;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,10 +98,8 @@ async fn apply_document_update_without_queuing(
 
 async fn preparse_document(text: String, emmyrc: Arc<Emmyrc>) -> Option<PreparsedDocument> {
     let parsed = tokio::task::spawn_blocking(move || {
-        let mut node_cache = NodeCache::default();
         let line_index = LineIndex::parse(&text);
-        let parse_config = emmyrc.get_parse_config(&mut node_cache);
-        let tree = LuaParser::parse(&text, parse_config);
+        let tree = LuaParser::parse_shared(Arc::new(text), emmyrc.get_parse_config());
         PreparsedDocument { tree, line_index }
     })
     .await;

@@ -1,4 +1,6 @@
-use rowan::{GreenNode, NodeCache};
+use std::sync::Arc;
+
+use rowan::{SyntaxTree, TextSize, TreeBuilder};
 
 use crate::{
     kind::{LuaSyntaxKind, LuaTokenKind},
@@ -6,7 +8,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy)]
-enum LuaGreenElement {
+enum LuaNodeElement {
     Node {
         kind: LuaSyntaxKind,
         children_start: u32,
@@ -18,42 +20,27 @@ enum LuaGreenElement {
     },
 }
 #[derive(Default, Debug)]
-pub struct LuaGreenNodeBuilder<'cache> {
+pub struct LuaNodeBuilder {
     parents: Vec<(LuaSyntaxKind, usize)>,
     children: Vec<usize>, /*index for elements*/
     child_pool: Vec<usize>,
-    elements: Vec<LuaGreenElement>,
-    builder: rowan::GreenNodeBuilder<'cache>,
+    elements: Vec<LuaNodeElement>,
 }
 
-impl LuaGreenNodeBuilder<'_> {
-    pub fn with_capacity(event_count: usize) -> LuaGreenNodeBuilder<'static> {
-        LuaGreenNodeBuilder {
+impl LuaNodeBuilder {
+    pub fn with_capacity(event_count: usize) -> LuaNodeBuilder {
+        LuaNodeBuilder {
             parents: Vec::with_capacity(32),
             children: Vec::with_capacity(64),
             child_pool: Vec::with_capacity(event_count),
             elements: Vec::with_capacity(event_count),
-            builder: rowan::GreenNodeBuilder::new(),
-        }
-    }
-
-    pub fn with_cache_and_capacity(
-        cache: &mut NodeCache,
-        event_count: usize,
-    ) -> LuaGreenNodeBuilder<'_> {
-        LuaGreenNodeBuilder {
-            parents: Vec::with_capacity(32),
-            children: Vec::with_capacity(64),
-            child_pool: Vec::with_capacity(event_count),
-            elements: Vec::with_capacity(event_count),
-            builder: rowan::GreenNodeBuilder::with_cache(cache),
         }
     }
 
     #[inline]
     pub fn token(&mut self, kind: LuaTokenKind, range: SourceRange) {
         let len = self.elements.len();
-        self.elements.push(LuaGreenElement::Token { kind, range });
+        self.elements.push(LuaNodeElement::Token { kind, range });
         self.children.push(len);
     }
 
@@ -73,7 +60,7 @@ impl LuaGreenNodeBuilder<'_> {
         let mut child_start = first_start;
         let mut child_end = self.children.len() - 1;
         let child_count = self.children.len();
-        let green = match parent_kind {
+        let node = match parent_kind {
             LuaSyntaxKind::Block | LuaSyntaxKind::Chunk => {
                 while child_start > 0 {
                     if self.is_trivia(self.children[child_start - 1]) {
@@ -90,7 +77,7 @@ impl LuaGreenNodeBuilder<'_> {
                 self.child_pool.extend(self.children.drain(first_start..));
                 let children_len = self.child_pool.len() as u32 - children_start;
 
-                LuaGreenElement::Node {
+                LuaNodeElement::Node {
                     kind: parent_kind,
                     children_start,
                     children_len,
@@ -116,7 +103,7 @@ impl LuaGreenNodeBuilder<'_> {
                 self.child_pool
                     .extend(self.children.drain(child_start..=child_end));
                 let children_len = self.child_pool.len() as u32 - children_start;
-                LuaGreenElement::Node {
+                LuaNodeElement::Node {
                     kind: parent_kind,
                     children_start,
                     children_len,
@@ -142,7 +129,7 @@ impl LuaGreenNodeBuilder<'_> {
                 self.child_pool
                     .extend(self.children.drain(child_start..=child_end));
                 let children_len = self.child_pool.len() as u32 - children_start;
-                LuaGreenElement::Node {
+                LuaNodeElement::Node {
                     kind: parent_kind,
                     children_start,
                     children_len,
@@ -151,7 +138,7 @@ impl LuaGreenNodeBuilder<'_> {
         };
 
         let pos = self.elements.len();
-        self.elements.push(green);
+        self.elements.push(node);
 
         if child_end + 1 < child_count {
             self.children.insert(child_start, pos);
@@ -164,12 +151,12 @@ impl LuaGreenNodeBuilder<'_> {
         self.elements.get(pos).is_some_and(|element| {
             matches!(
                 element,
-                LuaGreenElement::Token {
+                LuaNodeElement::Token {
                     kind: LuaTokenKind::TkWhitespace
                         | LuaTokenKind::TkEndOfLine
                         | LuaTokenKind::TkDocContinue,
                     ..
-                } | LuaGreenElement::Node {
+                } | LuaNodeElement::Node {
                     kind: LuaSyntaxKind::Comment | LuaSyntaxKind::DocDescription,
                     ..
                 }
@@ -181,7 +168,7 @@ impl LuaGreenNodeBuilder<'_> {
         if let Some(element) = self.elements.get(pos) {
             matches!(
                 element,
-                LuaGreenElement::Token {
+                LuaNodeElement::Token {
                     kind: LuaTokenKind::TkWhitespace | LuaTokenKind::TkEndOfLine,
                     ..
                 }
@@ -191,80 +178,98 @@ impl LuaGreenNodeBuilder<'_> {
         }
     }
 
-    fn build_rowan_green(&mut self, parent: usize, text: &str) {
-        struct StackItem {
-            index: usize,
-            is_close: bool,
+    /// Visits `root` and what is under it in preorder.
+    fn walk(&self, root: usize, mut visit: impl FnMut(Visit)) {
+        enum Step {
+            Open(usize),
+            Close,
         }
 
-        let mut stack = vec![StackItem {
-            index: parent,
-            is_close: false,
-        }];
-
-        while let Some(item) = stack.pop() {
-            if item.is_close {
-                self.builder.finish_node();
+        let mut stack = vec![Step::Open(root)];
+        while let Some(step) = stack.pop() {
+            let Step::Open(index) = step else {
+                visit(Visit::Close);
                 continue;
-            }
-
-            let element = self.elements[item.index];
-            match element {
-                LuaGreenElement::Node {
+            };
+            match self.elements[index] {
+                LuaNodeElement::Node {
                     kind,
                     children_start,
                     children_len,
                 } => {
-                    self.builder.start_node(kind.into());
-                    stack.push(StackItem {
-                        index: item.index,
-                        is_close: true,
-                    });
-
+                    visit(Visit::Open(kind));
+                    stack.push(Step::Close);
                     let start = children_start as usize;
                     let end = start + children_len as usize;
-                    for &child in self.child_pool[start..end].iter().rev() {
-                        stack.push(StackItem {
-                            index: child,
-                            is_close: false,
-                        });
-                    }
+                    stack.extend(
+                        self.child_pool[start..end]
+                            .iter()
+                            .rev()
+                            .map(|&child| Step::Open(child)),
+                    );
                 }
-                LuaGreenElement::Token { kind, range } => {
-                    let start = range.start_offset;
-                    let end = range.end_offset();
-                    let token_text = &text[start..end];
-                    self.builder.token(kind.into(), token_text);
-                }
+                LuaNodeElement::Token { kind, range } => visit(Visit::Token(kind, range)),
             }
         }
     }
 
-    #[inline]
-    pub fn finish(mut self, text: &str) -> GreenNode {
-        if let Some(root_pos) = self.children.first() {
-            let is_chunk_root = matches!(
-                self.elements[*root_pos],
-                LuaGreenElement::Node {
-                    kind: LuaSyntaxKind::Chunk,
-                    ..
-                }
-            );
-            if !is_chunk_root {
-                self.builder.start_node(LuaSyntaxKind::Chunk.into());
+    /// The tree of what was built. It shares `text` when its tokens cover all
+    /// of it in order, and holds their own text otherwise.
+    pub fn finish(self, text: &Arc<String>) -> SyntaxTree {
+        let node_count = self
+            .elements
+            .iter()
+            .filter(|element| matches!(element, LuaNodeElement::Node { .. }))
+            .count();
+        let mut builder =
+            TreeBuilder::with_capacity(node_count + 1, self.elements.len() - node_count);
+        let Some(&root) = self.children.first() else {
+            builder.start_node(LuaSyntaxKind::Chunk.into());
+            builder.finish_node();
+            return builder.finish(Arc::default());
+        };
+
+        let is_chunk_root = matches!(
+            self.elements[root],
+            LuaNodeElement::Node {
+                kind: LuaSyntaxKind::Chunk,
+                ..
             }
-
-            self.build_rowan_green(*root_pos, text);
-
-            if !is_chunk_root {
-                self.builder.finish_node();
+        );
+        if !is_chunk_root {
+            builder.start_node(LuaSyntaxKind::Chunk.into());
+        }
+        let mut covered = 0;
+        let mut in_order = true;
+        self.walk(root, |visit| match visit {
+            Visit::Open(kind) => builder.start_node(kind.into()),
+            Visit::Token(kind, range) => {
+                in_order &= range.start_offset == covered;
+                covered += range.length;
+                builder.token(kind.into(), TextSize::from(range.length as u32));
             }
-
-            return self.builder.finish();
+            Visit::Close => builder.finish_node(),
+        });
+        if !is_chunk_root {
+            builder.finish_node();
         }
 
-        self.builder.start_node(LuaSyntaxKind::Chunk.into());
-        self.builder.finish_node();
-        self.builder.finish()
+        if in_order && covered == text.len() {
+            return builder.finish(Arc::clone(text));
+        }
+        let mut token_text = String::with_capacity(covered);
+        self.walk(root, |visit| {
+            if let Visit::Token(_, range) = visit {
+                token_text.push_str(&text[range.start_offset..range.end_offset()]);
+            }
+        });
+        builder.finish(Arc::new(token_text))
     }
+}
+
+/// One step of [`LuaNodeBuilder::walk`].
+enum Visit {
+    Open(LuaSyntaxKind),
+    Token(LuaTokenKind, SourceRange),
+    Close,
 }

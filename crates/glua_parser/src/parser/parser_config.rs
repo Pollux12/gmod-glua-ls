@@ -1,22 +1,18 @@
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
-use rowan::NodeCache;
-
 use crate::{LuaNonStdSymbolSet, kind::LuaLanguageLevel, lexer::LexerConfig};
 
-pub struct ParserConfig<'cache> {
+pub struct ParserConfig {
     pub level: LuaLanguageLevel,
     lexer_config: LexerConfig,
-    node_cache: Option<&'cache mut NodeCache>,
     special_like: FxHashMap<String, SpecialFunction>,
     pub enable_emmylua_doc: bool,
 }
 
-impl<'cache> ParserConfig<'cache> {
+impl ParserConfig {
     pub fn new(
         level: LuaLanguageLevel,
-        node_cache: Option<&'cache mut NodeCache>,
         special_like: HashMap<String, SpecialFunction>,
         non_std_symbols: LuaNonStdSymbolSet,
         enable_emmylua_doc: bool,
@@ -27,7 +23,6 @@ impl<'cache> ParserConfig<'cache> {
                 language_level: level,
                 non_std_symbols,
             },
-            node_cache,
             special_like: special_like.into_iter().collect(),
             enable_emmylua_doc,
         }
@@ -51,10 +46,6 @@ impl<'cache> ParserConfig<'cache> {
         false
     }
 
-    pub fn node_cache(&mut self) -> Option<&mut NodeCache> {
-        self.node_cache.as_deref_mut()
-    }
-
     pub fn get_special_function(&self, name: &str) -> SpecialFunction {
         match name {
             "require" => SpecialFunction::Require,
@@ -76,14 +67,13 @@ impl<'cache> ParserConfig<'cache> {
                 language_level: level,
                 non_std_symbols: LuaNonStdSymbolSet::new(),
             },
-            node_cache: None,
             special_like: FxHashMap::default(),
             enable_emmylua_doc: true,
         }
     }
 }
 
-impl Default for ParserConfig<'_> {
+impl Default for ParserConfig {
     fn default() -> Self {
         Self {
             level: LuaLanguageLevel::LuaJIT,
@@ -91,7 +81,6 @@ impl Default for ParserConfig<'_> {
                 language_level: LuaLanguageLevel::LuaJIT,
                 non_std_symbols: LuaNonStdSymbolSet::new(),
             },
-            node_cache: None,
             special_like: FxHashMap::default(),
             enable_emmylua_doc: true,
         }

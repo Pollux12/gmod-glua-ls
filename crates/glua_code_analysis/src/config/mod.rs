@@ -31,7 +31,6 @@ pub use configs::{
     ResolvedGmodScriptedClassMatch,
 };
 use glua_parser::{LuaLanguageLevel, LuaNonStdSymbolSet, ParserConfig, SpecialFunction};
-use rowan::NodeCache;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub use workspace_configs::{
@@ -100,10 +99,7 @@ impl Emmyrc {
         self.workspace.library.insert(0, annotations);
     }
 
-    pub fn get_parse_config<'cache>(
-        &self,
-        node_cache: &'cache mut NodeCache,
-    ) -> ParserConfig<'cache> {
+    pub fn get_parse_config(&self) -> ParserConfig {
         let lua_language_level = self.get_language_level();
         let mut special_like = HashMap::default();
         for (name, func) in self.runtime.special.iter() {
@@ -119,13 +115,7 @@ impl Emmyrc {
             non_std_symbols.add((*symbol).into());
         }
 
-        ParserConfig::new(
-            lua_language_level,
-            Some(node_cache),
-            special_like,
-            non_std_symbols,
-            true,
-        )
+        ParserConfig::new(lua_language_level, special_like, non_std_symbols, true)
     }
 
     pub fn get_language_level(&self) -> LuaLanguageLevel {

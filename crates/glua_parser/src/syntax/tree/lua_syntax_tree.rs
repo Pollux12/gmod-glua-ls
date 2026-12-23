@@ -1,4 +1,6 @@
-use rowan::GreenNode;
+use std::sync::Arc;
+
+use rowan::SyntaxTree;
 
 use crate::{
     LuaSyntaxNode,
@@ -8,18 +10,22 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct LuaSyntaxTree {
-    // store GreenNode instead of SyntaxNode, because SyntaxNode is not send and sync
-    root: GreenNode,
+    tree: SyntaxTree,
     errors: Vec<LuaParseError>,
 }
 
 impl LuaSyntaxTree {
-    pub fn new(root: GreenNode, errors: Vec<LuaParseError>) -> Self {
-        LuaSyntaxTree { root, errors }
+    pub fn new(tree: SyntaxTree, errors: Vec<LuaParseError>) -> Self {
+        LuaSyntaxTree { tree, errors }
+    }
+
+    /// The text the tree was parsed from.
+    pub fn text(&self) -> &Arc<String> {
+        self.tree.text()
     }
 
     pub fn get_red_root(&self) -> LuaSyntaxNode {
-        LuaSyntaxNode::new_root(self.root.clone())
+        LuaSyntaxNode::new_root(self.tree.clone())
     }
 
     // get chunk node, only can cast to LuaChunk
