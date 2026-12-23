@@ -1546,6 +1546,9 @@ impl Engine {
             let settled = db.analysis_stage() == AnalysisStage::Closed;
             let moved = self.moved_from.entry(reader).or_default();
             if moved.iter().all(|moved| moved.key != *key) {
+                if moved.is_empty() {
+                    moved.reserve_exact(1);
+                }
                 moved.push(Moved {
                     key: key.clone(),
                     seen,
@@ -3221,11 +3224,13 @@ impl Engine {
 
     /// Notes that statement `member` settled on what it saw of each fact in
     /// `moved`, keeping the earliest sight of a fact it already settled on.
-    fn settled_on(&mut self, member: DerivationId, moved: Vec<Moved>) {
+    fn settled_on(&mut self, member: DerivationId, mut moved: Vec<Moved>) {
         if moved.is_empty() {
             return;
         }
         let settled_on = self.settled_on.entry(member).or_default();
+        moved.retain(|moved| settled_on.iter().all(|settled| settled.key != moved.key));
+        settled_on.reserve_exact(moved.len());
         for moved in moved {
             if settled_on.iter().all(|settled| settled.key != moved.key) {
                 settled_on.push(moved);
