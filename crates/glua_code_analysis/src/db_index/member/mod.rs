@@ -2179,7 +2179,7 @@ impl LuaMemberIndex {
         }
         for member_id in member_ids {
             self.write_filed(member_id, |index| {
-                if let std::collections::hash_map::Entry::Vacant(slot) =
+                if let crate::db_index::dense_map::Entry::Vacant(slot) =
                     index.member_path_provenance.entry(member_id)
                 {
                     slot.insert(path.clone());

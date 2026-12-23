@@ -13,6 +13,7 @@ mod types;
 use super::traits::LuaIndex;
 use crate::db_index::cow_map::CowMap;
 use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards, MapOf, ShardKey};
+use crate::db_index::dense_map::Entry;
 use crate::db_index::derivation::{self, DerivationId, FactKey, Fingerprint};
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclId, LuaDeclSourceKey, LuaMemberId, LuaMemberOwner,
@@ -3376,10 +3377,8 @@ impl LuaTypeIndex {
         self.cache_refs.add(file_id, cache.as_type());
         self.keep_source_type(&key);
         let previous = match self.types.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                std::mem::replace(&mut entry.get_mut().cache, cache)
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
+            Entry::Occupied(mut entry) => std::mem::replace(&mut entry.get_mut().cache, cache),
+            Entry::Vacant(entry) => {
                 entry.insert(TypeFact {
                     cache,
                     read: derivation::FactRead::default(),

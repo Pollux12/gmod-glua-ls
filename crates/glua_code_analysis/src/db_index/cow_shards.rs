@@ -9,12 +9,13 @@
 //! written only outside the tasks that fork the index.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::Entry;
+use std::collections::hash_map;
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
+use crate::db_index::dense_map::{self, DenseMap, Entry};
 use crate::db_index::derivation::DerivationId;
 use crate::{
     DynamicFieldOwner, FileId, GlobalId, InFiled, LuaDeclId, LuaDefinitionId, LuaMemberId,
@@ -217,7 +218,7 @@ fn slot_of<K: ShardKey + ?Sized>(key: &K) -> usize {
     }
 }
 
-type Shard<K, V> = FxHashMap<K, V>;
+type Shard<K, V> = DenseMap<K, V>;
 
 /// What a map wrote over the shard its slot table holds at one slot. A key
 /// both `written` and held by that shard is hidden too, so the shard's
@@ -415,9 +416,9 @@ impl<'a, K: Eq + Hash + Clone, V> ShardView<'a, K, V> {
 
 /// The entries of a [`ShardView`].
 pub(crate) struct ShardIter<'a, K, V> {
-    base: std::collections::hash_map::Iter<'a, K, V>,
+    base: dense_map::Iter<'a, K, V>,
     hidden: Option<&'a FxHashSet<K>>,
-    written: std::collections::hash_map::Iter<'a, K, V>,
+    written: dense_map::Iter<'a, K, V>,
     left: usize,
 }
 
@@ -1462,8 +1463,8 @@ impl<V> CowFileMap<V> {
             return slots.get_mut(id as usize)?.as_mut().map(Arc::make_mut);
         }
         match self.dirty.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut().as_mut().map(Arc::make_mut),
-            Entry::Vacant(entry) => {
+            hash_map::Entry::Occupied(entry) => entry.into_mut().as_mut().map(Arc::make_mut),
+            hash_map::Entry::Vacant(entry) => {
                 let current = self.slots.get(id as usize)?.as_ref()?.clone();
                 entry.insert(Some(current)).as_mut().map(Arc::make_mut)
             }
@@ -1485,8 +1486,8 @@ impl<V> CowFileMap<V> {
             return Arc::make_mut(slot);
         }
         let slot = match self.dirty.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
+            hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            hash_map::Entry::Vacant(entry) => {
                 let current = self
                     .slots
                     .get(id as usize)

@@ -4,9 +4,8 @@ mod gmod_domains;
 mod signature;
 mod signature_cast;
 
-use std::collections::hash_map::Entry;
-
 use crate::db_index::cow_shards::{CowCell, CowShards};
+use crate::db_index::dense_map::Entry;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
 
@@ -328,9 +327,7 @@ impl LuaSignatureIndex {
         if derivation::writes_source() {
             return;
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.source_signatures.entry(signature_id)
-        {
+        if let Entry::Vacant(entry) = self.source_signatures.entry(signature_id) {
             entry.insert(self.signatures.get(&signature_id).cloned());
         }
     }

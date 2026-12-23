@@ -4,6 +4,7 @@ mod call_target;
 mod cow_map;
 pub(crate) mod cow_shards;
 mod declaration;
+mod dense_map;
 mod dependency;
 pub(crate) mod derivation;
 mod diagnostic;
@@ -53,6 +54,7 @@ pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex, CallSit
 pub use call_target::{LuaCallTarget, LuaCallTargetIndex};
 use cow_shards::CowShards;
 pub use declaration::*;
+pub use dense_map::DenseMap;
 pub use dependency::{
     LoadPathEdit, LuaDependencyIndex, LuaDependencyKind, LuaDependencySite, load_path_rename_edits,
 };

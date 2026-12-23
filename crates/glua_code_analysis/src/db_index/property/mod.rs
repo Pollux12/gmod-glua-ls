@@ -3,7 +3,8 @@ mod decl_feature;
 mod property;
 
 use crate::db_index::cow_shards::{CowFileMap, CowShards};
-use std::collections::{BTreeMap, hash_map::Entry};
+use crate::db_index::dense_map::Entry;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet as HashSet;
