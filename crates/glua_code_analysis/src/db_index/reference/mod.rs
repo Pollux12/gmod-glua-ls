@@ -232,7 +232,7 @@ impl LuaReferenceIndex {
             .file_references
             .get(&file_id)
             .into_iter()
-            .flat_map(|file| file.get_decl_references_map())
+            .flat_map(|file| file.all_decl_references())
             .flat_map(|(decl_id, reference)| {
                 reference.cells.iter().map(move |cell| {
                     decl_reference_fingerprint(file_id, *decl_id, cell.range, cell.is_write)
@@ -834,14 +834,12 @@ impl LuaReferenceIndex {
             .get_decl_references(decl_id)
     }
 
-    pub fn get_decl_references_map(
-        &self,
-        file_id: &FileId,
-    ) -> Option<&HashMap<LuaDeclId, DeclReference>> {
+    /// Every referenced decl of `file_id`, in position order.
+    pub fn all_decl_references(&self, file_id: &FileId) -> Option<&[(LuaDeclId, DeclReference)]> {
         derivation::note_file_fact_read(derivation::FileFact::References, *file_id);
         self.file_references
             .get(file_id)
-            .map(|file_reference| file_reference.get_decl_references_map())
+            .map(|file_reference| file_reference.all_decl_references())
     }
 
     pub fn get_global_file_references(
@@ -1382,7 +1380,7 @@ mod tests {
         assert!(
             index
                 .get_local_reference(&first)
-                .is_none_or(|references| references.get_decl_references_map().is_empty())
+                .is_none_or(|references| references.all_decl_references().is_empty())
         );
 
         let syntax_id = LuaSyntaxId::new(LuaSyntaxKind::NameExpr.into(), range);

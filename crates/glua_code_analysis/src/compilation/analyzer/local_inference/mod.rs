@@ -282,9 +282,10 @@ fn guessed_decls(
     file_id: crate::FileId,
 ) -> impl Iterator<Item = (&crate::LuaDeclId, &crate::DeclReference)> {
     db.get_reference_index()
-        .get_decl_references_map(&file_id)
+        .all_decl_references(&file_id)
         .into_iter()
         .flatten()
+        .map(|(decl_id, references)| (decl_id, references))
         .filter(|(decl_id, references)| {
             guesses(db, decl_id)
                 || (is_local(db, decl_id) && references.cells.iter().any(|cell| cell.is_write))
@@ -1212,7 +1213,7 @@ fn collect_unguarded_child_file(
     let mut subtypes_with_member = SubtypesWithMember::default();
     let mut profile = collect_profile.then(UnguardedChildProfile::default);
 
-    let Some(references) = db.get_reference_index().get_decl_references_map(&file_id) else {
+    let Some(references) = db.get_reference_index().all_decl_references(&file_id) else {
         return UnguardedChildFileResult {
             scores,
             deferred_definitions,
@@ -1226,9 +1227,7 @@ fn collect_unguarded_child_file(
     let mut root: Option<Option<LuaSyntaxNode>> = None;
     let flow_tree = db.get_flow_index().get_flow_tree(&file_id);
 
-    let mut decl_ids = references.keys().copied().collect::<Vec<_>>();
-    decl_ids.sort_by_key(|decl_id| decl_id.position);
-    for decl_id in decl_ids {
+    for &(decl_id, ref reference) in references {
         if let Some(memo) = memo.as_deref() {
             if memo.no_index_reads.contains(&decl_id) {
                 #[cfg(test)]
@@ -1273,7 +1272,7 @@ fn collect_unguarded_child_file(
                 profile,
             };
         };
-        let all_sites = references[&decl_id]
+        let all_sites = reference
             .cells
             .iter()
             .filter(|cell| !cell.is_write)
@@ -1311,7 +1310,7 @@ fn collect_unguarded_child_file(
             workspace_id,
             flow_tree,
             decl_id,
-            references[&decl_id].mutable,
+            reference.mutable,
             &all_sites,
             &mut declared_path_bases,
             &mut subtypes_with_member,

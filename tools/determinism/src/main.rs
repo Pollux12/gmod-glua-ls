@@ -887,7 +887,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
             }
         }
         if let Some(reference) = db.get_reference_index().get_local_reference(&file_id) {
-            for (decl_id, decl_reference) in reference.get_decl_references_map() {
+            for (decl_id, decl_reference) in reference.all_decl_references() {
                 decl_references
                     .insert(format!("{file}|{decl_id:?}"), format!("{decl_reference:?}"));
             }
