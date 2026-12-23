@@ -81,8 +81,9 @@ impl std::fmt::Debug for dyn DerivedFact {
 }
 pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph};
 pub use positions::{
-    EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprinting,
-    hash_apart_from_positions, hash_local, in_file, mapping_back, maps_back, unmapped,
+    EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprint_naming_edited,
+    fingerprinting, hash_apart_from_positions, hash_local, in_file, mapping_back, maps_back,
+    unmapped,
 };
 
 use glua_parser::{LuaSyntaxId, LuaSyntaxKind};

@@ -622,12 +622,9 @@ pub(crate) struct Engine {
     diagnostic_writes: FxHashSet<HashedKey>,
     /// Where the edits being re-analysed moved positions: a read of a fact
     /// whose value only moved still holds.
-    edits: derivation::EditMaps,
+    edits: UnsettledEdits,
     /// The edits other files' references have yet to follow.
     to_follow: derivation::EditMaps,
-    /// Fingerprints of keys with `edits` undone, taken once per value: the
-    /// same moved key is checked for every reader it queued.
-    before_edits: std::sync::Mutex<FxHashMap<HashedKey, derivation::Fingerprint>>,
     /// Stage rules that moved since the key table was last lent: memos that
     /// read them no longer hold.
     moved_rules: std::cell::RefCell<Vec<HashedKey>>,
@@ -893,7 +890,7 @@ impl Engine {
             next_round: Queue::with_tiers(schedule, file_tiers.clone()),
             file_tiers,
             to_follow: edits.clone(),
-            edits,
+            edits: UnsettledEdits::new(edits),
             touched_keys: Some(FxHashSet::default()),
             unsettled_panics: cfg!(debug_assertions) || check_convergence(),
             ..Self::default()
@@ -962,7 +959,7 @@ impl Engine {
     /// holds if it saw a value from before any of them, and what other files
     /// reference follows `later` alone.
     pub(crate) fn take_edits(&mut self, later: derivation::EditMaps) {
-        self.edits = self.edits.then(&later);
+        self.edits.take(&later);
         // Each key, and where `later` moved it.
         let followed = |keys: FxHashSet<HashedKey>| {
             keys.into_iter()
@@ -980,7 +977,6 @@ impl Engine {
             followed(std::mem::take(&mut self.pending_slot_notifications));
         self.pending_moved = followed(std::mem::take(&mut self.pending_moved));
         self.to_follow = later;
-        self.before_edits_mut().clear();
         self.since_search = None;
     }
 
@@ -991,17 +987,7 @@ impl Engine {
         db: &'a DbIndex,
         key: &'a HashedKey,
     ) -> impl Fn(derivation::Fingerprint) -> bool + 'a {
-        holds(db, &self.edits, &self.before_edits, key)
-    }
-
-    fn fingerprint_before_edits(&self, db: &DbIndex, key: &HashedKey) -> derivation::Fingerprint {
-        fingerprint_before_edits(db, &self.edits, &self.before_edits, key)
-    }
-
-    fn before_edits_mut(&mut self) -> &mut FxHashMap<HashedKey, derivation::Fingerprint> {
-        self.before_edits
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        holds(db, &self.edits, key)
     }
 
     /// `key`'s current fingerprint, taken once per value. Every write inside
@@ -1343,19 +1329,19 @@ impl Engine {
             return vec![None; keys.len()];
         }
         if !self.edits.is_empty() {
-            let mut memo = lock(&self.before_edits);
+            let mut memo = lock(&self.edits.before);
             for key in keys {
                 memo.remove(*key);
             }
         }
         let graph = db.reader_graph();
-        let (edits, before_edits) = (&self.edits, &self.before_edits);
+        let edits = &self.edits;
         keys.par_iter()
             .with_min_len(KEYS_PER_JOB)
             .map(|key| {
                 (!key.key().is_query_output()).then(|| {
                     graph
-                        .stale_readers_seen(key, holds(db, edits, before_edits, key))
+                        .stale_readers_seen(key, holds(db, edits, key))
                         .collect()
                 })
             })
@@ -1373,20 +1359,20 @@ impl Engine {
         }
         if !self.edits.is_empty() {
             // A key that moved fingerprints anew with the edits undone.
-            let mut memo = lock(&self.before_edits);
+            let mut memo = lock(&self.edits.before);
             for (key, _) in resolved {
                 memo.remove(*key);
             }
         }
         let graph = db.reader_graph();
-        let (edits, before_edits) = (&self.edits, &self.before_edits);
+        let edits = &self.edits;
         resolved
             .par_iter()
             .with_min_len(KEYS_PER_JOB)
             .map(|(key, slot)| {
                 (!key.key().is_query_output()).then(|| {
                     graph
-                        .stale_readers_seen_slot(*slot, holds(db, edits, before_edits, key))
+                        .stale_readers_seen_slot(*slot, holds(db, edits, key))
                         .collect()
                 })
             })
@@ -1413,7 +1399,7 @@ impl Engine {
         {
             self.note_checked(key);
             if !self.edits.is_empty() {
-                self.before_edits_mut().remove(key);
+                self.edits.before_mut().remove(key);
                 self.touched.insert(key.clone());
             }
             let readers = readers.unwrap_or_else(|| self.stale_readers(db, key));
@@ -1500,7 +1486,7 @@ impl Engine {
     ) {
         self.note_checked(key);
         if !self.edits.is_empty() {
-            self.before_edits_mut().remove(key);
+            self.edits.before_mut().remove(key);
             self.touched.insert(key.clone());
         }
         if let FactKey::Signature(signature_id) | FactKey::InferredGuard(signature_id) = key.key() {
@@ -2379,7 +2365,7 @@ impl Engine {
                 .collect();
         }
         let stage = db.analysis_stage();
-        let (edits, before_edits) = (&self.edits, &self.before_edits);
+        let edits = &self.edits;
         taken
             .par_iter()
             .map(|(_, entries)| {
@@ -2389,7 +2375,7 @@ impl Engine {
                         if stage < id.kind.first_stage() || id.kind.is_query() {
                             return None;
                         }
-                        Some(match staleness(db, edits, before_edits, *id, *reason) {
+                        Some(match staleness(db, edits, *id, *reason) {
                             Staleness::Stale => Checked::Stale(co_producers(db, *id)),
                             settled => Checked::Settled(settled),
                         })
@@ -2892,7 +2878,7 @@ impl Engine {
             .par_iter()
             .for_each(|key| graph.forget_fingerprint(key));
         derivation::advance_write_generation();
-        let before_edits = self.before_edits_mut();
+        let before_edits = self.edits.before_mut();
         if !before_edits.is_empty() {
             for key in touched.iter().chain(written) {
                 forget_before_edits(before_edits, graph, key);
@@ -2913,7 +2899,7 @@ impl Engine {
             graph.uncheck_derived_slot(slot);
         });
         derivation::advance_write_generation();
-        let before_edits = self.before_edits_mut();
+        let before_edits = self.edits.before_mut();
         if !before_edits.is_empty() {
             for key in touched {
                 forget_before_edits(before_edits, graph, key);
@@ -3549,7 +3535,7 @@ impl Engine {
         db.reader_graph_mut().hold_windows(touched.iter());
         for key in &touched {
             db.reader_graph().forget_fingerprint(key);
-            forget_before_edits(self.before_edits_mut(), db.reader_graph(), key);
+            forget_before_edits(self.edits.before_mut(), db.reader_graph(), key);
         }
         self.loop_focus = members.iter().copied().collect();
         // Settled from nothing, a loop whose rules leave it more than one
@@ -3631,14 +3617,15 @@ impl Engine {
         // Only a reader that saw another value can have seen it before the
         // edits; the others read the value as it stands.
         let graph = db.reader_graph();
-        let (edits, before_edits) = (&self.edits, &self.before_edits);
+        let edits = &self.edits;
         let moved_value = |key: &&HashedKey| {
             if !graph.read_other_than(key, || current_fingerprint(db, key)) {
                 return None;
             }
             let current = current_fingerprint(db, key);
-            let before = fingerprint_before_edits(db, edits, before_edits, key);
-            (before != current).then(|| ((*key).clone(), before, current))
+            let mut before = edits.each_before(db, key).collect::<Vec<_>>();
+            before.retain(|before| *before != current);
+            (!before.is_empty()).then(|| ((*key).clone(), before, current))
         };
         // Fingerprinting a query's output may compute it.
         let (queries, facts) = self
@@ -3648,7 +3635,9 @@ impl Engine {
         let mut moved = facts.par_iter().filter_map(moved_value).collect::<Vec<_>>();
         moved.extend(queries.iter().filter_map(moved_value));
         for (key, before, current) in moved {
-            db.reader_graph_mut().rebase_readers(&key, before, current);
+            for before in before {
+                db.reader_graph_mut().rebase_readers(&key, before, current);
+            }
         }
     }
 
@@ -3782,10 +3771,10 @@ impl Engine {
         let waiting = self.waiting.take().into_iter().collect::<Vec<_>>();
         let _staleness = crate::profile::PhaseGuard::new("release: staleness");
         let checked = {
-            let (db, edits, before_edits) = (&*db, &self.edits, &self.before_edits);
+            let (db, edits) = (&*db, &self.edits);
             waiting
                 .par_iter()
-                .map(|(reader, reason)| staleness(db, edits, before_edits, *reader, *reason))
+                .map(|(reader, reason)| staleness(db, edits, *reader, *reason))
                 .collect::<Vec<_>>()
         };
         drop(_staleness);
@@ -3856,7 +3845,7 @@ impl Engine {
             db.reader_graph()
                 .warm_reads(std::iter::once(id), |key| db.fact_fingerprint(key));
         }
-        let staleness = staleness(db, &self.edits, &self.before_edits, id, reason);
+        let staleness = staleness(db, &self.edits, id, reason);
         self.settle_staleness(db, id, staleness)
     }
 
@@ -3900,9 +3889,11 @@ impl Engine {
             .filter(|(key, (_, seen))| {
                 !key.is_stage_rule()
                     && *seen != db.fact_fingerprint(key)
-                    && (self.edits.is_empty()
-                        || *seen
-                            != self.fingerprint_before_edits(db, &HashedKey::new((*key).clone())))
+                    && self
+                        .edits
+                        .undone_to(db, &HashedKey::new((*key).clone()), *seen)
+                        .next()
+                        .is_none()
             })
             .map(|(key, _)| format!("{key:?}"))
             .collect()
@@ -4480,14 +4471,16 @@ impl Engine {
         // are freed with the evaluations' own, which may read them.
         let mut released = Vec::new();
         touched.extend(file_queries_into(db, &mut released));
+        let mut before_edits = lock(&self.edits.before);
         for key in touched.iter().chain(
             evaluations
                 .iter()
                 .flat_map(|(evaluation, _)| evaluation.outputs().chain(evaluation.moved())),
         ) {
             db.reader_graph().forget_fingerprint(key);
-            forget_before_edits(&mut lock(&self.before_edits), db.reader_graph(), key);
+            forget_before_edits(&mut before_edits, db.reader_graph(), key);
         }
+        drop(before_edits);
         self.verify_fingerprints(db, touched, step);
         // Out of the index while its records are replaced, so the reads can be
         // fingerprinted against it.
@@ -5318,38 +5311,106 @@ fn current_fingerprint(db: &DbIndex, key: &HashedKey) -> derivation::Fingerprint
         .current_fingerprint(key, |key| db.fact_fingerprint(key))
 }
 
+/// The edits a run has taken in and not settled. A read recorded between two of
+/// them saw the positions the earlier ones left, so it still holds if the later
+/// ones alone, undone, leave the key what it saw.
+#[derive(Default)]
+struct UnsettledEdits {
+    /// Each edit composed with every later one, oldest first.
+    since: Vec<derivation::EditMaps>,
+    /// Fingerprints of keys with each of `since` undone, taken once per value:
+    /// the same moved key is checked for every reader it queued.
+    before: std::sync::Mutex<EditMemo>,
+}
+
+/// Each key's fingerprint with every one of [`UnsettledEdits::since`] undone,
+/// as far as they were taken.
+type EditMemo = FxHashMap<HashedKey, Vec<Option<derivation::Fingerprint>>>;
+
+impl UnsettledEdits {
+    fn new(edits: derivation::EditMaps) -> Self {
+        let mut unsettled = Self::default();
+        unsettled.take(&edits);
+        unsettled
+    }
+
+    fn is_empty(&self) -> bool {
+        self.since.is_empty()
+    }
+
+    fn take(&mut self, later: &derivation::EditMaps) {
+        for edits in &mut self.since {
+            *edits = edits.then(later);
+        }
+        self.since.push(later.clone());
+        self.since.retain(|edits| !edits.is_empty());
+        self.before_mut().clear();
+    }
+
+    fn before_mut(&mut self) -> &mut EditMemo {
+        self.before
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `key`'s fingerprint with `since[at]` undone.
+    fn before(&self, db: &DbIndex, key: &HashedKey, at: usize) -> derivation::Fingerprint {
+        if let Some(fingerprint) = lock(&self.before).get(key).and_then(|taken| taken[at]) {
+            return fingerprint;
+        }
+        let (fingerprint, named) =
+            derivation::fingerprint_naming_edited(&self.since[at], || db.fact_fingerprint(key));
+        let mut memo = lock(&self.before);
+        let taken = memo
+            .entry(key.clone())
+            .or_insert_with(|| vec![None; self.since.len()]);
+        if named {
+            taken[at] = Some(fingerprint);
+        } else {
+            for (taken, edits) in taken.iter_mut().zip(&self.since) {
+                if edits.files().all(|file_id| self.since[at].edits(file_id)) {
+                    *taken = Some(fingerprint);
+                }
+            }
+        }
+        fingerprint
+    }
+
+    /// `key`'s fingerprint with each of `since` undone, oldest first.
+    fn each_before<'a>(
+        &'a self,
+        db: &'a DbIndex,
+        key: &'a HashedKey,
+    ) -> impl Iterator<Item = derivation::Fingerprint> + 'a {
+        (0..self.since.len()).map(|at| self.before(db, key, at))
+    }
+
+    /// Those of `since` that, undone, leave `key` what a reader saw.
+    fn undone_to<'a>(
+        &'a self,
+        db: &'a DbIndex,
+        key: &'a HashedKey,
+        seen: derivation::Fingerprint,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.each_before(db, key)
+            .enumerate()
+            .filter(move |(_, before)| *before == seen)
+            .map(|(at, _)| at)
+    }
+}
+
 /// Whether reads of `key` that saw a fingerprint still hold: the value is the
 /// same, or the same once `edits`' moves are undone.
 fn holds<'a>(
     db: &'a DbIndex,
-    edits: &'a derivation::EditMaps,
-    before_edits: &'a std::sync::Mutex<FxHashMap<HashedKey, derivation::Fingerprint>>,
+    edits: &'a UnsettledEdits,
     key: &'a HashedKey,
 ) -> impl Fn(derivation::Fingerprint) -> bool + 'a {
     let current = std::cell::OnceCell::new();
-    let before = std::cell::OnceCell::new();
     move |seen| {
         seen == *current.get_or_init(|| current_fingerprint(db, key))
-            || (!edits.is_empty()
-                && seen
-                    == *before
-                        .get_or_init(|| fingerprint_before_edits(db, edits, before_edits, key)))
+            || edits.undone_to(db, key, seen).next().is_some()
     }
-}
-
-/// `key`'s fingerprint with `edits` undone, taken once per value into `memo`.
-fn fingerprint_before_edits(
-    db: &DbIndex,
-    edits: &derivation::EditMaps,
-    memo: &std::sync::Mutex<FxHashMap<HashedKey, derivation::Fingerprint>>,
-    key: &HashedKey,
-) -> derivation::Fingerprint {
-    if let Some(fingerprint) = lock(memo).get(key) {
-        return *fingerprint;
-    }
-    let fingerprint = derivation::fingerprint_before_edits(edits, || db.fact_fingerprint(key));
-    lock(memo).insert(key.clone(), fingerprint);
-    fingerprint
 }
 
 /// Whether `id`, queued for `reason`, has to run, without changing anything:
@@ -5359,25 +5420,19 @@ fn fingerprint_before_edits(
 ///
 /// A read that held only with `edits` mapped back saw positions an edit
 /// moved. An output made from them is still right if the edit's remap
-/// rewrote it, or if it names none of the positions the edit moved: with the
-/// edit mapped back it fingerprints as it does now. A fold of every writer's
-/// share is judged by this writer's share, which it also wrote: the fold
-/// holds the edited files' shares too. Only a derivation that holds is
+/// rewrote it, or if it names none of the positions the edits since that read
+/// moved: with those mapped back it fingerprints as it does now. A fold of
+/// every writer's share is judged by this writer's share, which it also wrote:
+/// the fold holds the edited files' shares too. Only a derivation that holds is
 /// rebased onto the values as they stand: one that runs is recorded again,
 /// and one checked again before it runs must still be found to need it.
-fn staleness(
-    db: &DbIndex,
-    edits: &derivation::EditMaps,
-    before_edits: &std::sync::Mutex<FxHashMap<HashedKey, derivation::Fingerprint>>,
-    id: DerivationId,
-    reason: Reason,
-) -> Staleness {
-    let before = |key: &HashedKey| fingerprint_before_edits(db, edits, before_edits, key);
+fn staleness(db: &DbIndex, edits: &UnsettledEdits, id: DerivationId, reason: Reason) -> Staleness {
+    let graph = db.reader_graph();
     if reason == Reason::Changed
-        || db.reader_graph().is_stale(
+        || graph.is_stale(
             id,
             |key| db.fact_fingerprint(key),
-            |key, seen| key.is_stage_rule() || (!edits.is_empty() && seen == before(key)),
+            |key, seen| key.is_stage_rule() || edits.undone_to(db, key, seen).next().is_some(),
         )
     {
         return Staleness::Stale;
@@ -5385,26 +5440,35 @@ fn staleness(
     if edits.is_empty() {
         return Staleness::Holds;
     }
-    let fingerprints = db
-        .reader_graph()
-        .recorded_slots(id)
-        .into_iter()
-        .map(|(slot, _)| {
-            db.reader_graph()
-                .slot_fingerprint(slot, |key| db.fact_fingerprint(key))
-        })
-        .collect();
-    let moved = db.reader_graph().moved_fingerprints(id, fingerprints);
+    let mut moved = Vec::new();
+    let mut since = BTreeSet::new();
+    for (slot, seen) in graph.recorded_slots(id) {
+        let current = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
+        let Some(key) = graph.live_key(slot) else {
+            continue;
+        };
+        if seen != current && !key.is_stage_rule() {
+            let key = HashedKey::new(key.clone());
+            since.extend(edits.undone_to(db, &key, seen));
+            moved.push((slot, current));
+        }
+    }
     if moved.is_empty() {
         return Staleness::Holds;
     }
-    let outputs = db.reader_graph().outputs_of(id).collect::<Vec<_>>();
+    let outputs = graph.outputs_of(id).collect::<Vec<_>>();
     let holds = outputs.iter().all(|key| {
         key.follows_edits()
             || key
                 .writer_share(id)
                 .is_some_and(|share| outputs.iter().any(|output| **output == share))
-            || db.fact_fingerprint(key) == before(&HashedKey::new((*key).clone()))
+            || {
+                let key = HashedKey::new((*key).clone());
+                let current = db.fact_fingerprint(&key);
+                since
+                    .iter()
+                    .all(|&at| edits.before(db, &key, at) == current)
+            }
     });
     if holds {
         Staleness::Rebased(moved)
@@ -5786,7 +5850,7 @@ fn run_group<E>(
 
 /// Drops what `key` and every key read out of it held before the edits.
 fn forget_before_edits(
-    before_edits: &mut FxHashMap<HashedKey, derivation::Fingerprint>,
+    before_edits: &mut EditMemo,
     graph: &derivation::ReaderGraph,
     key: &HashedKey,
 ) {

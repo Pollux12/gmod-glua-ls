@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod test {
-    use crate::db_index::derivation::{self, AnalysisStage};
+    use crate::db_index::derivation::{self, AnalysisStage, DerivationKind};
     use crate::{FileId, Slice, UpdateProgress, VirtualWorkspace};
 
     const CONFIG: &str = "lua/autorun/sh_config.lua";
@@ -533,6 +533,34 @@ local directional = state.directional
                 "taken after {taken_after}"
             );
         }
+    }
+
+    /// The first edit re-records what the load graph read of the file's realm
+    /// branches where it moved them, and the second moves them again.
+    #[test]
+    fn a_second_comment_typed_before_the_first_settles_leaves_the_load_graph_alone() {
+        const STOCK: &str = "lua/autorun/sh_stock.lua";
+        let text = |comments: usize| {
+            let comments = "-- typed\n".repeat(comments);
+            format!("{comments}if SERVER then\n    Stock = Config.Money\nend\n")
+        };
+        let mut ws = workspace();
+        ws.def_file(STOCK, &text(0));
+        let stock = stage_text(&mut ws, STOCK, &text(1));
+        ws.analysis.begin_reindex(vec![stock]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let progress = ws.analysis.advance_reindex(Slice::Until(deadline));
+        assert!(matches!(progress, UpdateProgress::Settling));
+
+        stage_text(&mut ws, STOCK, &text(2));
+        ws.analysis.begin_reindex(vec![stock]);
+        settle(&mut ws, 1, |_| {});
+
+        let stats = ws.analysis.compilation.last_stats();
+        assert_eq!(stats.evaluations(DerivationKind::GmodLoad), 0);
+        let mut cold = workspace();
+        cold.def_file(STOCK, &text(2));
+        assert_settled(&ws, &cold.settled_digest(), "typed twice");
     }
 
     #[test]

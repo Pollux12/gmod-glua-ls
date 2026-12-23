@@ -348,6 +348,7 @@ static SETTING_ASIDE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static BACK_MAPS: RefCell<Option<EditMaps>> = const { RefCell::new(None) };
+    static NAMED_EDITED: Cell<bool> = const { Cell::new(false) };
     static HASHING: Cell<bool> = const { Cell::new(false) };
     static FINGERPRINTING: Cell<bool> = const { Cell::new(false) };
     static FACT_FILE: Cell<Option<FileId>> = const { Cell::new(None) };
@@ -395,12 +396,16 @@ pub fn mapping_back() -> bool {
 /// Whether fingerprints on this thread are being taken with an edit of
 /// `file_id` mapped back.
 pub fn maps_back(file_id: FileId) -> bool {
-    any_thread_mapping_back()
+    let maps_back = any_thread_mapping_back()
         && BACK_MAPS.with(|maps| {
             maps.borrow()
                 .as_ref()
                 .is_some_and(|maps| maps.edits(file_id))
-        })
+        });
+    if maps_back {
+        NAMED_EDITED.set(true);
+    }
+    maps_back
 }
 
 /// Runs `fingerprint` with the edited files' identities hashing as their
@@ -409,16 +414,27 @@ pub fn fingerprint_before_edits(
     edits: &EditMaps,
     fingerprint: impl FnOnce() -> Fingerprint,
 ) -> Fingerprint {
+    fingerprint_naming_edited(edits, fingerprint).0
+}
+
+/// [`fingerprint_before_edits`], and whether the value names a position in a
+/// file `edits` change: one that names none fingerprints the same before any
+/// edit of those files.
+pub fn fingerprint_naming_edited(
+    edits: &EditMaps,
+    fingerprint: impl FnOnce() -> Fingerprint,
+) -> (Fingerprint, bool) {
     if edits.is_empty() {
-        return fingerprint();
+        return (fingerprint(), false);
     }
+    NAMED_EDITED.set(false);
     BACK_MAPS.with(|maps| *maps.borrow_mut() = Some(edits.inverse()));
     MAPPING_BACK.fetch_add(1, Ordering::Relaxed);
     let _restore = super::OnDrop(|| {
         MAPPING_BACK.fetch_sub(1, Ordering::Relaxed);
         BACK_MAPS.with(|maps| *maps.borrow_mut() = None);
     });
-    fingerprint()
+    (fingerprint(), NAMED_EDITED.get())
 }
 
 /// Runs `f` with fingerprints taken as they stand, even inside
@@ -514,7 +530,10 @@ fn mapped<T>(file_id: FileId, map: impl FnOnce(&EditMaps) -> Option<T>) -> Optio
     BACK_MAPS.with(|maps| {
         let maps = maps.borrow();
         let maps = maps.as_ref()?;
-        maps.maps.contains_key(&file_id).then(|| map(maps))
+        maps.maps.contains_key(&file_id).then(|| {
+            NAMED_EDITED.set(true);
+            map(maps)
+        })
     })
 }
 

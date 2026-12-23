@@ -4018,29 +4018,6 @@ impl ReaderGraph {
             .map(|key| self.key(key))
     }
 
-    /// Each of `id`'s recorded reads whose fingerprint differs from the one
-    /// `fingerprints` gives it, in [`Self::reads_of`] order, with that one.
-    pub fn moved_fingerprints(
-        &self,
-        id: DerivationId,
-        fingerprints: Vec<Fingerprint>,
-    ) -> Vec<(KeyIdx, Fingerprint)> {
-        let Some((deriv, record)) = self.record(id) else {
-            return Vec::new();
-        };
-        record
-            .reads()
-            .zip(fingerprints)
-            .filter(|(slot, fingerprint)| {
-                let entry = &self.table.keys[*slot as usize];
-                // A stage rule a reader saw is the stage it ran at, which only
-                // a stage barrier re-runs it for.
-                entry.readers.seen_by(deriv) != *fingerprint
-                    && !entry.key.as_ref().is_some_and(|key| key.is_stage_rule())
-            })
-            .collect()
-    }
-
     /// Records that `id` saw each fingerprint of `moved` of its slot.
     pub fn set_fingerprints(&mut self, id: DerivationId, moved: Vec<(KeyIdx, Fingerprint)>) {
         let Some(deriv) = self.deriv_slot(&id) else {
