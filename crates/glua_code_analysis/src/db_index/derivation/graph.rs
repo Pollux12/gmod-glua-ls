@@ -3780,6 +3780,10 @@ impl ReaderGraph {
                     }
                     prepared
                 });
+                if files_in_parts() {
+                    self.file_prepared(prepared, released, dropped_producers.as_deref_mut());
+                    continue;
+                }
                 let (derivations, table) = (&self.derivations, &self.table);
                 let diffed = crate::profile::phase("records: kept diff", || {
                     prepared
@@ -3838,6 +3842,115 @@ impl ReaderGraph {
                 .get_mut(&file)
                 .expect("a filed record")
                 .sort_unstable();
+        }
+    }
+
+    /// Files `prepared`, records of distinct derivations, as
+    /// [`Self::finish_kept`] files each in order: worker threads diff runs of
+    /// them, then update the producers and readers of the keys they name and
+    /// the records themselves, each slot's changes in record order.
+    fn file_prepared(
+        &mut self,
+        prepared: Vec<PreparedRecord>,
+        released: &mut Vec<KeyIdx>,
+        dropped_producers: Option<&mut FxHashMap<KeyIdx, Vec<DerivationId>>>,
+    ) {
+        use rayon::prelude::*;
+        let (derivations, table) = (&self.derivations, &self.table);
+        let parts = crate::profile::phase("records: kept diff", || {
+            prepared
+                .into_par_iter()
+                .with_min_len(RECORDS_PER_JOB)
+                .fold(FiledPart::default, |mut part, prepared| {
+                    let old = derivations[prepared.deriv as usize].record.as_ref();
+                    let first = old.is_none();
+                    part.take(prepared.diff(old, Some(table)), first, table);
+                    part
+                })
+                .collect::<Vec<_>>()
+        });
+        crate::profile::phase("records: kept finish", || {
+            let total = |len: fn(&FiledPart) -> usize| parts.iter().map(len).sum::<usize>();
+            released.reserve(total(|part| part.released.len()));
+            let mut producers = Vec::with_capacity(total(|part| part.producers.len()));
+            let mut records = Vec::with_capacity(total(|part| part.records.len()));
+            let mut ops = Vec::with_capacity(parts.len());
+            let mut dropped = dropped_producers;
+            let mut unsorted_files = FxHashSet::default();
+            for part in parts {
+                released.extend(part.released);
+                producers.extend(part.producers);
+                records.extend(part.records);
+                ops.push(part.ops);
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    for (key, id) in part.dropped {
+                        dropped.entry(key).or_default().push(id);
+                    }
+                }
+                for (owner, deriv, op) in part.foreign {
+                    self.count_foreign(owner, deriv, op);
+                }
+                for (file_id, deriv) in part.first {
+                    let derivs = self.by_file.entry(file_id).or_default();
+                    if derivs.last().is_some_and(|last| *last >= deriv) {
+                        unsorted_files.insert(file_id);
+                    }
+                    derivs.push(deriv);
+                }
+            }
+            for file_id in unsorted_files {
+                self.by_file
+                    .get_mut(&file_id)
+                    .expect("a filed record")
+                    .sort_unstable();
+            }
+            let (derivations, table) = (&mut self.derivations, &mut self.table);
+            rayon::join(
+                || {
+                    records.par_sort_unstable_by_key(|(deriv, _)| *deriv);
+                    reached_runs(derivations, &mut records, |(deriv, _)| *deriv)
+                        .into_par_iter()
+                        .for_each(|(base, slots, records)| {
+                            for (deriv, record) in records {
+                                slots[*deriv as usize - base].record = Some(std::mem::take(record));
+                            }
+                        });
+                },
+                || {
+                    table.apply_producer_ops(producers);
+                    crate::profile::phase("records: apply reader ops", || {
+                        table.apply_reader_ops(ops)
+                    });
+                },
+            );
+        });
+    }
+
+    /// Counts `deriv` as producing one more, or one fewer, of the keys file
+    /// `owner` owns, which is not its own.
+    fn count_foreign(&mut self, owner: FileId, deriv: DerivIdx, op: ProducerOp) {
+        match op {
+            ProducerOp::Add => {
+                *self
+                    .foreign_producers
+                    .entry(owner)
+                    .or_default()
+                    .entry(deriv)
+                    .or_default() += 1;
+            }
+            ProducerOp::Remove => {
+                if let Some(derivs) = self.foreign_producers.get_mut(&owner)
+                    && let Some(count) = derivs.get_mut(&deriv)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        derivs.remove(&deriv);
+                        if derivs.is_empty() {
+                            self.foreign_producers.remove(&owner);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4621,6 +4734,9 @@ impl ReaderGraph {
         follows: impl Fn(DerivationKind) -> bool,
         mut selects: impl FnMut(&[DerivationId]) -> bool,
     ) -> Vec<Vec<DerivationId>> {
+        if loops_along_writes() {
+            return self.read_loops_along_writes(roots, follows, selects);
+        }
         // Tarjan's algorithm along reads, from each root not yet visited,
         // restricted to derivations downstream of `roots`. Forward BFS uses
         // compact bitsets and Tarjan reads producers directly from the key
@@ -4859,6 +4975,229 @@ impl ReaderGraph {
         }
         loops.sort_unstable();
         loops
+    }
+
+    /// [`Self::read_loops`] in one walk along what each derivation writes:
+    /// the derivations downstream of `roots` are visited once, and only two or
+    /// more selected loops need a second walk to order them.
+    fn read_loops_along_writes(
+        &self,
+        roots: impl IntoIterator<Item = DerivationId>,
+        follows: impl Fn(DerivationKind) -> bool,
+        mut selects: impl FnMut(&[DerivationId]) -> bool,
+    ) -> Vec<Vec<DerivationId>> {
+        const UNVISITED: u32 = 0;
+        const FINISHED: u32 = u32::MAX;
+        const SKIPPED: u32 = u32::MAX;
+        const ROOT: u32 = u32::MAX - 1;
+        const SHARED: DerivIdx = DerivIdx::MAX;
+        let roots = roots
+            .into_iter()
+            .filter_map(|root| self.deriv_slot(&root))
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        // Tarjan's algorithm over the derivations and, so that each of their
+        // readers is reached once, the keys several of them write. A node is
+        // numbered as it is visited, from one, and `low` holds each number's
+        // lowest number reached, or `FINISHED` once its component is known.
+        let mut derivs = vec![UNVISITED; self.derivations.len()];
+        for root in &roots {
+            derivs[*root as usize] = ROOT;
+        }
+        let mut shared_keys = FxHashMap::<KeyIdx, u32>::default();
+        let mut low = vec![FINISHED];
+        let mut stack = Vec::<(u32, DerivIdx)>::new();
+        let mut calls = Vec::new();
+        let mut members = Vec::new();
+        let mut selected = Vec::<Vec<DerivIdx>>::new();
+        let mut loops = Vec::new();
+        for root in roots {
+            if derivs[root as usize] != ROOT {
+                continue;
+            }
+            let mut next = Some(Reached::Reader(root));
+            loop {
+                if let Some(reached) = next.take() {
+                    let number = u32::try_from(low.len()).expect("fewer than 2^32 nodes");
+                    low.push(number);
+                    match reached {
+                        Reached::Reader(deriv) => {
+                            derivs[deriv as usize] = number;
+                            stack.push((number, deriv));
+                        }
+                        Reached::Shared(slot) => {
+                            shared_keys.insert(slot, number);
+                            stack.push((number, SHARED));
+                        }
+                    }
+                    calls.push((number, self.reached_from(reached)));
+                }
+                let Some((number, reached)) = calls.last_mut() else {
+                    break;
+                };
+                let number = *number as usize;
+                if let Some(reached) = reached.next() {
+                    let visited = match reached {
+                        Reached::Reader(deriv) => match derivs[deriv as usize] {
+                            SKIPPED => continue,
+                            UNVISITED if !follows(self.derivations[deriv as usize].id.kind) => {
+                                derivs[deriv as usize] = SKIPPED;
+                                continue;
+                            }
+                            UNVISITED | ROOT => None,
+                            visited => Some(visited),
+                        },
+                        Reached::Shared(slot) => shared_keys.get(&slot).copied(),
+                    };
+                    match visited {
+                        None => next = Some(reached),
+                        Some(visited) if low[visited as usize] != FINISHED => {
+                            low[number] = low[number].min(visited);
+                        }
+                        Some(_) => {}
+                    }
+                    continue;
+                }
+                calls.pop();
+                let lowest = low[number];
+                if lowest as usize != number {
+                    if let Some((parent, _)) = calls.last() {
+                        let parent = &mut low[*parent as usize];
+                        *parent = (*parent).min(lowest);
+                    }
+                    continue;
+                }
+                members.clear();
+                while let Some((member, deriv)) = stack.pop() {
+                    low[member as usize] = FINISHED;
+                    if deriv != SHARED {
+                        members.push(deriv);
+                    }
+                    if member as usize == number {
+                        break;
+                    }
+                }
+                if members.len() < 2 {
+                    continue;
+                }
+                let mut component = members
+                    .iter()
+                    .map(|member| self.derivations[*member as usize].id)
+                    .collect::<Vec<_>>();
+                component.sort_unstable();
+                if selects(&component) {
+                    selected.push(members.clone());
+                    loops.push(component);
+                }
+            }
+        }
+        if loops.len() > 1 {
+            let downstream = self.loops_downstream_of_others(&selected, |deriv| {
+                !matches!(derivs[deriv as usize], UNVISITED | SKIPPED)
+            });
+            let mut downstream = downstream.into_iter();
+            loops.retain(|_| !downstream.next().expect("an answer per loop"));
+        }
+        loops.sort_unstable();
+        loops
+    }
+
+    /// What `from` writes reaches: the readers of each key it writes and of
+    /// the keys read out of it, or the key itself when others write it too;
+    /// for such a key, its readers.
+    fn reached_from(&self, from: Reached) -> impl Iterator<Item = Reached> + '_ {
+        let (outputs, shared) = match from {
+            Reached::Reader(deriv) => (
+                self.derivations[deriv as usize]
+                    .record
+                    .as_ref()
+                    .map(Record::outputs),
+                None,
+            ),
+            Reached::Shared(slot) => (None, Some(slot)),
+        };
+        let written = outputs
+            .into_iter()
+            .flatten()
+            .map(|slot| (slot, self.table.slot_marked(slot, MORE_PRODUCERS)));
+        shared
+            .map(|slot| (slot, false))
+            .into_iter()
+            .chain(written)
+            .flat_map(move |(slot, shared)| {
+                let readers = (!shared).then(|| {
+                    std::iter::once(slot)
+                        .chain(self.table.derived_slots(slot).iter().copied())
+                        .flat_map(|slot| self.table.keys[slot as usize].readers.iter())
+                        .map(|(_, reader)| Reached::Reader(reader))
+                });
+                shared
+                    .then_some(Reached::Shared(slot))
+                    .into_iter()
+                    .chain(readers.into_iter().flatten())
+            })
+    }
+
+    /// For each of `loops`, disjoint and each strongly connected, whether
+    /// another reaches it through derivations `within` accepts.
+    fn loops_downstream_of_others(
+        &self,
+        loops: &[Vec<DerivIdx>],
+        within: impl Fn(DerivIdx) -> bool,
+    ) -> Vec<bool> {
+        const OUTSIDE: u32 = u32::MAX;
+        let mut downstream = vec![false; loops.len()];
+        let mut loop_of = FxHashMap::<DerivIdx, u32>::default();
+        let mut reached = vec![0u64; self.derivations.len().div_ceil(64)];
+        let mut pending = Vec::new();
+        for (at, members) in loops.iter().enumerate() {
+            let at = u32::try_from(at).expect("fewer than 2^32 loops");
+            for member in members {
+                loop_of.insert(*member, at);
+                reached[*member as usize >> 6] |= 1u64 << (member & 63);
+                pending.push((at, Reached::Reader(*member)));
+            }
+        }
+        // The loop a shared key was first reached from, and whether it was
+        // reached from elsewhere too: its readers are then walked again, as
+        // the first walk took those in that loop for part of it.
+        let mut shared_from = FxHashMap::<KeyIdx, (u32, bool)>::default();
+        while let Some((from, node)) = pending.pop() {
+            for next in self.reached_from(node) {
+                match next {
+                    Reached::Shared(slot) => match shared_from.entry(slot) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((from, false));
+                            pending.push((from, next));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let (first, again) = *entry.get();
+                            if first != from && !again {
+                                entry.insert((first, true));
+                                pending.push((from, next));
+                            }
+                        }
+                    },
+                    Reached::Reader(reader) => {
+                        if let Some(at) = loop_of.get(&reader) {
+                            if *at != from {
+                                downstream[*at as usize] = true;
+                            }
+                            continue;
+                        }
+                        let word = &mut reached[reader as usize >> 6];
+                        let mask = 1u64 << (reader & 63);
+                        if *word & mask == 0 && within(reader) {
+                            *word |= mask;
+                            pending.push((OUTSIDE, next));
+                        }
+                    }
+                }
+            }
+        }
+        downstream
     }
 
     /// Of `loops`, each with a stamp, the latest stamp of the others each
@@ -5366,12 +5705,7 @@ impl ReaderGraph {
         if let Some(owner) = self.key(key).owning_file()
             && owner != file_id
         {
-            *self
-                .foreign_producers
-                .entry(owner)
-                .or_default()
-                .entry(deriv)
-                .or_default() += 1;
+            self.count_foreign(owner, deriv, ProducerOp::Add);
         }
     }
 
@@ -5380,16 +5714,8 @@ impl ReaderGraph {
         self.table.remove_producer(key, deriv);
         if let Some(owner) = self.key(key).owning_file()
             && owner != file_id
-            && let Some(derivs) = self.foreign_producers.get_mut(&owner)
-            && let Some(count) = derivs.get_mut(&deriv)
         {
-            *count -= 1;
-            if *count == 0 {
-                derivs.remove(&deriv);
-                if derivs.is_empty() {
-                    self.foreign_producers.remove(&owner);
-                }
-            }
+            self.count_foreign(owner, deriv, ProducerOp::Remove);
         }
     }
 
@@ -5440,6 +5766,18 @@ impl ReaderGraph {
         self.free_derivations.push(deriv);
         outputs
     }
+}
+
+/// A node of the walk along writes: a derivation, or a key several write.
+#[derive(Debug, Clone, Copy)]
+enum Reached {
+    Reader(DerivIdx),
+    Shared(KeyIdx),
+}
+
+fn loops_along_writes() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EXP_LOOPS").is_some())
 }
 
 /// A record whose derivation and outputs are interned, to diff against the
@@ -5547,6 +5885,106 @@ impl PreparedRecord {
     }
 }
 
+/// What a run of records changes of the ones they replace, in record order.
+#[derive(Default)]
+struct FiledPart {
+    ops: Vec<(KeyIdx, ReaderOp)>,
+    producers: Vec<(KeyIdx, DerivIdx, ProducerOp)>,
+    /// The changes to producers of a key another file owns, by that file.
+    foreign: Vec<(FileId, DerivIdx, ProducerOp)>,
+    /// The outputs the derivations no longer produce.
+    dropped: Vec<(KeyIdx, DerivationId)>,
+    released: Vec<KeyIdx>,
+    records: Vec<(DerivIdx, Record)>,
+    /// The derivations that had no record, by file.
+    first: Vec<(FileId, DerivIdx)>,
+}
+
+impl FiledPart {
+    /// Adds what a record changes; `first` when it replaces none.
+    fn take(&mut self, diffed: DiffedRecord, first: bool, table: &KeyTable) {
+        let DiffedRecord {
+            id,
+            deriv,
+            ops,
+            unread,
+            dropped_reads,
+            added,
+            dropped,
+            record,
+        } = diffed;
+        let changes = added
+            .iter()
+            .map(|key| (*key, ProducerOp::Add))
+            .chain(dropped.iter().map(|key| (*key, ProducerOp::Remove)));
+        for (key, op) in changes {
+            self.producers.push((key, deriv, op));
+            if let Some(owner) = table.key(key).owning_file()
+                && owner != id.file_id
+            {
+                self.foreign.push((owner, deriv, op));
+            }
+        }
+        self.dropped.extend(dropped.iter().map(|key| (*key, id)));
+        self.ops.extend(ops);
+        self.released.extend(dropped);
+        self.released.extend(unread);
+        self.released.extend(dropped_reads);
+        if let Some(record) = record {
+            self.records.push((deriv, record));
+            if first {
+                self.first.push((id.file_id, deriv));
+            }
+        }
+    }
+}
+
+/// The fewest records one worker job diffs.
+const RECORDS_PER_JOB: usize = 32;
+
+/// A change a record makes to the producers of one of its outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProducerOp {
+    Add,
+    Remove,
+}
+
+fn files_in_parts() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EXP_FILE_PARTS").is_some())
+}
+
+/// The runs of `slots` that `changes`, sorted by the slot `slot_of` gives
+/// each, reach: the slot each starts at, its slots and their changes.
+fn reached_runs<'a, T, C>(
+    slots: &'a mut Paged<T>,
+    changes: &'a mut [C],
+    slot_of: impl Fn(&C) -> u32,
+) -> Vec<(usize, &'a mut [T], &'a mut [C])> {
+    const RUN: usize = 1 << 11;
+    const _: () = assert!(PAGE.is_multiple_of(RUN));
+    let run_of = |change: &C| slot_of(change) as usize / RUN;
+    let mut changes = changes
+        .chunk_by_mut(|left, right| run_of(left) == run_of(right))
+        .peekable();
+    slots
+        .pages_mut()
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(page, slots)| {
+            slots
+                .chunks_mut(RUN)
+                .enumerate()
+                .map(move |(at, slots)| (page * (PAGE / RUN) + at, slots))
+        })
+        .filter_map(|(run, slots)| {
+            changes
+                .next_if(|changes| run_of(&changes[0]) == run)
+                .map(|changes| (run * RUN, slots, changes))
+        })
+        .collect()
+}
+
 /// A change a record makes to the readers of one of its reads.
 #[derive(Debug, Clone, Copy)]
 enum ReaderOp {
@@ -5566,6 +6004,50 @@ impl ReaderOp {
             }
             Self::Insert(deriv, seen) => readers.insert(deriv, seen),
             Self::Remove(deriv) => readers.remove(deriv),
+        }
+    }
+}
+
+impl KeyTable {
+    /// Applies `ops` in order, on worker threads but for the keys that have,
+    /// or come to have, several producers.
+    fn apply_producer_ops(&mut self, mut ops: Vec<(KeyIdx, DerivIdx, ProducerOp)>) {
+        use rayon::prelude::*;
+        ops.par_sort_by_key(|(slot, ..)| *slot);
+        let several = reached_runs(&mut self.marks, &mut ops, |(slot, ..)| *slot)
+            .into_par_iter()
+            .flat_map_iter(|(base, marks, ops)| {
+                let mut several = Vec::new();
+                for ops in ops.chunk_by(|(left, ..), (right, ..)| left == right) {
+                    let mark = &mut marks[ops[0].0 as usize - base];
+                    for (at, (_, deriv, op)) in ops.iter().enumerate() {
+                        let producer = *mark & NO_PRODUCER;
+                        *mark = match op {
+                            _ if *mark & MORE_PRODUCERS != 0 => {
+                                several.extend_from_slice(&ops[at..]);
+                                break;
+                            }
+                            ProducerOp::Add if producer == NO_PRODUCER => {
+                                (*mark & !NO_PRODUCER) | deriv
+                            }
+                            ProducerOp::Add if producer != *deriv => {
+                                several.extend_from_slice(&ops[at..]);
+                                break;
+                            }
+                            ProducerOp::Remove if producer == *deriv => *mark | NO_PRODUCER,
+                            ProducerOp::Add | ProducerOp::Remove => *mark,
+                        };
+                    }
+                }
+                several
+            })
+            .collect::<Vec<_>>();
+        for (slot, deriv, op) in several {
+            match op {
+                ProducerOp::Add if self.producers(slot).any(|producer| producer == deriv) => {}
+                ProducerOp::Add => self.add_producer(slot, deriv),
+                ProducerOp::Remove => self.remove_producer(slot, deriv),
+            }
         }
     }
 }
@@ -5800,16 +6282,16 @@ impl KeyTable {
         evaluation: super::EndedEvaluation,
         read_pool: &[KeyIdx],
         seen: Vec<Fingerprint>,
-    ) -> (KeptRecord, Vec<HashedKey>) {
+    ) -> KeptRecord {
         let (id, read_range, written) = evaluation.into_recorded_raw();
         let raw_reads = &read_pool[read_range];
         debug_assert_eq!(raw_reads.len(), seen.len());
         let mut outputs = Vec::with_capacity(written.len());
         let mut new_outputs = Vec::new();
-        for key in &written {
-            match self.find(key) {
+        for key in written {
+            match self.find(&key) {
                 Some(slot) => outputs.push(slot),
-                None => new_outputs.push(key.clone()),
+                None => new_outputs.push(key),
             }
         }
         if outputs.len() > 1 {
@@ -5839,14 +6321,13 @@ impl KeyTable {
             dropped_reads.sort_unstable();
             dropped_reads.dedup();
         }
-        let record = KeptRecord {
+        KeptRecord {
             id,
             reads,
             dropped_reads,
             outputs,
             new_outputs,
-        };
-        (record, written)
+        }
     }
 }
 
@@ -6562,6 +7043,80 @@ mod tests {
         assert_eq!(graph.read_keys().count(), 0);
     }
 
+    /// Filing records on worker threads leaves the graph as filing them one by
+    /// one does: whoever shares, hands over or stops writing a key.
+    #[test]
+    fn filing_records_in_parts_leaves_the_graph_as_filing_them_one_by_one_does() {
+        let mut seed = 0x1234_5678_u64;
+        let mut next = |bound: u32| {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (seed >> 33) as u32 % bound
+        };
+        let mut one_by_one = ReaderGraph::default();
+        let keys = (0..60).map(key).collect::<Vec<_>>();
+        let slots = keys
+            .iter()
+            .map(|key| one_by_one.intern_read(key.clone()))
+            .collect::<Vec<_>>();
+        let mut in_parts = one_by_one.clone();
+        for _ in 0..40 {
+            let batch = (0..300)
+                .filter_map(|at| {
+                    if next(3) == 0 {
+                        return None;
+                    }
+                    let mut pick = |count: u32| {
+                        let mut picked = (0..count)
+                            .map(|_| slots[next(60) as usize])
+                            .collect::<Vec<_>>();
+                        picked.sort_unstable();
+                        picked.dedup();
+                        picked
+                    };
+                    let outputs = pick(2);
+                    let mut reads = pick(3);
+                    reads.retain(|slot| !outputs.contains(slot));
+                    Some((id(at % 7, at), reads, outputs))
+                })
+                .collect::<Vec<_>>();
+            let record =
+                |(id, reads, outputs): &(DerivationId, Vec<KeyIdx>, Vec<KeyIdx>)| KeptRecord {
+                    id: *id,
+                    reads: reads.iter().map(|slot| (*slot, 1)).collect(),
+                    dropped_reads: Vec::new(),
+                    outputs: outputs.clone(),
+                    new_outputs: Vec::new(),
+                };
+            let mut released_one_by_one = Vec::new();
+            for filed in &batch {
+                one_by_one.replace_kept(
+                    record(filed),
+                    &mut released_one_by_one,
+                    super::super::new_stamp(),
+                );
+            }
+            let prepared = batch
+                .iter()
+                .map(|filed| {
+                    let deriv = in_parts.intern_derivation(filed.0);
+                    in_parts.prepare_kept(record(filed), deriv, super::super::new_stamp())
+                })
+                .collect::<Vec<_>>();
+            let mut released_in_parts = Vec::new();
+            in_parts.file_prepared(prepared, &mut released_in_parts, None);
+
+            assert_eq!(released_in_parts, released_one_by_one);
+            assert_eq!(in_parts.by_file, one_by_one.by_file);
+            assert_eq!(in_parts.foreign_producers, one_by_one.foreign_producers);
+            for (id, ..) in &batch {
+                assert_eq!(
+                    filed_state(&in_parts, *id, &keys),
+                    filed_state(&one_by_one, *id, &keys)
+                );
+            }
+        }
+    }
+
     /// A large batch frees the slots one at a time would, in the same order,
     /// whichever of its slots repeat, are read, or are already free.
     #[test]
@@ -7180,5 +7735,126 @@ mod tests {
         assert!(stamps.log(2, late + 1).is_some_and(|before| before < late));
         assert_eq!(stamps.log(2, late + 1), None);
         assert_eq!(stamps.logged(2), late + 1);
+    }
+
+    /// The loops a search reports are the ones their definition names, over
+    /// shared keys, keys read out of others and derivations it does not follow.
+    #[test]
+    fn loops_along_writes_are_the_first_selected_ones_downstream_of_the_roots() {
+        const NODES: usize = 14;
+        let mut seed = 0x5DEE_CE66_u64;
+        let mut next = |bound: usize| {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (seed >> 33) as usize % bound
+        };
+        let follows = |kind: DerivationKind| kind == DerivationKind::LocalStat;
+        let selects = |lp: &[DerivationId]| lp.len() != 3;
+        let (mut found, mut ordered) = (0, 0);
+        for _ in 0..3_000 {
+            let mut graph = ReaderGraph::default();
+            let ids = (0..NODES)
+                .map(|at| {
+                    let mut id = id(50 + at as u32, 0);
+                    if next(6) == 0 {
+                        id.kind = DerivationKind::Closure;
+                    }
+                    id
+                })
+                .collect::<Vec<_>>();
+            for id in &ids {
+                let mut pick = |count: usize| {
+                    (0..count)
+                        .map(|_| {
+                            let file = next(11) as u32;
+                            if next(3) == 0 {
+                                HashedKey::new(FactKey::GmodRealmAt(
+                                    FileId::new(file),
+                                    TextSize::new(next(2) as u32),
+                                ))
+                            } else {
+                                HashedKey::new(FactKey::GmodRealm(FileId::new(file)))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let reads = pick(2).into_iter().map(|key| (key, Some(1))).collect();
+                let outputs = pick(1);
+                graph.replace(*id, reads, outputs, |_| 1);
+            }
+            let roots = (0..1 + next(3)).map(|_| next(NODES)).collect::<Vec<_>>();
+
+            let edges = ids
+                .iter()
+                .map(|writer| {
+                    let outputs = graph.outputs_of(*writer).collect::<Vec<_>>();
+                    (0..NODES)
+                        .filter(|reader| {
+                            ids[*reader] != *writer
+                                && graph.reads_of(ids[*reader]).any(|read| {
+                                    outputs.contains(&read)
+                                        || read.base().is_some_and(|base| outputs.contains(&&base))
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let reach = |from: &[usize]| {
+                let mut reached = FxHashSet::default();
+                let mut pending = from.to_vec();
+                while let Some(at) = pending.pop() {
+                    for to in &edges[at] {
+                        if (follows(ids[*to].kind) || roots.contains(to)) && reached.insert(*to) {
+                            pending.push(*to);
+                        }
+                    }
+                }
+                reached
+            };
+            let mut searched = reach(&roots);
+            searched.extend(roots.iter().copied());
+            let reached = (0..NODES).map(|at| reach(&[at])).collect::<Vec<_>>();
+            let mut loops = searched
+                .iter()
+                .map(|at| {
+                    let mut members = (0..NODES)
+                        .filter(|other| {
+                            other == at
+                                || reached[*at].contains(other) && reached[*other].contains(at)
+                        })
+                        .collect::<Vec<_>>();
+                    members.sort_by_key(|member| ids[*member]);
+                    members
+                })
+                .filter(|lp| lp.len() > 1)
+                .filter(|lp| selects(&lp.iter().map(|at| ids[*at]).collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+            loops.sort_unstable();
+            loops.dedup();
+            let mut expected = loops
+                .iter()
+                .filter(|lp| {
+                    !loops
+                        .iter()
+                        .any(|other| other != *lp && reached[other[0]].contains(&lp[0]))
+                })
+                .map(|lp| lp.iter().map(|at| ids[*at]).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            found += expected.len();
+            ordered += loops.len() - expected.len();
+
+            assert_eq!(
+                graph.read_loops_along_writes(
+                    roots.iter().map(|root| ids[*root]),
+                    follows,
+                    selects
+                ),
+                expected
+            );
+        }
+        assert!(
+            found > 500 && ordered > 20,
+            "{found} loops, {ordered} ordered"
+        );
     }
 }
