@@ -3128,6 +3128,20 @@ impl KeyTable {
 /// on worker threads.
 const PARALLEL_RELEASE: usize = 1 << 12;
 
+/// The derivations [`ReaderGraph::readers_downstream`] reached.
+pub struct Downstream<'a> {
+    graph: &'a ReaderGraph,
+    marked: Vec<bool>,
+}
+
+impl Downstream<'_> {
+    pub fn contains(&self, id: &DerivationId) -> bool {
+        self.graph
+            .deriv_slot(id)
+            .is_some_and(|deriv| self.marked[deriv as usize])
+    }
+}
+
 /// What [`ReaderGraph::apply_edits`] did to the recorded reads.
 #[derive(Debug, Default)]
 pub struct AppliedEdits {
@@ -4726,39 +4740,32 @@ impl ReaderGraph {
         &self,
         keys: impl IntoIterator<Item = &'a HashedKey>,
         follows: impl Fn(DerivationKind) -> bool,
-    ) -> FxHashSet<DerivationId> {
+    ) -> Downstream<'_> {
         let mut marked = vec![false; self.derivations.len()];
         let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut pending = Vec::new();
-        let mut visited = Vec::new();
-        {
-            let mut on_mark = |deriv: DerivIdx| -> ControlFlow<()> {
-                visited.push(deriv);
-                ControlFlow::Continue(())
-            };
-            for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
-                let _ = self.mark_readers(
-                    slot,
-                    &mut seen_slots,
-                    &mut marked,
-                    &mut pending,
-                    &follows,
-                    &mut on_mark,
-                );
-            }
-            let _ = self.mark_downstream(
+        let mut on_mark = |_| ControlFlow::Continue(());
+        for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
+            let _ = self.mark_readers(
+                slot,
                 &mut seen_slots,
                 &mut marked,
-                pending,
+                &mut pending,
                 &follows,
                 &mut on_mark,
             );
         }
-        let mut out = FxHashSet::with_capacity_and_hasher(visited.len(), Default::default());
-        for deriv in visited {
-            out.insert(self.derivations[deriv as usize].id);
+        let _ = self.mark_downstream(
+            &mut seen_slots,
+            &mut marked,
+            pending,
+            &follows,
+            &mut on_mark,
+        );
+        Downstream {
+            graph: self,
+            marked,
         }
-        out
     }
 
     /// Marks, from the marked derivations in `pending`, every derivation of

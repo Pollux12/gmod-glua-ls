@@ -3347,17 +3347,24 @@ impl Engine {
     /// cleared none clears for good the loops cleared at quiescence since
     /// the last that did not.
     fn clear_loops(&mut self, db: &mut DbIndex) -> bool {
-        let settled = self.settled_loop_members(db);
         // After a check that cleared loops, what a loop's members read and
         // write, and what their facts hold, moved only through the keys
         // checked since: a loop it left that the next one clears is
         // downstream of one.
-        let since = crate::profile::phase("loops: since", || {
-            self.since_search.take().map(|keys| {
-                db.reader_graph()
-                    .readers_downstream(keys.iter(), DerivationKind::closes_loops)
-            })
-        });
+        let since = self.since_search.take();
+        let (pending, moved) = (&self.pending_loops, &self.pending_moved);
+        let (upstream, since) = rayon::join(
+            || crate::profile::phase("loops: order", || latest_upstream(db, pending, moved)),
+            || {
+                crate::profile::phase("loops: since", || {
+                    since.map(|keys| {
+                        db.reader_graph()
+                            .readers_downstream(keys.iter(), DerivationKind::closes_loops)
+                    })
+                })
+            },
+        );
+        let settled = self.settled_loop_members(upstream);
         let _roots = crate::profile::PhaseGuard::new("loops: roots");
         // A loop is cleared for a member that read a fact that net-moved, so
         // only such members can be roots of one.
@@ -3423,18 +3430,8 @@ impl Engine {
     /// it reaches that one in turn. Each loop such a one reaches settled on
     /// what it held on the way, so every fact that moved under one of its
     /// members counts, and the check clears it again if one from outside did.
-    fn settled_loop_members(&mut self, db: &DbIndex) -> FxHashSet<DerivationId> {
-        let _order = crate::profile::PhaseGuard::new("loops: order");
-        let loops = self
-            .pending_loops
-            .iter()
-            .map(|lp| (lp.members.as_slice(), lp.wave))
-            .collect::<Vec<_>>();
-        let upstream =
-            db.reader_graph()
-                .latest_upstream_loops(&loops, &self.pending_moved, |kind| {
-                    !matches!(kind, DerivationKind::Source | DerivationKind::Diagnostics)
-                });
+    /// `upstream` is what [`latest_upstream`] answers.
+    fn settled_loop_members(&mut self, upstream: Vec<Option<usize>>) -> FxHashSet<DerivationId> {
         let mut settled = FxHashSet::default();
         for (lp, upstream) in self.pending_loops.iter().zip(upstream) {
             if upstream.is_some_and(|wave| wave >= lp.wave) {
@@ -6638,6 +6635,23 @@ fn cold_group_already_canonical(
         }
     }
     true
+}
+
+/// The wave of the latest of the other `loops` each reads from, through keys
+/// among `moved`, unless it is read from in turn.
+fn latest_upstream(
+    db: &DbIndex,
+    loops: &[ClearedLoop],
+    moved: &FxHashSet<HashedKey>,
+) -> Vec<Option<usize>> {
+    let loops = loops
+        .iter()
+        .map(|lp| (lp.members.as_slice(), lp.wave))
+        .collect::<Vec<_>>();
+    db.reader_graph()
+        .latest_upstream_loops(&loops, moved, |kind| {
+            !matches!(kind, DerivationKind::Source | DerivationKind::Diagnostics)
+        })
 }
 
 /// `ids` and the derivations that share a key one of them writes: a loop
