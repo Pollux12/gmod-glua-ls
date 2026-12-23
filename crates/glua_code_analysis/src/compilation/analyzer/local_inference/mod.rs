@@ -24,7 +24,7 @@ use crate::{
         get_var_ref_type, infer_expr, infer_expr_list_value_type_at,
         infer_local_context_value_type, infer_true_condition_narrowing,
         infer_var_type_at_closure_end, infer_var_type_at_node, resolve_dynamic_field_member,
-        type_name_test,
+        stands_in_bind_context, type_name_test,
     },
 };
 
@@ -173,7 +173,7 @@ pub(super) fn stabilize_unknown_locals(
                             .get_func_name()
                             .is_some_and(|name| name.syntax() == name_expr.syntax())
                     });
-            if cell.is_write && !is_function_definition {
+            if (cell.is_write && !is_function_definition) || !stands_in_bind_context(&name_expr) {
                 continue;
             }
             let reaching = if is_function_definition {

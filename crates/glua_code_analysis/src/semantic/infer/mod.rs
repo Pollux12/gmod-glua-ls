@@ -679,6 +679,20 @@ pub fn infer_bind_value_type(
     infer_bind_value_type_for(db, cache, expr, BindTypePurpose::Expression)
 }
 
+/// Whether `name_expr` stands where [`infer_local_context_value_type`] may find
+/// a type for it. It finds none anywhere else, whatever the types are.
+pub(crate) fn stands_in_bind_context(name_expr: &LuaNameExpr) -> bool {
+    matches!(
+        name_expr.syntax().parent().and_then(LuaAst::cast),
+        Some(
+            LuaAst::LuaAssignStat(_)
+                | LuaAst::LuaFuncStat(_)
+                | LuaAst::LuaTableField(_)
+                | LuaAst::LuaCallArgList(_)
+        )
+    )
+}
+
 pub(crate) fn infer_local_context_value_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,

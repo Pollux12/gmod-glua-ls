@@ -72,6 +72,7 @@ pub(crate) use infer::presence_guard_target;
 pub(crate) use infer::resolve_decl_backed_global_path_member_type;
 pub(crate) use infer::resolve_type_text;
 pub(crate) use infer::setmetatable_target_of_literal;
+pub(crate) use infer::stands_in_bind_context;
 pub(crate) use infer::table_backing_range_from_expr;
 pub(crate) use infer::type_guard_target_expr;
 pub(crate) use infer::{
