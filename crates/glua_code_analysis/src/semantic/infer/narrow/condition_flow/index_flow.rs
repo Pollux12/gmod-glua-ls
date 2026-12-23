@@ -713,6 +713,7 @@ fn expand_surviving_subtypes_for_falsy_overrides(
 /// For example, if `base_glide` defines `IsGlideVehicle` and `base_glide_car` inherits it,
 /// this returns only `[base_glide]`.
 /// Falls back to the full candidate set if no direct definers can be identified.
+/// `candidates` are distinct and in the order `all_candidates` holds them.
 fn find_safe_direct_field_definers(
     db: &DbIndex,
     walks: &mut SubTypeWalks,
@@ -732,9 +733,10 @@ fn find_safe_direct_field_definers(
         return candidates.to_vec();
     }
 
+    let mut kept = candidates.iter().peekable();
     let rejected: Vec<&LuaType> = all_candidates
         .iter()
-        .filter(|candidate| !candidates.contains(candidate))
+        .filter(|candidate| kept.next_if(|kept| kept == candidate).is_none())
         .collect();
     if direct.iter().any(|direct_type| {
         rejected
