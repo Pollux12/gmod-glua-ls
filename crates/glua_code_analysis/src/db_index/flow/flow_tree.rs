@@ -456,6 +456,34 @@ mod tests {
     }
 
     #[test]
+    fn reaching_definitions_leaves_a_loop_that_defines_nothing() {
+        let file_id = FileId::new(3);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let nodes = vec![
+            node(
+                FlowNodeKind::DeclPosition(decl_id.position),
+                Some(FlowAntecedent::Single(FlowId(4))),
+            ),
+            node(FlowNodeKind::LoopLabel, Some(FlowAntecedent::Multiple(0))),
+            node(
+                FlowNodeKind::DeclPosition(TextSize::new(20)),
+                Some(FlowAntecedent::Single(FlowId(1))),
+            ),
+            node(
+                FlowNodeKind::DeclPosition(TextSize::new(30)),
+                Some(FlowAntecedent::Single(FlowId(2))),
+            ),
+            node(FlowNodeKind::Start, None),
+        ];
+        let tree = tree(nodes, vec![vec![FlowId(0), FlowId(3)]], vec![]);
+
+        assert_eq!(
+            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
+            &[LuaDefinitionId::Declaration(decl_id)]
+        );
+    }
+
+    #[test]
     fn reaching_definitions_walks_through_closure_entry_to_assignment() {
         let file_id = FileId::new(4);
         let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
