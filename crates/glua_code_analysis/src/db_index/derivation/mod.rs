@@ -2096,7 +2096,7 @@ struct RareResults {
 }
 
 impl EndedEvaluation {
-    /// The keys the evaluation wrote, once per write.
+    /// The keys the evaluation wrote, each once.
     pub fn outputs(&self) -> impl Iterator<Item = &HashedKey> {
         self.outputs.iter()
     }
@@ -2126,14 +2126,9 @@ impl EndedEvaluation {
     }
 
     pub(crate) fn into_recorded_raw(
-        mut self,
+        self,
     ) -> (DerivationId, std::ops::Range<usize>, Vec<HashedKey>) {
-        let read_range = self.read_range();
-        if self.outputs.len() > 1 {
-            self.outputs.sort_unstable_by_key(|key| key.hash);
-            self.outputs.dedup();
-        }
-        (self.id, read_range, self.outputs)
+        (self.id, self.read_range(), self.outputs)
     }
 
     /// The evaluation as it ended, to file.
@@ -2174,6 +2169,8 @@ impl Evaluation {
         read_len: u32,
         keep_log: bool,
     ) -> EndedEvaluation {
+        self.outputs.sort_unstable_by_key(|key| key.hash);
+        self.outputs.dedup();
         let log_len = u32::try_from(self.log.len()).expect("fewer than 2^32 reads");
         let mut log_start = 0;
         let (log, log_handle) = if keep_log {
