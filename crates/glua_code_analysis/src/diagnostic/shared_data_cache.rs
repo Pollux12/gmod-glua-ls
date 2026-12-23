@@ -182,6 +182,12 @@ pub struct SharedDiagnosticComponentCache {
     state: Arc<Mutex<CacheState>>,
 }
 
+impl std::fmt::Debug for SharedDiagnosticComponentCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedDiagnosticComponentCache").finish()
+    }
+}
+
 impl SharedDiagnosticComponentCache {
     pub fn new() -> Self {
         Self::default()

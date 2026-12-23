@@ -296,6 +296,7 @@ pub struct EmmyLuaAnalysis {
     pub compilation: LuaCompilation,
     pub diagnostic: LuaDiagnostic,
     pub emmyrc: Arc<Emmyrc>,
+    shared_diagnostic_cache: SharedDiagnosticComponentCache,
 }
 
 impl EmmyLuaAnalysis {
@@ -305,6 +306,7 @@ impl EmmyLuaAnalysis {
             compilation: LuaCompilation::new(emmyrc.clone()),
             diagnostic: LuaDiagnostic::new(),
             emmyrc,
+            shared_diagnostic_cache: SharedDiagnosticComponentCache::new(),
         }
     }
 
@@ -316,6 +318,7 @@ impl EmmyLuaAnalysis {
             compilation: self.compilation.fork(),
             diagnostic: self.diagnostic.clone(),
             emmyrc: self.emmyrc.clone(),
+            shared_diagnostic_cache: SharedDiagnosticComponentCache::new(),
         }
     }
 
@@ -853,6 +856,7 @@ impl EmmyLuaAnalysis {
         let config = Arc::new(refreshed);
         self.emmyrc = config.clone();
         self.diagnostic.update_config(config.clone());
+        self.shared_diagnostic_cache.invalidate();
         self.compilation
             .update_config(config, shared_change.affects_index());
         self.set_root_configs(roots);
@@ -981,7 +985,8 @@ impl EmmyLuaAnalysis {
     pub fn precompute_diagnostic_shared_data(
         &self,
     ) -> std::sync::Arc<diagnostic::SharedDiagnosticData> {
-        self.diagnostic.precompute_shared_data(&self.compilation)
+        self.diagnostic
+            .precompute_shared_data_with_cache(&self.compilation, &self.shared_diagnostic_cache)
     }
 
     /// Return main-workspace files in an order that keeps parallel diagnostic
