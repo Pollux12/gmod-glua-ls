@@ -4089,8 +4089,6 @@ impl ReaderGraph {
                     .into_iter()
                     .map(|key| self.table.intern_new(key, now).0),
             );
-            outputs.sort_unstable();
-            outputs.dedup();
         }
         PreparedRecord {
             id,
@@ -6017,6 +6015,7 @@ struct PreparedRecord {
     deriv: DerivIdx,
     reads: Vec<(KeyIdx, Fingerprint)>,
     dropped_reads: Vec<KeyIdx>,
+    /// Those without a slot when the record was kept come last.
     outputs: Vec<KeyIdx>,
 }
 
@@ -6044,8 +6043,12 @@ impl PreparedRecord {
             deriv,
             reads,
             dropped_reads,
-            outputs,
+            mut outputs,
         } = self;
+        if !outputs.is_sorted_by(|left, right| left < right) {
+            outputs.sort_unstable();
+            outputs.dedup();
+        }
         let Some(old) = old else {
             let ops = reads
                 .iter()
