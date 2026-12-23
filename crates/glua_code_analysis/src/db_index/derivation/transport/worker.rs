@@ -764,7 +764,7 @@ pub(crate) struct WorkerResult<T> {
 }
 
 pub(in super::super) struct SavedRecording {
-    current: Option<Evaluation>,
+    current: Option<Box<Evaluation>>,
     keys: Option<KeyTable>,
     view: Option<Arc<ReaderGraph>>,
     worker: Option<WorkerContext>,

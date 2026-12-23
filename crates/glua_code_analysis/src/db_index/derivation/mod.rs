@@ -2154,29 +2154,24 @@ impl EndedEvaluation {
 }
 
 impl Evaluation {
-    /// The evaluation as a task keeps it once it ended: the lookups
-    /// [`end_unfrozen`] took are empty, and buffers not kept are parked on
-    /// this thread for the next evaluation.
+    /// The evaluation as a task keeps it once it ended: its buffers and
+    /// lookups are left to the next evaluation on this thread.
     pub(crate) fn into_ended(
-        mut self,
+        mut self: Box<Self>,
         read_start: u32,
         read_len: u32,
         keep_log: bool,
     ) -> EndedEvaluation {
         let log_len = u32::try_from(self.log.len()).expect("fewer than 2^32 reads");
-        #[cfg(test)]
-        let whole_log = self.log.clone();
         let mut log_start = 0;
-        let (log, log_handle, recycled_log_handle) = if keep_log {
+        let (log, log_handle) = if keep_log {
             let (start, end) = self.log_handle.window_bounds(self.log.len());
             log_start = start as u32;
-            (self.log[start..end].to_vec(), Some(self.log_handle), None)
+            let handle = std::sync::Arc::clone(&self.log_handle);
+            (self.log[start..end].to_vec(), Some(handle))
         } else {
-            let mut handle = self.log_handle;
-            let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
-            (Vec::new(), None, recycled)
+            (Vec::new(), None)
         };
-        let outputs = self.outputs.split_off(0);
         let has_rare = !self.reads.is_empty()
             || !self.viewed.is_empty()
             || !self.moved.is_empty()
@@ -2192,35 +2187,23 @@ impl Evaluation {
                 staged: std::mem::take(&mut self.staged),
             })
         });
-        let id = self.id;
-        #[cfg(test)]
-        let stamp = self.stamp;
-        Spare::park_parts(
-            self.checks,
-            self.log,
-            self.read,
-            self.reads,
-            self.viewed,
-            self.outputs,
-            self.moved,
-            self.staged,
-            recycled_log_handle,
-        );
-        EndedEvaluation {
-            id,
+        let ended = EndedEvaluation {
+            id: self.id,
             log,
             log_start,
             log_len,
             #[cfg(test)]
-            whole_log,
+            whole_log: self.log.clone(),
             read_start,
             read_len,
             log_handle,
             #[cfg(test)]
-            stamp,
-            outputs,
+            stamp: self.stamp,
+            outputs: self.outputs.split_off(0),
             rare,
-        }
+        };
+        self.park();
+        ended
     }
 
     /// The keys the evaluation wrote, once per write.
@@ -2342,7 +2325,7 @@ impl Evaluation {
         let id = self.id;
         let reads = self.reads.drain().collect();
         let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
+        Box::new(self).park();
         (id, slots, reads, outputs)
     }
 
@@ -2386,7 +2369,7 @@ impl Evaluation {
         slots.sort_unstable_by_key(|(slot, _)| *slot);
         let seen = slots.iter().map(|(_, seen)| *seen).collect();
         let slots = slots.iter().map(|(slot, _)| *slot).collect();
-        Spare::park(&mut self);
+        Box::new(self).park();
         ViewedReads {
             slots,
             seen,
@@ -2421,7 +2404,7 @@ impl Evaluation {
             }
         }
         let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
+        Box::new(self).park();
         (id, reads, outputs)
     }
 
@@ -2445,7 +2428,7 @@ impl Evaluation {
                 reads.push(key);
             }
         }
-        Spare::park(&mut self);
+        Box::new(self).park();
         reads
     }
 }
@@ -2541,9 +2524,9 @@ fn contains_fact(sorted: &[HashedKey], key: &FactKey, hash: u64) -> bool {
 
 thread_local! {
     static KEYS: RefCell<Option<KeyTable>> = const { RefCell::new(None) };
-    static CURRENT: RefCell<Option<Evaluation>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Box<Evaluation>>> = const { RefCell::new(None) };
     /// Evaluations suspended on this thread by one begun inside them.
-    static SUSPENDED: RefCell<Vec<Evaluation>> = const { RefCell::new(Vec::new()) };
+    static SUSPENDED: RefCell<Vec<Box<Evaluation>>> = const { RefCell::new(Vec::new()) };
     static UNTRACKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static REHOMING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static WRITE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2554,8 +2537,8 @@ thread_local! {
     static NOTED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The reader graph evaluations on this thread read without a lent table.
     static VIEW: RefCell<Option<std::sync::Arc<ReaderGraph>>> = const { RefCell::new(None) };
-    /// The lookups of evaluations that ended, for the next ones to begin with.
-    static SPARE: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
+    /// An evaluation that ended, emptied, for the next one to record in.
+    static SPARE: RefCell<Option<Box<Evaluation>>> = const { RefCell::new(None) };
     /// The evaluations to run again; see [`rerun_current`].
     static RERUNS: RefCell<Vec<DerivationId>> = const { RefCell::new(Vec::new()) };
     /// Whether the right-hand side being evaluated read a local fallback.
@@ -2748,12 +2731,12 @@ impl Drop for Recording {
             return;
         }
         let started = |evaluation: &Evaluation| evaluation.stamp == self.stamp;
-        let live = CURRENT.with(|current| current.borrow().as_ref().is_some_and(started))
+        let live = CURRENT.with(|current| current.borrow().as_deref().is_some_and(started))
             || SUSPENDED.with(|suspended| {
                 suspended
                     .borrow()
                     .get(self.suspended..)
-                    .is_some_and(|above| above.iter().any(started))
+                    .is_some_and(|above| above.iter().any(|evaluation| started(evaluation)))
             });
         if !live {
             return;
@@ -2767,125 +2750,82 @@ impl Drop for Recording {
 
 /// Starts recording the evaluation of `id` on this thread.
 pub fn begin(id: DerivationId) -> Recording {
-    let stamp = next_stamp();
-    let spare = SPARE
-        .with(|spare| spare.borrow_mut().pop())
+    let mut evaluation = SPARE
+        .with(|spare| spare.borrow_mut().take())
         .unwrap_or_default();
-    start(Evaluation {
-        id,
-        log: spare.log,
-        read: spare.read,
-        frames: spare.frames,
-        unkeyed: spare.unkeyed,
-        checks: spare.checks,
-        log_handle: spare
-            .log_handle
-            .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
-        stamp,
-        reads: spare.reads,
-        viewed: spare.viewed,
-        read_identities: spare.read_identities,
-        named_reads: spare.named_reads,
-        seen_slots: spare.seen_slots,
-        outputs: spare.outputs,
-        moved: spare.moved,
-        staged: spare.staged,
-        shared: None,
-    })
-}
-
-/// The lookups an evaluation needs only while it records, and the buffers it
-/// collects its results in, kept emptied for the next evaluation on the
-/// thread to begin with.
-#[derive(Default)]
-struct Spare {
-    read_identities: rustc_hash::FxHashMap<(u8, u128), KeyIdx>,
-    named_reads: hashbrown::HashTable<NamedRead>,
-    seen_slots: hashbrown::HashTable<(u64, KeyIdx)>,
-    frames: Vec<frames::Frame>,
-    unkeyed: Vec<u64>,
-    checks: FxHashSet<u64>,
-    log: Vec<KeyIdx>,
-    read: Vec<KeyIdx>,
-    reads: FxHashSet<HashedKey>,
-    viewed: FxHashSet<KeyIdx>,
-    outputs: Vec<HashedKey>,
-    moved: FxHashSet<HashedKey>,
-    staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
-    log_handle: Option<std::sync::Arc<frames::LogHandle>>,
+    evaluation.id = id;
+    evaluation.stamp = next_stamp();
+    start(evaluation)
 }
 
 /// The most entries a kept buffer may have room for: emptying one costs its
 /// room, which a rare large evaluation must not make every later one pay.
 const SPARE_ROOM: usize = 1 << 12;
 
-impl Spare {
-    /// Takes the lookups `evaluation` needed only while it recorded.
-    fn take(evaluation: &mut Evaluation) -> Self {
-        let mut spare = Self {
-            read_identities: std::mem::take(&mut evaluation.read_identities),
-            named_reads: std::mem::take(&mut evaluation.named_reads),
-            seen_slots: std::mem::take(&mut evaluation.seen_slots),
-            frames: std::mem::take(&mut evaluation.frames),
-            unkeyed: std::mem::take(&mut evaluation.unkeyed),
-            ..Self::default()
-        };
-        spare.settle();
-        spare
+impl Default for Evaluation {
+    /// An evaluation to [`begin`].
+    fn default() -> Self {
+        Self {
+            id: DerivationId::workspace(DerivationKind::Source),
+            log: Vec::new(),
+            read: Vec::new(),
+            frames: Vec::new(),
+            unkeyed: Vec::new(),
+            checks: FxHashSet::default(),
+            log_handle: std::sync::Arc::default(),
+            stamp: 0,
+            reads: FxHashSet::default(),
+            viewed: FxHashSet::default(),
+            named_reads: hashbrown::HashTable::new(),
+            read_identities: rustc_hash::FxHashMap::default(),
+            seen_slots: hashbrown::HashTable::new(),
+            outputs: Vec::new(),
+            moved: FxHashSet::default(),
+            staged: rustc_hash::FxHashMap::default(),
+            shared: None,
+        }
+    }
+}
+
+impl Evaluation {
+    /// Takes what the evaluation recorded, leaving the lookups it needed only
+    /// while it did.
+    fn take_recorded(&mut self) -> Self {
+        Self {
+            id: self.id,
+            log: std::mem::take(&mut self.log),
+            read: std::mem::take(&mut self.read),
+            frames: Vec::new(),
+            unkeyed: Vec::new(),
+            checks: std::mem::take(&mut self.checks),
+            log_handle: std::mem::take(&mut self.log_handle),
+            stamp: self.stamp,
+            reads: std::mem::take(&mut self.reads),
+            viewed: std::mem::take(&mut self.viewed),
+            named_reads: hashbrown::HashTable::new(),
+            read_identities: rustc_hash::FxHashMap::default(),
+            seen_slots: hashbrown::HashTable::new(),
+            outputs: std::mem::take(&mut self.outputs),
+            moved: std::mem::take(&mut self.moved),
+            staged: std::mem::take(&mut self.staged),
+            shared: self.shared.take(),
+        }
     }
 
-    /// Takes `evaluation`'s spent result buffers and keeps them like its
-    /// lookups.
-    fn park(evaluation: &mut Evaluation) {
-        Self::park_parts(
-            std::mem::take(&mut evaluation.checks),
-            std::mem::take(&mut evaluation.log),
-            std::mem::take(&mut evaluation.read),
-            std::mem::take(&mut evaluation.reads),
-            std::mem::take(&mut evaluation.viewed),
-            std::mem::take(&mut evaluation.outputs),
-            std::mem::take(&mut evaluation.moved),
-            std::mem::take(&mut evaluation.staged),
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn park_parts(
-        checks: FxHashSet<u64>,
-        log: Vec<KeyIdx>,
-        read: Vec<KeyIdx>,
-        reads: FxHashSet<HashedKey>,
-        viewed: FxHashSet<KeyIdx>,
-        outputs: Vec<HashedKey>,
-        moved: FxHashSet<HashedKey>,
-        staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
-        log_handle: Option<std::sync::Arc<frames::LogHandle>>,
-    ) {
-        let mut spare = Self {
-            checks,
-            log,
-            read,
-            reads,
-            viewed,
-            outputs,
-            moved,
-            staged,
-            log_handle,
-            ..Self::default()
-        };
-        spare.settle();
+    /// Keeps the evaluation, emptied, for the next one on this thread to
+    /// record in; beside one kept already, only the roomier of each buffer.
+    fn park(mut self: Box<Self>) {
+        self.settle();
         SPARE.with(|kept| {
             let mut kept = kept.borrow_mut();
-            match kept.last_mut() {
-                Some(last) => last.absorb(spare),
-                None => kept.push(spare),
+            match kept.as_mut() {
+                Some(kept) => kept.absorb(&mut self),
+                None => *kept = Some(self),
             }
         });
     }
 
-    /// Empties every kept buffer, dropping the ones that outgrew
-    /// [`SPARE_ROOM`].
+    /// Empties every buffer, dropping the ones that outgrew [`SPARE_ROOM`].
     fn settle(&mut self) {
         macro_rules! settle {
             ($($field:ident),*) => {$(
@@ -2910,14 +2850,18 @@ impl Spare {
             moved,
             staged
         );
+        if !frames::LogHandle::try_reset(&mut self.log_handle) {
+            self.log_handle = Default::default();
+        }
+        self.shared = None;
     }
 
-    /// Keeps the roomier of each buffer.
-    fn absorb(&mut self, other: Self) {
+    /// Takes each buffer of `other` that is the roomier.
+    fn absorb(&mut self, other: &mut Self) {
         macro_rules! absorb {
             ($($field:ident),*) => {$(
                 if other.$field.capacity() > self.$field.capacity() {
-                    self.$field = other.$field;
+                    std::mem::swap(&mut self.$field, &mut other.$field);
                 }
             )*};
         }
@@ -2936,16 +2880,13 @@ impl Spare {
             moved,
             staged
         );
-        if self.log_handle.is_none() {
-            self.log_handle = other.log_handle;
-        }
     }
 }
 
 /// Makes `evaluation` the one recording on this thread. One already recording
 /// is suspended until `evaluation` ends: a thread waiting in the pool runs
 /// other work, which may record its own evaluation.
-fn start(mut evaluation: Evaluation) -> Recording {
+fn start(mut evaluation: Box<Evaluation>) -> Recording {
     let stamp = evaluation.stamp;
     let suspended = SUSPENDED.with(|suspended| suspended.borrow().len());
     let previous = CURRENT.with(|current| current.borrow_mut().take());
@@ -2994,11 +2935,17 @@ pub fn resume(mut evaluation: Evaluation) -> Recording {
     evaluation.read_identities.clear();
     evaluation.named_reads.clear();
     evaluation.seen_slots.clear();
-    start(evaluation)
+    start(Box::new(evaluation))
 }
 
 /// Stops recording and hands back what the evaluation read and wrote.
 pub fn suspend() -> Evaluation {
+    *take_current()
+}
+
+/// Takes the evaluation recording on this thread off it, and has the one it
+/// suspended record again.
+fn take_current() -> Box<Evaluation> {
     CURRENT.with(|current| {
         let mut current = current.borrow_mut();
         let mut evaluation = current.take().expect("derivation::suspend without begin");
@@ -3017,27 +2964,19 @@ pub fn suspend() -> Evaluation {
 }
 
 pub fn end() -> Evaluation {
-    let evaluation = end_unfrozen();
+    let mut evaluation = take_current();
     if std::sync::Arc::strong_count(&evaluation.log_handle) > 1 {
         evaluation.log_handle.freeze(&evaluation.log);
     }
-    evaluation
+    let recorded = evaluation.take_recorded();
+    evaluation.park();
+    recorded
 }
 
 /// [`end`] with the log left unfrozen: a task's evaluation logs entries of
 /// its own until the barrier canonicalises them.
-pub(super) fn end_unfrozen() -> Evaluation {
-    let mut evaluation = suspend();
-    let spare = Spare::take(&mut evaluation);
-    SPARE.with(|kept| {
-        // A resumed evaluation ends without having begun on this thread.
-        let mut kept = kept.borrow_mut();
-        match kept.last_mut() {
-            Some(last) => last.absorb(spare),
-            None => kept.push(spare),
-        }
-    });
-    evaluation
+pub(super) fn end_unfrozen() -> Box<Evaluation> {
+    take_current()
 }
 
 /// Whether a key table is lent to this thread.
