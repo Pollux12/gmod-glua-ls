@@ -1321,9 +1321,10 @@ fn resolve_dynamic_field_member_mode(
     );
     let provenance = cache.close_frame(frame);
     // An answer the frame does not vouch for may have been cut short by the
-    // evaluation around this read, so it stays with the read.
+    // evaluation around this read, so it stays with the read. That no writer
+    // is visible is read off the index alone.
     if let Some([states, function]) = shared_sites
-        && provenance.is_some()
+        && (provenance.is_some() || resolved.is_none())
     {
         match access.need.get() {
             AccessNeed::States => cache_key.2 = states,
