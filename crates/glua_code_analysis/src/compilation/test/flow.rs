@@ -10911,4 +10911,24 @@ _2 = a[1]
         expect_that!(at_label, not(eq("unknown")));
         expect_that!(at_label, eq(&local_in_function(while_loop, "seen")));
     }
+
+    #[gtest]
+    fn a_field_written_before_a_branch_testing_its_root_sees_the_table_it_assigns() {
+        let before = r#"
+            local root = {}
+            root.data = { x = 1 }
+            root.data.x = 2"#;
+        let read = "local seen = root.data.x";
+        let unbranched = local_in_function(&format!("{before}\n{read}"), "seen");
+        let branched = local_in_function(
+            &format!("{before}\nif root then root.data = {{ x = \"text\" }} end\n{read}"),
+            "seen",
+        );
+        expect_that!(unbranched, not(contains_substring("text")));
+        expect_that!(unbranched, not(contains_substring("string")));
+        expect_that!(
+            branched,
+            any!(contains_substring("text"), contains_substring("string"))
+        );
+    }
 }

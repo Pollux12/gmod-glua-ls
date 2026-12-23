@@ -127,10 +127,7 @@ impl<'a> FlowSkip<'a> {
                 .is_some_and(|info| assignment_cannot_match(info, self.var_ref_id)),
             _ if hint == AssignVarHint::IndexOnly => true,
             _ => {
-                let decl_id = match self.var_ref_id {
-                    VarRefId::VarRef(decl_id) => Some(*decl_id),
-                    _ => None,
-                };
+                let decl_id = self.var_ref_id.get_decl_id_ref();
                 self.tree
                     .assignment_flow_info_near(flow_id, &self.assignment_cursor)
                     .is_some_and(|info| {

@@ -168,6 +168,14 @@ impl FileNarrowingCapability {
         self.has_opaque_index_target || self.referenced_index_paths.contains(path)
     }
 
+    /// Whether an access path that `path` goes through is referenced.
+    pub fn references_prefix_of(&self, path: &str) -> bool {
+        self.referenced_index_paths.iter().any(|prefix| {
+            path.strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
     /// Whether a call statement passes the bare name `name`, so a callee that
     /// asserts it could narrow it.
     pub fn name_is_passed_to_call(&self, name: &str) -> bool {

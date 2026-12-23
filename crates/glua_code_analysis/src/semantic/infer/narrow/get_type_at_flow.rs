@@ -2225,8 +2225,11 @@ fn branch_can_narrow_var_ref(
             .as_decl_id()
             .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
             .is_some_and(|decl| {
+                let name = decl.get_name();
                 info.narrowing_capability.has_opaque_name_target
-                    || info.field_root_names.contains_str(decl.get_name())
+                    || info.field_root_names.contains_str(name)
+                    || (info.narrowing_capability.name_str_can_be_narrowed(name)
+                        && info.written_capability.references_prefix_of(path))
             });
     }
     branch_capability_reaches_var_ref(db, info, &info.narrowing_capability, var_ref_id)
