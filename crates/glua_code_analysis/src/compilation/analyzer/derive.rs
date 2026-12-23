@@ -680,11 +680,6 @@ impl super::engine::Recipe for Recipes {
             DerivationKind::CallSiteParams => Box::new(
                 call_site_params::collect_callback_contributions(db, id.file_id),
             ),
-            DerivationKind::LocalFallbacks => Box::new(if guesses_locals(db) {
-                local_inference::scan_file(db, id.file_id)
-            } else {
-                local_inference::FileScan::skipped()
-            }),
             DerivationKind::GmodLoadCallSites => Box::new(gmod::compute_annotated_call_sites(
                 db, id.file_id, true, false,
             )),
@@ -724,21 +719,6 @@ impl super::engine::Recipe for Recipes {
                     .expect("call-site contributions");
                 db.get_call_site_param_index_mut()
                     .set_callback_contributions(id.file_id, contributions);
-            }
-            DerivationKind::LocalFallbacks => {
-                let scan = *computed
-                    .downcast::<local_inference::FileScan>()
-                    .expect("local fallback scan");
-                if scan.is_idle() || !guesses_locals(db) {
-                    return;
-                }
-                let scan = scan.into_evidence();
-                self.with_file_context(db, id.file_id, |db, context| {
-                    if let Some(scan) = scan {
-                        local_inference::publish_unguarded_children(db, context, scan);
-                    }
-                    local_inference::stabilize_unknown_locals(db, context);
-                });
             }
             DerivationKind::GmodLoadCallSites | DerivationKind::GmodClassCallSites => {
                 let sites = *computed
@@ -959,8 +939,25 @@ impl super::engine::Recipe for Recipes {
                 let db: &DbIndex = db;
                 db.queries().recompute(db, id);
             }
-            DerivationKind::LocalFallbacks
-            | DerivationKind::GmodHelperScan
+            DerivationKind::LocalFallbacks => {
+                if !guesses_locals(db) {
+                    return;
+                }
+                let (mut cache, from_task) = self.take_active_cache(id.file_id);
+                let scan = local_inference::scan_file(db, &mut cache, id.file_id);
+                self.return_active_cache(id.file_id, cache, from_task);
+                if scan.is_idle() {
+                    return;
+                }
+                let evidence = scan.into_evidence();
+                self.with_file_context(db, id.file_id, |db, context| {
+                    if let Some(evidence) = evidence {
+                        local_inference::publish_unguarded_children(db, context, evidence);
+                    }
+                    local_inference::stabilize_unknown_locals(db, context);
+                });
+            }
+            DerivationKind::GmodHelperScan
             | DerivationKind::ValidGuardScan
             | DerivationKind::GmodPre => {
                 let computed = super::engine::Recipe::compute(self, db, id);

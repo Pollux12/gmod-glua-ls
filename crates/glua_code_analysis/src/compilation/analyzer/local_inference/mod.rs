@@ -831,14 +831,6 @@ pub(crate) struct FileScan {
 }
 
 impl FileScan {
-    /// A scan of a run that does not guess locals yet.
-    pub(crate) fn skipped() -> Self {
-        Self {
-            evidence: None,
-            idle: false,
-        }
-    }
-
     /// Whether the file has no evidence to publish and no local to guess, so
     /// settling it writes nothing.
     pub(crate) fn is_idle(&self) -> bool {
@@ -851,39 +843,25 @@ impl FileScan {
 }
 
 /// Scans one file, noting whether settling it would write nothing.
-pub(crate) fn scan_file(db: &crate::DbIndex, file_id: crate::FileId) -> FileScan {
-    let evidence = scan_unguarded_children(db, file_id);
+pub(crate) fn scan_file(
+    db: &crate::DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: crate::FileId,
+) -> FileScan {
+    let evidence = db.get_emmyrc().gmod.enabled.then(|| {
+        collect_unguarded_child_file(
+            db,
+            file_id,
+            cache,
+            db.get_module_index().get_workspace_id(file_id),
+            crate::profile::phase_enabled(),
+        )
+    });
     let idle = evidence
         .as_ref()
         .is_some_and(UnguardedChildFileResult::is_empty)
         && guessed_decls(db, file_id).next().is_none();
     FileScan { evidence, idle }
-}
-
-/// One file's unguarded-child evidence, read off the index under the view a
-/// file derivation infers with; [`publish_unguarded_children`] settles it.
-fn scan_unguarded_children(
-    db: &crate::DbIndex,
-    file_id: crate::FileId,
-) -> Option<UnguardedChildFileResult> {
-    if !db.get_emmyrc().gmod.enabled {
-        return None;
-    }
-    let infer_cache = crate::LuaInferCache::new(
-        file_id,
-        crate::CacheOptions {
-            analysis_phase: crate::LuaAnalysisPhase::Force,
-            dynamic_fields_visible: true,
-            call_site_params_visible: true,
-        },
-    );
-    Some(collect_unguarded_child_file(
-        db,
-        file_id,
-        infer_cache,
-        db.get_module_index().get_workspace_id(file_id),
-        crate::profile::phase_enabled(),
-    ))
 }
 
 impl UnguardedChildFileResult {
@@ -1111,10 +1089,12 @@ pub(crate) fn publish_unguarded_children(
     }
 }
 
+/// One file's unguarded-child evidence, which [`publish_unguarded_children`]
+/// settles.
 fn collect_unguarded_child_file(
     db: &crate::DbIndex,
     file_id: crate::FileId,
-    mut infer_cache: crate::LuaInferCache,
+    infer_cache: &mut LuaInferCache,
     workspace_id: Option<crate::WorkspaceId>,
     collect_profile: bool,
 ) -> UnguardedChildFileResult {
@@ -1176,7 +1156,7 @@ fn collect_unguarded_child_file(
             continue;
         }
 
-        let base_type = declaration_base_type(db, &mut infer_cache, decl_id);
+        let base_type = declaration_base_type(db, infer_cache, decl_id);
 
         // A member path reached from this declaration, e.g. `self.Owner` in
         // `self.Owner:ConCommand()`. Climbed from the sites already scanned
@@ -1195,7 +1175,7 @@ fn collect_unguarded_child_file(
             while let Some(index_expr) = member_path_parent(&receiver) {
                 collect_member_path_unguarded_child_evidence(
                     db,
-                    &mut infer_cache,
+                    infer_cache,
                     workspace_id,
                     &mut evidence,
                     &receiver,
@@ -1227,7 +1207,7 @@ fn collect_unguarded_child_file(
                     found_types: &mut found_types,
                 };
                 for (name_expr, index_expr) in &all_sites {
-                    union_evidence.collect(db, &mut infer_cache, name_expr, index_expr);
+                    union_evidence.collect(db, infer_cache, name_expr, index_expr);
                 }
             }
             continue;
@@ -1254,17 +1234,16 @@ fn collect_unguarded_child_file(
                 }
                 continue;
             }
-            if is_matching_short_circuit_guard(db, &mut infer_cache, index_expr) {
+            if is_matching_short_circuit_guard(db, infer_cache, index_expr) {
                 if let Some(profile) = &mut profile {
                     profile.short_circuit_guards_skipped += 1;
                 }
                 continue;
             }
-            if LuaMemberKey::index_key_is_dynamic(db, &mut infer_cache, &index_key) {
+            if LuaMemberKey::index_key_is_dynamic(db, infer_cache, &index_key) {
                 continue;
             }
-            let Ok(member_key) = LuaMemberKey::from_index_key(db, &mut infer_cache, &index_key)
-            else {
+            let Ok(member_key) = LuaMemberKey::from_index_key(db, infer_cache, &index_key) else {
                 continue;
             };
             if type_has_visible_member_at_use(
@@ -1277,14 +1256,14 @@ fn collect_unguarded_child_file(
             ) {
                 continue;
             }
-            if member_path_assigned_before(db, &mut infer_cache, flow_tree, index_expr) {
+            if member_path_assigned_before(db, infer_cache, flow_tree, index_expr) {
                 continue;
             }
             let receiver =
-                get_var_expr_var_ref_id(db, &mut infer_cache, LuaExpr::NameExpr(name_expr.clone()));
+                get_var_expr_var_ref_id(db, infer_cache, LuaExpr::NameExpr(name_expr.clone()));
             let Some(children) = nearest_subtypes_with_member(
                 db,
-                &mut infer_cache,
+                infer_cache,
                 &mut subtypes_with_member,
                 &base_id,
                 &member_key,
@@ -1296,7 +1275,7 @@ fn collect_unguarded_child_file(
 
             // A real flow guard wins. Its narrowed use is neither heuristic
             // evidence nor an unguarded-child diagnostic site.
-            let current = infer_expr(db, &mut infer_cache, LuaExpr::NameExpr(name_expr.clone()))
+            let current = infer_expr(db, infer_cache, LuaExpr::NameExpr(name_expr.clone()))
                 .unwrap_or(LuaType::Unknown);
             if !unguarded_child_current_matches_base(&current, &base_type, &base_id) {
                 continue;
@@ -1306,7 +1285,7 @@ fn collect_unguarded_child_file(
             // that initializer already owns the used member.
             if !references[&decl_id].mutable
                 && let Some(initializer_type) =
-                    refined_initializer_type_for_decl(db, &mut infer_cache, decl_id, file_id)
+                    refined_initializer_type_for_decl(db, infer_cache, decl_id, file_id)
             {
                 if type_has_visible_static_member_at_use(
                     db,
@@ -1334,13 +1313,13 @@ fn collect_unguarded_child_file(
             found_types.insert(source.clone(), current.clone());
             let source = ChildSource {
                 site: source,
-                guarded: is_presence_covered(db, &mut infer_cache, index_expr),
+                guarded: is_presence_covered(db, infer_cache, index_expr),
             };
             let mut evidence_recorded = false;
             for child_id in children.iter() {
                 let visible = match child_member_visible_at(
                     db,
-                    &mut infer_cache,
+                    infer_cache,
                     child_id,
                     &member_key,
                     file_id,
