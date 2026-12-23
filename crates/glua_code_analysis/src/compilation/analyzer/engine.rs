@@ -708,7 +708,7 @@ pub(crate) struct Engine {
     /// read one holds again once the loops settle if it settles back to it.
     loop_before: FxHashMap<HashedKey, derivation::Fingerprint>,
     /// How often each derivation ran since the run entered its stage.
-    stage_runs: FxHashMap<DerivationId, StageRuns>,
+    stage_runs: StageRunCounts,
     /// Whether a derivation that runs more often within a stage than settling
     /// can need panics rather than being left as its last run left it.
     unsettled_panics: bool,
@@ -2416,21 +2416,23 @@ impl Engine {
         if cross_file {
             self.stats.cross_file_groups += 1;
         }
-        for member in group {
-            let runs = &mut self.stage_runs.entry(*member).or_default().in_tasks;
-            *runs = runs.saturating_add(1);
-            self.stats.note_runs(*member, *runs);
-            // A loop that keeps moving under supersteps, where a task runs
-            // only what was queued before it began, settles as the serial
-            // loop settles it: its file's work runs to quiescence on the
-            // index, and if that does not settle it, the stage's work does.
-            if *runs > SUPERSTEP_RUN_LIMIT && self.serial_files.insert(member.file_id) {
-                self.stats.serial_files += 1;
-            }
-            if *runs > 4 * SUPERSTEP_RUN_LIMIT && !self.serial_stage {
-                self.serial_stage = true;
-                self.stats.serial_stages += 1;
-            }
+    }
+
+    /// Counts a run in a superstep task of `member`, filed in `slot`.
+    fn count_task_run(&mut self, member: DerivationId, slot: Option<u32>) {
+        let runs = &mut self.stage_runs.of(member, slot).in_tasks;
+        *runs = runs.saturating_add(1);
+        self.stats.note_runs(member, *runs);
+        // A loop that keeps moving under supersteps, where a task runs
+        // only what was queued before it began, settles as the serial
+        // loop settles it: its file's work runs to quiescence on the
+        // index, and if that does not settle it, the stage's work does.
+        if *runs > SUPERSTEP_RUN_LIMIT && self.serial_files.insert(member.file_id) {
+            self.stats.serial_files += 1;
+        }
+        if *runs > 4 * SUPERSTEP_RUN_LIMIT && !self.serial_stage {
+            self.serial_stage = true;
+            self.stats.serial_stages += 1;
         }
     }
 
@@ -2652,6 +2654,20 @@ impl Engine {
                 (file_id, groups, touched, reruns, !conflicts.is_empty())
             })
             .collect::<Vec<_>>();
+        let graph = db.reader_graph();
+        let members = tasks
+            .par_iter()
+            .map(|(_, groups, ..)| {
+                groups
+                    .iter()
+                    .flat_map(|group| &group.members)
+                    .map(|member| (*member, graph.deriv_slot(member)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        for (member, slot) in members.into_iter().flatten() {
+            self.count_task_run(member, slot);
+        }
         if !self.removed_outputs.is_empty() {
             for member in tasks
                 .iter()
@@ -3013,7 +3029,7 @@ impl Engine {
         let stale = crate::profile::phase("engine: stale check", || {
             self.needs_evaluation(db, id, reason)
         });
-        if !stale || !self.admit_run(id) {
+        if !stale || !self.admit_run(db, id) {
             self.moved_from.remove(&id);
             if id.kind.is_query() {
                 db.queries().set_stale(id, false);
@@ -3726,8 +3742,9 @@ impl Engine {
     /// some rule among them does not converge: it panics under
     /// `GLUALS_CHECK_CONVERGENCE` or debug assertions, and otherwise warns
     /// once and leaves `id` as its last run left it.
-    fn admit_run(&mut self, id: DerivationId) -> bool {
-        let runs = &mut self.stage_runs.entry(id).or_default().on_index;
+    fn admit_run(&mut self, db: &DbIndex, id: DerivationId) -> bool {
+        let slot = db.reader_graph().deriv_slot(&id);
+        let runs = &mut self.stage_runs.of(id, slot).on_index;
         *runs = runs.saturating_add(1);
         self.stats.note_runs(id, *runs);
         if *runs <= MAX_INDEX_RUNS {
@@ -3746,15 +3763,15 @@ impl Engine {
     }
 
     /// Takes back a run [`Self::admit_run`] counted that did not happen.
-    fn unadmit_run(&mut self, id: DerivationId) {
-        if let Some(runs) = self.stage_runs.get_mut(&id) {
-            runs.on_index = runs.on_index.saturating_sub(1);
-        }
+    fn unadmit_run(&mut self, db: &DbIndex, id: DerivationId) {
+        let slot = db.reader_graph().deriv_slot(&id);
+        let runs = &mut self.stage_runs.of(id, slot).on_index;
+        *runs = runs.saturating_sub(1);
     }
 
     /// Moves the run to `stage`. Returns the keys of the rules that moved.
     fn enter_stage(&mut self, db: &mut DbIndex, stage: AnalysisStage) -> Vec<HashedKey> {
-        self.stage_runs.clear();
+        self.stage_runs = StageRunCounts::default();
         self.serial_files.clear();
         self.cycle_members.clear();
         self.cycle_outputs.clear();
@@ -4013,7 +4030,7 @@ impl Engine {
             }
             // A member left out is counted when it is stepped.
             let joins = co_producers(db, id).len() == 1;
-            if joins && !self.admit_run(id) {
+            if joins && !self.admit_run(db, id) {
                 continue;
             }
             self.trace_evaluation(db, id, reason);
@@ -4170,7 +4187,7 @@ impl Engine {
             let runs = self.needs_evaluation(db, id, reason);
             let batched = runs && co_producers(db, id).len() == 1;
             // A query left out of the batch is counted when it is stepped.
-            if !runs || (batched && !self.admit_run(id)) {
+            if !runs || (batched && !self.admit_run(db, id)) {
                 self.moved_from.remove(&id);
                 db.queries().set_stale(id, false);
                 continue;
@@ -4183,7 +4200,7 @@ impl Engine {
         if super::parallel::runs_inline(batch.len()) {
             // Stepped one by one, each is counted there.
             for id in &batch {
-                self.unadmit_run(*id);
+                self.unadmit_run(db, *id);
             }
             return popped
                 .into_iter()
@@ -6634,6 +6651,41 @@ const QUERY_DEFERRALS: u8 = 2;
 struct StageRuns {
     in_tasks: u16,
     on_index: u16,
+}
+
+/// The runs of each derivation since the run entered its stage, by its slot in
+/// the reader graph: a slot changes hands only when its file is replaced, which
+/// starts the stages over.
+#[derive(Default)]
+struct StageRunCounts {
+    /// In pages, each empty until a run in it is counted.
+    by_slot: Vec<Box<[StageRuns]>>,
+    /// The derivations counted while they had no slot.
+    unfiled: FxHashMap<DerivationId, StageRuns>,
+}
+
+impl StageRunCounts {
+    const PAGE: usize = 1 << 10;
+
+    /// The runs of `id`, whose slot is `slot`.
+    fn of(&mut self, id: DerivationId, slot: Option<u32>) -> &mut StageRuns {
+        let Some(slot) = slot else {
+            return self.unfiled.entry(id).or_default();
+        };
+        let (page, at) = (slot as usize / Self::PAGE, slot as usize % Self::PAGE);
+        if page >= self.by_slot.len() {
+            self.by_slot.resize_with(page + 1, Box::default);
+        }
+        let runs = &mut self.by_slot[page];
+        if runs.is_empty() {
+            *runs = vec![StageRuns::default(); Self::PAGE].into();
+        }
+        let runs = &mut runs[at];
+        if let Some(unfiled) = self.unfiled.remove(&id) {
+            *runs = unfiled;
+        }
+        runs
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

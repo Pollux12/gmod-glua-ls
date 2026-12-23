@@ -5512,8 +5512,8 @@ impl ReaderGraph {
         }
     }
 
-    /// The slot `id` is interned to.
-    fn deriv_slot(&self, id: &DerivationId) -> Option<DerivIdx> {
+    /// The slot `id` is interned to, until its file's derivations are removed.
+    pub(crate) fn deriv_slot(&self, id: &DerivationId) -> Option<DerivIdx> {
         self.deriv_slots
             .find(deriv_hash(id), |deriv| {
                 self.derivations[*deriv as usize].id == *id
