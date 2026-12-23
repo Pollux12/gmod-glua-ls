@@ -194,6 +194,20 @@ pub(crate) fn barrier_scope<'scope, T>(f: impl FnOnce(&rayon::Scope<'scope>) -> 
     }
 }
 
+/// Runs `f` on the caller's thread, with `other` on a pool worker meanwhile if
+/// `worth` it, else before it. Returns once both are done.
+pub(crate) fn beside(worth: bool, other: impl FnOnce() + Send, f: impl FnOnce()) {
+    if !worth {
+        other();
+        f();
+        return;
+    }
+    rayon::in_place_scope(|scope| {
+        scope.spawn(|_| other());
+        f();
+    });
+}
+
 /// Run `f` for every file id concurrently and collect the results into a `Vec`
 /// aligned with `file_ids` (same index order). `f` receives an immutable
 /// `&DbIndex` and the file id, and must be self-contained (read-only db access).

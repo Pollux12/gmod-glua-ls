@@ -3843,9 +3843,20 @@ fn note_read_of_file(file_id: FileId, key: impl FnOnce() -> FactKey) {
 
 /// Records that the current evaluation produced `key`.
 pub fn note_write(key: impl FnOnce() -> FactKey) {
+    note_hashed_write(|| HashedKey::new(key()));
+}
+
+/// [`note_write`] of each of `keys`.
+pub(crate) fn note_hashed_writes(keys: Vec<HashedKey>) {
+    for key in keys {
+        note_hashed_write(|| key);
+    }
+}
+
+fn note_hashed_write(key: impl FnOnce() -> HashedKey) {
     CURRENT.with(|current| {
         if let Some(evaluation) = current.borrow_mut().as_mut() {
-            let key = HashedKey::new(key());
+            let key = key();
             let rehoming = REHOMING.with(|depth| depth.get() > 0);
             let noted = !rehoming
                 && NOTED_ONCE.with(|noted| {
@@ -3892,7 +3903,7 @@ pub fn note_write(key: impl FnOnce() -> FactKey) {
         } else {
             CAPTURED.with(|captured| {
                 if let Some(captured) = captured.borrow_mut().as_mut() {
-                    captured.insert(HashedKey::new(key()));
+                    captured.insert(key());
                 }
             });
         }

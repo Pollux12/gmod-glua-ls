@@ -6,10 +6,12 @@ mod string_reference;
 
 use std::sync::Arc;
 
-use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards};
+use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards, ShardKey};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+pub(crate) use batch::FileNameReferences;
 pub use batch::FileReferenceBatch;
+use batch::FiledName;
 use callers::FileCallers;
 pub(crate) use callers::{NamedFunction, NamesReaching};
 pub use file_reference::{DeclReference, DeclReferenceCell, FileReference};
@@ -72,6 +74,87 @@ pub struct LuaReferenceIndex {
     /// The member-key references each derivation added.
     derived_index_reference_holders:
         CowShards<DerivationId, Vec<(LuaMemberKey, FileId, LuaSyntaxId)>>,
+}
+
+/// The entries of a [`LuaReferenceIndex`] the source layer files under names,
+/// taken out of it by [`LuaReferenceIndex::take_names`].
+pub(crate) struct NameReferences {
+    index_reference: CowShards<LuaMemberKey, FileSites>,
+    global_references: CowShards<InternedName, FileSites>,
+    colon_call_sites: CowShards<InternedName, FileSites>,
+    file_colon_names: CowFileMap<Box<[InternedName]>>,
+    file_index_keys: CowFileMap<Vec<LuaMemberKey>>,
+    file_global_names: CowFileMap<Vec<InternedName>>,
+    name_fingerprints: CowShards<InternedName, Fingerprint>,
+}
+
+impl NameReferences {
+    /// Files `names` for `file_id`, which has none yet. The file's source
+    /// evaluation records [`FileNameReferences::written_keys`].
+    pub(crate) fn file(&mut self, file_id: FileId, names: FileNameReferences) {
+        let fingerprints = &mut self.name_fingerprints;
+        let globals = file_names(
+            &mut self.global_references,
+            fingerprints,
+            file_id,
+            names.globals,
+            InternedName::clone,
+        );
+        if !globals.is_empty() {
+            self.file_global_names.insert(file_id, globals);
+        }
+        let indexes = file_names(
+            &mut self.index_reference,
+            fingerprints,
+            file_id,
+            names.indexes,
+            member_key_name,
+        );
+        if !indexes.is_empty() {
+            self.file_index_keys.insert(file_id, indexes);
+        }
+        let colon_calls = file_names(
+            &mut self.colon_call_sites,
+            fingerprints,
+            file_id,
+            names.colon_calls,
+            InternedName::clone,
+        );
+        if !colon_calls.is_empty() {
+            self.file_colon_names
+                .insert(file_id, colon_calls.into_boxed_slice());
+        }
+        for (string, fingerprint) in names.strings {
+            add_name_fingerprint(fingerprints, string, fingerprint);
+        }
+    }
+}
+
+/// Files `entries` for `file_id`. Returns the keys filed under, in order.
+fn file_names<K: ShardKey + Clone>(
+    references: &mut CowShards<K, FileSites>,
+    fingerprints: &mut CowShards<InternedName, Fingerprint>,
+    file_id: FileId,
+    entries: Vec<FiledName<K>>,
+    name_of: impl Fn(&K) -> InternedName,
+) -> Vec<K> {
+    let mut keys = Vec::with_capacity(entries.len());
+    for entry in entries {
+        keys.push(entry.name.clone());
+        add_name_fingerprint(fingerprints, name_of(&entry.name), entry.fingerprint);
+        let (slot, _) = references.entry(entry.name).or_default().file_mut(file_id);
+        merge_sites(slot, entry.sites);
+    }
+    keys
+}
+
+fn add_name_fingerprint(
+    fingerprints: &mut CowShards<InternedName, Fingerprint>,
+    name: InternedName,
+    fingerprint: Fingerprint,
+) {
+    let slot = fingerprints.entry(name).or_default();
+    *slot = slot.wrapping_add(fingerprint);
 }
 
 impl Default for LuaReferenceIndex {
@@ -177,8 +260,7 @@ impl LuaReferenceIndex {
     }
 
     fn add_name_fingerprint(&mut self, name: InternedName, fingerprint: Fingerprint) {
-        let slot = self.name_fingerprints.entry(name).or_default();
-        *slot = slot.wrapping_add(fingerprint);
+        add_name_fingerprint(&mut self.name_fingerprints, name, fingerprint);
     }
 
     fn sub_name_fingerprint(
@@ -571,63 +653,13 @@ impl LuaReferenceIndex {
             .fold(derivation::ABSENT, Fingerprint::wrapping_add)
     }
 
-    /// Files the references `batch` collected for a file that has none yet.
+    /// Files the file's own entries of `batch`, collected for a file that has
+    /// none yet.
     pub fn file_batch(&mut self, mut batch: FileReferenceBatch) {
         let file_id = batch.file_id();
         derivation::note_write(|| FactKey::References(file_id));
         let (file_reference, strings) = batch.take_file_reference_and_strings();
         self.file_references.insert(file_id, file_reference);
-        if !batch.globals.entries.is_empty() {
-            let mut global_names = Vec::with_capacity(batch.globals.entries.len());
-            for entry in batch.globals.entries {
-                derivation::note_write(|| FactKey::ReferencesByName(entry.name.as_str().into()));
-                global_names.push(entry.name.clone());
-                let (slot, _) = self
-                    .global_references
-                    .entry(entry.name.clone())
-                    .or_default()
-                    .file_mut(file_id);
-                merge_sites(slot, entry.sites);
-                self.add_name_fingerprint(entry.name, entry.fingerprint);
-            }
-            self.file_global_names.insert(file_id, global_names);
-        }
-        if !batch.indexes.entries.is_empty() {
-            let mut index_keys = Vec::with_capacity(batch.indexes.entries.len());
-            for entry in batch.indexes.entries {
-                let name = member_key_name(&entry.name);
-                derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
-                index_keys.push(entry.name.clone());
-                let (slot, _) = self
-                    .index_reference
-                    .entry(entry.name)
-                    .or_default()
-                    .file_mut(file_id);
-                merge_sites(slot, entry.sites);
-                self.add_name_fingerprint(name, entry.fingerprint);
-            }
-            self.file_index_keys.insert(file_id, index_keys);
-        }
-        if !batch.colon_calls.entries.is_empty() {
-            let mut names = Vec::with_capacity(batch.colon_calls.entries.len());
-            for entry in batch.colon_calls.entries {
-                derivation::note_write(|| FactKey::ReferencesByName(entry.name.as_str().into()));
-                names.push(entry.name.clone());
-                let (slot, _) = self
-                    .colon_call_sites
-                    .entry(entry.name.clone())
-                    .or_default()
-                    .file_mut(file_id);
-                merge_sites(slot, entry.sites);
-                self.add_name_fingerprint(entry.name, entry.fingerprint);
-            }
-            self.file_colon_names
-                .insert(file_id, names.into_boxed_slice());
-        }
-        for (string, fingerprint) in batch.string_fingerprints {
-            derivation::note_write(|| FactKey::ReferencesByName(string.as_str().into()));
-            self.add_name_fingerprint(string, fingerprint);
-        }
         self.set_file_callers(file_id, batch.callers);
         self.string_references.insert(file_id, strings);
         if batch.fingerprinted {
@@ -637,6 +669,31 @@ impl LuaReferenceIndex {
             self.next_revision += batch.revisions - 1;
             self.bump_file_revision(file_id);
         }
+    }
+
+    /// Takes the entries keyed by name out of the index, to be written while
+    /// the rest of it is. Until [`Self::restore_names`] the index answers as
+    /// if no file referenced any name.
+    pub(crate) fn take_names(&mut self) -> NameReferences {
+        NameReferences {
+            index_reference: std::mem::take(&mut self.index_reference),
+            global_references: std::mem::take(&mut self.global_references),
+            colon_call_sites: std::mem::take(&mut self.colon_call_sites),
+            file_colon_names: std::mem::take(&mut self.file_colon_names),
+            file_index_keys: std::mem::take(&mut self.file_index_keys),
+            file_global_names: std::mem::take(&mut self.file_global_names),
+            name_fingerprints: std::mem::take(&mut self.name_fingerprints),
+        }
+    }
+
+    pub(crate) fn restore_names(&mut self, names: NameReferences) {
+        self.index_reference = names.index_reference;
+        self.global_references = names.global_references;
+        self.colon_call_sites = names.colon_call_sites;
+        self.file_colon_names = names.file_colon_names;
+        self.file_index_keys = names.file_index_keys;
+        self.file_global_names = names.file_global_names;
+        self.name_fingerprints = names.name_fingerprints;
     }
 
     pub fn add_decl_reference(
@@ -1011,17 +1068,16 @@ fn insert_site(sites: &mut SiteList<LuaSyntaxId>, site: LuaSyntaxId) -> bool {
     }
 }
 
-/// Files a batch's distinct sites into the source-ordered `slot`.
-fn merge_sites(slot: &mut SiteList<LuaSyntaxId>, sites: HashSet<LuaSyntaxId>) {
-    if slot.is_empty() && sites.len() == 1 {
-        if let Some(site) = sites.into_iter().next() {
-            *slot = SiteList::One(site);
-        }
+/// Files a batch's distinct, source-ordered `sites` into the source-ordered
+/// `slot`.
+fn merge_sites(slot: &mut SiteList<LuaSyntaxId>, sites: SiteList<LuaSyntaxId>) {
+    if slot.is_empty() {
+        *slot = sites;
         return;
     }
     let mut merged = Vec::with_capacity(slot.len() + sites.len());
-    merged.extend(slot.iter().copied());
-    merged.extend(sites);
+    merged.extend_from_slice(slot);
+    merged.extend_from_slice(&sites);
     merged.sort_unstable();
     merged.dedup();
     *slot = merged.into();

@@ -59,12 +59,15 @@ pub(super) fn walk_file(db: &DbIndex, file_id: FileId, scopes: &ScriptedScopes) 
     references.set_named_functions(named_functions);
     let reassignments =
         collect_local_reassignments(&references, Some(&decl), &assignment_sites, file_id);
+    let names = references.take_names();
     DeclWalk {
         file_id,
         scoped_class_info,
         chunk_range: range,
         estimate: estimate_file_index_entries(usize::from(range.len())),
         references,
+        name_keys: names.written_keys(),
+        names,
         ops,
         decl_tree: decl,
         reassignments,

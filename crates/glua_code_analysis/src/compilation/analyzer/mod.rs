@@ -1228,16 +1228,35 @@ fn replace_files(
             .map(|(file_id, _)| *file_id)
             .collect::<Vec<_>>();
         debug_assert!(!derivation::recording(), "declarations walk unrecorded");
-        let walks = crate::profile::phase("declaration walks", || {
+        let mut walks = crate::profile::phase("declaration walks", || {
             parallel::map_files_collect(db, &file_ids, |db, file_id| {
                 decl::walk_file(db, file_id, scopes)
             })
         });
-        for ((file_id, evaluation), walk) in declaring.into_iter().zip(walks) {
-            let (evaluation, context) = declare_source(db, file_id, evaluation, scopes, walk);
-            declared_outputs += evaluation.outputs().count();
-            declared.push((file_id, evaluation, context, Vec::new()));
-        }
+        let file_names = walks
+            .iter_mut()
+            .map(decl::DeclWalk::take_names)
+            .collect::<Vec<_>>();
+        let mut names = db.get_reference_index_mut().take_names();
+        parallel::beside(
+            !parallel::runs_inline(file_ids.len()),
+            || {
+                crate::profile::phase("reference name writes", || {
+                    for (file_id, file_names) in file_names {
+                        names.file(file_id, file_names);
+                    }
+                })
+            },
+            || {
+                for ((file_id, evaluation), walk) in declaring.into_iter().zip(walks) {
+                    let (evaluation, context) =
+                        declare_source(db, file_id, evaluation, scopes, walk);
+                    declared_outputs += evaluation.outputs().count();
+                    declared.push((file_id, evaluation, context, Vec::new()));
+                }
+            },
+        );
+        db.get_reference_index_mut().restore_names(names);
         if can_prune_touched && declared_outputs > MAX_TOUCHED_OUTPUTS {
             for (_, evaluation, _, own) in &mut declared[hashed..] {
                 *own = evaluation.take_own_source_outputs();
@@ -1519,7 +1538,8 @@ fn register_source(db: &mut DbIndex, file_id: FileId) -> derivation::Evaluation 
     evaluation
 }
 
-/// The second stage of a file's source layer: declarations.
+/// The second stage of a file's source layer: declarations. The names its
+/// references are filed under are its caller's to write.
 fn declare_source(
     db: &mut DbIndex,
     file_id: FileId,
