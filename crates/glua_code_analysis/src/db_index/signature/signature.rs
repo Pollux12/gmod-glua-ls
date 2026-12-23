@@ -1,13 +1,11 @@
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::hash_map;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use glua_parser::{LuaAstNode, LuaClosureExpr, LuaDocFuncType};
 use rowan::{TextRange, TextSize};
-use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
 use crate::db_index::signature::async_state::AsyncState;
@@ -79,24 +77,45 @@ impl SignatureDocExtras {
     }
 }
 
+/// The documented params in index order, shared by the clones of a signature.
 #[derive(Clone, Default, PartialEq)]
-pub struct ParamDocs(Option<Box<FxHashMap<usize, LuaDocParamInfo>>>);
+pub struct ParamDocs(Option<Arc<Vec<(usize, LuaDocParamInfo)>>>);
 
 impl ParamDocs {
+    fn as_slice(&self) -> &[(usize, LuaDocParamInfo)] {
+        self.0.as_deref().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn find(&self, index: usize) -> Result<usize, usize> {
+        self.as_slice()
+            .binary_search_by_key(&index, |(idx, _)| *idx)
+    }
+
     pub fn get(&self, index: &usize) -> Option<&LuaDocParamInfo> {
-        self.0.as_deref()?.get(index)
+        let at = self.find(*index).ok()?;
+        Some(&self.as_slice()[at].1)
     }
 
     pub fn get_mut(&mut self, index: &usize) -> Option<&mut LuaDocParamInfo> {
-        self.0.as_deref_mut()?.get_mut(index)
+        let at = self.find(*index).ok()?;
+        Some(&mut Arc::make_mut(self.0.as_mut()?)[at].1)
     }
 
     pub fn insert(&mut self, index: usize, info: LuaDocParamInfo) -> Option<LuaDocParamInfo> {
-        self.0.get_or_insert_default().insert(index, info)
+        let found = self.find(index);
+        let docs = Arc::make_mut(self.0.get_or_insert_default());
+        match found {
+            Ok(at) => Some(std::mem::replace(&mut docs[at].1, info)),
+            Err(at) => {
+                docs.reserve_exact(1);
+                docs.insert(at, (index, info));
+                None
+            }
+        }
     }
 
     pub fn contains_key(&self, index: &usize) -> bool {
-        self.get(index).is_some()
+        self.find(*index).is_ok()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,15 +123,15 @@ impl ParamDocs {
     }
 
     pub fn len(&self) -> usize {
-        self.0.as_deref().map_or(0, FxHashMap::len)
+        self.as_slice().len()
     }
 
-    pub fn iter(&self) -> hash_map::Iter<'_, usize, LuaDocParamInfo> {
-        self.0.as_deref().map(FxHashMap::iter).unwrap_or_default()
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&usize, &LuaDocParamInfo)> {
+        self.as_slice().iter().map(|(idx, info)| (idx, info))
     }
 
-    pub fn values(&self) -> hash_map::Values<'_, usize, LuaDocParamInfo> {
-        self.0.as_deref().map(FxHashMap::values).unwrap_or_default()
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &LuaDocParamInfo> {
+        self.as_slice().iter().map(|(_, info)| info)
     }
 }
 
@@ -272,12 +291,10 @@ impl LuaSignature {
     /// What a read of the signature as declared observes; see
     /// [`crate::db_index::derivation::FactKey::SignatureDecl`].
     pub(crate) fn declaration(&self) -> impl Hash + '_ {
-        let mut param_docs: Vec<_> = self.param_docs.iter().collect();
-        param_docs.sort_unstable_by_key(|(idx, _)| **idx);
         (
             self.generic_params(),
             self.overloads(),
-            param_docs,
+            self.param_docs.as_slice(),
             self.out_params(),
             &self.params,
             self.is_colon_define,
@@ -295,9 +312,7 @@ impl Hash for LuaSignature {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.generic_params().hash(state);
         self.overloads().hash(state);
-        let mut param_docs: Vec<_> = self.param_docs.iter().collect();
-        param_docs.sort_unstable_by_key(|(idx, _)| **idx);
-        param_docs.hash(state);
+        self.param_docs.as_slice().hash(state);
         self.out_params().hash(state);
         self.params.hash(state);
         self.return_docs.hash(state);
