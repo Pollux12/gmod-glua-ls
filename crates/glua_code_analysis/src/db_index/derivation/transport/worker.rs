@@ -132,8 +132,7 @@ impl WorkerContext {
     ) -> Option<TaskLogReuse> {
         let task = self.task.as_ref()?;
         let at = *task.by_log.get(&log_ptr)?;
-        let log = &task.evaluations[at].0.log;
-        let Some(reads) = log.get(range) else {
+        let Some(reads) = task.evaluations[at].0.logged(range) else {
             return Some(TaskLogReuse::Elsewhere);
         };
         if has_query && !self.local_queries_hold(reads) {

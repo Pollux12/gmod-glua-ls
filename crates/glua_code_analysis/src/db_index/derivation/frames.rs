@@ -136,25 +136,17 @@ impl LogHandle {
         let _ = self.window.set(boxed);
     }
 
-    pub(super) fn freeze_owned(&self, mut log: Vec<KeyIdx>) {
+    /// Freezes a log of `len` reads, of which `window` holds those within
+    /// [`Self::window_bounds`].
+    pub(super) fn freeze_window(&self, window: Vec<KeyIdx>, len: u32) {
         if self.window.get().is_some() {
             return;
         }
-        let start = self.start.load(Ordering::Relaxed);
-        let end = self.end.load(Ordering::Relaxed);
-        let (start, end) = if start <= end { (start, end) } else { (0, 0) };
-        let len = u32::try_from(log.len()).expect("fewer than 2^32 reads");
-        self.start.store(start, Ordering::Relaxed);
+        let (start, end) = self.window_bounds(len as usize);
+        debug_assert_eq!(window.len(), end - start);
+        self.start.store(start as u32, Ordering::Relaxed);
         self.end.store(len, Ordering::Relaxed);
-        let boxed: Box<[KeyIdx]> = if start == end {
-            Box::new([])
-        } else if start == 0 && end <= len && log.capacity() - (end as usize) <= 8 {
-            log.truncate(end as usize);
-            log.into_boxed_slice()
-        } else {
-            log[start as usize..end as usize].into()
-        };
-        let _ = self.window.set(boxed);
+        let _ = self.window.set(window.into_boxed_slice());
     }
 
     /// The reads `start..end` of the frozen log, as slicing the whole log

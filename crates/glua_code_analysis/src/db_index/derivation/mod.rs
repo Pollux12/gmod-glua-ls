@@ -2059,7 +2059,14 @@ struct SharedTable {
 /// sets a task's evaluation rarely fills boxed apart.
 pub(crate) struct EndedEvaluation {
     pub id: DerivationId,
+    /// The part of the read log its memos point into.
     log: Vec<KeyIdx>,
+    /// Where that part starts in the log.
+    log_start: u32,
+    /// The length of the whole log.
+    log_len: u32,
+    #[cfg(test)]
+    whole_log: Vec<KeyIdx>,
     read_start: u32,
     read_len: u32,
     log_handle: Option<std::sync::Arc<frames::LogHandle>>,
@@ -2092,6 +2099,16 @@ impl EndedEvaluation {
         self.rare.iter().flat_map(|rare| rare.moved.iter())
     }
 
+    /// The reads `range` of the whole log, where the kept part holds them.
+    pub(crate) fn logged(&self, range: std::ops::Range<usize>) -> Option<&[KeyIdx]> {
+        let kept_from = self.log_start as usize;
+        let (start, end) = (
+            range.start.checked_sub(kept_from)?,
+            range.end.checked_sub(kept_from)?,
+        );
+        self.log.get(start..end)
+    }
+
     pub(crate) fn read_range(&self) -> std::ops::Range<usize> {
         let start = self.read_start as usize;
         start..start + self.read_len as usize
@@ -2119,7 +2136,7 @@ impl EndedEvaluation {
         let rare = self.rare.map(|rare| *rare).unwrap_or_default();
         Evaluation {
             id: self.id,
-            log: self.log,
+            log: self.whole_log,
             read,
             frames: Vec::new(),
             unkeyed: Vec::new(),
@@ -2151,8 +2168,14 @@ impl Evaluation {
         read_len: u32,
         keep_log: bool,
     ) -> EndedEvaluation {
+        let log_len = u32::try_from(self.log.len()).expect("fewer than 2^32 reads");
+        #[cfg(test)]
+        let whole_log = self.log.clone();
+        let mut log_start = 0;
         let (log, log_handle, recycled_log_handle) = if keep_log {
-            (self.log.clone(), Some(self.log_handle), None)
+            let (start, end) = self.log_handle.window_bounds(self.log.len());
+            log_start = start as u32;
+            (self.log[start..end].to_vec(), Some(self.log_handle), None)
         } else {
             let mut handle = self.log_handle;
             let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
@@ -2195,6 +2218,10 @@ impl Evaluation {
         EndedEvaluation {
             id,
             log,
+            log_start,
+            log_len,
+            #[cfg(test)]
+            whole_log,
             read_start,
             read_len,
             log_handle,

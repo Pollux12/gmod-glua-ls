@@ -798,11 +798,10 @@ fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
     if let Some(log_handle) = &ended.log_handle
         && Arc::strong_count(log_handle) > 1
     {
-        let (start, end) = log_handle.window_bounds(ended.log.len());
-        for slot in &mut ended.log[start..end] {
+        for slot in &mut ended.log {
             *slot = slots[*slot as usize];
         }
-        log_handle.freeze_owned(std::mem::take(&mut ended.log));
+        log_handle.freeze_window(std::mem::take(&mut ended.log), ended.log_len);
     } else {
         ended.log = Vec::new();
     }
