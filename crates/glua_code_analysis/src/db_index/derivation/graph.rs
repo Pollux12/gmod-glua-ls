@@ -2207,8 +2207,8 @@ pub struct KeyTable {
     /// The keys a cleared loop took away until it settles again, each with the
     /// stamp it was written at before; see [`Self::hold_window`].
     held: FxHashMap<KeyIdx, u64>,
-    /// The live slots of the keys naming each file's positions, sorted per
-    /// file, built by the first edit that renames keys and kept from then on.
+    /// The live slots of the keys naming each file's positions, built by the
+    /// first edit that renames keys and kept from then on.
     positional: Option<FxHashMap<FileId, Vec<KeyIdx>>>,
 }
 
@@ -2430,23 +2430,6 @@ impl KeyTable {
         }
     }
 
-    /// Re-sorts and deduplicates the positional lists appended to by
-    /// [`Self::intern_defer_positional`].
-    fn flush_added_positional(&mut self, dirty: FxHashSet<FileId>) {
-        if dirty.is_empty() {
-            return;
-        }
-        let Some(positional) = &mut self.positional else {
-            return;
-        };
-        for file_id in dirty {
-            if let Some(slots) = positional.get_mut(&file_id) {
-                slots.sort_unstable();
-                slots.dedup();
-            }
-        }
-    }
-
     /// The live slots of the keys naming a position in one of `files`, in
     /// slot order.
     fn positional_slots(&mut self, files: &FxHashSet<FileId>) -> Vec<KeyIdx> {
@@ -2457,7 +2440,12 @@ impl KeyTable {
         });
         if files.len() == 1 {
             let file_id = files.iter().next().expect("single file");
-            return positional.get(file_id).cloned().unwrap_or_default();
+            let Some(slots) = positional.get_mut(file_id) else {
+                return Vec::new();
+            };
+            slots.par_sort_unstable();
+            slots.dedup();
+            return slots.clone();
         }
         let mut slots = files
             .iter()
@@ -2499,33 +2487,12 @@ impl KeyTable {
     /// Interns `key`. A new slot counts as written at stamp `now`: older
     /// memos cannot have read the key it now names.
     fn intern(&mut self, key: HashedKey, now: u64) -> KeyIdx {
-        self.intern_created_inner(key, now, None).0
-    }
-
-    /// Interns `key`, appending any positional entries unsorted and recording
-    /// their files in `dirty_positional` for [`Self::flush_added_positional`].
-    fn intern_defer_positional(
-        &mut self,
-        key: HashedKey,
-        now: u64,
-        dirty_positional: &mut FxHashSet<FileId>,
-    ) -> KeyIdx {
-        self.intern_created_inner(key, now, Some(dirty_positional))
-            .0
+        self.intern_created(key, now).0
     }
 
     /// [`Self::intern`], and for a slot it created, the slot of the key's
     /// base.
     fn intern_created(&mut self, key: HashedKey, now: u64) -> (KeyIdx, Option<Option<KeyIdx>>) {
-        self.intern_created_inner(key, now, None)
-    }
-
-    fn intern_created_inner(
-        &mut self,
-        key: HashedKey,
-        now: u64,
-        mut dirty_positional: Option<&mut FxHashSet<FileId>>,
-    ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
         let half = FiledKey::half(&key);
         let hash = FiledKey::index_hash(half);
@@ -2564,13 +2531,8 @@ impl KeyTable {
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
                 let slots = positional.entry(file_id).or_default();
-                if let Some(dirty) = dirty_positional.as_deref_mut() {
+                if slots.last() != Some(&slot) {
                     slots.push(slot);
-                    dirty.insert(file_id);
-                } else if slots.last().copied() < Some(slot) {
-                    slots.push(slot);
-                } else if let Err(at) = slots.binary_search(&slot) {
-                    slots.insert(at, slot);
                 }
             }
         }
@@ -2590,9 +2552,7 @@ impl KeyTable {
             }
         }
         let base = base.map(|base| {
-            let base = self
-                .intern_created_inner(HashedKey::new(base), now, dirty_positional)
-                .0;
+            let base = self.intern_created(HashedKey::new(base), now).0;
             self.derived.entry(base).or_default().slots.push(slot);
             base
         });
@@ -4209,16 +4169,10 @@ impl ReaderGraph {
             .collect::<Vec<_>>();
         let now = super::new_stamp();
         let targets = crate::profile::phase("rename reads: intern moved keys", || {
-            let mut dirty_positional = FxHashSet::default();
-            let targets = new_keys
+            new_keys
                 .into_iter()
-                .map(|key| {
-                    self.table
-                        .intern_defer_positional(key, now, &mut dirty_positional)
-                })
-                .collect::<Vec<_>>();
-            self.table.flush_added_positional(dirty_positional);
-            targets
+                .map(|key| self.table.intern(key, now))
+                .collect::<Vec<_>>()
         });
         let (edges, rewritten) = crate::profile::phase("rename reads: rewrite records", || {
             let mut moves = sources
