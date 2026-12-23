@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -515,19 +515,13 @@ struct QueryView {
 
 struct QueryScope(Option<QueryView>);
 
-static RECORDING_SCOPES: AtomicUsize = AtomicUsize::new(0);
-
 impl Drop for QueryScope {
     fn drop(&mut self) {
         QUERY_VIEW.with(|view| *view.borrow_mut() = self.0.take());
-        RECORDING_SCOPES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 pub(crate) fn worker_query_readiness(key: &FactKey) -> Option<Option<Fingerprint>> {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
     QUERY_VIEW.with(|view| {
         view.borrow().as_ref().map(|view| {
             if derivation::mapping_back() {
@@ -544,9 +538,6 @@ pub(crate) fn worker_query_readiness(key: &FactKey) -> Option<Option<Fingerprint
 }
 
 pub(crate) fn require_canonical_query() {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     QUERY_VIEW.with(|view| {
         if let Some(view) = view.borrow().as_ref() {
             view.requires_canonical.store(true, Ordering::Relaxed);
@@ -556,9 +547,6 @@ pub(crate) fn require_canonical_query() {
 }
 
 pub(crate) fn query_requires_canonical() -> bool {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
     QUERY_VIEW.with(|view| {
         view.borrow()
             .as_ref()
@@ -567,23 +555,14 @@ pub(crate) fn query_requires_canonical() -> bool {
 }
 
 pub(in super::super) fn with_keys<T>(f: impl FnOnce(&mut WorkerContext) -> T) -> Option<T> {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
     WORKER.with(|worker| worker.borrow_mut().as_mut().map(f))
 }
 
 pub(in super::super) fn active() -> bool {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
     WORKER.with(|worker| worker.borrow().is_some())
 }
 
 pub(crate) fn note_observed_query_read(key: FactKey, seen: Fingerprint) {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     if worker_query_readiness(&key).is_some_and(|ready| ready != Some(seen)) {
         require_canonical_query();
     }
@@ -817,7 +796,6 @@ pub(crate) fn compute_recorded<T>(
             requires_canonical: Arc::clone(&requires_canonical),
         }))
     }));
-    RECORDING_SCOPES.fetch_add(1, Ordering::Relaxed);
     WORKER.with(|worker| {
         *worker.borrow_mut() = Some(WorkerContext {
             snapshot: Arc::clone(&snapshot.0),
@@ -899,7 +877,6 @@ impl TaskRecorder {
                 requires_canonical: Arc::clone(&requires_canonical),
             }))
         }));
-        RECORDING_SCOPES.fetch_add(1, Ordering::Relaxed);
         let task = if capacity > 0 {
             TaskLogs {
                 evaluations: Vec::with_capacity(capacity),
