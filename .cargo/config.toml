@@ -1,0 +1,4 @@
+# 16 KiB allocator slices: every thread keeps a partly used page of each block
+# size, so the default 64 KiB ones hold several times the memory.
+[env]
+MIMALLOC_DEFINES = "MI_ARENA_SLICE_SHIFT=14"

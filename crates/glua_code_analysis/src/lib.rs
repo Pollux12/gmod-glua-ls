@@ -86,16 +86,17 @@ pub fn release_thread_caches() {
     db_index::clear_thread_caches();
 }
 
-/// Drops thread-local analysis caches on every worker in the global Rayon
-/// pool and on the calling thread, running `on_thread` on each thread
+/// Drops thread-local analysis caches on every worker of the analysis pools
+/// and on the calling thread, running `on_thread` on each thread
 /// afterward (e.g. an allocator collection hook).
 pub fn release_analysis_caches_with(on_thread: impl Fn() + Sync) {
-    rayon::broadcast(|_| {
+    let release = || {
         release_thread_caches();
         on_thread();
-    });
-    release_thread_caches();
-    on_thread();
+    };
+    rayon::broadcast(|_| release());
+    compilation::on_barrier_threads(release);
+    release();
 }
 
 static ANALYSIS_HEAP_COLLECTOR: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();

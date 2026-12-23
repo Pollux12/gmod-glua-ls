@@ -76,7 +76,7 @@ itertools = "0.14.0"
 clap = { version = "4.5.51", features = ["derive", "wrap_help"] }
 ansi_term = "0.12.1"
 num-traits = { version = "0.2", features = ["std"] }
-mimalloc = { version = "0.1.48", features = ["v3"] }
+mimalloc = { version = "3.7.3", features = ["no_thp"] }
 googletest = "0.14.2"
 unicode-general-category = "1.0.0"
 luars = { version = "0.11.0", features = ["serde"] }
