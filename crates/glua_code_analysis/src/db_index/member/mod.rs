@@ -9,6 +9,7 @@ mod test;
 
 use crate::db_index::cow_map::CowMap;
 use crate::db_index::cow_shards::{CowCell, CowShardSet, CowShards, ShardKey};
+use crate::db_index::site_list::SiteList;
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cmp::Ordering;
@@ -231,10 +232,12 @@ fn note_owner_history_read(owner: &LuaMemberOwner) {
 #[derive(Debug, Clone, PartialEq)]
 struct SourceMember {
     /// `None` when the source layer has no such member.
-    state: Option<SourceMemberState>,
+    state: Option<Box<SourceMemberState>>,
     /// Every owner a derivation listed the member under.
-    derived_owners: Vec<LuaMemberOwner>,
+    derived_owners: SiteList<LuaMemberOwner>,
 }
+
+const _: () = assert!(std::mem::size_of::<SourceMember>() == 32);
 
 #[derive(Debug, Clone, PartialEq)]
 struct SourceMemberState {
@@ -1135,20 +1138,22 @@ impl LuaMemberIndex {
             return;
         }
         let (owner, owner_only, provenance) = self.filed_home(id);
-        let state = self.members.get(&id).map(|member| SourceMemberState {
-            member: member.clone(),
-            owner: owner.cloned(),
-            owner_only,
-            provenance: provenance.cloned(),
-            non_overwriting: self.non_overwriting_assignment_members.contains(&id),
-            deferred_index_expr: self.deferred_index_expr_members.contains(&id),
-            function_scope: self.member_function_scope_ranges.get(&id).copied(),
+        let state = self.members.get(&id).map(|member| {
+            Box::new(SourceMemberState {
+                member: member.clone(),
+                owner: owner.cloned(),
+                owner_only,
+                provenance: provenance.cloned(),
+                non_overwriting: self.non_overwriting_assignment_members.contains(&id),
+                deferred_index_expr: self.deferred_index_expr_members.contains(&id),
+                function_scope: self.member_function_scope_ranges.get(&id).copied(),
+            })
         });
         self.source_members.insert(
             id,
             SourceMember {
                 state,
-                derived_owners: Vec::new(),
+                derived_owners: SiteList::default(),
             },
         );
     }
@@ -1190,16 +1195,13 @@ impl LuaMemberIndex {
         let Some(source) = self.source_members.remove(&id) else {
             return;
         };
-        let mut owners = source.derived_owners;
-        if let Some(owner) = self.member_current_owner.get(&id) {
-            owners.push(owner.clone());
-        }
-        for owner in &owners {
+        let current = self.member_current_owner.get(&id).cloned();
+        for owner in source.derived_owners.iter().chain(&current) {
             self.remove_member_from_all_owner_key_indexes(owner, id);
             self.remove_member_from_owner_item(owner, id);
         }
         self.forget_member(id);
-        let Some(state) = source.state else {
+        let Some(state) = source.state.map(|state| *state) else {
             return;
         };
         // A member homed through a global path is filed under the path, so
