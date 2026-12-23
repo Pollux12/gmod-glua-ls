@@ -1299,9 +1299,13 @@ impl DynamicFieldIndex {
         }
         let mut open_owners: Vec<_> = open_owners_set.into_iter().collect();
         open_owners.sort_by(compare_owners);
-        let old_open: Vec<Vec<InFiled<TextRange>>> = open_owners
+        let old_open: Vec<bool> = open_owners
             .iter()
-            .map(|owner| self.installed_open_sites(owner))
+            .map(|owner| {
+                self.installed_fields
+                    .get(owner)
+                    .is_some_and(|entries| entries.open_sites.contains(site))
+            })
             .collect();
 
         derivation::note_write(|| FactKey::InstalledSite(site.clone()));
@@ -1374,7 +1378,10 @@ impl DynamicFieldIndex {
             self.settle_named(owner, name, old_slot_fps[index]);
         }
         for (index, owner) in open_owners.iter().enumerate() {
-            let new_open = self.installed_open_sites(owner);
+            let new_open = self
+                .installed_fields
+                .get(owner)
+                .is_some_and(|entries| entries.open_sites.contains(site));
             if old_open[index] != new_open {
                 derivation::note_write(|| FactKey::dynamic_field_wildcards(owner.clone()));
             }
@@ -1524,16 +1531,6 @@ impl DynamicFieldIndex {
             .get(owner)
             .map(|entries| entries.field_definitions(field_name))
             .unwrap_or_default()
-    }
-
-    fn installed_open_sites(&self, owner: &DynamicFieldOwner) -> Vec<InFiled<TextRange>> {
-        let mut sites = self
-            .installed_fields
-            .get(owner)
-            .map(|entries| entries.open_sites.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        sites.sort_by_key(definition_sort_key);
-        sites
     }
 
     fn add_installed_definition(
