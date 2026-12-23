@@ -5884,7 +5884,10 @@ fn plan_execution_order(frozen: &DbIndex, plan: &TaskPlan, can_reorder: bool) ->
         .enumerate()
         .map(|(idx, group)| {
             let first = group.members[0];
-            if group.members.len() == 1 && body_first_closure(&root, first) {
+            if group.members.len() == 1
+                && !frozen.reader_graph().contains(first)
+                && body_first_closure(&root, first)
+            {
                 (u32::from(first.syntax_id().get_range().end()), 1, idx)
             } else {
                 (u32::from(first.syntax_id().get_range().start()), 0, idx)
@@ -6090,13 +6093,23 @@ fn run_task_on_worker(
                             continue;
                         }
                         let member = plan.groups[idx].members[0];
+                        let written_by_another = |key: &HashedKey| {
+                            primary_writer_group
+                                .get(key)
+                                .is_some_and(|writer| *writer != Some(idx))
+                        };
                         if own_primary_outputs[idx].iter().any(|key| {
-                            primary_writer_group.get(key) == Some(&None)
+                            written_by_another(key)
                                 || frozen
                                     .reader_graph()
                                     .producers(key)
                                     .any(|producer| producer != member)
-                        }) {
+                        }) || frozen
+                            .reader_graph()
+                            .outputs_of(member)
+                            .filter(|key| key.is_primary())
+                            .any(|key| written_by_another(&HashedKey::new(key.clone())))
+                        {
                             continue;
                         }
                         let Some(run) = results[idx].as_ref() else {
