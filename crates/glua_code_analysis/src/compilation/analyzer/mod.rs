@@ -1226,7 +1226,7 @@ fn replace_files(
             }
             let kept_outputs = all_outputs
                 .iter()
-                .filter(|key| key.owning_file() != Some(file_id))
+                .filter(|key| key.owning_file() != Some(file_id) || key.key().is_file_source())
                 .cloned()
                 .collect::<Vec<_>>();
             pending_outputs_for_touched.push(all_outputs);
