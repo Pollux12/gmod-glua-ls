@@ -4312,6 +4312,29 @@ impl ReaderGraph {
             .unwrap_or_default()
     }
 
+    /// Adds to `slots` those a write of `key` moves: its own, and those of
+    /// the keys read out of it.
+    pub(crate) fn add_written_slots(&self, key: &HashedKey, slots: &mut FxHashSet<KeyIdx>) {
+        if let Some(slot) = self.table.find(key) {
+            slots.insert(slot);
+            slots.extend(self.table.derived_slots_of(slot, key.key()));
+        }
+    }
+
+    /// The reads `id` last recorded of the keys in `written`, with what it saw
+    /// of each.
+    pub(crate) fn reads_among<'a>(
+        &'a self,
+        id: DerivationId,
+        written: &'a FxHashSet<KeyIdx>,
+    ) -> impl Iterator<Item = (&'a FactKey, Fingerprint)> + 'a {
+        self.record(id)
+            .into_iter()
+            .flat_map(|(deriv, record)| record.reads().map(move |slot| (slot, deriv)))
+            .filter(|(slot, _)| written.contains(slot))
+            .map(|(slot, deriv)| (self.table.key(slot), self.seen(slot, deriv)))
+    }
+
     /// The keys `id` last read.
     pub fn reads_of(&self, id: DerivationId) -> impl Iterator<Item = &FactKey> + '_ {
         self.record(id)

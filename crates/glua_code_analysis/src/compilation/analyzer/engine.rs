@@ -5898,6 +5898,17 @@ fn run_task_on_worker(
     let mut db = frozen.task_fork();
     let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
+    let mut written = FxHashSet::default();
+    let touch = |group: FxHashSet<HashedKey>,
+                 touched: &mut FxHashSet<HashedKey>,
+                 written: &mut FxHashSet<derivation::KeyIdx>| {
+        for key in group {
+            if !touched.contains(&key) {
+                frozen.reader_graph().add_written_slots(&key, written);
+                touched.insert(key);
+            }
+        }
+    };
     let settle_task = plan.groups.len() > 1;
     let mut groups = Vec::with_capacity(plan.groups.len());
     let mut committed = CommittedRuns::default();
@@ -5921,7 +5932,7 @@ fn run_task_on_worker(
                             .recorded
                             .push(member.kind.is_statement() && recorded_before);
                         if !touched.is_empty() {
-                            let moved = moved_in_task(&db, frozen, &touched, *member);
+                            let moved = moved_in_task(&db, frozen, &written, *member);
                             committed
                                 .moved
                                 .extend(moved.into_iter().map(|(key, seen)| (place, key, seen)));
@@ -5929,7 +5940,7 @@ fn run_task_on_worker(
                     }
                     let (records, group_touched) =
                         evaluate_on_worker(&mut db, &recorder, &group.members, &[], recipe);
-                    touched.extend(group_touched);
+                    touch(group_touched, &mut touched, &mut written);
                     groups.push(GroupRun {
                         members: group.members.clone(),
                         records: records
@@ -5973,7 +5984,7 @@ fn run_task_on_worker(
                         all_fresh = false;
                     }
                     if !touched.is_empty() {
-                        for (key, seen) in moved_in_task(&db, frozen, &touched, *member) {
+                        for (key, seen) in moved_in_task(&db, frozen, &written, *member) {
                             per_group_moved[idx].push((m_idx, key, seen));
                         }
                     }
@@ -6009,7 +6020,7 @@ fn run_task_on_worker(
                 if !group_touched.is_empty() {
                     last_write_stamp = stamp;
                 }
-                touched.extend(group_touched);
+                touch(group_touched, &mut touched, &mut written);
                 results[idx] = Some(GroupRun {
                     members: group.members.clone(),
                     records: records
@@ -6069,7 +6080,7 @@ fn run_task_on_worker(
                         let started = profiling.then(std::time::Instant::now);
                         if member.kind.is_statement() {
                             let moved = &mut per_group_moved[idx];
-                            for (key, seen) in moved_in_task(&db, frozen, &touched, member)
+                            for (key, seen) in moved_in_task(&db, frozen, &written, member)
                                 .into_iter()
                                 .chain(sighted)
                             {
@@ -6114,7 +6125,7 @@ fn run_task_on_worker(
                         if !group_touched.is_empty() {
                             last_write_stamp = stamp;
                         }
-                        touched.extend(group_touched);
+                        touch(group_touched, &mut touched, &mut written);
                         let run = results[idx].as_mut().expect("ran in pass 1");
                         run.records = records
                             .into_iter()
@@ -6286,25 +6297,17 @@ fn evaluate_on_worker(
 fn moved_in_task(
     db: &DbIndex,
     frozen: &DbIndex,
-    written: &FxHashSet<HashedKey>,
+    written: &FxHashSet<derivation::KeyIdx>,
     member: DerivationId,
 ) -> Vec<(HashedKey, derivation::Fingerprint)> {
     if !member.kind.is_statement() || written.is_empty() {
         return Vec::new();
     }
-    let graph = frozen.reader_graph();
-    graph
-        .reads_of(member)
-        .zip(graph.recorded_slots(member))
-        .filter(|(key, _)| {
-            !key.is_stage_rule()
-                && (written.contains(&HashedKey::new((*key).clone()))
-                    || key
-                        .base()
-                        .is_some_and(|base| written.contains(&HashedKey::new(base))))
-        })
-        .filter(|(key, (_, seen))| db.fact_fingerprint(key) != *seen)
-        .map(|(key, (_, seen))| (HashedKey::new(key.clone()), seen))
+    frozen
+        .reader_graph()
+        .reads_among(member, written)
+        .filter(|(key, seen)| !key.is_stage_rule() && db.fact_fingerprint(key) != *seen)
+        .map(|(key, seen)| (HashedKey::new(key.clone()), seen))
         .collect()
 }
 
