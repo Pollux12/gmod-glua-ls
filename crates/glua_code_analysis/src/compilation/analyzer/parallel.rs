@@ -142,6 +142,12 @@ pub(crate) fn init_pool() {
     });
 }
 
+/// Runs `f` once on every analysis worker at a time, and waits for all of
+/// them. The batches `f` reaches run on its own worker.
+pub fn on_analysis_workers(f: impl Fn() + Sync) {
+    rayon::broadcast(|_| in_task(&[], &f));
+}
+
 /// Threads of the barrier pool.
 const BARRIER_THREADS: usize = 4;
 

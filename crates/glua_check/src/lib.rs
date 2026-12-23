@@ -99,44 +99,26 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
         let analysis = analysis.clone();
         let shared_data = shared_data.clone();
         let files = Arc::new(need_check_files);
-        let parallelism = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
         tokio::task::spawn_blocking(move || {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..parallelism {
-                    let analysis = &analysis;
-                    let shared_data = &shared_data;
-                    let files = &files;
-                    let next = &next;
-                    let sender = sender.clone();
-                    let worker = move || {
-                        loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&file_id) = files.get(idx) else {
-                                break;
-                            };
-                            let cancel_token = CancellationToken::new();
-                            let diagnostics = analysis.diagnostic.diagnose_file_with_shared(
-                                &analysis.compilation,
-                                file_id,
-                                cancel_token,
-                                shared_data.clone(),
-                            );
-                            if sender.blocking_send((file_id, diagnostics)).is_err() {
-                                break;
-                            }
-                        }
-                        glua_code_analysis::release_thread_caches();
+            glua_code_analysis::on_analysis_workers(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&file_id) = files.get(idx) else {
+                        break;
                     };
-                    std::thread::Builder::new()
-                        .stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
-                        .spawn_scoped(s, worker)
-                        .expect("diagnosis worker thread should spawn");
+                    let diagnostics = analysis.diagnostic.diagnose_file_with_shared(
+                        &analysis.compilation,
+                        file_id,
+                        CancellationToken::new(),
+                        shared_data.clone(),
+                    );
+                    if sender.blocking_send((file_id, diagnostics)).is_err() {
+                        break;
+                    }
                 }
+                glua_code_analysis::release_thread_caches();
             });
-            drop(sender);
         });
     }
 
