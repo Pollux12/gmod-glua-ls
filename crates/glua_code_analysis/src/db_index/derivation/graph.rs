@@ -4012,6 +4012,15 @@ impl ReaderGraph {
                 .collect::<Vec<_>>();
             (moves.len(), rewritten)
         });
+        let rewrite_stats = crate::profile::phase_enabled().then(|| {
+            let reads = rewritten.iter().map(|(_, _, len)| *len).sum::<usize>();
+            (rewritten.len(), reads)
+        });
+        for (deriv, new_record, _) in rewritten {
+            if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
+                *record = new_record;
+            }
+        }
         let mut output_moves = sources
             .iter()
             .zip(&targets)
@@ -4036,15 +4045,6 @@ impl ReaderGraph {
         for (target, producers) in targets.iter().zip(produced) {
             for deriv in producers {
                 self.produce(*target, deriv, self.derivations[deriv as usize].id.file_id);
-            }
-        }
-        let rewrite_stats = crate::profile::phase_enabled().then(|| {
-            let reads = rewritten.iter().map(|(_, _, len)| *len).sum::<usize>();
-            (rewritten.len(), reads)
-        });
-        for (deriv, new_record, _) in rewritten {
-            if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
-                *record = new_record;
             }
         }
         let moved = targets.len();
