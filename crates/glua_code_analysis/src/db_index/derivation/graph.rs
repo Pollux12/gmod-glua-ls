@@ -6355,7 +6355,7 @@ const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
 /// its ops from the runs in order, sorts them by slot, a slot's keeping
 /// record order, and applies them in parallel, the pages its ops
 /// concentrate on with their slots split into disjoint chunks.
-fn apply_reader_ops(keys: &mut Paged<KeySlot>, ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
+fn apply_reader_ops(keys: &mut Paged<KeySlot>, mut ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
     use rayon::prelude::*;
     let total_ops: usize = ops.iter().map(Vec::len).sum();
     if total_ops == 0 {
@@ -6394,7 +6394,7 @@ fn apply_reader_ops(keys: &mut Paged<KeySlot>, ops: Vec<Vec<(KeyIdx, ReaderOp)>>
     let num_chunks = keys.pages().len() * CHUNKS_PER_PAGE;
     let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
     let runs = ops
-        .par_chunks(records_per_run)
+        .par_chunks_mut(records_per_run)
         .map(|records| {
             let mut counts = vec![0usize; num_chunks];
             for &(slot, _) in records.iter().flatten() {
@@ -6415,7 +6415,7 @@ fn apply_reader_ops(keys: &mut Paged<KeySlot>, ops: Vec<Vec<(KeyIdx, ReaderOp)>>
             unsafe {
                 data.set_len(total);
             }
-            for &(slot, op) in records.iter().flatten() {
+            for (slot, op) in records.iter_mut().flat_map(std::mem::take) {
                 let chunk = (slot as usize) >> SUB_PAGE_SHIFT;
                 let idx = write_pos[chunk];
                 write_pos[chunk] = idx + 1;
