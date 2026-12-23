@@ -130,20 +130,6 @@ pub(crate) fn var_ref_can_be_narrowed(
     file_id: &crate::FileId,
     var_ref_id: &VarRefId,
 ) -> bool {
-    // Special-call effects are populated after flow binding, so the file-wide
-    // capability misses them: a reference one narrows must not skip.
-    if db
-        .get_flow_index()
-        .has_special_call_effect_for(file_id, var_ref_id)
-    {
-        return true;
-    }
-
-    let Some(flow_tree) = db.get_flow_index().get_flow_tree(file_id) else {
-        return true;
-    };
-    let capability = flow_tree.get_narrowing_capability();
-
     match var_ref_id {
         // Plain locals, `self`, and globals reach the DeclPosition terminus where
         // the walk can diverge from `get_var_ref_type` (initializer retry,
@@ -155,12 +141,20 @@ pub(crate) fn var_ref_can_be_narrowed(
         // (assignment / cast / condition) on a matching access path. When no such
         // site exists in the file, the walk is provably a no-op.
         VarRefId::IndexRef(root, path) => {
+            let flow_index = db.get_flow_index();
+            let Some(flow_tree) = flow_index.get_flow_tree(file_id) else {
+                return true;
+            };
+            let capability = flow_tree.get_narrowing_capability();
             capability.places.index_path_can_be_narrowed(path)
                 || capability.path_is_passed_to_call(path)
                 || root
                     .as_decl_id()
                     .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
                     .is_some_and(|decl| capability.places.name_str_can_be_narrowed(decl.get_name()))
+                // Special-call effects are populated after flow binding, so the
+                // file-wide capability misses them.
+                || flow_index.has_special_call_effect_for(file_id, var_ref_id)
         }
     }
 }
