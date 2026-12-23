@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::*;
+use crate::db_index::cow_shards::{CowShards, ShardKey};
 use crate::db_index::derivation::{self, CallRoleKey, Fingerprint};
 
 /// Where a file's contributions rank: files merge in `Vfs::file_order_key`
@@ -39,16 +40,16 @@ type Target = (FileId, LuaSyntaxId);
 /// Every file's contributions, by the entry they contribute to.
 #[derive(Default, Clone)]
 struct Contributions {
-    files: HashMap<FileId, (Arc<FileHelperScan>, FileRank)>,
-    paths: HashMap<String, Vec<(FileRank, FileId)>>,
+    files: CowShards<FileId, (Arc<FileHelperScan>, FileRank)>,
+    paths: CowShards<String, Vec<(FileRank, FileId)>>,
     net_ops: HashMap<(SmolStr, NetOpDirection), Vec<(FileRank, FileId)>>,
-    globals: HashMap<GlobalId, Vec<(DefinitionRank, Target)>>,
+    globals: CowShards<GlobalId, Vec<(DefinitionRank, Target)>>,
     /// Global functions by the method name their path ends in.
-    methods: HashMap<SmolStr, Vec<(DefinitionRank, Target)>>,
+    methods: CowShards<SmolStr, Vec<(DefinitionRank, Target)>>,
     /// Functions stored on a local table, by member name: a method name's
     /// fallback when no global function ends in it.
-    local_methods: HashMap<SmolStr, Vec<(DefinitionRank, Target)>>,
-    signatures: HashMap<LuaSignatureId, Vec<(DefinitionRank, Target)>>,
+    local_methods: CowShards<SmolStr, Vec<(DefinitionRank, Target)>>,
+    signatures: CowShards<LuaSignatureId, Vec<(DefinitionRank, Target)>>,
 }
 
 impl AnnotatedGmodGlobalCallRoleMap {
@@ -209,8 +210,8 @@ impl Contributions {
         let Some((scan, _)) = self.files.remove(&file_id) else {
             return;
         };
-        fn retract<K: std::hash::Hash + Eq + Clone, R>(
-            map: &mut HashMap<K, Vec<R>>,
+        fn retract<K: ShardKey + Clone, R: Clone>(
+            map: &mut CowShards<K, Vec<R>>,
             key: &K,
             keep: impl FnMut(&R) -> bool,
         ) {
@@ -228,7 +229,12 @@ impl Contributions {
             touched.paths.insert(path.clone());
         }
         for key in role_map.canonical_net_ops.keys() {
-            retract(&mut self.net_ops, key, |(_, file)| *file != file_id);
+            if let Some(contributors) = self.net_ops.get_mut(key) {
+                contributors.retain(|(_, file)| *file != file_id);
+                if contributors.is_empty() {
+                    self.net_ops.remove(key);
+                }
+            }
             touched.net_ops.insert(key.clone());
         }
         let other_file = |(_, (body_file, _)): &(DefinitionRank, Target)| *body_file != file_id;
