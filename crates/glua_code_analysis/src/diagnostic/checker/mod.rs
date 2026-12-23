@@ -1234,12 +1234,12 @@ fn reads_guessed_param(semantic_model: &SemanticModel, expr: &LuaExpr) -> bool {
         return false;
     };
     decl.is_param()
-        && inference_trust::param_read_rests_on_declaration(semantic_model, expr, decl)
         && crate::semantic::infer_param_is_weak(
             semantic_model.get_db(),
             &mut semantic_model.get_cache().borrow_mut(),
             decl,
         )
+        && inference_trust::param_read_rests_on_declaration(semantic_model, expr, decl)
 }
 
 pub fn should_suppress_inferred_value_mismatch(

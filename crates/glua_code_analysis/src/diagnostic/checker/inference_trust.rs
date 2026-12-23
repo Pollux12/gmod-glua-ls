@@ -352,14 +352,14 @@ pub(super) fn is_guessed_declaration_read(
     let Some(decl) = local_read_declaration(semantic_model, &prefix) else {
         return false;
     };
-    param_read_rests_on_declaration(semantic_model, &prefix, decl)
-        && if decl.is_param() {
-            infer_param_source(db, &mut semantic_model.get_cache().borrow_mut(), decl)
-                .is_some_and(ParamInferenceSource::is_weak)
-        } else {
-            db.get_type_index()
-                .holds_contextual_fallback(&decl.get_id().into())
-        }
+    let is_guessed = if decl.is_param() {
+        infer_param_source(db, &mut semantic_model.get_cache().borrow_mut(), decl)
+            .is_some_and(ParamInferenceSource::is_weak)
+    } else {
+        db.get_type_index()
+            .holds_contextual_fallback(&decl.get_id().into())
+    };
+    is_guessed && param_read_rests_on_declaration(semantic_model, &prefix, decl)
 }
 
 pub(super) fn local_read_declaration<'a>(

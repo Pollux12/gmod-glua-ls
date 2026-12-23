@@ -144,28 +144,28 @@ fn receiver_is_weak(semantic_model: &SemanticModel, index_expr: &LuaIndexExpr) -
 }
 
 fn is_weak_receiver(semantic_model: &SemanticModel, prefix_expr: &LuaExpr) -> bool {
-    if let Some(decl) = super::inference_trust::local_read_declaration(semantic_model, prefix_expr)
-    {
-        if !super::inference_trust::param_read_rests_on_declaration(
-            semantic_model,
-            prefix_expr,
+    let decl = super::inference_trust::local_read_declaration(semantic_model, prefix_expr);
+    let is_weak = match decl {
+        Some(decl) if decl.is_param() => infer_param_is_weak(
+            semantic_model.get_db(),
+            &mut semantic_model.get_cache().borrow_mut(),
             decl,
-        ) {
-            return false;
+        ),
+        _ => {
+            semantic_model
+                .infer_expr_fact(prefix_expr.clone())
+                .confidence()
+                < LuaInferenceConfidence::Certain
         }
-        if decl.is_param() {
-            return infer_param_is_weak(
-                semantic_model.get_db(),
-                &mut semantic_model.get_cache().borrow_mut(),
+    };
+    is_weak
+        && decl.is_none_or(|decl| {
+            super::inference_trust::param_read_rests_on_declaration(
+                semantic_model,
+                prefix_expr,
                 decl,
-            );
-        }
-    }
-
-    semantic_model
-        .infer_expr_fact(prefix_expr.clone())
-        .confidence()
-        < LuaInferenceConfidence::Certain
+            )
+        })
 }
 
 fn has_reusable_table_literal_assignment(assignment_prefixes: &AssignmentPrefixEvents) -> bool {
@@ -488,15 +488,9 @@ fn check_index_expr(
         return Some(());
     }
 
-    let weak_receiver = match access {
-        Access::Inject => false,
-        Access::Read => {
-            weak_receiver.unwrap_or_else(|| receiver_is_weak(semantic_model, index_expr))
-        }
-    };
     let code = match access {
         Access::Inject => DiagnosticCode::InjectField,
-        Access::Read if colon && !weak_receiver => DiagnosticCode::UndefinedMethod,
+        Access::Read if weak_receiver == Some(false) => DiagnosticCode::UndefinedMethod,
         Access::Read => DiagnosticCode::UndefinedField,
     };
     // Inferred positional literals describe their initial slots, not a sealed
@@ -553,7 +547,9 @@ fn check_index_expr(
         code,
         DiagnosticCode::UndefinedField | DiagnosticCode::UndefinedMethod
     ) && !is_enum_type(db, &prefix_typ)
-        && (is_nil_guarded_in_scope(index_expr, weak_receiver)
+        && (is_nil_guarded_in_scope(index_expr, || {
+            weak_receiver.unwrap_or_else(|| receiver_is_weak(semantic_model, index_expr))
+        })
             || (allows_nil_safe_expr_undefined_field_suppression(
                 semantic_model,
                 &prefix_typ,
@@ -2309,7 +2305,10 @@ fn get_keyof_keys(db: &DbIndex, alias_call: &LuaAliasCallType) -> Option<Vec<Lua
 /// Check if this index expression is inside an if-body where the condition
 /// guards the same field against nil (e.g., `if x.field ~= nil then ... end`
 /// or `if x.field then ... end`).
-fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bool {
+fn is_nil_guarded_in_scope(
+    index_expr: &LuaIndexExpr,
+    is_weak_receiver: impl FnOnce() -> bool,
+) -> bool {
     let normalized_target = normalize_colon_access(index_expr.syntax().text());
     let node_range = index_expr.syntax().text_range();
     let target_root_name = extract_root_identifier(&normalized_target);
@@ -2423,7 +2422,7 @@ fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bo
 
     // Pattern: local assignment followed by nil-check of the assigned variable.
     // e.g., `local x = obj.field; if x then ...`
-    if is_local_assign_with_nil_check(index_expr, weak_receiver) {
+    if is_local_assign_with_nil_check(index_expr, is_weak_receiver) {
         return true;
     }
 
@@ -2758,7 +2757,10 @@ fn condition_nil_guards_field(condition: &LuaExpr, field_text: &str) -> bool {
 /// Check if the field access is on the RHS of a local assignment, and the assigned
 /// variable is nil-checked in a following sibling statement.
 /// e.g., `local x = obj.field; if x then ...` or `local x = obj.field; if not x then return end`
-fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bool {
+fn is_local_assign_with_nil_check(
+    index_expr: &LuaIndexExpr,
+    is_weak_receiver: impl FnOnce() -> bool,
+) -> bool {
     let local_stat = match index_expr.syntax().ancestors().find_map(LuaLocalStat::cast) {
         Some(s) => s,
         None => return false,
@@ -2780,7 +2782,7 @@ fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool
     // result, and testing a result says nothing about whether the callee resolves.
     // An uncertain receiver is exempt: there the checker cannot claim the member is
     // missing in the first place.
-    if !weak_receiver && value_expr.syntax() != index_expr.syntax() {
+    if value_expr.syntax() != index_expr.syntax() && !is_weak_receiver() {
         return false;
     }
 
