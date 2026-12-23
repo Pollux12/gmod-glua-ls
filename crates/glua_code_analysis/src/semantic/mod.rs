@@ -371,10 +371,11 @@ impl<'a> SemanticModel<'a> {
     pub fn new(
         file_id: FileId,
         db: &'a DbIndex,
-        infer_config: LuaInferCache,
+        mut infer_config: LuaInferCache,
         emmyrc: Arc<Emmyrc>,
         root: LuaChunk,
     ) -> Self {
+        infer_config.mark_model_root();
         Self {
             file_id,
             db,

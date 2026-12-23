@@ -299,6 +299,9 @@ pub struct LuaInferCache {
     /// How often inference stopped at an expression, call, param or loop
     /// variable already being inferred.
     recursion_cuts: u64,
+    /// Whether a semantic model infers through this cache itself. The index
+    /// a model borrows stays as it is while the model lives.
+    is_model_root: bool,
     /// Call-site function resolution, keyed by the cheap syntax identity.
     ///
     /// The previous key hashed the whole prefix `LuaType` on every call, even
@@ -567,6 +570,7 @@ impl LuaInferCache {
             member_query_local_scope: Default::default(),
             expr_in_progress: Default::default(),
             recursion_cuts: 0,
+            is_model_root: false,
             call_cache: Default::default(),
             call_cache_local: Default::default(),
             call_arg_types_cache: Default::default(),
@@ -630,6 +634,10 @@ impl LuaInferCache {
         }
     }
 
+    pub(super) fn mark_model_root(&mut self) {
+        self.is_model_root = true;
+    }
+
     /// Stops inference at something already being inferred. What asked depends
     /// on where inference began, see [`Self::recursion_cuts`].
     pub(crate) fn cut_recursion(&mut self) -> InferFailReason {
@@ -662,9 +670,18 @@ impl LuaInferCache {
         self.member_query_evaluation_context()
     }
 
+    /// Whether what this cache computes for its file's diagnostics holds until
+    /// they are done: nothing writes to the index before then.
+    fn diagnoses_settled_file(&self) -> bool {
+        match derivation::current() {
+            Some(id) => id == derivation::DerivationId::diagnostics(self.file_id),
+            None => self.is_model_root,
+        }
+    }
+
     fn member_query_evaluation_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
         if !self.config.analysis_phase.is_diagnostics()
-            || derivation::current() != Some(derivation::DerivationId::diagnostics(self.file_id))
+            || !self.diagnoses_settled_file()
             || !self.member_query_in_progress.is_empty()
             || !self.keyed.is_empty()
             || self.self_base_seed.is_some()
