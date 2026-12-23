@@ -5986,6 +5986,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn apply_edits_preserves_moved_reads_and_outputs_across_many_derivations() {
+        use crate::{LuaDeclId, PositionMap};
+        let decl = |file: u32, position: u32| {
+            HashedKey::new(FactKey::Decl(LuaDeclId::new(
+                FileId::new(file),
+                TextSize::new(position),
+            )))
+        };
+        let mut graph = ReaderGraph::default();
+        let deriv_count = 64u32;
+        for i in 0..deriv_count {
+            let d = id(2, i * 4);
+            let read_moved_a = decl(1, 20 + i);
+            let read_moved_b = decl(1, 30 + i);
+            let read_fixed = decl(3, 5 + i);
+            let out_moved_a = decl(1, 25 + i);
+            let out_moved_b = decl(1, 35 + i);
+            graph.replace(
+                d,
+                vec![
+                    (read_moved_a, Some(1)),
+                    (read_moved_b, Some(2)),
+                    (read_fixed, Some(3)),
+                ],
+                vec![out_moved_a, out_moved_b],
+                |_| 0,
+            );
+        }
+        let old_text = "a".repeat(160);
+        let new_text = format!("{}{}", "b".repeat(10), "a".repeat(160));
+        graph.apply_edits(&EditMaps::new([(
+            FileId::new(1),
+            PositionMap::new(&old_text, &new_text),
+        )]));
+
+        for i in 0..deriv_count {
+            let d = id(2, i * 4);
+            let mut outputs = graph
+                .outputs_of(d)
+                .map(|key| HashedKey::new(key.clone()))
+                .collect::<Vec<_>>();
+            outputs.sort_by_key(|key| format!("{:?}", key.key()));
+            let mut expected_outputs = vec![decl(1, 35 + i), decl(1, 45 + i)];
+            expected_outputs.sort_by_key(|key| format!("{:?}", key.key()));
+            assert_eq!(outputs, expected_outputs, "outputs mismatch for deriv {i}");
+
+            let deriv_idx = graph.derivations.iter().position(|e| e.id == d).unwrap();
+            let record = graph.derivations[deriv_idx].record.as_ref().unwrap();
+            let mut reads = record
+                .reads()
+                .map(|slot| HashedKey::new(graph.table.key(slot).clone()))
+                .collect::<Vec<_>>();
+            reads.sort_by_key(|key| format!("{:?}", key.key()));
+            let mut expected_reads = vec![decl(1, 30 + i), decl(1, 40 + i), decl(3, 5 + i)];
+            expected_reads.sort_by_key(|key| format!("{:?}", key.key()));
+            assert_eq!(reads, expected_reads, "reads mismatch for deriv {i}");
+        }
+
+        graph.remove_files(&[FileId::new(2)]);
+        for i in 0..deriv_count {
+            assert_eq!(graph.stale_readers(&decl(1, 30 + i), |_| false).count(), 0);
+            assert_eq!(graph.producers(&decl(1, 35 + i)).count(), 0);
+        }
+    }
+
     /// A key read after an edit built the positional index is renamed by the
     /// next edit like every key read before it.
     #[test]
