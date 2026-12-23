@@ -78,7 +78,7 @@ impl<T> std::ops::IndexMut<usize> for Paged<T> {
     }
 }
 
-/// Page size for sparse per-slot tables (`1024 * 8 B = 8 KiB` for `SlotStamps`).
+/// Page size for sparse per-slot tables.
 pub(super) const SPARSE_PAGE: usize = 1 << 10;
 
 /// A sparse vector in fixed-size pages: pages are allocated lazily on first

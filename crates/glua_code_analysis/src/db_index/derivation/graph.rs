@@ -571,22 +571,17 @@ impl SmallSlots {
     }
 }
 
-/// Per-slot log/write stamps, each as [`StampPages`] shortens it.
-#[derive(Debug, Clone, Copy, Default)]
-struct SlotStamps {
-    /// The stamp the key was last logged under; see [`KeyTable::log`].
-    stamp: u32,
-    /// The stamp current when the key was last written.
-    written: u32,
-}
-
 /// Ephemeral per-slot stamps kept only while a reanalysis is active and freed
 /// once it finishes. Each is stored as its distance from `base`: zero stays
 /// zero, `u64::MAX` is `u32::MAX`, and a stamp at or before `base` is held as
 /// the one after it.
 #[derive(Debug, Clone, Default)]
 struct StampPages {
-    pages: SparsePaged<SlotStamps>,
+    /// The stamp each key was last logged under; see [`KeyTable::log`]. Every
+    /// new key is written but few are logged here, so the two page apart.
+    logged: SparsePaged<u32>,
+    /// The stamp current when each key was last written.
+    written: SparsePaged<u32>,
     base: u64,
 }
 
@@ -596,15 +591,16 @@ const STAMP_HISTORY: u64 = 1 << 31;
 
 impl StampPages {
     fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.logged.is_empty() && self.written.is_empty()
     }
 
     fn clear_and_free(&mut self) {
-        self.pages.clear_and_free();
+        self.logged.clear_and_free();
+        self.written.clear_and_free();
     }
 
     fn heap_bytes(&self) -> usize {
-        self.pages.heap_bytes()
+        self.logged.heap_bytes() + self.written.heap_bytes()
     }
 
     #[inline]
@@ -615,7 +611,7 @@ impl StampPages {
         if stamp == u64::MAX {
             return u32::MAX;
         }
-        if self.pages.is_empty() {
+        if self.is_empty() {
             self.base = stamp.saturating_sub(STAMP_HISTORY);
         } else if stamp.saturating_sub(self.base) >= u64::from(u32::MAX) {
             self.rebase(stamp.saturating_sub(STAMP_HISTORY));
@@ -640,50 +636,45 @@ impl StampPages {
                 *short = u64::from(*short).saturating_sub(moved).max(1) as u32;
             }
         };
-        for stamps in self.pages.iter_mut() {
-            shift(&mut stamps.stamp);
-            shift(&mut stamps.written);
-        }
+        self.logged.iter_mut().for_each(shift);
+        self.written.iter_mut().for_each(shift);
         self.base = base;
     }
 
     #[inline]
     fn logged(&self, slot: KeyIdx) -> u64 {
-        self.pages
+        self.logged
             .get(slot as usize)
-            .map_or(0, |stamps| self.full(stamps.stamp))
+            .map_or(0, |stamp| self.full(*stamp))
     }
 
     #[inline]
     fn written(&self, slot: KeyIdx) -> u64 {
-        self.pages
+        self.written
             .get(slot as usize)
-            .map_or(0, |stamps| self.full(stamps.written))
+            .map_or(0, |stamp| self.full(*stamp))
     }
 
     #[inline]
     fn set_logged(&mut self, slot: KeyIdx, stamp: u64) {
         let stamp = self.short(stamp);
-        self.pages.slot_mut(slot as usize).stamp = stamp;
+        *self.logged.slot_mut(slot as usize) = stamp;
     }
 
     #[inline]
     fn set_written(&mut self, slot: KeyIdx, stamp: u64) {
-        let written = self.short(stamp);
-        self.pages.slot_mut(slot as usize).written = written;
+        let stamp = self.short(stamp);
+        *self.written.slot_mut(slot as usize) = stamp;
     }
 
     /// Starts `slot` as never logged and written at `written`.
     #[inline]
     fn restart(&mut self, slot: KeyIdx, written: u64) {
-        let started = SlotStamps {
-            stamp: 0,
-            written: self.short(written),
-        };
+        self.forget_logged(slot);
         if written != 0 {
-            *self.pages.slot_mut(slot as usize) = started;
-        } else if let Some(stamps) = self.pages.get_mut(slot as usize) {
-            *stamps = started;
+            self.set_written(slot, written);
+        } else if let Some(stamp) = self.written.get_mut(slot as usize) {
+            *stamp = 0;
         }
     }
 
@@ -696,24 +687,21 @@ impl StampPages {
         if before >= frame {
             return None;
         }
-        self.pages.slot_mut(slot as usize).stamp = short;
+        *self.logged.slot_mut(slot as usize) = short;
         Some(before)
     }
 
     fn forget_logged(&mut self, slot: KeyIdx) {
-        if let Some(stamps) = self.pages.get_mut(slot as usize) {
-            stamps.stamp = 0;
+        if let Some(stamp) = self.logged.get_mut(slot as usize) {
+            *stamp = 0;
         }
     }
 
     /// Marks the sorted `slots` written at `stamp`.
     fn set_all_written(&mut self, slots: &[KeyIdx], stamp: u64) {
         let written = self.short(stamp);
-        self.pages.par_update_sorted(
-            slots,
-            |slot| *slot as usize,
-            |stamps| stamps.written = written,
-        );
+        self.written
+            .par_update_sorted(slots, |slot| *slot as usize, |stamp| *stamp = written);
     }
 }
 
@@ -7800,21 +7788,21 @@ mod tests {
 
     #[test]
     fn sparse_paged_stamps_only_materializes_touched_pages() {
-        let mut stamps = SparsePaged::<SlotStamps>::default();
+        let mut stamps = SparsePaged::<u32>::default();
         assert!(stamps.is_empty());
         assert!(stamps.get(5_000_000).is_none());
 
-        stamps.slot_mut(5_000_000).written = 99;
-        assert_eq!(stamps.get(5_000_000).map(|s| s.written), Some(99));
+        *stamps.slot_mut(5_000_000) = 99;
+        assert_eq!(stamps.get(5_000_000), Some(&99));
         assert!(stamps.get(0).is_none());
-        // One 1024-slot page (~8 KiB) + outer page pointers (~80 KiB), nowhere near 80 MiB.
+        // One 1024-slot page (~4 KiB) + outer page pointers (~80 KiB), nowhere near 80 MiB.
         assert!(stamps.heap_bytes() < 256 * 1024);
 
         let mut slots = vec![10, 5_000_001, 2_048, 12];
         slots.sort_unstable();
-        stamps.par_update_sorted(&slots, |s| *s as usize, |st| st.written = 123);
+        stamps.par_update_sorted(&slots, |s| *s as usize, |stamp| *stamp = 123);
         for slot in slots {
-            assert_eq!(stamps.get(slot as usize).map(|s| s.written), Some(123));
+            assert_eq!(stamps.get(slot as usize), Some(&123));
         }
         assert!(stamps.get(1_024).is_none());
 
