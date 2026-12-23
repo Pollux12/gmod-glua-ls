@@ -3949,7 +3949,7 @@ impl ReaderGraph {
                         .collect::<Vec<_>>()
                 });
                 crate::profile::phase("records: apply reader ops", || {
-                    self.table.apply_reader_ops(ops)
+                    apply_reader_ops(&mut self.table.keys, ops)
                 });
             }
         } else {
@@ -3973,7 +3973,7 @@ impl ReaderGraph {
                 );
             }
             crate::profile::phase("records: apply reader ops", || {
-                self.table.apply_reader_ops(ops)
+                apply_reader_ops(&mut self.table.keys, ops)
             });
         }
         for file in unsorted_files {
@@ -4069,8 +4069,7 @@ impl ReaderGraph {
                 })
             };
             rayon::join(keep, || {
-                table.apply_producer_ops(producers);
-                crate::profile::phase("records: apply reader ops", || table.apply_reader_ops(ops));
+                table.apply_edge_ops(producers, ops);
             });
         });
     }
@@ -4208,7 +4207,7 @@ impl ReaderGraph {
             .into_par_iter()
             .map(|(slot, deriv)| (slot, ReaderOp::Remove(deriv)))
             .collect();
-        self.table.apply_reader_ops(vec![ops]);
+        apply_reader_ops(&mut self.table.keys, vec![ops]);
         let mut freed_from = FxHashMap::default();
         let mut dirty_positional = FxHashSet::default();
         let mut removed: Vec<_> = derivs
@@ -6268,39 +6267,23 @@ impl ReaderOp {
 }
 
 impl KeyTable {
-    /// Applies `ops` in order, on worker threads but for the keys that have,
-    /// or come to have, several producers.
-    fn apply_producer_ops(&mut self, mut ops: Vec<(KeyIdx, DerivIdx, ProducerOp)>) {
-        use rayon::prelude::*;
-        ops.par_sort_by_key(|(slot, ..)| *slot);
-        let several = reached_runs(&mut self.marks, &mut ops, |(slot, ..)| *slot)
-            .into_par_iter()
-            .flat_map_iter(|(base, marks, ops)| {
-                let mut several = Vec::new();
-                for ops in ops.chunk_by(|(left, ..), (right, ..)| left == right) {
-                    let mark = &mut marks[ops[0].0 as usize - base];
-                    for (at, (_, deriv, op)) in ops.iter().enumerate() {
-                        let producer = *mark & NO_PRODUCER;
-                        *mark = match op {
-                            _ if *mark & MORE_PRODUCERS != 0 => {
-                                several.extend_from_slice(&ops[at..]);
-                                break;
-                            }
-                            ProducerOp::Add if producer == NO_PRODUCER => {
-                                (*mark & !NO_PRODUCER) | deriv
-                            }
-                            ProducerOp::Add if producer != *deriv => {
-                                several.extend_from_slice(&ops[at..]);
-                                break;
-                            }
-                            ProducerOp::Remove if producer == *deriv => *mark | NO_PRODUCER,
-                            ProducerOp::Add | ProducerOp::Remove => *mark,
-                        };
-                    }
-                }
-                several
-            })
-            .collect::<Vec<_>>();
+    /// Applies `producers` in order, on worker threads but for the keys that
+    /// have, or come to have, several, and `readers` as [`apply_reader_ops`]
+    /// does.
+    fn apply_edge_ops(
+        &mut self,
+        producers: Vec<(KeyIdx, DerivIdx, ProducerOp)>,
+        readers: Vec<Vec<(KeyIdx, ReaderOp)>>,
+    ) {
+        let Self { keys, marks, .. } = self;
+        let (several, ()) = rayon::join(
+            || apply_first_producer_ops(marks, producers),
+            || {
+                crate::profile::phase("records: apply reader ops", || {
+                    apply_reader_ops(keys, readers)
+                })
+            },
+        );
         for (slot, deriv, op) in several {
             match op {
                 ProducerOp::Add if self.producers(slot).any(|producer| producer == deriv) => {}
@@ -6311,6 +6294,44 @@ impl KeyTable {
     }
 }
 
+/// Applies `ops` in order to the producers `marks` keeps, and returns those
+/// left, in order, from the first that finds or gives a key several producers.
+fn apply_first_producer_ops(
+    marks: &mut Paged<u32>,
+    mut ops: Vec<(KeyIdx, DerivIdx, ProducerOp)>,
+) -> Vec<(KeyIdx, DerivIdx, ProducerOp)> {
+    use rayon::prelude::*;
+    ops.par_sort_by_key(|(slot, ..)| *slot);
+    reached_runs(marks, &mut ops, |(slot, ..)| *slot)
+        .into_par_iter()
+        .flat_map_iter(|(base, marks, ops)| {
+            let mut several = Vec::new();
+            for ops in ops.chunk_by(|(left, ..), (right, ..)| left == right) {
+                let mark = &mut marks[ops[0].0 as usize - base];
+                for (at, (_, deriv, op)) in ops.iter().enumerate() {
+                    let producer = *mark & NO_PRODUCER;
+                    *mark = match op {
+                        _ if *mark & MORE_PRODUCERS != 0 => {
+                            several.extend_from_slice(&ops[at..]);
+                            break;
+                        }
+                        ProducerOp::Add if producer == NO_PRODUCER => {
+                            (*mark & !NO_PRODUCER) | deriv
+                        }
+                        ProducerOp::Add if producer != *deriv => {
+                            several.extend_from_slice(&ops[at..]);
+                            break;
+                        }
+                        ProducerOp::Remove if producer == *deriv => *mark | NO_PRODUCER,
+                        ProducerOp::Add | ProducerOp::Remove => *mark,
+                    };
+                }
+            }
+            several
+        })
+        .collect()
+}
+
 const READER_CHUNK: usize = 1 << 13;
 
 /// How many reads the records filed together come to before the changes they
@@ -6319,155 +6340,147 @@ const FILED_READS: usize = 1 << 20;
 
 const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
 
-impl KeyTable {
-    /// Applies each record's `ops`, each slot's together in record order:
-    /// small batches sort and apply directly; large batches split runs of
-    /// records by chunk with exact pre-sized buckets, then each chunk gathers
-    /// its ops from the runs in order, sorts them by slot, a slot's keeping
-    /// record order, and applies them in parallel, the pages its ops
-    /// concentrate on with their slots split into disjoint chunks.
-    fn apply_reader_ops(&mut self, ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
-        use rayon::prelude::*;
-        let total_ops: usize = ops.iter().map(Vec::len).sum();
-        if total_ops == 0 {
-            return;
+/// Applies each record's `ops`, each slot's together in record order:
+/// small batches sort and apply directly; large batches split runs of
+/// records by chunk with exact pre-sized buckets, then each chunk gathers
+/// its ops from the runs in order, sorts them by slot, a slot's keeping
+/// record order, and applies them in parallel, the pages its ops
+/// concentrate on with their slots split into disjoint chunks.
+fn apply_reader_ops(keys: &mut Paged<KeySlot>, ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
+    use rayon::prelude::*;
+    let total_ops: usize = ops.iter().map(Vec::len).sum();
+    if total_ops == 0 {
+        return;
+    }
+    if total_ops <= READER_CHUNK {
+        let mut flat = Vec::with_capacity(total_ops);
+        for record_ops in ops {
+            flat.extend_from_slice(&record_ops);
         }
-        if total_ops <= READER_CHUNK {
-            let mut flat = Vec::with_capacity(total_ops);
-            for record_ops in ops {
-                flat.extend_from_slice(&record_ops);
-            }
-            flat.sort_by_key(|(slot, _)| *slot);
-            for same_slot in flat.chunk_by(|(left, _), (right, _)| left == right) {
-                self.keys[same_slot[0].0 as usize]
-                    .readers
-                    .apply_all(same_slot);
-            }
-            return;
+        flat.sort_by_key(|(slot, _)| *slot);
+        for same_slot in flat.chunk_by(|(left, _), (right, _)| left == right) {
+            keys[same_slot[0].0 as usize].readers.apply_all(same_slot);
         }
-        const SUB_PAGE: usize = 2048;
-        const SUB_PAGE_SHIFT: usize = 11;
-        const CHUNKS_PER_PAGE: usize = PAGE / SUB_PAGE;
-        const _: () = assert!(1 << SUB_PAGE_SHIFT == SUB_PAGE);
-        const _: () = assert!(PAGE == CHUNKS_PER_PAGE * SUB_PAGE);
+        return;
+    }
+    const SUB_PAGE: usize = 2048;
+    const SUB_PAGE_SHIFT: usize = 11;
+    const CHUNKS_PER_PAGE: usize = PAGE / SUB_PAGE;
+    const _: () = assert!(1 << SUB_PAGE_SHIFT == SUB_PAGE);
+    const _: () = assert!(PAGE == CHUNKS_PER_PAGE * SUB_PAGE);
 
-        struct ChunkBuckets {
-            data: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>,
-            offsets: Vec<usize>,
+    struct ChunkBuckets {
+        data: Vec<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>,
+        offsets: Vec<usize>,
+    }
+    impl ChunkBuckets {
+        #[inline]
+        fn chunk(&self, chunk: usize) -> &[(KeyIdx, ReaderOp)] {
+            let start = self.offsets[chunk];
+            let end = self.offsets[chunk + 1];
+            // SAFETY: Every slot in `0..offsets[num_chunks]` was initialized during scatter.
+            unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start) }
         }
-        impl ChunkBuckets {
-            #[inline]
-            fn chunk(&self, chunk: usize) -> &[(KeyIdx, ReaderOp)] {
-                let start = self.offsets[chunk];
-                let end = self.offsets[chunk + 1];
-                // SAFETY: Every slot in `0..offsets[num_chunks]` was initialized during scatter.
-                unsafe {
-                    std::slice::from_raw_parts(self.data.as_ptr().add(start).cast(), end - start)
+    }
+    let num_chunks = keys.pages().len() * CHUNKS_PER_PAGE;
+    let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
+    let runs = ops
+        .par_chunks(records_per_run)
+        .map(|records| {
+            let mut counts = vec![0usize; num_chunks];
+            for &(slot, _) in records.iter().flatten() {
+                counts[(slot as usize) >> SUB_PAGE_SHIFT] += 1;
+            }
+            let mut offsets = Vec::with_capacity(num_chunks + 1);
+            let mut total = 0usize;
+            for &c in &counts {
+                offsets.push(total);
+                total += c;
+            }
+            offsets.push(total);
+            let mut write_pos = counts;
+            write_pos.copy_from_slice(&offsets[..num_chunks]);
+            let mut data = Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
+            #[allow(clippy::uninit_vec)]
+            // SAFETY: Every slot in `0..total` is written once in the scatter loop below.
+            unsafe {
+                data.set_len(total);
+            }
+            for &(slot, op) in records.iter().flatten() {
+                let chunk = (slot as usize) >> SUB_PAGE_SHIFT;
+                let idx = write_pos[chunk];
+                write_pos[chunk] = idx + 1;
+                data[idx].write((slot, op));
+            }
+            ChunkBuckets { data, offsets }
+        })
+        .collect::<Vec<_>>();
+    let reached = keys
+        .pages_mut()
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(page, page_slots)| {
+            let base_chunk = page * CHUNKS_PER_PAGE;
+            page_slots
+                .chunks_mut(SUB_PAGE)
+                .enumerate()
+                .map(move |(sub, slots)| (base_chunk + sub, slots))
+        })
+        .filter(|(chunk, _)| runs.iter().any(|run| !run.chunk(*chunk).is_empty()))
+        .collect::<Vec<_>>();
+    reached.into_par_iter().for_each_init(
+        || {
+            (
+                Vec::<(KeyIdx, ReaderOp)>::new(),
+                Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
+            )
+        },
+        |(small_ops, buf), (chunk, chunk_slots)| {
+            let cap: usize = runs.iter().map(|run| run.chunk(chunk).len()).sum();
+            let chunk_at = chunk << SUB_PAGE_SHIFT;
+            if cap <= 512 {
+                small_ops.clear();
+                small_ops.reserve(cap);
+                for run in &runs {
+                    small_ops.extend_from_slice(run.chunk(chunk));
+                }
+                small_ops.sort_by_key(|(slot, _)| *slot);
+                apply_page_ops(small_ops, chunk_at, chunk_slots);
+                return;
+            }
+            let mut counts = [0u32; SUB_PAGE];
+            for run in &runs {
+                for &(slot, _) in run.chunk(chunk) {
+                    counts[slot as usize - chunk_at] += 1;
                 }
             }
-        }
-        let num_chunks = self.keys.pages().len() * CHUNKS_PER_PAGE;
-        let records_per_run = ops.len().div_ceil(rayon::current_num_threads()).max(1);
-        let runs = ops
-            .par_chunks(records_per_run)
-            .map(|records| {
-                let mut counts = vec![0usize; num_chunks];
-                for &(slot, _) in records.iter().flatten() {
-                    counts[(slot as usize) >> SUB_PAGE_SHIFT] += 1;
+            let mut pos = [0usize; SUB_PAGE];
+            let mut sum = 0usize;
+            for i in 0..SUB_PAGE {
+                pos[i] = sum;
+                sum += counts[i] as usize;
+            }
+            buf.clear();
+            buf.reserve(cap);
+            #[allow(clippy::uninit_vec)]
+            // SAFETY: Every slot in `0..cap` is written once in the scatter loop below.
+            unsafe {
+                buf.set_len(cap);
+            }
+            for run in &runs {
+                for &(slot, op) in run.chunk(chunk) {
+                    let off = slot as usize - chunk_at;
+                    let dst = pos[off];
+                    pos[off] = dst + 1;
+                    buf[dst].write((slot, op));
                 }
-                let mut offsets = Vec::with_capacity(num_chunks + 1);
-                let mut total = 0usize;
-                for &c in &counts {
-                    offsets.push(total);
-                    total += c;
-                }
-                offsets.push(total);
-                let mut write_pos = counts;
-                write_pos.copy_from_slice(&offsets[..num_chunks]);
-                let mut data =
-                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::with_capacity(total);
-                #[allow(clippy::uninit_vec)]
-                // SAFETY: Every slot in `0..total` is written once in the scatter loop below.
-                unsafe {
-                    data.set_len(total);
-                }
-                for &(slot, op) in records.iter().flatten() {
-                    let chunk = (slot as usize) >> SUB_PAGE_SHIFT;
-                    let idx = write_pos[chunk];
-                    write_pos[chunk] = idx + 1;
-                    data[idx].write((slot, op));
-                }
-                ChunkBuckets { data, offsets }
-            })
-            .collect::<Vec<_>>();
-        let reached = self
-            .keys
-            .pages_mut()
-            .iter_mut()
-            .enumerate()
-            .flat_map(|(page, page_slots)| {
-                let base_chunk = page * CHUNKS_PER_PAGE;
-                page_slots
-                    .chunks_mut(SUB_PAGE)
-                    .enumerate()
-                    .map(move |(sub, slots)| (base_chunk + sub, slots))
-            })
-            .filter(|(chunk, _)| runs.iter().any(|run| !run.chunk(*chunk).is_empty()))
-            .collect::<Vec<_>>();
-        reached.into_par_iter().for_each_init(
-            || {
-                (
-                    Vec::<(KeyIdx, ReaderOp)>::new(),
-                    Vec::<std::mem::MaybeUninit<(KeyIdx, ReaderOp)>>::new(),
-                )
-            },
-            |(small_ops, buf), (chunk, chunk_slots)| {
-                let cap: usize = runs.iter().map(|run| run.chunk(chunk).len()).sum();
-                let chunk_at = chunk << SUB_PAGE_SHIFT;
-                if cap <= 512 {
-                    small_ops.clear();
-                    small_ops.reserve(cap);
-                    for run in &runs {
-                        small_ops.extend_from_slice(run.chunk(chunk));
-                    }
-                    small_ops.sort_by_key(|(slot, _)| *slot);
-                    apply_page_ops(small_ops, chunk_at, chunk_slots);
-                    return;
-                }
-                let mut counts = [0u32; SUB_PAGE];
-                for run in &runs {
-                    for &(slot, _) in run.chunk(chunk) {
-                        counts[slot as usize - chunk_at] += 1;
-                    }
-                }
-                let mut pos = [0usize; SUB_PAGE];
-                let mut sum = 0usize;
-                for i in 0..SUB_PAGE {
-                    pos[i] = sum;
-                    sum += counts[i] as usize;
-                }
-                buf.clear();
-                buf.reserve(cap);
-                #[allow(clippy::uninit_vec)]
-                // SAFETY: Every slot in `0..cap` is written once in the scatter loop below.
-                unsafe {
-                    buf.set_len(cap);
-                }
-                for run in &runs {
-                    for &(slot, op) in run.chunk(chunk) {
-                        let off = slot as usize - chunk_at;
-                        let dst = pos[off];
-                        pos[off] = dst + 1;
-                        buf[dst].write((slot, op));
-                    }
-                }
-                let chunk_ops: &[(KeyIdx, ReaderOp)] =
+            }
+            let chunk_ops: &[(KeyIdx, ReaderOp)] =
                     // SAFETY: Every slot in `0..cap` was initialized above.
                     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), cap) };
-                apply_page_ops(chunk_ops, chunk_at, chunk_slots);
-            },
-        );
-    }
+            apply_page_ops(chunk_ops, chunk_at, chunk_slots);
+        },
+    );
 }
 
 fn apply_page_ops(page_ops: &[(KeyIdx, ReaderOp)], page_at: usize, page_slots: &mut [KeySlot]) {
