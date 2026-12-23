@@ -93,7 +93,6 @@ pub(crate) fn apply_pre(
 ) {
     let Some(GmodFileMetadataResult {
         hook_metadata,
-        member_ranges,
         branch_ranges,
         annotation_realm,
         file_params,
@@ -168,8 +167,6 @@ pub(crate) fn apply_pre(
         },
         is_meta,
     );
-    db.get_gmod_infer_index_mut()
-        .set_member_realm_ranges(file_id, member_ranges);
     if let Some(file_params) = file_params
         && !file_params.is_empty()
     {

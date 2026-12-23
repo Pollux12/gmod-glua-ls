@@ -12,8 +12,8 @@ mod test;
 use std::{ops::Deref, sync::Arc};
 
 use glua_parser::{
-    LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaLiteralExpr, LuaLiteralToken,
-    LuaNameExpr, LuaSyntaxKind, LuaTableExpr, LuaVarExpr, NumberResult,
+    LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaLiteralExpr,
+    LuaLiteralToken, LuaNameExpr, LuaSyntaxKind, LuaTableExpr, LuaVarExpr, NumberResult,
 };
 #[cfg(test)]
 pub(crate) use infer_binary::CONSTANT_EXPR_CLASSIFICATIONS;
@@ -152,6 +152,14 @@ pub fn infer_expr(db: &DbIndex, cache: &mut LuaInferCache, expr: LuaExpr) -> Inf
     result
 }
 
+/// Whether `index_expr` is what another index expression indexes.
+fn is_index_prefix(index_expr: &LuaIndexExpr) -> bool {
+    index_expr
+        .get_parent::<LuaIndexExpr>()
+        .and_then(|parent| parent.get_prefix_expr())
+        .is_some_and(|prefix| prefix.syntax() == index_expr.syntax())
+}
+
 /// Infers `expr` on a memo miss. Returns the result and what to store for
 /// it: an entry, `Some(None)` to drop the key, or `None` to leave it as is.
 #[allow(clippy::option_option)]
@@ -163,10 +171,10 @@ fn infer_expr_miss(
 ) -> (InferResult, Option<Option<CacheEntry<LuaType>>>) {
     // for @as
     let file_id = cache.get_file_id();
-    let in_filed_syntax_id = InFiled::new(file_id, key);
+    let docs_alone = matches!(&expr, LuaExpr::IndexExpr(index) if !is_index_prefix(index));
     if let Some(bind_type_cache) = db
         .get_type_index()
-        .get_type_cache(&in_filed_syntax_id.into())
+        .get_expr_type_cache(InFiled::new(file_id, key), docs_alone)
     {
         let ty = bind_type_cache.as_type().clone();
         return (Ok(ty.clone()), Some(Some(CacheEntry::Cache(ty))));

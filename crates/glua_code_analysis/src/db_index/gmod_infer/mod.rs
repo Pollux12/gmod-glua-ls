@@ -17,7 +17,7 @@ use smol_str::SmolStr;
 
 use super::{GmodLoadIndex, GmodLoadStatus, GmodStateMask, LuaIndex};
 use crate::{
-    FileId, InFiled, LuaDeclId,
+    FileId, InFiled, LuaDeclId, LuaMemberId,
     db_index::derivation::{self, FactKey, Fingerprint},
 };
 
@@ -584,7 +584,6 @@ impl GmodInferIndex {
                     self.system_file_metadata.get(file_id),
                     self.realm_inputs.get(file_id),
                     self.gm_method_realm_annotations.get(file_id),
-                    self.member_realm_ranges.get(file_id),
                     self.fileparam_index.get(file_id),
                     self.scoped_class_info.get(file_id),
                 );
@@ -594,7 +593,6 @@ impl GmodInferIndex {
                     && slots.3.is_none()
                     && slots.4.is_none()
                     && slots.5.is_none()
-                    && slots.6.is_none()
                 {
                     derivation::ABSENT
                 } else {
@@ -1169,18 +1167,18 @@ impl GmodInferIndex {
     /// [`has_member_realm_ranges`](Self::has_member_realm_ranges) report the
     /// scanned-and-empty file as never scanned, which is the one thing it exists
     /// to tell apart. Removal of the file's entries is
-    /// [`LuaIndex::remove`](crate::LuaIndex::remove)'s job.
+    /// [`LuaIndex::remove`](crate::LuaIndex::remove)'s job. The file's source
+    /// layer writes them, so its own derivations read them without a record.
     pub fn set_member_realm_ranges(&mut self, file_id: FileId, mut ranges: Vec<GmodRealmRange>) {
-        derivation::note_write(|| FactKey::GmodInferFile(file_id));
+        derivation::note_write(|| FactKey::DeclTree(file_id));
         ranges.sort_by_key(|r| r.range.start());
         self.member_realm_ranges.insert(file_id, ranges);
     }
 
-    /// Returns `true` if gmod_pre already populated member realm ranges for this file.
-    /// Use as a guard before calling `get_member_annotation_realm_at_offset` to distinguish
-    /// "no ranges for this file" (pre ran, file had none) from "pre not yet run" (fall back).
+    /// Whether the file's source layer recorded its `---@realm` ranges, an
+    /// empty list included.
     pub fn has_member_realm_ranges(&self, file_id: &FileId) -> bool {
-        derivation::note_file_fact_read(derivation::FileFact::GmodInferFile, *file_id);
+        derivation::note_file_fact_read(derivation::FileFact::DeclTree, *file_id);
         self.member_realm_ranges.contains_key(file_id)
     }
 
@@ -1192,6 +1190,19 @@ impl GmodInferIndex {
     ) -> Option<GmodRealm> {
         derivation::note_member_realm_at_read(*file_id, offset);
         member_realm_at(self.member_realm_ranges.get(file_id), offset)
+    }
+
+    /// `---@realm` covering the member `id`, part of its
+    /// [`FactKey::MemberObject`].
+    pub fn get_member_annotation_realm(&self, id: LuaMemberId) -> Option<GmodRealm> {
+        if !derivation::evaluates_file(id.file_id) {
+            derivation::note_member_object_read(id);
+        }
+        self.annotated_member_realm(id)
+    }
+
+    pub(crate) fn annotated_member_realm(&self, id: LuaMemberId) -> Option<GmodRealm> {
+        member_realm_at(self.member_realm_ranges.get(&id.file_id), id.get_position())
     }
 
     pub fn set_file_params(&mut self, file_id: FileId, params: Vec<(String, String)>) {
@@ -1351,7 +1362,6 @@ impl GmodInferIndex {
         derivation::note_write(|| FactKey::GmodInferFile(file_id));
         self.realm_inputs.remove(&file_id);
         self.gm_method_realm_annotations.remove(&file_id);
-        self.member_realm_ranges.remove(&file_id);
         self.fileparam_index.remove(&file_id);
     }
 }
@@ -1361,6 +1371,9 @@ impl LuaIndex for GmodInferIndex {
     /// it whole when it runs again.
     fn remove(&mut self, file_id: FileId) {
         self.reset_file_metadata(file_id);
+        if self.member_realm_ranges.remove(&file_id).is_some() {
+            derivation::note_write(|| FactKey::DeclTree(file_id));
+        }
         self.scoped_class_info.remove(&file_id);
         if self.loader_class_bindings.remove(&file_id).is_some() {
             derivation::note_write(|| FactKey::GmodLoaderBindings(file_id));
@@ -1375,12 +1388,14 @@ impl LuaIndex for GmodInferIndex {
                 .chain(self.system_file_metadata.keys())
                 .chain(self.realm_file_metadata.keys())
                 .chain(self.gm_method_realm_annotations.keys())
-                .chain(self.member_realm_ranges.keys())
                 .chain(self.fileparam_index.keys())
                 .chain(self.scoped_class_info.keys())
             {
                 derivation::note_write(|| FactKey::GmodInferFile(*file_id));
                 derivation::note_write(|| FactKey::GmodRealm(*file_id));
+            }
+            for file_id in self.member_realm_ranges.keys() {
+                derivation::note_write(|| FactKey::DeclTree(*file_id));
             }
         }
         derivation::note_write(|| FactKey::GmodInferScan);

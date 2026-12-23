@@ -72,8 +72,8 @@ fn member_has_documented_default(
 ) -> bool {
     if property_owner_id.is_some_and(|owner_id| {
         db.get_property_index()
-            .get_property(owner_id)
-            .is_some_and(|property| property.default_value().is_some())
+            .get_default_value(owner_id)
+            .is_some()
     }) {
         return true;
     }
@@ -81,8 +81,8 @@ fn member_has_documented_default(
     match member_type {
         Some(LuaType::Signature(signature_id)) => db
             .get_property_index()
-            .get_property(&LuaSemanticDeclId::Signature(signature_id.clone()))
-            .is_some_and(|property| property.default_value().is_some()),
+            .get_default_value(&LuaSemanticDeclId::Signature(signature_id.clone()))
+            .is_some(),
         _ => false,
     }
 }

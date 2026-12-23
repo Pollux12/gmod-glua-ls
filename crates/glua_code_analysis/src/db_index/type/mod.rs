@@ -20,6 +20,7 @@ use crate::{
 };
 use flagset::FlagSet;
 pub use generic_param::GenericParam;
+use glua_parser::{LuaAstNode, LuaCallExpr, LuaSyntaxId, LuaSyntaxKind};
 pub use humanize_type::{
     DEFAULT_DETAIL_MEMBER_DISPLAY_COUNT, RenderLevel, format_union_type, humanize_member_key_name,
     humanize_type,
@@ -1615,6 +1616,9 @@ pub struct LuaTypeIndex {
     /// Each owner's cache and metadata as the source layer left them; a reset
     /// restores these. See [`derivation::writes_source`].
     source_types: CowShards<CompactTypeOwner, (LuaTypeCache, Option<LuaTypeFactMetadata>)>,
+    /// The calls holding a type other than their source layer's; see
+    /// [`FactKey::CallTypes`].
+    derived_call_types: CowShards<CompactTypeOwner, ()>,
     /// The locations the source layer declared each type decl at. Doc-time
     /// name resolution only sees these, so a class a derivation registers
     /// never changes how a file's annotations resolve.
@@ -1665,6 +1669,20 @@ fn note_type_written(owner: &LuaTypeOwner) {
     } else {
         derivation::note_write(|| FactKey::type_cache(owner));
     }
+}
+
+/// Whether a derivation, not only a doc tag, can type the expression `id`: a
+/// call returning a class it registered, a table literal it registered, or an
+/// index expression other index expressions read through.
+fn derivations_type(id: LuaSyntaxId) -> bool {
+    LuaCallExpr::can_cast(id.get_kind())
+        || matches!(
+            id.get_kind(),
+            LuaSyntaxKind::TableArrayExpr
+                | LuaSyntaxKind::TableObjectExpr
+                | LuaSyntaxKind::TableEmptyExpr
+                | LuaSyntaxKind::IndexExpr
+        )
 }
 
 /// The layer holding a type-index entry: `None` for the source layer, else
@@ -1742,6 +1760,7 @@ impl LuaTypeIndex {
             definition_facts: Default::default(),
             decl_scan_fingerprint: derivation::ABSENT,
             source_types: Default::default(),
+            derived_call_types: Default::default(),
             source_decl_locations: Default::default(),
             derived_contributions: Default::default(),
             location_holders: Default::default(),
@@ -3019,6 +3038,31 @@ impl LuaTypeIndex {
         self.source_types.get(&key).map(|(cache, _)| cache)
     }
 
+    /// The type bound to the expression `id` itself. Of an expression of the
+    /// evaluated file that only a doc tag can type, which `docs_alone` says,
+    /// the read goes unrecorded: the tag is part of the file's source layer.
+    pub(crate) fn get_expr_type_cache(
+        &self,
+        id: InFiled<LuaSyntaxId>,
+        docs_alone: bool,
+    ) -> Option<&LuaTypeCache> {
+        let (file_id, syntax_id) = (id.file_id, id.value);
+        let owner = LuaTypeOwner::SyntaxId(id);
+        if !derivation::evaluates_file(file_id) {
+            return self.read_type_cache(&owner);
+        }
+        let key = CompactTypeOwner::from_owner(&owner);
+        if !docs_alone && derivations_type(syntax_id) {
+            if !LuaCallExpr::can_cast(syntax_id.get_kind())
+                || self.derived_call_types.contains_key(&key)
+            {
+                return self.read_type_cache(&owner);
+            }
+            derivation::note_file_fact_read(derivation::FileFact::CallTypes, file_id);
+        }
+        self.types.get(&key).map(|stored| &stored.cache)
+    }
+
     fn read_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
         self.read_type::<false>(owner).0
     }
@@ -3047,12 +3091,12 @@ impl LuaTypeIndex {
         } else {
             derivation::note_type_cache_read(owner);
         }
-        let statement = self.statement_type(owner);
-        let recomputes = stored.map_or_else(
-            || derivation::recomputes(FactKey::type_cache(owner)),
-            |stored| stored.read.recomputes(owner),
-        );
-        let statement = statement.filter(|_| recomputes);
+        let statement = self.statement_type(owner).filter(|_| {
+            stored.map_or_else(
+                || derivation::recomputes(FactKey::type_cache(owner)),
+                |stored| stored.read.recomputes(owner),
+            )
+        });
         let metadata = match statement {
             Some(statement) => statement.metadata.as_ref(),
             None if WITH_METADATA || (stored.is_some() && derivation::tracks_fallback_reads()) => {
@@ -3143,6 +3187,32 @@ impl LuaTypeIndex {
             .or_default()
             .insert(key, statement);
         derivation::note_write(|| FactKey::TypeFallbacks(file_id));
+    }
+
+    /// Keeps [`Self::derived_call_types`] in step with a write of `owner`'s
+    /// type.
+    fn file_derived_call_type(&mut self, owner: &LuaTypeOwner) {
+        let LuaTypeOwner::SyntaxId(id) = owner else {
+            return;
+        };
+        let key = CompactTypeOwner::from_owner(owner);
+        let stored = self.types.get(&key).map(|stored| &stored.cache);
+        let derived = stored != self.source_types.get(&key).map(|(cache, _)| cache);
+        debug_assert!(
+            !derived || derivations_type(id.value),
+            "a derivation typed {id:?}, which its file reads without a record"
+        );
+        if !LuaCallExpr::can_cast(id.value.get_kind()) {
+            return;
+        }
+        let moved = if derived {
+            self.derived_call_types.insert(key, ()).is_none()
+        } else {
+            self.derived_call_types.remove(&key).is_some()
+        };
+        if moved {
+            derivation::note_write(|| FactKey::CallTypes(id.file_id));
+        }
     }
 
     /// Replaces what the statements left under the fallback covering `owner`.
@@ -3315,6 +3385,7 @@ impl LuaTypeIndex {
     /// just landed belongs to the source layer.
     fn record_source_write(&mut self, owner: &LuaTypeOwner) {
         if !derivation::writes_source() {
+            self.file_derived_call_type(owner);
             return;
         }
         let key = CompactTypeOwner::from_owner(owner);
@@ -3328,6 +3399,7 @@ impl LuaTypeIndex {
                 self.source_types.remove(&key);
             }
         }
+        self.file_derived_call_type(owner);
     }
 
     /// Restores `owner` to its source value, dropping whatever derivations
@@ -3380,6 +3452,7 @@ impl LuaTypeIndex {
                 }
             }
         }
+        self.file_derived_call_type(owner);
     }
 
     pub(crate) fn reset_decl_claim(&mut self, decl_id: &LuaDeclId) {
@@ -3933,6 +4006,17 @@ impl LuaTypeIndex {
             };
         }
         match key {
+            FactKey::CallTypes(file_id) => {
+                let mut calls = self
+                    .derived_call_types
+                    .file_entries(*file_id)
+                    .map(|(key, _)| derivation::fingerprint_of(&key.to_owner()))
+                    .peekable();
+                if calls.peek().is_none() {
+                    return derivation::ABSENT;
+                }
+                calls.fold(0, Fingerprint::wrapping_add).max(1)
+            }
             FactKey::TypeFallbacks(file_id) => {
                 self.fallbacks
                     .get(file_id)
@@ -4391,6 +4475,7 @@ impl LuaIndex for LuaTypeIndex {
         self.other_sub_types.clear();
         self.types.clear();
         self.source_types.clear();
+        self.derived_call_types.clear();
         self.source_decl_locations.clear();
         self.derived_contributions.clear();
         self.location_holders.clear();
@@ -4546,6 +4631,15 @@ impl LuaTypeIndex {
             self.drop_fact_refs(&type_owner);
             self.source_types.remove(&key);
         }
+        let derived_call_types: Vec<CompactTypeOwner> = self
+            .derived_call_types
+            .file_entries(file_id)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in derived_call_types {
+            self.derived_call_types.remove(&key);
+            derivation::note_write(|| FactKey::CallTypes(file_id));
+        }
 
         let collection_members: Vec<LuaMemberId> = self
             .member_collection_bases
@@ -4604,6 +4698,10 @@ impl LuaTypeIndex {
         }
         for file_id in self.fallbacks.keys() {
             derivation::note_write(|| FactKey::TypeFallbacks(*file_id));
+        }
+        for key in self.derived_call_types.keys() {
+            let file_id = key.to_owner().get_file_id();
+            derivation::note_write(|| FactKey::CallTypes(file_id));
         }
         for decl_id in self.decl_write_claims.keys() {
             derivation::note_write(|| FactKey::DeclClaim(*decl_id));
@@ -6039,6 +6137,7 @@ crate::db_index::cow_shards::task_fork_fields!(LuaTypeIndex {
     definition_facts,
     decl_scan_fingerprint => crate::db_index::cow_shards::rebuilt,
     source_types,
+    derived_call_types,
     source_decl_locations,
     derived_contributions,
     location_holders,

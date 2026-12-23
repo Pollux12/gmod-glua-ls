@@ -1554,6 +1554,7 @@ struct SourceTail {
     role_mentions: Option<Arc<[smol_str::SmolStr]>>,
     syntax_derivations: Vec<derivation::DerivationId>,
     static_table_fields: Vec<derive::SourceTableField>,
+    member_realm_ranges: Option<Vec<crate::GmodRealmRange>>,
 }
 
 /// `file_id`'s source tail, once every file has declared. Reads only facts of
@@ -1573,6 +1574,7 @@ fn source_tail(db: &DbIndex, file_id: FileId) -> SourceTail {
         role_mentions: gmod::collect_role_mentions(db, file_id, &root),
         syntax_derivations,
         static_table_fields,
+        member_realm_ranges: gmod::collect_member_realm_ranges(db, file_id, &root),
     }
 }
 
@@ -1664,6 +1666,10 @@ fn document_source(
     }
     if let Some((summaries, fingerprint)) = tail.summaries {
         db.set_function_summaries(file_id, summaries, fingerprint);
+    }
+    if let Some(ranges) = tail.member_realm_ranges {
+        db.get_gmod_infer_index_mut()
+            .set_member_realm_ranges(file_id, ranges);
     }
     if let Some(mentions) = tail.role_mentions {
         db.set_role_mentions(file_id, mentions);

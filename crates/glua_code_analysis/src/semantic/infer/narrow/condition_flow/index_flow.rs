@@ -873,10 +873,7 @@ fn type_member_usable_at_caller_mask(
     let gmod_infer = db.get_gmod_infer_index();
     decls.iter().any(|member| {
         let member_realm = gmod_infer
-            .get_member_annotation_realm_at_offset(
-                &member.get_file_id(),
-                member.get_range().start(),
-            )
+            .get_member_annotation_realm(member.get_id())
             .unwrap_or_else(|| {
                 gmod_infer.get_realm_at_offset(&member.get_file_id(), member.get_range().start())
             });

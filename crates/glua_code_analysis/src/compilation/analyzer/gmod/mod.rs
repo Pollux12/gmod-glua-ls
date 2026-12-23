@@ -2269,8 +2269,6 @@ pub(crate) struct GmodFileMetadataResult {
         GmodSystemFileMetadata,
         Vec<(String, GmodRealm)>,
     )>,
-    /// `---@realm` member ranges (only populated when `keywords.has_realm_anno`).
-    member_ranges: Vec<GmodRealmRange>,
     /// Branch realm ranges (only populated when `keywords.has_realm_branch`).
     branch_ranges: Vec<GmodRealmRange>,
     /// File-level realm annotation (only when `keywords.has_realm_anno`).
@@ -2338,7 +2336,6 @@ fn collect_file_gmod_metadata(
     else {
         return GmodFileMetadataResult {
             hook_metadata: None,
-            member_ranges: Vec::new(),
             branch_ranges: Vec::new(),
             annotation_realm: None,
             file_params: None,
@@ -2359,14 +2356,10 @@ fn collect_file_gmod_metadata(
         Vec::new()
     };
 
-    let (annotation_realm, member_ranges) = if keywords.has_realm_anno {
-        (
-            collect_realm_annotation(&root),
-            collect_member_realm_ranges(&root),
-        )
-    } else {
-        (None, Vec::new())
-    };
+    let annotation_realm = keywords
+        .has_realm_anno
+        .then(|| collect_realm_annotation(&root))
+        .flatten();
 
     // @fileparam is extremely rare; only scan if file content contains it.
     let file_params = if content.is_some_and(|c| c.contains("@fileparam")) {
@@ -2377,7 +2370,6 @@ fn collect_file_gmod_metadata(
 
     GmodFileMetadataResult {
         hook_metadata,
-        member_ranges,
         branch_ranges,
         annotation_realm,
         file_params,
@@ -11819,9 +11811,24 @@ fn realm_from_doc_tag(tag: &LuaDocTagRealm) -> Option<GmodRealm> {
     }
 }
 
-/// Collect `---@realm` ranges from func/local-func decls in `root`.
-fn collect_member_realm_ranges(root: &LuaChunk) -> Vec<GmodRealmRange> {
+/// The `---@realm` ranges of `file_id`'s function declarations, or `None`
+/// with gmod disabled.
+pub(crate) fn collect_member_realm_ranges(
+    db: &DbIndex,
+    file_id: FileId,
+    root: &LuaChunk,
+) -> Option<Vec<GmodRealmRange>> {
+    if !db.get_emmyrc().gmod.enabled {
+        return None;
+    }
     let mut ranges = Vec::new();
+    if db
+        .get_vfs()
+        .get_file_content(&file_id)
+        .is_none_or(|content| !content.contains("@realm"))
+    {
+        return Some(ranges);
+    }
     // Single descendants walk: FuncStat and LocalFuncStat both contribute.
     for node in root.syntax().descendants() {
         if let Some(func_stat) = LuaFuncStat::cast(node.clone()) {
@@ -11846,7 +11853,7 @@ fn collect_member_realm_ranges(root: &LuaChunk) -> Vec<GmodRealmRange> {
             }
         }
     }
-    ranges
+    Some(ranges)
 }
 
 /// Extract realm narrowing from a single if-statement, handling if/elseif/else clauses.

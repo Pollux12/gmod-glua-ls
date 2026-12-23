@@ -1758,7 +1758,7 @@ fn member_effective_realm(
     member_id: &LuaMemberId,
 ) -> GmodRealm {
     infer_index
-        .get_member_annotation_realm_at_offset(&member_id.file_id, member_id.get_position())
+        .get_member_annotation_realm(*member_id)
         .unwrap_or_else(|| {
             infer_index.get_realm_at_offset(&member_id.file_id, member_id.get_position())
         })
@@ -1960,11 +1960,7 @@ enum MemberSemanticDeclResolveState {
 }
 
 fn check_member_version(db: &DbIndex, semantic_id: LuaSemanticDeclId) -> bool {
-    let Some(property) = db.get_property_index().get_property(&semantic_id) else {
-        return true;
-    };
-
-    if let Some(version) = property.version_conds() {
+    if let Some(version) = db.get_property_index().get_version_conds(&semantic_id) {
         let version_number = db.get_emmyrc().runtime.version.to_lua_version_number();
         return version.iter().any(|cond| cond.check(&version_number));
     }

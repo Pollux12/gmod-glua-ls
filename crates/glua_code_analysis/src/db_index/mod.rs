@@ -688,6 +688,7 @@ impl DbIndex {
             K::TypeCacheDecl(_)
             | K::TypeCacheMember(_)
             | K::TypeCacheSyntax(_)
+            | K::CallTypes(_)
             | K::TypeFallbacks(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)
@@ -727,8 +728,18 @@ impl DbIndex {
             K::Decl(_) | K::DeclTree(_) | K::DeclContrib(_) => {
                 self.decl_index.fact_fingerprint(key)
             }
+            K::MemberObject(id) => {
+                let id = id.to_id();
+                match self.members_index.fact_fingerprint(key) {
+                    derivation::ABSENT => derivation::ABSENT,
+                    object => derivation::fingerprint_of(&(
+                        object,
+                        self.property_index.member_docs(id),
+                        self.gmod_infer_index.annotated_member_realm(id),
+                    )),
+                }
+            }
             K::Member(_)
-            | K::MemberObject(_)
             | K::MemberHome(_)
             | K::MemberTransfer(_)
             | K::MemberMarks(_)

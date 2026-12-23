@@ -458,6 +458,9 @@ pub enum FactKey {
     TypeCacheMember(CompactMemberId),
     /// A stored syntax-id type and its fact metadata.
     TypeCacheSyntax(CompactSyntaxId),
+    /// Which of a file's calls hold a type its source layer did not write:
+    /// what a derivation of the file itself reads for a call that holds none.
+    CallTypes(FileId),
     /// The types a file's local fallbacks published over what its statements
     /// left (see [`writes_fallback_of`]).
     TypeFallbacks(FileId),
@@ -1446,6 +1449,7 @@ impl FactKey {
             self,
             FactKey::GmodRealm(_)
                 | FactKey::GmodInferFile(_)
+                | FactKey::DeclTree(_)
                 | FactKey::Member(_)
                 | FactKey::Signature(_)
                 | FactKey::ReferencesByName(_)
@@ -1491,9 +1495,10 @@ impl FactKey {
     pub fn base(&self) -> Option<FactKey> {
         match self {
             FactKey::GmodRealmAt(file_id, _) => Some(FactKey::GmodRealm(*file_id)),
-            FactKey::GmodMemberRealmAt(file_id, _)
-            | FactKey::GmodRealmInputs(file_id)
-            | FactKey::GmodHookEmits(file_id) => Some(FactKey::GmodInferFile(*file_id)),
+            FactKey::GmodMemberRealmAt(file_id, _) => Some(FactKey::DeclTree(*file_id)),
+            FactKey::GmodRealmInputs(file_id) | FactKey::GmodHookEmits(file_id) => {
+                Some(FactKey::GmodInferFile(*file_id))
+            }
             FactKey::SpecialCallSignature(signature_id) => Some(FactKey::Signature(*signature_id)),
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
@@ -1631,6 +1636,7 @@ impl FactKey {
             | K::CallSiteFile(file_id)
             | K::CallSiteCallbacks(file_id)
             | K::TypeFallbacks(file_id)
+            | K::CallTypes(file_id)
             | K::DerivedReferences(file_id)
             | K::FileText(file_id)
             | K::FilePath(file_id) => Some(*file_id),
@@ -3402,10 +3408,36 @@ pub enum FileFact {
     FunctionSummaries,
     FilePath,
     GmodLoaderBindings,
+    CallTypes,
+}
+
+impl FileFact {
+    /// Whether only the file's source layer writes the fact; see
+    /// [`FactKey::is_file_source`].
+    fn is_file_source(self) -> bool {
+        matches!(
+            self,
+            Self::ModuleMeta
+                | Self::References
+                | Self::FlowTree
+                | Self::DeclTree
+                | Self::FunctionSummaries
+        )
+    }
+}
+
+/// Whether the evaluation recording on this thread belongs to `file_id`. What
+/// that file's source layer alone writes is then not a read: a change of it
+/// replaces the file's derivations.
+pub(crate) fn evaluates_file(file_id: FileId) -> bool {
+    current().is_some_and(|id| id.file_id == file_id)
 }
 
 /// Records a read of `file_id`'s `fact`.
 pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
+    if fact.is_file_source() && evaluates_file(file_id) {
+        return;
+    }
     note_read_by((fact as u8, u128::from(file_id.id)), || match fact {
         FileFact::GmodRealm => FactKey::GmodRealm(file_id),
         FileFact::GmodInferFile => FactKey::GmodInferFile(file_id),
@@ -3417,6 +3449,7 @@ pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
         FileFact::FunctionSummaries => FactKey::FunctionSummaries(file_id),
         FileFact::FilePath => FactKey::FilePath(file_id),
         FileFact::GmodLoaderBindings => FactKey::GmodLoaderBindings(file_id),
+        FileFact::CallTypes => FactKey::CallTypes(file_id),
     });
 }
 
@@ -3510,7 +3543,7 @@ fn file_position(file_id: FileId, position: TextSize) -> u128 {
 pub fn note_realm_at_read(file_id: FileId, offset: TextSize) {
     // A derivation's own file's realm moves as a whole for it: an edit of the
     // file replaces its derivations, and the load graph moves every offset.
-    if current().is_some_and(|id| id.file_id == file_id) {
+    if evaluates_file(file_id) {
         note_file_fact_read(FileFact::GmodRealm, file_id);
         return;
     }
@@ -3529,6 +3562,9 @@ pub fn note_realm_inputs_read(file_id: FileId) {
 /// Records a read of the `---@realm` annotation covering `offset` in
 /// `file_id`.
 pub fn note_member_realm_at_read(file_id: FileId, offset: TextSize) {
+    if evaluates_file(file_id) {
+        return;
+    }
     note_read_by((u8::MAX - 10, file_position(file_id, offset)), || {
         FactKey::GmodMemberRealmAt(file_id, offset)
     });
@@ -3567,7 +3603,7 @@ pub fn note_member_marks_read(id: LuaMemberId) {
 }
 
 /// Records a read of the member object `id` alone: its key, feature and
-/// global id.
+/// global id, with what its docs and realm annotation tell inference.
 pub fn note_member_object_read(id: LuaMemberId) {
     note_member_read(u8::MAX - 20, &id, || FactKey::member_object(id));
 }
