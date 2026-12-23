@@ -2052,6 +2052,7 @@ impl Engine {
                 SUPERSTEP_ENTRIES
             }
         };
+        let entries_limit = entries_limit.div_ceil(entry_weight(rank));
         let (taken, cut) = crate::profile::phase("dispatch: take rank", || {
             self.worklist
                 .take_rank_bounded(rank, entries_limit, SUPERSTEP_MAX_FILES)
@@ -6608,6 +6609,16 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
 const SUPERSTEP_ENTRIES: usize = 16_384;
+
+/// How many entries of [`SUPERSTEP_ENTRIES`] one at `rank` counts for: a pass
+/// over a whole file records as much as the file's statements do.
+fn entry_weight(rank: u8) -> usize {
+    if rank == DerivationKind::LocalFallbacks.rank() {
+        32
+    } else {
+        1
+    }
+}
 
 /// Whether a superstep at `rank` lets go of the memos of the files it finished
 /// before it installs what they wrote, rather than after.
