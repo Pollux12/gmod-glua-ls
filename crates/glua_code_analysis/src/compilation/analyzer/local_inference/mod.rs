@@ -2249,22 +2249,24 @@ fn truthy_guard_for_closure(
     if truthy_exprs.is_empty() {
         return None;
     }
+    let yields_guard = |return_type: &LuaType| {
+        let return_type = match return_type {
+            LuaType::Variadic(values) => values.get_type(0).unwrap_or(&LuaType::Nil),
+            typ => typ,
+        };
+        type_is_boolean(return_type) || truthy_exprs.iter().all(|expr| is_and_chain(expr))
+    };
+    let is_return_inferred = signature.resolve_return == SignatureReturnStatus::UnResolve;
+    if !is_return_inferred && !yields_guard(&signature.return_docs.first()?.type_ref) {
+        return None;
+    }
     let returns = super::lua::analyze_return_point(
         db,
         context.infer_manager.get_infer_cache(file_id),
         &return_points,
     )
     .ok()?;
-    let return_type = if signature.resolve_return == SignatureReturnStatus::UnResolve {
-        returns.first()?.type_ref.clone()
-    } else {
-        signature.return_docs.first()?.type_ref.clone()
-    };
-    let return_type = match return_type {
-        LuaType::Variadic(values) => values.get_type(0).cloned().unwrap_or(LuaType::Nil),
-        typ => typ,
-    };
-    if !type_is_boolean(&return_type) && !truthy_exprs.iter().all(|expr| is_and_chain(expr)) {
+    if is_return_inferred && !yields_guard(&returns.first()?.type_ref) {
         return None;
     }
     let candidates = guard_subject_candidates(
@@ -2323,6 +2325,10 @@ fn asserted_params(
                 return None;
             }
             let var_ref_id = VarRefId::VarRef(decl_id);
+            let declared = get_var_ref_type(db, cache, &var_ref_id).ok()?;
+            if declared.is_any() {
+                return None;
+            }
             let mut exit_types = returns
                 .iter()
                 .map(|return_stat| {
@@ -2338,10 +2344,8 @@ fn asserted_params(
             if exit_types.is_empty() {
                 return None;
             }
-            let declared = get_var_ref_type(db, cache, &var_ref_id).ok()?;
             let narrowed_type = LuaType::from_vec(exit_types);
             if narrowed_type == declared
-                || declared.is_any()
                 || narrowed_type.is_any()
                 || narrowed_type.is_unknown()
                 || narrowed_type.is_nil()
