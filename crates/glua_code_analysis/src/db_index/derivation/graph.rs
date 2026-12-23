@@ -4014,38 +4014,50 @@ impl ReaderGraph {
             let mut producers = Vec::with_capacity(total(|part| part.producers.len()));
             let mut records = Vec::with_capacity(total(|part| part.records.len()));
             let mut ops = Vec::with_capacity(parts.len());
-            let mut dropped = dropped_producers;
-            let mut unsorted_files = FxHashSet::default();
+            let mut noted = Vec::with_capacity(parts.len());
             for part in parts {
                 released.extend(part.released);
                 producers.extend(part.producers);
                 records.extend(part.records);
                 ops.push(part.ops);
-                if let Some(dropped) = dropped.as_deref_mut() {
-                    for (key, id) in part.dropped {
-                        dropped.entry(key).or_default().push(id);
+                noted.push((part.dropped, part.foreign, part.first));
+            }
+            let Self {
+                derivations,
+                table,
+                by_file,
+                foreign_producers,
+                ..
+            } = self;
+            let note = move || {
+                let mut dropped_producers = dropped_producers;
+                let mut unsorted_files = FxHashSet::default();
+                for (dropped, foreign, first) in noted {
+                    if let Some(dropped_producers) = dropped_producers.as_deref_mut() {
+                        for (key, id) in dropped {
+                            dropped_producers.entry(key).or_default().push(id);
+                        }
+                    }
+                    for (owner, deriv, op) in foreign {
+                        count_foreign(foreign_producers, owner, deriv, op);
+                    }
+                    for (file_id, deriv) in first {
+                        let derivs = by_file.entry(file_id).or_default();
+                        if derivs.last().is_some_and(|last| *last >= deriv) {
+                            unsorted_files.insert(file_id);
+                        }
+                        derivs.push(deriv);
                     }
                 }
-                for (owner, deriv, op) in part.foreign {
-                    self.count_foreign(owner, deriv, op);
+                for file_id in unsorted_files {
+                    by_file
+                        .get_mut(&file_id)
+                        .expect("a filed record")
+                        .sort_unstable();
                 }
-                for (file_id, deriv) in part.first {
-                    let derivs = self.by_file.entry(file_id).or_default();
-                    if derivs.last().is_some_and(|last| *last >= deriv) {
-                        unsorted_files.insert(file_id);
-                    }
-                    derivs.push(deriv);
-                }
-            }
-            for file_id in unsorted_files {
-                self.by_file
-                    .get_mut(&file_id)
-                    .expect("a filed record")
-                    .sort_unstable();
-            }
-            let (derivations, table) = (&mut self.derivations, &mut self.table);
-            rayon::join(
-                || {
+            };
+            let keep = || {
+                rayon::join(note, || {
                     records.par_sort_unstable_by_key(|(deriv, _)| *deriv);
                     reached_runs(derivations, &mut records, |(deriv, _)| *deriv)
                         .into_par_iter()
@@ -4054,43 +4066,13 @@ impl ReaderGraph {
                                 slots[*deriv as usize - base].record = Some(std::mem::take(record));
                             }
                         });
-                },
-                || {
-                    table.apply_producer_ops(producers);
-                    crate::profile::phase("records: apply reader ops", || {
-                        table.apply_reader_ops(ops)
-                    });
-                },
-            );
+                })
+            };
+            rayon::join(keep, || {
+                table.apply_producer_ops(producers);
+                crate::profile::phase("records: apply reader ops", || table.apply_reader_ops(ops));
+            });
         });
-    }
-
-    /// Counts `deriv` as producing one more, or one fewer, of the keys file
-    /// `owner` owns, which is not its own.
-    fn count_foreign(&mut self, owner: FileId, deriv: DerivIdx, op: ProducerOp) {
-        match op {
-            ProducerOp::Add => {
-                *self
-                    .foreign_producers
-                    .entry(owner)
-                    .or_default()
-                    .entry(deriv)
-                    .or_default() += 1;
-            }
-            ProducerOp::Remove => {
-                if let Some(derivs) = self.foreign_producers.get_mut(&owner)
-                    && let Some(count) = derivs.get_mut(&deriv)
-                {
-                    *count -= 1;
-                    if *count == 0 {
-                        derivs.remove(&deriv);
-                        if derivs.is_empty() {
-                            self.foreign_producers.remove(&owner);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Interns the outputs of `record`, which is `deriv`'s, at `now`.
@@ -5867,7 +5849,7 @@ impl ReaderGraph {
         if let Some(owner) = self.key(key).owning_file()
             && owner != file_id
         {
-            self.count_foreign(owner, deriv, ProducerOp::Add);
+            count_foreign(&mut self.foreign_producers, owner, deriv, ProducerOp::Add);
         }
     }
 
@@ -5877,7 +5859,12 @@ impl ReaderGraph {
         if let Some(owner) = self.key(key).owning_file()
             && owner != file_id
         {
-            self.count_foreign(owner, deriv, ProducerOp::Remove);
+            count_foreign(
+                &mut self.foreign_producers,
+                owner,
+                deriv,
+                ProducerOp::Remove,
+            );
         }
     }
 
@@ -6191,6 +6178,34 @@ const RECORDS_PER_JOB: usize = 32;
 enum ProducerOp {
     Add,
     Remove,
+}
+
+/// Counts in `foreign` `deriv` as producing one more, or one fewer, of the keys
+/// file `owner` owns, which is not its own.
+fn count_foreign(
+    foreign: &mut FxHashMap<FileId, FxHashMap<DerivIdx, u32>>,
+    owner: FileId,
+    deriv: DerivIdx,
+    op: ProducerOp,
+) {
+    match op {
+        ProducerOp::Add => {
+            *foreign.entry(owner).or_default().entry(deriv).or_default() += 1;
+        }
+        ProducerOp::Remove => {
+            if let Some(derivs) = foreign.get_mut(&owner)
+                && let Some(count) = derivs.get_mut(&deriv)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    derivs.remove(&deriv);
+                    if derivs.is_empty() {
+                        foreign.remove(&owner);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn files_in_parts() -> bool {
