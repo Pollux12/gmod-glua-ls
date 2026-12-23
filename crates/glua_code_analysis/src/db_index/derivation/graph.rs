@@ -1295,10 +1295,170 @@ impl std::fmt::Debug for CompactGroup {
     }
 }
 
+/// The reader count past which a group is kept in chunks.
+const LONG_GROUP: usize = 1024;
+/// How many readers a chunk of a [`LongGroup`] starts with, and at most holds.
+const CHUNK_READERS: usize = 256;
+const MAX_CHUNK_READERS: usize = 2 * CHUNK_READERS;
+
+/// A group of many readers as consecutive sorted chunks, none empty, so
+/// filing or dropping one reader touches one chunk.
+#[derive(Debug, Clone)]
+struct LongGroup {
+    seen: Fingerprint,
+    len: usize,
+    chunks: Vec<CompactGroup>,
+}
+
+impl LongGroup {
+    fn from_sorted(seen: Fingerprint, sorted: &[DerivIdx]) -> Self {
+        Self {
+            seen,
+            len: sorted.len(),
+            chunks: sorted
+                .chunks(CHUNK_READERS)
+                .map(|chunk| CompactGroup::from_sorted(seen, chunk))
+                .collect(),
+        }
+    }
+
+    /// The chunk `deriv` belongs in: the first that ends at or past it, or
+    /// the last.
+    fn chunk_of(&self, deriv: DerivIdx) -> usize {
+        self.chunks
+            .partition_point(|chunk| chunk.last() < deriv)
+            .min(self.chunks.len().saturating_sub(1))
+    }
+
+    fn contains(&self, deriv: DerivIdx) -> bool {
+        self.chunks
+            .get(self.chunk_of(deriv))
+            .is_some_and(|chunk| chunk.contains(deriv))
+    }
+
+    fn insert(&mut self, deriv: DerivIdx) {
+        self.update(&[], &[deriv]);
+    }
+
+    fn remove(&mut self, deriv: DerivIdx) {
+        self.update(&[deriv], &[]);
+    }
+
+    /// Takes the sorted `leaving` out and files the sorted `joining`, touching
+    /// only the chunks they fall in.
+    fn update(&mut self, mut leaving: &[DerivIdx], mut joining: &[DerivIdx]) {
+        let mut emptied = false;
+        let mut split = Vec::new();
+        while let Some(&first) = match (leaving.first(), joining.first()) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        } {
+            let at = self.chunk_of(first);
+            let is_last = at + 1 == self.chunks.len();
+            let Some(chunk) = self.chunks.get_mut(at) else {
+                *self = Self::from_sorted(self.seen, joining);
+                return;
+            };
+            let end = chunk.last();
+            let within = |derivs: &[DerivIdx]| {
+                if is_last {
+                    derivs.len()
+                } else {
+                    derivs.partition_point(|deriv| *deriv <= end)
+                }
+            };
+            let (gone, left) = leaving.split_at(within(leaving));
+            let (new, right) = joining.split_at(within(joining));
+            leaving = left;
+            joining = right;
+            let before = chunk.len();
+            if gone.len() + new.len() <= 2 {
+                for deriv in gone {
+                    chunk.remove(*deriv);
+                }
+                for deriv in new {
+                    chunk.insert(*deriv);
+                }
+            } else {
+                let mut derivs = chunk.to_vec();
+                remove_sorted(&mut derivs, gone);
+                let new = new
+                    .iter()
+                    .copied()
+                    .filter(|deriv| derivs.binary_search(deriv).is_err())
+                    .collect::<Vec<_>>();
+                insert_sorted(&mut derivs, &new);
+                *chunk = CompactGroup::from_sorted(self.seen, &derivs);
+            }
+            self.len = self.len - before + chunk.len();
+            emptied |= chunk.len() == 0;
+            if chunk.len() > MAX_CHUNK_READERS {
+                split.push(at);
+            }
+        }
+        for at in split.into_iter().rev() {
+            let derivs = self.chunks[at].to_vec();
+            self.chunks.splice(
+                at..=at,
+                derivs
+                    .chunks(CHUNK_READERS)
+                    .map(|chunk| CompactGroup::from_sorted(self.seen, chunk)),
+            );
+        }
+        if emptied {
+            self.chunks.retain(|chunk| chunk.len() > 0);
+        }
+    }
+
+    fn iter(&self) -> LongGroupIter<'_> {
+        LongGroupIter {
+            current: DeltaVarintIter::new(&[], 0),
+            chunks: self.chunks.iter(),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<DerivIdx> {
+        let mut out = Vec::with_capacity(self.len);
+        out.extend(self.iter());
+        out
+    }
+
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.chunks.capacity() * std::mem::size_of::<CompactGroup>()
+            + self
+                .chunks
+                .iter()
+                .map(CompactGroup::heap_bytes)
+                .sum::<usize>()
+    }
+}
+
+#[derive(Clone)]
+struct LongGroupIter<'a> {
+    current: DeltaVarintIter<'a>,
+    chunks: std::slice::Iter<'a, CompactGroup>,
+}
+
+impl Iterator for LongGroupIter<'_> {
+    type Item = DerivIdx;
+
+    #[inline]
+    fn next(&mut self) -> Option<DerivIdx> {
+        loop {
+            if let Some(deriv) = self.current.next() {
+                return Some(deriv);
+            }
+            self.current = self.chunks.next()?.iter();
+        }
+    }
+}
+
 #[derive(Clone)]
 enum GroupReaders<'a> {
     Slice(&'a [DerivIdx]),
     Compact(DeltaVarintIter<'a>),
+    Long(&'a LongGroup),
 }
 
 impl<'a> GroupReaders<'a> {
@@ -1306,6 +1466,7 @@ impl<'a> GroupReaders<'a> {
         match self {
             Self::Slice(slice) => slice.len(),
             Self::Compact(iter) => iter.known_len().unwrap_or(0),
+            Self::Long(group) => group.len,
         }
     }
 
@@ -1313,6 +1474,7 @@ impl<'a> GroupReaders<'a> {
         match self {
             Self::Slice(slice) => slice.binary_search(&deriv).is_ok(),
             Self::Compact(iter) => iter.clone().contains(deriv),
+            Self::Long(group) => group.contains(deriv),
         }
     }
 
@@ -1320,6 +1482,7 @@ impl<'a> GroupReaders<'a> {
         match self {
             Self::Slice(slice) => GroupReadersIter::Slice(slice.iter()),
             Self::Compact(iter) => GroupReadersIter::Compact(iter.clone()),
+            Self::Long(group) => GroupReadersIter::Long(group.iter()),
         }
     }
 
@@ -1333,6 +1496,7 @@ impl<'a> GroupReaders<'a> {
 enum GroupReadersIter<'a> {
     Slice(std::slice::Iter<'a, DerivIdx>),
     Compact(DeltaVarintIter<'a>),
+    Long(LongGroupIter<'a>),
 }
 
 impl Iterator for GroupReadersIter<'_> {
@@ -1343,6 +1507,7 @@ impl Iterator for GroupReadersIter<'_> {
         match self {
             Self::Slice(iter) => iter.next().copied(),
             Self::Compact(iter) => iter.next(),
+            Self::Long(iter) => iter.next(),
         }
     }
 }
@@ -1357,8 +1522,9 @@ enum Readers {
     #[default]
     None,
     One(Fingerprint, DerivIdx),
-    /// Two or more readers.
+    /// Two or more readers, up to about [`LONG_GROUP`].
     Group(CompactGroup),
+    Long(Box<LongGroup>),
     /// Two or more groups.
     Groups(Box<Vec<(Fingerprint, Vec<DerivIdx>)>>),
 }
@@ -1366,6 +1532,31 @@ enum Readers {
 const _: () = assert!(std::mem::size_of::<Readers>() == 16);
 
 impl Readers {
+    /// The sorted `derivs`, all having seen `seen`.
+    fn of_one_group(seen: Fingerprint, derivs: &[DerivIdx]) -> Self {
+        match derivs {
+            [] => Self::None,
+            [reader] => Self::One(seen, *reader),
+            sorted if sorted.len() > LONG_GROUP => {
+                Self::Long(Box::new(LongGroup::from_sorted(seen, sorted)))
+            }
+            sorted => Self::Group(CompactGroup::from_sorted(seen, sorted)),
+        }
+    }
+
+    /// Keeps the one group there is in the form its length calls for.
+    fn refit(&mut self) {
+        match self {
+            Self::Group(group) if group.len() > LONG_GROUP || group.len() < 2 => {
+                *self = Self::of_one_group(group.seen(), &group.to_vec());
+            }
+            Self::Long(group) if group.len < LONG_GROUP / 2 => {
+                *self = Self::of_one_group(group.seen, &group.to_vec());
+            }
+            _ => {}
+        }
+    }
+
     /// Files `deriv` as having seen `seen`, out of the group it was in.
     fn insert(&mut self, deriv: DerivIdx, seen: Fingerprint) {
         match self {
@@ -1381,7 +1572,9 @@ impl Readers {
             }
             Self::Group(group) if group.seen() == seen => {
                 group.insert(deriv);
+                self.refit();
             }
+            Self::Long(group) if group.seen == seen => group.insert(deriv),
             Self::Groups(groups) => {
                 for (group, derivs) in groups.iter_mut() {
                     if *group == seen {
@@ -1401,15 +1594,14 @@ impl Readers {
             Self::One(group, reader) => {
                 *self = Self::Groups(Box::new(vec![(*group, vec![*reader]), (seen, vec![deriv])]));
             }
-            Self::Group(group) => {
-                let prev_seen = group.seen();
-                let mut derivs = Vec::with_capacity(group.len());
-                derivs.extend(group.iter().filter(|&d| d != deriv));
-                if derivs.is_empty() {
-                    *self = Self::One(seen, deriv);
+            Self::Group(_) | Self::Long(_) => {
+                let (prev_seen, mut derivs) = self.take_groups().pop().expect("one group");
+                take_from(&mut derivs, deriv);
+                *self = if derivs.is_empty() {
+                    Self::One(seen, deriv)
                 } else {
-                    *self = Self::Groups(Box::new(vec![(prev_seen, derivs), (seen, vec![deriv])]));
-                }
+                    Self::Groups(Box::new(vec![(prev_seen, derivs), (seen, vec![deriv])]))
+                };
             }
         }
     }
@@ -1424,15 +1616,12 @@ impl Readers {
             }
             Self::Group(group) => {
                 if group.remove(deriv) {
-                    match group.len() {
-                        0 => *self = Self::None,
-                        1 => {
-                            let reader = group.iter().next().expect("single reader");
-                            *self = Self::One(group.seen(), reader);
-                        }
-                        _ => {}
-                    }
+                    self.refit();
                 }
+            }
+            Self::Long(group) => {
+                group.remove(deriv);
+                self.refit();
             }
             Self::Groups(groups) => {
                 for (_, derivs) in groups.iter_mut() {
@@ -1454,6 +1643,10 @@ impl Readers {
                 debug_assert!(group.contains(deriv));
                 group.seen()
             }
+            Self::Long(group) => {
+                debug_assert!(group.contains(deriv));
+                group.seen
+            }
             _ => self
                 .groups()
                 .find(|(_, derivs)| derivs.contains(deriv))
@@ -1474,6 +1667,11 @@ impl Readers {
             Self::Group(group) => {
                 if group.seen() == from {
                     group.set_seen(to);
+                }
+            }
+            Self::Long(group) => {
+                if group.seen == from {
+                    group.seen = to;
                 }
             }
             Self::Groups(groups) => {
@@ -1501,6 +1699,13 @@ impl Readers {
             Self::None | Self::One(..) => {}
             Self::Group(group) => {
                 group.shrink_to_fit();
+            }
+            Self::Long(group) => {
+                group
+                    .chunks
+                    .iter_mut()
+                    .for_each(CompactGroup::shrink_to_fit);
+                group.chunks.shrink_to_fit();
             }
             Self::Groups(groups) => {
                 for (_, derivs) in groups.iter_mut() {
@@ -1535,11 +1740,7 @@ impl Readers {
                         }));
                         buf.sort_unstable();
                         buf.dedup();
-                        match buf.as_slice() {
-                            [] => Self::None,
-                            [reader] => Self::One(target_seen, *reader),
-                            sorted => Self::Group(CompactGroup::from_sorted(target_seen, sorted)),
-                        }
+                        Self::of_one_group(target_seen, buf)
                     });
                     return;
                 }
@@ -1553,10 +1754,7 @@ impl Readers {
                         }));
                         buf.sort_unstable();
                         buf.dedup();
-                        match buf.as_slice() {
-                            [reader] => Self::One(target_seen, *reader),
-                            sorted => Self::Group(CompactGroup::from_sorted(target_seen, sorted)),
-                        }
+                        Self::of_one_group(target_seen, buf)
                     });
                     return;
                 }
@@ -1597,6 +1795,19 @@ impl Readers {
                             group.merge_sorted(target_seen, buf)
                         });
                     }
+                    self.refit();
+                    return;
+                }
+                Self::Long(group) if group.seen == target_seen => {
+                    with_reader_scratch(|buf| {
+                        buf.extend(ops.iter().map(|(_, op)| match *op {
+                            ReaderOp::Insert(deriv, _) => deriv,
+                            _ => unreachable!(),
+                        }));
+                        buf.sort_unstable();
+                        buf.dedup();
+                        group.update(&[], buf);
+                    });
                     return;
                 }
                 _ => {}
@@ -1698,12 +1909,22 @@ impl Readers {
         }
         leaving.sort_unstable();
         joining.sort_unstable();
-        let mut groups = match std::mem::take(self) {
-            Self::None => Vec::new(),
-            Self::One(seen, reader) => vec![(seen, vec![reader])],
-            Self::Group(group) => vec![(group.seen(), group.to_vec())],
-            Self::Groups(groups) => *groups,
-        };
+        if let Self::Long(group) = self
+            && order.len() == 1
+            && order[0].0 == group.seen
+        {
+            let derivs = |readers: Vec<(Fingerprint, DerivIdx)>| {
+                readers
+                    .into_iter()
+                    .map(|(_, deriv)| deriv)
+                    .collect::<Vec<_>>()
+            };
+            group.update(&derivs(leaving), &derivs(joining));
+            debug_assert_eq!(group.len, order[0].1);
+            self.refit();
+            return;
+        }
+        let mut groups = self.take_groups();
         let mut regrouped = Vec::with_capacity(order.len());
         with_reader_scratch(|scratch| {
             for (seen, len) in order {
@@ -1734,14 +1955,21 @@ impl Readers {
             0 => Self::None,
             1 => {
                 let (seen, derivs) = regrouped.pop().expect("single group");
-                match derivs.as_slice() {
-                    [] => Self::None,
-                    [reader] => Self::One(seen, *reader),
-                    sorted => Self::Group(CompactGroup::from_sorted(seen, sorted)),
-                }
+                Self::of_one_group(seen, &derivs)
             }
             _ => Self::Groups(Box::new(regrouped)),
         };
+    }
+
+    /// Takes every group out, each as a sorted list.
+    fn take_groups(&mut self) -> Vec<(Fingerprint, Vec<DerivIdx>)> {
+        match std::mem::take(self) {
+            Self::None => Vec::new(),
+            Self::One(seen, reader) => vec![(seen, vec![reader])],
+            Self::Group(group) => vec![(group.seen(), group.to_vec())],
+            Self::Long(group) => vec![(group.seen, group.to_vec())],
+            Self::Groups(groups) => *groups,
+        }
     }
 
     /// The group `deriv` reads in, if it is a reader.
@@ -1750,6 +1978,7 @@ impl Readers {
             Self::None => None,
             Self::One(seen, reader) => (*reader == deriv).then_some(*seen),
             Self::Group(group) => group.contains(deriv).then_some(group.seen()),
+            Self::Long(group) => group.contains(deriv).then_some(group.seen),
             Self::Groups(groups) => groups
                 .iter()
                 .find(|(_, derivs)| derivs.binary_search(&deriv).is_ok())
@@ -1773,6 +2002,7 @@ impl Readers {
                 Some((group.seen(), GroupReaders::Compact(group.iter()))),
                 &[][..],
             ),
+            Self::Long(group) => (Some((group.seen, GroupReaders::Long(group))), &[][..]),
             Self::Groups(groups) => (None, groups.as_slice()),
         };
         single.into_iter().chain(
@@ -1792,6 +2022,7 @@ impl Readers {
         match self {
             Self::None | Self::One(..) => (0, 0),
             Self::Group(group) => (0, group.heap_bytes()),
+            Self::Long(group) => (0, group.heap_bytes()),
             Self::Groups(groups) => (
                 std::mem::size_of::<Vec<(Fingerprint, Vec<DerivIdx>)>>()
                     + groups.capacity() * std::mem::size_of::<(Fingerprint, Vec<DerivIdx>)>(),
@@ -1811,10 +2042,7 @@ impl Readers {
         }
         *self = match groups.pop() {
             None => Self::None,
-            Some((seen, derivs)) => match derivs.as_slice() {
-                [reader] => Self::One(seen, *reader),
-                _ => Self::Group(CompactGroup::from_sorted(seen, &derivs)),
-            },
+            Some((seen, derivs)) => Self::of_one_group(seen, &derivs),
         };
     }
 }
@@ -6781,6 +7009,81 @@ mod tests {
             "shrunk small group should demote to SmallGroupHeader"
         );
         assert_matches(&group, &expected);
+    }
+
+    /// Groups growing past, shrinking below and split between fingerprints
+    /// around [`LONG_GROUP`] hold what a map from reader to fingerprint does,
+    /// whether their ops are applied one by one or together.
+    #[test]
+    fn long_reader_groups_hold_what_a_map_does() {
+        use std::collections::BTreeMap;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % bound
+        };
+        let mut readers = Readers::default();
+        let mut expected = BTreeMap::<DerivIdx, Fingerprint>::new();
+        let mut was_long = 0;
+        // Per phase: how many batches, how large, how likely each op inserts,
+        // out of ten, and whether an insert may see another fingerprint.
+        for (batches, size, inserts, regroups) in [
+            (60, 60, 10, false),
+            (400, 1, 6, false),
+            (40, 90, 5, false),
+            (40, 90, 5, true),
+            (40, 90, 1, false),
+            (900, 3, 3, true),
+            (3, 2_500, 10, false),
+            (6, 1_500, 0, false),
+        ] {
+            for _ in 0..batches {
+                let ops = (0..size)
+                    .map(|_| {
+                        let deriv = next(6_000) as DerivIdx;
+                        let op = if next(10) < inserts {
+                            let seen = if regroups && next(400) == 0 { 6 } else { 5 };
+                            expected.insert(deriv, seen);
+                            ReaderOp::Insert(deriv, seen)
+                        } else {
+                            expected.remove(&deriv);
+                            ReaderOp::Remove(deriv)
+                        };
+                        (0, op)
+                    })
+                    .collect::<Vec<(KeyIdx, ReaderOp)>>();
+                readers.apply_all(&ops);
+                let mut held = readers
+                    .iter()
+                    .map(|(seen, deriv)| (deriv, seen))
+                    .collect::<Vec<_>>();
+                held.sort_unstable();
+                assert!(held.iter().copied().eq(expected.clone()));
+                if let Readers::Long(group) = &readers {
+                    was_long += 1;
+                    assert_eq!(group.len, expected.len());
+                    assert!(
+                        group
+                            .chunks
+                            .iter()
+                            .all(|chunk| (1..=MAX_CHUNK_READERS).contains(&chunk.len()))
+                    );
+                }
+                for (deriv, seen) in expected.iter().step_by(97) {
+                    assert_eq!(readers.group_of(*deriv), Some(*seen));
+                    assert_eq!(readers.group_of(deriv + 6_000), None);
+                }
+            }
+            let to = readers.groups().next().map(|(seen, _)| seen);
+            if let Some(from) = to {
+                readers.relabel(from, 5);
+                for seen in expected.values_mut().filter(|seen| **seen == from) {
+                    *seen = 5;
+                }
+            }
+        }
+        assert!(was_long > 100, "only {was_long} batches left a long group");
     }
 
     #[test]
