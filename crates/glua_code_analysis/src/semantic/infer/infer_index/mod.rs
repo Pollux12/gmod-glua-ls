@@ -34,6 +34,7 @@ use crate::{
     semantic::{
         InferGuard,
         cache::FlowOrigin,
+        cached_visible_super_types,
         generic::{TypeSubstitutor, instantiate_type_generic},
         infer::{
             VarRefId, VarRefRootId,
@@ -64,7 +65,6 @@ use crate::{
         member::resolve_member_item_with_realm,
         member::source_survives_table_generation_cutoff,
         type_check::{self, check_type_compact},
-        visible_super_types_in_workspace_for_file_at_offset,
     },
 };
 
@@ -722,25 +722,6 @@ pub(crate) fn substitute_member_self_type(
     let mut substitutor = TypeSubstitutor::new();
     substitutor.add_self_type(crate::semantic::generic::build_self_type(db, prefix_type));
     instantiate_type_generic(db, &member_type, &substitutor)
-}
-
-fn visible_super_types_for_index(
-    db: &DbIndex,
-    cache: &LuaInferCache,
-    type_decl_id: &LuaTypeDeclId,
-    index_expr: &LuaIndexMemberExpr,
-) -> Option<Vec<LuaType>> {
-    if let Some(workspace_id) = db.get_module_index().get_workspace_id(cache.get_file_id()) {
-        visible_super_types_in_workspace_for_file_at_offset(
-            db,
-            type_decl_id,
-            workspace_id,
-            cache.get_file_id(),
-            index_expr.get_position(),
-        )
-    } else {
-        db.get_type_index().get_super_types(type_decl_id)
-    }
 }
 
 pub fn infer_index_expr(
@@ -4144,13 +4125,13 @@ fn infer_custom_type_member(
     {
         if type_decl.is_class()
             && let Some(super_types) =
-                visible_super_types_for_index(db, cache, &prefix_type_id, &index_expr)
+                cached_visible_super_types(db, cache, &prefix_type_id, index_expr.get_position())
         {
-            for super_type in super_types {
+            for super_type in super_types.iter() {
                 let result = infer_inherited_member(
                     db,
                     cache,
-                    &super_type,
+                    super_type,
                     &index_expr,
                     infer_guard,
                     table_member_lookup_guard,
@@ -4232,13 +4213,13 @@ fn infer_custom_type_member(
 
     if type_decl.is_class()
         && let Some(super_types) =
-            visible_super_types_for_index(db, cache, &prefix_type_id, &index_expr)
+            cached_visible_super_types(db, cache, &prefix_type_id, index_expr.get_position())
     {
-        for super_type in super_types {
+        for super_type in super_types.iter() {
             let result = infer_inherited_member(
                 db,
                 cache,
-                &super_type,
+                super_type,
                 &index_expr,
                 infer_guard,
                 table_member_lookup_guard,
@@ -4809,7 +4790,8 @@ fn infer_generic_members_from_super_generics(
     };
 
     let type_decl_id = type_decl.get_id();
-    if let Some(super_types) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr)
+    if let Some(super_types) =
+        cached_visible_super_types(db, cache, &type_decl_id, index_expr.get_position())
     {
         super_types.iter().find_map(|super_type| {
             let super_type = instantiate_type_generic(db, super_type, substitutor);
@@ -5993,13 +5975,13 @@ fn infer_member_by_index_custom_type_uncached(
 
     if type_decl.is_class()
         && let Some(super_types) =
-            visible_super_types_for_index(db, cache, prefix_type_id, &index_expr)
+            cached_visible_super_types(db, cache, prefix_type_id, index_expr.get_position())
     {
-        for super_type in super_types {
+        for super_type in super_types.iter() {
             let result = infer_member_by_operator_with_ctx(
                 db,
                 cache,
-                &super_type,
+                super_type,
                 index_expr.clone(),
                 &infer_guard.fork(),
                 ctx,
@@ -6275,12 +6257,14 @@ fn infer_member_by_index_generic(
         }
     }
 
-    if let Some(supers) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr) {
-        for super_type in supers {
+    if let Some(supers) =
+        cached_visible_super_types(db, cache, &type_decl_id, index_expr.get_position())
+    {
+        for super_type in supers.iter() {
             let result = infer_member_by_operator_with_ctx(
                 db,
                 cache,
-                &instantiate_type_generic(db, &super_type, &substitutor),
+                &instantiate_type_generic(db, super_type, &substitutor),
                 index_expr.clone(),
                 &infer_guard.fork(),
                 ctx,

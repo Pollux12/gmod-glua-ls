@@ -11,7 +11,7 @@ use crate::{
         member_id_sort_key,
     },
     infer_expr, instantiate_type_generic,
-    semantic::{InferGuard, visible_super_types_in_workspace_for_file_at_offset},
+    semantic::{InferGuard, cached_visible_super_types},
 };
 
 type FunctionTypeResult = Result<LuaType, InferFailReason>;
@@ -59,25 +59,6 @@ fn get_member_id(cache: &mut LuaInferCache, index_member_expr: &LuaIndexMemberEx
             let syntax_id = table_field.get_syntax_id();
             LuaMemberId::new(syntax_id, file_id)
         }
-    }
-}
-
-fn visible_super_types_for_index(
-    db: &DbIndex,
-    cache: &LuaInferCache,
-    type_decl_id: &LuaTypeDeclId,
-    index_expr: &LuaIndexMemberExpr,
-) -> Option<Vec<LuaType>> {
-    if let Some(workspace_id) = db.get_module_index().get_workspace_id(cache.get_file_id()) {
-        visible_super_types_in_workspace_for_file_at_offset(
-            db,
-            type_decl_id,
-            workspace_id,
-            cache.get_file_id(),
-            index_expr.get_position(),
-        )
-    } else {
-        db.get_type_index().get_super_types(type_decl_id)
     }
 }
 
@@ -253,17 +234,17 @@ fn find_custom_type_function_member(
     }
 
     let super_types = if type_decl.is_class() {
-        visible_super_types_for_index(db, cache, &prefix_type_id, &index_expr)
+        cached_visible_super_types(db, cache, &prefix_type_id, index_expr.get_position())
     } else {
         None
     };
     if let Some(super_types) = super_types {
         deep_guard.next();
-        for super_type in super_types {
+        for super_type in super_types.iter() {
             let result = find_function_type_by_member_key(
                 db,
                 cache,
-                &super_type,
+                super_type,
                 index_expr.clone(),
                 &infer_guard.fork(),
                 deep_guard,
@@ -406,7 +387,8 @@ fn index_generic_members_from_super_generics(
     };
 
     let type_decl_id = type_decl.get_id();
-    if let Some(super_types) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr)
+    if let Some(super_types) =
+        cached_visible_super_types(db, cache, &type_decl_id, index_expr.get_position())
     {
         super_types.iter().find_map(|super_type| {
             let super_type = instantiate_type_generic(db, super_type, substitutor);
@@ -671,14 +653,14 @@ fn find_member_by_index_custom_type(
 
     if type_decl.is_class()
         && let Some(super_types) =
-            visible_super_types_for_index(db, cache, prefix_type_id, &index_expr)
+            cached_visible_super_types(db, cache, prefix_type_id, index_expr.get_position())
     {
         deep_guard.next();
-        for super_type in super_types {
+        for super_type in super_types.iter() {
             let result = find_function_type_by_operator(
                 db,
                 cache,
-                &super_type,
+                super_type,
                 index_expr.clone(),
                 &infer_guard.fork(),
                 deep_guard,
@@ -866,12 +848,14 @@ fn find_member_by_index_generic(
         }
     }
 
-    if let Some(supers) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr) {
-        for super_type in supers {
+    if let Some(supers) =
+        cached_visible_super_types(db, cache, &type_decl_id, index_expr.get_position())
+    {
+        for super_type in supers.iter() {
             let result = find_function_type_by_operator(
                 db,
                 cache,
-                &instantiate_type_generic(db, &super_type, &substitutor),
+                &instantiate_type_generic(db, super_type, &substitutor),
                 index_expr.clone(),
                 &infer_guard.fork(),
                 deep_guard,

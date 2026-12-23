@@ -89,6 +89,7 @@ impl MemoFootprint {
             param_type_cache,
             dynamic_field_resolution_cache,
             exact_table_member_cache,
+            visible_super_types_cache,
             local_class_tables_cache,
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,

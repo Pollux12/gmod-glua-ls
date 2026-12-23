@@ -496,6 +496,9 @@ pub struct LuaInferCache {
         (smol_str::SmolStr, Option<crate::GmodStateMask>),
         Result<LuaType, InferFailReason>,
     >,
+    /// The supertypes of each class a read of the file in each realm sees.
+    pub(crate) visible_super_types_cache:
+        TrackedMap<(LuaTypeDeclId, GmodRealm), Option<Arc<[LuaType]>>>,
     /// The table literals backing each class, with the
     /// `DbIndex::type_structure_revision` they were found under.
     pub(crate) local_class_tables_cache:
@@ -605,6 +608,7 @@ impl LuaInferCache {
             merged_member_type_cache: Default::default(),
             guard_member_key_cache: Default::default(),
             global_type_cache: Default::default(),
+            visible_super_types_cache: Default::default(),
             local_class_tables_cache: Default::default(),
             local_class_table_member_ids_cache: Default::default(),
             dynamic_field_type_cache: Default::default(),
@@ -1193,6 +1197,7 @@ impl LuaInferCache {
         self.expr_var_ref_id_cache.clear_local();
         self.call_returns_never_cache.clear_local();
         self.asserting_callees_cache.clear_local();
+        self.visible_super_types_cache.clear_local();
         self.local_class_tables_cache.clear_local();
         self.local_class_table_member_ids_cache.clear_local();
         self.dynamic_field_resolution_cache.clear_local();
@@ -1319,6 +1324,7 @@ impl LuaInferCache {
             param_type_cache,
             dynamic_field_resolution_cache,
             exact_table_member_cache,
+            visible_super_types_cache,
             local_class_tables_cache,
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,

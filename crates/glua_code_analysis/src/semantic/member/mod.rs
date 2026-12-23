@@ -15,13 +15,14 @@ use crate::{
 };
 pub use find_index::find_index_operations;
 pub(crate) use find_index::{MetatableIndexField, find_metatable_index_field};
+pub(crate) use find_members::{
+    cached_visible_super_types, find_structural_members,
+    visible_super_types_in_workspace_for_file_at_offset,
+};
 pub use find_members::{
     find_members, find_members_in_workspace_for_file, find_members_in_workspace_for_file_at_offset,
     find_members_with_key, find_members_with_key_in_workspace_for_file,
     find_members_with_key_in_workspace_for_file_at_offset,
-};
-pub(crate) use find_members::{
-    find_structural_members, visible_super_types_in_workspace_for_file_at_offset,
 };
 pub use get_member_map::{
     get_member_map, get_member_map_in_workspace_for_file,

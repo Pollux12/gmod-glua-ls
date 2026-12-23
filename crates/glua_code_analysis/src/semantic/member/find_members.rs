@@ -1,5 +1,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use std::sync::Arc;
+
 use rowan::TextSize;
 use smol_str::SmolStr;
 
@@ -9,7 +11,7 @@ use crate::{
     LuaIntersectionType, LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType,
     LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
     semantic::{
-        InferGuard,
+        InferGuard, LuaInferCache,
         generic::{TypeSubstitutor, instantiate_type_generic},
     },
 };
@@ -154,6 +156,50 @@ pub(crate) fn visible_super_types_in_workspace_for_file_at_offset(
     );
     super_types_for_context(db, type_decl_id, &ctx)
         .map(|super_types| super_types.into_iter().cloned().collect())
+}
+
+/// The supertypes of `type_decl_id` a read at `caller_position` in the cache's
+/// file sees, found once for every read of the file in the same realm.
+pub(crate) fn cached_visible_super_types(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    type_decl_id: &LuaTypeDeclId,
+    caller_position: TextSize,
+) -> Option<Arc<[LuaType]>> {
+    let file_id = cache.get_file_id();
+    let caller_realm = db
+        .get_gmod_infer_index()
+        .get_realm_at_offset(&file_id, caller_position);
+    let key = (type_decl_id.clone(), caller_realm);
+    if let Some(super_types) = cache.tracked_get(|cache| &mut cache.visible_super_types_cache, &key)
+    {
+        return super_types;
+    }
+
+    let frame = derivation::open_frame();
+    let super_types: Option<Arc<[LuaType]>> = match db.get_module_index().get_workspace_id(file_id)
+    {
+        Some(workspace_id) => db
+            .get_type_index()
+            .get_super_type_entries(type_decl_id)
+            .map(|entries| {
+                visible_super_types(db, type_decl_id, entries, workspace_id, caller_realm)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            }),
+        None => db
+            .get_type_index()
+            .get_super_types(type_decl_id)
+            .map(Into::into),
+    };
+    cache.tracked_insert(
+        |cache| &mut cache.visible_super_types_cache,
+        key,
+        super_types.clone(),
+        frame,
+    );
+    super_types
 }
 
 #[derive(Clone)]
@@ -609,6 +655,26 @@ fn super_types_for_context<'a>(
         },
         |position| infer_index.get_realm_at_offset(&caller_file_id, position),
     );
+    Some(visible_super_types(
+        db,
+        type_decl_id,
+        entries,
+        caller_workspace_id,
+        caller_realm,
+    ))
+}
+
+/// The distinct types of `entries`, the super edges of `type_decl_id`, that a
+/// caller in `caller_workspace_id` and `caller_realm` sees, nearest workspace
+/// first.
+fn visible_super_types<'a>(
+    db: &DbIndex,
+    type_decl_id: &LuaTypeDeclId,
+    entries: &'a [InFiled<LuaSuperType>],
+    caller_workspace_id: WorkspaceId,
+    caller_realm: crate::GmodRealm,
+) -> Vec<&'a LuaType> {
+    let infer_index = db.get_gmod_infer_index();
     let module_index = db.get_module_index();
     let gmod_enabled = db.get_emmyrc().gmod.enabled;
     let visible_edge = |entry: &'a InFiled<LuaSuperType>| {
@@ -638,7 +704,7 @@ fn super_types_for_context<'a>(
         && rest.iter().all(|entry| entry.value.typ == first.value.typ)
     {
         let super_type = entries.iter().find_map(visible_edge);
-        return Some(super_type.map(|edge| edge.3).into_iter().collect());
+        return super_type.map(|edge| edge.3).into_iter().collect();
     }
 
     let mut visible = entries.iter().filter_map(visible_edge).collect::<Vec<_>>();
@@ -651,12 +717,10 @@ fn super_types_for_context<'a>(
         visible.retain(|(_, _, _, super_type)| seen_super_types.insert(*super_type));
     }
 
-    Some(
-        visible
-            .into_iter()
-            .map(|(_, _, _, super_type)| super_type)
-            .collect(),
-    )
+    visible
+        .into_iter()
+        .map(|(_, _, _, super_type)| super_type)
+        .collect()
 }
 
 fn find_owner_members(
