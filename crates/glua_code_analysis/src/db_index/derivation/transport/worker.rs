@@ -1142,8 +1142,8 @@ impl TaskRecorder {
         self.saved.take();
         TaskRecording {
             keys: worker.keys.seal(),
-            evaluations: task.evaluations,
-            read_pool: task.read_pool,
+            evaluations: without_spare(task.evaluations),
+            read_pool: without_spare(task.read_pool),
             #[cfg(test)]
             written,
             stamp: self.stamp,
@@ -1161,6 +1161,17 @@ impl Drop for TaskRecorder {
             });
         }
     }
+}
+
+/// `items` moved to an allocation of their exact size, when growing them left
+/// a notable part of theirs unused: allocators shrink in place, keeping it.
+fn without_spare<T>(items: Vec<T>) -> Vec<T> {
+    if items.capacity() - items.len() <= items.len() / 8 {
+        return items;
+    }
+    let mut exact = Vec::with_capacity(items.len());
+    exact.extend(items);
+    exact
 }
 
 /// What a task recorded: its evaluations, in the order they ended, with the
