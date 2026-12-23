@@ -1134,7 +1134,11 @@ impl TaskRecorder {
         if crate::profile::profiling() {
             worker.replay_counts.publish();
         }
-        let task = worker.task.expect("a task records into its logs");
+        let mut task = worker.task.expect("a task records into its logs");
+        worker.replayed.clear();
+        for (ended, _) in &mut task.evaluations {
+            drop_unshared_log(ended);
+        }
         #[cfg(test)]
         let written = worker.keys.written_keys(&worker.snapshot.graph).collect();
         worker.keys.release_slot_cache();
@@ -1160,6 +1164,18 @@ impl Drop for TaskRecorder {
                 }
             });
         }
+    }
+}
+
+/// Drops the log `ended` kept for its memos when none is left.
+fn drop_unshared_log(ended: &mut EndedEvaluation) {
+    if ended
+        .log_handle
+        .as_ref()
+        .is_some_and(|handle| Arc::strong_count(handle) == 1)
+    {
+        ended.log = Vec::new();
+        ended.log_handle = None;
     }
 }
 
