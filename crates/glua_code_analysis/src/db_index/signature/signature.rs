@@ -686,16 +686,17 @@ impl LuaSignature {
     }
 
     pub fn get_type_params(&self) -> Vec<(String, Option<LuaType>)> {
-        let mut type_params = Vec::new();
-        for (idx, param_name) in self.params.iter().enumerate() {
-            if let Some(param_info) = self.param_docs.get(&idx) {
-                type_params.push((param_name.to_string(), Some(param_info.type_ref.clone())));
-            } else {
-                type_params.push((param_name.to_string(), None));
-            }
-        }
-
-        type_params
+        self.params
+            .iter()
+            .enumerate()
+            .map(|(idx, param_name)| {
+                let type_ref = self
+                    .param_docs
+                    .get(&idx)
+                    .map(|param_info| param_info.type_ref.clone());
+                (param_name.as_str().to_owned(), type_ref)
+            })
+            .collect()
     }
 
     pub fn get_param_optional_flags(&self) -> Vec<bool> {

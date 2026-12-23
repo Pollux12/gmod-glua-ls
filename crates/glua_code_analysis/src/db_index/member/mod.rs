@@ -2740,6 +2740,26 @@ impl LuaMemberIndex {
         )
     }
 
+    /// The owner's members written in `file_id`, in the order
+    /// [`Self::get_members`] would yield them.
+    pub fn get_members_in_file(
+        &self,
+        owner: &LuaMemberOwner,
+        file_id: FileId,
+    ) -> Option<Vec<&LuaMember>> {
+        let owner = self.canonical(owner);
+        note_owner_map_read(owner);
+        let member_ids = self.owner_members.get(owner)?.sorted_member_ids();
+        let start = member_ids.partition_point(|id| id.file_id.id < file_id.id);
+        Some(
+            member_ids[start..]
+                .iter()
+                .take_while(|id| id.file_id == file_id)
+                .filter_map(|id| self.get_member(id))
+                .collect(),
+        )
+    }
+
     /// The owner's members that are not methods, in the order
     /// [`Self::get_members`] would yield them.
     pub fn get_field_members(&self, owner: &LuaMemberOwner) -> Option<Vec<&LuaMember>> {

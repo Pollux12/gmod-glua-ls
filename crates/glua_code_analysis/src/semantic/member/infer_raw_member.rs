@@ -65,7 +65,7 @@ fn infer_raw_member_type_guard(
         LuaType::Unknown => Err(InferFailReason::FieldNotFound),
         LuaType::TableConst(id) => {
             let owner = LuaMemberOwner::Element(id.clone());
-            infer_owner_raw_member_type(db, owner, member_key)
+            infer_owner_raw_member_type(db, cache, owner, member_key)
         }
         LuaType::String
         | LuaType::Io
@@ -88,7 +88,7 @@ fn infer_raw_member_type_guard(
             }
             let decl_id = get_buildin_type_map_type_id(prefix_type).ok_or(InferFailReason::None)?;
             let owner = LuaMemberOwner::Type(decl_id);
-            infer_owner_raw_member_type(db, owner, member_key)
+            infer_owner_raw_member_type(db, cache, owner, member_key)
         }
         LuaType::Ref(type_id) => infer_custom_type_raw_member_type(
             db,
@@ -172,8 +172,20 @@ fn infer_merged_table_raw_member_type(
     Ok(merge_open_table_types(db, member_types))
 }
 
+fn resolve_raw_member_item(
+    db: &DbIndex,
+    cache: Option<&mut LuaInferCache>,
+    item: &LuaMemberIndexItem,
+) -> RawGetMemberTypeResult {
+    match cache {
+        Some(cache) => super::resolve_member_item_type(db, cache, item),
+        None => item.resolve_type(db),
+    }
+}
+
 fn infer_owner_raw_member_type(
     db: &DbIndex,
+    cache: Option<&mut LuaInferCache>,
     member_owner: LuaMemberOwner,
     member_key: &LuaMemberKey,
 ) -> RawGetMemberTypeResult {
@@ -181,7 +193,7 @@ fn infer_owner_raw_member_type(
         .get_member_index()
         .get_member_item(&member_owner, member_key)
     {
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, member_item);
     }
 
     let Some(access_key_type) = member_key_as_type(member_key) else {
@@ -606,14 +618,14 @@ fn infer_custom_type_raw_member_type(
 
     let owner = LuaMemberOwner::Type(type_id.clone());
     if let Some(member_item) = db.get_member_index().get_member_item(&owner, member_key) {
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, member_item);
     }
     if let Some(global_owner) = type_id.global_member_owner(db)
         && let Some(member_item) = db
             .get_member_index()
             .get_member_item(&global_owner, member_key)
     {
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, member_item);
     }
     let local_class_member_ids = match cache.as_deref_mut() {
         Some(cache) => cached_local_class_table_member_ids(db, cache, type_id, member_key),
@@ -624,7 +636,7 @@ fn infer_custom_type_raw_member_type(
             [member_id] => LuaMemberIndexItem::One(*member_id),
             _ => LuaMemberIndexItem::Many(local_class_member_ids.as_slice().into()),
         };
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, &member_item);
     }
 
     if type_decl.is_class()

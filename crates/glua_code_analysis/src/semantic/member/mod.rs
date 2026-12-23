@@ -254,6 +254,35 @@ pub(crate) fn cached_local_class_table_member_ids(
     member_ids
 }
 
+/// What `item` holds, merging several writers once for every read that sees
+/// the same ones.
+pub(crate) fn resolve_member_item_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    item: &crate::LuaMemberIndexItem,
+) -> Result<LuaType, InferFailReason> {
+    if item.is_one() || !crate::experiments::merged_members() {
+        return item.resolve_type(db);
+    }
+    if let Some(typ) = cache.tracked_get(|cache| &mut cache.merged_member_type_cache, item) {
+        return Ok(typ);
+    }
+    let frame = crate::db_index::derivation::open_frame();
+    let result = item.resolve_type(db);
+    match &result {
+        Ok(typ) if crate::db_index::is_informative_type(typ) => cache.tracked_insert(
+            |cache| &mut cache.merged_member_type_cache,
+            item.clone(),
+            typ.clone(),
+            frame,
+        ),
+        _ => {
+            cache.close_frame(frame);
+        }
+    }
+    result
+}
+
 fn local_table_decl_member_owner(decl: &LuaDecl) -> Option<LuaMemberOwner> {
     let expr_id = decl.table_literal_initializer()?;
     Some(LuaMemberOwner::Element(InFiled::new(

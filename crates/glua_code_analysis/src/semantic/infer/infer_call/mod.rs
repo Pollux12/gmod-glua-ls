@@ -472,9 +472,7 @@ fn refine_known_vgui_panel_return(
     return_type: LuaType,
     call_expr: &LuaCallExpr,
 ) -> LuaType {
-    if !db.get_emmyrc().gmod.enabled
-        || matches!(return_type, LuaType::Def(_) | LuaType::Ref(_))
-    {
+    if !db.get_emmyrc().gmod.enabled || matches!(return_type, LuaType::Def(_) | LuaType::Ref(_)) {
         return return_type;
     }
     let Some(type_id) = single_non_nil_instance_type_id(&return_type) else {

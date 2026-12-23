@@ -60,6 +60,7 @@ use crate::{
         member::resolve_dynamic_field_member,
         member::resolve_inherited_dynamic_field_member,
         member::resolve_installed_dynamic_field_member_as,
+        member::resolve_member_item_type,
         member::resolve_member_item_with_realm,
         member::source_survives_table_generation_cutoff,
         type_check::{self, check_type_compact},
@@ -2950,7 +2951,9 @@ fn infer_gmod_same_file_expr_key_member_type(
     }
 
     let access_key_type = crate::semantic::member::member_key_as_type(key)?;
-    let members = db.get_member_index().get_members(owner)?;
+    let members = db
+        .get_member_index()
+        .get_members_in_file(owner, access_file_id)?;
     let mut member_types = Vec::with_capacity(members.len());
     // Track matches independently of the accumulated type: a matched member
     // whose type is (still) Unknown must not read as "no member matched".
@@ -2959,9 +2962,6 @@ fn infer_gmod_same_file_expr_key_member_type(
     let mut matched_covered_numeric_for_write = false;
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
     for member in members {
-        if member.get_file_id() != access_file_id {
-            continue;
-        }
         if is_literal_member_key(key)
             && member_is_finite_named_dynamic_assignment(db, access_file_id, owner, member)
         {
@@ -3994,7 +3994,7 @@ fn infer_custom_type_member(
                 [member_id] => LuaMemberIndexItem::One(*member_id),
                 _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
             };
-            let mut own = visible_item.resolve_type(db)?;
+            let mut own = resolve_member_item_type(db, cache, &visible_item)?;
             if matches!(
                 own,
                 LuaType::StringConst(_)
@@ -4062,14 +4062,7 @@ fn infer_custom_type_member(
                 member_type,
             );
         }
-        match resolve_global_path_member(
-            db,
-            &global_owner,
-            &key,
-            cache.get_file_id(),
-            access_position,
-            None,
-        ) {
+        match resolve_global_path_member(db, cache, &global_owner, &key, access_position, None) {
             Err(InferFailReason::FieldNotFound) => {}
             Ok(member_type) => {
                 return join_installed_field_type_as(
@@ -4102,7 +4095,7 @@ fn infer_custom_type_member(
                 [member_id] => LuaMemberIndexItem::One(*member_id),
                 _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
             };
-            let member_type = visible_item.resolve_type(db)?;
+            let member_type = resolve_member_item_type(db, cache, &visible_item)?;
             return join_installed_field_type_as(
                 db,
                 cache,
@@ -5433,9 +5426,9 @@ fn infer_global_path_member(
     let position = index_expr.get_position();
     let exact = resolve_global_path_member(
         db,
+        cache,
         &owner,
         &member_key,
-        file_id,
         position,
         source_min_position.as_ref(),
     );
@@ -5457,12 +5450,13 @@ fn infer_global_path_member(
 
 fn resolve_global_path_member(
     db: &DbIndex,
+    cache: &mut LuaInferCache,
     owner: &LuaMemberOwner,
     member_key: &LuaMemberKey,
-    file_id: FileId,
     access_position: TextSize,
     source_min_position: Option<&InFiled<TextSize>>,
 ) -> InferResult {
+    let file_id = cache.get_file_id();
     let Some(member_item) = db.get_member_index().get_member_item(owner, member_key) else {
         return Err(InferFailReason::FieldNotFound);
     };
@@ -5484,30 +5478,18 @@ fn resolve_global_path_member(
         [member_id] => LuaMemberIndexItem::One(*member_id),
         _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
     };
-    let resolved = visible_item.resolve_type(db);
-    let decl_backed_type = resolve_decl_backed_global_path_member_type(
+    let resolved = resolve_member_item_type(db, cache, &visible_item);
+    if resolved.as_ref().is_ok_and(|typ| !typ.is_table()) {
+        return resolved;
+    }
+    resolve_decl_backed_global_path_member_type(
         db,
         &visible_item,
         &file_id,
         member_key.clone(),
         Some(access_position),
-    );
-
-    if let Some(module_decl_type) = decl_backed_type.clone()
-        && resolved
-            .as_ref()
-            .is_ok_and(|resolved_type| resolved_type.is_table())
-    {
-        return Ok(module_decl_type);
-    }
-    if resolved.is_ok() {
-        return resolved;
-    }
-    if let Some(module_decl_type) = decl_backed_type {
-        return Ok(module_decl_type);
-    }
-
-    resolved
+    )
+    .map_or(resolved, Ok)
 }
 
 pub(crate) fn global_expr_access_path(

@@ -1,9 +1,9 @@
 use glua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaBinaryExpr, LuaCallExpr, LuaChunk,
-    LuaClosureExpr, LuaExpr, LuaForRangeStat, LuaForStat, LuaGotoStat, LuaIndexMemberExpr,
-    LuaLiteralToken, LuaNameExpr, LuaRepeatStat, LuaWhileStat, UnaryOperator,
+    LuaClosureExpr, LuaExpr, LuaForRangeStat, LuaForStat, LuaIndexMemberExpr, LuaLiteralToken,
+    LuaNameExpr, LuaRepeatStat, LuaWhileStat, UnaryOperator,
 };
-use rowan::{TextRange, TextSize};
+use rowan::TextSize;
 
 use crate::{
     DbIndex, FlowId, FlowNode, FlowTree, InferFailReason, LuaInferCache, LuaMemberKey, LuaType,
@@ -932,20 +932,8 @@ fn has_var_write_in_open_interval(
             end = end.max(ancestor.text_range().end());
         }
     }
-    let jumps_back = body.is_some_and(|body| {
-        body.descendants()
-            .filter_map(LuaGotoStat::cast)
-            .any(|goto| {
-                goto.syntax()
-                    .ancestors()
-                    .find(|node| {
-                        LuaClosureExpr::cast(node.clone()).is_some()
-                            || LuaChunk::cast(node.clone()).is_some()
-                    })
-                    .is_some_and(|enclosing| enclosing == body)
-            })
-    });
-    if jumps_back {
+    let writes = cache.file_writes(root);
+    if body.is_some_and(|body| writes.jumps_within(&body)) {
         return true;
     }
 
@@ -959,24 +947,12 @@ fn has_var_write_in_open_interval(
         return true;
     }
 
-    let Some(scope) = root
-        .syntax()
-        .covering_element(TextRange::new(start, end))
-        .ancestors()
-        .next()
-    else {
-        return false;
-    };
-    let written_vars = scope
-        .descendants()
-        .filter_map(LuaAssignStat::cast)
-        .filter(|assign_stat| {
-            let position = assign_stat.get_position();
-            position > start && position < end
-        })
-        .flat_map(|assign_stat| assign_stat.get_var_and_expr_list().0)
-        .collect::<Vec<_>>();
-    written_vars.into_iter().any(|var_expr| {
+    let mut written_vars = writes
+        .assigns_between(start, end)
+        .iter()
+        .filter_map(|assign| LuaAssignStat::cast(assign.to_node_from_root(root.syntax())?))
+        .flat_map(|assign_stat| assign_stat.get_var_and_expr_list().0);
+    written_vars.any(|var_expr| {
         // A computed key may name any field of the table it indexes.
         let written = match &var_expr {
             glua_parser::LuaVarExpr::IndexExpr(index_expr)

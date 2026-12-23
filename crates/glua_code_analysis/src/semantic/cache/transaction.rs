@@ -221,9 +221,11 @@ impl LuaInferCache {
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            merged_member_type_cache,
             guard_member_key_cache,
             global_type_cache,
-            gamemode_class_cache
+            gamemode_class_cache,
+            file_writes_cache
         );
         if let Some(undo) = &self.transaction {
             for key in undo.touched_flows.iter().chain(undo.flows.keys()) {

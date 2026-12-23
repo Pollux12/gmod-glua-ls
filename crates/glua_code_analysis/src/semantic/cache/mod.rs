@@ -7,7 +7,9 @@ pub(crate) use footprint::MemoFootprint;
 pub(crate) use transaction::detach_transaction;
 
 pub use cache_options::{CacheOptions, LuaAnalysisPhase};
-use glua_parser::LuaSyntaxId;
+use glua_parser::{
+    LuaAssignStat, LuaAstNode, LuaChunk, LuaClosureExpr, LuaGotoStat, LuaSyntaxId, LuaSyntaxNode,
+};
 use internment::ArcIntern;
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -240,6 +242,47 @@ pub(crate) struct ActiveFlowWalk {
     outermost: Option<usize>,
 }
 
+/// Where a file assigns and jumps, for asking what a stretch of it may write.
+#[derive(Debug, Default)]
+pub(crate) struct FileWrites {
+    /// The assignment statements, in position order.
+    assigns: Vec<LuaSyntaxId>,
+    /// The function bodies, or the chunk, that hold a `goto` of their own.
+    goto_bodies: Vec<LuaSyntaxId>,
+}
+
+impl FileWrites {
+    fn new(root: &LuaChunk) -> Self {
+        let mut writes = Self::default();
+        for node in root.syntax().descendants() {
+            if LuaAssignStat::can_cast(node.kind().into()) {
+                writes.assigns.push(LuaSyntaxId::from_node(&node));
+            } else if LuaGotoStat::can_cast(node.kind().into())
+                && let Some(body) = node.ancestors().find(|ancestor| {
+                    let kind = ancestor.kind().into();
+                    LuaClosureExpr::can_cast(kind) || LuaChunk::can_cast(kind)
+                })
+            {
+                writes.goto_bodies.push(LuaSyntaxId::from_node(&body));
+            }
+        }
+        writes
+    }
+
+    /// The assignment statements that start strictly between `start` and `end`.
+    pub(crate) fn assigns_between(&self, start: TextSize, end: TextSize) -> &[LuaSyntaxId] {
+        let from = self
+            .assigns
+            .partition_point(|assign| assign.get_range().start() <= start);
+        let assigns = &self.assigns[from..];
+        &assigns[..assigns.partition_point(|assign| assign.get_range().start() < end)]
+    }
+
+    pub(crate) fn jumps_within(&self, body: &LuaSyntaxNode) -> bool {
+        !self.goto_bodies.is_empty() && self.goto_bodies.contains(&LuaSyntaxId::from_node(body))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LuaInferCache {
     file_id: FileId,
@@ -361,6 +404,7 @@ pub struct LuaInferCache {
     pub scripted_global_singleton_type_cache: Option<ScriptedSingletons>,
     /// The class of the gamemode the file belongs to.
     pub gamemode_class_cache: TrackedMap<(), Option<LuaTypeDeclId>>,
+    pub(crate) file_writes_cache: TrackedMap<(), Arc<FileWrites>>,
     /// Cache for `self` type per enclosing method (keyed by LuaFuncStat syntax_id).
     /// Avoids repeated ancestor walks and type resolution for each `self` reference
     /// within the same method body.
@@ -437,6 +481,8 @@ pub struct LuaInferCache {
         ),
         Result<LuaType, InferFailReason>,
     >,
+    /// What a member's writers hold together, by the writers visible to a read.
+    pub(crate) merged_member_type_cache: TrackedMap<crate::LuaMemberIndexItem, LuaType>,
     /// Whether some member of the name returns a type guard or guards its
     /// receiver.
     pub(crate) guard_member_key_cache: TrackedMap<crate::LuaMemberKey, bool>,
@@ -535,6 +581,7 @@ impl LuaInferCache {
             field_literal_narrowing: Default::default(),
             scripted_global_singleton_type_cache: None,
             gamemode_class_cache: Default::default(),
+            file_writes_cache: Default::default(),
             self_type_cache: Default::default(),
             self_base_seed: None,
             self_base_seed_mark: derivation::ScopeMark::default(),
@@ -546,6 +593,7 @@ impl LuaInferCache {
             dynamic_field_resolution_cache: Default::default(),
             exact_table_member_cache: Default::default(),
             owner_raw_member_type_cache: Default::default(),
+            merged_member_type_cache: Default::default(),
             guard_member_key_cache: Default::default(),
             global_type_cache: Default::default(),
             local_class_table_member_ids_cache: Default::default(),
@@ -992,6 +1040,22 @@ impl LuaInferCache {
         value
     }
 
+    /// [`FileWrites`] of this cache's file, whose chunk is `root`.
+    pub(crate) fn file_writes(&mut self, root: &LuaChunk) -> Arc<FileWrites> {
+        if let Some(writes) = self.tracked_get(|cache| &mut cache.file_writes_cache, &()) {
+            return writes;
+        }
+        let frame = derivation::open_frame();
+        let writes = Arc::new(FileWrites::new(root));
+        self.tracked_insert(
+            |cache| &mut cache.file_writes_cache,
+            (),
+            Arc::clone(&writes),
+            frame,
+        );
+        writes
+    }
+
     /// Closes `frame` and stores which variable the expression `syntax_id`
     /// names. That it names none is kept only when `frame` vouches for it: cut
     /// short by a recursion, a later lookup may still find one.
@@ -1118,11 +1182,13 @@ impl LuaInferCache {
         self.self_type_cache.clear_local();
         self.self_base_seed = None;
         self.gamemode_class_cache.clear_local();
+        self.file_writes_cache.clear_local();
 
         self.decl_cache.0.clear();
         self.for_range_iter_var_type_cache.0.clear();
         self.in_place_ipairs_transform_cache.0.clear();
         self.owner_raw_member_type_cache.clear_local();
+        self.merged_member_type_cache.clear_local();
         self.guard_member_key_cache.clear_local();
         self.global_type_cache.clear_local();
         self.dynamic_field_type_cache.clear_local();
@@ -1219,9 +1285,11 @@ impl LuaInferCache {
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            merged_member_type_cache,
             guard_member_key_cache,
             global_type_cache,
             gamemode_class_cache,
+            file_writes_cache,
         );
     }
 

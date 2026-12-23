@@ -19,4 +19,5 @@ switches! {
     branch_paths = "EXP_BRANCH_PATHS";
     dynamic_field_sites = "EXP_DYNAMIC_SITES";
     global_types = "EXP_GLOBAL_TYPES";
+    merged_members = "EXP_MERGED_MEMBERS";
 }

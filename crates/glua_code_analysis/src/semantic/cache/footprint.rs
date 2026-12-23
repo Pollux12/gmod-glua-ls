@@ -96,9 +96,11 @@ impl MemoFootprint {
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            merged_member_type_cache,
             guard_member_key_cache,
             global_type_cache,
             gamemode_class_cache,
+            file_writes_cache,
         );
         let member_query_cache = &cache.member_query_cache;
         self.table(
