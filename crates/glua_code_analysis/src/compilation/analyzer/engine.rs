@@ -5415,21 +5415,6 @@ fn file_recorded(
     }
     let mut released = Vec::new();
     let mut dropped_producers = FxHashMap::default();
-    crate::profile::phase("records: replace all kept", || {
-        graph.replace_all_kept_tracking_dropped(
-            records,
-            &mut released,
-            Some(&mut dropped_producers),
-            derivation::new_stamp,
-        )
-    });
-    crate::profile::phase("records: release keys", || graph.release_keys(released));
-    let mut table = graph.lend_keys();
-    quarantine.finish(&mut table);
-    graph.restore_keys(table);
-    crate::profile::phase("records: mark written", || {
-        graph.mark_written_slots(&mut written_slots)
-    });
     let list_ran = || {
         tasks
             .iter()
@@ -5437,6 +5422,24 @@ fn file_recorded(
             .copied()
             .collect::<FxHashSet<_>>()
     };
+    let replace = || {
+        crate::profile::phase("records: replace all kept", || {
+            graph.replace_all_kept_tracking_dropped(
+                records,
+                &mut released,
+                Some(&mut dropped_producers),
+                derivation::new_stamp,
+            )
+        })
+    };
+    let ((), ran) = rayon::join(replace, list_ran);
+    crate::profile::phase("records: release keys", || graph.release_keys(released));
+    let mut table = graph.lend_keys();
+    quarantine.finish(&mut table);
+    graph.restore_keys(table);
+    crate::profile::phase("records: mark written", || {
+        graph.mark_written_slots(&mut written_slots)
+    });
     let resolve = || {
         let mut resolved = tasks
             .par_iter()
@@ -5464,9 +5467,7 @@ fn file_recorded(
             });
         resolved
     };
-    let (ran, resolved) = crate::profile::phase("records: resolve touched", || {
-        rayon::join(list_ran, resolve)
-    });
+    let resolved = crate::profile::phase("records: resolve touched", resolve);
     FiledTasks {
         graph,
         tasks,
