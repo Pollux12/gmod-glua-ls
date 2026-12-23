@@ -14,7 +14,7 @@ mod transport;
 pub(crate) use transport::query_requires_canonical as worker_requires_canonical;
 pub(crate) use transport::{
     FactStateRef, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording,
-    clear_slot_cache, compute_recorded, note_observed_query_read, require_canonical_query,
+    clear_kept_keys, compute_recorded, note_observed_query_read, require_canonical_query,
     worker_query_readiness,
 };
 

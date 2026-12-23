@@ -432,25 +432,16 @@ pub(super) struct SlotCache {
 }
 
 impl SlotCache {
-    /// This thread's cache, for a new task of `epoch`.
-    pub(super) fn take(epoch: u64) -> Self {
-        let mut cache = SLOT_CACHE_POOL.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
-        if cache.sets.is_empty() {
-            cache.sets = vec![Default::default(); SLOT_CACHE_SETS];
+    /// Has the cache answer for a new task of `epoch`.
+    pub(super) fn start_task(&mut self, epoch: u64) {
+        if self.sets.is_empty() {
+            self.sets = vec![Default::default(); SLOT_CACHE_SETS];
         }
-        if cache.epoch != epoch {
-            cache.epoch = epoch;
-            cache.since = derivation::new_stamp();
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.since = derivation::new_stamp();
         }
-        cache.task = derivation::new_stamp();
-        cache
-    }
-
-    pub(super) fn release(&mut self) {
-        let cache = std::mem::take(self);
-        if !cache.sets.is_empty() {
-            SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = cache);
-        }
+        self.task = derivation::new_stamp();
     }
 
     #[inline]
@@ -499,11 +490,22 @@ impl SlotCache {
 thread_local! {
     static WORKER: RefCell<Option<WorkerContext>> = const { RefCell::new(None) };
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
-    static SLOT_CACHE_POOL: RefCell<SlotCache> = RefCell::default();
+    /// The emptied keys of a task that ended, for the next to record in.
+    static KEPT_KEYS: RefCell<Option<WorkerKeys>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn clear_slot_cache() {
-    SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = SlotCache::default());
+pub(super) fn take_kept_keys() -> WorkerKeys {
+    KEPT_KEYS
+        .with(|kept| kept.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+pub(super) fn keep_keys(keys: WorkerKeys) {
+    KEPT_KEYS.with(|kept| *kept.borrow_mut() = Some(keys));
+}
+
+pub(crate) fn clear_kept_keys() {
+    KEPT_KEYS.with(|kept| *kept.borrow_mut() = None);
 }
 
 struct QueryView {
@@ -1109,11 +1111,12 @@ impl TaskRecorder {
         }
         #[cfg(test)]
         let written = worker.keys.written_keys(&worker.snapshot.graph).collect();
-        worker.keys.release_slot_cache();
+        let keys = worker.keys.seal();
+        worker.keys.recycle();
         self.query_scope.take();
         self.saved.take();
         TaskRecording {
-            keys: worker.keys.seal(),
+            keys,
             evaluations: without_spare(task.evaluations),
             read_pool: without_spare(task.read_pool),
             #[cfg(test)]
@@ -1127,8 +1130,8 @@ impl Drop for TaskRecorder {
     fn drop(&mut self) {
         if self.saved.is_some() {
             WORKER.with(|worker| {
-                if let Some(mut worker) = worker.borrow_mut().take() {
-                    worker.keys.release_slot_cache();
+                if let Some(worker) = worker.borrow_mut().take() {
+                    worker.keys.recycle();
                 }
             });
         }

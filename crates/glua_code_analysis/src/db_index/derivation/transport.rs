@@ -9,7 +9,7 @@ use super::{Evaluation, Fingerprint, HashedKey, KeyIdx, KeyTable, NamedRead, Rea
 
 mod worker;
 pub(crate) use worker::{
-    FactStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_slot_cache,
+    FactStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_kept_keys,
     compute_recorded, note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
@@ -250,15 +250,49 @@ impl SealedKeys {
 }
 
 impl WorkerKeys {
+    /// The keys of a new task of the release epoch `epoch`, in what this
+    /// thread kept of an earlier one's.
     pub(super) fn for_snapshot(epoch: u64) -> Self {
-        Self {
-            slot_cache: worker::SlotCache::take(epoch),
-            ..Self::default()
-        }
+        let mut keys = worker::take_kept_keys();
+        keys.slot_cache.start_task(epoch);
+        keys
     }
 
+    /// Leaves the slot cache to the next task of this thread.
     pub(super) fn release_slot_cache(&mut self) {
-        self.slot_cache.release();
+        worker::keep_keys(Self {
+            slot_cache: std::mem::take(&mut self.slot_cache),
+            ..Self::default()
+        });
+    }
+
+    /// Leaves the slot cache and every buffer, emptied, to the next task of
+    /// this thread.
+    pub(super) fn recycle(mut self) {
+        macro_rules! empty {
+            ($($field:ident),*) => {$(
+                if self.$field.capacity() > super::SPARE_ROOM {
+                    self.$field = Default::default();
+                }
+                self.$field.clear();
+            )*};
+        }
+        empty!(
+            entries,
+            seen,
+            new_keys,
+            known,
+            lookup,
+            windows,
+            new_based,
+            derived,
+            unread_writes,
+            identified_reads,
+            named_reads
+        );
+        self.base_windowed = false;
+        self.last_written = 0;
+        worker::keep_keys(self);
     }
 
     /// The slot `snapshot` has for `key`.
@@ -833,8 +867,9 @@ impl WorkerKeys {
         Some(local)
     }
 
-    /// Drops the lookups `self` needed only while it recorded.
-    pub(crate) fn seal(self) -> SealedKeys {
+    /// Takes what the barrier needs, without the lookups `self` needed only
+    /// while it recorded.
+    pub(crate) fn seal(&mut self) -> SealedKeys {
         let mut entries = Vec::with_capacity(self.entries.len());
         entries.extend(self.entries.iter().map(|entry| match entry.key() {
             WorkerKey::Known(slot) => slot,
@@ -849,15 +884,19 @@ impl WorkerKeys {
         };
         SealedKeys {
             entries,
-            new_keys: self.new_keys,
+            new_keys: std::mem::take(&mut self.new_keys),
             written: WrittenKeys {
                 entries: written,
-                unread: self.unread_writes,
+                unread: std::mem::take(&mut self.unread_writes),
             },
         }
     }
 
-    pub(crate) fn canonical_slots(self, table: &mut KeyTable, stamp: u64) -> Option<Vec<KeyIdx>> {
+    pub(crate) fn canonical_slots(
+        mut self,
+        table: &mut KeyTable,
+        stamp: u64,
+    ) -> Option<Vec<KeyIdx>> {
         let mut sealed = self.seal();
         if !sealed.known_live(table) {
             return None;
