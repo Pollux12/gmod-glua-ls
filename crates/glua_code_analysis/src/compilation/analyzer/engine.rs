@@ -1094,6 +1094,8 @@ impl Engine {
                 queued.push(id);
             }
         }
+        let worklist = &self.worklist;
+        queued.par_sort_unstable_by_key(|id| (worklist.run_key(*id, Reason::Changed), *id));
         self.worklist
             .insert_all(queued.into_iter().map(|id| (id, Reason::Changed)));
     }
