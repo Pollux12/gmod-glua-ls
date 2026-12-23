@@ -3145,6 +3145,16 @@ pub struct AppliedEdits {
     pub lost_owners: Vec<FileId>,
 }
 
+/// A source layer's record for [`ReaderGraph::replace_batch`].
+pub(crate) struct SourceRecord<'a> {
+    pub(crate) id: DerivationId,
+    pub(crate) reads: Vec<(HashedKey, Fingerprint)>,
+    pub(crate) outputs: &'a [HashedKey],
+    /// Outputs already taken out of `outputs`; see
+    /// [`super::Evaluation::take_own_source_outputs`].
+    pub(crate) own: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ReaderGraph {
     table: KeyTable,
@@ -3549,12 +3559,23 @@ impl ReaderGraph {
         self.table.derived.contains_key(&slot)
     }
 
-    /// Whether `key` has any recorded readers or derived keys in the graph.
-    pub fn has_readers_or_derived(&self, key: &HashedKey) -> bool {
-        self.table.find(key).is_some_and(|slot| {
-            !self.table.keys[slot as usize].readers.is_empty()
-                || self.table.derived.contains_key(&slot)
-        })
+    /// The facts the source layers of `files` write that a derivation reads or
+    /// another key is read out of.
+    pub(crate) fn live_source_outputs(&self, files: &FxHashSet<FileId>) -> Vec<HashedKey> {
+        self.table
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(slot, entry)| {
+                !entry.readers.is_empty() || self.table.derived.contains_key(&(*slot as KeyIdx))
+            })
+            .filter_map(|(_, entry)| entry.key.clone().map(HashedKey::new))
+            .filter(|key| {
+                self.producers(key).any(|producer| {
+                    producer.kind == DerivationKind::Source && files.contains(&producer.file_id)
+                })
+            })
+            .collect()
     }
 
     /// The keys read out of `slot` whose readers have to be checked now that
@@ -3785,20 +3806,19 @@ impl ReaderGraph {
     /// the readers of the keys they read are updated a page of slots at a
     /// time on worker threads.
     /// Replaces many derivations' records in one batched graph update.
-    pub fn replace_batch<'a>(
-        &mut self,
-        batch: impl IntoIterator<Item = (DerivationId, Vec<(HashedKey, Fingerprint)>, &'a [HashedKey])>,
-    ) {
+    pub(crate) fn replace_batch<'a>(&mut self, batch: impl IntoIterator<Item = SourceRecord<'a>>) {
         let now = super::new_stamp();
         let mut kept = Vec::new();
-        for (id, reads, outputs) in batch {
+        for SourceRecord {
+            id,
+            reads,
+            outputs,
+            mut own,
+        } in batch
+        {
             let mut out_slots = Vec::new();
-            let mut own = Vec::new();
             for key in outputs {
-                if id.kind == DerivationKind::Source
-                    && key.owning_file() == Some(id.file_id)
-                    && !key.key().is_file_source()
-                {
+                if super::is_own_source_output(id, key) {
                     own.push(key.hash() as u32);
                 } else {
                     out_slots.push(self.intern_key(key.clone(), now));
@@ -7010,6 +7030,61 @@ mod tests {
 
         assert!(applied.moved.contains(&decl(31)), "{:?}", applied.moved);
         assert_eq!(graph.stale_readers(&decl(31), |_| false).count(), 1);
+    }
+
+    /// Whether a source layer's outputs in its own file are filed from their
+    /// keys or from the hashes taken once a stage ended, the same facts have it
+    /// as producer and the same ones are live.
+    #[test]
+    fn source_outputs_filed_by_hash_are_those_filed_by_key() {
+        use super::super::{begin, end};
+
+        let source = DerivationId {
+            kind: DerivationKind::Source,
+            ..id(1, 0)
+        };
+        let decl = |position| {
+            FactKey::Decl(crate::LuaDeclId::new(
+                source.file_id,
+                TextSize::new(position),
+            ))
+        };
+        let name = || FactKey::ReferencesByName("shared".into());
+        let reader = id(2, 0);
+        let file = |by_hash: bool| {
+            let _recording = begin(source);
+            for key in [decl(1), decl(2), name(), FactKey::DeclTree(source.file_id)] {
+                super::super::note_write(|| key);
+            }
+            let mut evaluation = end();
+            evaluation.fingerprint_stage(|_| 0);
+            let own = if by_hash {
+                evaluation.take_own_source_outputs()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(own.len(), if by_hash { 2 } else { 0 });
+            let (id, reads, outputs) = evaluation.into_parts(|_| 0);
+            let mut graph = ReaderGraph::default();
+            graph.replace_batch([SourceRecord {
+                id,
+                reads,
+                outputs: &outputs,
+                own,
+            }]);
+            let read = [decl(1), decl(3), name()].map(|key| (HashedKey::new(key), Some(0)));
+            graph.replace(reader, read.to_vec(), vec![], |_| 0);
+            let mut live = graph.live_source_outputs(&FxHashSet::from_iter([source.file_id]));
+            live.sort_unstable_by_key(HashedKey::hash);
+            let produced = [decl(1), decl(2), decl(3), name()]
+                .map(|key| graph.producers_of_fact(&key).collect::<Vec<_>>());
+            (live, produced)
+        };
+
+        let (live, produced) = file(false);
+        assert_eq!(live.len(), 2);
+        assert_eq!(produced, [vec![source], vec![source], vec![], vec![source]]);
+        assert_eq!(file(true), (live, produced));
     }
 
     #[test]

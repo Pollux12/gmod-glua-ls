@@ -79,6 +79,7 @@ impl std::fmt::Debug for dyn DerivedFact {
         f.write_str("DerivedFact")
     }
 }
+pub(crate) use graph::SourceRecord;
 pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph};
 pub use positions::{
     EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprint_naming_edited,
@@ -2264,6 +2265,23 @@ impl Evaluation {
         }
     }
 
+    /// Takes the outputs [`is_own_source_output`] keeps out of the record, as
+    /// the hashes [`ReaderGraph::replace_batch`] files them by.
+    pub(crate) fn take_own_source_outputs(&mut self) -> Vec<u32> {
+        let id = self.id;
+        let mut own = Vec::with_capacity(self.outputs.len());
+        self.outputs.retain(|key| {
+            let is_own = is_own_source_output(id, key);
+            if is_own {
+                own.push(key.hash as u32);
+            }
+            !is_own
+        });
+        self.outputs.shrink_to_fit();
+        own.shrink_to_fit();
+        own
+    }
+
     /// The evaluation's reads, fingerprinted by `fingerprint` as they stand
     /// now, and its outputs. A primary fact it produced itself is not a read;
     /// a shared one still is, since other writers can move it.
@@ -2479,6 +2497,14 @@ pub(crate) fn records_read(
     let own = key.owning_file() == Some(id.file_id);
     !(key.is_primary() && is_output(key))
         && !(own && (key.is_file_source() || id.kind == DerivationKind::Source))
+}
+
+/// Whether `key` is an output of source layer `id` in its own file that the
+/// reader graph files by hash alone, not in the source layer's record.
+fn is_own_source_output(id: DerivationId, key: &FactKey) -> bool {
+    id.kind == DerivationKind::Source
+        && key.owning_file() == Some(id.file_id)
+        && !key.is_file_source()
 }
 
 /// Whether `key` is one of `sorted`, a vec sorted by [`HashedKey`]'s stored

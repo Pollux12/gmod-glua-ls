@@ -1215,6 +1215,12 @@ fn replace_files(
     let total = registered.len();
     crate::progress::enter_phase("Collecting declarations", total, "files");
     let mut declared = Vec::with_capacity(total);
+    let can_prune_touched =
+        before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
+    let mut declared_outputs = 0usize;
+    // How many files' own outputs are down to their hashes. Past the limit only
+    // what something reads is touched, and the reader graph tells that.
+    let mut hashed = 0;
     let mut registered = registered.into_iter();
     loop {
         let declaring = registered.by_ref().take(batch).collect::<Vec<_>>();
@@ -1232,20 +1238,25 @@ fn replace_files(
             })
         });
         for ((file_id, evaluation), walk) in declaring.into_iter().zip(walks) {
-            declared.push((
-                file_id,
-                declare_source(db, file_id, evaluation, scopes, walk),
-            ));
+            let (evaluation, context) = declare_source(db, file_id, evaluation, scopes, walk);
+            declared_outputs += evaluation.outputs().count();
+            declared.push((file_id, evaluation, context, Vec::new()));
+        }
+        if can_prune_touched && declared_outputs > MAX_TOUCHED_OUTPUTS {
+            for (_, evaluation, _, own) in &mut declared[hashed..] {
+                *own = evaluation.take_own_source_outputs();
+            }
+            hashed = declared.len();
         }
         crate::progress::advance_current_phase(declared.len(), total, "files");
     }
+    crate::profile::memory::checkpoint("after the declarations");
     crate::progress::enter_phase("Reading annotations", total, "files");
     let mut documented_count = 0;
     let mut changed = Vec::new();
     let mut pending_records = Vec::with_capacity(total);
     let mut pending_outputs = Vec::new();
-    let can_prune_touched =
-        before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
+    let files_batches = hashed > 0;
     let mut total_source_outputs = 0usize;
     let mut rebuilt_source_types: HashMap<FileId, HashSet<crate::LuaTypeOwner>> =
         HashMap::default();
@@ -1260,18 +1271,18 @@ fn replace_files(
         }
         let file_ids = documented
             .iter()
-            .map(|(file_id, _)| *file_id)
+            .map(|(file_id, ..)| *file_id)
             .collect::<Vec<_>>();
         debug_assert!(!derivation::recording(), "source tails compute unrecorded");
         let tails = crate::profile::phase("source tails", || {
             parallel::map_files_collect(db, &file_ids, source_tail)
         });
         documented_count += documented.len();
-        for ((file_id, (evaluation, context)), tail) in documented.into_iter().zip(tails) {
+        for ((file_id, evaluation, context, own), tail) in documented.into_iter().zip(tails) {
             let (moved, output_count, derivations, (id, reads, all_outputs)) =
                 document_source(db, file_id, evaluation, context, tail);
-            total_source_outputs += output_count;
-            if can_prune_touched && total_source_outputs > 32_768 {
+            total_source_outputs += output_count + own.len();
+            if can_prune_touched && total_source_outputs > MAX_TOUCHED_OUTPUTS {
                 engine.overflow_touched_keys();
             }
             touched.extend(moved);
@@ -1285,28 +1296,21 @@ fn replace_files(
                 }
             }
             pending_outputs.push(all_outputs);
-            pending_records.push((id, reads));
+            pending_records.push((id, reads, own));
+        }
+        if files_batches {
+            file_sources(db, std::mem::take(&mut pending_records), &pending_outputs);
+            pending_outputs.clear();
         }
         crate::progress::advance_current_phase(documented_count, total, "files");
     }
-    crate::profile::phase("replace: graph batch", || {
-        let records = pending_records.into_iter().zip(&pending_outputs);
-        db.reader_graph_mut()
-            .replace_batch(records.map(|((id, reads), outputs)| (id, reads, outputs.as_slice())))
-    });
-    if !can_prune_touched || total_source_outputs <= 32_768 {
+    file_sources(db, pending_records, &pending_outputs);
+    if !can_prune_touched || total_source_outputs <= MAX_TOUCHED_OUTPUTS {
         for outputs in pending_outputs {
             touched.extend(outputs);
         }
     } else {
-        use rayon::prelude::*;
-        let graph = db.reader_graph();
-        let live_touched: Vec<derivation::HashedKey> = pending_outputs
-            .into_par_iter()
-            .flat_map_iter(|outputs| outputs.into_iter())
-            .filter(|key| graph.has_readers_or_derived(key))
-            .collect();
-        touched.extend(live_touched);
+        touched.extend(db.reader_graph().live_source_outputs(&live_files));
     }
     engine.changed_all(changed);
     let edits = engine.edits_to_apply();
@@ -1466,6 +1470,35 @@ fn rerun(engine: &mut engine::Engine, id: derivation::DerivationId) {
         derivation::DerivationKind::Diagnostics => engine.check_diagnostics(id.file_id),
         _ => engine.changed(id),
     }
+}
+
+/// The most facts [`replace_files`] reports touched whether or not anything
+/// reads them.
+const MAX_TOUCHED_OUTPUTS: usize = 32_768;
+
+/// Files the records of ended source evaluations, each with the outputs at its
+/// place in `outputs`.
+fn file_sources(
+    db: &mut DbIndex,
+    records: Vec<(
+        derivation::DerivationId,
+        Vec<(derivation::HashedKey, derivation::Fingerprint)>,
+        Vec<u32>,
+    )>,
+    outputs: &[Vec<derivation::HashedKey>],
+) {
+    crate::profile::phase("replace: graph batch", || {
+        let records = records
+            .into_iter()
+            .zip(outputs)
+            .map(|((id, reads, own), outputs)| derivation::SourceRecord {
+                id,
+                reads,
+                outputs,
+                own,
+            });
+        db.reader_graph_mut().replace_batch(records);
+    });
 }
 
 /// The first stage of `file_id`'s source layer: module registration.
