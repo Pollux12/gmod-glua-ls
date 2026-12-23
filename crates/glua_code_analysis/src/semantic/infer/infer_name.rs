@@ -1001,21 +1001,13 @@ pub fn get_name_expr_var_ref_id(
     if let Some(var_ref_id) =
         cache.tracked_get(|cache| &mut cache.expr_var_ref_id_cache, &syntax_id)
     {
-        return Some(var_ref_id);
+        return var_ref_id;
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let Some(var_ref_id) = name_expr_var_ref_id_uncached(db, cache, name_expr) else {
-        cache.close_frame(frame);
-        return None;
-    };
-    cache.tracked_insert(
-        |cache| &mut cache.expr_var_ref_id_cache,
-        syntax_id,
-        var_ref_id.clone(),
-        frame,
-    );
-    Some(var_ref_id)
+    let var_ref_id = name_expr_var_ref_id_uncached(db, cache, name_expr);
+    cache.insert_expr_var_ref(syntax_id, var_ref_id.clone(), frame);
+    var_ref_id
 }
 
 fn name_expr_var_ref_id_uncached(

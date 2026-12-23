@@ -1,10 +1,12 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 
 use glua_parser::{LuaAstPtr, LuaExpr, LuaSyntaxId};
 use internment::ArcIntern;
 use smol_str::SmolStr;
 
+use super::flow_node::FlowLink;
 use crate::db_index::derivation::{self, Fingerprint, Local};
 use crate::{FlowId, FlowNode, FlowNodeKind, LuaDeclId, LuaDefinitionId};
 
@@ -200,6 +202,9 @@ pub struct BranchLabelInfo {
     /// test: a variable outside it keeps the value it had at
     /// `common_predecessor` on every branch, narrowed at most.
     pub written_capability: FileNarrowingCapability,
+    /// The names whose fields the branches can change: those written, or tested
+    /// by a condition that tests an equality.
+    pub field_root_names: CompactNameSet,
 }
 
 #[derive(Debug, Clone, Default, Hash)]
@@ -207,6 +212,9 @@ pub struct ConditionNarrowingInfo {
     pub capability: FileNarrowingCapability,
     pub may_narrow_realm: bool,
     pub may_narrow_never: bool,
+    /// Whether it tests an equality, which tells of the fields of what it
+    /// names: `type(value) == "table"` narrows `value.field` too.
+    pub tests_equality: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -214,6 +222,8 @@ pub struct AssignmentFlowInfo {
     pub name_targets: Vec<AssignmentNameTarget>,
     pub index_paths: Vec<ArcIntern<SmolStr>>,
     pub has_unknown_index_target: bool,
+    /// Whether a name target is `self` or missing from `name_targets`.
+    pub has_other_name_target: bool,
 }
 
 /// Paths hash by their text, as in [`FileNarrowingCapability`].
@@ -225,6 +235,7 @@ impl Hash for AssignmentFlowInfo {
             path.as_str().hash(state);
         }
         self.has_unknown_index_target.hash(state);
+        self.has_other_name_target.hash(state);
     }
 }
 
@@ -550,6 +561,24 @@ impl Hash for IndexedFlowNodes<'_> {
     }
 }
 
+/// The value of `flow_id` in the sorted `entries`, trying the entry before
+/// `cursor` first and leaving `cursor` at the one found.
+fn entry_near<'a, T>(
+    entries: &'a [(FlowId, T)],
+    flow_id: FlowId,
+    cursor: &Cell<usize>,
+) -> Option<&'a T> {
+    let before = cursor.get().wrapping_sub(1);
+    let index = match entries.get(before) {
+        Some((id, _)) if *id == flow_id => before,
+        _ => entries
+            .binary_search_by_key(&flow_id.0, |(id, _)| id.0)
+            .ok()?,
+    };
+    cursor.set(index);
+    Some(&entries[index].1)
+}
+
 impl FlowTree {
     pub fn new(
         decl_bind_expr_ref: HashMap<LuaDeclId, LuaAstPtr<LuaExpr>>,
@@ -658,6 +687,12 @@ impl FlowTree {
             .map(|packed| packed.unpack())
     }
 
+    /// What the node may do to a variable and its antecedent, when it has
+    /// exactly one.
+    pub(crate) fn single_link(&self, flow_id: FlowId) -> Option<(FlowLink, FlowId)> {
+        self.flow_nodes.get(flow_id.0 as usize)?.single_link()
+    }
+
     pub fn get_multi_antecedents(&self, id: u32) -> Option<&[FlowId]> {
         self.multiple_antecedents
             .get(id as usize)
@@ -704,6 +739,27 @@ impl FlowTree {
             .ok()?;
         self.condition_infos
             .get(self.condition_info_index[idx].1 as usize)
+    }
+
+    /// [`Self::get_assignment_flow_info`] for a walk going back through the
+    /// tree, whose next entry is mostly the one before `cursor`'s.
+    pub(crate) fn assignment_flow_info_near(
+        &self,
+        flow_id: FlowId,
+        cursor: &Cell<usize>,
+    ) -> Option<&AssignmentFlowInfo> {
+        entry_near(&self.assignment_flow_info, flow_id, cursor)
+    }
+
+    /// [`Self::get_condition_info`], found as [`Self::assignment_flow_info_near`]
+    /// finds its entry.
+    pub(crate) fn condition_info_near(
+        &self,
+        flow_id: FlowId,
+        cursor: &Cell<usize>,
+    ) -> Option<&ConditionNarrowingInfo> {
+        let info = entry_near(&self.condition_info_index, flow_id, cursor)?;
+        self.condition_infos.get(*info as usize)
     }
 
     /// Whether every live path back from `flow_id` meets a node that `settle`

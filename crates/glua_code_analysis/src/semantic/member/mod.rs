@@ -1060,6 +1060,46 @@ struct VisibleDynamicFieldDefinition {
     installed: Option<InstalledFieldSource>,
 }
 
+/// Where in the caller file the answer of a dynamic field read holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DynamicFieldSite {
+    /// Anywhere: the read named no offset.
+    File,
+    /// Wherever these states run: no writer in the file was consulted.
+    States(GmodStateMask),
+    /// Wherever these states run in one function, or outside all of them.
+    Function(GmodStateMask, Option<TextRange>),
+    /// Only at this offset.
+    At(TextSize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccessNeed {
+    States,
+    Function,
+    Position,
+}
+
+/// Where a dynamic field is read from, noting how much of that its visible
+/// writers depend on.
+struct DynamicFieldAccess {
+    position: Option<TextSize>,
+    need: std::cell::Cell<AccessNeed>,
+}
+
+impl DynamicFieldAccess {
+    fn new(position: Option<TextSize>) -> Self {
+        Self {
+            position,
+            need: std::cell::Cell::new(AccessNeed::States),
+        }
+    }
+
+    fn needs(&self, need: AccessNeed) {
+        self.need.set(self.need.get().max(need));
+    }
+}
+
 pub(crate) fn resolve_dynamic_field_member(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1148,47 +1188,79 @@ fn resolve_dynamic_field_member_mode(
         return Ok(None);
     }
 
-    let cache_key = (
+    let caller_file_id = cache.get_file_id();
+    let mut cache_key = (
         prefix_type.clone(),
         member_key.clone(),
-        access_position,
+        DynamicFieldSite::File,
         inherited,
         installed_only,
     );
+    let mut shared_sites = None;
+    if let Some(position) = access_position {
+        if crate::experiments::dynamic_field_sites() {
+            let states = effective_dynamic_field_state_mask(db, caller_file_id, access_position);
+            let function = db
+                .get_member_index()
+                .enclosing_function_scope_range(caller_file_id, position);
+            let sites = [
+                DynamicFieldSite::States(states),
+                DynamicFieldSite::Function(states, function),
+            ];
+            for site in sites {
+                cache_key.2 = site;
+                if let Some(cached) = cache.tracked_get(
+                    |cache| &mut cache.dynamic_field_resolution_cache,
+                    &cache_key,
+                ) {
+                    return Ok(cached_dynamic_field_resolution(db, cached));
+                }
+            }
+            shared_sites = Some(sites);
+        }
+        cache_key.2 = DynamicFieldSite::At(position);
+    }
     if let Some(cached) = cache.tracked_get(
         |cache| &mut cache.dynamic_field_resolution_cache,
         &cache_key,
     ) {
-        return Ok(cached.map(
-            |(base_typ, semantic_decl, installed_present, slot_absent)| {
-                make_dynamic_field_resolution(
-                    db,
-                    base_typ,
-                    semantic_decl,
-                    installed_present,
-                    slot_absent,
-                )
-            },
-        ));
+        return Ok(cached_dynamic_field_resolution(db, cached));
     }
 
     let frame = crate::db_index::derivation::open_frame();
+    let access = DynamicFieldAccess::new(access_position);
     let resolved = resolve_dynamic_field_uncached(
         db,
         cache,
         prefix_type,
         field_name,
-        access_position,
+        &access,
         inherited,
         installed_only,
     );
-    cache.tracked_insert(
-        |cache| &mut cache.dynamic_field_resolution_cache,
-        cache_key,
-        resolved.clone(),
-        frame,
-    );
-    Ok(resolved.map(
+    let provenance = cache.close_frame(frame);
+    // An answer the frame does not vouch for may have been cut short by the
+    // evaluation around this read, so it stays with the read.
+    if let Some([states, function]) = shared_sites
+        && provenance.is_some()
+    {
+        match access.need.get() {
+            AccessNeed::States => cache_key.2 = states,
+            AccessNeed::Function => cache_key.2 = function,
+            AccessNeed::Position => {}
+        }
+    }
+    cache
+        .dynamic_field_resolution_cache
+        .insert(cache_key, resolved.clone(), provenance);
+    Ok(cached_dynamic_field_resolution(db, resolved))
+}
+
+fn cached_dynamic_field_resolution(
+    db: &DbIndex,
+    cached: Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
+) -> Option<DynamicFieldResolution> {
+    cached.map(
         |(base_typ, semantic_decl, installed_present, slot_absent)| {
             make_dynamic_field_resolution(
                 db,
@@ -1198,7 +1270,7 @@ fn resolve_dynamic_field_member_mode(
                 slot_absent,
             )
         },
-    ))
+    )
 }
 
 fn make_dynamic_field_resolution(
@@ -1256,7 +1328,7 @@ fn resolve_dynamic_field_uncached(
     cache: &mut LuaInferCache,
     prefix_type: &LuaType,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     inherited: bool,
     installed_only: bool,
 ) -> Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)> {
@@ -1268,7 +1340,7 @@ fn resolve_dynamic_field_uncached(
                 caller_file_id,
                 &crate::DynamicFieldOwner::Type(type_id.clone()),
                 field_name,
-                access_position,
+                access,
                 None,
                 true,
                 installed_only,
@@ -1279,7 +1351,7 @@ fn resolve_dynamic_field_uncached(
             caller_file_id,
             prefix_type,
             field_name,
-            access_position,
+            access,
             false,
             installed_only,
         ),
@@ -1998,7 +2070,7 @@ fn dynamic_field_definitions(
         caller_file_id,
         prefix_type,
         field_name,
-        access_position,
+        &DynamicFieldAccess::new(access_position),
         false,
         false,
     )
@@ -2013,7 +2085,7 @@ fn dynamic_field_definitions_of(
     caller_file_id: FileId,
     prefix_type: &LuaType,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     direct_only: bool,
     installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
@@ -2023,7 +2095,7 @@ fn dynamic_field_definitions_of(
             caller_file_id,
             &crate::DynamicFieldOwner::Type(type_id.clone()),
             field_name,
-            access_position,
+            access,
             None,
             false,
             installed_only,
@@ -2033,7 +2105,7 @@ fn dynamic_field_definitions_of(
             caller_file_id,
             table_range,
             field_name,
-            access_position,
+            access,
             direct_only,
             installed_only,
         ),
@@ -2043,7 +2115,7 @@ fn dynamic_field_definitions_of(
                 caller_file_id,
                 instance.get_range(),
                 field_name,
-                access_position,
+                access,
                 false,
                 installed_only,
             );
@@ -2052,7 +2124,7 @@ fn dynamic_field_definitions_of(
                 caller_file_id,
                 instance.get_base(),
                 field_name,
-                access_position,
+                access,
                 true,
                 installed_only,
             ));
@@ -2063,7 +2135,7 @@ fn dynamic_field_definitions_of(
             caller_file_id,
             instance.get_base(),
             field_name,
-            access_position,
+            access,
             direct_only,
             installed_only,
         ),
@@ -2076,7 +2148,7 @@ fn dynamic_field_definitions_for_table(
     caller_file_id: FileId,
     table_range: &InFiled<TextRange>,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     direct_only: bool,
     installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
@@ -2089,7 +2161,7 @@ fn dynamic_field_definitions_for_table(
         caller_file_id,
         &owner,
         field_name,
-        access_position,
+        access,
         source_min_position.as_ref(),
         direct_only,
         installed_only,
@@ -2160,7 +2232,7 @@ fn dynamic_field_definitions_for_owner(
     caller_file_id: FileId,
     owner: &crate::DynamicFieldOwner,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     source_min_position: Option<&InFiled<TextSize>>,
     direct_only: bool,
     installed_only: bool,
@@ -2169,8 +2241,8 @@ fn dynamic_field_definitions_for_owner(
         .get_file_emmyrc(caller_file_id)
         .gmod
         .dynamic_fields_global;
-    let caller_mask = effective_dynamic_field_state_mask(db, caller_file_id, access_position);
-    let access_function = access_position.and_then(|position| {
+    let caller_mask = effective_dynamic_field_state_mask(db, caller_file_id, access.position);
+    let access_function = access.position.and_then(|position| {
         db.get_member_index()
             .enclosing_function_scope_range(caller_file_id, position)
     });
@@ -2224,7 +2296,7 @@ fn dynamic_field_definitions_for_owner(
                 caller_file_id,
                 definition,
                 syntax.enclosing_assign_range,
-                access_position,
+                access,
                 access_function,
             ) {
                 visible.push(VisibleDynamicFieldDefinition {
@@ -2263,6 +2335,9 @@ fn dynamic_field_definitions_for_owner(
         {
             continue;
         }
+        if binding.definition.file_id == caller_file_id {
+            access.needs(AccessNeed::Function);
+        }
         if binding.definition.file_id == caller_file_id
             && access_function
                 == db.get_member_index().enclosing_function_scope_range(
@@ -2282,7 +2357,7 @@ fn dynamic_field_definitions_for_owner(
             caller_file_id,
             visibility_definition,
             None,
-            access_position,
+            access,
             access_function,
         );
         if let Some(mut visibility) = visibility {
@@ -2389,24 +2464,39 @@ fn dynamic_field_definition_visibility_at(
     caller_file_id: FileId,
     definition: &crate::InFiled<TextRange>,
     enclosing_assign_range: Option<TextRange>,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     access_function: Option<TextRange>,
 ) -> Option<DynamicFieldDefinitionVisibility> {
-    let Some(access_position) = access_position else {
+    let Some(access_position) = access.position else {
         return Some(DynamicFieldDefinitionVisibility::Runtime);
     };
     if definition.file_id != caller_file_id {
         return Some(DynamicFieldDefinitionVisibility::Runtime);
     }
-    if enclosing_assign_range
-        .is_some_and(|range| range.contains(access_position) && range != definition.value)
-    {
+    let enclosing_assign_range = enclosing_assign_range.filter(|range| *range != definition.value);
+    let definition_function = db
+        .get_member_index()
+        .enclosing_function_scope_range(definition.file_id, definition.value.start());
+    // Functions nest, so a writer in another function is before, after or
+    // around all of the reading one alike.
+    let function_decides = definition_function != access_function
+        && enclosing_assign_range.is_none_or(|assign| {
+            definition_function.is_some_and(|function| function.contains_range(assign))
+                || access_function.is_some_and(|function| {
+                    assign.contains_range(function)
+                        || assign
+                            .intersect(function)
+                            .is_none_or(|shared| shared.is_empty())
+                })
+        });
+    access.needs(if function_decides {
+        AccessNeed::Function
+    } else {
+        AccessNeed::Position
+    });
+    if enclosing_assign_range.is_some_and(|range| range.contains(access_position)) {
         return None;
     }
-
-    let member_index = db.get_member_index();
-    let definition_function =
-        member_index.enclosing_function_scope_range(definition.file_id, definition.value.start());
 
     if definition_function != access_function
         && (definition_function.is_some() || access_function.is_some())
@@ -2490,7 +2580,7 @@ fn member_writer_guarantees_present_at(
         caller_file_id,
         &definition,
         None,
-        Some(access_position),
+        &DynamicFieldAccess::new(Some(access_position)),
         access_function,
     ) != Some(DynamicFieldDefinitionVisibility::Runtime)
     {
@@ -2565,6 +2655,7 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
     let access_function = db
         .get_member_index()
         .enclosing_function_scope_range(caller_file_id, access_position);
+    let access = DynamicFieldAccess::new(Some(access_position));
     let definitions = match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
             dynamic_field_definitions_for_owner(
@@ -2572,7 +2663,7 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
                 caller_file_id,
                 &crate::DynamicFieldOwner::Type(type_id.clone()),
                 field_name,
-                Some(access_position),
+                &access,
                 None,
                 true,
                 false,
@@ -2583,7 +2674,7 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
             caller_file_id,
             prefix_type,
             field_name,
-            Some(access_position),
+            &access,
             false,
             false,
         ),

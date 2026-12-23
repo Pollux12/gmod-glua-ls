@@ -638,12 +638,14 @@ fn super_types_for_context<'a>(
             ))
         })
         .collect::<Vec<_>>();
-    // The sort is stable, so a file's edges stay in position order.
-    visible.sort_by_key(|(workspace_key, is_other_workspace, file_id, _)| {
-        (*workspace_key, *is_other_workspace, file_id.id)
-    });
-    let mut seen_super_types = HashSet::default();
-    visible.retain(|(_, _, _, super_type)| seen_super_types.insert(*super_type));
+    if visible.len() > 1 {
+        // The sort is stable, so a file's edges stay in position order.
+        visible.sort_by_key(|(workspace_key, is_other_workspace, file_id, _)| {
+            (*workspace_key, *is_other_workspace, file_id.id)
+        });
+        let mut seen_super_types = HashSet::default();
+        visible.retain(|(_, _, _, super_type)| seen_super_types.insert(*super_type));
+    }
 
     Some(
         visible

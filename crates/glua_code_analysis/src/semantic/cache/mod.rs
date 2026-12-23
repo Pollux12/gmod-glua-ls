@@ -326,6 +326,9 @@ pub struct LuaInferCache {
     /// Pure syntax plus the immutable flow index, so it survives deferred and
     /// unresolve clearing like the other structural caches.
     pub branch_special_call_effect_cache: TrackedMap<(FlowId, FlowId, VarRefCacheKey, u8), bool>,
+    /// Whether the calls from a flow node back to the next one every walk stops
+    /// at leave all variables they are not passed as they were.
+    pub(crate) passable_calls_cache: TrackedMap<FlowId, bool>,
     /// Whether an expression folds to a constant, keyed by the expression.
     /// A local read shares its initializer's answer, so a chain of locals
     /// built from earlier ones is classified once per local.
@@ -349,7 +352,8 @@ pub struct LuaInferCache {
     pub param_type_cache: Untracked<FxHashMap<LuaDeclId, CacheEntry<LuaType>>>,
     pub(crate) param_type_source_cache:
         Untracked<FxHashMap<LuaDeclId, CacheEntry<ParamInferenceSource>>>,
-    pub expr_var_ref_id_cache: TrackedMap<LuaSyntaxId, VarRefId>,
+    /// The variable each expression names, if any.
+    pub expr_var_ref_id_cache: TrackedMap<LuaSyntaxId, Option<VarRefId>>,
     /// Field comparisons with a literal whose owner is being narrowed by them,
     /// and where each narrowing began: a walk of a path under the owner stops
     /// there.
@@ -390,9 +394,16 @@ pub struct LuaInferCache {
     /// declaration's block each time.
     pub in_place_ipairs_transform_cache:
         Untracked<FxHashMap<LuaDeclId, Option<(TextSize, LuaType)>>>,
-    /// Keyed by whether the lookup reached the type from a subclass.
+    /// Keyed by where in the caller file the answer holds and whether the
+    /// lookup reached the type from a subclass.
     pub dynamic_field_resolution_cache: TrackedMap<
-        (LuaType, LuaMemberKey, Option<TextSize>, bool, bool),
+        (
+            LuaType,
+            LuaMemberKey,
+            crate::semantic::member::DynamicFieldSite,
+            bool,
+            bool,
+        ),
         Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
     >,
     /// A table literal's own informative answer for a literal key, by where
@@ -504,6 +515,7 @@ impl LuaInferCache {
             unambiguous_int_const_cache: Default::default(),
             decl_name_index: None,
             branch_special_call_effect_cache: Default::default(),
+            passable_calls_cache: Default::default(),
             constant_expr_cache: Default::default(),
             flow_walk_scratch: Vec::new(),
             index_ref_origin_type_cache: Default::default(),
@@ -969,6 +981,23 @@ impl LuaInferCache {
         value
     }
 
+    /// Closes `frame` and stores which variable the expression `syntax_id`
+    /// names. That it names none is kept only when `frame` vouches for it: cut
+    /// short by a recursion, a later lookup may still find one.
+    #[track_caller]
+    pub(crate) fn insert_expr_var_ref(
+        &mut self,
+        syntax_id: LuaSyntaxId,
+        var_ref_id: Option<VarRefId>,
+        frame: Option<OpenFrame>,
+    ) {
+        let provenance = self.close_frame(frame);
+        if var_ref_id.is_some() || (provenance.is_some() && crate::experiments::absent_var_refs()) {
+            self.expr_var_ref_id_cache
+                .insert(syntax_id, var_ref_id, provenance);
+        }
+    }
+
     /// Closes `frame` and stores the value computed in it.
     #[track_caller]
     pub fn tracked_insert<K: std::hash::Hash + Eq + Clone, V>(
@@ -1054,6 +1083,7 @@ impl LuaInferCache {
         self.flow_node_realm_cache.clear_local();
         self.numeric_table_index_query_cache.clear_local();
         self.branch_special_call_effect_cache.clear_local();
+        self.passable_calls_cache.clear_local();
         self.constant_expr_cache.clear_local();
         for key in self.flow_local_keys.drain(..) {
             if let Some(entries) = self.flow_node_cache.get_mut(&key) {
@@ -1162,6 +1192,7 @@ impl LuaInferCache {
             flow_node_realm_cache,
             numeric_table_index_query_cache,
             branch_special_call_effect_cache,
+            passable_calls_cache,
             constant_expr_cache,
             expr_var_ref_id_cache,
             self_type_cache,

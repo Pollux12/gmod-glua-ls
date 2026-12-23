@@ -38,6 +38,9 @@ struct NarrowingEvent {
     /// Recorded from a condition, which narrows its references without
     /// writing them.
     from_condition: bool,
+    /// Recorded from a condition that tests no equality, which tells nothing
+    /// of the fields of the names it reads.
+    spares_fields: bool,
 }
 
 #[derive(Debug)]
@@ -336,6 +339,19 @@ impl<'a> FlowBinder<'a> {
         self.capability_since(snap, false)
     }
 
+    /// The names whose fields can change since `snap`.
+    pub fn field_root_names_since(&self, snap: ModificationSnapshot) -> CompactNameSet {
+        self.narrowing_events
+            .iter()
+            .skip(snap.narrowing_event_count)
+            .filter(|event| !event.spares_fields)
+            .filter_map(|event| match &event.target {
+                NarrowingTarget::Name(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn capability_since(
         &self,
         snap: ModificationSnapshot,
@@ -522,9 +538,12 @@ impl<'a> FlowBinder<'a> {
     /// with what the call each local the condition reads was declared with can
     /// narrow: its arguments and the receiver of a method call.
     pub fn record_condition_refs_in_expr(&mut self, expr: &LuaExpr) {
+        let first_event = self.narrowing_events.len();
+        let mut tests_equality = false;
         let mut pending = vec![expr.clone()];
         let mut expanded = FxHashSet::default();
         while let Some(expr) = pending.pop() {
+            tests_equality = tests_equality || expr_tests_equality(&expr);
             for decl_id in self.record_narrowable_refs(&expr, true) {
                 if !expanded.insert(decl_id) {
                     continue;
@@ -544,6 +563,9 @@ impl<'a> FlowBinder<'a> {
                     pending.push(receiver);
                 }
             }
+        }
+        for event in &mut self.narrowing_events[first_event..] {
+            event.spares_fields = !tests_equality;
         }
     }
 
@@ -573,6 +595,7 @@ impl<'a> FlowBinder<'a> {
         self.narrowing_events.push(NarrowingEvent {
             target,
             from_condition,
+            spares_fields: false,
         });
     }
 
@@ -713,6 +736,7 @@ impl<'a> FlowBinder<'a> {
         let mut has_opaque_index = false;
         let mut may_narrow_realm = false;
         let mut may_narrow_never = false;
+        let mut tests_equality = false;
         let mut pending = vec![condition_expr.clone()];
         let mut expanded = FxHashSet::default();
 
@@ -723,6 +747,7 @@ impl<'a> FlowBinder<'a> {
             if !may_narrow_never && expr_may_narrow_never(&expr) {
                 may_narrow_never = true;
             }
+            tests_equality = tests_equality || expr_tests_equality(&expr);
             for node in expr.syntax().descendants() {
                 if let Some(name_expr) = LuaNameExpr::cast(node.clone()) {
                     if let Some(name) = name_expr.get_name_text() {
@@ -780,13 +805,22 @@ impl<'a> FlowBinder<'a> {
                     }
                 } else if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
                     let dynamic = matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_)));
+                    let access_path = index_expr.get_access_path();
                     match crate::semantic::getter_access_path(&LuaExpr::IndexExpr(
                         index_expr.clone(),
                     ))
                     .map(SmolStr::new)
-                    .or_else(|| index_expr.get_access_path())
+                    .or_else(|| access_path.clone())
                     {
                         Some(path) if !dynamic => {
+                            if let Some(spelled) = access_path.filter(|spelled| *spelled != path) {
+                                if let Some(aliased) =
+                                    self.aliased_index_path(&index_expr, &spelled)
+                                {
+                                    index_paths.push(crate::db_index::intern_smol_str(&aliased));
+                                }
+                                index_paths.push(crate::db_index::intern_smol_str(&spelled));
+                            }
                             if let Some(aliased) = self.aliased_index_path(&index_expr, &path) {
                                 index_paths.push(crate::db_index::intern_smol_str(&aliased));
                             }
@@ -845,6 +879,7 @@ impl<'a> FlowBinder<'a> {
             ),
             may_narrow_realm,
             may_narrow_never,
+            tests_equality,
         });
         self.condition_info_index.push((true_id, info_idx));
         self.condition_info_index.push((false_id, info_idx));
@@ -893,6 +928,16 @@ fn call_argument_names_with_aliases(
             std::iter::once(name).chain(aliases)
         })
         .collect()
+}
+
+fn expr_tests_equality(expr: &LuaExpr) -> bool {
+    use glua_parser::{BinaryOperator, LuaBinaryExpr};
+
+    expr.syntax()
+        .descendants()
+        .filter_map(LuaBinaryExpr::cast)
+        .filter_map(|binary| binary.get_op_token())
+        .any(|op| matches!(op.get_op(), BinaryOperator::OpEq | BinaryOperator::OpNe))
 }
 
 fn expr_may_narrow_realm(expr: &LuaExpr) -> bool {

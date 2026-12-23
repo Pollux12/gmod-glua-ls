@@ -769,7 +769,7 @@ mod memo_tests {
         let mut cache = LuaInferCache::new(file, Default::default());
         cache
             .expr_var_ref_id_cache
-            .insert(condition.get_syntax_id(), var.clone(), None);
+            .insert(condition.get_syntax_id(), Some(var.clone()), None);
         derivation::lend_keys(db.reader_graph_mut().lend_keys());
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::Diagnostics));
         CONDITION_COMPUTATIONS.with(|count| count.set(0));

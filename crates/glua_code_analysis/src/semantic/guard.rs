@@ -1,4 +1,6 @@
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
+
+use rustc_hash::FxHashSet;
 
 use crate::{InferFailReason, LuaTypeDeclId};
 
@@ -8,31 +10,71 @@ pub type InferGuardRef = Rc<InferGuard>;
 ///
 /// This guard uses a lazy allocation strategy:
 /// - Fork is zero-cost (no HashSet allocation)
-/// - `current` HashSet is only created when needed (write-on-create)
+/// - The first type a level visits is held inline; a second one allocates
 /// - Most child guards never allocate memory if they only read from parents
 ///
 /// # Memory Layout
 /// ```text
-/// Root: current=[A, B] parent=None
+/// Root: current=[A, B] parent=None  (allocated on second write)
 ///   |
-///   +-- Child1: current=None parent=Root  (no allocation!)
+///   +-- Child1: current=[] parent=Root  (no allocation!)
 ///   |     |
-///   |     +-- GrandChild: current=[C] parent=Child1  (allocated on first write)
+///   |     +-- GrandChild: current=[C] parent=Child1  (no allocation!)
 ///   |
-///   +-- Child2: current=None parent=Root  (no allocation!)
+///   +-- Child2: current=[] parent=Root  (no allocation!)
 /// ```
 #[derive(Debug, Clone)]
 pub struct InferGuard {
-    /// Current level's visited types (lazily allocated)
-    /// Only created when we need to add a new type not in parent chain
-    current: RefCell<Option<HashSet<LuaTypeDeclId>>>,
+    /// Current level's visited types, none of them in the parent chain
+    current: RefCell<VisitedTypes>,
     parent: Option<Rc<InferGuard>>,
+}
+
+#[derive(Debug, Clone, Default)]
+enum VisitedTypes {
+    #[default]
+    Empty,
+    One(LuaTypeDeclId),
+    Many(FxHashSet<LuaTypeDeclId>),
+}
+
+impl VisitedTypes {
+    fn contains(&self, type_id: &LuaTypeDeclId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(visited) => visited == type_id,
+            Self::Many(visited) => visited.contains(type_id),
+        }
+    }
+
+    fn insert(&mut self, type_id: LuaTypeDeclId) -> bool {
+        if self.contains(&type_id) {
+            return false;
+        }
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(type_id),
+            Self::One(first) => *self = Self::Many(FxHashSet::from_iter([first, type_id])),
+            Self::Many(mut visited) => {
+                visited.insert(type_id);
+                *self = Self::Many(visited);
+            }
+        }
+        true
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(visited) => visited.len(),
+        }
+    }
 }
 
 impl InferGuard {
     pub fn new() -> Rc<Self> {
         Rc::new(Self {
-            current: RefCell::new(None),
+            current: RefCell::default(),
             parent: None,
         })
     }
@@ -42,7 +84,7 @@ impl InferGuard {
     /// Zero-cost operation: no HashSet allocation until first write
     pub fn fork(self: &Rc<Self>) -> Rc<Self> {
         Rc::new(Self {
-            current: RefCell::new(None),
+            current: RefCell::default(),
             parent: Some(Rc::clone(self)),
         })
     }
@@ -53,27 +95,19 @@ impl InferGuard {
             return Err(InferFailReason::RecursiveInfer);
         }
 
-        let mut current_opt = self.current.borrow_mut();
-
-        // Lazy allocation: create HashSet only when needed
-        let current = current_opt.get_or_insert_with(HashSet::default);
-
-        if current.contains(type_id) {
-            return Err(InferFailReason::RecursiveInfer);
+        if self.current.borrow_mut().insert(type_id.clone()) {
+            Ok(())
+        } else {
+            Err(InferFailReason::RecursiveInfer)
         }
-
-        current.insert(type_id.clone());
-        Ok(())
     }
 
     /// Check if a type has been visited in parent chain
     fn contains_in_parents(&self, type_id: &LuaTypeDeclId) -> bool {
         let mut current_parent = self.parent.as_ref();
         while let Some(parent) = current_parent {
-            if let Some(ref set) = *parent.current.borrow() {
-                if set.contains(type_id) {
-                    return true;
-                }
+            if parent.current.borrow().contains(type_id) {
+                return true;
             }
             current_parent = parent.parent.as_ref();
         }
@@ -82,17 +116,12 @@ impl InferGuard {
 
     /// Check if a type has been visited (without modifying the guard)
     pub fn contains(&self, type_id: &LuaTypeDeclId) -> bool {
-        if let Some(ref set) = *self.current.borrow() {
-            if set.contains(type_id) {
-                return true;
-            }
-        }
-        self.contains_in_parents(type_id)
+        self.current.borrow().contains(type_id) || self.contains_in_parents(type_id)
     }
 
     /// Get the depth of current level
     pub fn current_depth(&self) -> usize {
-        self.current.borrow().as_ref().map_or(0, |set| set.len())
+        self.current.borrow().len()
     }
 
     /// Get the total depth of the entire guard chain
@@ -120,7 +149,7 @@ impl InferGuard {
     /// Check if current level has allocated memory
     #[cfg(test)]
     pub fn has_allocated(&self) -> bool {
-        self.current.borrow().is_some()
+        matches!(*self.current.borrow(), VisitedTypes::Many(_))
     }
 }
 
@@ -137,13 +166,16 @@ mod tests {
         let child = root.fork();
         assert!(!child.has_allocated(), "Fork should not allocate memory");
 
-        // Check on child should allocate
         let type_b = LuaTypeDeclId::global("TestTypeB");
         child.check(&type_b).unwrap();
+        assert!(!child.has_allocated(), "One type should be held inline");
+        let type_c = LuaTypeDeclId::global("TestTypeC");
+        child.check(&type_c).unwrap();
         assert!(
             child.has_allocated(),
-            "Check should trigger lazy allocation"
+            "A second type should trigger lazy allocation"
         );
+        assert!(child.contains(&type_b) && child.contains(&type_c));
         assert!(!root.has_allocated(), "Root should not be affected");
     }
 
@@ -209,6 +241,7 @@ mod tests {
         let root = InferGuard::new();
         let type_a = LuaTypeDeclId::global("TestTypeA");
         root.check(&type_a).unwrap();
+        root.check(&LuaTypeDeclId::global("TestTypeB")).unwrap();
 
         // Create a deep fork chain
         let mut guards = vec![root];

@@ -38,7 +38,39 @@ pub(crate) struct PackedFlowNode {
 
 const _: () = assert!(std::mem::size_of::<PackedFlowNode>() == 16);
 
+/// What a flow node with one antecedent may do to a variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlowLink {
+    /// Nothing.
+    Pass,
+    Declaration(TextSize),
+    Assignment(AssignVarHint),
+    Condition,
+    Call,
+    Other,
+}
+
 impl PackedFlowNode {
+    /// What the node may do and its antecedent, when it has exactly one.
+    pub(crate) fn single_link(self) -> Option<(FlowLink, FlowId)> {
+        if self.antecedent & Self::MULTI_FLAG != 0 {
+            return None;
+        }
+        let link = match self.tag {
+            Self::TAG_LOOP_LABEL | Self::TAG_FOR_I_STAT | Self::TAG_BREAK | Self::TAG_RETURN => {
+                FlowLink::Pass
+            }
+            Self::TAG_DECL_POSITION => FlowLink::Declaration(TextSize::from(self.start)),
+            Self::TAG_ASSIGN_NAME_ONLY => FlowLink::Assignment(AssignVarHint::NameOnly),
+            Self::TAG_ASSIGN_INDEX_ONLY => FlowLink::Assignment(AssignVarHint::IndexOnly),
+            Self::TAG_ASSIGN_MIXED => FlowLink::Assignment(AssignVarHint::Mixed),
+            Self::TAG_TRUE_CONDITION | Self::TAG_FALSE_CONDITION => FlowLink::Condition,
+            Self::TAG_CALL => FlowLink::Call,
+            _ => FlowLink::Other,
+        };
+        Some((link, FlowId(self.antecedent)))
+    }
+
     const NO_ANTECEDENT: u32 = u32::MAX;
     const MULTI_FLAG: u32 = 1 << 31;
 

@@ -34,6 +34,7 @@ use crate::{
                 InferConditionFlow, asserted_call_type, get_type_after_asserting_call,
                 get_type_at_condition_flow,
             },
+            flow_skip::{FlowSkip, condition_reaches_var_ref},
             get_single_antecedent,
             get_type_at_cast_flow::get_type_at_cast_flow,
             get_var_ref_type, narrow_direct_name_false_or_nil, narrow_down_type,
@@ -191,6 +192,7 @@ pub fn get_type_at_flow_with_origin(
     });
     // Build once per query: the walk below touches the cache at every node.
     let cache_key = VarRefCacheKey::from(var_ref_id);
+    let flow_id = FlowSkip::new(db, cache.get_file_id(), tree, root, var_ref_id).next_stop(flow_id);
     cache.watch_reuse();
     // Check cache for both success and error results. The shared entries
     // only bump a refcount here; the owned type is cloned once on return.
@@ -302,6 +304,8 @@ pub fn get_type_at_flow_with_origin(
 
 #[cfg(test)]
 thread_local! {
+    /// Flow nodes evaluated one by one, on this thread.
+    pub(crate) static FLOW_NODES_EVALUATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Closure-baseline walks that missed the memo, on this thread.
     ///
     /// The memo turns a per-path derivation into a per-merge-point one, and the
@@ -540,11 +544,18 @@ fn get_type_at_flow_walk(
     initial_missed: bool,
 ) -> InferResult {
     let mut antecedent_flow_id = initial_flow_id;
+    // A missed start is a stop already.
     let mut skip_lookup = initial_missed;
     let numeric_index_query = OnceCell::new();
     let has_special_call_effect = OnceCell::new();
     let passed_to_call = OnceCell::new();
+    let skip = FlowSkip::new(db, cache.get_file_id(), tree, root, var_ref_id);
     loop {
+        if !skip_lookup {
+            antecedent_flow_id = skip.next_stop_past_calls(cache, antecedent_flow_id);
+        }
+        #[cfg(test)]
+        FLOW_NODES_EVALUATED.with(|nodes| nodes.set(nodes.get() + 1));
         // Check cache for intermediate flow nodes (both success and error).
         // This is critical for performance in large files where many walks
         // share overlapping flow chains. The caller has already missed on the
@@ -839,6 +850,11 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::Call(call_ptr) => {
+                let next = skip.next_stop_past_calls(cache, antecedent_flow_id);
+                if next != antecedent_flow_id {
+                    antecedent_flow_id = next;
+                    continue;
+                }
                 let call_expr = call_ptr.to_node(root).ok_or(InferFailReason::None)?;
                 if call_expr_returns_never(db, cache, call_expr.clone()) {
                     return Ok(LuaType::Never);
@@ -1702,7 +1718,7 @@ fn call_flow_node_returns_never(
 /// The flow walk asks this of every call node it reaches, and the same call is
 /// reached again by every later query that walks through it, so the answer is
 /// memoised for as long as the types it reads hold still.
-fn call_expr_returns_never(
+pub(super) fn call_expr_returns_never(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     call_expr: glua_parser::LuaCallExpr,
@@ -2200,6 +2216,19 @@ fn branch_can_narrow_var_ref(
     info: &crate::BranchLabelInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
+    if let VarRefId::IndexRef(root, path) = var_ref_id
+        && !info.has_casts_or_implfunc
+        && !info.narrowing_capability.index_path_can_be_narrowed(path)
+        && crate::experiments::branch_paths()
+    {
+        return root
+            .as_decl_id()
+            .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
+            .is_some_and(|decl| {
+                info.narrowing_capability.has_opaque_name_target
+                    || info.field_root_names.contains_str(decl.get_name())
+            });
+    }
     branch_capability_reaches_var_ref(db, info, &info.narrowing_capability, var_ref_id)
 }
 
@@ -2208,33 +2237,17 @@ fn condition_can_narrow_var_ref(
     info: &crate::ConditionNarrowingInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
-    match var_ref_id {
-        VarRefId::VarRef(decl_id) => {
-            let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
-                return true;
-            };
-            info.capability.name_str_can_be_narrowed(decl.get_name())
-        }
-        VarRefId::SelfRef(_) => info.capability.name_str_can_be_narrowed("self"),
-        VarRefId::GlobalName(name, _) => info.capability.name_can_be_narrowed(name),
-        VarRefId::IndexRef(root, path) => {
-            info.capability.index_path_can_be_narrowed(path)
-                || match root {
-                    crate::VarRefRootId::Decl(decl_id) => {
-                        db.get_decl_index().get_decl(decl_id).is_none_or(|decl| {
-                            info.capability.name_str_can_be_narrowed(decl.get_name())
-                        })
-                    }
-                    crate::VarRefRootId::SelfRef(_) => {
-                        info.capability.name_str_can_be_narrowed("self")
-                    }
-                    crate::VarRefRootId::Member(_) => path
-                        .split('.')
-                        .next()
-                        .is_none_or(|head| info.capability.name_str_can_be_narrowed(head)),
-                }
-        }
-    }
+    condition_reaches_var_ref(info, var_ref_id, || {
+        let decl_id = match var_ref_id {
+            VarRefId::VarRef(decl_id) | VarRefId::IndexRef(VarRefRootId::Decl(decl_id), _) => {
+                decl_id
+            }
+            _ => return None,
+        };
+        db.get_decl_index()
+            .get_decl(decl_id)
+            .map(|decl| decl.get_name())
+    })
 }
 
 fn branch_can_write_var_ref(
@@ -4186,11 +4199,19 @@ fn assignment_flow_info_cannot_match(
     flow_id: FlowId,
     var_ref_id: &VarRefId,
 ) -> bool {
-    let VarRefId::IndexRef(root, query_path) = var_ref_id else {
-        return false;
-    };
+    matches!(var_ref_id, VarRefId::IndexRef(..))
+        && tree
+            .get_assignment_flow_info(flow_id)
+            .is_some_and(|info| assignment_cannot_match(info, var_ref_id))
+}
 
-    let Some(info) = tree.get_assignment_flow_info(flow_id) else {
+/// Whether no target of the assignment `info` describes writes the index
+/// reference `var_ref_id` or a table it is read through.
+pub(super) fn assignment_cannot_match(
+    info: &crate::AssignmentFlowInfo,
+    var_ref_id: &VarRefId,
+) -> bool {
+    let VarRefId::IndexRef(root, query_path) = var_ref_id else {
         return false;
     };
     if info.is_empty() {
@@ -5280,6 +5301,48 @@ mod tests {
         };
 
         assert_eq!(infer_at_depth(1), infer_at_depth(0));
+    }
+
+    /// A walk passes the statements that leave its variable alone without
+    /// evaluating each, and a later read near an earlier one stops at its memo.
+    #[test]
+    fn a_walk_does_not_evaluate_the_statements_that_leave_its_variable_alone() {
+        const STATEMENTS: u64 = 3 * 300;
+        let mut body = String::from(
+            "local function Touch(x) end\nlocal state = {}\nlocal other = 0\nlocal value = 1\nvalue = \"text\"\n",
+        );
+        for i in 0..STATEMENTS / 3 {
+            body.push_str(&format!("other = {i}\nstate.count = {i}\nTouch(other)\n"));
+        }
+        body.push_str("local first = value\nother = 0\nlocal second = value\n");
+        let mut ws = crate::VirtualWorkspace::new();
+        let file_id = ws.def(&body);
+        let db = ws.analysis.compilation.get_db();
+        let reads = db
+            .get_vfs()
+            .get_syntax_tree(&file_id)
+            .expect("syntax tree")
+            .get_chunk_node()
+            .descendants::<LuaNameExpr>()
+            .filter(|name| name.get_name_text().as_deref() == Some("value"))
+            .map(LuaExpr::NameExpr)
+            .collect::<Vec<_>>();
+        let [_, first, second] = &reads[..] else {
+            panic!("one write and two reads of the variable");
+        };
+        let mut cache = LuaInferCache::new(file_id, Default::default());
+        let mut evaluated = |expr: &LuaExpr| {
+            FLOW_NODES_EVALUATED.with(|nodes| nodes.set(0));
+            let typ = crate::semantic::infer_expr(db, &mut cache, expr.clone());
+            assert!(matches!(typ, Ok(LuaType::StringConst(_))), "{typ:?}");
+            FLOW_NODES_EVALUATED.with(|nodes| nodes.get())
+        };
+
+        let far = evaluated(first);
+        let near = evaluated(second);
+
+        assert!(far > 0 && far < STATEMENTS / 8, "evaluated {far} nodes");
+        assert!(near <= 2, "evaluated {near} nodes after the first read");
     }
 
     /// C3-remnant guard: the `ClosureEntry` arm must route through

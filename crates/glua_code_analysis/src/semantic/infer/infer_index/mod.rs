@@ -1250,21 +1250,13 @@ pub fn get_index_expr_var_ref_id(
     if let Some(var_ref_id) =
         cache.tracked_get(|cache| &mut cache.expr_var_ref_id_cache, &syntax_id)
     {
-        return Some(var_ref_id);
+        return var_ref_id;
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let Some(var_ref_id) = index_expr_var_ref_id_uncached(db, cache, index_expr) else {
-        cache.close_frame(frame);
-        return None;
-    };
-    cache.tracked_insert(
-        |cache| &mut cache.expr_var_ref_id_cache,
-        syntax_id,
-        var_ref_id.clone(),
-        frame,
-    );
-    Some(var_ref_id)
+    let var_ref_id = index_expr_var_ref_id_uncached(db, cache, index_expr);
+    cache.insert_expr_var_ref(syntax_id, var_ref_id.clone(), frame);
+    var_ref_id
 }
 
 fn index_expr_var_ref_id_uncached(
@@ -1274,10 +1266,7 @@ fn index_expr_var_ref_id_uncached(
 ) -> Option<VarRefId> {
     let syntax_id = index_expr.get_syntax_id();
     // Resolve the prefix first: it is usually cached, while the access path
-    // below allocates a string and hits the global interner. Building the
-    // path first would pay both on every miss that bails out here — and
-    // misses that bail out here never populate the cache above, so they pay
-    // it on every repeated query.
+    // below allocates a string and hits the global interner.
     let mut prefix_expr = index_expr.get_prefix_expr()?;
     while let LuaExpr::IndexExpr(nested) = prefix_expr {
         prefix_expr = nested.get_prefix_expr()?;

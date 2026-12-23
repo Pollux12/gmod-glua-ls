@@ -153,6 +153,7 @@ fn collect_assignment_flow_info(binder: &FlowBinder, vars: &[LuaVarExpr]) -> Ass
     let mut info = AssignmentFlowInfo::default();
     for (target_idx, var) in vars.iter().enumerate() {
         if let LuaVarExpr::NameExpr(name_expr) = var {
+            info.has_other_name_target |= name_expr.get_name_text().as_deref() == Some("self");
             if let Some(decl_id) = binder
                 .db
                 .get_reference_index()
@@ -163,6 +164,8 @@ fn collect_assignment_flow_info(binder: &FlowBinder, vars: &[LuaVarExpr]) -> Ass
                     decl_id,
                     target_idx,
                 });
+            } else {
+                info.has_other_name_target = true;
             }
             continue;
         }
@@ -640,8 +643,9 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     // Record BranchLabel metadata so the flow walk can skip merges for
     // variables that were not modified inside any branch.
     let (has_name, has_index, has_casts, _) = binder.check_new_modifications(saved);
-    let narrowing_capability =
-        binder.narrowing_capability_since(if a_branch_ends { pre_condition } else { saved });
+    let narrowed_since = if a_branch_ends { pre_condition } else { saved };
+    let narrowing_capability = binder.narrowing_capability_since(narrowed_since);
+    let field_root_names = binder.field_root_names_since(narrowed_since);
     let written_capability = binder.written_capability_since(saved);
     binder.set_branch_label_info(
         post_if_label,
@@ -653,6 +657,7 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
             has_inner_conditions: blocks_have_inner_conditions,
             narrowing_capability,
             written_capability,
+            field_root_names,
         },
     );
 
