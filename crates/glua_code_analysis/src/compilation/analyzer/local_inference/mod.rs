@@ -1630,7 +1630,19 @@ fn path_assigned_on_every_path(
         VarRefId::IndexRef(path_root, _) => path_root.as_decl_id().map(VarRefId::VarRef),
         _ => None,
     };
-    flow_tree.every_path_settles(flow_id, |node| {
+    let may_assign = |info: &crate::AssignmentFlowInfo| {
+        let VarRefId::IndexRef(path_root, key) = &path_ref else {
+            return true;
+        };
+        info.has_unknown_index_target
+            || info.has_other_name_target
+            || info.index_paths.contains(key)
+            || info
+                .name_targets
+                .iter()
+                .any(|target| Some(target.decl_id) == path_root.as_decl_id())
+    };
+    flow_tree.every_path_settles(flow_id, may_assign, |node| {
         if let FlowNodeKind::ClosureEntry(position) = node.kind {
             let Some(crate::FlowAntecedent::Single(antecedent)) = node.antecedent else {
                 return None;

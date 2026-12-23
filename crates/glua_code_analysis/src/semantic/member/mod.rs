@@ -38,6 +38,7 @@ pub(crate) use infer_raw_member::{
 };
 pub use infer_raw_member::{infer_raw_member_type, infer_raw_member_type_with_cache};
 use rowan::{TextRange, TextSize};
+use smol_str::SmolStr;
 
 #[cfg(test)]
 thread_local! {
@@ -332,9 +333,9 @@ mod tests {
     use crate::{FileId, InFiled, LuaMemberOwner};
 
     use super::{
-        cached_local_class_table_member_ids, infer_owner_raw_member_type_with_realm_cached,
-        local_class_table_member_ids, member_key_as_type, member_key_matches_type,
-        merge_open_table_types,
+        AccessKeyMatcher, cached_local_class_table_member_ids,
+        infer_owner_raw_member_type_with_realm_cached, local_class_table_member_ids,
+        member_key_as_type, member_key_matches_type, merge_open_table_types,
     };
 
     fn table_owner(file_id: FileId, content: &str) -> LuaMemberOwner {
@@ -477,6 +478,26 @@ mod tests {
                     checked,
                     "{access:?} against {key:?}",
                 );
+            }
+        }
+    }
+
+    /// A matcher shares the keys the previous one prepared only for the same
+    /// union.
+    #[test]
+    fn matchers_probing_unions_in_turn_keep_their_own_keys() {
+        let db = DbIndex::new();
+        let union = |from: i64| {
+            LuaType::from_vec((from..from + 20).map(LuaType::DocIntegerConst).collect())
+        };
+        let (low, high) = (union(0), union(100));
+        for _ in 0..3 {
+            for (access, own, other) in [(&low, 5, 105), (&high, 105, 5)] {
+                let matcher = AccessKeyMatcher::new(access);
+                for _ in 0..10 {
+                    assert!(matcher.matches(&db, &LuaMemberKey::Integer(own)));
+                    assert!(!matcher.matches(&db, &LuaMemberKey::Integer(other)));
+                }
             }
         }
     }
@@ -1326,10 +1347,7 @@ fn make_dynamic_field_resolution(
 fn has_installed_binding(db: &DbIndex, prefix_type: &LuaType, name: &str) -> bool {
     use crate::DynamicFieldOwner;
     let has = |owner: DynamicFieldOwner| {
-        if db
-            .dynamic_field_index_for_field(&owner, name, false)
-            .has_installed_binding(&owner, name)
-        {
+        if db.has_installed_binding(&owner, name) {
             return true;
         }
         crate::db_index::derivation::note_installed_field_read(&owner, name);
@@ -2830,27 +2848,76 @@ pub(crate) fn member_key_matches_type(
     member_key_types_overlap(db, access_key_type, &member_key_type)
 }
 
-struct LiteralKeySet<'a> {
-    names: FxHashSet<&'a str>,
+struct LiteralKeySet {
+    names: FxHashSet<SmolStr>,
     integers: FxHashSet<i64>,
+}
+
+/// The literal keys of one union, prepared once it has been probed enough to
+/// repay it.
+struct LiteralUnionKeys {
+    union: Arc<crate::LuaUnionType>,
+    probes: std::cell::Cell<u8>,
+    keys: std::cell::OnceCell<Option<LiteralKeySet>>,
+}
+
+thread_local! {
+    static LAST_LITERAL_UNION: std::cell::RefCell<Option<std::rc::Rc<LiteralUnionKeys>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl LiteralUnionKeys {
+    const BUILD_SET_AFTER_PROBES: u8 = 8;
+
+    /// The keys of `union`, shared with the thread's previous matcher when that
+    /// one probed the same union: a key is matched against the members of one
+    /// table after another.
+    fn of(union: &Arc<crate::LuaUnionType>) -> std::rc::Rc<Self> {
+        LAST_LITERAL_UNION.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some(keys) = last.as_ref()
+                && Arc::ptr_eq(&keys.union, union)
+            {
+                return keys.clone();
+            }
+            let keys = std::rc::Rc::new(Self {
+                union: union.clone(),
+                probes: std::cell::Cell::new(0),
+                keys: std::cell::OnceCell::new(),
+            });
+            *last = Some(keys.clone());
+            keys
+        })
+    }
+
+    fn probe(&self) -> Option<&LiteralKeySet> {
+        if let Some(keys) = self.keys.get() {
+            return keys.as_ref();
+        }
+        let probes = self.probes.get().saturating_add(1);
+        self.probes.set(probes);
+        if probes < Self::BUILD_SET_AFTER_PROBES {
+            return None;
+        }
+        self.keys
+            .get_or_init(|| build_literal_key_set(&self.union))
+            .as_ref()
+    }
 }
 
 /// An access key prepared once for matching against many member keys.
 pub(crate) struct AccessKeyMatcher<'a> {
     access_key_type: &'a LuaType,
-    probes: std::cell::Cell<u8>,
-    literal_keys: std::cell::OnceCell<Option<LiteralKeySet<'a>>>,
+    literal_union: std::cell::OnceCell<std::rc::Rc<LiteralUnionKeys>>,
 }
 
 impl<'a> AccessKeyMatcher<'a> {
     const LITERAL_SET_THRESHOLD: usize = 12;
-    const BUILD_SET_AFTER_PROBES: u8 = 8;
 
     pub(crate) fn new(access_key_type: &'a LuaType) -> Self {
         Self {
             access_key_type,
-            probes: std::cell::Cell::new(0),
-            literal_keys: std::cell::OnceCell::new(),
+            literal_union: std::cell::OnceCell::new(),
         }
     }
 
@@ -2862,18 +2929,10 @@ impl<'a> AccessKeyMatcher<'a> {
         }
 
         if let LuaType::Union(union) = self.access_key_type {
-            let set = if let Some(cached) = self.literal_keys.get() {
-                cached.as_ref()
-            } else if union.len() >= Self::LITERAL_SET_THRESHOLD {
-                let probes = self.probes.get().saturating_add(1);
-                self.probes.set(probes);
-                if probes >= Self::BUILD_SET_AFTER_PROBES {
-                    self.literal_keys
-                        .get_or_init(|| build_literal_key_set(union))
-                        .as_ref()
-                } else {
-                    None
-                }
+            let set = if union.len() >= Self::LITERAL_SET_THRESHOLD {
+                self.literal_union
+                    .get_or_init(|| LiteralUnionKeys::of(union))
+                    .probe()
             } else {
                 None
             };
@@ -2905,13 +2964,13 @@ impl<'a> AccessKeyMatcher<'a> {
     }
 }
 
-fn build_literal_key_set<'a>(union: &'a crate::LuaUnionType) -> Option<LiteralKeySet<'a>> {
+fn build_literal_key_set(union: &crate::LuaUnionType) -> Option<LiteralKeySet> {
     let mut names = FxHashSet::default();
     let mut integers = FxHashSet::default();
     for arm in union.types() {
         match arm {
             LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
-                names.insert(name.as_str());
+                names.insert((**name).clone());
             }
             LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
                 integers.insert(*value);

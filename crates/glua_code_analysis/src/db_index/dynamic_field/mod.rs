@@ -382,37 +382,51 @@ pub(crate) fn installed_key_lua_type(name: &str) -> crate::LuaType {
 }
 
 pub(crate) fn installed_field_names_from_type(typ: &crate::LuaType) -> Option<Vec<SmolStr>> {
-    fn collect(typ: &crate::LuaType, out: &mut Vec<SmolStr>) -> Option<()> {
+    use crate::LuaType;
+
+    fn collect_literals<'a>(typ: &'a LuaType, out: &mut Vec<&'a LuaType>) -> Option<()> {
         match typ {
-            crate::LuaType::StringConst(value) | crate::LuaType::DocStringConst(value) => {
-                out.push(encode_installed_string_key(value.as_str()));
-            }
-            crate::LuaType::IntegerConst(value) | crate::LuaType::DocIntegerConst(value) => {
-                out.push(encode_installed_integer_key(*value));
-            }
-            crate::LuaType::BooleanConst(value) | crate::LuaType::DocBooleanConst(value) => {
-                out.push(encode_installed_boolean_key(*value));
-            }
-            crate::LuaType::Union(union_type) => {
+            LuaType::StringConst(_)
+            | LuaType::DocStringConst(_)
+            | LuaType::IntegerConst(_)
+            | LuaType::DocIntegerConst(_)
+            | LuaType::BooleanConst(_)
+            | LuaType::DocBooleanConst(_) => out.push(typ),
+            LuaType::Union(union_type) => {
                 for member in union_type.types() {
-                    collect(member, out)?;
+                    collect_literals(member, out)?;
                 }
             }
-            crate::LuaType::MultiLineUnion(union_type) => {
+            LuaType::MultiLineUnion(union_type) => {
                 for (member, _) in union_type.get_unions() {
-                    collect(member, out)?;
+                    collect_literals(member, out)?;
                 }
             }
-            crate::LuaType::TypeGuard(inner) => collect(inner, out)?,
+            LuaType::TypeGuard(inner) => collect_literals(inner, out)?,
             _ => return None,
         }
         Some(())
     }
-    let mut out = Vec::new();
-    collect(typ, &mut out)?;
-    out.sort_unstable();
-    out.dedup();
-    (!out.is_empty()).then_some(out)
+    let mut literals = Vec::new();
+    collect_literals(typ, &mut literals)?;
+    let mut names = literals
+        .into_iter()
+        .filter_map(|literal| match literal {
+            LuaType::StringConst(value) | LuaType::DocStringConst(value) => {
+                Some(encode_installed_string_key(value.as_str()))
+            }
+            LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                Some(encode_installed_integer_key(*value))
+            }
+            LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => {
+                Some(encode_installed_boolean_key(*value))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    (!names.is_empty()).then_some(names)
 }
 
 /// The one owner a dynamic field written on `owner` belongs to.

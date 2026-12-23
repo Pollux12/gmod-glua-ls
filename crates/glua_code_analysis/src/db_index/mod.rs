@@ -1726,6 +1726,20 @@ impl DbIndex {
         self.dynamic_field_index.as_ref()
     }
 
+    /// Whether an installer binds `field_name` on `owner`. A slot nothing binds
+    /// is unbound whatever stage the index is in.
+    pub(crate) fn has_installed_binding(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+    ) -> bool {
+        self.dynamic_field_index
+            .has_installed_binding(owner, field_name)
+            && self
+                .dynamic_field_index_for_field(owner, field_name, false)
+                .has_installed_binding(owner, field_name)
+    }
+
     pub(crate) fn dynamic_field_index_for_owner(
         &self,
         owner: &DynamicFieldOwner,

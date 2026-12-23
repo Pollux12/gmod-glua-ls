@@ -783,16 +783,35 @@ impl FlowTree {
 
     /// Whether every live path back from `flow_id` meets a node that `settle`
     /// answers `Some(true)` for before it meets one answering `Some(false)`, the
-    /// start of the flow, or a deferred closure's entry.
+    /// start of the flow, or a deferred closure's entry. Only closure entries and
+    /// the assignments `may_settle` accepts are put to `settle`.
     pub fn every_path_settles(
         &self,
         flow_id: FlowId,
+        may_settle: impl Fn(&AssignmentFlowInfo) -> bool,
         mut settle: impl FnMut(&FlowNode) -> Option<bool>,
     ) -> bool {
         let mut pending = vec![flow_id];
         let mut visited = HashSet::default();
+        let cursor = Cell::new(0);
 
-        while let Some(current) = pending.pop() {
+        'paths: while let Some(mut current) = pending.pop() {
+            while let Some((link, antecedent)) = self.single_link(current) {
+                let settles_nothing = match link {
+                    // Branches fork at conditions, so what precedes one is
+                    // followed once.
+                    FlowLink::Condition if !visited.insert(current) => continue 'paths,
+                    FlowLink::Declaration(_) | FlowLink::Condition | FlowLink::Call => true,
+                    FlowLink::Assignment(_) => self
+                        .assignment_flow_info_near(current, &cursor)
+                        .is_some_and(|info| !may_settle(info)),
+                    FlowLink::Pass | FlowLink::Other => false,
+                };
+                if !settles_nothing {
+                    break;
+                }
+                current = antecedent;
+            }
             if !visited.insert(current) {
                 continue;
             }
