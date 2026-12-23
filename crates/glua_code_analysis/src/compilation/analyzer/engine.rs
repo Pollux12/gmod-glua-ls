@@ -907,6 +907,8 @@ thread_local! {
     static TEST_SUPERSTEP: std::cell::Cell<Option<SuperstepMode>> = const { std::cell::Cell::new(None) };
     static TEST_SUPERSTEP_ENTRIES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_SETTLE_RANK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SKIP_COLD_WIDENED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SETTLE_FILE_TASK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Until the guard drops, engines this thread creates run the serial engine.
@@ -1983,7 +1985,7 @@ impl Engine {
             .is_some_and(|(rank, _)| rank < work_rank)
             || self
                 .cursor
-                .is_some_and(|(id, _)| id.kind.rank() < work_rank);
+                .is_some_and(|(id, _)| self.worklist.level(id) < work_rank);
         if rank_advanced && !self.pending_slot_notifications.is_empty() {
             self.flush_slot_notifications(db);
             if self
@@ -2802,12 +2804,44 @@ impl Engine {
         });
         drop(checking);
         let _after = crate::profile::PhaseGuard::new("superstep: after");
+        let skip_cold = exp_skip_cold_widened();
+        let cold_pos = if skip_cold {
+            let mut pos = FxHashMap::<DerivationId, (usize, usize, usize)>::default();
+            for (task_idx, (_, groups, _, _, conflicted)) in tasks.iter().enumerate() {
+                if *conflicted {
+                    continue;
+                }
+                for group in groups {
+                    if group.reran_in_task || !group.all_fresh {
+                        continue;
+                    }
+                    for (member_idx, &member) in group.members.iter().enumerate() {
+                        pos.insert(member, (task_idx, group.exec_seq, member_idx));
+                    }
+                }
+            }
+            pos
+        } else {
+            FxHashMap::default()
+        };
         let widened = tasks
             .par_iter()
-            .map(|(_, groups, ..)| {
+            .enumerate()
+            .map(|(task_idx, (_, groups, _, _, conflicted))| {
                 groups
                     .iter()
-                    .filter(|group| widened(db, &group.members))
+                    .filter(|group| {
+                        widened(db, &group.members)
+                            && !(skip_cold
+                                && !*conflicted
+                                && cold_group_already_canonical(
+                                    db,
+                                    task_idx,
+                                    &group.members,
+                                    &cold_pos,
+                                    &dropped_producers,
+                                ))
+                    })
                     .map(|group| group.members[0])
                     .collect::<Vec<_>>()
             })
@@ -5218,6 +5252,9 @@ struct GroupRun {
     members: Vec<DerivationId>,
     records: Vec<(usize, Vec<derivation::Fingerprint>)>,
     rerun: bool,
+    all_fresh: bool,
+    exec_seq: usize,
+    reran_in_task: bool,
     elapsed: Option<std::time::Duration>,
 }
 
@@ -5799,6 +5836,104 @@ struct CommittedRuns {
     moved: Vec<(usize, HashedKey, derivation::Fingerprint)>,
 }
 
+const INTRA_TASK_MAX_PASSES: usize = 4;
+
+fn body_first_closure(root: &glua_parser::LuaSyntaxNode, id: DerivationId) -> bool {
+    use glua_parser::{LuaAst, LuaAstNode, LuaClosureExpr};
+    if id.kind != DerivationKind::Closure {
+        return false;
+    }
+    let Some(closure) = id
+        .syntax_id()
+        .to_node_from_root(root)
+        .and_then(LuaClosureExpr::cast)
+    else {
+        return false;
+    };
+    if closure
+        .get_params_list()
+        .is_none_or(|params| params.get_params().next().is_none())
+    {
+        return true;
+    }
+    matches!(
+        closure.get_parent::<LuaAst>(),
+        Some(LuaAst::LuaLocalFuncStat(_) | LuaAst::LuaLocalStat(_))
+    )
+}
+
+fn plan_execution_order(frozen: &DbIndex, plan: &TaskPlan, can_reorder: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..plan.groups.len()).collect();
+    if !can_reorder
+        || plan.groups.len() <= 1
+        || !plan.groups.iter().any(|group| {
+            group.members.len() == 1 && group.members[0].kind == DerivationKind::Closure
+        })
+    {
+        return order;
+    }
+    let Some(root) = frozen
+        .get_vfs()
+        .get_syntax_tree(&plan.file_id)
+        .map(|tree| tree.get_red_root())
+    else {
+        return order;
+    };
+    let keys: Vec<(u32, u8, usize)> = plan
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(idx, group)| {
+            let first = group.members[0];
+            if group.members.len() == 1 && body_first_closure(&root, first) {
+                (u32::from(first.syntax_id().get_range().end()), 1, idx)
+            } else {
+                (u32::from(first.syntax_id().get_range().start()), 0, idx)
+            }
+        })
+        .collect();
+    order.sort_unstable_by_key(|&idx| keys[idx]);
+    order
+}
+
+fn group_read_moved_in_task(
+    db: &DbIndex,
+    recorder: &derivation::TaskRecorder,
+    records: &[(usize, Vec<derivation::Fingerprint>)],
+    finished_stamp: u64,
+) -> bool {
+    for (at, prev_seen) in records {
+        let mut idx = 0usize;
+        let mut stale = false;
+        let written_this_slot = std::cell::Cell::new(false);
+        let _ = recorder.fingerprint_reads(
+            *at,
+            Some(finished_stamp),
+            |_| {
+                written_this_slot.set(true);
+                true
+            },
+            |state| {
+                let i = idx;
+                idx += 1;
+                if written_this_slot.replace(false)
+                    && !stale
+                    && let derivation::ReadStateRef::Fact(key) = state
+                    && !key.is_stage_rule()
+                    && db.fact_fingerprint(key) != prev_seen[i]
+                {
+                    stale = true;
+                }
+                0
+            },
+        );
+        if stale {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs `plan`'s groups on a fork of `frozen`, recording against `snapshot`,
 /// until `stop` is reached: the groups that ran are the first of the plan's.
 /// `None` for a task that stopped before its first group.
@@ -5816,38 +5951,240 @@ fn run_task_on_worker(
     let mut db = frozen.task_fork();
     let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
+    let settle_task = exp_settle_file_task() && plan.groups.len() > 1;
     let mut groups = Vec::with_capacity(plan.groups.len());
     let mut committed = CommittedRuns::default();
     super::parallel::in_task(&plan.files(), || {
         recipe.in_file_task(plan.file_id, &mut || {
-            for (at, group) in plan.groups.iter().enumerate() {
-                if at > 0 && stop.reached() {
+            if !settle_task {
+                for (at, group) in plan.groups.iter().enumerate() {
+                    if at > 0 && stop.reached() {
+                        break;
+                    }
+                    stop.progress();
+                    let started = profiling.then(std::time::Instant::now);
+                    let mut all_fresh = true;
+                    for member in &group.members {
+                        let recorded_before = frozen.reader_graph().contains(*member);
+                        if recorded_before {
+                            all_fresh = false;
+                        }
+                        let place = committed.recorded.len();
+                        committed
+                            .recorded
+                            .push(member.kind.is_statement() && recorded_before);
+                        if !touched.is_empty() {
+                            let moved = moved_in_task(&db, frozen, &touched, *member);
+                            committed
+                                .moved
+                                .extend(moved.into_iter().map(|(key, seen)| (place, key, seen)));
+                        }
+                    }
+                    let (records, group_touched) =
+                        evaluate_on_worker(&mut db, &recorder, &group.members, &[], recipe);
+                    touched.extend(group_touched);
+                    groups.push(GroupRun {
+                        members: group.members.clone(),
+                        records: records
+                            .into_iter()
+                            .map(|(at, _, seen)| (at, seen))
+                            .collect(),
+                        rerun: group.rerun,
+                        all_fresh,
+                        exec_seq: at,
+                        reran_in_task: false,
+                        elapsed: started.map(|started| started.elapsed()),
+                    });
+                }
+                return;
+            }
+            let can_reorder =
+                !stop.exhausted && stop.deadline.is_none() && stop.interrupt.is_none();
+            let order = plan_execution_order(frozen, plan, can_reorder);
+            let mut results: Vec<Option<GroupRun>> = (0..plan.groups.len()).map(|_| None).collect();
+            let mut per_group_moved: Vec<Vec<(usize, HashedKey, derivation::Fingerprint)>> =
+                (0..plan.groups.len()).map(|_| Vec::new()).collect();
+            let mut finished_stamp = vec![0u64; plan.groups.len()];
+            let mut own_primary_outputs: Vec<Vec<HashedKey>> =
+                (0..plan.groups.len()).map(|_| Vec::new()).collect();
+            let mut requires_canonical = vec![false; plan.groups.len()];
+            let mut primary_writer_group = FxHashMap::<HashedKey, Option<usize>>::default();
+            let mut last_write_stamp = 0u64;
+            let mut stopped_early = false;
+
+            for (exec_seq, &idx) in order.iter().enumerate() {
+                if exec_seq > 0 && stop.reached() {
+                    stopped_early = true;
                     break;
                 }
                 stop.progress();
+                let group = &plan.groups[idx];
                 let started = profiling.then(std::time::Instant::now);
-                for member in &group.members {
-                    let place = committed.recorded.len();
-                    committed.recorded.push(
-                        member.kind.is_statement() && frozen.reader_graph().contains(*member),
-                    );
-                    let moved = moved_in_task(&db, frozen, &touched, *member);
-                    committed
-                        .moved
-                        .extend(moved.into_iter().map(|(key, seen)| (place, key, seen)));
+                let mut all_fresh = true;
+                for (m_idx, member) in group.members.iter().enumerate() {
+                    if frozen.reader_graph().contains(*member) {
+                        all_fresh = false;
+                    }
+                    if !touched.is_empty() {
+                        for (key, seen) in moved_in_task(&db, frozen, &touched, *member) {
+                            per_group_moved[idx].push((m_idx, key, seen));
+                        }
+                    }
                 }
                 let (records, group_touched) =
-                    evaluate_on_worker(&mut db, &recorder, &group.members, recipe);
+                    evaluate_on_worker(&mut db, &recorder, &group.members, &[], recipe);
+                let mut primary = Vec::new();
+                let mut canonical = false;
+                for (at, _, _) in &records {
+                    recorder.with_ended(*at, |evaluation, req_canon| {
+                        canonical |= req_canon;
+                        for key in evaluation.outputs() {
+                            if key.is_primary() {
+                                primary.push(key.clone());
+                            }
+                        }
+                    });
+                }
+                for key in &primary {
+                    primary_writer_group
+                        .entry(key.clone())
+                        .and_modify(|owner| {
+                            if *owner != Some(idx) {
+                                *owner = None;
+                            }
+                        })
+                        .or_insert(Some(idx));
+                }
+                own_primary_outputs[idx] = primary;
+                requires_canonical[idx] = canonical;
+                let stamp = derivation::new_stamp();
+                finished_stamp[idx] = stamp;
+                if !group_touched.is_empty() {
+                    last_write_stamp = stamp;
+                }
                 touched.extend(group_touched);
-                groups.push(GroupRun {
+                results[idx] = Some(GroupRun {
                     members: group.members.clone(),
                     records: records
                         .into_iter()
                         .map(|(at, _, seen)| (at, seen))
                         .collect(),
                     rerun: group.rerun,
+                    all_fresh,
+                    exec_seq,
+                    reran_in_task: false,
                     elapsed: started.map(|started| started.elapsed()),
                 });
+            }
+
+            if !stopped_early {
+                for _ in 0..INTRA_TASK_MAX_PASSES {
+                    let mut any_reran = false;
+                    for &idx in &order {
+                        if stop.reached() {
+                            break;
+                        }
+                        if requires_canonical[idx] || plan.groups[idx].members.len() != 1 {
+                            continue;
+                        }
+                        if last_write_stamp <= finished_stamp[idx] {
+                            continue;
+                        }
+                        let member = plan.groups[idx].members[0];
+                        if own_primary_outputs[idx].iter().any(|key| {
+                            primary_writer_group.get(key) == Some(&None)
+                                || frozen
+                                    .reader_graph()
+                                    .producers(key)
+                                    .any(|producer| producer != member)
+                        }) {
+                            continue;
+                        }
+                        let Some(run) = results[idx].as_ref() else {
+                            continue;
+                        };
+                        if !group_read_moved_in_task(
+                            &db,
+                            &recorder,
+                            &run.records,
+                            finished_stamp[idx],
+                        ) {
+                            continue;
+                        }
+                        let group = &plan.groups[idx];
+                        let started = profiling.then(std::time::Instant::now);
+                        per_group_moved[idx] = moved_in_task(&db, frozen, &touched, member)
+                            .into_iter()
+                            .map(|(key, seen)| (0usize, key, seen))
+                            .collect();
+                        let (records, group_touched) = evaluate_on_worker(
+                            &mut db,
+                            &recorder,
+                            &group.members,
+                            &own_primary_outputs[idx],
+                            recipe,
+                        );
+                        let mut primary = Vec::new();
+                        let mut canonical = false;
+                        for (at, _, _) in &records {
+                            recorder.with_ended(*at, |evaluation, req_canon| {
+                                canonical |= req_canon;
+                                for key in evaluation.outputs() {
+                                    if key.is_primary() {
+                                        primary.push(key.clone());
+                                    }
+                                }
+                            });
+                        }
+                        for key in &primary {
+                            primary_writer_group
+                                .entry(key.clone())
+                                .and_modify(|owner| {
+                                    if *owner != Some(idx) {
+                                        *owner = None;
+                                    }
+                                })
+                                .or_insert(Some(idx));
+                        }
+                        own_primary_outputs[idx] = primary;
+                        requires_canonical[idx] = canonical;
+                        let stamp = derivation::new_stamp();
+                        finished_stamp[idx] = stamp;
+                        if !group_touched.is_empty() {
+                            last_write_stamp = stamp;
+                        }
+                        touched.extend(group_touched);
+                        let run = results[idx].as_mut().expect("ran in pass 1");
+                        run.records = records
+                            .into_iter()
+                            .map(|(at, _, seen)| (at, seen))
+                            .collect();
+                        run.reran_in_task = true;
+                        if let Some(started) = started {
+                            let extra = started.elapsed();
+                            run.elapsed = Some(run.elapsed.unwrap_or_default() + extra);
+                        }
+                        any_reran = true;
+                    }
+                    if !any_reran || stop.reached() {
+                        break;
+                    }
+                }
+            }
+            for (idx, run) in results.into_iter().enumerate() {
+                let Some(run) = run else {
+                    continue;
+                };
+                let base_place = committed.recorded.len();
+                for member in &run.members {
+                    committed.recorded.push(
+                        member.kind.is_statement() && frozen.reader_graph().contains(*member),
+                    );
+                }
+                for (member_idx, key, seen) in std::mem::take(&mut per_group_moved[idx]) {
+                    committed.moved.push((base_place + member_idx, key, seen));
+                }
+                groups.push(run);
             }
         });
     });
@@ -5872,6 +6209,7 @@ fn evaluate_on_worker(
     db: &mut DbIndex,
     recorder: &derivation::TaskRecorder,
     group: &[DerivationId],
+    prior_outputs: &[HashedKey],
     recipe: &dyn Recipe,
 ) -> (
     Vec<(usize, DerivationId, Vec<derivation::Fingerprint>)>,
@@ -5879,7 +6217,7 @@ fn evaluate_on_worker(
 ) {
     let mut touched = FxHashSet::default();
     let mut shared = FxHashSet::default();
-    let mut discarded = FxHashSet::default();
+    let mut discarded: FxHashSet<HashedKey> = prior_outputs.iter().cloned().collect();
     loop {
         let resets = group_resets(db, group, &shared, &discarded);
         let deferred = resets.deferred();
@@ -6265,6 +6603,43 @@ fn widened(db: &DbIndex, group: &[DerivationId]) -> bool {
     })
 }
 
+/// Whether `members`' full co-producer group already ran from the source layer
+/// in canonical order inside the single non-conflicting task `task_idx`.
+fn cold_group_already_canonical(
+    db: &DbIndex,
+    task_idx: usize,
+    members: &[DerivationId],
+    cold_pos: &FxHashMap<DerivationId, (usize, usize, usize)>,
+    dropped_producers: &FxHashMap<derivation::KeyIdx, Vec<DerivationId>>,
+) -> bool {
+    if members.iter().any(|member| !cold_pos.contains_key(member)) {
+        return false;
+    }
+    let graph = db.reader_graph();
+    let full_group = graph.co_producers_of(members.iter().copied());
+    let mut prev_seq = None;
+    for member in &full_group {
+        let Some(&(t_idx, seq, member_idx)) = cold_pos.get(member) else {
+            return false;
+        };
+        if t_idx != task_idx || prev_seq.is_some_and(|prev| (seq, member_idx) <= prev) {
+            return false;
+        }
+        prev_seq = Some((seq, member_idx));
+    }
+    for member in &full_group {
+        for key in graph.outputs_of(*member) {
+            if key.is_primary()
+                && let Some(slot) = graph.find_slot(&HashedKey::new(key.clone()))
+                && dropped_producers.contains_key(&slot)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `ids` and the derivations that share a key one of them writes: a loop
 /// through a co-producer of one holds what that one supplied with it.
 fn with_co_producers(
@@ -6379,6 +6754,32 @@ fn exp_settle_rank() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("EXP_SETTLE_RANK")
+            .ok()
+            .is_some_and(|value| value != "0" && !value.is_empty())
+    })
+}
+
+fn exp_skip_cold_widened() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_SKIP_COLD_WIDENED.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("EXP_SKIP_COLD_WIDENED")
+            .ok()
+            .is_some_and(|value| value != "0" && !value.is_empty())
+    })
+}
+
+fn exp_settle_file_task() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_SETTLE_FILE_TASK.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("EXP_SETTLE_FILE_TASK")
             .ok()
             .is_some_and(|value| value != "0" && !value.is_empty())
     })
@@ -9060,6 +9461,303 @@ function holder.receiver:Use() end
             assert!(
                 base_evals >= opt_evals,
                 "{schedule:?} baseline={base_evals} opt={opt_evals}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_cold_widened_avoids_rerunning_same_task_canonical_co_producers() {
+        struct SameFileCoProducers {
+            file_a: FileId,
+            file_b: FileId,
+            second_widens: bool,
+        }
+
+        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
+            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
+        }
+
+        impl Recipe for SameFileCoProducers {
+            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+                if id.file_id == self.file_b {
+                    db.get_type_index_mut().force_bind_type(
+                        owner_in(self.file_b, 0),
+                        LuaTypeCache::InferType(LuaType::Number),
+                    );
+                    return;
+                }
+                let target = owner_in(self.file_a, 0);
+                let existing = db
+                    .get_type_index()
+                    .get_type_cache(&target)
+                    .map(|cache| cache.as_type().clone());
+                let incoming = if id.kind == DerivationKind::AssignStat && self.second_widens {
+                    LuaType::String
+                } else {
+                    LuaType::Number
+                };
+                let next = match existing {
+                    Some(prev) => TypeOps::Union.apply(db, &prev, &incoming),
+                    None => incoming,
+                };
+                db.get_type_index_mut()
+                    .force_bind_type(target, LuaTypeCache::InferType(next));
+            }
+
+            fn splits(&self, _: DerivationKind) -> bool {
+                false
+            }
+
+            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+                unreachable!()
+            }
+
+            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+                unreachable!()
+            }
+        }
+
+        let run_case = |skip_cold: bool, second_widens: bool, schedule: Schedule| {
+            let _flag = {
+                TEST_SKIP_COLD_WIDENED.with(|flag| flag.set(Some(skip_cold)));
+                OnDrop(|| TEST_SKIP_COLD_WIDENED.with(|flag| flag.set(None)))
+            };
+            let mut ws = VirtualWorkspace::new();
+            let file_a = ws.def_file("lua/autorun/a.lua", "local x = 1\nx = 2\n");
+            let file_b = ws.def_file("lua/autorun/b.lua", "local y = 1\n");
+            let recipe = SameFileCoProducers {
+                file_a,
+                file_b,
+                second_widens,
+            };
+            let db = ws.get_db_mut();
+            let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
+            let local_stat = statement_in(file_a, 0);
+            let assign_stat = DerivationId::new(
+                DerivationKind::AssignStat,
+                file_a,
+                LuaSyntaxId::new(
+                    LuaSyntaxKind::AssignStat.into(),
+                    TextRange::new(TextSize::new(12), TextSize::new(17)),
+                ),
+            );
+            engine.changed(local_stat);
+            engine.changed(assign_stat);
+            engine.changed(statement_in(file_b, 0));
+            engine.open(db);
+            assert!(engine.run(db, &recipe, Slice::Whole));
+            let settled = db
+                .get_type_index()
+                .get_type_cache(&owner_in(file_a, 0))
+                .map(|cache| cache.as_type().clone());
+            (
+                engine.stats.evaluations(DerivationKind::LocalStat)
+                    + engine.stats.evaluations(DerivationKind::AssignStat),
+                settled,
+            )
+        };
+
+        for schedule in [Schedule::Canonical, Schedule::Reversed] {
+            let (base_same, base_ty) = run_case(false, false, schedule);
+            let (opt_same, opt_ty) = run_case(true, false, schedule);
+            assert_eq!(opt_ty, base_ty, "{schedule:?}");
+            assert_eq!(opt_ty, Some(LuaType::Number), "{schedule:?}");
+            assert_eq!(
+                opt_same, 3,
+                "{schedule:?} should evaluate each statement once"
+            );
+            assert!(
+                base_same > opt_same,
+                "{schedule:?} base={base_same} opt={opt_same}"
+            );
+
+            let (_, base_wide_ty) = run_case(false, true, schedule);
+            let (_, opt_wide_ty) = run_case(true, true, schedule);
+            assert_eq!(opt_wide_ty, base_wide_ty, "{schedule:?} widening");
+        }
+    }
+
+    #[test]
+    fn settle_file_task_settles_same_file_back_edges_in_one_superstep() {
+        struct SameFileBackEdge {
+            file_a: FileId,
+            file_b: FileId,
+        }
+
+        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
+            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
+        }
+
+        impl Recipe for SameFileBackEdge {
+            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+                if id.file_id == self.file_b {
+                    db.get_type_index_mut().force_bind_type(
+                        owner_in(self.file_b, 0),
+                        LuaTypeCache::InferType(LuaType::Number),
+                    );
+                    return;
+                }
+                if id.syntax_id().get_range().start() == TextSize::new(0) {
+                    let value = db
+                        .get_type_index()
+                        .get_type_cache(&owner_in(self.file_a, 10))
+                        .map(|cache| cache.as_type().clone())
+                        .unwrap_or(LuaType::Unknown);
+                    db.get_type_index_mut()
+                        .force_bind_type(owner_in(self.file_a, 0), LuaTypeCache::InferType(value));
+                } else {
+                    db.get_type_index_mut().force_bind_type(
+                        owner_in(self.file_a, 10),
+                        LuaTypeCache::InferType(text("settled")),
+                    );
+                }
+            }
+
+            fn splits(&self, _: DerivationKind) -> bool {
+                false
+            }
+
+            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+                unreachable!()
+            }
+
+            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+                unreachable!()
+            }
+        }
+
+        let run_case = |settle_task: bool, schedule: Schedule| {
+            let _flag = {
+                TEST_SETTLE_FILE_TASK.with(|flag| flag.set(Some(settle_task)));
+                OnDrop(|| TEST_SETTLE_FILE_TASK.with(|flag| flag.set(None)))
+            };
+            let mut ws = VirtualWorkspace::new();
+            let file_a = ws.def_file("lua/autorun/a.lua", "local x = 1\nlocal y = 2\n");
+            let file_b = ws.def_file("lua/autorun/b.lua", "local z = 1\n");
+            let recipe = SameFileBackEdge { file_a, file_b };
+            let db = ws.get_db_mut();
+            let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
+            engine.changed(statement_in(file_a, 0));
+            engine.changed(statement_in(file_a, 10));
+            engine.changed(statement_in(file_b, 0));
+            engine.open(db);
+            assert!(engine.run(db, &recipe, Slice::Whole));
+            let settled = db
+                .get_type_index()
+                .get_type_cache(&owner_in(file_a, 0))
+                .map(|cache| cache.as_type().clone());
+            (engine.stats.supersteps, engine.stats.rounds, settled)
+        };
+
+        for schedule in [Schedule::Canonical, Schedule::Reversed] {
+            let (base_steps, base_rounds, base_ty) = run_case(false, schedule);
+            let (opt_steps, opt_rounds, opt_ty) = run_case(true, schedule);
+            assert_eq!(opt_ty, base_ty, "{schedule:?}");
+            assert_eq!(opt_ty, Some(text("settled")), "{schedule:?}");
+            assert_eq!(opt_steps, 1, "{schedule:?} should settle in one superstep");
+            assert_eq!(opt_rounds, 0, "{schedule:?} should need zero extra rounds");
+            assert!(
+                base_rounds > opt_rounds || base_steps > opt_steps,
+                "{schedule:?} base=({base_steps},{base_rounds}) opt=({opt_steps},{opt_rounds})"
+            );
+        }
+    }
+
+    #[test]
+    fn settle_file_task_requeues_chain_beyond_intra_task_passes_at_barrier() {
+        struct LongChain {
+            file_a: FileId,
+            file_b: FileId,
+            hops: u32,
+        }
+
+        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
+            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
+        }
+
+        impl Recipe for LongChain {
+            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+                if id.file_id == self.file_b {
+                    db.get_type_index_mut().force_bind_type(
+                        owner_in(self.file_b, 0),
+                        LuaTypeCache::InferType(LuaType::Number),
+                    );
+                    return;
+                }
+                let pos = u32::from(id.syntax_id().get_range().start());
+                let step = pos / 10;
+                if step == self.hops {
+                    db.get_type_index_mut().force_bind_type(
+                        owner_in(self.file_a, pos),
+                        LuaTypeCache::InferType(text("settled")),
+                    );
+                } else {
+                    let value = db
+                        .get_type_index()
+                        .get_type_cache(&owner_in(self.file_a, (step + 1) * 10))
+                        .map(|cache| cache.as_type().clone())
+                        .unwrap_or(LuaType::Unknown);
+                    db.get_type_index_mut().force_bind_type(
+                        owner_in(self.file_a, pos),
+                        LuaTypeCache::InferType(value),
+                    );
+                }
+            }
+
+            fn splits(&self, _: DerivationKind) -> bool {
+                false
+            }
+
+            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+                unreachable!()
+            }
+
+            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+                unreachable!()
+            }
+        }
+
+        let hops = (INTRA_TASK_MAX_PASSES + 2) as u32;
+        let run_case = |settle_task: bool, schedule: Schedule| {
+            let _flag = {
+                TEST_SETTLE_FILE_TASK.with(|flag| flag.set(Some(settle_task)));
+                OnDrop(|| TEST_SETTLE_FILE_TASK.with(|flag| flag.set(None)))
+            };
+            let mut ws = VirtualWorkspace::new();
+            let file_a = ws.def_file("lua/autorun/a.lua", "local a = 1\n");
+            let file_b = ws.def_file("lua/autorun/b.lua", "local b = 1\n");
+            let recipe = LongChain {
+                file_a,
+                file_b,
+                hops,
+            };
+            let db = ws.get_db_mut();
+            let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
+            for step in 0..=hops {
+                engine.changed(statement_in(file_a, step * 10));
+            }
+            engine.changed(statement_in(file_b, 0));
+            engine.open(db);
+            assert!(engine.run(db, &recipe, Slice::Whole));
+            let settled = db
+                .get_type_index()
+                .get_type_cache(&owner_in(file_a, 0))
+                .map(|cache| cache.as_type().clone());
+            (engine.stats.supersteps, engine.stats.rounds, settled)
+        };
+
+        for schedule in [Schedule::Canonical, Schedule::Reversed] {
+            let (base_steps, base_rounds, base_ty) = run_case(false, schedule);
+            let (opt_steps, opt_rounds, opt_ty) = run_case(true, schedule);
+            assert_eq!(opt_ty, base_ty, "{schedule:?}");
+            assert_eq!(opt_ty, Some(text("settled")), "{schedule:?}");
+            assert!(
+                opt_rounds > 0,
+                "{schedule:?} chain longer than INTRA_TASK_MAX_PASSES should finish via barrier"
+            );
+            assert!(
+                opt_rounds < base_rounds,
+                "{schedule:?} base=({base_steps},{base_rounds}) opt=({opt_steps},{opt_rounds})"
             );
         }
     }

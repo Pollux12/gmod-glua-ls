@@ -29,10 +29,83 @@ use crate::{
 };
 
 use self::evidence::ContextualTypeEvidence;
+use crate::db_index::derivation::{self, Provenance, Reuse};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCAL_FALLBACK_MEMO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static MEMO_UNGUARDED_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn exp_local_fallback_memo() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_LOCAL_FALLBACK_MEMO.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("EXP_LOCAL_FALLBACK_MEMO")
+            .ok()
+            .is_some_and(|value| value != "0" && !value.is_empty())
+    })
+}
+
+fn cache_view_gates(cache: &LuaInferCache) -> derivation::Gates {
+    let config = cache.get_config();
+    let phase = match config.analysis_phase {
+        crate::LuaAnalysisPhase::Ordered => derivation::ORDERED_PHASE_GATE,
+        crate::LuaAnalysisPhase::Force => derivation::FORCE_PHASE_GATE,
+        crate::LuaAnalysisPhase::Diagnostics => derivation::DIAGNOSTICS_PHASE_GATE,
+        crate::LuaAnalysisPhase::Unordered => 0,
+    };
+    (u8::from(config.dynamic_fields_visible) * derivation::DYNAMIC_FIELDS_GATE)
+        | (u8::from(config.call_site_params_visible) * derivation::CALL_SITE_PARAMS_GATE)
+        | phase
+}
+
+fn provenance_holds(provenance: Option<&Provenance>, gates: derivation::Gates) -> bool {
+    match provenance {
+        Some(provenance) => derivation::reuse(provenance, gates, &[], None) == Reuse::Held,
+        None => !derivation::recording(),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FileLocalFallbackMemo {
+    no_index_reads: FxHashSet<crate::LuaDeclId>,
+    unguarded: FxHashMap<crate::LuaDeclId, (Provenance, Option<Box<DeclUnguardedResult>>)>,
+    contextual: FxHashMap<
+        crate::LuaDeclId,
+        (
+            Provenance,
+            Vec<(LuaInferenceNodeId, ContextualTypeEvidence)>,
+        ),
+    >,
+}
+
+#[derive(Clone, Default)]
+struct DeclUnguardedResult {
+    scores: HashMap<LuaDefinitionId, UnguardedChildCandidates>,
+    deferred_definitions: FxHashSet<LuaDefinitionId>,
+    nested_scores: HashMap<NestedUnguardedChildTarget, NestedUnguardedChildCandidates>,
+    sources: HashMap<(LuaDefinitionId, crate::LuaTypeDeclId), ChildSource>,
+    found_types: HashMap<InFiled<glua_parser::LuaSyntaxId>, LuaType>,
+    initializer_refinement: Option<LuaType>,
+}
+
+impl DeclUnguardedResult {
+    fn is_empty(&self) -> bool {
+        self.scores.is_empty()
+            && self.deferred_definitions.is_empty()
+            && self.nested_scores.is_empty()
+            && self.initializer_refinement.is_none()
+    }
+}
 
 pub(super) fn stabilize_unknown_locals(
     db: &mut crate::DbIndex,
     context: &mut AnalyzeContext,
+    mut memo: Option<&mut FileLocalFallbackMemo>,
 ) -> bool {
     let _profile =
         crate::profile::Profile::cond_new("local inference stabilize", context.tree_list.len() > 1);
@@ -47,17 +120,44 @@ pub(super) fn stabilize_unknown_locals(
     candidates.sort_by_key(|(_, decl_id, _)| (decl_id.file_id, decl_id.position));
     rederive_settled_initializers(db, context, &mut candidates);
 
+    let single_file = context.tree_list.len() == 1;
     let mut evidence_by_node =
         FxHashMap::<LuaInferenceNodeId, Vec<ContextualTypeEvidence>>::default();
+    let mut roots = FxHashMap::<crate::FileId, LuaSyntaxNode>::default();
     for (file_id, decl_id, references) in candidates {
-        let Some(root) = db
-            .get_vfs()
-            .get_syntax_tree(&file_id)
-            .map(|tree| tree.get_red_root())
-        else {
-            continue;
+        if single_file
+            && let Some(memo) = memo.as_deref()
+            && let Some((prov, cached)) = memo.contextual.get(&decl_id)
+        {
+            let gates = cache_view_gates(context.infer_manager.get_infer_cache(file_id));
+            if derivation::reuse(prov, gates, &[], None) == Reuse::Held {
+                for (target, item) in cached {
+                    evidence_by_node
+                        .entry(target.clone())
+                        .or_default()
+                        .push(item.clone());
+                }
+                continue;
+            }
+        }
+        let root = match roots.entry(file_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Some(root) = db
+                    .get_vfs()
+                    .get_syntax_tree(&file_id)
+                    .map(|tree| tree.get_red_root())
+                else {
+                    continue;
+                };
+                entry.insert(root).clone()
+            }
         };
         let flow_tree = db.get_flow_index().get_flow_tree(&file_id);
+        let frame = (single_file && memo.is_some())
+            .then(derivation::open_frame)
+            .flatten();
+        let mut decl_evidence = Vec::new();
         let mut cells = references.cells;
         cells.sort_by_key(|cell| cell.range.start());
         // One read the value could not survive as nil settles it for the whole
@@ -136,15 +236,26 @@ pub(super) fn stabilize_unknown_locals(
                 .cloned()
             {
                 let target = LuaInferenceNodeId::Definition(definition);
-                evidence_by_node.entry(target.clone()).or_default().push(
+                decl_evidence.push((
+                    target.clone(),
                     ContextualTypeEvidence::anchored(
                         target,
                         candidate.clone(),
                         InFiled::new(file_id, name_expr.get_syntax_id()),
                         contextual_type_support(db, &candidate),
                     ),
-                );
+                ));
             }
+        }
+        if single_file && let Some(memo) = memo.as_deref_mut() {
+            let cache = context.infer_manager.get_infer_cache(file_id);
+            if let Some(prov) = cache.close_frame(frame) {
+                memo.contextual
+                    .insert(decl_id, (prov, decl_evidence.clone()));
+            }
+        }
+        for (target, item) in decl_evidence {
+            evidence_by_node.entry(target).or_default().push(item);
         }
     }
 
@@ -566,6 +677,7 @@ impl UnguardedChildProfile {
     }
 }
 
+#[derive(Clone)]
 struct UnguardedChildCandidates {
     parent_type: LuaType,
     children: HashMap<crate::LuaTypeDeclId, FxHashSet<LuaMemberKey>>,
@@ -577,6 +689,7 @@ struct NestedUnguardedChildTarget {
     path: Vec<LuaMemberKey>,
 }
 
+#[derive(Clone)]
 struct NestedUnguardedChildCandidates {
     parent_type: LuaType,
     children: HashMap<crate::LuaTypeDeclId, FxHashSet<LuaMemberKey>>,
@@ -690,7 +803,8 @@ fn in_filed_order(value: &InFiled<glua_parser::LuaSyntaxId>) -> (u32, u32, u32) 
 /// Declared member types already looked up in this pass. `infer_raw_member_type`
 /// reads the member index, so the answer only depends on the pair, and a member
 /// path repeats at every use of the declaration it hangs off.
-type DeclaredPathBases = FxHashMap<(LuaType, LuaMemberKey), Option<(LuaType, LuaTypeDeclId)>>;
+type DeclaredPathBases =
+    FxHashMap<(LuaType, LuaMemberKey), (Option<Provenance>, Option<(LuaType, LuaTypeDeclId)>)>;
 
 /// What every member path rooted at one declaration shares, plus the
 /// file-local accumulators used while collecting it.
@@ -847,6 +961,7 @@ pub(crate) fn scan_file(
     db: &crate::DbIndex,
     cache: &mut LuaInferCache,
     file_id: crate::FileId,
+    memo: Option<&mut FileLocalFallbackMemo>,
 ) -> FileScan {
     let evidence = db.get_emmyrc().gmod.enabled.then(|| {
         collect_unguarded_child_file(
@@ -855,6 +970,7 @@ pub(crate) fn scan_file(
             cache,
             db.get_module_index().get_workspace_id(file_id),
             crate::profile::phase_enabled(),
+            memo,
         )
     });
     let idle = evidence
@@ -1097,6 +1213,7 @@ fn collect_unguarded_child_file(
     infer_cache: &mut LuaInferCache,
     workspace_id: Option<crate::WorkspaceId>,
     collect_profile: bool,
+    mut memo: Option<&mut FileLocalFallbackMemo>,
 ) -> UnguardedChildFileResult {
     let mut scores = HashMap::<LuaDefinitionId, UnguardedChildCandidates>::default();
     let mut deferred_definitions = FxHashSet::<LuaDefinitionId>::default();
@@ -1109,12 +1226,7 @@ fn collect_unguarded_child_file(
     let mut subtypes_with_member = SubtypesWithMember::default();
     let mut profile = collect_profile.then(UnguardedChildProfile::default);
 
-    let references = db.get_reference_index().get_decl_references_map(&file_id);
-    let root = db
-        .get_vfs()
-        .get_syntax_tree(&file_id)
-        .map(|tree| tree.get_red_root());
-    let (Some(references), Some(root)) = (references, root) else {
+    let Some(references) = db.get_reference_index().get_decl_references_map(&file_id) else {
         return UnguardedChildFileResult {
             scores,
             deferred_definitions,
@@ -1125,11 +1237,56 @@ fn collect_unguarded_child_file(
             profile,
         };
     };
+    let mut root: Option<Option<LuaSyntaxNode>> = None;
     let flow_tree = db.get_flow_index().get_flow_tree(&file_id);
 
     let mut decl_ids = references.keys().copied().collect::<Vec<_>>();
     decl_ids.sort_by_key(|decl_id| decl_id.position);
     for decl_id in decl_ids {
+        if let Some(memo) = memo.as_deref() {
+            if memo.no_index_reads.contains(&decl_id) {
+                #[cfg(test)]
+                MEMO_UNGUARDED_HITS.with(|hits| hits.set(hits.get() + 1));
+                continue;
+            }
+            if let Some((prov, cached)) = memo.unguarded.get(&decl_id) {
+                let gates = cache_view_gates(infer_cache);
+                if derivation::reuse(prov, gates, &[], None) == Reuse::Held {
+                    #[cfg(test)]
+                    MEMO_UNGUARDED_HITS.with(|hits| hits.set(hits.get() + 1));
+                    if let Some(decl_result) = cached {
+                        scores.extend(decl_result.scores.clone());
+                        deferred_definitions
+                            .extend(decl_result.deferred_definitions.iter().cloned());
+                        nested_scores.extend(decl_result.nested_scores.clone());
+                        sources.extend(decl_result.sources.clone());
+                        found_types.extend(decl_result.found_types.clone());
+                        if let Some(refinement) = &decl_result.initializer_refinement {
+                            initializer_refinements.insert(decl_id, refinement.clone());
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some(root) = root
+            .get_or_insert_with(|| {
+                db.get_vfs()
+                    .get_syntax_tree(&file_id)
+                    .map(|tree| tree.get_red_root())
+            })
+            .as_ref()
+        else {
+            return UnguardedChildFileResult {
+                scores,
+                deferred_definitions,
+                nested_scores,
+                sources,
+                found_types,
+                initializer_refinements,
+                profile,
+            };
+        };
         let all_sites = references[&decl_id]
             .cells
             .iter()
@@ -1153,216 +1310,41 @@ fn collect_unguarded_child_file(
             })
             .collect::<Vec<_>>();
         if all_sites.is_empty() {
+            if let Some(memo) = memo.as_deref_mut() {
+                memo.no_index_reads.insert(decl_id);
+            }
             continue;
         }
 
-        let base_type = declaration_base_type(db, infer_cache, decl_id);
-
-        // A member path reached from this declaration, e.g. `self.Owner` in
-        // `self.Owner:ConCommand()`. Climbed from the sites already scanned
-        // rather than from a walk of the file, so each level of the path costs
-        // one parent hop.
-        let mut evidence = MemberPathEvidence {
+        let frame = memo.as_ref().and_then(|_| derivation::open_frame());
+        let mut decl_result = DeclUnguardedResult::default();
+        collect_unguarded_child_decl(
+            db,
             file_id,
-            root_decl_id: decl_id,
-            declared_root_type: base_type.as_ref(),
-            declared_path_bases: &mut declared_path_bases,
-            subtypes_with_member: &mut subtypes_with_member,
-            scores: &mut nested_scores,
-        };
-        for (_, receiver) in &all_sites {
-            let mut receiver = receiver.clone();
-            while let Some(index_expr) = member_path_parent(&receiver) {
-                collect_member_path_unguarded_child_evidence(
-                    db,
-                    infer_cache,
-                    workspace_id,
-                    &mut evidence,
-                    &receiver,
-                    &index_expr,
-                );
-                receiver = index_expr;
-            }
+            infer_cache,
+            workspace_id,
+            flow_tree,
+            decl_id,
+            references[&decl_id].mutable,
+            &all_sites,
+            &mut declared_path_bases,
+            &mut subtypes_with_member,
+            &mut decl_result,
+            profile.as_mut(),
+        );
+        if let Some(memo) = memo.as_deref_mut()
+            && let Some(prov) = infer_cache.close_frame(frame)
+        {
+            let stored = (!decl_result.is_empty()).then(|| Box::new(decl_result.clone()));
+            memo.unguarded.insert(decl_id, (prov, stored));
         }
-
-        // A `DEFINE_BASECLASS` local holds the named class's own table, never a subtype of it.
-        let Some(base_type) = base_type.filter(|_| {
-            !db.get_decl_index()
-                .get_decl(&decl_id)
-                .is_some_and(|decl| decl.is_macro_local())
-        }) else {
-            continue;
-        };
-        let Some(base_id) = unguarded_child_base_id(&base_type) else {
-            if let Some(arms) = class_union_arms(db, &base_type) {
-                let mut union_evidence = UnionArmEvidence {
-                    file_id,
-                    flow_tree,
-                    decl_id,
-                    base_type: &base_type,
-                    arms: &arms,
-                    subtypes_with_member: &mut subtypes_with_member,
-                    scores: &mut scores,
-                    sources: &mut sources,
-                    found_types: &mut found_types,
-                };
-                for (name_expr, index_expr) in &all_sites {
-                    union_evidence.collect(db, infer_cache, name_expr, index_expr);
-                }
-            }
-            continue;
-        };
-        if !db.get_type_index().has_direct_sub_types(&base_id) {
-            continue;
-        }
-        for (name_expr, index_expr) in &all_sites {
-            if let Some(profile) = &mut profile {
-                profile.references_scanned += 1;
-            }
-            if is_assignment_target(index_expr) {
-                if let Some(profile) = &mut profile {
-                    profile.assignment_targets_skipped += 1;
-                }
-                continue;
-            }
-            let Some(index_key) = index_expr.get_index_key() else {
-                continue;
-            };
-            if is_condition_evidence(index_expr) {
-                if let Some(profile) = &mut profile {
-                    profile.conditions_skipped += 1;
-                }
-                continue;
-            }
-            if is_matching_short_circuit_guard(db, infer_cache, index_expr) {
-                if let Some(profile) = &mut profile {
-                    profile.short_circuit_guards_skipped += 1;
-                }
-                continue;
-            }
-            if LuaMemberKey::index_key_is_dynamic(db, infer_cache, &index_key) {
-                continue;
-            }
-            let Ok(member_key) = LuaMemberKey::from_index_key(db, infer_cache, &index_key) else {
-                continue;
-            };
-            if type_has_visible_member_at_use(
-                db,
-                workspace_id,
-                &LuaType::Ref(base_id.clone()),
-                &member_key,
-                file_id,
-                index_expr.get_position(),
-            ) {
-                continue;
-            }
-            if member_path_assigned_before(db, infer_cache, flow_tree, index_expr) {
-                continue;
-            }
-            let receiver =
-                get_var_expr_var_ref_id(db, infer_cache, LuaExpr::NameExpr(name_expr.clone()));
-            let Some(children) = nearest_subtypes_with_member(
-                db,
-                infer_cache,
-                &mut subtypes_with_member,
-                &base_id,
-                &member_key,
-                member_path_parent(index_expr).is_some(),
-                receiver.as_ref(),
-            ) else {
-                continue;
-            };
-
-            // A real flow guard wins. Its narrowed use is neither heuristic
-            // evidence nor an unguarded-child diagnostic site.
-            let current = infer_expr(db, infer_cache, LuaExpr::NameExpr(name_expr.clone()))
-                .unwrap_or(LuaType::Unknown);
-            if !unguarded_child_current_matches_base(&current, &base_type, &base_id) {
-                continue;
-            }
-            // Prefer a stabilized initializer type (e.g. a later same-file
-            // field assignment) over heuristic child-union refinement when
-            // that initializer already owns the used member.
-            if !references[&decl_id].mutable
-                && let Some(initializer_type) =
-                    refined_initializer_type_for_decl(db, infer_cache, decl_id, file_id)
-            {
-                if type_has_visible_static_member_at_use(
-                    db,
-                    &initializer_type,
-                    &member_key,
-                    file_id,
-                    index_expr.get_position(),
-                ) {
-                    if is_strict_nominal_refinement(db, &initializer_type, &current) {
-                        initializer_refinements
-                            .entry(decl_id)
-                            .or_insert(initializer_type);
-                    }
-                    continue;
-                }
-            }
-
-            let definitions = flow_tree
-                .and_then(|tree| {
-                    tree.get_flow_id(name_expr.get_syntax_id())
-                        .map(|flow| tree.reaching_definitions(decl_id, flow))
-                })
-                .unwrap_or_else(|| Arc::from([LuaDefinitionId::Declaration(decl_id)]));
-            let source = InFiled::new(file_id, index_expr.get_syntax_id());
-            found_types.insert(source.clone(), current.clone());
-            let source = ChildSource {
-                site: source,
-                guarded: is_presence_covered(db, infer_cache, index_expr),
-            };
-            let mut evidence_recorded = false;
-            for child_id in children.iter() {
-                let visible = match child_member_visible_at(
-                    db,
-                    infer_cache,
-                    child_id,
-                    &member_key,
-                    file_id,
-                    index_expr.get_position(),
-                ) {
-                    Ok(visible) => visible,
-                    Err(reason) if reason.is_need_resolve() => {
-                        deferred_definitions.extend(definitions.iter().cloned());
-                        break;
-                    }
-                    Err(_) => false,
-                };
-                if !visible {
-                    continue;
-                }
-                if !evidence_recorded {
-                    if let Some(profile) = &mut profile {
-                        profile.evidence_sites += 1;
-                    }
-                    evidence_recorded = true;
-                }
-                for definition in definitions.iter().cloned() {
-                    scores
-                        .entry(definition.clone())
-                        .or_insert_with(|| UnguardedChildCandidates {
-                            parent_type: base_type.clone(),
-                            children: HashMap::default(),
-                        })
-                        .children
-                        .entry(child_id.clone())
-                        .or_default()
-                        .insert(member_key.clone());
-                    let source_key = (definition, child_id.clone());
-                    sources
-                        .entry(source_key)
-                        .and_modify(|existing| {
-                            if source.precedes(existing) {
-                                *existing = source.clone();
-                            }
-                        })
-                        .or_insert_with(|| source.clone());
-                }
-            }
+        scores.extend(decl_result.scores);
+        deferred_definitions.extend(decl_result.deferred_definitions);
+        nested_scores.extend(decl_result.nested_scores);
+        sources.extend(decl_result.sources);
+        found_types.extend(decl_result.found_types);
+        if let Some(refinement) = decl_result.initializer_refinement {
+            initializer_refinements.insert(decl_id, refinement);
         }
     }
 
@@ -1374,6 +1356,237 @@ fn collect_unguarded_child_file(
         found_types,
         initializer_refinements,
         profile,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_unguarded_child_decl(
+    db: &crate::DbIndex,
+    file_id: crate::FileId,
+    infer_cache: &mut LuaInferCache,
+    workspace_id: Option<crate::WorkspaceId>,
+    flow_tree: Option<&crate::FlowTree>,
+    decl_id: crate::LuaDeclId,
+    decl_mutable: bool,
+    all_sites: &[(LuaNameExpr, LuaIndexExpr)],
+    declared_path_bases: &mut DeclaredPathBases,
+    subtypes_with_member: &mut SubtypesWithMember,
+    decl_result: &mut DeclUnguardedResult,
+    mut profile: Option<&mut UnguardedChildProfile>,
+) {
+    let base_type = declaration_base_type(db, infer_cache, decl_id);
+
+    // A member path reached from this declaration, e.g. `self.Owner` in
+    // `self.Owner:ConCommand()`. Climbed from the sites already scanned
+    // rather than from a walk of the file, so each level of the path costs
+    // one parent hop.
+    let mut evidence = MemberPathEvidence {
+        file_id,
+        root_decl_id: decl_id,
+        declared_root_type: base_type.as_ref(),
+        declared_path_bases,
+        subtypes_with_member,
+        scores: &mut decl_result.nested_scores,
+    };
+    for (_, receiver) in all_sites {
+        let mut receiver = receiver.clone();
+        while let Some(index_expr) = member_path_parent(&receiver) {
+            collect_member_path_unguarded_child_evidence(
+                db,
+                infer_cache,
+                workspace_id,
+                &mut evidence,
+                &receiver,
+                &index_expr,
+            );
+            receiver = index_expr;
+        }
+    }
+
+    // A `DEFINE_BASECLASS` local holds the named class's own table, never a subtype of it.
+    let Some(base_type) = base_type.filter(|_| {
+        !db.get_decl_index()
+            .get_decl(&decl_id)
+            .is_some_and(|decl| decl.is_macro_local())
+    }) else {
+        return;
+    };
+    let Some(base_id) = unguarded_child_base_id(&base_type) else {
+        if let Some(arms) = class_union_arms(db, &base_type) {
+            let mut union_evidence = UnionArmEvidence {
+                file_id,
+                flow_tree,
+                decl_id,
+                base_type: &base_type,
+                arms: &arms,
+                subtypes_with_member,
+                scores: &mut decl_result.scores,
+                sources: &mut decl_result.sources,
+                found_types: &mut decl_result.found_types,
+            };
+            for (name_expr, index_expr) in all_sites {
+                union_evidence.collect(db, infer_cache, name_expr, index_expr);
+            }
+        }
+        return;
+    };
+    if !db.get_type_index().has_direct_sub_types(&base_id) {
+        return;
+    }
+    for (name_expr, index_expr) in all_sites {
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.references_scanned += 1;
+        }
+        if is_assignment_target(index_expr) {
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.assignment_targets_skipped += 1;
+            }
+            continue;
+        }
+        let Some(index_key) = index_expr.get_index_key() else {
+            continue;
+        };
+        if is_condition_evidence(index_expr) {
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.conditions_skipped += 1;
+            }
+            continue;
+        }
+        if is_matching_short_circuit_guard(db, infer_cache, index_expr) {
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.short_circuit_guards_skipped += 1;
+            }
+            continue;
+        }
+        if LuaMemberKey::index_key_is_dynamic(db, infer_cache, &index_key) {
+            continue;
+        }
+        let Ok(member_key) = LuaMemberKey::from_index_key(db, infer_cache, &index_key) else {
+            continue;
+        };
+        if type_has_visible_member_at_use(
+            db,
+            workspace_id,
+            &LuaType::Ref(base_id.clone()),
+            &member_key,
+            file_id,
+            index_expr.get_position(),
+        ) {
+            continue;
+        }
+        if member_path_assigned_before(db, infer_cache, flow_tree, index_expr) {
+            continue;
+        }
+        let receiver =
+            get_var_expr_var_ref_id(db, infer_cache, LuaExpr::NameExpr(name_expr.clone()));
+        let Some(children) = nearest_subtypes_with_member(
+            db,
+            infer_cache,
+            subtypes_with_member,
+            &base_id,
+            &member_key,
+            member_path_parent(index_expr).is_some(),
+            receiver.as_ref(),
+        ) else {
+            continue;
+        };
+
+        // A real flow guard wins. Its narrowed use is neither heuristic
+        // evidence nor an unguarded-child diagnostic site.
+        let current = infer_expr(db, infer_cache, LuaExpr::NameExpr(name_expr.clone()))
+            .unwrap_or(LuaType::Unknown);
+        if !unguarded_child_current_matches_base(&current, &base_type, &base_id) {
+            continue;
+        }
+        // Prefer a stabilized initializer type (e.g. a later same-file
+        // field assignment) over heuristic child-union refinement when
+        // that initializer already owns the used member.
+        if !decl_mutable
+            && let Some(initializer_type) =
+                refined_initializer_type_for_decl(db, infer_cache, decl_id, file_id)
+        {
+            if type_has_visible_static_member_at_use(
+                db,
+                &initializer_type,
+                &member_key,
+                file_id,
+                index_expr.get_position(),
+            ) {
+                if is_strict_nominal_refinement(db, &initializer_type, &current) {
+                    decl_result
+                        .initializer_refinement
+                        .get_or_insert(initializer_type);
+                }
+                continue;
+            }
+        }
+
+        let definitions = flow_tree
+            .and_then(|tree| {
+                tree.get_flow_id(name_expr.get_syntax_id())
+                    .map(|flow| tree.reaching_definitions(decl_id, flow))
+            })
+            .unwrap_or_else(|| Arc::from([LuaDefinitionId::Declaration(decl_id)]));
+        let source = InFiled::new(file_id, index_expr.get_syntax_id());
+        decl_result
+            .found_types
+            .insert(source.clone(), current.clone());
+        let source = ChildSource {
+            site: source,
+            guarded: is_presence_covered(db, infer_cache, index_expr),
+        };
+        let mut evidence_recorded = false;
+        for child_id in children.iter() {
+            let visible = match child_member_visible_at(
+                db,
+                infer_cache,
+                child_id,
+                &member_key,
+                file_id,
+                index_expr.get_position(),
+            ) {
+                Ok(visible) => visible,
+                Err(reason) if reason.is_need_resolve() => {
+                    decl_result
+                        .deferred_definitions
+                        .extend(definitions.iter().cloned());
+                    break;
+                }
+                Err(_) => false,
+            };
+            if !visible {
+                continue;
+            }
+            if !evidence_recorded {
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.evidence_sites += 1;
+                }
+                evidence_recorded = true;
+            }
+            for definition in definitions.iter().cloned() {
+                decl_result
+                    .scores
+                    .entry(definition.clone())
+                    .or_insert_with(|| UnguardedChildCandidates {
+                        parent_type: base_type.clone(),
+                        children: HashMap::default(),
+                    })
+                    .children
+                    .entry(child_id.clone())
+                    .or_default()
+                    .insert(member_key.clone());
+                let source_key = (definition, child_id.clone());
+                decl_result
+                    .sources
+                    .entry(source_key)
+                    .and_modify(|existing| {
+                        if source.precedes(existing) {
+                            *existing = source.clone();
+                        }
+                    })
+                    .or_insert_with(|| source.clone());
+            }
+        }
     }
 }
 
@@ -1569,12 +1782,15 @@ fn collect_member_path_unguarded_child_evidence(
     {
         return;
     }
-    let declared_base = match evidence
+    let gates = cache_view_gates(cache);
+    let cached_base = evidence
         .declared_path_bases
         .get(&(prefix_type.clone(), receiver_key.clone()))
-    {
-        Some(hit) => hit.clone(),
+        .and_then(|(prov, hit)| provenance_holds(prov.as_ref(), gates).then(|| hit.clone()));
+    let declared_base = match cached_base {
+        Some(hit) => hit,
         None => {
+            let frame = derivation::open_frame();
             let resolved = crate::semantic::infer_raw_member_type_with_cache(
                 db,
                 cache,
@@ -1585,9 +1801,12 @@ fn collect_member_path_unguarded_child_evidence(
             .and_then(|declared| {
                 unguarded_child_base_id(&declared).map(|base_id| (declared, base_id))
             });
-            evidence
-                .declared_path_bases
-                .insert((prefix_type, receiver_key), resolved.clone());
+            let prov = cache.close_frame(frame);
+            if prov.is_some() || !derivation::recording() {
+                evidence
+                    .declared_path_bases
+                    .insert((prefix_type, receiver_key), (prov, resolved.clone()));
+            }
             resolved
         }
     };
@@ -2742,9 +2961,14 @@ fn is_nameable(db: &crate::DbIndex, id: &LuaTypeDeclId) -> bool {
 /// evaluation.
 #[derive(Default)]
 pub(crate) struct SubtypesWithMember {
-    base: FxHashMap<(LuaTypeDeclId, LuaMemberKey, bool), (Option<Arc<[LuaTypeDeclId]>>, bool)>,
-    by_receiver:
-        FxHashMap<(LuaTypeDeclId, LuaMemberKey, bool, VarRefId), Option<Arc<[LuaTypeDeclId]>>>,
+    base: FxHashMap<
+        (LuaTypeDeclId, LuaMemberKey, bool),
+        (Option<Provenance>, Option<Arc<[LuaTypeDeclId]>>, bool),
+    >,
+    by_receiver: FxHashMap<
+        (LuaTypeDeclId, LuaMemberKey, bool, VarRefId),
+        (Option<Provenance>, Option<Arc<[LuaTypeDeclId]>>),
+    >,
 }
 
 #[cfg(test)]
@@ -2771,10 +2995,12 @@ fn nearest_subtypes_with_member(
     if !db.get_type_index().has_direct_sub_types(base_id) {
         return None;
     }
+    let gates = cache_view_gates(cache);
     let file_id = cache.get_file_id();
     let base_key = (base_id.clone(), member_key.clone(), indexed_into);
-    if let Some((cached, has_same_file_write)) = memo.base.get(&base_key)
+    if let Some((prov, cached, has_same_file_write)) = memo.base.get(&base_key)
         && (!*has_same_file_write || receiver.is_none())
+        && provenance_holds(prov.as_ref(), gates)
     {
         return cached.clone();
     }
@@ -2785,11 +3011,14 @@ fn nearest_subtypes_with_member(
             indexed_into,
             receiver.clone(),
         );
-        if let Some(cached) = memo.by_receiver.get(&recv_key) {
+        if let Some((prov, cached)) = memo.by_receiver.get(&recv_key)
+            && provenance_holds(prov.as_ref(), gates)
+        {
             return cached.clone();
         }
     }
 
+    let frame = derivation::open_frame();
     #[cfg(test)]
     DECLARER_LOOKUPS.with(|scans| scans.set(scans.get() + 1));
 
@@ -2880,15 +3109,18 @@ fn nearest_subtypes_with_member(
         Some(children.into())
     };
 
-    if !has_same_file_write {
-        memo.base.insert(base_key, (result.clone(), false));
-    } else if let Some(receiver) = receiver {
-        memo.by_receiver.insert(
-            (base_key.0, base_key.1, base_key.2, receiver.clone()),
-            result.clone(),
-        );
-    } else {
-        memo.base.insert(base_key, (result.clone(), true));
+    let prov = cache.close_frame(frame);
+    if prov.is_some() || !derivation::recording() {
+        if !has_same_file_write {
+            memo.base.insert(base_key, (prov, result.clone(), false));
+        } else if let Some(receiver) = receiver {
+            memo.by_receiver.insert(
+                (base_key.0, base_key.1, base_key.2, receiver.clone()),
+                (prov, result.clone()),
+            );
+        } else {
+            memo.base.insert(base_key, (prov, result.clone(), true));
+        }
     }
     result
 }
@@ -4033,5 +4265,108 @@ end
             };
             assert_eq!(ws.humanize_type(nested_type), "Player");
         }
+    }
+
+    #[test]
+    fn local_fallback_memo_reuses_untouched_declarations_and_invalidates_moved_ones() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "lua/autorun/classes.lua",
+            "---@class BaseEnt
+---@class ChildAlpha: BaseEnt
+---@field AlphaOnly fun(self: ChildAlpha)
+---@class ChildBeta: BaseEnt
+---@field BetaOnly fun(self: ChildBeta)
+",
+        );
+        let file_id = ws.def_file(
+            "lua/autorun/use.lua",
+            "---@type BaseEnt
+local a
+---@type BaseEnt
+local b
+a:AlphaOnly()
+b:BetaOnly()
+",
+        );
+        let db = ws.get_db_mut();
+        let deriv_id = crate::db_index::derivation::DerivationId::new(
+            crate::db_index::derivation::DerivationKind::LocalFallbacks,
+            file_id,
+            glua_parser::LuaSyntaxId::new(
+                glua_parser::LuaSyntaxKind::Chunk.into(),
+                rowan::TextRange::new(rowan::TextSize::new(0), rowan::TextSize::new(1)),
+            ),
+        );
+        let b_decl = db
+            .get_decl_index()
+            .get_decl_tree(&file_id)
+            .expect("decl tree")
+            .get_decls()
+            .values()
+            .find(|decl| decl.get_name() == "b")
+            .expect("param b")
+            .get_id();
+
+        db.reset_fact(&crate::db_index::derivation::FactKey::TypeFallbacks(
+            file_id,
+        ));
+        let mut memo = super::FileLocalFallbackMemo::default();
+        let table = db.reader_graph_mut().lend_keys();
+        crate::db_index::derivation::lend_keys(table);
+
+        // Pass 1: populates memo for both declarations.
+        let mut cache = crate::LuaInferCache::new(
+            file_id,
+            crate::CacheOptions {
+                analysis_phase: crate::LuaAnalysisPhase::Force,
+                dynamic_fields_visible: true,
+                call_site_params_visible: true,
+            },
+        );
+        {
+            super::MEMO_UNGUARDED_HITS.with(|h| h.set(0));
+            super::DECLARER_LOOKUPS.with(|d| d.set(0));
+            let _rec = crate::db_index::derivation::begin(deriv_id);
+            let scan = super::scan_file(db, &mut cache, file_id, Some(&mut memo));
+            let _eval = crate::db_index::derivation::end();
+            assert!(!scan.is_idle());
+            assert!(super::DECLARER_LOOKUPS.with(|d| d.get()) >= 2);
+            assert_eq!(super::MEMO_UNGUARDED_HITS.with(|h| h.get()), 0);
+        }
+
+        // Pass 2: nothing moved -> all declarations hit memo, zero declarer lookups.
+        {
+            cache.clear();
+            super::MEMO_UNGUARDED_HITS.with(|h| h.set(0));
+            super::DECLARER_LOOKUPS.with(|d| d.set(0));
+            let _rec = crate::db_index::derivation::begin(deriv_id);
+            let scan = super::scan_file(db, &mut cache, file_id, Some(&mut memo));
+            let _eval = crate::db_index::derivation::end();
+            assert!(!scan.is_idle());
+            assert_eq!(super::DECLARER_LOOKUPS.with(|d| d.get()), 0);
+            assert!(super::MEMO_UNGUARDED_HITS.with(|h| h.get()) >= 2);
+        }
+
+        // Pass 3: invalidate only `b`'s decl key -> `a` still hits memo while `b` recomputes.
+        {
+            crate::db_index::derivation::note_written([
+                crate::db_index::derivation::HashedKey::new(
+                    crate::db_index::derivation::FactKey::TypeCacheDecl(b_decl),
+                ),
+            ]);
+            cache.clear();
+            super::MEMO_UNGUARDED_HITS.with(|h| h.set(0));
+            super::DECLARER_LOOKUPS.with(|d| d.set(0));
+            let _rec = crate::db_index::derivation::begin(deriv_id);
+            let scan = super::scan_file(db, &mut cache, file_id, Some(&mut memo));
+            let _eval = crate::db_index::derivation::end();
+            assert!(!scan.is_idle());
+            assert!(super::MEMO_UNGUARDED_HITS.with(|h| h.get()) >= 1);
+            assert!(super::DECLARER_LOOKUPS.with(|d| d.get()) >= 1);
+        }
+
+        let table = crate::db_index::derivation::take_keys();
+        db.reader_graph_mut().restore_keys(table);
     }
 }

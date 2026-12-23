@@ -338,6 +338,9 @@ pub(crate) struct Recipes {
     /// Each file's net helper compositions, taken out for one evaluation of a
     /// call's flows and returned for the next.
     net_compositions: std::sync::Mutex<FxHashMap<FileId, gmod::NetCompositions>>,
+    /// Per-declaration local-fallback memos reused across `LocalFallbacks` reruns.
+    local_fallback_memos:
+        Box<[std::sync::Mutex<FxHashMap<FileId, local_inference::FileLocalFallbackMemo>>]>,
 }
 
 struct ComputedDynamicFields {
@@ -357,6 +360,9 @@ impl Recipes {
             write_sites: std::sync::Mutex::default(),
             net_syntax: std::sync::Mutex::default(),
             net_compositions: std::sync::Mutex::default(),
+            local_fallback_memos: (0..CACHE_SHARDS)
+                .map(|_| std::sync::Mutex::default())
+                .collect(),
         }
     }
 }
@@ -595,6 +601,30 @@ impl Recipes {
             .clone()
     }
 
+    fn local_fallback_memo_shard(
+        &self,
+        file_id: FileId,
+    ) -> std::sync::MutexGuard<'_, FxHashMap<FileId, local_inference::FileLocalFallbackMemo>> {
+        self.local_fallback_memos[file_id.id as usize % CACHE_SHARDS]
+            .lock()
+            .expect("local fallback memo store")
+    }
+
+    fn take_local_fallback_memo(&self, file_id: FileId) -> local_inference::FileLocalFallbackMemo {
+        self.local_fallback_memo_shard(file_id)
+            .remove(&file_id)
+            .unwrap_or_default()
+    }
+
+    fn store_local_fallback_memo(
+        &self,
+        file_id: FileId,
+        memo: local_inference::FileLocalFallbackMemo,
+    ) {
+        self.local_fallback_memo_shard(file_id)
+            .insert(file_id, memo);
+    }
+
     /// Returns the file's inference memo to the store.
     fn store_cache(&self, file_id: FileId, cache: crate::LuaInferCache) {
         self.cache_shard(file_id).insert(file_id, cache);
@@ -823,6 +853,9 @@ impl super::engine::Recipe for Recipes {
             .lock()
             .expect("net compositions")
             .clear();
+        for shard in self.local_fallback_memos.iter() {
+            shard.lock().expect("local fallback memo store").clear();
+        }
         if dropped.len() >= 16 {
             dropped.into_par_iter().for_each(drop);
         }
@@ -951,10 +984,15 @@ impl super::engine::Recipe for Recipes {
                 if !guesses_locals(db) {
                     return;
                 }
+                let mut memo = local_inference::exp_local_fallback_memo()
+                    .then(|| self.take_local_fallback_memo(id.file_id));
                 let (mut cache, from_task) = self.take_active_cache(id.file_id);
-                let scan = local_inference::scan_file(db, &mut cache, id.file_id);
+                let scan = local_inference::scan_file(db, &mut cache, id.file_id, memo.as_mut());
                 self.return_active_cache(id.file_id, cache, from_task);
                 if scan.is_idle() {
+                    if let Some(memo) = memo {
+                        self.store_local_fallback_memo(id.file_id, memo);
+                    }
                     return;
                 }
                 let evidence = scan.into_evidence();
@@ -962,8 +1000,11 @@ impl super::engine::Recipe for Recipes {
                     if let Some(evidence) = evidence {
                         local_inference::publish_unguarded_children(db, context, evidence);
                     }
-                    local_inference::stabilize_unknown_locals(db, context);
+                    local_inference::stabilize_unknown_locals(db, context, memo.as_mut());
                 });
+                if let Some(memo) = memo {
+                    self.store_local_fallback_memo(id.file_id, memo);
+                }
             }
             DerivationKind::GmodHelperScan
             | DerivationKind::ValidGuardScan
