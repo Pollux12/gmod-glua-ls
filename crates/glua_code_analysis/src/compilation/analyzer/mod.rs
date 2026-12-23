@@ -825,6 +825,7 @@ fn start_pass(
     // the rebuild moves it.
     let mut moved = pending;
     moved.extend(engine::file_queries(db));
+    engine.note_unchecked_outputs(db, &replaced);
     engine.replacing(&replaced);
     engine.note_rebuilt(&file_ids);
     engine.prioritise(&file_ids);
@@ -1080,9 +1081,7 @@ fn replace_files(
             .map(|key| db.fact_fingerprint(key))
             .collect::<Vec<_>>()
     };
-    for (key, fingerprint) in outputs.into_iter().zip(fingerprints) {
-        engine.note_removed_output(key, fingerprint);
-    }
+    engine.note_removed_outputs(outputs.into_iter().zip(fingerprints));
     let removed = db.reader_graph_mut().remove_files(file_ids);
     for file_id in file_ids
         .iter()

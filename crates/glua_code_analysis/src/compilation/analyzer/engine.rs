@@ -667,6 +667,9 @@ pub(crate) struct Engine {
     /// before they were removed: what a reader settled on of it, whatever it
     /// saw while the files were rebuilt.
     removed_outputs: FxHashMap<HashedKey, derivation::Fingerprint>,
+    /// What the statements of the files being removed wrote on facts that
+    /// moved since, before a loop check counted those.
+    unchecked_outputs: FxHashSet<HashedKey>,
     /// The members of the loops this run cleared at quiescence for good, at
     /// the first check after them that cleared none (see
     /// [`Self::settled_loop_members`]). Settled again from nothing once the
@@ -1042,14 +1045,50 @@ impl Engine {
         }
     }
 
-    /// Notes what `key` held before the derivation that wrote it was removed,
-    /// unless an earlier removal in this run noted it.
-    pub(crate) fn note_removed_output(
+    /// Before `file_ids`' derivations are removed: notes what their
+    /// statements wrote after a fact moved under them that no loop check
+    /// counted yet. A loop through another file can hold on to it.
+    pub(crate) fn note_unchecked_outputs(&mut self, db: &DbIndex, file_ids: &[crate::FileId]) {
+        let files = file_ids.iter().copied().collect::<FxHashSet<_>>();
+        let unchecked = self.net_moved_members(
+            db,
+            self.settled_on.iter().filter(|(member, _)| {
+                files.contains(&member.file_id) && !self.cleared.contains(*member)
+            }),
+        );
+        self.unchecked_outputs = unchecked
+            .iter()
+            .flat_map(|member| db.reader_graph().outputs_of(*member))
+            .cloned()
+            .map(HashedKey::new)
+            .collect();
+    }
+
+    /// Notes what each key of `outputs` held before the derivation that wrote
+    /// it was removed, unless an earlier removal in this run noted it. An
+    /// unchecked output (see [`Self::note_unchecked_outputs`]) counts as moved
+    /// whatever the key comes to hold, so a loop check clears the loops that
+    /// read it.
+    pub(crate) fn note_removed_outputs(
         &mut self,
-        key: HashedKey,
-        fingerprint: derivation::Fingerprint,
+        outputs: impl IntoIterator<Item = (HashedKey, derivation::Fingerprint)>,
     ) {
-        self.removed_outputs.entry(key).or_insert(fingerprint);
+        let unchecked = std::mem::take(&mut self.unchecked_outputs);
+        let is_unchecked = |key: &HashedKey| {
+            !unchecked.is_empty()
+                && (unchecked.contains(key)
+                    || key
+                        .base()
+                        .is_some_and(|base| unchecked.contains(&HashedKey::new(base))))
+        };
+        for (key, held) in outputs {
+            let settled = if is_unchecked(&key) {
+                derivation::UNSEEN
+            } else {
+                held
+            };
+            self.removed_outputs.entry(key).or_insert(settled);
+        }
     }
 
     /// Carries the removed outputs noted so far to where `edits` moved them.
@@ -7543,6 +7582,34 @@ print(tuned{index})"
         assert!(
             engine.clear_parked_loops(db, &released),
             "the release-time search skipped a loop the full search clears"
+        );
+    }
+
+    #[test]
+    fn a_removed_output_counts_as_moved_if_its_writer_had_a_moved_fact_unchecked() {
+        let mut ws = VirtualWorkspace::new();
+        let db = ws.get_db_mut();
+        let (unchecked, settled) = (statement(0), statement(10));
+        let (moved, written, kept) = (moved_key(100), moved_key(101), moved_key(102));
+        let graph = db.reader_graph_mut();
+        graph.replace(unchecked, Vec::new(), vec![written.clone()], |_| 0);
+        graph.replace(settled, Vec::new(), vec![kept.clone()], |_| 0);
+        let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
+        engine.settled_on.insert(
+            unchecked,
+            vec![Moved {
+                key: moved,
+                seen: 1,
+                settled: true,
+            }],
+        );
+
+        engine.note_unchecked_outputs(db, &[FileId::new(FILE)]);
+        engine.note_removed_outputs([(written.clone(), 5), (kept.clone(), 5)]);
+
+        assert_eq!(
+            [&written, &kept].map(|key| engine.removed_outputs[key]),
+            [derivation::UNSEEN, 5]
         );
     }
 
