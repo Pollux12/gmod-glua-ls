@@ -151,22 +151,17 @@ pub(super) fn stabilize_unknown_locals(
         // behind. Without this the local keeps a `nil` it only ever picked up
         // from the slots its other reads feed -- `draw.SimpleText`'s `number?`
         // parameter -- and every use then wants a guard against it.
-        let proven_non_nil = cells.iter().any(|cell| {
-            !cell.is_write
-                && root
-                    .covering_element(cell.range)
-                    .ancestors()
-                    .find_map(LuaNameExpr::cast)
-                    .filter(|name| name.get_range() == cell.range)
-                    .is_some_and(|name| read_would_error_on_nil(&name))
-        });
+        let is_proven_non_nil = || {
+            cells.iter().any(|cell| {
+                !cell.is_write
+                    && name_expr_at(&root, cell.range)
+                        .is_some_and(|name| read_would_error_on_nil(&name))
+            })
+        };
+        let mut proven_non_nil = None;
+        let mut guessed = FxHashMap::<LuaDefinitionId, bool>::default();
         for cell in &cells {
-            let Some(name_expr) = root
-                .covering_element(cell.range)
-                .ancestors()
-                .find_map(LuaNameExpr::cast)
-                .filter(|name| name.get_range() == cell.range)
-            else {
+            let Some(name_expr) = name_expr_at(&root, cell.range) else {
                 continue;
             };
             let is_function_definition = cell.is_write
@@ -181,31 +176,7 @@ pub(super) fn stabilize_unknown_locals(
             if cell.is_write && !is_function_definition {
                 continue;
             }
-            let expr: LuaExpr = LuaVarExpr::NameExpr(name_expr.clone()).into();
-            let Some(candidate) = infer_local_context_value_type(
-                db,
-                context.infer_manager.get_infer_cache(file_id),
-                expr,
-            ) else {
-                continue;
-            };
-            let cache = context.infer_manager.get_infer_cache(file_id);
-            let candidate = match guessed_slot_evidence(db, &mut *cache, file_id, &name_expr) {
-                Some(Some(evidence)) => evidence,
-                Some(None) => continue,
-                None => candidate,
-            };
-            let candidate = if proven_non_nil {
-                TypeOps::Remove.apply(db, &candidate, &LuaType::Nil)
-            } else {
-                candidate
-            };
-            // A use that takes only `nil` or `false`, such as a store into a
-            // slot nothing but `t.k = false` fills, says nothing of the value.
-            if super::is_uninformative_or_template_leak(&candidate) || only_empties(&candidate) {
-                continue;
-            }
-            let definitions = if is_function_definition {
+            let reaching = if is_function_definition {
                 Arc::from([crate::LuaDefinitionId::Declaration(decl_id)])
             } else {
                 flow_tree
@@ -216,11 +187,39 @@ pub(super) fn stabilize_unknown_locals(
                     .map(|(tree, flow)| tree.reaching_definitions(decl_id, flow))
                     .unwrap_or_else(|| Arc::from([crate::LuaDefinitionId::Declaration(decl_id)]))
             };
-            for definition in definitions
+            let cache = context.infer_manager.get_infer_cache(file_id);
+            let definitions = reaching
                 .iter()
-                .filter(|definition| definition_is_guessed(db, cache, definition))
-                .cloned()
-            {
+                .copied()
+                .filter(|definition| {
+                    *guessed
+                        .entry(*definition)
+                        .or_insert_with(|| definition_is_guessed(db, cache, definition))
+                })
+                .collect::<Vec<_>>();
+            if definitions.is_empty() {
+                continue;
+            }
+            let expr: LuaExpr = LuaVarExpr::NameExpr(name_expr.clone()).into();
+            let Some(candidate) = infer_local_context_value_type(db, cache, expr) else {
+                continue;
+            };
+            let candidate = match guessed_slot_evidence(db, cache, file_id, &name_expr) {
+                Some(Some(evidence)) => evidence,
+                Some(None) => continue,
+                None => candidate,
+            };
+            let candidate = if *proven_non_nil.get_or_insert_with(is_proven_non_nil) {
+                TypeOps::Remove.apply(db, &candidate, &LuaType::Nil)
+            } else {
+                candidate
+            };
+            // A use that takes only `nil` or `false`, such as a store into a
+            // slot nothing but `t.k = false` fills, says nothing of the value.
+            if super::is_uninformative_or_template_leak(&candidate) || only_empties(&candidate) {
+                continue;
+            }
+            for definition in definitions {
                 let target = LuaInferenceNodeId::Definition(definition);
                 decl_evidence.push((
                     target.clone(),
@@ -271,6 +270,14 @@ pub(super) fn stabilize_unknown_locals(
         context.infer_manager.clear();
     }
     changed_any
+}
+
+/// The name expression of exactly `range` under `root`.
+fn name_expr_at(root: &LuaSyntaxNode, range: rowan::TextRange) -> Option<LuaNameExpr> {
+    root.covering_element(range)
+        .ancestors()
+        .find_map(LuaNameExpr::cast)
+        .filter(|name| name.get_range() == range)
 }
 
 /// The declarations of `file_id` this pass may guess a definition of, with
@@ -1277,11 +1284,7 @@ fn collect_unguarded_child_file(
             .iter()
             .filter(|cell| !cell.is_write)
             .filter_map(|cell| {
-                let name_expr = root
-                    .covering_element(cell.range)
-                    .ancestors()
-                    .find_map(LuaNameExpr::cast)
-                    .filter(|name| name.get_range() == cell.range)?;
+                let name_expr = name_expr_at(root, cell.range)?;
                 let index_expr = name_expr
                     .syntax()
                     .parent()
