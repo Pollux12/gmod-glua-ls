@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 
-use super::graph::Freshness;
+use super::graph::{Freshness, NewKey};
 use super::{Evaluation, HashedKey, KeyIdx, KeyTable, NamedRead, ReaderGraph, frames};
 
 mod worker;
@@ -193,17 +193,24 @@ impl SealedKeys {
             .all(|slot| *slot == KeyIdx::MAX || table.live_key(*slot).is_some())
     }
 
-    /// Interns the keys new here in `table`, in the order they were first
-    /// read, and returns their slots.
-    pub(crate) fn intern_new(&mut self, table: &mut KeyTable, stamp: u64) -> Vec<KeyIdx> {
+    /// Takes the keys new here, in the order they were first read, with what
+    /// interning them in `table` needs looked up.
+    pub(crate) fn take_new(&mut self, table: &KeyTable, stamp: u64) -> Vec<NewKey> {
         assert!(
             table.quarantines(stamp),
             "worker publication outside its release epoch"
         );
         std::mem::take(&mut self.new_keys)
             .into_iter()
-            .map(|key| table.intern_worker_read(key))
+            .map(|key| table.new_key(key))
             .collect()
+    }
+
+    /// Interns the keys new here in `table`, in the order they were first
+    /// read, and returns their slots.
+    pub(crate) fn intern_new(&mut self, table: &mut KeyTable, stamp: u64) -> Vec<KeyIdx> {
+        let new_keys = self.take_new(table, stamp);
+        table.intern_worker_reads(new_keys)
     }
 
     pub(crate) fn take_written(&mut self) -> WrittenKeys {

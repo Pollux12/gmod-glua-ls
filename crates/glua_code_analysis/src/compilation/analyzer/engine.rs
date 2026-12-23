@@ -1151,7 +1151,9 @@ impl Engine {
             self.worklist.insert(id, reason);
             return;
         };
-        if self.worklist.schedule == Schedule::Deferred || self.worklist.level(id) < self.worklist.level(cursor) {
+        if self.worklist.schedule == Schedule::Deferred
+            || self.worklist.level(id) < self.worklist.level(cursor)
+        {
             self.next_round.insert(id, reason);
         } else if cursor_reason.is_some_and(|cursor_reason| {
             !self.cycle_members.contains(&id)
@@ -1437,10 +1439,7 @@ impl Engine {
                 (!key.key().is_query_output()).then(|| {
                     let current = || graph.slot_fingerprint(*slot, |key| db.fact_fingerprint(key));
                     graph
-                        .stale_readers_seen_slot(
-                            *slot,
-                            holds_current(db, edits, key, current),
-                        )
+                        .stale_readers_seen_slot(*slot, holds_current(db, edits, key, current))
                         .collect()
                 })
             })
@@ -5343,10 +5342,16 @@ fn file_recorded(
         tasks.push((task.groups, task.touched));
     }
     let mut table = graph.lend_keys();
-    let new_slots = crate::profile::phase("records: intern", || {
+    let new_keys = crate::profile::phase("records: look up new keys", || {
         recordings
-            .iter_mut()
-            .map(|recording| recording.intern(&mut table))
+            .par_iter_mut()
+            .map(|recording| recording.take_new_keys(&table))
+            .collect::<Vec<_>>()
+    });
+    let new_slots = crate::profile::phase("records: intern", || {
+        new_keys
+            .into_iter()
+            .map(|keys| table.intern_worker_reads(keys))
             .collect::<Vec<_>>()
     });
     let filed = crate::profile::phase("records: canonicalise", || {
@@ -5388,12 +5393,14 @@ fn file_recorded(
     crate::profile::phase("records: mark written", || {
         graph.mark_written_slots(&mut written_slots)
     });
-    let ran = tasks
-        .iter()
-        .flat_map(|(groups, _)| groups.iter().flat_map(|group| &group.members))
-        .copied()
-        .collect();
-    let resolved = crate::profile::phase("records: resolve touched", || {
+    let list_ran = || {
+        tasks
+            .iter()
+            .flat_map(|(groups, _)| groups.iter().flat_map(|group| &group.members))
+            .copied()
+            .collect::<FxHashSet<_>>()
+    };
+    let resolve = || {
         let mut resolved = tasks
             .par_iter()
             .enumerate()
@@ -5420,6 +5427,9 @@ fn file_recorded(
                 graph.uncheck_derived_slot(*slot);
             });
         resolved
+    };
+    let (ran, resolved) = crate::profile::phase("records: resolve touched", || {
+        rayon::join(list_ran, resolve)
     });
     FiledTasks {
         graph,

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::graph::Freshness;
+use super::super::graph::{Freshness, NewKey};
 use super::super::{
     self as derivation, DerivationId, EndedEvaluation, Evaluation, FactKey, Fingerprint, HashedKey,
     KeyIdx, KeyTable, Provenance, ReaderGraph,
@@ -1195,8 +1195,15 @@ impl TaskRecording {
 
     /// Interns the keys new to `table` in the order the task first read
     /// them: the part of [`Self::canonicalise`] that changes the table.
+    #[cfg(test)]
     pub(crate) fn intern(&mut self, table: &mut KeyTable) -> Vec<KeyIdx> {
         self.keys.intern_new(table, self.stamp)
+    }
+
+    /// Takes the keys new to `table`, in the order the task first read them,
+    /// for [`KeyTable::intern_worker_reads`].
+    pub(crate) fn take_new_keys(&mut self, table: &KeyTable) -> Vec<NewKey> {
+        self.keys.take_new(table, self.stamp)
     }
 
     /// [`Self::canonicalise`] once [`Self::intern`] put the new keys at

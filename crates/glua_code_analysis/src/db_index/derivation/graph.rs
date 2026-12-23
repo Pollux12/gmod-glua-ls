@@ -2321,6 +2321,21 @@ pub struct KeyTable {
     positional: Option<FxHashMap<FileId, Vec<KeyIdx>>>,
 }
 
+/// A key without a slot whose base was looked up ahead of interning it.
+#[derive(Debug)]
+pub(crate) struct NewKey {
+    key: HashedKey,
+    base: KeyBase,
+}
+
+/// The base of a [`NewKey`].
+#[derive(Debug)]
+enum KeyBase {
+    None,
+    Filed(KeyIdx),
+    New(HashedKey),
+}
+
 impl Default for KeyTable {
     fn default() -> Self {
         Self {
@@ -2616,6 +2631,37 @@ impl KeyTable {
     /// [`Self::intern`], and for a slot it created, the slot of the key's
     /// base.
     fn intern_created(&mut self, key: HashedKey, now: u64) -> (KeyIdx, Option<Option<KeyIdx>>) {
+        self.intern_under(key, now, |key| match key.base() {
+            Some(base) => KeyBase::New(HashedKey::new(base)),
+            None => KeyBase::None,
+        })
+    }
+
+    /// `key`, which has no slot, with its base looked up.
+    pub(super) fn new_key(&self, key: HashedKey) -> NewKey {
+        let base = match key.base().map(HashedKey::new) {
+            Some(base) => self
+                .find(&base)
+                .map_or_else(|| KeyBase::New(base), KeyBase::Filed),
+            None => KeyBase::None,
+        };
+        NewKey { key, base }
+    }
+
+    /// [`Self::intern_created`] for a key looked up since a slot was last
+    /// released.
+    fn intern_new(&mut self, key: NewKey, now: u64) -> (KeyIdx, Option<Option<KeyIdx>>) {
+        let NewKey { key, base } = key;
+        self.intern_under(key, now, |_| base)
+    }
+
+    /// Interns `key` at `now`, taking its base from `base` if it has no slot.
+    fn intern_under(
+        &mut self,
+        key: HashedKey,
+        now: u64,
+        base: impl FnOnce(&FactKey) -> KeyBase,
+    ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
         self.reserve_key_slot();
         let slot = {
@@ -2646,7 +2692,7 @@ impl KeyTable {
                 }
             }
         };
-        let base = key.base();
+        let base = base(key.key());
         let entry = &mut self.keys[slot as usize];
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
@@ -2664,11 +2710,14 @@ impl KeyTable {
                 fp.forget();
             }
         }
-        let base = base.map(|base| {
-            let base = self.intern_created(HashedKey::new(base), now).0;
+        let base = match base {
+            KeyBase::None => None,
+            KeyBase::Filed(base) => Some(base),
+            KeyBase::New(base) => Some(self.intern_created(base, now).0),
+        };
+        if let Some(base) = base {
             self.derived.entry(base).or_default().slots.push(slot);
-            base
-        });
+        }
         (slot, Some(base))
     }
 
@@ -2687,10 +2736,17 @@ impl KeyTable {
         self.intern(key, now)
     }
 
+    /// [`Self::intern_worker_read`] of each of `keys`, in order.
+    pub(crate) fn intern_worker_reads(&mut self, keys: Vec<NewKey>) -> Vec<KeyIdx> {
+        keys.into_iter()
+            .map(|key| self.intern_worker_read(key))
+            .collect()
+    }
+
     /// Interns a key a worker read that its snapshot lacked: created when the
     /// release epoch began, whichever evaluation of the epoch publishes it first.
-    pub(super) fn intern_worker_read(&mut self, key: HashedKey) -> KeyIdx {
-        let (slot, created) = self.intern_created(key, self.retirement_started);
+    pub(super) fn intern_worker_read(&mut self, key: NewKey) -> KeyIdx {
+        let (slot, created) = self.intern_new(key, self.retirement_started);
         if self.windows.is_empty() && self.held.is_empty() {
             return slot;
         }
@@ -3666,13 +3722,14 @@ impl ReaderGraph {
                 (slot, seen)
             })
             .collect();
+        let (outputs, new_outputs) = self.table.filed_outputs(outputs);
         self.replace_kept(
             KeptRecord {
                 id,
                 reads,
                 dropped_reads,
-                outputs: Vec::new(),
-                new_outputs: outputs,
+                outputs,
+                new_outputs,
             },
             released,
             now,
@@ -4004,7 +4061,11 @@ impl ReaderGraph {
             new_outputs,
         } = record;
         if !new_outputs.is_empty() {
-            outputs.extend(new_outputs.into_iter().map(|key| self.intern_key(key, now)));
+            outputs.extend(
+                new_outputs
+                    .into_iter()
+                    .map(|key| self.table.intern_new(key, now).0),
+            );
             outputs.sort_unstable();
             outputs.dedup();
         }
@@ -6293,7 +6354,7 @@ pub struct KeptRecord {
     /// The slots of the outputs the table already has, sorted.
     outputs: Vec<KeyIdx>,
     /// The outputs it has no slot for, interned in this order.
-    new_outputs: Vec<HashedKey>,
+    new_outputs: Vec<NewKey>,
 }
 
 impl KeyTable {
@@ -6317,6 +6378,28 @@ impl KeyTable {
         }
     }
 
+    /// The slots of those of `written` that have one, sorted, and the others
+    /// in order.
+    fn filed_outputs(
+        &self,
+        written: impl IntoIterator<Item = HashedKey>,
+    ) -> (Vec<KeyIdx>, Vec<NewKey>) {
+        let written = written.into_iter();
+        let mut outputs = Vec::with_capacity(written.size_hint().0);
+        let mut new_outputs = Vec::new();
+        for key in written {
+            match self.find(&key) {
+                Some(slot) => outputs.push(slot),
+                None => new_outputs.push(self.new_key(key)),
+            }
+        }
+        if outputs.len() > 1 {
+            outputs.sort_unstable();
+            outputs.dedup();
+        }
+        (outputs, new_outputs)
+    }
+
     pub(crate) fn keep_ended_record(
         &self,
         evaluation: super::EndedEvaluation,
@@ -6326,18 +6409,7 @@ impl KeyTable {
         let (id, read_range, written) = evaluation.into_recorded_raw();
         let raw_reads = &read_pool[read_range];
         debug_assert_eq!(raw_reads.len(), seen.len());
-        let mut outputs = Vec::with_capacity(written.len());
-        let mut new_outputs = Vec::new();
-        for key in written {
-            match self.find(&key) {
-                Some(slot) => outputs.push(slot),
-                None => new_outputs.push(key),
-            }
-        }
-        if outputs.len() > 1 {
-            outputs.sort_unstable();
-            outputs.dedup();
-        }
+        let (outputs, new_outputs) = self.filed_outputs(written);
         let mut reads = Vec::with_capacity(raw_reads.len());
         let mut dropped_reads = Vec::new();
         for (&slot, fp) in raw_reads.iter().zip(seen) {
@@ -7081,6 +7153,50 @@ mod tests {
         }));
         graph.remove_files(&[id.file_id]);
         assert_eq!(graph.read_keys().count(), 0);
+    }
+
+    /// Keys whose bases are looked up before any is interned take the slots
+    /// they take one by one, whoever interns a base they share.
+    #[test]
+    fn keys_looked_up_ahead_intern_as_they_do_one_by_one() {
+        let hashed = HashedKey::new;
+        let file = FileId::new;
+        let filed_base = FactKey::GmodInferFile(file(2));
+        let keys = (0..4)
+            .flat_map(|id| {
+                [
+                    FactKey::GmodRealmInputs(file(id)),
+                    FactKey::GmodHookEmits(file(id)),
+                    FactKey::GmodRealmInputs(file(id)),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut one_by_one = KeyTable::default();
+        one_by_one.intern(hashed(filed_base.clone()), 1);
+        let mut ahead = one_by_one.clone();
+
+        let expected = keys
+            .iter()
+            .map(|key| one_by_one.intern(hashed(key.clone()), 1))
+            .collect::<Vec<_>>();
+        let looked_up = keys
+            .iter()
+            .map(|key| ahead.new_key(hashed(key.clone())))
+            .collect::<Vec<_>>();
+        let slots = looked_up
+            .into_iter()
+            .map(|key| ahead.intern_new(key, 1).0)
+            .collect::<Vec<_>>();
+
+        assert_eq!(slots, expected);
+        for id in 0..4 {
+            let base = hashed(FactKey::GmodInferFile(file(id)));
+            let derived_of = |table: &KeyTable| {
+                let slot = table.find(&base).expect("a base is interned with its key");
+                (slot, table.derived_slots(slot).to_vec())
+            };
+            assert_eq!(derived_of(&ahead), derived_of(&one_by_one));
+        }
     }
 
     /// Filing records on worker threads leaves the graph as filing them one by
