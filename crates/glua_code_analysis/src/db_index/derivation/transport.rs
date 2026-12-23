@@ -692,10 +692,14 @@ fn remap(evaluation: &mut Evaluation, slots: &[KeyIdx]) {
         *slot = slots[*slot as usize];
     }
     for slot in evaluation.read_identities.values_mut() {
-        *slot = slots[*slot as usize];
+        if *slot != KeyIdx::MAX {
+            *slot = slots[*slot as usize];
+        }
     }
     for read in evaluation.named_reads.iter_mut() {
-        read.slot = slots[read.slot as usize];
+        if read.slot != KeyIdx::MAX {
+            read.slot = slots[read.slot as usize];
+        }
     }
 }
 
@@ -1002,5 +1006,24 @@ mod tests {
         assert_eq!(reads, vec![global, new_global, late_global]);
         guard.finish(&mut table);
         graph.restore_keys(table);
+    }
+
+    #[test]
+    fn remap_preserves_absent_read_sentinels() {
+        let mut eval = evaluation();
+        eval.read_identities.insert((2, 99), KeyIdx::MAX);
+        eval.named_reads.insert_unique(
+            0,
+            derivation::NamedRead {
+                tag: 2,
+                owner: 99,
+                name: None,
+                slot: KeyIdx::MAX,
+            },
+            |_| 0,
+        );
+        remap(&mut eval, &[0, 1]);
+        assert_eq!(eval.read_identities[&(2, 99)], KeyIdx::MAX);
+        assert_eq!(eval.named_reads.iter().next().unwrap().slot, KeyIdx::MAX);
     }
 }
