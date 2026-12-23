@@ -2181,7 +2181,7 @@ impl Evaluation {
             let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
             (Vec::new(), None, recycled)
         };
-        let outputs = self.outputs.drain(..).collect();
+        let outputs = self.outputs.split_off(0);
         let has_rare = !self.reads.is_empty()
             || !self.viewed.is_empty()
             || !self.moved.is_empty()

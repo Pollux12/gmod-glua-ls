@@ -2310,7 +2310,7 @@ fn get_keyof_keys(db: &DbIndex, alias_call: &LuaAliasCallType) -> Option<Vec<Lua
 /// guards the same field against nil (e.g., `if x.field ~= nil then ... end`
 /// or `if x.field then ... end`).
 fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bool {
-    let normalized_target = normalize_colon_access(&index_expr.syntax().text().to_string());
+    let normalized_target = normalize_colon_access(index_expr.syntax().text());
     let node_range = index_expr.syntax().text_range();
     let target_root_name = extract_root_identifier(&normalized_target);
     // A member being called fails before `or`/`and` can act on the call's result.
@@ -2564,9 +2564,7 @@ fn is_positive_member_test(expr: &LuaExpr, field_text: &str) -> bool {
 /// Whether `expr` reads `field_text` itself, parentheses aside.
 fn is_member_path(expr: &LuaExpr, field_text: &str) -> bool {
     match expr {
-        LuaExpr::IndexExpr(idx) => {
-            normalize_colon_access(&idx.syntax().text().to_string()) == field_text
-        }
+        LuaExpr::IndexExpr(idx) => normalize_colon_access(idx.syntax().text()) == field_text,
         LuaExpr::ParenExpr(paren) => paren
             .get_expr()
             .is_some_and(|inner| is_member_path(&inner, field_text)),
@@ -2579,9 +2577,7 @@ fn is_member_path(expr: &LuaExpr, field_text: &str) -> bool {
 /// `field ~= nil`, and predicate calls taking the field.
 fn is_truthy_check_in_condition(condition: &LuaExpr, field_text: &str) -> bool {
     match condition {
-        LuaExpr::IndexExpr(idx) => {
-            normalize_colon_access(&idx.syntax().text().to_string()) == field_text
-        }
+        LuaExpr::IndexExpr(idx) => normalize_colon_access(idx.syntax().text()) == field_text,
         LuaExpr::BinaryExpr(binary) => {
             let has_and_or = binary.syntax().children_with_tokens().any(|child| {
                 let kind = child.kind();
@@ -2725,9 +2721,7 @@ fn condition_nil_guards_field(condition: &LuaExpr, field_text: &str) -> bool {
             }
             false
         }
-        LuaExpr::IndexExpr(idx) => {
-            normalize_colon_access(&idx.syntax().text().to_string()) == field_text
-        }
+        LuaExpr::IndexExpr(idx) => normalize_colon_access(idx.syntax().text()) == field_text,
         LuaExpr::ParenExpr(paren) => {
             if let Some(inner) = paren.get_expr() {
                 condition_nil_guards_field(&inner, field_text)
@@ -2876,8 +2870,7 @@ fn is_guarded_by_early_return(index_expr: &LuaIndexExpr, field_text: &str) -> bo
 
         if let Some(if_stat) = LuaIfStat::cast(sibling) {
             if let Some(cond) = if_stat.get_condition_expr() {
-                let cond_text_normalized =
-                    normalize_colon_access(&cond.syntax().text().to_string());
+                let cond_text_normalized = normalize_colon_access(cond.syntax().text());
                 if !cond_text_contains_field_exact(&cond_text_normalized, field_text) {
                     continue;
                 }

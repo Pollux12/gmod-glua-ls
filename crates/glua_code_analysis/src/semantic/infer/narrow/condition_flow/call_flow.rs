@@ -906,7 +906,8 @@ fn resolve_member_guard_alias_target(
         return None;
     }
 
-    is_member_guard_callee(db, cache, &alias_name_expr).then(|| LuaExpr::NameExpr(alias_name_expr))
+    is_member_guard_callee(db, cache, &alias_name_expr)
+        .then_some(LuaExpr::NameExpr(alias_name_expr))
 }
 
 fn name_expr_has_local_binding(

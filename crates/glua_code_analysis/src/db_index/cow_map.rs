@@ -2,7 +2,7 @@
 
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -217,10 +217,6 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
         };
         map.into_iter()
             .chain(pages.into_iter().flat_map(Arc::unwrap_or_clone))
-    }
-
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
-        self.pages_mut().into_iter().flat_map(Page::iter_mut)
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {

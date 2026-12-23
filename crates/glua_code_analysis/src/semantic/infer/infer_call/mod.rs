@@ -882,7 +882,7 @@ fn infer_doc_function(
         ));
     }
 
-    Ok(func.clone().into())
+    Ok(func.clone())
 }
 
 fn get_registered_convar_type_at_call(
