@@ -5899,15 +5899,17 @@ fn plan_execution_order(frozen: &DbIndex, plan: &TaskPlan, can_reorder: bool) ->
     order
 }
 
-fn group_read_moved_in_task(
+/// The reads of `records` that the task moved after `finished_stamp`, with what
+/// each saw.
+fn reads_moved_in_task(
     db: &DbIndex,
     recorder: &derivation::TaskRecorder,
     records: &[(usize, Vec<derivation::Fingerprint>)],
     finished_stamp: u64,
-) -> bool {
+) -> Vec<(HashedKey, derivation::Fingerprint)> {
+    let mut moved = Vec::new();
     for (at, prev_seen) in records {
         let mut idx = 0usize;
-        let mut stale = false;
         let written_this_slot = std::cell::Cell::new(false);
         let _ = recorder.fingerprint_reads(
             *at,
@@ -5920,21 +5922,17 @@ fn group_read_moved_in_task(
                 let i = idx;
                 idx += 1;
                 if written_this_slot.replace(false)
-                    && !stale
                     && let derivation::ReadStateRef::Fact(key) = state
                     && !key.is_stage_rule()
                     && db.fact_fingerprint(key) != prev_seen[i]
                 {
-                    stale = true;
+                    moved.push((HashedKey::new(key.clone()), prev_seen[i]));
                 }
                 0
             },
         );
-        if stale {
-            return true;
-        }
     }
-    false
+    moved
 }
 
 /// Runs `plan`'s groups on a fork of `frozen`, recording against `snapshot`,
@@ -6116,20 +6114,24 @@ fn run_task_on_worker(
                         let Some(run) = results[idx].as_ref() else {
                             continue;
                         };
-                        if !group_read_moved_in_task(
-                            &db,
-                            &recorder,
-                            &run.records,
-                            finished_stamp[idx],
-                        ) {
+                        let sighted =
+                            reads_moved_in_task(&db, &recorder, &run.records, finished_stamp[idx]);
+                        if sighted.is_empty() {
                             continue;
                         }
                         let group = &plan.groups[idx];
                         let started = profiling.then(std::time::Instant::now);
-                        per_group_moved[idx] = moved_in_task(&db, frozen, &touched, member)
-                            .into_iter()
-                            .map(|(key, seen)| (0usize, key, seen))
-                            .collect();
+                        if member.kind.is_statement() {
+                            let moved = &mut per_group_moved[idx];
+                            for (key, seen) in moved_in_task(&db, frozen, &touched, member)
+                                .into_iter()
+                                .chain(sighted)
+                            {
+                                if moved.iter().all(|(_, held, _)| *held != key) {
+                                    moved.push((0, key, seen));
+                                }
+                            }
+                        }
                         let (records, group_touched) = evaluate_on_worker(
                             &mut db,
                             &recorder,
@@ -9772,6 +9774,77 @@ function holder.receiver:Use() end
                 opt_rounds < base_rounds,
                 "{schedule:?} base=({base_steps},{base_rounds}) opt=({opt_steps},{opt_rounds})"
             );
+        }
+    }
+
+    #[test]
+    fn a_loop_that_settled_on_a_floor_within_its_task_is_cleared_once_the_fact_lands() {
+        struct LateFact {
+            file: FileId,
+        }
+
+        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
+            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
+        }
+
+        impl Recipe for LateFact {
+            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+                let closed = db.stage_rule_holds(StageRule::FloorUnsettled);
+                let held = |db: &DbIndex, pos: u32| {
+                    db.get_type_index()
+                        .get_type_cache(&owner_in(self.file, pos))
+                        .map(|cache| cache.as_type().clone())
+                        .filter(|typ| !typ.is_unknown())
+                };
+                let at = u32::from(id.syntax_id().get_range().start());
+                let value = match at {
+                    _ if id.file_id != self.file => LuaType::Number,
+                    0 if closed => {
+                        let late = held(db, 20).unwrap_or_else(|| text("floor"));
+                        match held(db, 10) {
+                            Some(looped) if looped != late => LuaType::from_vec(vec![late, looped]),
+                            _ => late,
+                        }
+                    }
+                    0 => held(db, 10).unwrap_or(LuaType::Unknown),
+                    10 => held(db, 0).unwrap_or(LuaType::Unknown),
+                    _ if closed => text("late"),
+                    _ => return,
+                };
+                db.get_type_index_mut()
+                    .force_bind_type(owner_in(id.file_id, at), LuaTypeCache::InferType(value));
+            }
+
+            fn splits(&self, _: DerivationKind) -> bool {
+                false
+            }
+
+            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+                unreachable!()
+            }
+
+            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+                unreachable!()
+            }
+        }
+
+        for schedule in [Schedule::Canonical, Schedule::Reversed] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def_file("lua/autorun/a.lua", "local a = 1\n");
+            let other = ws.def_file("lua/autorun/b.lua", "local b = 1\n");
+            let db = ws.get_db_mut();
+            let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
+            for start in [0, 10, 20] {
+                engine.changed(statement_in(file, start));
+            }
+            engine.changed(statement_in(other, 0));
+            engine.open(db);
+            assert!(engine.run(db, &LateFact { file }, Slice::Whole));
+            let settled = db
+                .get_type_index()
+                .get_type_cache(&owner_in(file, 0))
+                .map(|cache| cache.as_type().clone());
+            assert_eq!(settled, Some(text("late")), "{schedule:?}");
         }
     }
 }
