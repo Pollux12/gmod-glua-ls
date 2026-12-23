@@ -740,6 +740,14 @@ impl Reanalysis {
         if evaluated_files.len() >= 64 {
             db.reader_graph_mut().shrink_reader_sets();
             db.reader_graph_mut().clear_fingerprint_cache();
+            let main_files: HashSet<FileId> = db
+                .get_module_index()
+                .get_main_workspace_file_ids()
+                .into_iter()
+                .collect();
+            let _evicted = db
+                .get_vfs_mut()
+                .evict_cold_trees(|id| main_files.contains(id));
         } else {
             db.reader_graph_mut().clear_stamps_if_settled();
         }
