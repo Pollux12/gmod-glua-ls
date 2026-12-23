@@ -32,6 +32,7 @@ thread_local! {
 
 struct Sample {
     bytes: usize,
+    class: usize,
     frames: [usize; FRAMES],
 }
 
@@ -165,6 +166,7 @@ pub fn allocated(ptr: *mut u8, size: usize, live: usize) {
             ptr as usize,
             Sample {
                 bytes: size.max(DEFAULT_INTERVAL),
+                class: size.next_power_of_two(),
                 frames,
             },
         );
@@ -201,7 +203,7 @@ pub fn dump(label: &str) {
     let cumulative = CUMULATIVE_MODE.load(Relaxed);
     let total_allocs = crate::alloc_stats::ALLOCS.load(Relaxed);
     let total_bytes = crate::alloc_stats::BYTES.load(Relaxed);
-    let mut by_stack = HashMap::<[usize; FRAMES], u64>::new();
+    let mut by_stack = HashMap::<([usize; FRAMES], usize), u64>::new();
     if cumulative {
         if let Some(samples) = CUMULATIVE
             .lock()
@@ -209,7 +211,7 @@ pub fn dump(label: &str) {
             .as_ref()
         {
             for (&frames, &bytes) in samples {
-                *by_stack.entry(frames).or_default() += bytes;
+                *by_stack.entry((frames, 0)).or_default() += bytes;
             }
         }
     } else if let Some(samples) = SAMPLES
@@ -218,11 +220,15 @@ pub fn dump(label: &str) {
         .as_ref()
     {
         for sample in samples.values() {
-            *by_stack.entry(sample.frames).or_default() += sample.bytes as u64;
+            *by_stack.entry((sample.frames, sample.class)).or_default() += sample.bytes as u64;
         }
     }
     let mut names = HashMap::<usize, String>::new();
-    for &ip in by_stack.keys().flatten().filter(|ip| **ip != 0) {
+    for &ip in by_stack
+        .keys()
+        .flat_map(|(frames, _)| frames)
+        .filter(|ip| **ip != 0)
+    {
         names.entry(ip).or_insert_with(|| {
             // Outermost first, so inlined callees follow their callers.
             let mut found = Vec::new();
@@ -241,7 +247,7 @@ pub fn dump(label: &str) {
     }
     let mut out = String::new();
     let total: u64 = by_stack.values().sum();
-    for (frames, bytes) in &by_stack {
+    for ((frames, class), bytes) in &by_stack {
         let line = frames
             .iter()
             .rev()
@@ -249,6 +255,7 @@ pub fn dump(label: &str) {
             .flat_map(|names| names.split(';'))
             .filter(|name| !name.starts_with("backtrace::") && !name.contains("alloc_sample"))
             .collect::<Vec<_>>();
+        out.push_str(&format!("size{class};"));
         out.push_str(&line.join(";"));
         out.push_str(&format!(" {bytes}\n"));
     }
