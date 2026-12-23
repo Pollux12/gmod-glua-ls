@@ -3666,16 +3666,9 @@ fn collect_vgui_forwarding_parent_relations(
         let mut cache = LuaInferCache::new(*file_id, cache_options.clone());
         let mut existing_call_syntax_ids: Option<HashSet<LuaSyntaxId>> = None;
         let mut relations = Vec::new();
+        let root = db.get_vfs().get_syntax_tree(file_id)?.get_red_root();
         for site in sites {
-            let Some(tree) = db
-                .get_vfs()
-                .syntax_tree_at_statement(file_id, site.get_range())
-            else {
-                continue;
-            };
-            let Some(method_index) = site
-                .to_node_from_root(&tree.get_red_root())
-                .and_then(LuaIndexExpr::cast)
+            let Some(method_index) = site.to_node_from_root(&root).and_then(LuaIndexExpr::cast)
             else {
                 continue;
             };

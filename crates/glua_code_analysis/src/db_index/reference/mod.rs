@@ -59,7 +59,7 @@ pub struct LuaReferenceIndex {
     /// Incremental multiset fingerprint of each file's reference entries.
     file_fingerprints: CowCell<HashMap<FileId, Fingerprint>>,
     /// Incremental multiset fingerprint of the name-keyed entries (global,
-    /// member-key, string and type references) under each name.
+    /// member-key, colon-call, string and type references) under each name.
     name_fingerprints: CowShards<InternedName, Fingerprint>,
     /// Member-key references derivations found once a key was inferred, with
     /// how many derivations hold each; kept apart from what the source layer
@@ -319,6 +319,16 @@ impl LuaReferenceIndex {
                         .map(move |syntax_id| index_reference_fingerprint(*file_id, key, syntax_id))
                 })
             });
+        let colon_calls = self
+            .colon_call_sites
+            .get(name.as_str())
+            .into_iter()
+            .flatten()
+            .flat_map(|(file_id, syntax_ids)| {
+                syntax_ids
+                    .iter()
+                    .map(|syntax_id| colon_call_fingerprint(*file_id, name, syntax_id))
+            });
         let derived = self
             .derived_index_reference
             .iter()
@@ -353,6 +363,7 @@ impl LuaReferenceIndex {
         });
         globals
             .chain(indexes)
+            .chain(colon_calls)
             .chain(derived)
             .chain(strings)
             .chain(types)
@@ -604,11 +615,12 @@ impl LuaReferenceIndex {
                 names.push(entry.name.clone());
                 let slot = self
                     .colon_call_sites
-                    .entry(entry.name)
+                    .entry(entry.name.clone())
                     .or_default()
                     .entry(file_id)
                     .or_default();
                 merge_sites(slot, entry.sites);
+                self.add_name_fingerprint(entry.name, entry.fingerprint);
             }
             self.file_colon_names
                 .insert(file_id, names.into_boxed_slice());
@@ -1086,6 +1098,10 @@ fn reassignments_fingerprint(positions: &HashMap<LuaDeclId, TextSize>) -> Finger
         })
 }
 
+fn colon_call_fingerprint(file_id: FileId, name: &str, syntax_id: &LuaSyntaxId) -> Fingerprint {
+    derivation::fingerprint_of(&(6u8, name, InFiled::new(file_id, *syntax_id)))
+}
+
 impl LuaIndex for LuaReferenceIndex {
     fn remove(&mut self, file_id: FileId) {
         derivation::note_write(|| FactKey::References(file_id));
@@ -1102,9 +1118,14 @@ impl LuaIndex for LuaReferenceIndex {
         self.local_reassignments.remove(&file_id);
         if let Some(colon_names) = self.file_colon_names.remove(&file_id) {
             for name in colon_names.iter() {
-                derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
                 let empty = if let Some(references) = self.colon_call_sites.get_mut(name) {
-                    references.remove(&file_id);
+                    for syntax_id in references.remove(&file_id).iter().flatten() {
+                        Self::sub_name_fingerprint(
+                            &mut self.name_fingerprints,
+                            name,
+                            colon_call_fingerprint(file_id, name, syntax_id),
+                        );
+                    }
                     references.is_empty()
                 } else {
                     false
@@ -1176,9 +1197,14 @@ impl LuaIndex for LuaReferenceIndex {
             self.local_reassignments.remove(&file_id);
             if let Some(colon_names) = self.file_colon_names.remove(&file_id) {
                 for name in colon_names.iter() {
-                    derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
                     let empty = if let Some(references) = self.colon_call_sites.get_mut(name) {
-                        references.remove(&file_id);
+                        for syntax_id in references.remove(&file_id).iter().flatten() {
+                            Self::sub_name_fingerprint(
+                                &mut self.name_fingerprints,
+                                name,
+                                colon_call_fingerprint(file_id, name, syntax_id),
+                            );
+                        }
                         references.is_empty()
                     } else {
                         false

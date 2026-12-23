@@ -5,8 +5,9 @@ use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
-    DeclReferenceCell, FileCallers, FileReference, StringReference, decl_reference_fingerprint,
-    global_reference_fingerprint, index_reference_fingerprint, string_reference_fingerprint,
+    DeclReferenceCell, FileCallers, FileReference, StringReference, colon_call_fingerprint,
+    decl_reference_fingerprint, global_reference_fingerprint, index_reference_fingerprint,
+    string_reference_fingerprint,
 };
 use crate::{
     FileId,
@@ -172,7 +173,8 @@ impl FileReferenceBatch {
 
     pub fn add_colon_call_reference(&mut self, name: &str, syntax_id: LuaSyntaxId) {
         let name = InternedName::new(name);
-        self.colon_calls.insert(name, syntax_id, 0);
+        let fingerprint = colon_call_fingerprint(self.file_id, &name, &syntax_id);
+        self.colon_calls.insert(name, syntax_id, fingerprint);
     }
 
     pub fn add_string_reference(&mut self, string: &str, range: TextRange) {

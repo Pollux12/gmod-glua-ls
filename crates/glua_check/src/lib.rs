@@ -111,7 +111,7 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
                     let files = &files;
                     let next = &next;
                     let sender = sender.clone();
-                    s.spawn(move || {
+                    let worker = move || {
                         loop {
                             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(&file_id) = files.get(idx) else {
@@ -129,7 +129,11 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
                             }
                         }
                         glua_code_analysis::release_thread_caches();
-                    });
+                    };
+                    std::thread::Builder::new()
+                        .stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
+                        .spawn_scoped(s, worker)
+                        .expect("diagnosis worker thread should spawn");
                 }
             });
             drop(sender);
@@ -173,5 +177,49 @@ mod tests {
         let path = PathBuf::from(r"C:\project\lua");
         let normalized = normalize_path_for_compare(path.as_path());
         assert_eq!(normalized, path);
+    }
+
+    /// A mismatch nested deeper than a default thread stack infers is reported
+    /// like any other.
+    #[test]
+    fn deeply_nested_argument_is_checked() {
+        let dir = std::env::temp_dir().join(format!("glua_check_deep_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lua")).expect("workspace dir");
+        let report = dir.join("report.json");
+        std::fs::write(
+            dir.join("lua/deep.lua"),
+            format!(
+                "---@param entries table<string, string>\nlocal function take(entries) return entries end\ntake({}1)\n",
+                "- ".repeat(1600)
+            ),
+        )
+        .expect("workspace file");
+        let args = crate::CmdArgs {
+            config: None,
+            workspace: vec![dir.clone()],
+            ignore: None,
+            output_format: crate::OutputFormat::Json,
+            output: crate::OutputDestination::File(report.clone()),
+            warnings_as_errors: false,
+            verbose: false,
+            gmod_annotations: None,
+        };
+        std::thread::Builder::new()
+            .stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
+                    .build()
+                    .expect("tokio runtime")
+                    .block_on(crate::run_check(args))
+                    .expect("check runs")
+            })
+            .expect("thread spawns")
+            .join()
+            .expect("check finishes");
+        let report = std::fs::read_to_string(report).expect("report");
+        std::fs::remove_dir_all(dir).expect("workspace dir removed");
+        assert!(report.contains("param-type-mismatch"), "{report}");
     }
 }
