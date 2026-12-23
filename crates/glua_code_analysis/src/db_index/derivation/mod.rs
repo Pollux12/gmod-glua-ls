@@ -2181,11 +2181,7 @@ impl Evaluation {
             let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
             (Vec::new(), None, recycled)
         };
-        let outputs = if self.outputs.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.outputs)
-        };
+        let outputs = self.outputs.drain(..).collect();
         let has_rare = !self.reads.is_empty()
             || !self.viewed.is_empty()
             || !self.moved.is_empty()
