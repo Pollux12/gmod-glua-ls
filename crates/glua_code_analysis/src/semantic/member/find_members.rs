@@ -3,11 +3,11 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use rowan::TextSize;
 use smol_str::SmolStr;
 
-use crate::db_index::derivation;
+use crate::db_index::{LuaSuperType, derivation};
 use crate::{
-    DbIndex, FileId, GlobalId, InferGuardRef, LuaGenericType, LuaInstanceType, LuaIntersectionType,
-    LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType, LuaSemanticDeclId,
-    LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
+    DbIndex, FileId, GlobalId, InFiled, InferGuardRef, LuaGenericType, LuaInstanceType,
+    LuaIntersectionType, LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType,
+    LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
     semantic::{
         InferGuard,
         generic::{TypeSubstitutor, instantiate_type_generic},
@@ -611,33 +611,37 @@ fn super_types_for_context<'a>(
     );
     let module_index = db.get_module_index();
     let gmod_enabled = db.get_emmyrc().gmod.enabled;
-    let mut visible = entries
-        .iter()
-        .filter_map(|entry| {
-            if gmod_enabled {
-                derivation::note_type_super_realms_read(type_decl_id, entry.file_id);
-                let entry_realm = derivation::untracked(|| {
-                    infer_index
-                        .get_realm_at_offset(&entry.file_id, entry.value.source_range.start())
-                });
-                if !caller_realm.is_compatible_with(entry_realm) {
-                    return None;
-                }
+    let visible_edge = |entry: &'a InFiled<LuaSuperType>| {
+        if gmod_enabled {
+            derivation::note_type_super_realms_read(type_decl_id, entry.file_id);
+            let entry_realm = derivation::untracked(|| {
+                infer_index.get_realm_at_offset(&entry.file_id, entry.value.source_range.start())
+            });
+            if !caller_realm.is_compatible_with(entry_realm) {
+                return None;
             }
+        }
 
-            let candidate_workspace_id = module_index
-                .get_workspace_id(entry.file_id)
-                .unwrap_or(crate::WorkspaceId::MAIN);
-            let workspace_key = module_index
-                .workspace_resolution_key(caller_workspace_id, candidate_workspace_id)?;
-            Some((
-                workspace_key,
-                candidate_workspace_id != caller_workspace_id,
-                entry.file_id,
-                &entry.value.typ,
-            ))
-        })
-        .collect::<Vec<_>>();
+        let candidate_workspace_id = module_index
+            .get_workspace_id(entry.file_id)
+            .unwrap_or(crate::WorkspaceId::MAIN);
+        let workspace_key =
+            module_index.workspace_resolution_key(caller_workspace_id, candidate_workspace_id)?;
+        Some((
+            workspace_key,
+            candidate_workspace_id != caller_workspace_id,
+            entry.file_id,
+            &entry.value.typ,
+        ))
+    };
+    if let [first, rest @ ..] = entries
+        && rest.iter().all(|entry| entry.value.typ == first.value.typ)
+    {
+        let super_type = entries.iter().find_map(visible_edge);
+        return Some(super_type.map(|edge| edge.3).into_iter().collect());
+    }
+
+    let mut visible = entries.iter().filter_map(visible_edge).collect::<Vec<_>>();
     if visible.len() > 1 {
         // The sort is stable, so a file's edges stay in position order.
         visible.sort_by_key(|(workspace_key, is_other_workspace, file_id, _)| {
