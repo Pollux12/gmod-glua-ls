@@ -1094,6 +1094,15 @@ impl CompactGroup {
         })
     }
 
+    /// The bytes to allocate behind a header of `header` bytes to hold
+    /// `needed`: up to the next of four sizes per doubling, which size-class
+    /// allocators serve without waste.
+    fn roomy_cap(header: usize, needed: u32) -> u32 {
+        let size = header + needed as usize;
+        let step = (size.next_power_of_two() / 8).max(16);
+        u32::try_from(size.next_multiple_of(step) - header).expect("CompactGroup cap fits in u32")
+    }
+
     fn ensure_cap(&mut self, needed: u32, next_count: u32) {
         if self.is_small() {
             let h = self.small_header();
@@ -1102,11 +1111,8 @@ impl CompactGroup {
                 return;
             }
             if needed <= u32::from(u8::MAX) && next_count <= u32::from(u16::MAX) {
-                let new_cap = cap
-                    .saturating_add(cap / 2)
-                    .max(needed)
-                    .max(8)
-                    .min(u32::from(u8::MAX)) as u8;
+                let header = std::mem::size_of::<SmallGroupHeader>();
+                let new_cap = Self::roomy_cap(header, needed).min(u32::from(u8::MAX)) as u8;
                 let old_layout = Self::small_layout(h.cap);
                 let new_size = std::mem::size_of::<SmallGroupHeader>() + new_cap as usize;
                 // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size > 0`.
@@ -1119,7 +1125,7 @@ impl CompactGroup {
                 self.small_header_mut().cap = new_cap;
                 return;
             }
-            let new_cap = cap.saturating_add(cap / 2).max(needed).max(256);
+            let new_cap = Self::roomy_cap(std::mem::size_of::<LargeGroupHeader>(), needed);
             let promoted =
                 Self::alloc_large(h.seen, h.last, u32::from(h.count), self.data(), new_cap);
             *self = promoted;
@@ -1129,7 +1135,7 @@ impl CompactGroup {
         if needed <= cap {
             return;
         }
-        let new_cap = cap.saturating_add(cap / 2).max(needed).max(8);
+        let new_cap = Self::roomy_cap(std::mem::size_of::<LargeGroupHeader>(), needed);
         let old_layout = Self::large_layout(cap);
         let new_size = std::mem::size_of::<LargeGroupHeader>() + new_cap as usize;
         // SAFETY: `self.untagged()` was allocated with `old_layout`, `new_size > 0`.
