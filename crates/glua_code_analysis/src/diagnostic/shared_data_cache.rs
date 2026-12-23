@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use internment::ArcIntern;
 use log::debug;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -20,10 +21,19 @@ use crate::{DbIndex, FileId, LuaCompilation, LuaType, LuaTypeDeclId, WorkspaceId
 
 /// A value derived from the index with the fingerprint of every fact it read:
 /// it holds while each of those fingerprints does, which is when computing it
-/// again would read the same facts and give the same value.
+/// again would read the same facts and give the same value. Units read mostly
+/// the same facts, so each read is held once for all of them.
 struct Recorded<T> {
     value: T,
-    reads: Box<[(HashedKey, Fingerprint)]>,
+    reads: Box<[ArcIntern<(HashedKey, Fingerprint)>]>,
+}
+
+/// Whether units keep the reads they were computed with, which only a cache
+/// refreshed again has a use for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeepReads {
+    Yes,
+    No,
 }
 
 /// The derivation a unit records its reads as. Units compute on pool threads
@@ -35,8 +45,12 @@ fn unit_id() -> DerivationId {
 impl<T> Recorded<T> {
     /// Computes `f`, recording its reads apart from whatever this thread
     /// records, with the fingerprints they read now.
-    fn compute(db: &DbIndex, f: impl FnOnce() -> T) -> Self {
+    fn compute(db: &DbIndex, keep: KeepReads, f: impl FnOnce() -> T) -> Self {
         let (value, keys) = derivation::detached(unit_id(), f);
+        if keep == KeepReads::No {
+            let reads = Box::default();
+            return Self { value, reads };
+        }
         let keys = keys
             .into_iter()
             .map(read_out_of_base)
@@ -45,7 +59,7 @@ impl<T> Recorded<T> {
             .into_iter()
             .map(|key| {
                 let seen = db.fact_fingerprint(&key);
-                (key, seen)
+                ArcIntern::new((key, seen))
             })
             .collect();
         Self { value, reads }
@@ -55,7 +69,8 @@ impl<T> Recorded<T> {
     fn holds(&self, db: &DbIndex) -> bool {
         let check = || {
             let graph = db.reader_graph();
-            self.reads.iter().all(|(key, seen)| {
+            self.reads.iter().all(|read| {
+                let (key, seen) = &**read;
                 graph.current_fingerprint(key, |key| db.fact_fingerprint(key)) == *seen
             })
         };
@@ -167,7 +182,8 @@ impl ReadIndex {
 fn read_tags<K: UnitKey, T>(key: &K, unit: &Recorded<T>) -> FxHashSet<ReadTag> {
     let is_own = |file_id: FileId| K::of_file(file_id).as_ref() == Some(key);
     let mut tags = FxHashSet::default();
-    for (read, _) in &unit.reads {
+    for read in &unit.reads {
+        let (read, _) = &**read;
         let root = HashedKey::new(read.key().moves_with());
         if !root.owning_file().is_some_and(is_own) {
             tags.insert(ReadTag::Fact(root.hash()));
@@ -490,7 +506,7 @@ impl SharedDiagnosticComponentCache {
                 let delta = state
                     .checked
                     .and_then(|checked| compilation.delta_since(checked));
-                let shared = refresh(compilation.get_db(), &mut state, delta);
+                let shared = refresh(compilation.get_db(), &mut state, delta, KeepReads::Yes);
                 state.shared = Some(shared.clone());
                 state.checked = Some(revision);
                 shared
@@ -503,11 +519,24 @@ impl SharedDiagnosticComponentCache {
     }
 }
 
+/// The shared data for `compilation`'s index as it stands, computed for one
+/// use.
+pub(crate) fn shared_data_once(compilation: &LuaCompilation) -> Arc<SharedDiagnosticData> {
+    let _phase = crate::profile::PhaseGuard::new("shared diagnostics: refresh");
+    refresh(
+        compilation.get_db(),
+        &mut CacheState::default(),
+        None,
+        KeepReads::No,
+    )
+}
+
 /// Brings every unit of `state` up to `db` and assembles the shared data.
 fn refresh(
     db: &DbIndex,
     state: &mut CacheState,
     delta: Option<IndexDeltaSlice<'_>>,
+    keep: KeepReads,
 ) -> Arc<SharedDiagnosticData> {
     let module_index = db.get_module_index();
     // Callee resolution for a main workspace can select declarations from
@@ -531,19 +560,26 @@ fn refresh(
     rayon::scope(|s| {
         s.spawn(|_| {
             realm_files = crate::profile::phase("shared diagnostics: realms", || {
-                refresh_realms(db, &local_file_ids, &main_workspace_ids, realms, delta)
+                refresh_realms(
+                    db,
+                    &local_file_ids,
+                    &main_workspace_ids,
+                    realms,
+                    delta,
+                    keep,
+                )
             });
         });
         s.spawn(|_| {
             refreshed_fields = crate::profile::phase("shared diagnostics: required fields", || {
-                refresh_required_fields(db, required_fields, delta)
+                refresh_required_fields(db, required_fields, delta, keep)
             });
         });
         s.spawn(|_| {
             send_flows = crate::profile::phase("shared diagnostics: send flows", || {
                 let whole = FxHashSet::from_iter([Whole]);
                 let refreshed = sorted_send_flows.refresh(db, &whole, delta, |_, _| {
-                    Recorded::compute(db, || {
+                    Recorded::compute(db, keep, || {
                         Arc::new(precompute_sorted_send_flows(
                             db.get_gmod_network_index(),
                             db.get_vfs(),
@@ -614,6 +650,7 @@ fn refresh_realms(
     main_workspace_ids: &[WorkspaceId],
     state: &mut RealmState,
     delta: Option<IndexDeltaSlice<'_>>,
+    keep: KeepReads,
 ) -> Vec<FileId> {
     let module_index = db.get_module_index();
     let includes = |workspace_id: WorkspaceId, file_id: FileId| {
@@ -642,7 +679,7 @@ fn refresh_realms(
             db,
             &resolve_files.iter().copied().collect(),
             delta,
-            |file_id, held| compute_file_realms(db, *file_id, held),
+            |file_id, held| compute_file_realms(db, *file_id, held, keep),
         )
         .computed;
     rebuilt.sort_unstable();
@@ -716,11 +753,12 @@ fn compute_file_realms(
     db: &DbIndex,
     file_id: FileId,
     held: Option<&FileRealms>,
+    keep: KeepReads,
 ) -> Recorded<FileRealms> {
     let Recorded {
         value: (callees, access_paths),
         reads,
-    } = Recorded::compute(db, || resolve_file_callee_realms(db, file_id));
+    } = Recorded::compute(db, keep, || resolve_file_callee_realms(db, file_id));
     Recorded {
         value: FileRealms {
             callees: keep_equal(held.map(|held| &held.callees), callees),
@@ -786,6 +824,7 @@ fn refresh_required_fields(
     db: &DbIndex,
     state: &mut RequiredFieldsState,
     delta: Option<IndexDeltaSlice<'_>>,
+    keep: KeepReads,
 ) -> (usize, Vec<LuaTypeDeclId>) {
     let RequiredFieldsState {
         chains,
@@ -799,7 +838,7 @@ fn refresh_required_fields(
         .map(|type_decl| type_decl.get_id())
         .collect();
     let refreshed_chains = chains.refresh(db, &type_ids, delta, |type_id, held| {
-        let Recorded { value, reads } = Recorded::compute(db, || {
+        let Recorded { value, reads } = Recorded::compute(db, keep, || {
             type_id.collect_super_types_with_self(db, LuaType::Ref(type_id.clone()))
         });
         Recorded {
@@ -817,8 +856,9 @@ fn refresh_required_fields(
             .collect()
     };
     let refreshed_own_fields = own_fields.refresh(db, &owner_ids, delta, |owner_id, held| {
-        let Recorded { value, reads } =
-            Recorded::compute(db, || own_field_requirements(db, owner_id, &mut || false));
+        let Recorded { value, reads } = Recorded::compute(db, keep, || {
+            own_field_requirements(db, owner_id, &mut || false)
+        });
         Recorded {
             value: value.map(|own| keep_equal(held.and_then(Option::as_ref), own)),
             reads,

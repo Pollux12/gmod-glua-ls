@@ -7,7 +7,7 @@ use log::info;
 
 pub use super::checker::DiagnosticContext;
 use super::checker::SharedDiagnosticData;
-use super::shared_data_cache::SharedDiagnosticComponentCache;
+use super::shared_data_cache::{SharedDiagnosticComponentCache, shared_data_once};
 use super::{checker::check_file, lua_diagnostic_config::LuaDiagnosticConfig};
 use crate::semantic::LuaAnalysisPhase;
 use crate::{DiagnosticCode, Emmyrc, FileId, LuaCompilation, WorkspaceId};
@@ -101,7 +101,7 @@ impl LuaDiagnostic {
         &self,
         compilation: &LuaCompilation,
     ) -> Arc<SharedDiagnosticData> {
-        self.precompute_shared_data_with_cache(compilation, &SharedDiagnosticComponentCache::new())
+        shared_data_once(compilation)
     }
 
     /// [`precompute_shared_data`](Self::precompute_shared_data) reusing what

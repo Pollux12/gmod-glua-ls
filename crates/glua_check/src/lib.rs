@@ -93,7 +93,9 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
 
     let (sender, receiver) = tokio::sync::mpsc::channel(100);
     let analysis = Arc::new(analysis);
-    let shared_data = analysis.precompute_diagnostic_shared_data();
+    let shared_data = analysis
+        .diagnostic
+        .precompute_shared_data(&analysis.compilation);
     let db = analysis.compilation.get_db();
     {
         let analysis = analysis.clone();
