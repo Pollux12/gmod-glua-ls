@@ -391,6 +391,37 @@ impl CallFlows {
     }
 }
 
+/// The flows of a file's calls, sorted by call range.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FileCallFlows(Vec<(TextRange, CallFlows)>);
+
+impl FileCallFlows {
+    fn new(flows: FxHashMap<TextRange, CallFlows>) -> Self {
+        let mut calls = flows.into_iter().collect::<Vec<_>>();
+        calls.sort_unstable_by_key(|(call, _)| (call.start(), call.end()));
+        Self(calls)
+    }
+
+    fn find(&self, call: &TextRange) -> Result<usize, usize> {
+        self.0
+            .binary_search_by_key(&(call.start(), call.end()), |(call, _)| {
+                (call.start(), call.end())
+            })
+    }
+
+    fn get(&self, call: &TextRange) -> Option<&CallFlows> {
+        let at = self.find(call).ok()?;
+        Some(&self.0[at].1)
+    }
+
+    fn insert(&mut self, call: TextRange, flows: CallFlows) {
+        match self.find(&call) {
+            Ok(at) => self.0[at].1 = flows,
+            Err(at) => self.0.insert(at, (call, flows)),
+        }
+    }
+}
+
 /// How a send flow ranks among the flows starting at one position: a flow
 /// written directly, a wrapped definition's, then a materialized call's.
 fn send_rank(flow: &NetSendFlow) -> u8 {
@@ -406,12 +437,11 @@ fn send_rank(flow: &NetSendFlow) -> u8 {
 /// A file's flows from those of its calls: sends in the order of their start,
 /// receives in the order of their registration, each call's flows in the
 /// order it filed them.
-fn assemble_file_data(calls: &FxHashMap<TextRange, CallFlows>) -> FileNetworkData {
-    let mut calls = calls.iter().collect::<Vec<_>>();
-    calls.sort_unstable_by_key(|(call, _)| (call.start(), call.end()));
+fn assemble_file_data(calls: &FileCallFlows) -> FileNetworkData {
+    let calls = &calls.0;
     let mut send_flows = Vec::new();
     let mut receive_flows = Vec::new();
-    for (call, flows) in &calls {
+    for (call, flows) in calls {
         let origin = (call.end(), call.start());
         for (idx, flow) in flows.send_flows.iter().enumerate() {
             send_flows.push((
@@ -449,7 +479,7 @@ fn assemble_file_data(calls: &FxHashMap<TextRange, CallFlows>) -> FileNetworkDat
 #[derive(Debug, Default, Clone)]
 pub struct GmodNetworkIndex {
     /// What each file's calls filed, by call range.
-    call_flows: CowShards<FileId, Arc<FxHashMap<TextRange, CallFlows>>>,
+    call_flows: CowShards<FileId, Arc<FileCallFlows>>,
     /// Each file's flows, assembled from its calls'.
     file_data: CowShards<FileId, FileNetworkData>,
     send_flows_by_message: CowShards<String, Vec<(FileId, usize)>>,
@@ -695,12 +725,11 @@ impl GmodNetworkIndex {
                 self.call_flows
                     .get(file_id)
                     .map_or(derivation::ABSENT, |calls| {
-                        let mut sorted = calls.iter().collect::<Vec<_>>();
-                        sorted.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
                         derivation::in_file(Some(*file_id), || {
                             derivation::fingerprint_iter(
-                                sorted
-                                    .into_iter()
+                                calls
+                                    .0
+                                    .iter()
                                     .map(|(range, flows)| (InFiled::new(*file_id, *range), flows)),
                             )
                         })
@@ -915,7 +944,8 @@ impl GmodNetworkIndex {
             return;
         }
         derivation::note_write(|| FactKey::NetFlows(file_id));
-        self.call_flows.insert(file_id, Arc::new(flows));
+        self.call_flows
+            .insert(file_id, Arc::new(FileCallFlows::new(flows)));
         self.assemble_file(file_id);
     }
 
@@ -951,11 +981,11 @@ impl GmodNetworkIndex {
         let Some(calls) = self.call_flows.get_mut(&file_id) else {
             return;
         };
-        if !calls.contains_key(&call) {
+        let Ok(at) = calls.find(&call) else {
             return;
-        }
-        let calls = Arc::make_mut(calls);
-        calls.remove(&call);
+        };
+        let calls = &mut Arc::make_mut(calls).0;
+        calls.remove(at);
         if calls.is_empty() {
             self.call_flows.remove(&file_id);
         }
@@ -1191,11 +1221,9 @@ impl GmodNetworkIndex {
             let Some(calls) = self.call_flows.get(&file_id) else {
                 continue;
             };
-            let mut calls = calls.iter().collect::<Vec<_>>();
-            calls.sort_unstable_by_key(|(call, _)| (call.start(), call.end()));
             let mut moved = Vec::new();
             let mut file_lost = false;
-            for (call, flows) in calls {
+            for (call, flows) in &calls.0 {
                 match remap_call_flows(flows, remap) {
                     Remap::Moved(flows) => moved.push((*call, flows)),
                     Remap::Lost => file_lost = true,
