@@ -296,6 +296,9 @@ pub struct LuaInferCache {
     /// Expressions being inferred, and where each began: reaching one again
     /// is a recursion cut.
     pub(crate) expr_in_progress: FxHashMap<LuaSyntaxId, derivation::ScopeMark>,
+    /// How often inference stopped at an expression, call, param or loop
+    /// variable already being inferred.
+    recursion_cuts: u64,
     /// Call-site function resolution, keyed by the cheap syntax identity.
     ///
     /// The previous key hashed the whole prefix `LuaType` on every call, even
@@ -557,6 +560,7 @@ impl LuaInferCache {
             member_query_local_cache: Default::default(),
             member_query_local_scope: Default::default(),
             expr_in_progress: Default::default(),
+            recursion_cuts: 0,
             call_cache: Default::default(),
             call_cache_local: Default::default(),
             call_arg_types_cache: Default::default(),
@@ -619,10 +623,41 @@ impl LuaInferCache {
         }
     }
 
+    /// Stops inference at something already being inferred. What asked depends
+    /// on where inference began, see [`Self::recursion_cuts`].
+    pub(crate) fn cut_recursion(&mut self) -> InferFailReason {
+        self.recursion_cuts += 1;
+        InferFailReason::RecursiveInfer
+    }
+
+    pub(crate) fn recursion_cuts(&self) -> u64 {
+        self.recursion_cuts
+    }
+
     pub fn member_query_local_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
+        if !self.expr_in_progress.is_empty() {
+            return None;
+        }
+        self.member_query_evaluation_context()
+    }
+
+    /// The context a member query made while expressions are being inferred
+    /// shares with later ones. Its answer holds for them if computing it cut
+    /// no recursion.
+    pub(crate) fn member_query_nested_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
+        if !self.normal_flow_in_progress.is_empty()
+            || !self.field_literal_narrowing.is_empty()
+            || !self.dynamic_field_resolving.is_empty()
+            || !self.installed_binding_resolving.is_empty()
+        {
+            return None;
+        }
+        self.member_query_evaluation_context()
+    }
+
+    fn member_query_evaluation_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
         if !self.config.analysis_phase.is_diagnostics()
             || derivation::current() != Some(derivation::DerivationId::diagnostics(self.file_id))
-            || !self.expr_in_progress.is_empty()
             || !self.member_query_in_progress.is_empty()
             || !self.keyed.is_empty()
             || self.self_base_seed.is_some()

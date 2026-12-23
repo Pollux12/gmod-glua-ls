@@ -613,7 +613,11 @@ pub(crate) fn try_infer_enclosing_for_range_iter_type(
     if let Some(cached) = cache.for_range_iter_var_type_cache.get(&decl_id).cloned() {
         return match cached {
             CacheEntry::Cache(typ) => Some(typ),
-            CacheEntry::Ready | CacheEntry::Error(_) => None,
+            CacheEntry::Ready => {
+                cache.cut_recursion();
+                None
+            }
+            CacheEntry::Error(_) => None,
         };
     }
 
@@ -2355,7 +2359,7 @@ fn infer_param_entry(
     let decl_id = decl.get_id();
     if let Some(mark) = cache.param_in_progress.get(&decl_id) {
         crate::db_index::derivation::consult_cycle(*mark);
-        return Err(InferFailReason::RecursiveInfer);
+        return Err(cache.cut_recursion());
     }
     match cache.tracked_get(|cache| &mut cache.param_type_cache, &decl_id) {
         Some(CacheEntry::Cache(entry)) => return Ok(entry),

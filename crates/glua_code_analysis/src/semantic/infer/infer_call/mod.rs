@@ -225,7 +225,7 @@ pub fn infer_call_expr_func(
     if let Some(cache_entry) = cache.get_call_func_cache(syntax_id, args_count, &call_expr_type) {
         match cache_entry {
             CacheEntry::Cache(ty) => return Ok(ty),
-            _ => return Err(InferFailReason::RecursiveInfer),
+            _ => return Err(cache.cut_recursion()),
         }
     }
 

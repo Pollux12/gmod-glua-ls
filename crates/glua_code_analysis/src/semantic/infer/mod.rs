@@ -97,7 +97,7 @@ pub fn infer_expr(db: &DbIndex, cache: &mut LuaInferCache, expr: LuaExpr) -> Inf
     let key = expr.get_syntax_id();
     if let Some(mark) = cache.expr_in_progress.get(&key) {
         crate::db_index::derivation::consult_cycle(*mark);
-        return Err(InferFailReason::RecursiveInfer);
+        return Err(cache.cut_recursion());
     }
     let lookup = cache.lookup();
     cache.watch_reuse();
@@ -185,7 +185,7 @@ fn infer_expr_miss(
     // without recursing, so they need no stack.
     if analysis_stack_exhausted() {
         crate::db_index::derivation::taint();
-        return (Err(InferFailReason::RecursiveInfer), None);
+        return (Err(cache.cut_recursion()), None);
     }
 
     cache

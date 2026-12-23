@@ -1354,9 +1354,15 @@ pub fn infer_member_by_member_key(
         });
         return value;
     }
+    let nested_context = if local_context.is_none() {
+        cache.member_query_nested_context()
+    } else {
+        None
+    };
     cache
         .member_query_in_progress
         .push((syntax_id, prefix_type.clone()));
+    let recursion_cuts = cache.recursion_cuts();
     let frame = crate::db_index::derivation::open_frame_viewed();
     let result = infer_member_query_uncached(db, cache, prefix_type, index_expr);
     let (_, prefix_owned) = cache
@@ -1365,6 +1371,8 @@ pub fn infer_member_by_member_key(
         .expect("member query in progress");
     let provenance = cache.close_frame(frame);
     if !matches!(result, Err(InferFailReason::RecursiveInfer)) {
+        let local_context = local_context
+            .or_else(|| nested_context.filter(|_| cache.recursion_cuts() == recursion_cuts));
         match (local_context, provenance) {
             (Some((realm, gates)), Some(provenance)) => {
                 cache.insert_member_query_local(
@@ -6950,6 +6958,35 @@ mod member_query_memo_tests {
         drop(view);
         let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
+    }
+
+    #[test]
+    fn member_query_inside_an_expression_answers_the_next_root_query() {
+        let db = DbIndex::new();
+        let file = FileId::new(1);
+        let options = CacheOptions {
+            analysis_phase: crate::LuaAnalysisPhase::Diagnostics,
+            ..Default::default()
+        };
+        let mut cache = LuaInferCache::new(file, options);
+        let expr = expression();
+        let syntax = expr.get_syntax_id();
+        let prefix = LuaType::ModuleRef(FileId::new(2));
+        let graph = std::sync::Arc::new(derivation::ReaderGraph::default());
+        let _recording = derivation::begin(DerivationId::diagnostics(file));
+        let view = derivation::view_graph(graph);
+        cache
+            .expr_in_progress
+            .insert(syntax, derivation::scope_mark());
+        let nested = infer_member_by_member_key(&db, &mut cache, &prefix, expr);
+        cache.expr_in_progress.clear();
+        let (realm, gates) = cache.member_query_local_context().unwrap();
+        assert_eq!(
+            cache.get_member_query_local(syntax, &prefix, realm, gates),
+            Some(nested)
+        );
+        drop(view);
+        derivation::end();
     }
 
     #[test]
