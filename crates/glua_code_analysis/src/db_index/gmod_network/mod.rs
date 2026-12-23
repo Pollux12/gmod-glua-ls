@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
-use super::{LuaDeclId, LuaIndex, LuaType};
+use super::{LuaDeclId, LuaIndex, LuaType, NamesReaching};
 use crate::{
     FileId, FileRemap, GmodRealm, InFiled, Remap,
     db_index::derivation::{self, FactKey, Fingerprint},
@@ -472,7 +472,7 @@ pub struct GmodNetworkIndex {
     canonical_ops: CowCell<FxHashMap<(SmolStr, NetOpDirection), CanonicalNetOp>>,
     /// The names of functions that can produce a net operation, directly or
     /// through other such functions.
-    helper_names: Arc<FxHashSet<SmolStr>>,
+    helper_names: Arc<NamesReaching>,
     /// The names the net operations are declared under.
     op_names: Arc<FxHashSet<SmolStr>>,
     canonical_op_names: Arc<FxHashSet<SmolStr>>,
@@ -813,14 +813,18 @@ impl GmodNetworkIndex {
         self.op_names.contains(name) || self.canonical_op_names.contains(name)
     }
 
-    /// Replaces the net-helper names, writing each name that joined or left.
-    pub(crate) fn set_helper_names(&mut self, names: FxHashSet<SmolStr>) {
-        if derivation::recording() {
-            for name in names.symmetric_difference(&self.helper_names) {
-                derivation::note_write(|| FactKey::NetHelperName(name.as_str().into()));
-            }
+    /// Replaces the net-helper names, writing `changed`, the names that joined
+    /// or left.
+    pub(crate) fn set_helper_names(&mut self, names: NamesReaching, changed: &[SmolStr]) {
+        for name in changed {
+            derivation::note_write(|| FactKey::NetHelperName(name.as_str().into()));
         }
         self.helper_names = Arc::new(names);
+    }
+
+    /// The net-helper names, for [`Self::set_helper_names`] to replace.
+    pub(crate) fn helper_names(&self) -> &NamesReaching {
+        &self.helper_names
     }
 
     /// Whether `name` is a net-helper name, read as that name.
@@ -1257,7 +1261,7 @@ impl GmodNetworkIndex {
         self.canonical_ops.clear();
         if derivation::recording() {
             for name in self.helper_names.iter() {
-                derivation::note_write(|| FactKey::NetHelperName(name.as_str().into()));
+                derivation::note_write(|| FactKey::NetHelperName(name.into()));
             }
         }
         self.helper_names = Arc::default();

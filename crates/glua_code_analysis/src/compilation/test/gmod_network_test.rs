@@ -579,6 +579,63 @@ function MyLib:Other() print(\"nothing\") end
         expect_that!(names(&ws), eq(&every_wrapper));
     }
 
+    /// Names that only reach a net operation through each other are not
+    /// helpers, and a name one file stops leading to is still one while
+    /// another file leads to it.
+    #[gtest]
+    fn a_helper_name_leaves_with_its_last_way_to_a_net_operation() {
+        const FIRST: &str = "addons/mytest/lua/autorun/server/first.lua";
+        const SECOND: &str = "addons/mytest/lua/autorun/server/second.lua";
+        let sending = "function Relay(again)
+    net.Start(\"Ping\")
+    if again then Bounce() end
+end
+";
+        let quiet = "function Relay(again)
+    if again then Bounce() end
+end
+";
+        let names = |ws: &VirtualWorkspace| {
+            let network = ws.analysis.compilation.get_db().get_gmod_network_index();
+            ["Relay", "Bounce", "Notify"]
+                .into_iter()
+                .filter(|name| network.is_helper_name(name))
+                .collect::<Vec<_>>()
+        };
+        let mut ws = VirtualWorkspace::new();
+        set_gmod_enabled(&mut ws);
+        ws.def_files(vec![
+            (FIRST, sending),
+            (
+                SECOND,
+                "function Bounce() Relay() end
+function Notify() Bounce() end
+",
+            ),
+        ]);
+        expect_that!(names(&ws), eq(&vec!["Relay", "Bounce", "Notify"]));
+
+        ws.def_file(FIRST, quiet);
+        expect_that!(names(&ws), is_empty());
+
+        ws.def_file(
+            SECOND,
+            "function Bounce() net.Start(\"Pong\") end
+function Notify() Bounce() end
+",
+        );
+        expect_that!(names(&ws), eq(&vec!["Relay", "Bounce", "Notify"]));
+
+        ws.def_file(FIRST, sending);
+        ws.def_file(
+            SECOND,
+            "function Bounce() end
+function Notify() Relay() end
+",
+        );
+        expect_that!(names(&ws), eq(&vec!["Relay", "Notify"]));
+    }
+
     fn define_send_ping_helper(ws: &mut VirtualWorkspace) -> crate::FileId {
         ws.def_file(
             "addons/mytest/lua/autorun/server/helpers.lua",

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
@@ -7,6 +9,7 @@ use crate::{
     FileId,
     db_index::{
         LuaDeclId, LuaMemberKey,
+        cow_shards::{CowCell, CowFileMap},
         derivation::{self, FactKey},
         intern::InternedName,
     },
@@ -85,6 +88,23 @@ impl FileCallers {
         };
         let start = at.checked_sub(1).map_or(0, |before| self.names[before].1);
         &self.sites[start as usize..self.names[at].1 as usize]
+    }
+
+    /// Whether a reference to `name` reaches a function named `reached`.
+    fn leads(&self, name: &InternedName, reached: &InternedName) -> bool {
+        let mut functions = self.of_name(name).to_vec();
+        let mut visited = HashSet::default();
+        while let Some(function) = functions.pop() {
+            if !visited.insert(function) {
+                continue;
+            }
+            let caller = &self.functions[function as usize];
+            if caller.name == *reached {
+                return true;
+            }
+            functions.extend_from_slice(&caller.readers);
+        }
+        false
     }
 }
 
@@ -171,46 +191,207 @@ impl LuaReferenceIndex {
         }
     }
 
-    /// The names `seeds` can be reached by: each name itself, and the name of
-    /// every function with a reference to a name reached so far or to a local
-    /// bound to a function reached so far.
-    pub(crate) fn names_reaching(&self, seeds: &HashSet<SmolStr>) -> HashSet<SmolStr> {
+    /// Brings `names` up to `seeds` and the references as they stand, and
+    /// returns the names that joined or left it.
+    pub(crate) fn refresh_names_reaching(
+        &self,
+        names: &mut NamesReaching,
+        seeds: Arc<HashSet<SmolStr>>,
+    ) -> Vec<SmolStr> {
         derivation::note_read(|| FactKey::NamedCallers);
-        let mut reached: HashSet<SmolStr> = seeds.clone();
-        let mut pending: Vec<InternedName> =
-            seeds.iter().map(|name| InternedName::new(name)).collect();
-        let mut visited: HashMap<FileId, HashSet<u32>> = HashMap::default();
-        let mut functions: Vec<u32> = Vec::new();
+        let before = std::mem::replace(&mut names.callers, self.file_callers.clone());
+        let mut search = Search {
+            index: self,
+            visited: HashMap::default(),
+            joined: Vec::new(),
+        };
+        if names.seeds != seeds {
+            let held = std::mem::take(&mut names.reached);
+            for seed in seeds.iter() {
+                search.reach(&mut names.reached, InternedName::new(seed), None);
+            }
+            names.seeds = seeds;
+            search.follow(&mut names.reached);
+            let reached = &names.reached;
+            return held
+                .keys()
+                .filter(|name| !reached.contains_key(*name))
+                .chain(reached.keys().filter(|name| !held.contains_key(*name)))
+                .map(|name| SmolStr::clone(name))
+                .collect();
+        }
+
+        let mut rescanned = names.callers.changed_files(&before);
+        let gone = names.retract_through(&rescanned);
+        if !gone.is_empty() {
+            rescanned.extend(
+                self.file_callers
+                    .iter()
+                    .filter(|(_, callers)| {
+                        callers
+                            .functions
+                            .iter()
+                            .any(|function| gone.contains(&function.name))
+                    })
+                    .map(|(file_id, _)| file_id),
+            );
+        }
+        for file_id in rescanned {
+            let Some(callers) = self.file_callers.get(&file_id) else {
+                continue;
+            };
+            for (name, _) in &callers.names {
+                if names.reached.contains_key(name) {
+                    search.visit(&mut names.reached, name, file_id, callers);
+                }
+            }
+        }
+        search.follow(&mut names.reached);
+
+        let joined = search.joined.iter().filter(|name| !gone.contains(*name));
+        let left = gone
+            .iter()
+            .filter(|name| !names.reached.contains_key(*name));
+        joined
+            .chain(left)
+            .map(|name| SmolStr::clone(name))
+            .collect()
+    }
+}
+
+/// The names a set of seed names can be reached by: each seed, and the name
+/// of every function with a reference to a name reached so far or to a local
+/// bound to a function reached so far.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NamesReaching {
+    seeds: Arc<HashSet<SmolStr>>,
+    /// The callers the names were found by.
+    callers: CowFileMap<FileCallers>,
+    reached: CowCell<Reached>,
+}
+
+/// Each name with the reference it was reached through, `None` for a seed.
+/// Following the references from any name ends at a seed.
+type Reached = HashMap<InternedName, Option<Through>>;
+
+/// A name referred to in a function of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Through {
+    name: InternedName,
+    file_id: FileId,
+}
+
+impl NamesReaching {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.reached.contains_key(name)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.reached.keys().map(|name| name.as_str())
+    }
+
+    /// Takes out the names reached through a reference `files`, in order, no
+    /// longer have, with those reached through them.
+    fn retract_through(&mut self, files: &[FileId]) -> HashSet<InternedName> {
+        let mut gone = self
+            .reached
+            .iter()
+            .filter(|(name, through)| {
+                through.as_ref().is_some_and(|through| {
+                    files.binary_search(&through.file_id).is_ok()
+                        && !self
+                            .callers
+                            .get(&through.file_id)
+                            .is_some_and(|callers| callers.leads(&through.name, name))
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<HashSet<_>>();
+        if gone.is_empty() {
+            return gone;
+        }
+        let mut onwards: HashMap<&InternedName, Vec<&InternedName>> = HashMap::default();
+        for (name, through) in self.reached.iter() {
+            if let Some(through) = through {
+                onwards.entry(&through.name).or_default().push(name);
+            }
+        }
+        let mut pending = gone.iter().cloned().collect::<Vec<_>>();
         while let Some(name) = pending.pop() {
-            let index_files = self
+            for next in onwards.get(&name).into_iter().flatten() {
+                if gone.insert((*next).clone()) {
+                    pending.push((*next).clone());
+                }
+            }
+        }
+        self.reached.retain(|name, _| !gone.contains(name));
+        gone
+    }
+}
+
+/// A search extending a [`Reached`] along the references of `index`.
+struct Search<'a> {
+    index: &'a LuaReferenceIndex,
+    visited: HashMap<FileId, HashSet<u32>>,
+    joined: Vec<InternedName>,
+}
+
+impl Search<'_> {
+    fn reach(
+        &mut self,
+        reached: &mut CowCell<Reached>,
+        name: InternedName,
+        through: Option<Through>,
+    ) {
+        if reached.contains_key(&name) {
+            return;
+        }
+        self.joined.push(name.clone());
+        reached.insert(name, through);
+    }
+
+    /// Reaches the functions of `file_id` that `name` leads to.
+    fn visit(
+        &mut self,
+        reached: &mut CowCell<Reached>,
+        name: &InternedName,
+        file_id: FileId,
+        callers: &FileCallers,
+    ) {
+        let mut functions = callers.of_name(name).to_vec();
+        while let Some(function) = functions.pop() {
+            if !self.visited.entry(file_id).or_default().insert(function) {
+                continue;
+            }
+            let caller = &callers.functions[function as usize];
+            functions.extend_from_slice(&caller.readers);
+            let through = Through {
+                name: name.clone(),
+                file_id,
+            };
+            self.reach(reached, caller.name.clone(), Some(through));
+        }
+    }
+
+    /// Reaches every function the joined names lead to.
+    fn follow(&mut self, reached: &mut CowCell<Reached>) {
+        let index = self.index;
+        let mut at = 0;
+        while let Some(name) = self.joined.get(at).cloned() {
+            at += 1;
+            let index_files = index
                 .index_reference
                 .get(&LuaMemberKey::Name(name.0.clone()));
-            let global_files = self.global_references.get(name.as_str());
+            let global_files = index.global_references.get(name.as_str());
             for file_id in [index_files, global_files]
                 .into_iter()
                 .flatten()
                 .flat_map(HashMap::keys)
             {
-                let Some(callers) = self.file_callers.get(file_id) else {
-                    continue;
-                };
-                functions.extend_from_slice(callers.of_name(&name));
-                if functions.is_empty() {
-                    continue;
-                }
-                let visited = visited.entry(*file_id).or_default();
-                while let Some(function) = functions.pop() {
-                    if !visited.insert(function) {
-                        continue;
-                    }
-                    let caller = &callers.functions[function as usize];
-                    functions.extend_from_slice(&caller.readers);
-                    if reached.insert(SmolStr::clone(&caller.name)) {
-                        pending.push(caller.name.clone());
-                    }
+                if let Some(callers) = index.file_callers.get(file_id) {
+                    self.visit(reached, &name, *file_id, callers);
                 }
             }
         }
-        reached
     }
 }

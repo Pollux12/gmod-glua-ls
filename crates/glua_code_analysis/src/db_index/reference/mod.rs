@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 pub use batch::FileReferenceBatch;
 use callers::FileCallers;
-pub(crate) use callers::NamedFunction;
+pub(crate) use callers::{NamedFunction, NamesReaching};
 pub use file_reference::{DeclReference, DeclReferenceCell, FileReference};
 use glua_parser::LuaSyntaxId;
 use rowan::{TextRange, TextSize};
@@ -407,13 +407,6 @@ impl LuaReferenceIndex {
                     })
                     .collect();
                 derivation::fingerprint_of(&stamped)
-            }
-            FactKey::NamedCallers if derivation::mapping_back() => {
-                let mut sum = SetFingerprint::default();
-                for (_, callers) in self.file_callers.iter() {
-                    sum.insert(callers);
-                }
-                sum.get()
             }
             FactKey::NamedCallers => self.callers_fingerprint.get(),
             FactKey::DerivedReferences(file_id) if derivation::mapping_back() => {

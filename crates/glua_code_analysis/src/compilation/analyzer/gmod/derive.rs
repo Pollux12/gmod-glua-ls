@@ -46,9 +46,14 @@ pub(crate) fn evaluate_net_helper_names(db: &mut DbIndex) {
     if !db.get_emmyrc().gmod.enabled {
         return;
     }
-    let op_names = db.get_gmod_network_index().op_names();
-    let names = db.get_reference_index().names_reaching(&op_names);
-    db.get_gmod_network_index_mut().set_helper_names(names);
+    let network = db.get_gmod_network_index();
+    let op_names = network.op_names();
+    let mut names = network.helper_names().clone();
+    let changed = db
+        .get_reference_index()
+        .refresh_names_reaching(&mut names, op_names);
+    db.get_gmod_network_index_mut()
+        .set_helper_names(names, &changed);
 }
 
 /// One file's annotated `load`-style call sites (`include`, `AddCSLuaFile`).

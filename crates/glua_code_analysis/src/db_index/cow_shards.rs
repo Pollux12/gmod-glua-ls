@@ -1346,6 +1346,19 @@ impl<V> CowFileMap<V> {
     }
 }
 
+impl<V: PartialEq> CowFileMap<V> {
+    /// The files whose value differs from the one `before` holds, in order.
+    pub(crate) fn changed_files(&self, before: &Self) -> Vec<FileId> {
+        (0..self.end().max(before.end()) as u32)
+            .filter(|id| {
+                let (now, was) = (self.held(*id), before.held(*id));
+                !opt_arc_ptr_eq(now, was) && now != was
+            })
+            .map(FileId::new)
+            .collect()
+    }
+}
+
 impl<V: Clone + Send + Sync + 'static> TaskFork for CowFileMap<V> {
     fn task_fork(&self) -> Self {
         Self {
