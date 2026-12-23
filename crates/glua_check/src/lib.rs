@@ -132,6 +132,9 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
         cmd_args.warnings_as_errors,
     )
     .await;
+    // Freeing every index of a large workspace takes about a second the
+    // process ends right after.
+    std::mem::forget(analysis);
 
     if exit_code != 0 {
         return Err(format!("exit code: {}", exit_code).into());
