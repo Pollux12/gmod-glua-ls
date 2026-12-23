@@ -204,7 +204,6 @@ impl LuaInferCache {
             expr_cache,
             call_arg_types_cache,
             condition_flow_cache,
-            flow_node_realm_cache,
             numeric_table_index_query_cache,
             branch_special_call_effect_cache,
             passable_calls_cache,

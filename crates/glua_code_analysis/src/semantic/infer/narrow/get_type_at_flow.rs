@@ -1626,8 +1626,7 @@ fn merge_antecedent_types(
         // A shared or unknown target accepts every realm. Do not create
         // per-antecedent realm queries whose results cannot alter that join.
         if filter_realm {
-            let antecedent_realm =
-                get_or_compute_flow_node_realm(db, cache, root, flow_id, antecedent_node);
+            let antecedent_realm = get_flow_node_realm(db, cache.get_file_id(), antecedent_node);
             if !realms_can_reach(target_realm, antecedent_realm) {
                 continue;
             }
@@ -2008,66 +2007,27 @@ fn get_merged_flow_type_or_nil(
     }
 }
 
-fn get_flow_node_realm(
-    db: &DbIndex,
-    file_id: crate::FileId,
-    root: &LuaChunk,
-    flow_node: &FlowNode,
-) -> GmodRealm {
-    let gmod_infer = db.get_gmod_infer_index();
-    let file_realm = gmod_infer.get_realm_at_offset(&file_id, TextSize::new(0));
-
-    let offset = match &flow_node.kind {
-        FlowNodeKind::DeclPosition(position) | FlowNodeKind::ClosureEntry(position) => {
-            Some(*position)
+fn get_flow_node_realm(db: &DbIndex, file_id: FileId, flow_node: &FlowNode) -> GmodRealm {
+    let position = match &flow_node.kind {
+        FlowNodeKind::DeclPosition(position) | FlowNodeKind::ClosureEntry(position) => *position,
+        FlowNodeKind::Assignment(ptr, _) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::Call(ptr) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
+            ptr.get_syntax_id().get_range().start()
         }
-        FlowNodeKind::Assignment(assign_ptr, _) => {
-            assign_ptr.to_node(root).map(|node| node.get_position())
-        }
-        FlowNodeKind::Call(call_ptr) => call_ptr.to_node(root).map(|node| node.get_position()),
-        FlowNodeKind::TrueCondition(condition_ptr)
-        | FlowNodeKind::FalseCondition(condition_ptr) => {
-            condition_ptr.to_node(root).map(|node| node.get_position())
-        }
-        FlowNodeKind::ImplFunc(func_ptr) => func_ptr.to_node(root).map(|node| node.get_position()),
-        FlowNodeKind::ForIStat(for_stat_ptr) => {
-            for_stat_ptr.to_node(root).map(|node| node.get_position())
-        }
-        FlowNodeKind::TagCast(cast_ptr) => cast_ptr.to_node(root).map(|node| node.get_position()),
+        FlowNodeKind::ImplFunc(ptr) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::ForIStat(ptr) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::TagCast(ptr) => ptr.get_syntax_id().get_range().start(),
         FlowNodeKind::Start
         | FlowNodeKind::Unreachable
         | FlowNodeKind::BranchLabel
         | FlowNodeKind::LoopLabel
         | FlowNodeKind::NamedLabel
         | FlowNodeKind::Break
-        | FlowNodeKind::Return => None,
+        | FlowNodeKind::Return => TextSize::new(0),
     };
-
-    offset.map_or(file_realm, |position| {
-        gmod_infer.get_realm_at_offset(&file_id, position)
-    })
-}
-
-fn get_or_compute_flow_node_realm(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    root: &LuaChunk,
-    flow_id: FlowId,
-    flow_node: &FlowNode,
-) -> GmodRealm {
-    if let Some(realm) = cache.tracked_get(|cache| &mut cache.flow_node_realm_cache, &flow_id) {
-        return realm;
-    }
-
-    let frame = crate::db_index::derivation::open_frame();
-    let realm = get_flow_node_realm(db, cache.get_file_id(), root, flow_node);
-    cache.tracked_insert(
-        |cache| &mut cache.flow_node_realm_cache,
-        flow_id,
-        realm,
-        frame,
-    );
-    realm
+    db.get_gmod_infer_index()
+        .get_realm_at_offset(&file_id, position)
 }
 
 /// Walks on from a condition outcome that proves which realm runs the code.
@@ -4789,8 +4749,7 @@ fn walk_antecedents_for_explicit_default(
                         continue;
                     }
 
-                    let ante_realm =
-                        get_or_compute_flow_node_realm(db, cache, root, antecedent_id, ante_node);
+                    let ante_realm = get_flow_node_realm(db, cache.get_file_id(), ante_node);
                     if !realms_can_reach(target_realm, ante_realm) {
                         continue;
                     }
@@ -5002,8 +4961,7 @@ fn walk_antecedents_for_default(
                         continue;
                     }
 
-                    let ante_realm =
-                        get_or_compute_flow_node_realm(db, cache, root, antecedent_id, ante_node);
+                    let ante_realm = get_flow_node_realm(db, cache.get_file_id(), ante_node);
                     if !realms_can_reach(target_realm, ante_realm) {
                         continue;
                     }

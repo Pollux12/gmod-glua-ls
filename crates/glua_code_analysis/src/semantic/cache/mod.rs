@@ -349,7 +349,6 @@ pub struct LuaInferCache {
     pub(crate) baseline_root: Option<VarRefCacheKey>,
     /// Where the outermost closure-baseline query began.
     pub(crate) baseline_scope: derivation::ScopeMark,
-    pub flow_node_realm_cache: TrackedMap<FlowId, GmodRealm>,
     /// Whether the numeric-index fast path applies to a var ref, keyed by the
     /// var ref plus the realm the query runs under (the index-key probe goes
     /// through `infer_expr`, which is realm sensitive).
@@ -584,7 +583,6 @@ impl LuaInferCache {
             baseline_flow_depth: 0,
             baseline_root: None,
             baseline_scope: derivation::ScopeMark::default(),
-            flow_node_realm_cache: Default::default(),
             numeric_table_index_query_cache: Default::default(),
             unambiguous_int_const_cache: Default::default(),
             decl_name_index: None,
@@ -1222,7 +1220,6 @@ impl LuaInferCache {
         self.local_class_table_member_ids_cache.clear_local();
         self.dynamic_field_resolution_cache.clear_local();
         self.exact_table_member_cache.clear_local();
-        self.flow_node_realm_cache.clear_local();
         self.numeric_table_index_query_cache.clear_local();
         self.branch_special_call_effect_cache.clear_local();
         self.passable_calls_cache.clear_local();
@@ -1334,7 +1331,6 @@ impl LuaInferCache {
             expr_cache,
             call_arg_types_cache,
             condition_flow_cache,
-            flow_node_realm_cache,
             numeric_table_index_query_cache,
             branch_special_call_effect_cache,
             passable_calls_cache,
