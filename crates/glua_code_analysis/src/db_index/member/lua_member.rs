@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use super::lua_member_feature::LuaMemberFeature;
-use crate::{DbIndex, FileId, GlobalId, InferFailReason, LuaInferCache, LuaType, infer_expr};
+use crate::{
+    DbIndex, FileId, GlobalId, InferFailReason, LuaInferCache, LuaType, db_index::intern_smol_str,
+    infer_expr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LuaMemberSyntaxFlags(u8);
@@ -247,8 +250,8 @@ impl Hash for LuaMemberKey {
 }
 
 impl LuaMemberKey {
-    pub fn name(name: impl Into<SmolStr>) -> Self {
-        Self::Name(ArcIntern::new(name.into()))
+    pub fn name(name: impl AsRef<str>) -> Self {
+        Self::Name(intern_smol_str(name.as_ref()))
     }
 
     /// The hot metatable lookup key is fixed. Clone its interned handle

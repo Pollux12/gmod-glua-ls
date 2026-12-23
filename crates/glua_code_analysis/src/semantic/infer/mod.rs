@@ -71,11 +71,12 @@ pub(crate) use narrow::{
 };
 
 use rowan::TextRange;
-use smol_str::SmolStr;
 
 use crate::{
     FileId, InFiled, InferGuard, LuaMemberKey, VariadicType, analysis_stack_exhausted,
-    db_index::{DbIndex, LuaOperator, LuaOperatorMetaMethod, LuaSignatureId, LuaType},
+    db_index::{
+        DbIndex, LuaOperator, LuaOperatorMetaMethod, LuaSignatureId, LuaType, intern_smol_str,
+    },
 };
 
 use super::{CacheEntry, LuaInferCache, member::infer_raw_member_type_with_cache};
@@ -291,9 +292,7 @@ pub(crate) fn infer_literal_expr(
             NumberResult::Float(f) => Ok(LuaType::FloatConst(f)),
             _ => Ok(LuaType::Number),
         },
-        LuaLiteralToken::String(str) => {
-            Ok(LuaType::StringConst(SmolStr::new(str.get_value()).into()))
-        }
+        LuaLiteralToken::String(str) => Ok(LuaType::StringConst(intern_smol_str(&str.get_value()))),
         LuaLiteralToken::Dots(_) => {
             let file_id = config.get_file_id();
             let range = expr.get_range();

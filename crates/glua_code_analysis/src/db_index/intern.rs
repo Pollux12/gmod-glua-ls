@@ -27,7 +27,7 @@ pub(crate) fn intern_smol_str(name: &str) -> ArcIntern<SmolStr> {
         if cache.len() == CAP {
             cache.clear();
         }
-        cache.insert(SmolStr::new(name), interned.clone());
+        cache.insert(SmolStr::clone(&interned), interned.clone());
         interned
     })
 }

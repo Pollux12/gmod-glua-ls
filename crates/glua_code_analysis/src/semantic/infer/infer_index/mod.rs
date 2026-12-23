@@ -28,7 +28,7 @@ use crate::{
     db_index::{
         DbIndex, LuaGenericType, LuaIntersectionType, LuaMember, LuaMemberIndexItem, LuaMemberKey,
         LuaMergedTableType, LuaObjectType, LuaOperatorMetaMethod, LuaTupleType, LuaType,
-        LuaTypeDeclId, LuaUnionType, derivation,
+        LuaTypeDeclId, LuaUnionType, derivation, intern_smol_str,
     },
     enum_variable_is_param, get_keyof_members, get_tpl_ref_extend_type,
     semantic::{
@@ -1228,7 +1228,7 @@ fn interned_access_path(
     let build = || {
         index_expr
             .get_access_path()
-            .map(|path| crate::db_index::intern_smol_str(&path))
+            .map(|path| intern_smol_str(&path))
     };
     ACCESS_PATHS.with(|paths| match paths.borrow_mut().as_mut() {
         Some(kept) => {
@@ -1280,7 +1280,7 @@ fn index_expr_var_ref_id_uncached(
             return None;
         };
         let path = super::narrow::getter_access_path(&LuaExpr::IndexExpr(index_expr.clone()))?;
-        let path = crate::db_index::intern_smol_str(&path);
+        let path = intern_smol_str(&path);
         return Some(match root {
             VarRefRootId::Decl(decl_id) => decl_rooted_index_ref(db, decl_id, path),
             root => VarRefId::IndexRef(root, path),
@@ -1316,7 +1316,7 @@ pub(crate) fn decl_rooted_index_ref(
         .get_decl_index()
         .get_decl(&root_decl_id)
         .and_then(|root_decl| super::narrow::respell_path_root(&path, root_decl.get_name()))
-        .map(|respelled| crate::db_index::intern_smol_str(&respelled))
+        .map(|respelled| intern_smol_str(&respelled))
         .unwrap_or(path);
     VarRefId::IndexRef(VarRefRootId::Decl(root_decl_id), path)
 }
@@ -4574,10 +4574,8 @@ fn index_key_access_type(
     index_key: &LuaIndexKey,
 ) -> InferResult {
     match index_key {
-        LuaIndexKey::Name(name) => Ok(LuaType::StringConst(
-            SmolStr::new(name.get_name_text()).into(),
-        )),
-        LuaIndexKey::String(s) => Ok(LuaType::StringConst(SmolStr::new(s.get_value()).into())),
+        LuaIndexKey::Name(name) => Ok(LuaType::StringConst(intern_smol_str(name.get_name_text()))),
+        LuaIndexKey::String(s) => Ok(LuaType::StringConst(intern_smol_str(&s.get_value()))),
         LuaIndexKey::Integer(i) => {
             if let NumberResult::Int(index_value) = i.get_number_value() {
                 Ok(LuaType::IntegerConst(index_value))
