@@ -142,6 +142,58 @@ pub(crate) fn init_pool() {
     });
 }
 
+/// Threads of the barrier pool.
+const BARRIER_THREADS: usize = 4;
+
+static BARRIER_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+
+/// The pool the work between two supersteps runs on: that work is many short
+/// parallel steps, each of which would wake every worker of the global pool
+/// for more than it hands out. `None` when the global pool is as small.
+fn barrier_pool() -> Option<&'static rayon::ThreadPool> {
+    BARRIER_POOL
+        .get_or_init(|| {
+            if analysis_threads() <= BARRIER_THREADS {
+                return None;
+            }
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(BARRIER_THREADS)
+                .stack_size(crate::ANALYSIS_STACK_SIZE)
+                .build()
+                .inspect_err(|error| log::warn!("no pool of its own for barriers: {error}"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Runs `f` once on every thread of the barrier pool, if there is one yet.
+pub(crate) fn on_barrier_threads(f: impl Fn() + Sync) {
+    if let Some(Some(pool)) = BARRIER_POOL.get() {
+        pool.broadcast(|_| f());
+    }
+}
+
+/// Runs `f`, and the parallel iterators in it, on the barrier pool.
+pub(crate) fn at_barrier<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    match barrier_pool().filter(|_| analysis_threads() > 1) {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// [`at_barrier`] for work worth handing over, else on the caller's thread.
+pub(crate) fn at_barrier_if<T: Send>(worth: bool, f: impl FnOnce() -> T + Send) -> T {
+    if worth { at_barrier(f) } else { f() }
+}
+
+/// [`rayon::in_place_scope`] whose spawns run on the barrier pool.
+pub(crate) fn barrier_scope<'scope, T>(f: impl FnOnce(&rayon::Scope<'scope>) -> T) -> T {
+    match barrier_pool().filter(|_| analysis_threads() > 1) {
+        Some(pool) => pool.in_place_scope(f),
+        None => rayon::in_place_scope(f),
+    }
+}
+
 /// Run `f` for every file id concurrently and collect the results into a `Vec`
 /// aligned with `file_ids` (same index order). `f` receives an immutable
 /// `&DbIndex` and the file id, and must be self-contained (read-only db access).

@@ -1323,11 +1323,13 @@ impl Engine {
                 .map(|(key, _)| current_fingerprint(db, key))
                 .collect::<Vec<_>>()
         } else {
-            bases
-                .par_iter()
-                .with_min_len(KEYS_PER_JOB)
-                .map(|(key, _)| current_fingerprint(db, key))
-                .collect()
+            super::parallel::at_barrier_if(bases.len() > KEYS_PER_JOB, || {
+                bases
+                    .par_iter()
+                    .with_min_len(KEYS_PER_JOB)
+                    .map(|(key, _)| current_fingerprint(db, key))
+                    .collect()
+            })
         };
         bases
             .into_iter()
@@ -1386,18 +1388,21 @@ impl Engine {
         }
         let graph = db.reader_graph();
         let edits = &self.edits;
-        resolved
-            .par_iter()
-            .with_min_len(KEYS_PER_JOB)
-            .map(|(key, slot)| {
-                (!key.key().is_query_output()).then(|| {
-                    let current = || graph.slot_fingerprint(*slot, |key| db.fact_fingerprint(key));
-                    graph
-                        .stale_readers_seen_slot(*slot, holds_current(db, edits, key, current))
-                        .collect()
+        super::parallel::at_barrier_if(resolved.len() > KEYS_PER_JOB, || {
+            resolved
+                .par_iter()
+                .with_min_len(KEYS_PER_JOB)
+                .map(|(key, slot)| {
+                    (!key.key().is_query_output()).then(|| {
+                        let current =
+                            || graph.slot_fingerprint(*slot, |key| db.fact_fingerprint(key));
+                        graph
+                            .stale_readers_seen_slot(*slot, holds_current(db, edits, key, current))
+                            .collect()
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     /// Queues the readers of `key` whose recorded fingerprint differs from its
@@ -2454,24 +2459,26 @@ impl Engine {
         }
         let stage = db.analysis_stage();
         let edits = &self.edits;
-        taken
-            .par_iter()
-            .map(|(_, entries)| {
-                entries
-                    .par_iter()
-                    .with_min_len(KEYS_PER_JOB)
-                    .map(|(id, reason)| {
-                        if stage < id.kind.first_stage() || id.kind.is_query() {
-                            return None;
-                        }
-                        Some(match staleness(db, edits, *id, *reason) {
-                            Staleness::Stale => Checked::Stale(co_producers(db, *id)),
-                            settled => Checked::Settled(settled),
+        super::parallel::at_barrier(|| {
+            taken
+                .par_iter()
+                .map(|(_, entries)| {
+                    entries
+                        .par_iter()
+                        .with_min_len(KEYS_PER_JOB)
+                        .map(|(id, reason)| {
+                            if stage < id.kind.first_stage() || id.kind.is_query() {
+                                return None;
+                            }
+                            Some(match staleness(db, edits, *id, *reason) {
+                                Staleness::Stale => Checked::Stale(co_producers(db, *id)),
+                                settled => Checked::Settled(settled),
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .collect()
+                        .collect()
+                })
+                .collect()
+        })
     }
 
     /// Snapshots the index and the reader graph for `superstep`'s tasks. Tasks
@@ -2622,7 +2629,7 @@ impl Engine {
         let mut installed = None;
         let mut filed = None;
         let barrier = crate::profile::PhaseGuard::new("superstep: barrier");
-        let carried = rayon::in_place_scope(|scope| {
+        let carried = super::parallel::barrier_scope(|scope| {
             scope.spawn(|_| installed = Some(install()));
             scope.spawn(|_| filed = Some(file()));
             commit()
@@ -2655,16 +2662,18 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         let graph = db.reader_graph();
-        let members = tasks
-            .par_iter()
-            .map(|(_, groups, ..)| {
-                groups
-                    .iter()
-                    .flat_map(|group| &group.members)
-                    .map(|member| (*member, graph.deriv_slot(member)))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let members = super::parallel::at_barrier(|| {
+            tasks
+                .par_iter()
+                .map(|(_, groups, ..)| {
+                    groups
+                        .iter()
+                        .flat_map(|group| &group.members)
+                        .map(|member| (*member, graph.deriv_slot(member)))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
         for (member, slot) in members.into_iter().flatten() {
             self.count_task_run(member, slot);
         }
@@ -2748,27 +2757,29 @@ impl Engine {
                 }
             }
         }
-        let widened = tasks
-            .par_iter()
-            .enumerate()
-            .map(|(task_idx, (_, groups, _, _, conflicted))| {
-                groups
-                    .iter()
-                    .filter(|group| {
-                        widened(db, &group.members)
-                            && !(!*conflicted
-                                && cold_group_already_canonical(
-                                    db,
-                                    task_idx,
-                                    &group.members,
-                                    &cold_pos,
-                                    &dropped_producers,
-                                ))
-                    })
-                    .map(|group| group.members[0])
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let widened = super::parallel::at_barrier(|| {
+            tasks
+                .par_iter()
+                .enumerate()
+                .map(|(task_idx, (_, groups, _, _, conflicted))| {
+                    groups
+                        .iter()
+                        .filter(|group| {
+                            widened(db, &group.members)
+                                && !(!*conflicted
+                                    && cold_group_already_canonical(
+                                        db,
+                                        task_idx,
+                                        &group.members,
+                                        &cold_pos,
+                                        &dropped_producers,
+                                    ))
+                        })
+                        .map(|group| group.members[0])
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
         for ((_, _, _, reruns, _), widened) in tasks.iter().zip(widened) {
             for id in widened {
                 self.stats.requeue_cause(id, "group widened");
