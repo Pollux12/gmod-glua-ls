@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use std::borrow::Cow;
 
 use crate::{DbIndex, LuaType, LuaTypeDeclId};
 
@@ -10,66 +10,86 @@ pub fn is_sub_type_of(
     sub_type_ref_id: &LuaTypeDeclId,
     super_type_ref_id: &LuaTypeDeclId,
 ) -> bool {
-    check_sub_type_of_iterative(db, sub_type_ref_id, super_type_ref_id).unwrap_or(false)
+    SuperTypeWalk::new(Cow::Borrowed(sub_type_ref_id)).reaches(db, super_type_ref_id)
 }
 
-fn check_sub_type_of_iterative(
-    db: &DbIndex,
-    sub_type_ref_id: &LuaTypeDeclId,
-    super_type_ref_id: &LuaTypeDeclId,
-) -> Option<bool> {
-    if sub_type_ref_id == super_type_ref_id {
-        return Some(true);
+/// The supertypes of one type, walked depth first and only as far as the
+/// questions asked of it need.
+pub(crate) struct SuperTypeWalk<'a> {
+    start: Cow<'a, LuaTypeDeclId>,
+    started: bool,
+    pending: Vec<&'a LuaTypeDeclId>,
+    visited: Vec<&'a LuaTypeDeclId>,
+    found: Vec<&'a LuaTypeDeclId>,
+    found_builtins: Vec<LuaTypeDeclId>,
+}
+
+impl<'a> SuperTypeWalk<'a> {
+    pub(crate) fn new(start: Cow<'a, LuaTypeDeclId>) -> Self {
+        Self {
+            start,
+            started: false,
+            pending: Vec::new(),
+            visited: Vec::new(),
+            found: Vec::new(),
+            found_builtins: Vec::new(),
+        }
     }
 
-    let type_index = db.get_type_index();
-    let mut stack = Vec::with_capacity(4);
-    let mut visited = FxHashSet::with_capacity_and_hasher(4, Default::default());
-
-    stack.push(sub_type_ref_id);
-    while let Some(current_id) = stack.pop() {
-        if !visited.insert(current_id) {
-            continue;
+    /// Whether `target` is the type itself or one of its supertypes.
+    pub(crate) fn reaches(&mut self, db: &'a DbIndex, target: &LuaTypeDeclId) -> bool {
+        if *self.start == *target
+            || self.found.contains(&target)
+            || self.found_builtins.contains(target)
+        {
+            return true;
         }
 
-        let supers_iter = match type_index.get_super_types_iter(current_id) {
-            Some(iter) => iter,
-            None => continue,
-        };
+        let type_index = db.get_type_index();
+        loop {
+            let current: &LuaTypeDeclId = if self.started {
+                let Some(next) = self.pending.pop() else {
+                    return false;
+                };
+                if *next == *self.start || self.visited.contains(&next) {
+                    continue;
+                }
+                self.visited.push(next);
+                next
+            } else {
+                self.started = true;
+                &self.start
+            };
 
-        for super_type in supers_iter {
-            match super_type {
-                LuaType::Ref(super_id) => {
+            let Some(super_types) = type_index.get_super_types_iter(current) else {
+                continue;
+            };
+            let mut reached = false;
+            for super_type in super_types {
+                let super_id = match super_type {
                     // TODO: when not equal, check whether all required fields match and treat as equal if they do
-                    if super_id == super_type_ref_id {
-                        return Some(true);
+                    LuaType::Ref(super_id) => super_id,
+                    // TODO: should check whether the generic parameters match
+                    LuaType::Generic(generic) => generic.get_base_type_id_ref(),
+                    _ => {
+                        if let Some(base_id) = get_base_type_id(super_type) {
+                            reached |= base_id == *target;
+                            self.found_builtins.push(base_id);
+                        }
+                        continue;
                     }
-                    if !visited.contains(super_id) {
-                        stack.push(super_id);
-                    }
+                };
+                reached |= super_id == target;
+                if !self.found.contains(&super_id) {
+                    self.found.push(super_id);
                 }
-                // TODO: should check whether the generic parameters match
-                LuaType::Generic(generic) => {
-                    let base_type_id = generic.get_base_type_id_ref();
-                    if base_type_id == super_type_ref_id {
-                        return Some(true);
-                    }
-                    if !visited.contains(&base_type_id) {
-                        stack.push(base_type_id);
-                    }
-                }
-                _ => {
-                    if let Some(base_id) = get_base_type_id(super_type)
-                        && base_id == *super_type_ref_id
-                    {
-                        return Some(true);
-                    }
-                }
+                self.pending.push(super_id);
+            }
+            if reached {
+                return true;
             }
         }
     }
-
-    Some(false)
 }
 
 pub fn get_base_type_id(typ: &LuaType) -> Option<LuaTypeDeclId> {
