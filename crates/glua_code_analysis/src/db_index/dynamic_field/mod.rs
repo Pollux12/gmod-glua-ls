@@ -2780,48 +2780,37 @@ impl DynamicFieldIndex {
         frozen: &Self,
         forks: &mut [(usize, Self)],
     ) -> Vec<OwnerSlotsToRebuild> {
-        let mut changed_by: HashMap<DynamicFieldOwner, (Fingerprint, Vec<usize>)> =
-            HashMap::default();
-        let mut rebuilt = Vec::new();
-        for (at, (_, fork)) in forks.iter_mut().enumerate() {
-            for owner in CowShards::changed_keys(
-                &frozen.owner_named_fingerprints,
-                &fork.owner_named_fingerprints,
-            ) {
-                let digest = self.owner_named_fingerprints.get(&owner).copied();
-                changed_by
-                    .entry(owner)
-                    .or_insert_with(|| (digest.unwrap_or_default(), Vec::new()))
-                    .1
-                    .push(at);
+        use rayon::prelude::*;
+        let base = &frozen.owner_named_fingerprints;
+        let changed = forks
+            .par_iter()
+            .map(|(_, fork)| CowShards::changed_keys(base, &fork.owner_named_fingerprints))
+            .collect::<Vec<_>>();
+        let named = forks
+            .iter_mut()
+            .map(|(_, fork)| std::mem::replace(&mut fork.owner_named_fingerprints, base.clone()))
+            .collect();
+        let before = self.owner_named_fingerprints.clone();
+        let rebuilt = self
+            .owner_named_fingerprints
+            .install_rebuilt(base, named)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut changers = HashMap::<&DynamicFieldOwner, Vec<usize>>::default();
+        for (at, owners) in changed.iter().enumerate() {
+            for owner in owners.iter().filter(|owner| rebuilt.contains(*owner)) {
+                changers.entry(owner).or_default().push(at);
             }
-            rebuilt.extend(self.owner_named_fingerprints.both_changed_keys(
-                &frozen.owner_named_fingerprints,
-                &fork.owner_named_fingerprints,
-            ));
-            let forked = std::mem::replace(
-                &mut fork.owner_named_fingerprints,
-                frozen.owner_named_fingerprints.clone(),
-            );
-            let conflicted = crate::db_index::cow_shards::MergeFork::install_merging(
-                &mut self.owner_named_fingerprints,
-                &frozen.owner_named_fingerprints,
-                forked,
-                crate::db_index::cow_shards::rebuilt,
-            );
-            debug_assert!(!conflicted, "a rebuilt fingerprint never conflicts");
         }
         rebuilt
-            .into_iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
+            .iter()
             .map(|owner| {
-                let (digest, changers) = &changed_by[&owner];
                 let mut names = HashSet::default();
-                for at in changers {
-                    Self::changed_names(frozen, &forks[*at].1, &owner, &mut names);
+                for at in &changers[owner] {
+                    Self::changed_names(frozen, &forks[*at].1, owner, &mut names);
                 }
-                self.owner_slots(owner.clone(), *digest, names)
+                let digest = before.get(owner).copied().unwrap_or_default();
+                self.owner_slots(owner.clone(), digest, names)
             })
             .collect()
     }

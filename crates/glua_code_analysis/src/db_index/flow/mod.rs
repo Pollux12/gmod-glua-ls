@@ -1195,4 +1195,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaFlowIndex {
     special_call_effects,
     settled_special_calls,
     special_call_holders => crate::db_index::cow_shards::merge_set,
-});
+} by_field);

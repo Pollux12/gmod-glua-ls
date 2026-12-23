@@ -1445,4 +1445,4 @@ crate::db_index::cow_shards::task_fork_fields!(GmodClassMetadataIndex {
     incomplete_vgui_panel_parent_chains,
     meta_fingerprints => crate::db_index::cow_shards::merge_sum,
     vgui_file_relations,
-});
+} by_field);

@@ -558,12 +558,13 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> ShardMut<'a, K, V> {
     /// Takes in what `fork`, forked from `was`, changed, merging with `merge`
     /// each key both sides changed. Returns whether a key both changed, to
     /// other values, was refused or had no merge; the fork's value replaces
-    /// it.
+    /// it. Every key both changed, to other values, goes to `both`.
     fn take_in(
         &mut self,
         was: ShardView<'_, K, V>,
         fork: Arc<Delta<K, V>>,
         merge: Option<Merge<V>>,
+        mut both: Option<&mut Vec<K>>,
     ) -> bool
     where
         V: PartialEq,
@@ -585,6 +586,9 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> ShardMut<'a, K, V> {
             if now == before {
                 self.set(key, value);
                 continue;
+            }
+            if !identical && let Some(both) = &mut both {
+                both.push(key.clone());
             }
             let Some(merge) = merge else {
                 if !identical {
@@ -836,6 +840,29 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
         forks: Vec<(usize, Self)>,
         merge: Option<Merge<V>>,
     ) -> Vec<usize> {
+        self.install_each(frozen, forks, merge, false).0
+    }
+
+    /// [`Self::install_all`] of `forks` whose changes the owner rebuilds
+    /// where they meet: keeps the first value of a key several changed, and
+    /// returns each key a fork changed that the map had changed before it, to
+    /// another value.
+    pub(crate) fn install_rebuilt(&mut self, frozen: &Self, forks: Vec<Self>) -> Vec<K> {
+        let forks = forks.into_iter().enumerate().collect();
+        let (conflicted, both) = self.install_each(frozen, forks, Some(rebuilt), true);
+        debug_assert!(conflicted.is_empty(), "a rebuilt value never conflicts");
+        both
+    }
+
+    /// [`Self::install_all`], and with `list_both` the keys
+    /// [`Self::install_rebuilt`] returns.
+    fn install_each(
+        &mut self,
+        frozen: &Self,
+        forks: Vec<(usize, Self)>,
+        merge: Option<Merge<V>>,
+        list_both: bool,
+    ) -> (Vec<usize>, Vec<K>) {
         use rayon::prelude::*;
         let mut entries = Vec::new();
         for (place, fork) in forks {
@@ -861,26 +888,35 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             meeting.push((at, self.dirty.remove(&(at as u32)), deltas));
         }
         if meeting.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let slots = &self.slots;
         let installed = meeting
             .into_par_iter()
             .map(|(at, held, deltas)| {
                 let base = slots.get(at).and_then(Option::as_ref);
-                let (delta, conflicted) =
-                    Self::install_deltas(frozen.shard(at), base, held, deltas, merge);
-                (at as u32, delta, conflicted)
+                let mut both = Vec::new();
+                let (delta, conflicted) = Self::install_deltas(
+                    frozen.shard(at),
+                    base,
+                    held,
+                    deltas,
+                    merge,
+                    list_both.then_some(&mut both),
+                );
+                (at as u32, delta, conflicted, both)
             })
             .collect::<Vec<_>>();
         let mut conflicted = Vec::new();
-        for (at, delta, conflicts) in installed {
+        let mut changed_by_both = Vec::new();
+        for (at, delta, conflicts, both) in installed {
             self.dirty.extend(delta.map(|delta| (at, delta)));
             conflicted.extend(conflicts);
+            changed_by_both.extend(both);
         }
         conflicted.sort_unstable();
         conflicted.dedup();
-        conflicted
+        (conflicted, changed_by_both)
     }
 
     /// Takes each of `deltas`, what forks of `was` wrote at one slot with
@@ -893,6 +929,7 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
         mut held: Option<Arc<Delta<K, V>>>,
         deltas: Vec<(usize, Arc<Delta<K, V>>)>,
         merge: Option<Merge<V>>,
+        mut both: Option<&mut Vec<K>>,
     ) -> (Option<Arc<Delta<K, V>>>, Vec<usize>) {
         let mut conflicted = Vec::new();
         for (place, delta) in deltas {
@@ -906,7 +943,7 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             }
             let over = Arc::make_mut(held.get_or_insert_default());
             let mut target = ShardMut::Over(base.map(|base| &**base), over);
-            if target.take_in(was, delta, merge) {
+            if target.take_in(was, delta, merge, both.as_deref_mut()) {
                 conflicted.push(place);
             }
         }

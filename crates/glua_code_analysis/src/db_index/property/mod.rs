@@ -831,4 +831,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaPropertyIndex {
     id_count,
     in_filed_owner,
     inferred_string_defaults,
-});
+} by_field);

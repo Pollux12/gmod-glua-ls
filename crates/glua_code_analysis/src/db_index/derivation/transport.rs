@@ -375,7 +375,7 @@ impl WorkerKeys {
     fn written_entry(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
         if let Some(slot) = self.slot_cache.find_or_insert(snapshot, key) {
             let local = self.known(slot, key.hash, snapshot);
-            for derived in snapshot.keys().derived_slots(slot) {
+            for derived in snapshot.keys().derived_slots_of(slot, key) {
                 self.known(
                     *derived,
                     HashedKey::hash_fact(snapshot.key(*derived)),

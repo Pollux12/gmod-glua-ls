@@ -834,19 +834,6 @@ impl LuaMemberIndex {
         frozen: &Self,
         forks: &mut [(usize, Self)],
     ) -> FingerprintsToRebuild {
-        fn take_in<K: ShardKey + Clone + Send + Sync + 'static>(
-            installed: &mut CowShards<K, Fingerprint>,
-            frozen: &CowShards<K, Fingerprint>,
-            forked: CowShards<K, Fingerprint>,
-        ) {
-            let conflicted = crate::db_index::cow_shards::MergeFork::install_merging(
-                installed,
-                frozen,
-                forked,
-                crate::db_index::cow_shards::rebuilt,
-            );
-            debug_assert!(!conflicted, "a rebuilt fingerprint never conflicts");
-        }
         let owner_forks: Vec<_> = forks
             .iter_mut()
             .filter_map(|(_, fork)| {
@@ -898,31 +885,18 @@ impl LuaMemberIndex {
         rayon::scope(|s| {
             if !owner_forks.is_empty() {
                 s.spawn(|_| {
-                    for forked in owner_forks {
-                        owners.extend(
-                            dst_owners
-                                .both_changed_keys(&frozen.owner_history_fingerprints, &forked),
-                        );
-                        take_in(dst_owners, &frozen.owner_history_fingerprints, forked);
-                    }
+                    owners =
+                        dst_owners.install_rebuilt(&frozen.owner_history_fingerprints, owner_forks);
                 });
             }
             if !key_forks.is_empty() {
                 s.spawn(|_| {
-                    for forked in key_forks {
-                        keys.extend(dst_keys.both_changed_keys(&frozen.key_fingerprints, &forked));
-                        take_in(dst_keys, &frozen.key_fingerprints, forked);
-                    }
+                    keys = dst_keys.install_rebuilt(&frozen.key_fingerprints, key_forks);
                 });
             }
             if !file_forks.is_empty() {
                 s.spawn(|_| {
-                    for forked in file_forks {
-                        files.extend(
-                            dst_files.both_changed_keys(&frozen.file_fingerprints, &forked),
-                        );
-                        take_in(dst_files, &frozen.file_fingerprints, forked);
-                    }
+                    files = dst_files.install_rebuilt(&frozen.file_fingerprints, file_forks);
                 });
             }
         });

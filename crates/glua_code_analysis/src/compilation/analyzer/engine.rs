@@ -5459,9 +5459,8 @@ fn file_recorded(
         resolved
             .par_iter()
             .with_min_len(KEYS_PER_JOB)
-            .for_each(|(slot, ..)| {
-                graph.forget_fingerprint_slot(*slot);
-                graph.uncheck_derived_slot(*slot);
+            .for_each(|(slot, task, at)| {
+                graph.forget_moved_slot(*slot, &tasks[*task as usize].1[*at as usize]);
             });
         resolved
     };

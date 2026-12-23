@@ -2716,6 +2716,7 @@ impl KeyTable {
             KeyBase::New(base) => Some(self.intern_created(base, now).0),
         };
         if let Some(base) = base {
+            debug_assert!(self.key(base).is_base(), "keys are read out of base keys");
             self.derived.entry(base).or_default().slots.push(slot);
         }
         (slot, Some(base))
@@ -3034,6 +3035,16 @@ impl KeyTable {
         self.derived
             .get(&slot)
             .map_or(&[], |derived| derived.slots.as_slice())
+    }
+
+    /// [`Self::derived_slots`] of the `slot` that holds `key`, looked up only
+    /// for a key others are read out of.
+    pub(super) fn derived_slots_of(&self, slot: KeyIdx, key: &FactKey) -> &[KeyIdx] {
+        if key.is_base() {
+            self.derived_slots(slot)
+        } else {
+            &[]
+        }
     }
 
     /// Whether `slot`'s value is being computed again.
@@ -3415,21 +3426,21 @@ impl ReaderGraph {
             written_slots
                 .par_iter()
                 .copied()
-                .filter(|&slot| table.live_key(slot).is_some())
-                .flat_map_iter(|slot| {
-                    std::iter::once(slot).chain(table.derived_slots(slot).iter().copied())
+                .filter_map(|slot| Some((slot, table.live_key(slot)?)))
+                .flat_map_iter(|(slot, key)| {
+                    std::iter::once(slot).chain(table.derived_slots_of(slot, key).iter().copied())
                 })
                 .inspect(|&slot| self.forget_slot_fingerprint(slot))
                 .collect::<Vec<_>>()
         } else {
             let mut out = Vec::with_capacity(written_slots.len());
             for &slot in written_slots.iter() {
-                if table.live_key(slot).is_none() {
+                let Some(key) = table.live_key(slot) else {
                     continue;
-                }
+                };
                 self.forget_slot_fingerprint(slot);
                 out.push(slot);
-                for &derived in table.derived_slots(slot) {
+                for &derived in table.derived_slots_of(slot, key) {
                     self.forget_slot_fingerprint(derived);
                     out.push(derived);
                 }
@@ -3493,6 +3504,17 @@ impl ReaderGraph {
         }
         if let Some(slot) = self.table.find(key) {
             self.forget_fingerprint_slot(slot);
+        }
+    }
+
+    /// Forgets what is cached of `key`, held by `slot`, which a superstep
+    /// moved, and has the keys read out of it checked again.
+    pub(crate) fn forget_moved_slot(&self, slot: KeyIdx, key: &FactKey) {
+        if key.is_base() {
+            self.forget_fingerprint_slot(slot);
+            self.uncheck_derived_slot(slot);
+        } else {
+            self.forget_slot_fingerprint(slot);
         }
     }
 
@@ -5229,8 +5251,9 @@ impl ReaderGraph {
             .chain(written)
             .flat_map(move |(slot, shared)| {
                 let readers = (!shared).then(|| {
+                    let derived = self.table.derived_slots_of(slot, self.table.key(slot));
                     std::iter::once(slot)
-                        .chain(self.table.derived_slots(slot).iter().copied())
+                        .chain(derived.iter().copied())
                         .flat_map(|slot| self.table.keys[slot as usize].readers.iter())
                         .map(|(_, reader)| Reached::Reader(reader))
                 });

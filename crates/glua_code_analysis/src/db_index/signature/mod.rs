@@ -1538,4 +1538,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaSignatureIndex {
     receiver_out_param_member_names,
     in_file_receiver_out_param_member_names,
     table_constructors,
-});
+} by_field);

@@ -1507,4 +1507,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaReferenceIndex {
     derived_index_reference,
     derived_file_fingerprints,
     derived_index_reference_holders,
-});
+} by_field);

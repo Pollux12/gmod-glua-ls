@@ -198,4 +198,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaDeclIndex {
     decl_trees,
     derived_decls,
     derived_decl_ids,
-});
+} by_field);
