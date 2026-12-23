@@ -6687,7 +6687,7 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// The queued entries one worker superstep takes at most, short of a file's:
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
-const SUPERSTEP_ENTRIES: usize = 65_536;
+const SUPERSTEP_ENTRIES: usize = 16_384;
 
 fn superstep_entries() -> usize {
     static ENTRIES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
