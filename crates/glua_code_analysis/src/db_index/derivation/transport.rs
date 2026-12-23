@@ -5,7 +5,7 @@ use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 
 use super::graph::Freshness;
-use super::{Evaluation, HashedKey, KeyIdx, KeyTable, ReaderGraph, frames};
+use super::{Evaluation, HashedKey, KeyIdx, KeyTable, NamedRead, ReaderGraph, frames};
 
 mod worker;
 pub(crate) use worker::{
@@ -121,6 +121,104 @@ pub(crate) struct WorkerKeys {
     /// Keys written here that nothing had read, here or in the snapshot: a
     /// task that read one meanwhile has it stamped at the barrier.
     unread_writes: rustc_hash::FxHashSet<HashedKey>,
+    /// The entries of the keys read by identity, see
+    /// [`super::note_read_by`]. A key's entry keeps what its identity names
+    /// alive, so an identity names one key as long as `self` lives.
+    identified_reads: HashTable<IdentifiedRead>,
+    /// The entries of the keys read by owner and name, see
+    /// [`super::note_named_read`].
+    named_reads: HashTable<NamedRead>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdentifiedRead {
+    identity: [u64; 2],
+    local: u32,
+    tag: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<IdentifiedRead>() == 24);
+
+impl IdentifiedRead {
+    fn new((tag, identity): (u8, u128), local: u32) -> Self {
+        Self {
+            identity: [identity as u64, (identity >> 64) as u64],
+            local,
+            tag,
+        }
+    }
+
+    fn hash(&self) -> u64 {
+        use std::hash::BuildHasher;
+        rustc_hash::FxBuildHasher.hash_one((self.identity, self.tag))
+    }
+
+    fn names_same(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.tag == other.tag
+    }
+}
+
+/// What the barrier needs of a task's [`WorkerKeys`].
+#[derive(Debug, Default)]
+pub(crate) struct SealedKeys {
+    /// Each entry's snapshot slot, or [`KeyIdx::MAX`] for a new key: the new
+    /// keys stand in the order of their entries.
+    entries: Vec<KeyIdx>,
+    new_keys: Vec<HashedKey>,
+    written: WrittenKeys,
+}
+
+/// The entries a task wrote, and the keys it wrote that nothing had read.
+#[derive(Debug, Default)]
+pub(crate) struct WrittenKeys {
+    entries: Vec<u32>,
+    unread: rustc_hash::FxHashSet<HashedKey>,
+}
+
+impl WrittenKeys {
+    /// The slots written, each entry's own at `slots`.
+    pub(crate) fn slots(&self, slots: &[KeyIdx], table: &KeyTable) -> Vec<KeyIdx> {
+        let entries = self.entries.iter().map(|local| slots[*local as usize]);
+        entries
+            .chain(self.unread.iter().filter_map(|key| table.find(key)))
+            .collect()
+    }
+}
+
+impl SealedKeys {
+    /// Whether every snapshot slot named here is still live in `table`.
+    pub(crate) fn known_live(&self, table: &KeyTable) -> bool {
+        self.entries
+            .iter()
+            .all(|slot| *slot == KeyIdx::MAX || table.live_key(*slot).is_some())
+    }
+
+    /// Interns the keys new here in `table`, in the order they were first
+    /// read, and returns their slots.
+    pub(crate) fn intern_new(&mut self, table: &mut KeyTable, stamp: u64) -> Vec<KeyIdx> {
+        assert!(
+            table.quarantines(stamp),
+            "worker publication outside its release epoch"
+        );
+        std::mem::take(&mut self.new_keys)
+            .into_iter()
+            .map(|key| table.intern_worker_read(key))
+            .collect()
+    }
+
+    pub(crate) fn take_written(&mut self) -> WrittenKeys {
+        std::mem::take(&mut self.written)
+    }
+
+    /// Each entry's slot, the new keys at `new_slots`.
+    pub(crate) fn into_slots(self, new_slots: &[KeyIdx]) -> Vec<KeyIdx> {
+        let mut slots = self.entries;
+        let new = slots.iter_mut().filter(|slot| **slot == KeyIdx::MAX);
+        for (slot, new_slot) in new.zip(new_slots) {
+            *slot = *new_slot;
+        }
+        slots
+    }
 }
 
 impl WorkerKeys {
@@ -226,12 +324,22 @@ impl WorkerKeys {
     }
 
     fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
-        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, &key) {
-            return self.known(slot, key.hash, snapshot);
-        }
-        if let Some(local) = self.find_new(&key) {
-            return local;
-        }
+        let (slot, at) = match self.slot_cache.look_up(snapshot, &key) {
+            worker::Cached::Entry(local) => return local,
+            worker::Cached::Slot(slot, at) => (slot, at),
+        };
+        let local = match slot {
+            Some(slot) => self.known(slot, key.hash, snapshot),
+            None => match self.find_new(&key) {
+                Some(local) => local,
+                None => self.push_new(key, snapshot),
+            },
+        };
+        self.slot_cache.keep_entry(at, local);
+        local
+    }
+
+    fn push_new(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
         let index = u32::try_from(self.new_keys.len()).expect("fewer than 2^32 fact keys");
         let hash = key.hash;
         self.new_keys.push(key);
@@ -443,23 +551,6 @@ impl WorkerKeys {
             .chain(self.unread_writes.iter().cloned())
     }
 
-    pub(crate) fn written_slots(&self, slots: &[KeyIdx], table: &KeyTable) -> Vec<KeyIdx> {
-        let mut out = Vec::new();
-        if self.last_written != 0 {
-            for (local, entry) in self.entries.iter().enumerate() {
-                if entry.written != 0 {
-                    out.push(slots[local]);
-                }
-            }
-        }
-        for key in &self.unread_writes {
-            if let Some(slot) = table.find(key) {
-                out.push(slot);
-            }
-        }
-        out
-    }
-
     pub(crate) fn key<'a>(&'a self, local: u32, snapshot: &'a ReaderGraph) -> &'a super::FactKey {
         match self.entries[local as usize].key() {
             WorkerKey::Known(slot) => snapshot.key(slot),
@@ -587,6 +678,50 @@ impl WorkerKeys {
         local
     }
 
+    pub(crate) fn record_identity(
+        &mut self,
+        evaluation: &mut Evaluation,
+        identity: (u8, u128),
+        key: impl FnOnce() -> super::FactKey,
+        snapshot: &ReaderGraph,
+    ) {
+        let read = IdentifiedRead::new(identity, 0);
+        let hash = read.hash();
+        let found = self
+            .identified_reads
+            .find(hash, |known| known.names_same(&read))
+            .map(|known| known.local);
+        let local = found.unwrap_or_else(|| {
+            let local = self.intern(HashedKey::new(key()), snapshot);
+            let read = IdentifiedRead { local, ..read };
+            self.identified_reads
+                .insert_unique(hash, read, IdentifiedRead::hash);
+            local
+        });
+        self.log(evaluation, local, snapshot);
+    }
+
+    pub(crate) fn record_named(
+        &mut self,
+        evaluation: &mut Evaluation,
+        (tag, owner, name): (u8, u128, Option<&str>),
+        key: impl FnOnce() -> super::FactKey,
+        snapshot: &ReaderGraph,
+    ) {
+        let hash = super::named_read_hash(tag, owner, name);
+        let found = self
+            .named_reads
+            .find(hash, |read| read.names(tag, owner, name))
+            .map(|read| read.slot);
+        let local = found.unwrap_or_else(|| {
+            let local = self.intern(HashedKey::new(key()), snapshot);
+            let read = NamedRead::new(tag, owner, name, local);
+            self.named_reads.insert_unique(hash, read, NamedRead::hash);
+            local
+        });
+        self.log(evaluation, local, snapshot);
+    }
+
     pub(crate) fn record_known(
         &mut self,
         evaluation: &mut Evaluation,
@@ -599,47 +734,37 @@ impl WorkerKeys {
         Some(local)
     }
 
-    pub(crate) fn canonical_slots(
-        mut self,
-        table: &mut KeyTable,
-        stamp: u64,
-    ) -> Option<Vec<KeyIdx>> {
-        if !self.known_live(table) {
+    /// Drops the lookups `self` needed only while it recorded.
+    pub(crate) fn seal(self) -> SealedKeys {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        entries.extend(self.entries.iter().map(|entry| match entry.key() {
+            WorkerKey::Known(slot) => slot,
+            WorkerKey::New(_) => KeyIdx::MAX,
+        }));
+        let written = if self.last_written == 0 {
+            Vec::new()
+        } else {
+            (0..self.entries.len() as u32)
+                .filter(|local| self.written_here_local(*local))
+                .collect()
+        };
+        SealedKeys {
+            entries,
+            new_keys: self.new_keys,
+            written: WrittenKeys {
+                entries: written,
+                unread: self.unread_writes,
+            },
+        }
+    }
+
+    pub(crate) fn canonical_slots(self, table: &mut KeyTable, stamp: u64) -> Option<Vec<KeyIdx>> {
+        let mut sealed = self.seal();
+        if !sealed.known_live(table) {
             return None;
         }
-        let new_slots = self.intern_new(table, stamp);
-        Some(self.slots(&new_slots))
-    }
-
-    /// Whether every snapshot slot named here is still live in `table`.
-    pub(crate) fn known_live(&self, table: &KeyTable) -> bool {
-        self.entries
-            .iter()
-            .all(|entry| !matches!(entry.key(), WorkerKey::Known(slot) if table.live_key(slot).is_none()))
-    }
-
-    /// Interns the keys new here in `table`, in the order they were first
-    /// read, and returns their slots.
-    pub(crate) fn intern_new(&mut self, table: &mut KeyTable, stamp: u64) -> Vec<KeyIdx> {
-        assert!(
-            table.quarantines(stamp),
-            "worker publication outside its release epoch"
-        );
-        std::mem::take(&mut self.new_keys)
-            .into_iter()
-            .map(|key| table.intern_worker_read(key))
-            .collect()
-    }
-
-    /// Each entry's slot, the new keys at `new_slots`.
-    pub(crate) fn slots(&self, new_slots: &[KeyIdx]) -> Vec<KeyIdx> {
-        self.entries
-            .iter()
-            .map(|entry| match entry.key() {
-                WorkerKey::Known(slot) => slot,
-                WorkerKey::New(index) => new_slots[index as usize],
-            })
-            .collect()
+        let new_slots = sealed.intern_new(table, stamp);
+        Some(sealed.into_slots(&new_slots))
     }
 
     pub(crate) fn canonicalise(

@@ -11,7 +11,7 @@ use super::super::{
     self as derivation, DerivationId, EndedEvaluation, Evaluation, FactKey, Fingerprint, HashedKey,
     KeyIdx, KeyTable, Provenance, ReaderGraph,
 };
-use super::WorkerKeys;
+use super::{SealedKeys, WorkerKeys};
 
 struct SnapshotData {
     graph: Arc<ReaderGraph>,
@@ -230,6 +230,29 @@ impl WorkerContext {
             .record_known(evaluation, slot, &self.snapshot.graph)
     }
 
+    /// Records a read of the key `identity` names exactly, which `key` builds.
+    pub(in super::super) fn record_identity(
+        &mut self,
+        evaluation: &mut Evaluation,
+        identity: (u8, u128),
+        key: impl FnOnce() -> FactKey,
+    ) {
+        self.keys
+            .record_identity(evaluation, identity, key, &self.snapshot.graph);
+    }
+
+    /// Records a read of the key `owner` and `name` name exactly under `tag`,
+    /// which `key` builds.
+    pub(in super::super) fn record_named(
+        &mut self,
+        evaluation: &mut Evaluation,
+        (tag, owner, name): (u8, u128, Option<&str>),
+        key: impl FnOnce() -> FactKey,
+    ) {
+        self.keys
+            .record_named(evaluation, (tag, owner, name), key, &self.snapshot.graph);
+    }
+
     pub(in super::super) fn log(&mut self, evaluation: &mut Evaluation, local: u32) {
         self.keys.log(evaluation, local, &self.snapshot.graph);
     }
@@ -387,9 +410,25 @@ const ABSENT_SLOT: u32 = u32::MAX;
 #[derive(Debug, Default)]
 struct SlotCacheWay {
     epoch: u64,
+    /// The task `local` belongs to.
+    task: u64,
     hash: u64,
     key: Option<FactKey>,
     slot: u32,
+    /// The key's entry in the [`WorkerKeys`] of `task`.
+    local: u32,
+}
+
+impl SlotCacheWay {
+    #[inline]
+    fn holds(&self, epoch: u64, key: &HashedKey) -> bool {
+        self.epoch == epoch && self.hash == key.hash && self.key.as_ref() == Some(key.key())
+    }
+
+    #[inline]
+    fn slot(&self) -> Option<KeyIdx> {
+        (self.slot != ABSENT_SLOT).then_some(self.slot)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -405,6 +444,23 @@ struct SlotCacheSet {
 pub(super) struct SlotCache {
     sets: Vec<SlotCacheSet>,
     epoch: u64,
+    task: u64,
+    replacements: u64,
+}
+
+/// What [`SlotCache::look_up`] knows of a key.
+pub(super) enum Cached {
+    Entry(u32),
+    /// The key's snapshot slot, and where [`SlotCache::keep_entry`] keeps the
+    /// entry the task gives it.
+    Slot(Option<KeyIdx>, Option<CachedAt>),
+}
+
+/// A way of a [`SlotCache`], good until any way is replaced.
+pub(super) struct CachedAt {
+    set: usize,
+    way: usize,
+    replacements: u64,
 }
 
 impl SlotCache {
@@ -416,7 +472,12 @@ impl SlotCache {
         if sets.is_empty() {
             sets.resize_with(SLOT_CACHE_SETS, SlotCacheSet::default);
         }
-        Self { sets, epoch }
+        Self {
+            sets,
+            epoch,
+            task: derivation::new_stamp(),
+            replacements: 0,
+        }
     }
 
     pub(super) fn release(&mut self) {
@@ -440,15 +501,10 @@ impl SlotCache {
             return snapshot.find_slot(key);
         }
         let set = &self.sets[Self::set_index(key.hash)];
-        for way in &set.ways {
-            if way.epoch == self.epoch
-                && way.hash == key.hash
-                && way.key.as_ref() == Some(key.key())
-            {
-                return (way.slot != ABSENT_SLOT).then_some(way.slot);
-            }
+        match set.ways.iter().find(|way| way.holds(self.epoch, key)) {
+            Some(way) => way.slot(),
+            None => snapshot.find_slot(key),
         }
-        snapshot.find_slot(key)
     }
 
     #[inline]
@@ -460,22 +516,52 @@ impl SlotCache {
         if self.epoch == 0 {
             return snapshot.find_slot(key);
         }
-        let set = &mut self.sets[Self::set_index(key.hash)];
-        if set.ways[0].epoch == self.epoch
-            && set.ways[0].hash == key.hash
-            && set.ways[0].key.as_ref() == Some(key.key())
-        {
-            set.next_replace = 1;
-            let slot = set.ways[0].slot;
-            return (slot != ABSENT_SLOT).then_some(slot);
+        let (set, way) = self.way(snapshot, key);
+        self.sets[set].ways[way].slot()
+    }
+
+    /// The entry the task gave `key` if it is cached, else its slot.
+    #[inline]
+    pub(super) fn look_up(&mut self, snapshot: &ReaderGraph, key: &HashedKey) -> Cached {
+        if self.epoch == 0 {
+            return Cached::Slot(snapshot.find_slot(key), None);
         }
-        if set.ways[1].epoch == self.epoch
-            && set.ways[1].hash == key.hash
-            && set.ways[1].key.as_ref() == Some(key.key())
+        let (set, way) = self.way(snapshot, key);
+        let held = &self.sets[set].ways[way];
+        if held.task == self.task {
+            return Cached::Entry(held.local);
+        }
+        let at = CachedAt {
+            set,
+            way,
+            replacements: self.replacements,
+        };
+        Cached::Slot(held.slot(), Some(at))
+    }
+
+    /// Keeps `local`, the entry the task gave the key looked up at `at`,
+    /// unless a way was replaced since.
+    #[inline]
+    pub(super) fn keep_entry(&mut self, at: Option<CachedAt>, local: u32) {
+        if let Some(at) = at
+            && at.replacements == self.replacements
         {
-            set.next_replace = 0;
-            let slot = set.ways[1].slot;
-            return (slot != ABSENT_SLOT).then_some(slot);
+            let way = &mut self.sets[at.set].ways[at.way];
+            way.task = self.task;
+            way.local = local;
+        }
+    }
+
+    /// Where `key` is cached, put there if it was not.
+    #[inline]
+    fn way(&mut self, snapshot: &ReaderGraph, key: &HashedKey) -> (usize, usize) {
+        let at = Self::set_index(key.hash);
+        let set = &mut self.sets[at];
+        for way in 0..2 {
+            if set.ways[way].holds(self.epoch, key) {
+                set.next_replace = (way ^ 1) as u8;
+                return (at, way);
+            }
         }
         let found = snapshot.find_slot(key);
         let replace = if set.ways[0].epoch != self.epoch {
@@ -486,12 +572,16 @@ impl SlotCache {
             (set.next_replace & 1) as usize
         };
         set.next_replace = (replace ^ 1) as u8;
-        let way = &mut set.ways[replace];
-        way.epoch = self.epoch;
-        way.hash = key.hash;
-        way.key = Some(key.key().clone());
-        way.slot = found.unwrap_or(ABSENT_SLOT);
-        found
+        set.ways[replace] = SlotCacheWay {
+            epoch: self.epoch,
+            task: 0,
+            hash: key.hash,
+            key: Some(key.key().clone()),
+            slot: found.unwrap_or(ABSENT_SLOT),
+            local: 0,
+        };
+        self.replacements += 1;
+        (at, replace)
     }
 }
 
@@ -1052,7 +1142,7 @@ impl TaskRecorder {
         self.query_scope.take();
         self.saved.take();
         TaskRecording {
-            keys: worker.keys,
+            keys: worker.keys.seal(),
             evaluations: task.evaluations,
             read_pool: task.read_pool,
             #[cfg(test)]
@@ -1077,7 +1167,7 @@ impl Drop for TaskRecorder {
 /// What a task recorded: its evaluations, in the order they ended, with the
 /// entries their logs name, and every key it wrote.
 pub(crate) struct TaskRecording {
-    keys: WorkerKeys,
+    keys: SealedKeys,
     evaluations: Vec<(EndedEvaluation, bool)>,
     read_pool: Vec<KeyIdx>,
     #[cfg(test)]
@@ -1121,7 +1211,7 @@ impl TaskRecording {
         if !self.keys.known_live(table) {
             return None;
         }
-        let slots = self.keys.slots(new_slots);
+        let slots = self.keys.into_slots(new_slots);
         let read_pool = self.read_pool;
         Some(
             self.evaluations
@@ -1149,8 +1239,9 @@ impl TaskRecording {
         if !self.keys.known_live(table) {
             return None;
         }
-        let slots = self.keys.slots(new_slots);
-        let written_slots = self.keys.written_slots(&slots, table);
+        let written = self.keys.take_written();
+        let slots = self.keys.into_slots(new_slots);
+        let written_slots = written.slots(&slots, table);
         for slot in &mut self.read_pool {
             *slot = slots[*slot as usize];
         }
@@ -1859,15 +1950,13 @@ mod tests {
             |_| 17,
         );
         assert_eq!(result.evaluation.evaluation.log, vec![0, 1, 1]);
-        assert_eq!(result.evaluation.evaluation.named_reads.len(), 1);
+        assert_eq!(result.evaluation.keys.named_reads.len(), 1);
         let mut graph = recover(snapshot);
         let mut table = graph.lend_keys();
         assert!(result.evaluation.validate_table(&table, |_, _| Some(17)));
         let evaluation = result.evaluation.canonicalise(&mut table).unwrap();
-        assert_eq!(
-            evaluation.named_reads.iter().next().unwrap().slot,
-            evaluation.log[1]
-        );
+        assert_eq!(evaluation.log[1], evaluation.log[2]);
+        assert_ne!(evaluation.log[0], evaluation.log[1]);
         derivation::lend_keys(table);
         let _recording = derivation::resume(evaluation);
         derivation::end();

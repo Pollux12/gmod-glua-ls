@@ -123,7 +123,7 @@ struct DependencySiteLocation {
 pub struct LuaDependencyIndex {
     dependencies: CowShards<FileId, HashSet<FileId>>,
     dependency_kinds: CowShards<FileId, HashMap<FileId, HashSet<LuaDependencyKind>>>,
-    dependency_callers_by_target: CowCell<HashMap<FileId, HashSet<FileId>>>,
+    dependency_callers_by_target: CowShards<FileId, HashSet<FileId>>,
     dependency_sites: CowShards<FileId, Vec<LuaDependencySite>>,
     resolved_sites_by_target: CowShards<FileId, Vec<DependencySiteLocation>>,
     /// Normalized target path key -> unresolved callers.
@@ -1061,9 +1061,7 @@ mod tests {
 crate::db_index::cow_shards::task_fork_fields!(LuaDependencyIndex {
     dependencies,
     dependency_kinds,
-    dependency_callers_by_target => |current, frozen, fork| {
-        crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::merge_set)
-    },
+    dependency_callers_by_target => crate::db_index::cow_shards::merge_set,
     dependency_sites,
     resolved_sites_by_target => crate::db_index::cow_shards::merge_list,
     unresolved_dependents_by_path_key => crate::db_index::cow_shards::merge_set,

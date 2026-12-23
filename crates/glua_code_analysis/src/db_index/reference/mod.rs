@@ -64,12 +64,12 @@ pub struct LuaReferenceIndex {
     /// Member-key references derivations found once a key was inferred, with
     /// how many derivations hold each; kept apart from what the source layer
     /// indexed so a re-run retracts exactly its own.
-    derived_index_reference: CowCell<HashMap<LuaMemberKey, HashMap<(FileId, LuaSyntaxId), usize>>>,
+    derived_index_reference: CowShards<LuaMemberKey, HashMap<(FileId, LuaSyntaxId), usize>>,
     /// Incremental multiset fingerprint of the derived references in each file.
-    derived_file_fingerprints: CowCell<HashMap<FileId, Fingerprint>>,
+    derived_file_fingerprints: CowShards<FileId, Fingerprint>,
     /// The member-key references each derivation added.
     derived_index_reference_holders:
-        CowCell<HashMap<DerivationId, Vec<(LuaMemberKey, FileId, LuaSyntaxId)>>>,
+        CowShards<DerivationId, Vec<(LuaMemberKey, FileId, LuaSyntaxId)>>,
 }
 
 impl Default for LuaReferenceIndex {

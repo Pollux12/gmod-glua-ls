@@ -229,6 +229,22 @@ impl Parked {
     }
 }
 
+const LEVEL_STRIDE: u8 = 45;
+
+pub(super) fn exp_tier() -> u8 {
+    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        std::env::var("EXP_TIER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    });
+    *MODE
+}
+
+fn exp_tier_phases() -> u8 {
+    exp_tier().saturating_sub(1)
+}
+
 /// Queued derivations in the order a round takes them.
 #[derive(Default)]
 struct Queue {
@@ -266,8 +282,33 @@ impl Queue {
         }
     }
 
+    fn level(&self, id: DerivationId) -> u8 {
+        let phases = exp_tier_phases();
+        if phases == 0 || id.file_id == crate::FileId::VIRTUAL {
+            return id.kind.rank()
+                + if phases > 0 && self.file_tiers.is_some() {
+                    phases * LEVEL_STRIDE
+                } else {
+                    0
+                };
+        }
+        match self.file_tiers.as_deref() {
+            Some(tiers) => {
+                let tier = tiers.get(id.file_id.id as usize).copied().unwrap_or(5);
+                tier.saturating_sub(1).min(phases) * LEVEL_STRIDE + id.kind.rank()
+            }
+            None => id.kind.rank(),
+        }
+    }
+
+    /// The entries of phases before that of `level`.
+    fn holds_before_phase_of(&self, level: u8) -> bool {
+        self.first_rank()
+            .is_some_and(|first| first / LEVEL_STRIDE < level / LEVEL_STRIDE)
+    }
+
     fn entry(&self, id: DerivationId, reason: Reason) -> (u8, Reason, u64, DerivationId) {
-        (id.kind.rank(), reason, self.file_key(id.file_id), id)
+        (self.level(id), reason, self.file_key(id.file_id), id)
     }
 
     /// Queues `id`; a changed entry stays changed.
@@ -1087,8 +1128,8 @@ impl Engine {
             && self.task != Some(id.file_id)
             && !self.cycle_members.contains(&id)
             && self.superstep_sweep.is_some_and(|(rank, cut)| {
-                id.kind.rank() < rank
-                    || (id.kind.rank() == rank
+                self.worklist.level(id) < rank
+                    || (self.worklist.level(id) == rank
                         && cut.is_none_or(|cut| self.worklist.file_key(id.file_id) < cut))
             })
         {
@@ -1099,7 +1140,7 @@ impl Engine {
             self.worklist.insert(id, reason);
             return;
         };
-        if self.worklist.schedule == Schedule::Deferred || id.kind.rank() < cursor.kind.rank() {
+        if self.worklist.schedule == Schedule::Deferred || self.worklist.level(id) < self.worklist.level(cursor) {
             self.next_round.insert(id, reason);
         } else if cursor_reason.is_some_and(|cursor_reason| {
             !self.cycle_members.contains(&id)
@@ -1109,6 +1150,18 @@ impl Engine {
             self.next_round.insert(id, reason);
         } else {
             self.worklist.insert(id, reason);
+        }
+    }
+
+    pub(super) fn set_file_tiers(&mut self, tiers: std::sync::Arc<[u8]>) {
+        self.file_tiers = Some(tiers.clone());
+        for queue in [&mut self.worklist, &mut self.next_round] {
+            let schedule = queue.schedule;
+            let previous =
+                std::mem::replace(queue, Queue::with_tiers(schedule, Some(tiers.clone())));
+            for (id, reason) in previous.reasons {
+                queue.insert(id, reason);
+            }
         }
     }
 
@@ -1760,6 +1813,19 @@ impl Engine {
             self.file_queries(db);
             let interrupted = slice.yields() && self.interrupted();
             let on_workers = self.superstep == SuperstepMode::Workers && !self.serial_stage;
+            if exp_tier_phases() > 0
+                && self.carried.is_empty()
+                && let Some(first) = self.worklist.first_rank()
+                && self.next_round.holds_before_phase_of(first)
+            {
+                while self.next_round.holds_before_phase_of(first) {
+                    if let Some((id, reason)) = self.next_round.pop_first() {
+                        self.worklist.insert(id, reason);
+                    }
+                }
+                self.cursor = None;
+                self.superstep_sweep = None;
+            }
             if !on_workers {
                 self.requeue_carried();
             }
@@ -1979,7 +2045,7 @@ impl Engine {
             self.requeue(serial);
             let rank = plans
                 .first()
-                .map(|plan| plan.groups[0].members[0].kind.rank())?;
+                .map(|plan| self.worklist.level(plan.groups[0].members[0]))?;
             self.stats.supersteps += 1;
             return Some(Superstep {
                 rank,
@@ -2003,11 +2069,11 @@ impl Engine {
         let entries_limit = {
             #[cfg(test)]
             {
-                TEST_SUPERSTEP_ENTRIES.with(|limit| limit.get().unwrap_or(SUPERSTEP_ENTRIES))
+                TEST_SUPERSTEP_ENTRIES.with(|limit| limit.get().unwrap_or(superstep_entries()))
             }
             #[cfg(not(test))]
             {
-                SUPERSTEP_ENTRIES
+                superstep_entries()
             }
         };
         let (taken, cut) = crate::profile::phase("dispatch: take rank", || {
@@ -2062,9 +2128,9 @@ impl Engine {
                 }
             }
             if !groups.is_empty() {
-                let shard_min = if rank == DerivationKind::DynamicFieldWrite.rank() {
+                let shard_min = if rank % LEVEL_STRIDE == DerivationKind::DynamicFieldWrite.rank() {
                     Some((32usize, 16usize))
-                } else if rank == DerivationKind::CallTarget.rank() {
+                } else if rank % LEVEL_STRIDE == DerivationKind::CallTarget.rank() {
                     Some((192usize, 128usize))
                 } else {
                     None
@@ -2133,6 +2199,9 @@ impl Engine {
             touched_files.push(*file_id);
         }
         if let Some(tasks) = tasks {
+            if releases_before_install(rank) {
+                recipe.release_file_caches(rank, &self.finished_files(rank, &plans, &tasks));
+            }
             self.install_tasks(db, recipe, slice, rank, plans, tasks);
         }
         let _root = crate::profile::PhaseGuard::new("superstep: root list");
@@ -2176,9 +2245,38 @@ impl Engine {
                     && !self.next_round.has_file_at(rank, file_id)
             });
             if !touched_files.is_empty() {
-                recipe.release_file_caches(rank, &touched_files);
+                recipe.release_file_caches(rank % LEVEL_STRIDE, &touched_files);
             }
         }
+    }
+
+    /// The files every group of whose plans ran, with nothing queued at `rank`.
+    fn finished_files(
+        &self,
+        rank: u8,
+        plans: &[TaskPlan],
+        tasks: &StartedTasks,
+    ) -> Vec<crate::FileId> {
+        let ran_all = |at: usize, plan: &TaskPlan| {
+            let outcome = tasks.outcomes.as_ref().and_then(|ran| ran[at].0.as_ref());
+            outcome.is_some_and(|outcome| outcome.groups.len() == plan.groups.len())
+        };
+        let (finished, cut) = plans
+            .iter()
+            .enumerate()
+            .partition::<Vec<_>, _>(|(at, plan)| ran_all(*at, plan));
+        let cut = cut
+            .into_iter()
+            .flat_map(|(_, plan)| plan.files())
+            .collect::<FxHashSet<_>>();
+        let mut files = finished
+            .into_iter()
+            .flat_map(|(_, plan)| plan.files())
+            .filter(|file_id| !cut.contains(file_id) && !self.worklist.has_file_at(rank, *file_id))
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        files.dedup();
+        files
     }
 
     /// Whether `id`'s group already ran in the root list running now.
@@ -2923,7 +3021,7 @@ impl Engine {
         file_id: crate::FileId,
         entries: Vec<(DerivationId, Reason)>,
     ) -> Vec<DerivationId> {
-        let mut local = Queue::new(self.worklist.schedule);
+        let mut local = Queue::with_tiers(self.worklist.schedule, self.file_tiers.clone());
         for (id, reason) in entries {
             if !self.ran_in_root_list(id) {
                 local.insert(id, reason);
@@ -5977,6 +6075,25 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
 const SUPERSTEP_ENTRIES: usize = 65_536;
+
+fn superstep_entries() -> usize {
+    static ENTRIES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ENTRIES.get_or_init(|| {
+        std::env::var("EXP_SUPERSTEP_ENTRIES")
+            .ok()
+            .and_then(|entries| entries.parse().ok())
+            .unwrap_or(SUPERSTEP_ENTRIES)
+    })
+}
+
+/// Whether a superstep at `rank` lets go of the memos of the files it finished
+/// before it installs what they wrote, rather than after.
+fn releases_before_install(rank: u8) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EXP_EARLY_RELEASE").is_some())
+        && rank != DerivationKind::DynamicFieldWrite.rank()
+        && rank != DerivationKind::NetFlows.rank()
+}
 
 /// The distinct files one worker superstep takes at most.
 const SUPERSTEP_MAX_FILES: usize = 4096;

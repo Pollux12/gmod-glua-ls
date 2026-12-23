@@ -363,6 +363,12 @@ impl Recipes {
 
 const CACHE_SHARDS: usize = 64;
 
+fn drop_with_task() -> bool {
+    static DROP: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("EXP_DROP_TASK").is_some());
+    *DROP
+}
+
 struct ActiveFileTask {
     file_id: FileId,
     cache: Option<crate::LuaInferCache>,
@@ -837,7 +843,9 @@ impl super::engine::Recipe for Recipes {
                             .as_mut()
                             .and_then(|ctx| ctx.infer_manager.take_file(task.file_id))
                     });
-                    if let Some(mut cache) = cache {
+                    if let Some(mut cache) = cache
+                        && !drop_with_task()
+                    {
                         cache.park();
                         self.recipes
                             .cache_shard(task.file_id)

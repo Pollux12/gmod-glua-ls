@@ -488,9 +488,13 @@ impl Reanalysis {
     ) -> Self {
         let tiers = (schedule == engine::Schedule::Canonical && file_ids.len() >= 16)
             .then(|| file_schedule_tiers(db));
+        let tiered = tiers.is_some();
         let mut engine = engine::Engine::with_file_tiers(edits, schedule, tiers);
         engine.interrupt_with(interrupt);
         let pass = start_pass(db, &mut engine, file_ids, &mut scopes, HashSet::default());
+        if tiered && engine::exp_tier() > 0 {
+            engine.set_file_tiers(file_schedule_tiers(db));
+        }
         let mut reanalysis = Self {
             engine,
             pass,

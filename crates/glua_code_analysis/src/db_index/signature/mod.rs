@@ -82,9 +82,9 @@ pub struct LuaSignatureIndex {
     asserting_callee_names: CowShards<FileId, HashSet<SmolStr>>,
     asserting_callee_files: CowShards<SmolStr, HashSet<FileId>>,
     inferred_positive_guards: CowShards<LuaSignatureId, LuaInferredPositiveGuard>,
-    inferred_guard_owners: CowCell<HashMap<LuaSignatureId, LuaInferredGuardOwner>>,
-    inferred_guard_facts: CowCell<HashMap<LuaInferredGuardOwner, LuaInferredPositiveGuard>>,
-    inferred_guard_owners_by_file: CowCell<HashMap<FileId, HashSet<LuaInferredGuardOwner>>>,
+    inferred_guard_owners: CowShards<LuaSignatureId, LuaInferredGuardOwner>,
+    inferred_guard_facts: CowShards<LuaInferredGuardOwner, LuaInferredPositiveGuard>,
+    inferred_guard_owners_by_file: CowShards<FileId, HashSet<LuaInferredGuardOwner>>,
     payload_sources_by_holder: CowCell<HashMap<FileId, HashSet<FileId>>>,
     payload_holders_by_source: CowCell<HashMap<FileId, HashSet<FileId>>>,
     receiver_out_param_member_names: CowCell<HashMap<String, usize>>,
@@ -1530,15 +1530,9 @@ crate::db_index::cow_shards::task_fork_fields!(LuaSignatureIndex {
     asserting_callee_names => crate::db_index::cow_shards::merge_set,
     asserting_callee_files => crate::db_index::cow_shards::merge_set,
     inferred_positive_guards,
-    inferred_guard_owners => |current, frozen, fork| {
-        crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::refuse)
-    },
-    inferred_guard_facts => |current, frozen, fork| {
-        crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::refuse)
-    },
-    inferred_guard_owners_by_file => |current, frozen, fork| {
-        crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::merge_set)
-    },
+    inferred_guard_owners,
+    inferred_guard_facts,
+    inferred_guard_owners_by_file => crate::db_index::cow_shards::merge_set,
     payload_sources_by_holder,
     payload_holders_by_source,
     receiver_out_param_member_names,

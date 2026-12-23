@@ -3141,9 +3141,9 @@ fn log_recorded(evaluation: &mut Evaluation, slot: KeyIdx) {
 }
 
 /// Records a read of `key`, which `identity` names exactly: a repeat within
-/// the evaluation is one small-set probe instead of building and hashing the
-/// key. The identity must be unique to the key for as long as the recorded
-/// key lives.
+/// the evaluation, or the task running it, is one small-set probe instead of
+/// building and hashing the key. The identity must be unique to the key for as
+/// long as the recorded key lives.
 fn note_read_by(identity: (u8, u128), key: impl FnOnce() -> FactKey) {
     if UNTRACKED.with(|depth| depth.get() > 0) {
         return;
@@ -3151,6 +3151,16 @@ fn note_read_by(identity: (u8, u128), key: impl FnOnce() -> FactKey) {
     CURRENT.with(|current| {
         if let Some(evaluation) = current.borrow_mut().as_mut() {
             NOTED_READS.with(|count| count.set(count.get() + 1));
+            let mut key = Some(key);
+            if transport::with_keys(|worker| {
+                let key = key.take().expect("a key to record");
+                worker.record_identity(evaluation, identity, key);
+            })
+            .is_some()
+            {
+                return;
+            }
+            let Some(key) = key else { return };
             match evaluation.read_identities.get(&identity).copied() {
                 Some(slot) => log_recorded(evaluation, slot),
                 None => {
@@ -3175,14 +3185,34 @@ struct NamedRead {
     slot: KeyIdx,
 }
 
+impl NamedRead {
+    fn new(tag: u8, owner: u128, name: Option<&str>, slot: KeyIdx) -> Self {
+        Self {
+            tag,
+            owner,
+            name: name.map(SmolStr::new),
+            slot,
+        }
+    }
+
+    fn names(&self, tag: u8, owner: u128, name: Option<&str>) -> bool {
+        self.tag == tag && self.owner == owner && self.name.as_deref() == name
+    }
+
+    fn hash(&self) -> u64 {
+        named_read_hash(self.tag, self.owner, self.name.as_deref())
+    }
+}
+
 fn named_read_hash(tag: u8, owner: u128, name: Option<&str>) -> u64 {
     use std::hash::BuildHasher;
     rustc_hash::FxBuildHasher.hash_one((tag, owner, name))
 }
 
 /// Records a read of the key `key` builds, which the owner identity `owner`
-/// and `name` name exactly under `tag`: a repeat within the evaluation is one
-/// probe of a small table, without building the key or its name.
+/// and `name` name exactly under `tag`: a repeat within the evaluation, or the
+/// task running it, is one probe of a small table, without building the key or
+/// its name.
 fn note_named_read(tag: u8, owner: u128, name: Option<&str>, key: impl FnOnce() -> FactKey) {
     if UNTRACKED.with(|depth| depth.get() > 0) {
         return;
@@ -3193,27 +3223,29 @@ fn note_named_read(tag: u8, owner: u128, name: Option<&str>, key: impl FnOnce() 
             return;
         };
         NOTED_READS.with(|count| count.set(count.get() + 1));
+        let mut key = Some(key);
+        if transport::with_keys(|worker| {
+            let key = key.take().expect("a key to record");
+            worker.record_named(evaluation, (tag, owner, name), key);
+        })
+        .is_some()
+        {
+            return;
+        }
+        let Some(key) = key else { return };
         let hash = named_read_hash(tag, owner, name);
         let found = evaluation
             .named_reads
-            .find(hash, |read| {
-                read.tag == tag && read.owner == owner && read.name.as_deref() == name
-            })
+            .find(hash, |read| read.names(tag, owner, name))
             .map(|read| read.slot);
         match found {
             Some(slot) => log_recorded(evaluation, slot),
             None => {
                 let slot = record_read(evaluation, HashedKey::new(key())).unwrap_or(KeyIdx::MAX);
-                evaluation.named_reads.insert_unique(
-                    hash,
-                    NamedRead {
-                        tag,
-                        owner,
-                        name: name.map(SmolStr::new),
-                        slot,
-                    },
-                    |read| named_read_hash(read.tag, read.owner, read.name.as_deref()),
-                );
+                let read = NamedRead::new(tag, owner, name, slot);
+                evaluation
+                    .named_reads
+                    .insert_unique(hash, read, NamedRead::hash);
             }
         }
     });

@@ -304,7 +304,7 @@ pub struct LuaMemberIndex {
     filed_homes: CowShards<LuaMemberId, FiledHome>,
     /// Members `try_resolve_member` had to create itself, from a prefix
     /// type read mid-fixpoint.
-    deferred_index_expr_members: CowCell<HashSet<LuaMemberId>>,
+    deferred_index_expr_members: CowShardSet<LuaMemberId>,
     function_scope_ranges: CowCell<HashMap<FileId, FunctionScopes>>,
     member_function_scope_ranges: CowShards<LuaMemberId, TextRange>,
     /// The owner a table literal that initialises a global path resolves to:
@@ -3986,7 +3986,7 @@ crate::db_index::cow_shards::task_fork_fields!(LuaMemberIndex {
     owner_only_members,
     member_transfers,
     filed_homes,
-    deferred_index_expr_members => crate::db_index::cow_shards::merge_set,
+    deferred_index_expr_members,
     function_scope_ranges,
     member_function_scope_ranges,
     definition_site_owner,

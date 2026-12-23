@@ -5531,8 +5531,8 @@ impl PreparedRecord {
             |key| dropped.push(key),
             |key| added.push(key),
         );
-        let unchanged =
-            ops.is_empty() && unread.is_empty() && added.is_empty() && dropped.is_empty();
+        let same_reads = ops.iter().all(|(_, op)| matches!(op, ReaderOp::Seen(..)));
+        let unchanged = same_reads && added.is_empty() && dropped.is_empty();
         let record = (!unchanged).then(|| Record::new(reads.iter().map(|(key, _)| *key), &outputs));
         DiffedRecord {
             id,
