@@ -492,6 +492,10 @@ pub struct LuaInferCache {
         (smol_str::SmolStr, Option<crate::GmodStateMask>),
         Result<LuaType, InferFailReason>,
     >,
+    /// The table literals backing each class, with the
+    /// `DbIndex::type_structure_revision` they were found under.
+    pub(crate) local_class_tables_cache:
+        TrackedMap<LuaTypeDeclId, (u64, Option<Arc<[crate::LuaMemberOwner]>>)>,
     /// Memo for `local_class_table_member_ids`, keyed by class and member key.
     /// Each entry carries the `DbIndex::type_structure_revision` it was built
     /// against; a hit is valid only when the revision still matches. The
@@ -596,6 +600,7 @@ impl LuaInferCache {
             merged_member_type_cache: Default::default(),
             guard_member_key_cache: Default::default(),
             global_type_cache: Default::default(),
+            local_class_tables_cache: Default::default(),
             local_class_table_member_ids_cache: Default::default(),
             dynamic_field_type_cache: Default::default(),
             installed_binding_type_cache: Default::default(),
@@ -1152,6 +1157,7 @@ impl LuaInferCache {
         self.expr_var_ref_id_cache.clear_local();
         self.call_returns_never_cache.clear_local();
         self.asserting_callees_cache.clear_local();
+        self.local_class_tables_cache.clear_local();
         self.local_class_table_member_ids_cache.clear_local();
         self.dynamic_field_resolution_cache.clear_local();
         self.exact_table_member_cache.clear_local();
@@ -1277,6 +1283,7 @@ impl LuaInferCache {
             self_type_cache,
             dynamic_field_resolution_cache,
             exact_table_member_cache,
+            local_class_tables_cache,
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,
             installed_binding_type_cache,

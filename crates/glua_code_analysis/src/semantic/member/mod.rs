@@ -5,7 +5,7 @@ mod infer_raw_member;
 
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::{
     DbIndex, FileId, GmodStateMask, InFiled, LuaDecl, LuaInstanceKind, LuaMemberFeature,
@@ -141,6 +141,12 @@ pub(crate) fn local_class_table_member_ids(
     type_id: &LuaTypeDeclId,
     member_key: &LuaMemberKey,
 ) -> Vec<LuaMemberId> {
+    table_member_ids(db, &local_class_tables(db, type_id), member_key)
+}
+
+/// The table literals that back the class `type_id`: what the local
+/// declarations bound to it were initialised with.
+fn local_class_tables(db: &DbIndex, type_id: &LuaTypeDeclId) -> Vec<LuaMemberOwner> {
     let Some(type_decl) = db.get_type_index().get_type_decl(type_id) else {
         return Vec::new();
     };
@@ -159,51 +165,40 @@ pub(crate) fn local_class_table_member_ids(
         .get_location_flags()
         .map(|(file_id, _)| file_id)
         .collect();
-    let bound_decls: Vec<crate::LuaDeclId> = db
+    let mut bound_decls: Vec<crate::LuaDeclId> = db
         .get_type_index()
         .decls_bound_to_type(type_id, &class_files)
         .collect();
-    if bound_decls.is_empty() {
-        return Vec::new();
-    }
+    bound_decls.sort_by_key(|decl_id| (decl_id.file_id.id, decl_id.position));
+    bound_decls
+        .iter()
+        .filter_map(|decl_id| db.get_decl_index().get_decl(decl_id))
+        .filter_map(local_table_decl_member_owner)
+        .collect()
+}
 
-    let mut decls_by_file: FxHashMap<FileId, Vec<crate::LuaDeclId>> = FxHashMap::default();
-    for decl_id in bound_decls {
-        decls_by_file
-            .entry(decl_id.file_id)
-            .or_default()
-            .push(decl_id);
-    }
-    let mut files: Vec<FileId> = decls_by_file.keys().copied().collect();
-    files.sort_by_key(|file_id| file_id.id);
-
+fn table_member_ids(
+    db: &DbIndex,
+    tables: &[LuaMemberOwner],
+    member_key: &LuaMemberKey,
+) -> Vec<LuaMemberId> {
     let member_index = db.get_member_index();
     let mut member_ids = Vec::new();
-    for file_id in files {
-        let Some(decl_ids) = decls_by_file.get(&file_id) else {
+    for owner in tables {
+        let Some(member_item) = member_index.get_member_item(owner, member_key) else {
             continue;
         };
-        for decl_id in decl_ids {
-            let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
-                continue;
-            };
-            let Some(owner) = local_table_decl_member_owner(decl) else {
-                continue;
-            };
-            let Some(member_item) = member_index.get_member_item(&owner, member_key) else {
-                continue;
-            };
-            member_ids.extend(
-                member_item
-                    .get_member_ids()
-                    .into_iter()
-                    .filter(|member_id| {
-                        member_index
-                            .get_member(member_id)
-                            .is_some_and(|member| member.get_key() == member_key)
-                    }),
-            );
-        }
+        member_ids.extend(
+            member_item
+                .member_ids_slice()
+                .iter()
+                .copied()
+                .filter(|member_id| {
+                    member_index
+                        .get_member(member_id)
+                        .is_some_and(|member| member.get_key() == member_key)
+                }),
+        );
     }
 
     member_ids.sort_by_key(|member_id| {
@@ -217,6 +212,33 @@ pub(crate) fn local_class_table_member_ids(
     });
     member_ids.dedup();
     member_ids
+}
+
+/// [`local_class_tables`], or `None` when no table backs the class, looked up
+/// once for every key read from it.
+fn cached_local_class_tables(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    type_id: &LuaTypeDeclId,
+) -> Option<Arc<[LuaMemberOwner]>> {
+    let revision = db.type_structure_revision();
+    if let Some((cached_revision, tables)) =
+        cache.tracked_get(|cache| &mut cache.local_class_tables_cache, type_id)
+        && cached_revision == revision
+    {
+        return tables;
+    }
+
+    let frame = crate::db_index::derivation::open_frame();
+    let tables = local_class_tables(db, type_id);
+    let tables: Option<Arc<[LuaMemberOwner]>> = (!tables.is_empty()).then(|| tables.into());
+    cache.tracked_insert(
+        |cache| &mut cache.local_class_tables_cache,
+        type_id.clone(),
+        (revision, tables.clone()),
+        frame,
+    );
+    tables
 }
 
 /// Revision-gated memo for [`local_class_table_member_ids`].
@@ -234,6 +256,9 @@ pub(crate) fn cached_local_class_table_member_ids(
     type_id: &LuaTypeDeclId,
     member_key: &LuaMemberKey,
 ) -> Arc<Vec<LuaMemberId>> {
+    let Some(tables) = cached_local_class_tables(db, cache, type_id) else {
+        return Arc::default();
+    };
     let revision = db.type_structure_revision();
     let cache_key = (type_id.clone(), member_key.clone());
     if let Some((cached_revision, member_ids)) = cache.tracked_get(
@@ -245,7 +270,7 @@ pub(crate) fn cached_local_class_table_member_ids(
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let member_ids = Arc::new(local_class_table_member_ids(db, type_id, member_key));
+    let member_ids = Arc::new(table_member_ids(db, &tables, member_key));
     cache.tracked_insert(
         |cache| &mut cache.local_class_table_member_ids_cache,
         cache_key,
