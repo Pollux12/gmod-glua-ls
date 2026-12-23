@@ -11,7 +11,7 @@ mod type_visit_trait;
 mod types;
 
 use super::traits::LuaIndex;
-use crate::db_index::cow_shards::{CowCell, CowShards, ShardKey};
+use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards, ShardKey};
 use crate::db_index::derivation::{self, DerivationId, FactKey, Fingerprint};
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclId, LuaDeclSourceKey, LuaMemberId, LuaMemberOwner,
@@ -1550,7 +1550,7 @@ pub struct LuaTypeIndex {
     file_namespace: CowCell<HashMap<FileId, String>>,
     file_using_namespace: CowCell<HashMap<FileId, Vec<String>>>,
     file_types: CowCell<HashMap<FileId, Vec<LuaTypeDeclId>>>,
-    declaration_sites: CowCell<HashMap<FileId, HashMap<TextRange, LuaTypeDeclId>>>,
+    declaration_sites: CowFileMap<HashMap<TextRange, LuaTypeDeclId>>,
     full_name_type_map: CowShards<LuaTypeDeclId, LuaTypeDecl>,
     generic_params: CowCell<HashMap<LuaTypeDeclId, Vec<GenericParam>>>,
     /// Per-site alias contributions: decl id → declaration site → payload.
@@ -1570,7 +1570,7 @@ pub struct LuaTypeIndex {
     /// visits only its own edges instead of retaining over every edge in the
     /// workspace. One record per [`LuaTypeIndex::add_super_type`] write, kept
     /// in step with [`Self::supers`].
-    supers_by_file: CowCell<HashMap<FileId, Vec<(LuaTypeDeclId, InFiled<LuaSuperType>)>>>,
+    supers_by_file: CowFileMap<Vec<(LuaTypeDeclId, InFiled<LuaSuperType>)>>,
     /// Reverse super-type edges: base class id → direct subclass ids. Updated
     /// on every [`LuaTypeIndex::add_super_type`] write and pruned by declaring
     /// file when [`LuaIndex::remove_files`] drops super-type entries, so
@@ -1588,7 +1588,7 @@ pub struct LuaTypeIndex {
     type_bound_decls: CowShards<LuaTypeDeclId, HashSet<LuaDeclId>>,
     /// Each file's declarations initialised with a table literal, the only
     /// ones a class binding is kept for; a source fact of the file.
-    table_literal_decls: CowCell<HashMap<FileId, HashSet<LuaDeclId>>>,
+    table_literal_decls: CowFileMap<HashSet<LuaDeclId>>,
     types: CowShards<CompactTypeOwner, TypeFact>,
     cache_refs: TypeCacheRefIndex,
     fact_metadata: CowShards<CompactTypeOwner, LuaTypeFactMetadata>,
@@ -1619,7 +1619,7 @@ pub struct LuaTypeIndex {
     decl_scan_fingerprint: Fingerprint,
     /// Each owner's cache and metadata as the source layer left them; a reset
     /// restores these. See [`derivation::writes_source`].
-    source_types: CowCell<HashMap<CompactTypeOwner, (LuaTypeCache, Option<LuaTypeFactMetadata>)>>,
+    source_types: CowShards<CompactTypeOwner, (LuaTypeCache, Option<LuaTypeFactMetadata>)>,
     /// The locations the source layer declared each type decl at. Doc-time
     /// name resolution only sees these, so a class a derivation registers
     /// never changes how a file's annotations resolve.
@@ -2124,7 +2124,7 @@ impl LuaTypeIndex {
         locations: &[LuaDeclLocation],
     ) {
         derivation::note_write(|| FactKey::TypeFile(file_id));
-        let sites = self.declaration_sites.entry(file_id).or_default();
+        let sites = self.declaration_sites.get_or_insert_default(file_id);
         for location in locations {
             sites.insert(location.range, decl_id.clone());
         }
@@ -2497,8 +2497,7 @@ impl LuaTypeIndex {
             });
         } else {
             self.supers_by_file
-                .entry(file_id)
-                .or_default()
+                .get_or_insert_default(file_id)
                 .push((decl_id.clone(), entry.clone()));
         }
         let holders = self
@@ -4306,7 +4305,7 @@ impl LuaIndex for LuaTypeIndex {
             let Some(records) = self.supers_by_file.remove(&file_id) else {
                 continue;
             };
-            for (child_id, entry) in records {
+            for (child_id, entry) in records.iter() {
                 let edge = (child_id.clone(), entry.clone());
                 if let Some(holders) = self.super_holders.get_mut(&edge)
                     && let Some(at) = holders.iter().position(Option::is_none)
@@ -4320,16 +4319,16 @@ impl LuaIndex for LuaTypeIndex {
                 if let Some(base) = reverse_base(&entry.value.typ) {
                     affected_bases.insert(base);
                 }
-                let Some(supers) = self.supers.get_mut(&child_id) else {
+                let Some(supers) = self.supers.get_mut(child_id) else {
                     continue;
                 };
-                if let Some(at) = supers.iter().position(|existing| existing == &entry) {
+                if let Some(at) = supers.iter().position(|existing| existing == entry) {
                     supers.remove(at);
                     pruned_edges += 1;
-                    note_supers_written(&child_id, entry.file_id);
+                    note_supers_written(child_id, entry.file_id);
                 }
                 if supers.is_empty() {
-                    self.supers.remove(&child_id);
+                    self.supers.remove(child_id);
                 }
             }
         }
@@ -4582,9 +4581,10 @@ impl LuaTypeIndex {
             .keys()
             .chain(self.file_namespace.keys())
             .chain(self.file_using_namespace.keys())
+            .copied()
             .chain(self.declaration_sites.keys())
         {
-            derivation::note_write(|| FactKey::TypeFile(*file_id));
+            derivation::note_write(|| FactKey::TypeFile(file_id));
         }
         for decl_id in self.full_name_type_map.keys() {
             note_decl_written(decl_id);
@@ -5774,7 +5774,11 @@ mod batch_removal_tests {
                 })
             });
         }
-        let mut actual_edges = index.supers_by_file.clone();
+        let mut actual_edges = index
+            .supers_by_file
+            .iter()
+            .map(|(file_id, edges)| (file_id, edges.clone()))
+            .collect::<HashMap<_, _>>();
         for edges in actual_edges.values_mut() {
             edges.sort_by(|left, right| {
                 left.0.stable_cmp(&right.0).then_with(|| {
@@ -5782,7 +5786,7 @@ mod batch_removal_tests {
                 })
             });
         }
-        assert_eq!(*actual_edges, expected_edges);
+        assert_eq!(actual_edges, expected_edges);
     }
 
     /// Removing a file leaves exactly the state a fresh index built from the

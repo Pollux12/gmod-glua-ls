@@ -943,19 +943,17 @@ impl<K: ShardKey + Clone, V: Clone> CowShards<K, V> {
             .is_some_and(|shard| shard.contains_key(key))
     }
 
-    /// The shard holding `key` for writing, or `None` when it cannot hold it.
-    /// A fork copies the shard only when the key is there.
+    /// The shard holding `key` for writing, or `None` when it is not there: a
+    /// shard shared with another index is copied only to write to it.
     fn holding_shard_mut<Q>(&mut self, key: &Q) -> Option<&mut Shard<K, V>>
     where
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
         let at = slot_of(key);
-        let shard = self.shard(at)?;
-        if self.forked && !shard.contains_key(key) {
-            return None;
-        }
-        Some(self.shard_mut(at))
+        self.shard(at)?
+            .contains_key(key)
+            .then(|| self.shard_mut(at))
     }
 
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -1343,6 +1341,12 @@ impl<V> CowFileMap<V> {
             }
         }
         replaced
+    }
+}
+
+impl<V: PartialEq> PartialEq for CowFileMap<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
     }
 }
 
