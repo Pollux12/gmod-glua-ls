@@ -91,6 +91,16 @@ inherits = "release"
 debug = 2
 strip = "none"
 
+# Release code generation with an incremental cache, for repeated optimized
+# builds while working on performance. Build with `cargo build --profile perf`,
+# and take final numbers from `release` or `dist`: incremental builds split
+# code into more units and inline a little less.
+[profile.perf]
+inherits = "release"
+incremental = true
+debug = false
+strip = "none"
+
 # Lint configuration for the entire workspace
 [workspace.lints.clippy]
 # ==== Domain-Specific Allowances ====
