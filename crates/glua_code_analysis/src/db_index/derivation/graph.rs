@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::paged::{AtomicSparsePaged, PAGE, Paged, SparsePaged};
+use super::paged::{FingerprintPages, NO_GENERATION, PAGE, Paged, SparsePaged};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
@@ -571,39 +571,149 @@ impl SmallSlots {
     }
 }
 
-/// Ephemeral per-slot log/write stamps kept only while a reanalysis is active
-/// and freed once it finishes.
+/// Per-slot log/write stamps, each as [`StampPages`] shortens it.
 #[derive(Debug, Clone, Copy, Default)]
 struct SlotStamps {
     /// The stamp the key was last logged under; see [`KeyTable::log`].
-    stamp: u64,
+    stamp: u32,
     /// The stamp current when the key was last written.
-    written: u64,
+    written: u32,
 }
 
-/// Ephemeral per-slot fingerprint cache, freed once diagnostics go idle.
-#[derive(Debug)]
-struct FpSlot {
-    current: AtomicU64,
-    generation: AtomicU32,
+/// Ephemeral per-slot stamps kept only while a reanalysis is active and freed
+/// once it finishes. Each is stored as its distance from `base`: zero stays
+/// zero, `u64::MAX` is `u32::MAX`, and a stamp at or before `base` is held as
+/// the one after it.
+#[derive(Debug, Clone, Default)]
+struct StampPages {
+    pages: SparsePaged<SlotStamps>,
+    base: u64,
 }
 
-impl Default for FpSlot {
-    fn default() -> Self {
-        Self {
-            current: AtomicU64::new(0),
-            generation: AtomicU32::new(NO_GENERATION),
+/// How far before the stamp that sets it `base` lies: every evaluation still
+/// open began more recently than this.
+const STAMP_HISTORY: u64 = 1 << 31;
+
+impl StampPages {
+    fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    fn clear_and_free(&mut self) {
+        self.pages.clear_and_free();
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.pages.heap_bytes()
+    }
+
+    #[inline]
+    fn short(&mut self, stamp: u64) -> u32 {
+        if stamp == 0 {
+            return 0;
+        }
+        if stamp == u64::MAX {
+            return u32::MAX;
+        }
+        if self.pages.is_empty() {
+            self.base = stamp.saturating_sub(STAMP_HISTORY);
+        } else if stamp.saturating_sub(self.base) >= u64::from(u32::MAX) {
+            self.rebase(stamp.saturating_sub(STAMP_HISTORY));
+        }
+        stamp.saturating_sub(self.base).max(1) as u32
+    }
+
+    #[inline]
+    fn full(&self, short: u32) -> u64 {
+        match short {
+            0 => 0,
+            u32::MAX => u64::MAX,
+            short => self.base + u64::from(short),
         }
     }
-}
 
-impl Clone for FpSlot {
-    fn clone(&self) -> Self {
-        let generation = self.generation.load(Ordering::Acquire);
-        Self {
-            current: AtomicU64::new(self.current.load(Ordering::Relaxed)),
-            generation: AtomicU32::new(generation),
+    #[cold]
+    fn rebase(&mut self, base: u64) {
+        let moved = base - self.base;
+        let shift = |short: &mut u32| {
+            if !matches!(*short, 0 | u32::MAX) {
+                *short = u64::from(*short).saturating_sub(moved).max(1) as u32;
+            }
+        };
+        for stamps in self.pages.iter_mut() {
+            shift(&mut stamps.stamp);
+            shift(&mut stamps.written);
         }
+        self.base = base;
+    }
+
+    #[inline]
+    fn logged(&self, slot: KeyIdx) -> u64 {
+        self.pages
+            .get(slot as usize)
+            .map_or(0, |stamps| self.full(stamps.stamp))
+    }
+
+    #[inline]
+    fn written(&self, slot: KeyIdx) -> u64 {
+        self.pages
+            .get(slot as usize)
+            .map_or(0, |stamps| self.full(stamps.written))
+    }
+
+    #[inline]
+    fn set_logged(&mut self, slot: KeyIdx, stamp: u64) {
+        let stamp = self.short(stamp);
+        self.pages.slot_mut(slot as usize).stamp = stamp;
+    }
+
+    #[inline]
+    fn set_written(&mut self, slot: KeyIdx, stamp: u64) {
+        let written = self.short(stamp);
+        self.pages.slot_mut(slot as usize).written = written;
+    }
+
+    /// Starts `slot` as never logged and written at `written`.
+    #[inline]
+    fn restart(&mut self, slot: KeyIdx, written: u64) {
+        let started = SlotStamps {
+            stamp: 0,
+            written: self.short(written),
+        };
+        if written != 0 {
+            *self.pages.slot_mut(slot as usize) = started;
+        } else if let Some(stamps) = self.pages.get_mut(slot as usize) {
+            *stamps = started;
+        }
+    }
+
+    /// Marks `slot` logged at `frame`, answering the stamp it was logged at
+    /// before, `None` if that is no earlier.
+    #[inline]
+    fn log(&mut self, slot: KeyIdx, frame: u64) -> Option<u64> {
+        let short = self.short(frame);
+        let before = self.logged(slot);
+        if before >= frame {
+            return None;
+        }
+        self.pages.slot_mut(slot as usize).stamp = short;
+        Some(before)
+    }
+
+    fn forget_logged(&mut self, slot: KeyIdx) {
+        if let Some(stamps) = self.pages.get_mut(slot as usize) {
+            stamps.stamp = 0;
+        }
+    }
+
+    /// Marks the sorted `slots` written at `stamp`.
+    fn set_all_written(&mut self, slots: &[KeyIdx], stamp: u64) {
+        let written = self.short(stamp);
+        self.pages.par_update_sorted(
+            slots,
+            |slot| *slot as usize,
+            |stamps| stamps.written = written,
+        );
     }
 }
 
@@ -625,7 +735,6 @@ impl KeySlot {
     }
 }
 
-const NO_GENERATION: u32 = u32::MAX;
 const NO_PRODUCER: DerivIdx = (1 << 29) - 1;
 /// The mark of a key whose producers past the first are in
 /// [`KeyTable::more_producers`].
@@ -2178,17 +2287,17 @@ const _: () = assert!(std::mem::size_of::<DerivSlot>() == 32);
 pub struct KeyTable {
     /// Each live slot, found by its key's hash: the key itself is kept only
     /// in its slot.
-    key_slots: HashTable<FiledKey>,
+    key_slots: HashTable<KeyIdx>,
     keys: Paged<KeySlot>,
     /// Per-slot first producer ([`NO_PRODUCER`]: none) in the low 29 bits
     /// under [`MORE_PRODUCERS`], [`WINDOWED`] and [`HELD`].
     marks: Paged<u32>,
     /// Ephemeral log/write stamps for `keys`, allocated lazily per page and
     /// freed once reanalysis settles.
-    stamps: SparsePaged<SlotStamps>,
+    stamps: StampPages,
     /// Ephemeral cached fingerprints for `keys`, allocated lazily per 1024-slot
     /// page and freed once diagnostics go idle.
-    fp_cache: AtomicSparsePaged<FpSlot>,
+    fp_cache: FingerprintPages,
     fp_cache_enabled: bool,
     free_keys: Vec<KeyIdx>,
     retirement: Option<Arc<AtomicBool>>,
@@ -2218,8 +2327,8 @@ impl Default for KeyTable {
             key_slots: HashTable::new(),
             keys: Paged::default(),
             marks: Paged::default(),
-            stamps: SparsePaged::default(),
-            fp_cache: AtomicSparsePaged::default(),
+            stamps: StampPages::default(),
+            fp_cache: FingerprintPages::default(),
             fp_cache_enabled: true,
             free_keys: Vec::new(),
             retirement: None,
@@ -2235,24 +2344,19 @@ impl Default for KeyTable {
     }
 }
 
-/// A live slot in [`KeyTable::key_slots`], with the low half of its key's
-/// hash: probing and growing the index compare and rehash without reading
-/// the slot.
-#[derive(Debug, Clone, Copy)]
-struct FiledKey {
-    slot: KeyIdx,
-    hash: u32,
+/// The hash [`KeyTable::key_slots`] files a key under whose hash has `half`
+/// as its low half: its low bits are `half`'s, and its high bits mix all of
+/// it.
+fn spread_hash(half: u32) -> u64 {
+    u64::from(half).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-impl FiledKey {
-    fn half(key: &HashedKey) -> u32 {
-        key.hash as u32
-    }
-
-    /// The hash the index files `half` under: its low bits are `half`'s, and
-    /// its high bits mix all of it.
-    fn index_hash(half: u32) -> u64 {
-        u64::from(half).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+impl KeySlot {
+    /// The hash the slot is filed under, from the key it holds while filed.
+    fn index_hash(&self) -> u64 {
+        self.key
+            .as_ref()
+            .map_or(0, |key| spread_hash(HashedKey::hash_fact(key) as u32))
     }
 }
 
@@ -2384,24 +2488,43 @@ impl KeyTable {
 
     /// The slot `key` is interned to.
     pub(super) fn find(&self, key: &HashedKey) -> Option<KeyIdx> {
-        self.find_half(key.key(), FiledKey::half(key))
+        self.find_hashed(key.key(), key.hash() as u32)
     }
 
-    fn find_half(&self, key: &FactKey, half: u32) -> Option<KeyIdx> {
+    /// The slot of `key`, whose hash has `half` as its low half.
+    fn find_hashed(&self, key: &FactKey, half: u32) -> Option<KeyIdx> {
         self.key_slots
-            .find(FiledKey::index_hash(half), |filed| {
-                filed.hash == half && self.keys[filed.slot as usize].key.as_ref() == Some(key)
+            .find(spread_hash(half), |slot| {
+                self.keys[*slot as usize].key.as_ref() == Some(key)
             })
-            .map(|filed| filed.slot)
+            .copied()
+    }
+
+    /// Makes room in the index for one more key. Growing files every slot
+    /// again, so the hashes of their keys are taken on worker threads first.
+    fn reserve_key_slot(&mut self) {
+        use rayon::prelude::*;
+        if self.key_slots.len() < self.key_slots.capacity().max(PAGE) {
+            return;
+        }
+        let hashes = self
+            .keys
+            .pages()
+            .par_iter()
+            .map(|page| page.iter().map(KeySlot::index_hash).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        self.key_slots.reserve(1, |slot| {
+            hashes[*slot as usize / PAGE][*slot as usize % PAGE]
+        });
     }
 
     /// Unfiles the live `slot`, whose key is `key`, deferring positional list
     /// pruning to [`Self::flush_removed_positional`].
     fn unfile(&mut self, key: &FactKey, slot: KeyIdx, dirty_positional: &mut FxHashSet<FileId>) {
-        let index_hash = FiledKey::index_hash(HashedKey::hash_fact(key) as u32);
+        let index_hash = spread_hash(HashedKey::hash_fact(key) as u32);
         if let Ok(entry) = self
             .key_slots
-            .find_entry(index_hash, |filed| filed.slot == slot)
+            .find_entry(index_hash, |filed| *filed == slot)
         {
             entry.remove();
         }
@@ -2494,19 +2617,16 @@ impl KeyTable {
     /// base.
     fn intern_created(&mut self, key: HashedKey, now: u64) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
-        let half = FiledKey::half(&key);
-        let hash = FiledKey::index_hash(half);
+        self.reserve_key_slot();
         let slot = {
             let keys = &self.keys;
             match self.key_slots.entry(
-                hash,
-                |filed| {
-                    filed.hash == half && keys[filed.slot as usize].key.as_ref() == Some(key.key())
-                },
-                |filed| FiledKey::index_hash(filed.hash),
+                spread_hash(key.hash() as u32),
+                |slot| keys[*slot as usize].key.as_ref() == Some(key.key()),
+                |slot| keys[*slot as usize].index_hash(),
             ) {
                 hashbrown::hash_table::Entry::Occupied(entry) => {
-                    return (entry.get().slot, None);
+                    return (*entry.get(), None);
                 }
                 hashbrown::hash_table::Entry::Vacant(vacant) => {
                     let slot = match self.free_keys.pop() {
@@ -2521,7 +2641,7 @@ impl KeyTable {
                             idx
                         }
                     };
-                    vacant.insert(FiledKey { slot, hash: half });
+                    vacant.insert(slot);
                     slot
                 }
             }
@@ -2537,18 +2657,11 @@ impl KeyTable {
             }
         }
         entry.key = Some(key.key);
-        if now != 0 {
-            let stamps = self.stamps.slot_mut(slot as usize);
-            stamps.stamp = 0;
-            stamps.written = now;
-        } else if let Some(stamps) = self.stamps.get_mut(slot as usize) {
-            stamps.stamp = 0;
-            stamps.written = 0;
-        }
+        self.stamps.restart(slot, now);
         if self.fp_cache_enabled {
             self.fp_cache.ensure_len(self.keys.len());
             if let Some(fp) = self.fp_cache.get_existing(slot as usize) {
-                fp.generation.store(NO_GENERATION, Ordering::Relaxed);
+                fp.forget();
             }
         }
         let base = base.map(|base| {
@@ -2618,12 +2731,12 @@ impl KeyTable {
 
     #[inline]
     fn stamp_of(&self, slot: KeyIdx) -> u64 {
-        self.stamps.get(slot as usize).map_or(0, |s| s.stamp)
+        self.stamps.logged(slot)
     }
 
     #[inline]
     fn written_of(&self, slot: KeyIdx) -> u64 {
-        self.stamps.get(slot as usize).map_or(0, |s| s.written)
+        self.stamps.written(slot)
     }
 
     #[inline]
@@ -2637,14 +2750,14 @@ impl KeyTable {
     pub(super) fn mark_written(&mut self, key: &HashedKey, now: u64) {
         if let Some(slot) = self.find(key) {
             self.last_written = self.last_written.max(now);
-            self.stamps.slot_mut(slot as usize).written = now;
+            self.stamps.set_written(slot, now);
             for derived in self
                 .derived
                 .get(&slot)
                 .into_iter()
                 .flat_map(|d| d.slots.as_slice())
             {
-                self.stamps.slot_mut(*derived as usize).written = now;
+                self.stamps.set_written(*derived, now);
             }
         }
     }
@@ -2657,14 +2770,14 @@ impl KeyTable {
         };
         let logged = self.stamp_of(slot) >= since;
         self.last_written = self.last_written.max(now);
-        self.stamps.slot_mut(slot as usize).written = now;
+        self.stamps.set_written(slot, now);
         for derived in self
             .derived
             .get(&slot)
             .into_iter()
             .flat_map(|d| d.slots.as_slice())
         {
-            self.stamps.slot_mut(*derived as usize).written = now;
+            self.stamps.set_written(*derived, now);
         }
         logged
     }
@@ -2678,8 +2791,7 @@ impl KeyTable {
         }
         self.last_written = self.last_written.max(now);
         slots.par_sort_unstable();
-        self.stamps
-            .par_update_sorted(slots, |slot| *slot as usize, |s| s.written = now);
+        self.stamps.set_all_written(slots, now);
     }
 
     /// Marks `key`, and every key read out of it, written at stamp `now` by an
@@ -2697,9 +2809,9 @@ impl KeyTable {
             .into_iter()
             .flat_map(|d| d.slots.as_slice());
         for slot in std::iter::once(&slot).chain(derived) {
-            let stamps = self.stamps.slot_mut(*slot as usize);
-            self.windows.entry(*slot).or_insert(stamps.written);
-            stamps.written = now;
+            let written = self.stamps.written(*slot);
+            self.windows.entry(*slot).or_insert(written);
+            self.stamps.set_written(*slot, now);
             self.marks[*slot as usize] |= WINDOWED;
         }
     }
@@ -2716,7 +2828,7 @@ impl KeyTable {
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
-            self.stamps.slot_mut(*slot as usize).written = *before;
+            self.stamps.set_written(*slot, *before);
             let derived = self
                 .derived
                 .get(slot)
@@ -2724,7 +2836,7 @@ impl KeyTable {
                 .flat_map(|d| d.slots.as_slice());
             for derived in derived {
                 if let Some(before) = windows.get(derived) {
-                    self.stamps.slot_mut(*derived as usize).written = *before;
+                    self.stamps.set_written(*derived, *before);
                 }
             }
         }
@@ -2744,9 +2856,9 @@ impl KeyTable {
             .into_iter()
             .flat_map(|d| d.slots.as_slice());
         for slot in std::iter::once(&slot).chain(derived) {
-            let stamps = self.stamps.slot_mut(*slot as usize);
-            self.held.entry(*slot).or_insert(stamps.written);
-            stamps.written = now;
+            let written = self.stamps.written(*slot);
+            self.held.entry(*slot).or_insert(written);
+            self.stamps.set_written(*slot, now);
             self.marks[*slot as usize] |= HELD;
         }
     }
@@ -2763,7 +2875,7 @@ impl KeyTable {
             if key.base().is_some() || !unchanged(&HashedKey::new(key.clone())) {
                 continue;
             }
-            self.stamps.slot_mut(*slot as usize).written = *before;
+            self.stamps.set_written(*slot, *before);
             let derived = self
                 .derived
                 .get(slot)
@@ -2771,7 +2883,7 @@ impl KeyTable {
                 .flat_map(|d| d.slots.as_slice());
             for derived in derived {
                 if let Some(before) = held.get(derived) {
-                    self.stamps.slot_mut(*derived as usize).written = *before;
+                    self.stamps.set_written(*derived, *before);
                 }
             }
         }
@@ -2928,9 +3040,9 @@ impl KeyTable {
     /// Puts back the log stamp a nested evaluation overwrote.
     pub(super) fn restore_log_stamp(&mut self, slot: KeyIdx, stamp: u64) {
         if stamp != 0 {
-            self.stamps.slot_mut(slot as usize).stamp = stamp;
-        } else if let Some(stamps) = self.stamps.get_mut(slot as usize) {
-            stamps.stamp = 0;
+            self.stamps.set_logged(slot, stamp);
+        } else {
+            self.stamps.forget_logged(slot);
         }
     }
 
@@ -2946,13 +3058,8 @@ impl KeyTable {
         evaluation: u64,
     ) -> (Option<bool>, bool) {
         let is_query = self.keys[slot as usize].is_query();
-        let stamps = self.stamps.slot_mut(slot as usize);
-        if stamps.stamp >= frame {
-            return (None, is_query);
-        }
-        let first = stamps.stamp < evaluation;
-        stamps.stamp = frame;
-        (Some(first), is_query)
+        let logged = self.stamps.log(slot, frame);
+        (logged.map(|before| before < evaluation), is_query)
     }
 }
 
@@ -2990,7 +3097,7 @@ pub struct ReaderGraph {
     /// re-analysed.
     foreign_producers: FxHashMap<FileId, FxHashMap<DerivIdx, u32>>,
     /// Cached fingerprints taken in an older generation are forgotten.
-    generation: u32,
+    generation: u16,
     /// Slots [`Self::file_viewed_part`] left unreferenced, kept until every
     /// viewed record naming the graph as it stood is filed.
     held_releases: Vec<KeyIdx>,
@@ -3112,7 +3219,7 @@ impl ReaderGraph {
                     bytes + record.heap_bytes(),
                 )
             });
-        let key_map = hash_table_bytes(table.key_slots.capacity(), size_of::<FiledKey>());
+        let key_map = hash_table_bytes(table.key_slots.capacity(), size_of::<KeyIdx>());
         let key_slots = table.keys.capacity() * size_of::<KeySlot>()
             + table.marks.capacity() * size_of::<u32>()
             + table.stamps.heap_bytes()
@@ -3274,12 +3381,11 @@ impl ReaderGraph {
         let Some(fp) = self.table.fp_cache.get_or_init(slot as usize) else {
             return fingerprint(self.key(slot));
         };
-        if fp.generation.load(Ordering::Acquire) == self.generation {
-            return fp.current.load(Ordering::Relaxed);
+        if let Some(cached) = fp.get(self.generation) {
+            return cached;
         }
         let current = fingerprint(self.key(slot));
-        fp.current.store(current, Ordering::Relaxed);
-        fp.generation.store(self.generation, Ordering::Release);
+        fp.set(self.generation, current);
         current
     }
 
@@ -3305,7 +3411,7 @@ impl ReaderGraph {
 
     fn forget_slot_fingerprint(&self, slot: KeyIdx) {
         if let Some(fp) = self.table.fp_cache.get_existing(slot as usize) {
-            fp.generation.store(NO_GENERATION, Ordering::Relaxed);
+            fp.forget();
         }
     }
 
@@ -3374,18 +3480,17 @@ impl ReaderGraph {
     /// Forgets every cached fingerprint.
     pub fn forget_fingerprints(&mut self) {
         self.generation = (self.generation + 1) % NO_GENERATION;
+        if self.generation == 0 {
+            self.table.fp_cache.clear_and_free();
+        }
         self.table.ensure_fp_cache();
     }
 
     /// Every key whose fingerprint is cached, with it.
     pub fn cached_fingerprints(&self) -> impl Iterator<Item = (&FactKey, Fingerprint)> {
         self.table.fp_cache.iter_existing().filter_map(|(idx, fp)| {
-            (fp.generation.load(Ordering::Acquire) == self.generation).then(|| {
-                Some((
-                    self.table.keys.get(idx)?.key.as_ref()?,
-                    fp.current.load(Ordering::Relaxed),
-                ))
-            })?
+            let current = fp.get(self.generation)?;
+            Some((self.table.keys.get(idx)?.key.as_ref()?, current))
         })
     }
 
@@ -3652,7 +3757,6 @@ impl ReaderGraph {
         let mut ids = FxHashSet::with_capacity_and_hasher(records.len(), Default::default());
         let distinct = records.iter().all(|record| ids.insert(record.id));
         drop(ids);
-        let mut ops = Vec::with_capacity(records.len());
         let mut unsorted_files = FxHashSet::default();
         if distinct {
             let known = crate::profile::phase("records: kept known", || {
@@ -3661,42 +3765,52 @@ impl ReaderGraph {
                     .map(|record| self.deriv_slot(&record.id))
                     .collect::<Vec<_>>()
             });
-            let prepared = crate::profile::phase("records: kept prepare", || {
-                records
-                    .into_iter()
-                    .zip(known)
-                    .map(|(record, known)| {
+            let mut records = records.into_iter().zip(known).peekable();
+            while records.peek().is_some() {
+                let prepared = crate::profile::phase("records: kept prepare", || {
+                    let mut prepared = Vec::new();
+                    let mut reads = 0;
+                    while reads < FILED_READS
+                        && let Some((record, known)) = records.next()
+                    {
+                        reads += record.reads.len();
                         let now = stamp();
                         let deriv = known.unwrap_or_else(|| self.new_derivation(record.id));
-                        self.prepare_kept(record, deriv, now)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let (derivations, table) = (&self.derivations, &self.table);
-            let diffed = crate::profile::phase("records: kept diff", || {
-                prepared
-                    .into_par_iter()
-                    .map(|prepared| {
-                        let old = derivations[prepared.deriv as usize].record.as_ref();
-                        prepared.diff(old, Some(table))
-                    })
-                    .collect::<Vec<_>>()
-            });
-            crate::profile::phase("records: kept finish", || {
-                for diffed in diffed {
-                    ops.push(
-                        self.finish_kept(
-                            diffed,
-                            released,
-                            Some(&mut unsorted_files),
-                            false,
-                            dropped_producers.as_deref_mut(),
-                        )
-                        .1,
-                    );
-                }
-            });
+                        prepared.push(self.prepare_kept(record, deriv, now));
+                    }
+                    prepared
+                });
+                let (derivations, table) = (&self.derivations, &self.table);
+                let diffed = crate::profile::phase("records: kept diff", || {
+                    prepared
+                        .into_par_iter()
+                        .map(|prepared| {
+                            let old = derivations[prepared.deriv as usize].record.as_ref();
+                            prepared.diff(old, Some(table))
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let ops = crate::profile::phase("records: kept finish", || {
+                    diffed
+                        .into_iter()
+                        .map(|diffed| {
+                            self.finish_kept(
+                                diffed,
+                                released,
+                                Some(&mut unsorted_files),
+                                false,
+                                dropped_producers.as_deref_mut(),
+                            )
+                            .1
+                        })
+                        .collect::<Vec<_>>()
+                });
+                crate::profile::phase("records: apply reader ops", || {
+                    self.table.apply_reader_ops(ops)
+                });
+            }
         } else {
+            let mut ops = Vec::with_capacity(records.len());
             for record in records {
                 // A later record of the same derivation diffs against
                 // readers the earlier one's ops have yet to move.
@@ -3715,6 +3829,9 @@ impl ReaderGraph {
                     .1,
                 );
             }
+            crate::profile::phase("records: apply reader ops", || {
+                self.table.apply_reader_ops(ops)
+            });
         }
         for file in unsorted_files {
             self.by_file
@@ -3722,9 +3839,6 @@ impl ReaderGraph {
                 .expect("a filed record")
                 .sort_unstable();
         }
-        crate::profile::phase("records: apply reader ops", || {
-            self.table.apply_reader_ops(ops)
-        });
     }
 
     /// Interns the outputs of `record`, which is `deriv`'s, at `now`.
@@ -3938,7 +4052,7 @@ impl ReaderGraph {
         self.table
             .fp_cache
             .get_existing(slot as usize)
-            .is_some_and(|fp| fp.generation.load(Ordering::Acquire) == self.generation)
+            .is_some_and(|fp| fp.get(self.generation).is_some())
     }
 
     pub fn warm_reads(
@@ -5011,7 +5125,7 @@ impl ReaderGraph {
         key: &FactKey,
     ) -> impl Iterator<Item = DerivationId> + '_ {
         let hash = HashedKey::hash_fact(key) as u32;
-        self.producers_at(self.table.find_half(key, hash))
+        self.producers_at(self.table.find_hashed(key, hash))
             .chain(self.own_source_of(key, hash))
     }
 
@@ -5020,8 +5134,11 @@ impl ReaderGraph {
         &self,
         key: &FactKey,
     ) -> impl Iterator<Item = DerivationId> + '_ {
-        self.producers_at(self.table.find_half(key, HashedKey::hash_fact(key) as u32))
-            .filter(|id| id.kind != DerivationKind::Source)
+        self.producers_at(
+            self.table
+                .find_hashed(key, HashedKey::hash_fact(key) as u32),
+        )
+        .filter(|id| id.kind != DerivationKind::Source)
     }
 
     /// The source layer of the file owning `key`, if it writes the key.
@@ -5178,7 +5295,7 @@ impl ReaderGraph {
         };
         self.table.set_slot_mark(slot, HELD | WINDOWED, false);
         if !self.table.stamps.is_empty() {
-            self.table.stamps.slot_mut(slot as usize).written = u64::MAX;
+            self.table.stamps.set_written(slot, u64::MAX);
         }
         self.table.held.remove(&slot);
         self.table.windows.remove(&slot);
@@ -5454,6 +5571,10 @@ impl ReaderOp {
 }
 
 const READER_CHUNK: usize = 1 << 13;
+
+/// How many reads the records filed together come to before the changes they
+/// make to those reads' readers are applied.
+const FILED_READS: usize = 1 << 20;
 
 const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
 
@@ -7026,7 +7147,7 @@ mod tests {
         stamps.slot_mut(5_000_000).written = 99;
         assert_eq!(stamps.get(5_000_000).map(|s| s.written), Some(99));
         assert!(stamps.get(0).is_none());
-        // One 1024-slot page (~16 KiB) + outer page pointers (~80 KiB), nowhere near 80 MiB.
+        // One 1024-slot page (~8 KiB) + outer page pointers (~80 KiB), nowhere near 80 MiB.
         assert!(stamps.heap_bytes() < 256 * 1024);
 
         let mut slots = vec![10, 5_000_001, 2_048, 12];
@@ -7040,5 +7161,24 @@ mod tests {
         stamps.clear_and_free();
         assert!(stamps.is_empty());
         assert_eq!(stamps.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn stamps_further_apart_than_a_slot_holds_keep_their_order() {
+        let late = 3 * u64::from(u32::MAX);
+        let mut stamps = StampPages::default();
+        stamps.set_written(0, 10);
+        stamps.set_written(1, u64::MAX);
+        stamps.set_logged(2, 20);
+
+        stamps.set_written(3, late);
+        assert_eq!(stamps.written(3), late);
+        assert!((10..late).contains(&stamps.written(0)));
+        assert_eq!(stamps.written(1), u64::MAX);
+        assert_eq!(stamps.written(2), 0);
+
+        assert!(stamps.log(2, late + 1).is_some_and(|before| before < late));
+        assert_eq!(stamps.log(2, late + 1), None);
+        assert_eq!(stamps.logged(2), late + 1);
     }
 }
