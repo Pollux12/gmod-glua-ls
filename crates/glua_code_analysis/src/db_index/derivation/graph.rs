@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::key_index::{Claimed, KeyIndex};
 use super::paged::{FingerprintPages, PAGE, Paged, SparsePaged};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
@@ -2281,7 +2282,7 @@ const _: () = assert!(std::mem::size_of::<DerivSlot>() == 32);
 pub struct KeyTable {
     /// Each live slot, found by its key's hash: the key itself is kept only
     /// in its slot.
-    key_slots: HashTable<KeyIdx>,
+    key_slots: KeyIndex,
     keys: Paged<KeySlot>,
     /// Per-slot first producer ([`NO_PRODUCER`]: none) in the low 29 bits
     /// under [`MORE_PRODUCERS`], [`WINDOWED`] and [`HELD`].
@@ -2330,10 +2331,30 @@ enum KeyBase {
     New(HashedKey),
 }
 
+/// A slot for a new key: a freed one, or one more of `keys` and `marks`.
+fn take_slot(
+    free_keys: &mut Vec<KeyIdx>,
+    keys: &mut Paged<KeySlot>,
+    marks: &mut Paged<u32>,
+) -> KeyIdx {
+    match free_keys.pop() {
+        Some(slot) => {
+            marks[slot as usize] = NO_PRODUCER;
+            slot
+        }
+        None => {
+            let slot =
+                KeyIdx::try_from(keys.push(KeySlot::default())).expect("fewer than 2^32 fact keys");
+            marks.push(NO_PRODUCER);
+            slot
+        }
+    }
+}
+
 impl Default for KeyTable {
     fn default() -> Self {
         Self {
-            key_slots: HashTable::new(),
+            key_slots: KeyIndex::default(),
             keys: Paged::default(),
             marks: Paged::default(),
             stamps: StampPages::default(),
@@ -2353,19 +2374,12 @@ impl Default for KeyTable {
     }
 }
 
-/// The hash [`KeyTable::key_slots`] files a key under whose hash has `half`
-/// as its low half: its low bits are `half`'s, and its high bits mix all of
-/// it.
-fn spread_hash(half: u32) -> u64 {
-    u64::from(half).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
 impl KeySlot {
-    /// The hash the slot is filed under, from the key it holds while filed.
-    fn index_hash(&self) -> u64 {
+    /// The half of its key's hash the slot is filed under.
+    fn filed_half(&self) -> u32 {
         self.key
             .as_ref()
-            .map_or(0, |key| spread_hash(HashedKey::hash_fact(key) as u32))
+            .map_or(0, |key| HashedKey::hash_fact(key) as u32)
     }
 }
 
@@ -2502,41 +2516,16 @@ impl KeyTable {
 
     /// The slot of `key`, whose hash has `half` as its low half.
     fn find_hashed(&self, key: &FactKey, half: u32) -> Option<KeyIdx> {
-        self.key_slots
-            .find(spread_hash(half), |slot| {
-                self.keys[*slot as usize].key.as_ref() == Some(key)
-            })
-            .copied()
-    }
-
-    /// Makes room in the index for one more key. Growing files every slot
-    /// again, so the hashes of their keys are taken on worker threads first.
-    fn reserve_key_slot(&mut self) {
-        use rayon::prelude::*;
-        if self.key_slots.len() < self.key_slots.capacity().max(PAGE) {
-            return;
-        }
-        let hashes = self
-            .keys
-            .pages()
-            .par_iter()
-            .map(|page| page.iter().map(KeySlot::index_hash).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        self.key_slots.reserve(1, |slot| {
-            hashes[*slot as usize / PAGE][*slot as usize % PAGE]
-        });
+        self.key_slots.find(half, |slot| {
+            self.keys[slot as usize].key.as_ref() == Some(key)
+        })
     }
 
     /// Unfiles the live `slot`, whose key is `key`, deferring positional list
     /// pruning to [`Self::flush_removed_positional`].
     fn unfile(&mut self, key: &FactKey, slot: KeyIdx, dirty_positional: &mut FxHashSet<FileId>) {
-        let index_hash = spread_hash(HashedKey::hash_fact(key) as u32);
-        if let Ok(entry) = self
-            .key_slots
-            .find_entry(index_hash, |filed| *filed == slot)
-        {
-            entry.remove();
-        }
+        self.key_slots
+            .remove(HashedKey::hash_fact(key) as u32, slot);
         if self.positional.is_some() {
             dirty_positional.extend(positional_files(key));
         }
@@ -2657,37 +2646,40 @@ impl KeyTable {
         base: impl FnOnce(&FactKey) -> KeyBase,
     ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
-        self.reserve_key_slot();
-        let slot = {
-            let keys = &self.keys;
-            match self.key_slots.entry(
-                spread_hash(key.hash() as u32),
-                |slot| keys[*slot as usize].key.as_ref() == Some(key.key()),
-                |slot| keys[*slot as usize].index_hash(),
-            ) {
-                hashbrown::hash_table::Entry::Occupied(entry) => {
-                    return (*entry.get(), None);
-                }
-                hashbrown::hash_table::Entry::Vacant(vacant) => {
-                    let slot = match self.free_keys.pop() {
-                        Some(slot) => {
-                            self.marks[slot as usize] = NO_PRODUCER;
-                            slot
-                        }
-                        None => {
-                            let idx = KeyIdx::try_from(self.keys.push(KeySlot::default()))
-                                .expect("fewer than 2^32 fact keys");
-                            self.marks.push(NO_PRODUCER);
-                            idx
-                        }
-                    };
-                    vacant.insert(slot);
-                    slot
-                }
+        let Self {
+            key_slots,
+            keys,
+            marks,
+            free_keys,
+            ..
+        } = self;
+        let slot = match key_slots.entry(
+            key.hash() as u32,
+            |slot| keys[slot as usize].key.as_ref() == Some(key.key()),
+            |slot| keys[slot as usize].filed_half(),
+        ) {
+            hashbrown::hash_table::Entry::Occupied(entry) => return (*entry.get(), None),
+            hashbrown::hash_table::Entry::Vacant(vacant) => {
+                let slot = take_slot(free_keys, keys, marks);
+                vacant.insert(slot);
+                slot
             }
         };
         let base = base(key.key());
-        let entry = &mut self.keys[slot as usize];
+        self.start_slot(slot, key, now);
+        let base = match base {
+            KeyBase::None => None,
+            KeyBase::Filed(base) => Some(base),
+            KeyBase::New(base) => Some(self.intern_created(base, now).0),
+        };
+        if let Some(base) = base {
+            self.derive(base, slot);
+        }
+        (slot, Some(base))
+    }
+
+    /// Has the new `slot` hold `key`, written at `now`.
+    fn start_slot(&mut self, slot: KeyIdx, key: HashedKey, now: u64) {
         if let Some(positional) = &mut self.positional {
             for file_id in positional_files(&key) {
                 let slots = positional.entry(file_id).or_default();
@@ -2696,7 +2688,7 @@ impl KeyTable {
                 }
             }
         }
-        entry.key = Some(key.key);
+        self.keys[slot as usize].key = Some(key.key);
         self.stamps.restart(slot, now);
         if self.fp_cache_enabled {
             self.fp_cache.ensure_len(self.keys.len());
@@ -2704,16 +2696,83 @@ impl KeyTable {
                 fp.forget();
             }
         }
-        let base = match base {
-            KeyBase::None => None,
-            KeyBase::Filed(base) => Some(base),
-            KeyBase::New(base) => Some(self.intern_created(base, now).0),
-        };
-        if let Some(base) = base {
-            debug_assert!(self.key(base).is_base(), "keys are read out of base keys");
-            self.derived.entry(base).or_default().slots.push(slot);
+    }
+
+    /// Notes that the key of `slot` is read out of that of `base`.
+    fn derive(&mut self, base: KeyIdx, slot: KeyIdx) {
+        debug_assert!(self.key(base).is_base(), "keys are read out of base keys");
+        self.derived.entry(base).or_default().slots.push(slot);
+    }
+
+    /// [`Self::intern_new`] of each of `keys` in order, looked up on worker
+    /// threads when there are many. Returns their slots.
+    fn intern_all_new(&mut self, mut keys: Vec<NewKey>, now: u64) -> Vec<KeyIdx> {
+        use rayon::prelude::*;
+        if keys.len() < PARALLEL_INTERN || rayon::current_num_threads() == 1 {
+            return keys
+                .into_iter()
+                .map(|key| self.intern_new(key, now).0)
+                .collect();
         }
-        (slot, Some(base))
+        self.collect_retired();
+        for key in &mut keys {
+            key.base = match std::mem::replace(&mut key.base, KeyBase::None) {
+                KeyBase::New(base) => KeyBase::Filed(self.intern_created(base, now).0),
+                base => base,
+            };
+        }
+        let halves = keys
+            .iter()
+            .map(|key| key.key.hash() as u32)
+            .collect::<Vec<_>>();
+        let filed = &self.keys;
+        let filed_halves = self.key_slots.may_grow(&halves).then(|| {
+            filed
+                .pages()
+                .par_iter()
+                .map(|page| page.iter().map(KeySlot::filed_half).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        });
+        let claims = self.key_slots.claim(
+            &halves,
+            |slot, at| filed[slot as usize].key.as_ref() == Some(keys[at].key.key()),
+            |one, other| keys[one].key.key() == keys[other].key.key(),
+            |slot| match &filed_halves {
+                Some(halves) => halves[slot as usize / PAGE][slot as usize % PAGE],
+                None => filed[slot as usize].filed_half(),
+            },
+        );
+        drop(filed_halves);
+        let mut slots = Vec::with_capacity(keys.len());
+        let mut derived = Vec::new();
+        for (at, NewKey { key, base }) in keys.into_iter().enumerate() {
+            slots.push(match claims.claimed(at) {
+                Claimed::Slot(slot) => slot,
+                Claimed::Same(first) => slots[first],
+                Claimed::First => {
+                    let slot = take_slot(&mut self.free_keys, &mut self.keys, &mut self.marks);
+                    self.start_slot(slot, key, now);
+                    if let KeyBase::Filed(base) = base {
+                        derived.push((base, slot));
+                    }
+                    slot
+                }
+            });
+        }
+        let Self {
+            key_slots,
+            derived: by_base,
+            ..
+        } = self;
+        rayon::join(
+            || key_slots.settle(claims, &halves, &slots),
+            || {
+                for (base, slot) in derived {
+                    by_base.entry(base).or_default().slots.push(slot);
+                }
+            },
+        );
+        slots
     }
 
     pub(super) fn key(&self, slot: KeyIdx) -> &FactKey {
@@ -2733,6 +2792,9 @@ impl KeyTable {
 
     /// [`Self::intern_worker_read`] of each of `keys`, in order.
     pub(crate) fn intern_worker_reads(&mut self, keys: Vec<NewKey>) -> Vec<KeyIdx> {
+        if self.windows.is_empty() && self.held.is_empty() {
+            return self.intern_all_new(keys, self.retirement_started);
+        }
         keys.into_iter()
             .map(|key| self.intern_worker_read(key))
             .collect()
@@ -3127,6 +3189,10 @@ impl KeyTable {
 /// The slots to release from which [`ReaderGraph::release_keys`] checks them
 /// on worker threads.
 const PARALLEL_RELEASE: usize = 1 << 12;
+
+/// The new keys from which [`KeyTable::intern_all_new`] looks them up on
+/// worker threads.
+const PARALLEL_INTERN: usize = 1 << 12;
 
 /// The derivations [`ReaderGraph::readers_downstream`] reached.
 pub struct Downstream<'a> {
@@ -3905,17 +3971,16 @@ impl ReaderGraph {
             let mut records = records.into_iter().zip(known).peekable();
             while records.peek().is_some() {
                 let prepared = crate::profile::phase("records: kept prepare", || {
-                    let mut prepared = Vec::new();
+                    let mut taken = Vec::new();
                     let mut reads = 0;
                     while reads < FILED_READS
                         && let Some((record, known)) = records.next()
                     {
                         reads += record.reads.len();
-                        let now = stamp();
                         let deriv = known.unwrap_or_else(|| self.new_derivation(record.id));
-                        prepared.push(self.prepare_kept(record, deriv, now));
+                        taken.push((record, deriv));
                     }
-                    prepared
+                    self.prepare_all_kept(taken, stamp())
                 });
                 self.file_prepared(prepared, released, dropped_producers.as_deref_mut());
             }
@@ -4039,6 +4104,29 @@ impl ReaderGraph {
                 table.apply_edge_ops(producers, ops);
             });
         });
+    }
+
+    /// [`Self::prepare_kept`] of each of `records`, in order.
+    fn prepare_all_kept(
+        &mut self,
+        mut records: Vec<(KeptRecord, DerivIdx)>,
+        now: u64,
+    ) -> Vec<PreparedRecord> {
+        let mut added = Vec::with_capacity(records.len());
+        let mut new_outputs = Vec::new();
+        for (record, _) in &mut records {
+            added.push(record.new_outputs.len());
+            new_outputs.append(&mut record.new_outputs);
+        }
+        let mut slots = self.table.intern_all_new(new_outputs, now).into_iter();
+        records
+            .into_iter()
+            .zip(added)
+            .map(|((mut record, deriv), added)| {
+                record.outputs.extend(slots.by_ref().take(added));
+                self.prepare_kept(record, deriv, now)
+            })
+            .collect()
     }
 
     /// Interns the outputs of `record`, which is `deriv`'s, at `now`.
@@ -7166,6 +7254,60 @@ mod tests {
                 (slot, table.derived_slots(slot).to_vec())
             };
             assert_eq!(derived_of(&ahead), derived_of(&one_by_one));
+        }
+    }
+
+    /// A batch large enough for worker threads gives every key one slot, found
+    /// again by its key and read out of its base, reusing freed slots.
+    #[test]
+    fn a_large_batch_gives_each_key_one_slot() {
+        let file = FileId::new;
+        let files = PARALLEL_INTERN as u32;
+        let hashed = |key: &FactKey| HashedKey::new(key.clone());
+        let mut table = KeyTable::default();
+        let filed = (0..files / 2)
+            .map(|id| (id, table.intern(key(id), 1)))
+            .collect::<Vec<_>>();
+        let freed = table.intern(HashedKey::new(FactKey::GmodRealmInputs(file(files))), 1);
+        table.unfile(
+            &FactKey::GmodRealmInputs(file(files)),
+            freed,
+            &mut FxHashSet::default(),
+        );
+        table.keys[freed as usize].key = None;
+        table.free_keys.push(freed);
+        let batch = (0..files)
+            .flat_map(|id| {
+                [
+                    key(id).into_key(),
+                    FactKey::GmodRealmInputs(file(id)),
+                    FactKey::GmodHookEmits(file(id)),
+                    FactKey::GmodRealmInputs(file(id)),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let new_keys = batch.iter().map(|key| table.new_key(hashed(key))).collect();
+
+        let slots = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("a pool")
+            .install(|| table.intern_all_new(new_keys, 2));
+
+        assert!(table.live_key(freed).is_some(), "a freed slot is reused");
+        for (key, slot) in batch.iter().zip(&slots) {
+            assert_eq!(table.key(*slot), key);
+            assert_eq!(table.find(&hashed(key)), Some(*slot));
+        }
+        for (id, slot) in filed {
+            assert_eq!(table.find(&key(id)), Some(slot));
+        }
+        for id in 0..files {
+            let base = table
+                .find(&HashedKey::new(FactKey::GmodInferFile(file(id))))
+                .expect("a base is interned with its key");
+            let at = id as usize * 4;
+            assert_eq!(table.derived_slots(base), &slots[at + 1..at + 3]);
         }
     }
 

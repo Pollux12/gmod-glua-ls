@@ -5406,9 +5406,16 @@ fn file_recorded(
             .collect::<Vec<_>>()
     });
     let new_slots = crate::profile::phase("records: intern", || {
-        new_keys
+        let counts = new_keys.iter().map(Vec::len).collect::<Vec<_>>();
+        let slots = table.intern_worker_reads(new_keys.into_iter().flatten().collect());
+        let mut rest = slots.as_slice();
+        counts
             .into_iter()
-            .map(|keys| table.intern_worker_reads(keys))
+            .map(|count| {
+                let (task, left) = rest.split_at(count);
+                rest = left;
+                task.to_vec()
+            })
             .collect::<Vec<_>>()
     });
     let filed = crate::profile::phase("records: canonicalise", || {

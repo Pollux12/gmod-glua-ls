@@ -8,6 +8,7 @@
 
 mod frames;
 mod graph;
+mod key_index;
 mod positions;
 mod transport;
 
