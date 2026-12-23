@@ -88,29 +88,56 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
         })
         .collect();
 
+    let need_check_files = analysis.order_for_diagnostics(need_check_files);
+    let total_files = need_check_files.len();
+
     let (sender, receiver) = tokio::sync::mpsc::channel(100);
     let analysis = Arc::new(analysis);
     let shared_data = analysis.precompute_diagnostic_shared_data();
     let db = analysis.compilation.get_db();
-    for file_id in need_check_files.clone() {
-        let sender = sender.clone();
+    {
         let analysis = analysis.clone();
         let shared_data = shared_data.clone();
-        tokio::spawn(async move {
-            let cancel_token = CancellationToken::new();
-            let diagnostics =
-                analysis.diagnose_file_with_shared(file_id, cancel_token, shared_data);
-            sender.send((file_id, diagnostics)).await.unwrap();
+        let files = Arc::new(need_check_files);
+        let parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        tokio::task::spawn_blocking(move || {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..parallelism {
+                    let analysis = &analysis;
+                    let shared_data = &shared_data;
+                    let files = &files;
+                    let next = &next;
+                    let sender = sender.clone();
+                    s.spawn(move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&file_id) = files.get(idx) else {
+                                break;
+                            };
+                            let cancel_token = CancellationToken::new();
+                            let diagnostics = analysis.diagnostic.diagnose_file_with_shared(
+                                &analysis.compilation,
+                                file_id,
+                                cancel_token,
+                                shared_data.clone(),
+                            );
+                            if sender.blocking_send((file_id, diagnostics)).is_err() {
+                                break;
+                            }
+                        }
+                        glua_code_analysis::release_thread_caches();
+                    });
+                }
+            });
+            drop(sender);
         });
     }
-    // The channel must close when the workers are done: a worker that panics
-    // before sending drops its clone, and the drain below would otherwise
-    // wait on this original sender forever instead of reporting the short
-    // count, which output_result turns into an error.
-    drop(sender);
 
     let exit_code = output_result(
-        need_check_files.len(),
+        total_files,
         db,
         main_path,
         receiver,
