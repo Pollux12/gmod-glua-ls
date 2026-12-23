@@ -775,6 +775,8 @@ pub(crate) struct Engine {
     /// and detached installs, and resets at round, stage, focus and loop
     /// boundaries.
     superstep_sweep: Option<(u8, Option<u64>)>,
+    /// The furthest stage and rank a whole run gave the heap back before.
+    heap_given_back: Option<(AnalysisStage, u8)>,
     file_tiers: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -1974,6 +1976,7 @@ impl Engine {
     /// file that settles on the index since, and every carried group once the
     /// stage settles on the serial loop, is queued again instead.
     fn superstep_on_workers(&mut self, db: &mut DbIndex, recipe: &dyn Recipe, slice: Slice) {
+        self.give_heap_back(db, slice);
         let Some(mut superstep) = self.plan_superstep(db, slice) else {
             return;
         };
@@ -1982,6 +1985,23 @@ impl Engine {
             superstep.run_tasks(db, recipe);
         }
         self.finish_superstep(db, recipe, slice, superstep);
+    }
+
+    /// In a whole run over many files: gives back what the ranks before held
+    /// when the run first reaches a later one, whose supersteps would
+    /// otherwise start with it still taken.
+    fn give_heap_back(&mut self, db: &DbIndex, slice: Slice) {
+        if slice.yields() || self.evaluated.len() < 64 {
+            return;
+        }
+        let Some(rank) = self.worklist.first_rank() else {
+            return;
+        };
+        let reached = Some((db.analysis_stage(), rank));
+        if reached > self.heap_given_back {
+            self.heap_given_back = reached;
+            crate::profile::phase("engine: give heap back", crate::purge_analysis_heap);
+        }
     }
 
     /// Plans the superstep due next and leaves it to run outside the run
