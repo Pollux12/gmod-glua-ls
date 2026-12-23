@@ -279,15 +279,13 @@ pub(super) fn condition_reaches_var_ref<'a>(
     var_ref_id: &VarRefId,
     decl_name: impl FnOnce() -> Option<&'a str>,
 ) -> bool {
-    let capability = &info.capability;
+    let places = &info.places;
     match var_ref_id {
-        VarRefId::VarRef(_) => {
-            decl_name().is_none_or(|name| capability.name_str_can_be_narrowed(name))
-        }
-        VarRefId::SelfRef(_) => capability.name_str_can_be_narrowed("self"),
-        VarRefId::GlobalName(name, _) => capability.name_can_be_narrowed(name),
+        VarRefId::VarRef(_) => decl_name().is_none_or(|name| places.name_str_can_be_narrowed(name)),
+        VarRefId::SelfRef(_) => places.name_str_can_be_narrowed("self"),
+        VarRefId::GlobalName(name, _) => places.name_can_be_narrowed(name),
         VarRefId::IndexRef(root, path) => {
-            if capability.index_path_can_be_narrowed(path) {
+            if places.index_path_can_be_narrowed(path) {
                 return true;
             }
             if !info.tests_equality {
@@ -295,13 +293,13 @@ pub(super) fn condition_reaches_var_ref<'a>(
             }
             match root {
                 crate::VarRefRootId::Decl(_) => {
-                    decl_name().is_none_or(|name| capability.name_str_can_be_narrowed(name))
+                    decl_name().is_none_or(|name| places.name_str_can_be_narrowed(name))
                 }
-                crate::VarRefRootId::SelfRef(_) => capability.name_str_can_be_narrowed("self"),
+                crate::VarRefRootId::SelfRef(_) => places.name_str_can_be_narrowed("self"),
                 crate::VarRefRootId::Member(_) => path
                     .split('.')
                     .next()
-                    .is_none_or(|head| capability.name_str_can_be_narrowed(head)),
+                    .is_none_or(|head| places.name_str_can_be_narrowed(head)),
             }
         }
     }

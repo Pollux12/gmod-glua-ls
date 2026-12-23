@@ -19,7 +19,7 @@ use crate::{
 pub use flow_node::*;
 pub use flow_tree::{
     AssignmentFlowInfo, AssignmentNameTarget, BranchLabelInfo, CompactNameSet,
-    ConditionNarrowingInfo, FileNarrowingCapability, FlowTree,
+    ConditionNarrowingInfo, FileNarrowingCapability, FlowTree, NarrowedPlaces,
 };
 
 use super::traits::LuaIndex;

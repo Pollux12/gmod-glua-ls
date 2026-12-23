@@ -155,12 +155,12 @@ pub(crate) fn var_ref_can_be_narrowed(
         // (assignment / cast / condition) on a matching access path. When no such
         // site exists in the file, the walk is provably a no-op.
         VarRefId::IndexRef(root, path) => {
-            capability.index_path_can_be_narrowed(path)
+            capability.places.index_path_can_be_narrowed(path)
                 || capability.path_is_passed_to_call(path)
                 || root
                     .as_decl_id()
                     .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
-                    .is_some_and(|decl| capability.name_str_can_be_narrowed(decl.get_name()))
+                    .is_some_and(|decl| capability.places.name_str_can_be_narrowed(decl.get_name()))
         }
     }
 }

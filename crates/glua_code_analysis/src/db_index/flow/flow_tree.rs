@@ -75,19 +75,14 @@ impl FromIterator<ArcIntern<SmolStr>> for CompactNameSet {
     }
 }
 
-/// File-wide summary of which variables/paths can possibly be narrowed by the
-/// backward flow walk. Used to skip the (expensive) walk entirely for variable
-/// references that provably reach no narrowing site — measured at ~95% of
-/// top-level narrow queries on real GMod codebases.
+/// The variables and paths some flow nodes can narrow.
 ///
 /// Soundness: every set here is a SUPERSET of what could actually narrow a
 /// reference. `referenced_names` / `referenced_index_paths` collect every name
 /// and access path appearing in an assignment target, `---@cast`, or condition
-/// expression (and special-call effect sites). If a reference's name/path is in
-/// none of these sets — and there are no "unknown"/opaque narrowing sources —
-/// the walk cannot change its type, so we return the declared type directly.
+/// expression (and special-call effect sites).
 #[derive(Debug, Clone, Default)]
-pub struct FileNarrowingCapability {
+pub struct NarrowedPlaces {
     /// Names (bare identifiers) appearing in any assignment target, cast, or
     /// condition expression. Covers `VarRef`/`SelfRef`/`GlobalName` references.
     pub referenced_names: CompactNameSet,
@@ -99,9 +94,21 @@ pub struct FileNarrowingCapability {
     /// respectively to stay sound.
     pub has_opaque_name_target: bool,
     pub has_opaque_index_target: bool,
+}
+
+/// Summary of which variables/paths can possibly be narrowed by the backward
+/// flow walk through a file or a branch. Used to skip the (expensive) walk
+/// entirely for variable references that provably reach no narrowing site —
+/// measured at ~95% of top-level narrow queries on real GMod codebases. If a
+/// reference's name/path is in none of these sets — and there are no
+/// "unknown"/opaque narrowing sources — the walk cannot change its type, so we
+/// return the declared type directly.
+#[derive(Debug, Clone, Default)]
+pub struct FileNarrowingCapability {
+    pub places: NarrowedPlaces,
     /// Names a call statement passes as an argument, which a callee that
     /// asserts it narrows once the call returns. Separate from
-    /// `referenced_names` so a call passing a name never widens what a
+    /// `places` so a call passing a name never widens what a
     /// condition is taken to narrow.
     pub call_argument_names: CompactNameSet,
     /// Access paths a call statement passes as an argument.
@@ -110,13 +117,20 @@ pub struct FileNarrowingCapability {
 
 /// Names hash by their text: an interned name hashes its pointer, which a name
 /// freed and interned again does not keep.
-impl Hash for FileNarrowingCapability {
+impl Hash for NarrowedPlaces {
     fn hash<H: Hasher>(&self, state: &mut H) {
         unordered_fingerprint(self.referenced_names.iter().map(|name| name.as_str())).hash(state);
         unordered_fingerprint(self.referenced_index_paths.iter().map(|path| path.as_str()))
             .hash(state);
         self.has_opaque_name_target.hash(state);
         self.has_opaque_index_target.hash(state);
+    }
+}
+
+/// Names hash by their text, as in [`NarrowedPlaces`].
+impl Hash for FileNarrowingCapability {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.places.hash(state);
         unordered_fingerprint(self.call_argument_names.iter().map(|name| name.as_str()))
             .hash(state);
         unordered_fingerprint(self.call_argument_paths.iter().map(|path| path.as_str()))
@@ -124,7 +138,7 @@ impl Hash for FileNarrowingCapability {
     }
 }
 
-impl FileNarrowingCapability {
+impl NarrowedPlaces {
     pub fn from_parts(
         referenced_names: CompactNameSet,
         referenced_index_paths: CompactNameSet,
@@ -136,20 +150,7 @@ impl FileNarrowingCapability {
             referenced_index_paths,
             has_opaque_name_target,
             has_opaque_index_target,
-            call_argument_names: CompactNameSet::default(),
-            call_argument_paths: CompactNameSet::default(),
         }
-    }
-
-    /// The same capability, also recording what call statements pass.
-    pub fn with_call_arguments(
-        mut self,
-        call_argument_names: CompactNameSet,
-        call_argument_paths: CompactNameSet,
-    ) -> Self {
-        self.call_argument_names = call_argument_names;
-        self.call_argument_paths = call_argument_paths;
-        self
     }
 
     /// Whether a bare-name reference (`VarRef`/`SelfRef`/`GlobalName`) named
@@ -175,7 +176,9 @@ impl FileNarrowingCapability {
                 .is_some_and(|rest| rest.starts_with('.'))
         })
     }
+}
 
+impl FileNarrowingCapability {
     /// Whether a call statement passes the bare name `name`, so a callee that
     /// asserts it could narrow it.
     pub fn name_is_passed_to_call(&self, name: &str) -> bool {
@@ -217,10 +220,10 @@ pub struct BranchLabelInfo {
     /// This lets the flow walk skip branch merges for variables unrelated to
     /// assignments and inner conditions in the branch.
     pub narrowing_capability: FileNarrowingCapability,
-    /// The part of `narrowing_capability` the branches write rather than only
+    /// The part of `narrowing_capability`'s places the branches write rather than only
     /// test: a variable outside it keeps the value it had at
     /// `common_predecessor` on every branch, narrowed at most.
-    pub written_capability: FileNarrowingCapability,
+    pub written_places: NarrowedPlaces,
     /// The names whose fields the branches can change: those written, or tested
     /// by a condition that tests an equality, the split's own included.
     pub field_root_names: CompactNameSet,
@@ -233,7 +236,7 @@ pub struct BranchLabelInfo {
 
 #[derive(Debug, Clone, Default, Hash)]
 pub struct ConditionNarrowingInfo {
-    pub capability: FileNarrowingCapability,
+    pub places: NarrowedPlaces,
     pub may_narrow_realm: bool,
     pub may_narrow_never: bool,
     /// Whether it tests an equality, which tells of the fields of what it
@@ -250,7 +253,7 @@ pub struct AssignmentFlowInfo {
     pub has_other_name_target: bool,
 }
 
-/// Paths hash by their text, as in [`FileNarrowingCapability`].
+/// Paths hash by their text, as in [`NarrowedPlaces`].
 impl Hash for AssignmentFlowInfo {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name_targets.hash(state);

@@ -572,7 +572,7 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     if let Some(condition_expr) = if_stat.get_condition_expr() {
         bind_condition_expr(binder, condition_expr, current, then_label, else_label);
     }
-    let split_capability = binder.narrowing_capability_since(pre_condition);
+    let split_places = binder.narrowed_places_since(pre_condition);
 
     // Snapshot modification counters before binding any branch blocks.
     // The outer condition belongs to the split itself; including it in the
@@ -647,7 +647,7 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     let narrowed_since = if a_branch_ends { pre_condition } else { saved };
     let narrowing_capability = binder.narrowing_capability_since(narrowed_since);
     let field_root_names = binder.field_root_names_since(pre_condition);
-    let written_capability = binder.written_capability_since(saved);
+    let written_places = binder.written_places_since(saved);
     binder.set_branch_label_info(
         post_if_label,
         BranchLabelInfo {
@@ -657,10 +657,10 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
             has_casts_or_implfunc: has_casts,
             has_inner_conditions: blocks_have_inner_conditions,
             narrowing_capability,
-            written_capability,
+            written_places,
             field_root_names,
-            split_index_paths: split_capability.referenced_index_paths,
-            split_has_opaque_index: split_capability.has_opaque_index_target,
+            split_index_paths: split_places.referenced_index_paths,
+            split_has_opaque_index: split_places.has_opaque_index_target,
         },
     );
 

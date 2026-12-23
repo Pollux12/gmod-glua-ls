@@ -4403,8 +4403,8 @@ _2 = a[1]
             .get_narrowing_capability()
             .clone();
         assert!(capability.name_is_passed_to_call("archive"));
-        assert!(!capability.name_str_can_be_narrowed("archive"));
-        assert!(capability.name_str_can_be_narrowed("value"));
+        assert!(!capability.places.name_str_can_be_narrowed("archive"));
+        assert!(capability.places.name_str_can_be_narrowed("value"));
     }
 
     #[gtest]

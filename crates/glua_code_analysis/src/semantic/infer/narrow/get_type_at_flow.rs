@@ -2218,22 +2218,28 @@ fn branch_can_narrow_var_ref(
 ) -> bool {
     if let VarRefId::IndexRef(root, path) = var_ref_id
         && !info.has_casts_or_implfunc
-        && !info.narrowing_capability.index_path_can_be_narrowed(path)
+        && !info
+            .narrowing_capability
+            .places
+            .index_path_can_be_narrowed(path)
     {
         return root
             .as_decl_id()
             .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
             .is_some_and(|decl| {
                 let name = decl.get_name();
-                info.narrowing_capability.has_opaque_name_target
-                    || (info.narrowing_capability.name_str_can_be_narrowed(name)
+                info.narrowing_capability.places.has_opaque_name_target
+                    || (info
+                        .narrowing_capability
+                        .places
+                        .name_str_can_be_narrowed(name)
                         && (info.field_root_names.contains_str(name)
                             || info.split_has_opaque_index
                             || info.split_index_paths.contains(path)
-                            || info.written_capability.references_prefix_of(path)))
+                            || info.written_places.references_prefix_of(path)))
             });
     }
-    branch_capability_reaches_var_ref(db, info, &info.narrowing_capability, var_ref_id)
+    branch_places_reach_var_ref(db, info, &info.narrowing_capability.places, var_ref_id)
 }
 
 fn condition_can_narrow_var_ref(
@@ -2258,13 +2264,13 @@ fn branch_can_write_var_ref(
     info: &crate::BranchLabelInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
-    branch_capability_reaches_var_ref(db, info, &info.written_capability, var_ref_id)
+    branch_places_reach_var_ref(db, info, &info.written_places, var_ref_id)
 }
 
-fn branch_capability_reaches_var_ref(
+fn branch_places_reach_var_ref(
     db: &DbIndex,
     info: &crate::BranchLabelInfo,
-    capability: &crate::FileNarrowingCapability,
+    places: &crate::NarrowedPlaces,
     var_ref_id: &VarRefId,
 ) -> bool {
     if info.has_casts_or_implfunc {
@@ -2276,22 +2282,18 @@ fn branch_capability_reaches_var_ref(
             let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
                 return info.has_name_assigns;
             };
-            capability_reaches_name(capability, decl.get_name())
+            places.name_str_can_be_narrowed(decl.get_name())
         }
-        VarRefId::SelfRef(_) => capability_reaches_name(capability, "self"),
-        VarRefId::GlobalName(name, _) => capability.name_can_be_narrowed(name),
+        VarRefId::SelfRef(_) => places.name_str_can_be_narrowed("self"),
+        VarRefId::GlobalName(name, _) => places.name_can_be_narrowed(name),
         VarRefId::IndexRef(root, path) => {
-            capability.index_path_can_be_narrowed(path)
+            places.index_path_can_be_narrowed(path)
                 || root
                     .as_decl_id()
                     .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
-                    .is_some_and(|decl| capability_reaches_name(capability, decl.get_name()))
+                    .is_some_and(|decl| places.name_str_can_be_narrowed(decl.get_name()))
         }
     }
-}
-
-fn capability_reaches_name(capability: &crate::FileNarrowingCapability, name: &str) -> bool {
-    capability.name_str_can_be_narrowed(name)
 }
 
 #[derive(Clone, Copy)]
