@@ -126,20 +126,11 @@ impl LuaDeclIndex {
     }
 
     pub fn get_decl(&self, decl_id: &LuaDeclId) -> Option<&LuaDecl> {
-        if let Some(decl) = self
-            .decl_trees
+        derivation::note_decl_read(*decl_id);
+        self.decl_trees
             .get(&decl_id.file_id)
             .and_then(|tree| tree.get_decl(decl_id))
-        {
-            if derivation::current().is_some_and(|id| id.file_id == decl_id.file_id) {
-                derivation::note_file_fact_read(derivation::FileFact::DeclTree, decl_id.file_id);
-            } else {
-                derivation::note_decl_read(*decl_id);
-            }
-            return Some(decl);
-        }
-        derivation::note_decl_read(*decl_id);
-        self.derived_decls.get(decl_id).map(|(decl, _)| decl)
+            .or_else(|| self.derived_decls.get(decl_id).map(|(decl, _)| decl))
     }
 
     pub fn get_decl_mut(&mut self, decl_id: &LuaDeclId) -> Option<&mut LuaDecl> {

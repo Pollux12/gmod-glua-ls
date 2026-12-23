@@ -3034,34 +3034,6 @@ impl LuaTypeIndex {
         self.source_types.get(&key).map(|(cache, _)| cache)
     }
 
-    /// Reads an expression's `@as`/synthesized type cache without interning an
-    /// absent per-expression `TypeCacheSyntax` key for own-file expressions
-    /// that only the source layer can bind.
-    pub(crate) fn get_expr_type_cache(
-        &self,
-        file_id: FileId,
-        syntax_id: glua_parser::LuaSyntaxId,
-    ) -> Option<&LuaTypeCache> {
-        let owner = LuaTypeOwner::SyntaxId(InFiled::new(file_id, syntax_id));
-        if matches!(
-            syntax_id.get_kind(),
-            glua_parser::LuaSyntaxKind::LiteralExpr
-                | glua_parser::LuaSyntaxKind::BinaryExpr
-                | glua_parser::LuaSyntaxKind::UnaryExpr
-                | glua_parser::LuaSyntaxKind::ClosureExpr
-        ) && derivation::current().is_some_and(|id| id.file_id == file_id)
-        {
-            let key = CompactTypeOwner::from_owner(&owner);
-            let stored = self.types.get(&key).map(|entry| &entry.cache);
-            let source = self.source_types.get(&key).map(|(cache, _)| cache);
-            if stored == source {
-                derivation::note_read(|| FactKey::TypeFile(file_id));
-                return stored;
-            }
-        }
-        self.get_type_cache(&owner)
-    }
-
     fn read_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
         self.read_type::<false>(owner).0
     }
