@@ -1,11 +1,12 @@
 //! Resolves each call's callee in a derivation of its own, for the passes
 //! that read it: call-site parameters and net helpers.
 
-use glua_parser::{LuaAstNode, LuaCallExpr, LuaExpr, LuaSyntaxId};
+use glua_parser::{LuaAstNode, LuaCallExpr, LuaExpr, LuaFuncStat, LuaSyntaxId, LuaVarExpr};
 
 use crate::semantic::{get_prefix_expr_signature_id, infer_expr};
 use crate::{
-    CacheOptions, DbIndex, FileId, LuaAnalysisPhase, LuaCallTarget, LuaInferCache, LuaSignatureId,
+    CacheOptions, DbIndex, FileId, LuaAnalysisPhase, LuaCallTarget, LuaInferCache, LuaMemberId,
+    LuaSignatureId,
 };
 
 /// The view the per-file passes infer callees under: after the statements,
@@ -92,32 +93,7 @@ pub(super) fn ambiguous_declared_member_signature_ids(
     call_position: rowan::TextSize,
     signature_id: LuaSignatureId,
 ) -> Option<Vec<LuaSignatureId>> {
-    if db
-        .get_signature_index()
-        .local_func_decl_for(&signature_id)
-        .is_some()
-    {
-        return None;
-    }
-    let signature_file = signature_id.get_file_id();
-    let Some(tree) = db.get_vfs().syntax_tree_at_statement(
-        &signature_file,
-        rowan::TextRange::empty(signature_id.get_position()),
-    ) else {
-        crate::db_index::derivation::note_file_read(signature_file);
-        return None;
-    };
-    let leaf = tree
-        .get_red_root()
-        .token_at_offset(signature_id.get_position())
-        .right_biased()?;
-    let func_stat = leaf
-        .parent_ancestors()
-        .find_map(glua_parser::LuaFuncStat::cast)?;
-    let glua_parser::LuaVarExpr::IndexExpr(func_name) = func_stat.get_func_name()? else {
-        return None;
-    };
-    let member_id = crate::LuaMemberId::new(func_name.get_syntax_id(), signature_id.get_file_id());
+    let member_id = declared_member_id(db, signature_id)?;
     let item = db
         .get_member_index()
         .get_member_item_by_member_id(member_id)?;
@@ -137,6 +113,34 @@ pub(super) fn ambiguous_declared_member_signature_ids(
     signature_ids.sort_unstable_by_key(|id| (id.get_file_id().id, id.get_position()));
     signature_ids.dedup();
     (signature_ids.len() > 1 && signature_ids.contains(&signature_id)).then_some(signature_ids)
+}
+
+/// The member the function statement of `signature_id` declares.
+///
+/// The syntax goes unrecorded: the signature's declaration says whether there
+/// is a member, and the caller's read of that member moves when the name it is
+/// declared under does.
+fn declared_member_id(db: &DbIndex, signature_id: LuaSignatureId) -> Option<LuaMemberId> {
+    if !db
+        .get_signature_index()
+        .get_declared(&signature_id)?
+        .is_member_define
+    {
+        return None;
+    }
+    let file_id = signature_id.get_file_id();
+    let func_stat = db
+        .get_vfs()
+        .syntax_tree_unread(&file_id)?
+        .get_red_root()
+        .token_at_offset(signature_id.get_position())
+        .right_biased()?
+        .parent_ancestors()
+        .find_map(LuaFuncStat::cast)?;
+    match func_stat.get_func_name()? {
+        LuaVarExpr::IndexExpr(name) => Some(LuaMemberId::new(name.get_syntax_id(), file_id)),
+        LuaVarExpr::NameExpr(_) => None,
+    }
 }
 
 /// The closures `hook.Add` registers under the literal name `call_expr` emits.

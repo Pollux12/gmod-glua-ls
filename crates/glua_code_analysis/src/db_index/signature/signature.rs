@@ -31,6 +31,9 @@ pub struct LuaSignature {
     pub return_docs: Vec<LuaDocReturnInfo>,
     pub resolve_return: SignatureReturnStatus,
     pub is_colon_define: bool,
+    /// Whether a function statement declares it under an indexed name
+    /// (`function a.b()`, `function a:b()`).
+    pub is_member_define: bool,
     pub async_state: AsyncState,
     pub is_vararg: bool,
     /// Whether `param_docs` was filled in from the slot this closure was assigned
@@ -278,6 +281,7 @@ impl LuaSignature {
             self.out_params(),
             &self.params,
             self.is_colon_define,
+            self.is_member_define,
             self.is_vararg,
             self.params_filled_from_slot,
             self.receiver_filled_from_slot,
@@ -299,6 +303,7 @@ impl Hash for LuaSignature {
         self.return_docs.hash(state);
         self.resolve_return.hash(state);
         self.is_colon_define.hash(state);
+        self.is_member_define.hash(state);
         self.async_state.hash(state);
         self.nodiscard().hash(state);
         self.is_vararg.hash(state);
@@ -335,6 +340,7 @@ impl LuaSignature {
             return_docs: Vec::new(),
             resolve_return: SignatureReturnStatus::UnResolve,
             is_colon_define: false,
+            is_member_define: false,
             async_state: AsyncState::None,
             is_vararg: false,
             params_filled_from_slot: false,

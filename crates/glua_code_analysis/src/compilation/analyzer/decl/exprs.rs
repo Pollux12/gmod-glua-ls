@@ -280,18 +280,21 @@ fn analyze_closure_params(
     signature_id: &LuaSignatureId,
     closure: &LuaClosureExpr,
 ) -> Option<()> {
-    let is_colon_define = closure
+    let member_name = closure
         .get_parent::<LuaFuncStat>()
         .and_then(|func_stat| func_stat.get_func_name())
-        .is_some_and(|name| match name {
-            LuaVarExpr::IndexExpr(index_expr) => index_expr
-                .get_index_token()
-                .is_some_and(|token| token.is_colon()),
-            _ => false,
+        .and_then(|name| match name {
+            LuaVarExpr::IndexExpr(index_expr) => Some(index_expr),
+            LuaVarExpr::NameExpr(_) => None,
         });
+    let is_colon_define = member_name
+        .as_ref()
+        .and_then(LuaIndexExpr::get_index_token)
+        .is_some_and(|token| token.is_colon());
     let mut signature = DeclOp::Signature {
         id: *signature_id,
         is_colon_define,
+        is_member_define: member_name.is_some(),
         params: Vec::new(),
         is_vararg: None,
         calls_param: false,

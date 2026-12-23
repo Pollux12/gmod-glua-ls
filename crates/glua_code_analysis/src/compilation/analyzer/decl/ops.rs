@@ -45,6 +45,7 @@ pub(super) enum DeclOp {
     Signature {
         id: LuaSignatureId,
         is_colon_define: bool,
+        is_member_define: bool,
         params: Vec<SmolStr>,
         is_vararg: Option<bool>,
         calls_param: bool,
@@ -188,12 +189,14 @@ impl DeclOp {
             Self::Signature {
                 id,
                 is_colon_define,
+                is_member_define,
                 params,
                 is_vararg,
                 calls_param,
             } => {
                 let signature = db.get_signature_index_mut().get_or_create(id);
                 signature.is_colon_define = is_colon_define;
+                signature.is_member_define = is_member_define;
                 signature.params.extend(params);
                 if let Some(is_vararg) = is_vararg {
                     signature.is_vararg = is_vararg;
