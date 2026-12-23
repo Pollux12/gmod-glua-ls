@@ -3,7 +3,7 @@ use std::{fmt, sync::Arc};
 use crate::{TextRange, TextSize};
 
 /// The kind of a node or token. A node's kind has [`SyntaxKind::NODE`] set, a
-/// token's does not, and the rest of the value is below 511.
+/// token's does not, and the rest of the value is below 512.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SyntaxKind(pub u16);
 
@@ -15,8 +15,6 @@ const KIND_BITS: u32 = 10;
 const KIND_MASK: u32 = (1 << KIND_BITS) - 1;
 const NODE_BIT: u32 = 1 << (KIND_BITS - 1);
 const VALUE_MASK: u16 = (NODE_BIT - 1) as u16;
-/// Marks a node's second slot.
-const EXTENT: u32 = KIND_MASK;
 const MAX_UP: u32 = u32::MAX >> KIND_BITS;
 
 /// The place of a node or token in [`TreeData::slots`].
@@ -25,8 +23,8 @@ pub(crate) type At = u32;
 /// One entry of [`TreeData::slots`].
 #[derive(Debug, Clone, Copy)]
 struct Slot {
-    /// Where the element starts in the text, or how many slots the node's
-    /// subtree takes in a node's second slot.
+    /// Where a token starts in the text, or how many slots a node's subtree
+    /// takes, its own included.
     word: u32,
     /// The packed kind in the low [`KIND_BITS`], and above it how many slots
     /// back the parent is; zero for the root and for [`TreeData::far_parents`].
@@ -35,12 +33,13 @@ struct Slot {
 
 const _: () = assert!(std::mem::size_of::<Slot>() == 8);
 
-/// Nodes and tokens in preorder, a token taking one slot and a node two, then
-/// one slot that starts at the end of the text.
+/// Nodes and tokens in preorder, one slot each, then a token's slot that
+/// starts at the end of the text.
 ///
-/// The text has no gaps between elements, so an element ends where the first
-/// element after its subtree starts, and starts never decrease along the
-/// array: finding the token at an offset is one binary search.
+/// The text has no gaps between elements, so a node starts where the first
+/// token at or after it does, an element ends where the first element after
+/// its subtree starts, and starts never decrease along the array: finding the
+/// token at an offset is one binary search.
 pub(crate) struct TreeData {
     slots: Box<[Slot]>,
     /// The elements more than [`MAX_UP`] slots after their parent, with it.
@@ -54,17 +53,6 @@ impl TreeData {
     #[inline]
     fn slot(&self, at: At) -> Slot {
         self.slots[at as usize]
-    }
-
-    #[inline]
-    fn is_extent(&self, slot: At) -> bool {
-        self.slot(slot).meta & KIND_MASK == EXTENT
-    }
-
-    /// The element that `slot` belongs to.
-    #[inline]
-    fn element(&self, slot: At) -> At {
-        slot - u32::from(self.is_extent(slot))
     }
 
     #[inline]
@@ -82,23 +70,24 @@ impl TreeData {
     /// The first element after `at`'s subtree.
     #[inline]
     pub(crate) fn after(&self, at: At) -> At {
-        at + if self.is_node(at) { self.slot(at + 1).word } else { 1 }
-    }
-
-    /// The first element after `at` in preorder.
-    #[inline]
-    pub(crate) fn following(&self, at: At) -> At {
-        at + 1 + u32::from(self.is_node(at))
+        let slot = self.slot(at);
+        at + if slot.meta & NODE_BIT != 0 { slot.word } else { 1 }
     }
 
     #[inline]
-    fn start(&self, at: At) -> u32 {
-        self.slot(at).word
+    fn start(&self, mut at: At) -> u32 {
+        loop {
+            let slot = self.slot(at);
+            if slot.meta & NODE_BIT == 0 {
+                return slot.word;
+            }
+            at += 1;
+        }
     }
 
     #[inline]
     fn end(&self, at: At) -> u32 {
-        self.slot(self.after(at)).word
+        self.start(self.after(at))
     }
 
     #[inline]
@@ -137,13 +126,13 @@ impl TreeData {
     }
 
     pub(crate) fn first_child(&self, node: At) -> Option<At> {
-        let child = node + 2;
+        let child = node + 1;
         (child < self.after(node)).then_some(child)
     }
 
     pub(crate) fn last_child(&self, node: At) -> Option<At> {
         let last = self.after(node) - 1;
-        (last > node + 1).then(|| self.child_holding(node, self.element(last)))
+        (last > node).then(|| self.child_holding(node, last))
     }
 
     pub(crate) fn next_sibling(&self, at: At) -> Option<At> {
@@ -153,7 +142,7 @@ impl TreeData {
 
     pub(crate) fn prev_sibling(&self, at: At) -> Option<At> {
         let parent = self.parent(at)?;
-        (at > parent + 2).then(|| self.child_holding(parent, self.element(at - 1)))
+        (at > parent + 1).then(|| self.child_holding(parent, at - 1))
     }
 
     /// The token reached from `at` through first children; `None` when that
@@ -169,7 +158,7 @@ impl TreeData {
     /// ends at a node without children.
     pub(crate) fn last_token(&self, at: At) -> Option<At> {
         let last = self.after(at) - 1;
-        (!self.is_extent(last)).then_some(last)
+        (!self.is_node(last)).then_some(last)
     }
 
     pub(crate) fn next_token(&self, token: At) -> Option<At> {
@@ -181,20 +170,20 @@ impl TreeData {
         let mut at = token;
         loop {
             let parent = self.parent(at)?;
-            if at > parent + 2 {
-                return (!self.is_extent(at - 1)).then_some(at - 1);
+            if at > parent + 1 {
+                return (!self.is_node(at - 1)).then_some(at - 1);
             }
             at = parent;
         }
     }
 
-    /// The first slot of `node`'s subtree whose element starts at or after
-    /// `offset`, or the end of the subtree.
+    /// The first element of `node`'s subtree that starts at or after `offset`,
+    /// or the end of the subtree.
     fn first_starting_at(&self, node: At, offset: u32) -> At {
         let (mut low, mut high) = (node, self.after(node));
         while low < high {
             let middle = low + (high - low) / 2;
-            if self.start(self.element(middle)) < offset {
+            if self.start(middle) < offset {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -206,7 +195,7 @@ impl TreeData {
     /// The token of `node`'s subtree that holds the character at `offset`,
     /// which `node` holds.
     fn token_holding(&self, node: At, offset: u32) -> At {
-        self.element(self.first_starting_at(node, offset + 1) - 1)
+        self.first_starting_at(node, offset + 1) - 1
     }
 
     /// The non-empty tokens of `node`'s subtree that `offset` touches: the one
@@ -288,7 +277,7 @@ impl TreeData {
             if at_end == end && matches(self.kind(at)) {
                 return Some(at);
             }
-            at += 2;
+            at += 1;
         }
         None
     }
@@ -347,12 +336,12 @@ pub struct TreeBuilder {
 impl TreeBuilder {
     /// A builder with room for `nodes` nodes and `tokens` tokens.
     pub fn with_capacity(nodes: usize, tokens: usize) -> Self {
-        Self { slots: Vec::with_capacity(nodes * 2 + tokens + 1), ..Self::default() }
+        Self { slots: Vec::with_capacity(nodes + tokens + 1), ..Self::default() }
     }
 
-    fn push(&mut self, kind: SyntaxKind) -> At {
+    fn push(&mut self, kind: SyntaxKind, word: u32) -> At {
         let value = kind.0 & !SyntaxKind::NODE;
-        assert!(value < VALUE_MASK, "kind {kind:?} does not fit a slot");
+        assert!(value <= VALUE_MASK, "kind {kind:?} does not fit a slot");
         let node = if kind.0 & SyntaxKind::NODE != 0 { NODE_BIT } else { 0 };
         let at = u32::try_from(self.slots.len()).expect("a tree's slots are counted in 32 bits");
         let up = match self.open.last() {
@@ -367,27 +356,26 @@ impl TreeBuilder {
             Some(&parent) => at - parent,
         };
         let meta = up << KIND_BITS | node | u32::from(value);
-        self.slots.push(Slot { word: self.text_len, meta });
+        self.slots.push(Slot { word, meta });
         at
     }
 
     pub fn start_node(&mut self, kind: SyntaxKind) {
         assert!(kind.0 & SyntaxKind::NODE != 0, "{kind:?} is not the kind of a node");
-        let at = self.push(kind);
-        self.slots.push(Slot { word: 0, meta: EXTENT });
+        let at = self.push(kind, 0);
         self.open.push(at);
     }
 
     /// Adds a token over the next `len` bytes of the text.
     pub fn token(&mut self, kind: SyntaxKind, len: TextSize) {
         assert!(kind.0 & SyntaxKind::NODE == 0, "{kind:?} is not the kind of a token");
-        self.push(kind);
+        self.push(kind, self.text_len);
         self.text_len += u32::from(len);
     }
 
     pub fn finish_node(&mut self) {
         let at = self.open.pop().expect("a node is open");
-        self.slots[at as usize + 1].word = self.slots.len() as u32 - at;
+        self.slots[at as usize].word = self.slots.len() as u32 - at;
     }
 
     /// The finished tree over `text`, which concatenates its tokens.

@@ -176,7 +176,7 @@ impl<L: Language> SyntaxNode<L> {
     #[inline]
     pub fn children_with_tokens(&self) -> SyntaxElementChildren<L> {
         SyntaxElementChildren {
-            next: self.at() + 2,
+            next: self.at() + 1,
             end: self.tree().after(self.at()),
             cursor: self.cursor.clone(),
             _p: PhantomData,
@@ -468,7 +468,7 @@ impl Places {
         iter::from_fn(move || {
             while self.next < self.end {
                 let at = self.next;
-                self.next = self.cursor.tree().following(at);
+                self.next = at + 1;
                 if let Some(mapped) = map(&self.cursor, at) {
                     return Some(mapped);
                 }
@@ -560,7 +560,7 @@ impl<L: Language> Walk<L> {
         if !tree.is_node(at) {
             return None;
         }
-        self.visited(at + 2, tree.after(at))
+        self.visited(at + 1, tree.after(at))
     }
 
     fn step(&mut self) -> Option<WalkEvent<At>> {
