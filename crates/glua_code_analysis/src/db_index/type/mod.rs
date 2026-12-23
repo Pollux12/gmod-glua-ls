@@ -3043,17 +3043,12 @@ impl LuaTypeIndex {
         syntax_id: glua_parser::LuaSyntaxId,
     ) -> Option<&LuaTypeCache> {
         let owner = LuaTypeOwner::SyntaxId(InFiled::new(file_id, syntax_id));
-        if !matches!(
+        if matches!(
             syntax_id.get_kind(),
-            glua_parser::LuaSyntaxKind::TableArrayExpr
-                | glua_parser::LuaSyntaxKind::TableObjectExpr
-                | glua_parser::LuaSyntaxKind::TableEmptyExpr
-                | glua_parser::LuaSyntaxKind::CallExpr
-                | glua_parser::LuaSyntaxKind::RequireCallExpr
-                | glua_parser::LuaSyntaxKind::ErrorCallExpr
-                | glua_parser::LuaSyntaxKind::AssertCallExpr
-                | glua_parser::LuaSyntaxKind::TypeCallExpr
-                | glua_parser::LuaSyntaxKind::SetmetatableCallExpr
+            glua_parser::LuaSyntaxKind::LiteralExpr
+                | glua_parser::LuaSyntaxKind::BinaryExpr
+                | glua_parser::LuaSyntaxKind::UnaryExpr
+                | glua_parser::LuaSyntaxKind::ClosureExpr
         ) && derivation::current().is_some_and(|id| id.file_id == file_id)
         {
             let key = CompactTypeOwner::from_owner(&owner);
