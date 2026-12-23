@@ -829,8 +829,8 @@ mod tests {
         let info = collect_assignment_flow_info(&binder, &vars);
 
         assert_eq!(
-            info.name_targets,
-            vec![AssignmentNameTarget {
+            *info.name_targets,
+            [AssignmentNameTarget {
                 decl_id,
                 target_idx: 1,
             }]

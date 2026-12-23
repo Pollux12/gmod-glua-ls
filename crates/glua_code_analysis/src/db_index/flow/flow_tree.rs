@@ -9,7 +9,7 @@ use smol_str::SmolStr;
 
 use super::flow_node::FlowLink;
 use crate::db_index::derivation::{self, Fingerprint, Local};
-use crate::{FlowId, FlowNode, FlowNodeKind, LuaDeclId, LuaDefinitionId};
+use crate::{FlowId, FlowNode, FlowNodeKind, LuaDeclId, LuaDefinitionId, SiteList};
 
 /// Order-independent hash of a set's elements.
 fn unordered_fingerprint<T: Hash>(items: impl IntoIterator<Item = T>) -> Fingerprint {
@@ -247,8 +247,8 @@ pub struct ConditionNarrowingInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct AssignmentFlowInfo {
-    pub name_targets: Vec<AssignmentNameTarget>,
-    pub index_paths: Vec<ArcIntern<SmolStr>>,
+    pub name_targets: SiteList<AssignmentNameTarget>,
+    pub index_paths: SiteList<ArcIntern<SmolStr>>,
     pub has_unknown_index_target: bool,
     /// Whether a name target is `self` or missing from `name_targets`.
     pub has_other_name_target: bool,
@@ -257,7 +257,7 @@ pub struct AssignmentFlowInfo {
 /// Paths hash by their text, as in [`NarrowedPlaces`].
 impl Hash for AssignmentFlowInfo {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name_targets.hash(state);
+        self.name_targets[..].hash(state);
         self.index_paths.len().hash(state);
         for path in &self.index_paths {
             path.as_str().hash(state);
@@ -364,10 +364,10 @@ mod tests {
             ),
         ];
         let target = |target_idx| AssignmentFlowInfo {
-            name_targets: vec![AssignmentNameTarget {
+            name_targets: SiteList::One(AssignmentNameTarget {
                 decl_id,
                 target_idx,
-            }],
+            }),
             ..AssignmentFlowInfo::default()
         };
         let tree = tree(
@@ -410,10 +410,10 @@ mod tests {
             node(FlowNodeKind::BranchLabel, Some(FlowAntecedent::Multiple(0))),
         ];
         let target = || AssignmentFlowInfo {
-            name_targets: vec![AssignmentNameTarget {
+            name_targets: SiteList::One(AssignmentNameTarget {
                 decl_id,
                 target_idx: 0,
-            }],
+            }),
             ..AssignmentFlowInfo::default()
         };
         let tree = tree(
@@ -477,10 +477,10 @@ mod tests {
             vec![
                 AssignmentFlowInfo::default(),
                 AssignmentFlowInfo {
-                    name_targets: vec![AssignmentNameTarget {
+                    name_targets: SiteList::One(AssignmentNameTarget {
                         decl_id,
                         target_idx: 0,
-                    }],
+                    }),
                     ..AssignmentFlowInfo::default()
                 },
                 AssignmentFlowInfo::default(),
@@ -523,10 +523,10 @@ mod tests {
             vec![
                 AssignmentFlowInfo::default(),
                 AssignmentFlowInfo {
-                    name_targets: vec![AssignmentNameTarget {
+                    name_targets: SiteList::One(AssignmentNameTarget {
                         decl_id,
                         target_idx: 0,
-                    }],
+                    }),
                     ..AssignmentFlowInfo::default()
                 },
                 AssignmentFlowInfo::default(),
