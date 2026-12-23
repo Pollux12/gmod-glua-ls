@@ -46,8 +46,8 @@ thread_local! {
 }
 
 use super::{
-    DynamicFieldDefinitionSyntax, InferFailReason, LuaInferCache, SemanticDeclLevel, infer_expr,
-    infer_expr_list_value_type_at, infer_node_semantic_decl, infer_table_should_be,
+    InferFailReason, LuaInferCache, SemanticDeclLevel, infer_expr, infer_expr_list_value_type_at,
+    infer_node_semantic_decl, infer_table_should_be,
 };
 
 pub fn get_buildin_type_map_type_id(type_: &LuaType) -> Option<LuaTypeDeclId> {
@@ -1265,7 +1265,6 @@ fn resolve_dynamic_field_uncached(
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
             dynamic_field_definitions_for_owner(
                 db,
-                cache,
                 caller_file_id,
                 &crate::DynamicFieldOwner::Type(type_id.clone()),
                 field_name,
@@ -1277,7 +1276,6 @@ fn resolve_dynamic_field_uncached(
         }
         _ => dynamic_field_definitions_of(
             db,
-            cache,
             caller_file_id,
             prefix_type,
             field_name,
@@ -1322,7 +1320,6 @@ pub(crate) fn dynamic_field_type_without(
     let mut kept = Vec::new();
     for definition in dynamic_field_definitions(
         db,
-        cache,
         caller_file_id,
         prefix_type,
         field_name,
@@ -1991,7 +1988,6 @@ fn installed_key_may_match_type(typ: &LuaType, key: &crate::InstalledKeyLiteral)
 
 fn dynamic_field_definitions(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     prefix_type: &LuaType,
     field_name: &str,
@@ -1999,7 +1995,6 @@ fn dynamic_field_definitions(
 ) -> Vec<VisibleDynamicFieldDefinition> {
     dynamic_field_definitions_of(
         db,
-        cache,
         caller_file_id,
         prefix_type,
         field_name,
@@ -2015,7 +2010,6 @@ fn dynamic_field_definitions(
 /// table, not those into the tables other calls made.
 fn dynamic_field_definitions_of(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     prefix_type: &LuaType,
     field_name: &str,
@@ -2026,7 +2020,6 @@ fn dynamic_field_definitions_of(
     match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) => dynamic_field_definitions_for_owner(
             db,
-            cache,
             caller_file_id,
             &crate::DynamicFieldOwner::Type(type_id.clone()),
             field_name,
@@ -2037,7 +2030,6 @@ fn dynamic_field_definitions_of(
         ),
         LuaType::TableConst(table_range) => dynamic_field_definitions_for_table(
             db,
-            cache,
             caller_file_id,
             table_range,
             field_name,
@@ -2048,7 +2040,6 @@ fn dynamic_field_definitions_of(
         LuaType::Instance(instance) if instance.get_kind() != LuaInstanceKind::Shared => {
             let mut definitions = dynamic_field_definitions_for_table(
                 db,
-                cache,
                 caller_file_id,
                 instance.get_range(),
                 field_name,
@@ -2058,7 +2049,6 @@ fn dynamic_field_definitions_of(
             );
             definitions.extend(dynamic_field_definitions_of(
                 db,
-                cache,
                 caller_file_id,
                 instance.get_base(),
                 field_name,
@@ -2070,7 +2060,6 @@ fn dynamic_field_definitions_of(
         }
         LuaType::Instance(instance) => dynamic_field_definitions_of(
             db,
-            cache,
             caller_file_id,
             instance.get_base(),
             field_name,
@@ -2084,7 +2073,6 @@ fn dynamic_field_definitions_of(
 
 fn dynamic_field_definitions_for_table(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     table_range: &InFiled<TextRange>,
     field_name: &str,
@@ -2098,7 +2086,6 @@ fn dynamic_field_definitions_for_table(
         .then(|| InFiled::new(table_range.file_id, table_range.value.start()));
     dynamic_field_definitions_for_owner(
         db,
-        cache,
         caller_file_id,
         &owner,
         field_name,
@@ -2170,7 +2157,6 @@ fn record_dynamic_field_read_for_prefix(db: &DbIndex, prefix_type: &LuaType, fie
 
 fn dynamic_field_definitions_for_owner(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     owner: &crate::DynamicFieldOwner,
     field_name: &str,
@@ -2232,7 +2218,7 @@ fn dynamic_field_definitions_for_owner(
             if !is_dynamic_field_realm_compatible(db, caller_mask, definition) {
                 continue;
             }
-            let syntax = dynamic_field_definition_syntax(db, cache, definition);
+            let syntax = db.get_vfs().field_definition_syntax(definition);
             if let Some(visibility) = dynamic_field_definition_visibility_at(
                 db,
                 caller_file_id,
@@ -2309,7 +2295,7 @@ fn dynamic_field_definitions_for_owner(
             {
                 visibility = DynamicFieldDefinitionVisibility::Runtime;
             }
-            let syntax = dynamic_field_definition_syntax(db, cache, &binding.definition);
+            let syntax = db.get_vfs().field_definition_syntax(&binding.definition);
             let installed_definition = VisibleDynamicFieldDefinition {
                 member_id: syntax.member_id,
                 visibility,
@@ -2583,7 +2569,6 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
             dynamic_field_definitions_for_owner(
                 db,
-                cache,
                 caller_file_id,
                 &crate::DynamicFieldOwner::Type(type_id.clone()),
                 field_name,
@@ -2595,7 +2580,6 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
         }
         _ => dynamic_field_definitions_of(
             db,
-            cache,
             caller_file_id,
             prefix_type,
             field_name,
@@ -2628,82 +2612,6 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
         }
     }
     !saw_legacy
-}
-
-/// The definition site's member id and enclosing assignment range.
-///
-/// Both are read off the definition file's tree alone, so they are memoised
-/// per definition rather than re-walked from the root for every access
-/// position that consults the same definition.
-fn dynamic_field_definition_syntax(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    definition: &crate::InFiled<TextRange>,
-) -> DynamicFieldDefinitionSyntax {
-    if let Some(cached) = cache.tracked_get(
-        |cache| &mut cache.dynamic_field_definition_syntax_cache,
-        definition,
-    ) {
-        return cached;
-    }
-    let frame = crate::db_index::derivation::open_frame();
-    let syntax = dynamic_field_definition_syntax_uncached(db, definition);
-    cache.tracked_insert(
-        |cache| &mut cache.dynamic_field_definition_syntax_cache,
-        definition.clone(),
-        syntax,
-        frame,
-    );
-    syntax
-}
-
-fn dynamic_field_definition_syntax_uncached(
-    db: &DbIndex,
-    definition: &crate::InFiled<TextRange>,
-) -> DynamicFieldDefinitionSyntax {
-    let mut syntax = DynamicFieldDefinitionSyntax::default();
-    let file_id = definition.file_id;
-    let range = definition.value;
-    let Some(tree) = db.get_vfs().syntax_tree_at_statement(&file_id, range) else {
-        return syntax;
-    };
-    let root = tree.get_red_root();
-    let Some(token) = root.token_at_offset(range.start()).right_biased() else {
-        return syntax;
-    };
-
-    let mut current = token.parent();
-    while let Some(node) = current {
-        if syntax.member_id.is_none() {
-            if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
-                // Legacy: range matches the full index expression. New: range
-                // matches the index key (field name) within it.
-                if index_expr.get_range() == range
-                    || index_expr.get_index_key().and_then(|key| key.get_range()) == Some(range)
-                {
-                    syntax.member_id = Some(LuaMemberId::new(index_expr.get_syntax_id(), file_id));
-                }
-            }
-            if syntax.member_id.is_none()
-                && let Some(table_field) = LuaTableField::cast(node.clone())
-                && (table_field.get_range() == range
-                    || table_field.get_field_key().and_then(|key| key.get_range()) == Some(range))
-            {
-                syntax.member_id = Some(LuaMemberId::new(table_field.get_syntax_id(), file_id));
-            }
-        }
-        if syntax.enclosing_assign_range.is_none()
-            && let Some(assign_stat) = LuaAssignStat::cast(node.clone())
-        {
-            syntax.enclosing_assign_range = Some(assign_stat.get_range());
-        }
-        if syntax.member_id.is_some() && syntax.enclosing_assign_range.is_some() {
-            break;
-        }
-        current = node.parent();
-    }
-
-    syntax
 }
 
 fn effective_dynamic_field_state_mask(

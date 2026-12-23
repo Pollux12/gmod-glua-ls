@@ -4,6 +4,7 @@ mod file_id;
 mod file_renames;
 mod file_uri_handler;
 mod loader;
+mod text_memo;
 mod virtual_url;
 
 pub use collect_workspace_files::*;
@@ -19,13 +20,16 @@ pub(crate) use loader::normalize_path_for_ordering;
 pub use loader::{LuaFileInfo, load_workspace_files, read_file_with_encoding};
 use lsp_types::Uri;
 use rowan::NodeCache;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use text_memo::TextMemo;
+pub(crate) use text_memo::{ClosureTarget, FieldDefinitionSyntax};
 pub use virtual_url::VirtualUrlGenerator;
 
 use crate::compilation::analyzer::parallel::map_items_init;
+use crate::db_index::derivation::Fingerprint;
 use crate::{Emmyrc, PositionMap, WorkspaceKind};
 
 #[derive(Debug, Clone)]
@@ -42,6 +46,7 @@ pub struct Vfs {
     file_data: Vec<Option<Arc<FileContent>>>,
     line_index_map: FxHashMap<FileId, Arc<OnceLock<LineIndex>>>,
     tree_map: FxHashMap<FileId, Arc<OnceLock<LuaSyntaxTree>>>,
+    text_memos: FxHashMap<FileId, Arc<TextMemo>>,
     emmyrc: Option<Arc<Emmyrc>>,
     /// Monotonic counter bumped whenever file *content* (or existence) changes.
     /// Lets workspace-wide derived caches (e.g. the gmod helper registry) detect
@@ -133,6 +138,7 @@ impl Vfs {
             file_data: Vec::new(),
             line_index_map: FxHashMap::default(),
             tree_map: FxHashMap::default(),
+            text_memos: FxHashMap::default(),
             emmyrc: None,
             content_revision: 0,
             staged: FxHashMap::default(),
@@ -603,9 +609,11 @@ impl Vfs {
                         .insert(*file_id, Arc::new(OnceLock::from(tree)));
                     self.line_index_map
                         .insert(*file_id, Arc::new(OnceLock::from(line_index)));
+                    self.text_memos.insert(*file_id, Arc::default());
                 }
                 None => {
                     self.tree_map.remove(file_id);
+                    self.text_memos.remove(file_id);
                     self.line_index_map.remove(file_id);
                 }
             }
@@ -655,6 +663,9 @@ impl Vfs {
         };
         for id in evicted_ids {
             self.tree_map.insert(id, Arc::new(OnceLock::new()));
+        }
+        for memo in self.text_memos.values_mut() {
+            *memo = Arc::default();
         }
         for (id, (tree, _)) in ids.into_iter().zip(trees) {
             self.tree_map.insert(id, Arc::new(OnceLock::from(tree)));
@@ -740,10 +751,60 @@ impl Vfs {
     /// [`FactKey::Syntax`](crate::db_index::derivation::FactKey::Syntax): its
     /// kind and text, and the kind and range of every node between it and the
     /// top-level block.
-    pub(crate) fn statement_fingerprint(
+    pub(crate) fn statement_fingerprint(&self, site: &InFiled<TextRange>) -> Fingerprint {
+        let memo = self
+            .text_memos
+            .get(&site.file_id)
+            .filter(|_| !crate::db_index::derivation::maps_back(site.file_id));
+        let compute = || self.compute_statement_fingerprint(site);
+        match memo {
+            Some(memo) => memo.statements.get_or_insert_with(site.value, compute),
+            None => compute(),
+        }
+    }
+
+    /// What `file_id`'s closure at `position` is bound to, for a caller whose
+    /// recorded reads already cover it.
+    pub(crate) fn closure_target(
         &self,
-        site: &InFiled<TextRange>,
-    ) -> crate::db_index::derivation::Fingerprint {
+        file_id: &FileId,
+        position: TextSize,
+    ) -> Option<ClosureTarget> {
+        self.text_memos
+            .get(file_id)?
+            .closure_targets
+            .get_or_insert_with(position, || {
+                ClosureTarget::of(&self.tree_for(file_id)?.get_chunk_node(), position)
+            })
+    }
+
+    /// What the syntax around the dynamic field defined at `definition` says
+    /// of it: a read of the innermost statement there.
+    pub(crate) fn field_definition_syntax(
+        &self,
+        definition: &InFiled<TextRange>,
+    ) -> FieldDefinitionSyntax {
+        let file_id = definition.file_id;
+        let Some(memo) = self.text_memos.get(&file_id) else {
+            return FieldDefinitionSyntax::default();
+        };
+        let (statement, syntax) =
+            memo.field_definitions
+                .get_or_insert_with(definition.value, || {
+                    self.tree_for(&file_id)
+                        .map(|tree| FieldDefinitionSyntax::of(tree, definition))
+                        .unwrap_or_default()
+                });
+        match statement {
+            Some(statement) => {
+                crate::db_index::derivation::note_syntax_read(file_id, statement);
+            }
+            None => crate::db_index::derivation::note_file_read(file_id),
+        }
+        syntax
+    }
+
+    fn compute_statement_fingerprint(&self, site: &InFiled<TextRange>) -> Fingerprint {
         let statement = self
             .tree_for(&site.file_id)
             .and_then(|tree| statement_around(tree, site.value))
@@ -955,6 +1016,7 @@ impl Vfs {
         self.file_data.clear();
         self.line_index_map.clear();
         self.tree_map.clear();
+        self.text_memos.clear();
         self.staged.clear();
         self.deleted.clear();
         self.left_paths.clear();
@@ -1519,7 +1581,7 @@ mod tests {
         assert_eq!(vfs.file_set_fingerprint(), fp_before);
         assert!(vfs.tree_map[&fid_b].get().is_none());
 
-        // Reading tree, document, or statement fingerprint lazily reparses.
+        // Reading tree or document lazily reparses.
         let doc = vfs.get_document(&fid_b).expect("document");
         assert_eq!(doc.get_text(), text_b);
         assert!(vfs.line_index_map[&fid_b].get().is_some());
@@ -1553,5 +1615,67 @@ mod tests {
                 .to_string(),
             text_b
         );
+    }
+
+    #[test]
+    fn what_a_text_was_derived_to_outlives_its_tree_but_not_the_text() {
+        use crate::db_index::derivation::{EditMaps, fingerprint_before_edits};
+
+        let mut vfs = new_vfs();
+        let uri: Uri = "file:///a.lua".parse().expect("valid uri");
+        let old = "function Old() end\nBox.field = 1\n";
+        let new = "function Renewed() end\nBox.field = 1\n";
+        let at = |text: &str, part: &str| {
+            let start = text.find(part).expect("part") as u32;
+            rowan::TextRange::at(start.into(), (part.len() as u32).into())
+        };
+        let closure = |text: &str| {
+            let start = text.find("()").expect("params") as u32;
+            rowan::TextSize::new(start)
+        };
+        let fid = vfs.set_file_content(&uri, Some(old.to_string()));
+        vfs.take_staged(&[fid]);
+        let assignment = |text: &str| super::InFiled::new(fid, at(text, "Box.field = 1"));
+        let field = |text: &str| super::InFiled::new(fid, at(text, "field"));
+        let bound_to = |vfs: &Vfs, text: &str| match vfs.closure_target(&fid, closure(text)) {
+            Some(super::ClosureTarget::Name { name, .. }) => name.to_string(),
+            target => panic!("a named closure, not {target:?}"),
+        };
+
+        let before = vfs.statement_fingerprint(&assignment(old));
+        let definition = vfs.field_definition_syntax(&field(old));
+        assert!(definition.member_id.is_some());
+        assert_eq!(
+            definition.enclosing_assign_range,
+            Some(assignment(old).value)
+        );
+        assert_eq!(bound_to(&vfs, old), "Old");
+
+        vfs.evict_cold_trees(|_| false);
+        assert_eq!(vfs.statement_fingerprint(&assignment(old)), before);
+        assert_eq!(vfs.field_definition_syntax(&field(old)), definition);
+        assert_eq!(bound_to(&vfs, old), "Old");
+        assert!(vfs.tree_map[&fid].get().is_none());
+
+        vfs.set_file_content(&uri, Some(new.to_string()));
+        let edits = EditMaps::new(vfs.take_staged(&[fid]));
+        assert_eq!(bound_to(&vfs, new), "Renewed");
+        assert_ne!(vfs.field_definition_syntax(&field(new)), definition);
+        // The old position names no statement now, and the statement that
+        // moved is the one it was only with the edit mapped back.
+        assert_ne!(vfs.statement_fingerprint(&assignment(old)), before);
+        assert_ne!(vfs.statement_fingerprint(&assignment(new)), before);
+        assert_eq!(
+            fingerprint_before_edits(&edits, || vfs.statement_fingerprint(&assignment(new))),
+            before
+        );
+        assert_ne!(vfs.statement_fingerprint(&assignment(new)), before);
+
+        vfs.set_file_content(&uri, None);
+        vfs.take_staged(&[fid]);
+        assert_eq!(vfs.closure_target(&fid, closure(new)), None);
+        vfs.set_file_content(&uri, Some(old.to_string()));
+        vfs.take_staged(&[fid]);
+        assert_eq!(vfs.statement_fingerprint(&assignment(old)), before);
     }
 }

@@ -29,8 +29,8 @@ pub(crate) use member::INSTALLED_DEFINITION_RHS_INFERENCES;
 pub(crate) use cache::MemoFootprint;
 pub(crate) use cache::detach_transaction;
 pub use cache::{
-    CacheEntry, CacheOptions, DynamicFieldDefinitionSyntax, LuaAnalysisPhase, LuaInferCache,
-    ScriptedSingletons, VarRefCacheKey, VarRefCacheRootKey,
+    CacheEntry, CacheOptions, LuaAnalysisPhase, LuaInferCache, ScriptedSingletons, VarRefCacheKey,
+    VarRefCacheRootKey,
 };
 pub(crate) use decl::value::{
     decl_value_expr, known_signature_id, local_initializer_expr, local_name_closure_signature_id,

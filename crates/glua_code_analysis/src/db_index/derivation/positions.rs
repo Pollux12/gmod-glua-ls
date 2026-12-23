@@ -392,6 +392,17 @@ pub fn mapping_back() -> bool {
     any_thread_mapping_back() && BACK_MAPS.with(|maps| maps.borrow().is_some())
 }
 
+/// Whether fingerprints on this thread are being taken with an edit of
+/// `file_id` mapped back.
+pub fn maps_back(file_id: FileId) -> bool {
+    any_thread_mapping_back()
+        && BACK_MAPS.with(|maps| {
+            maps.borrow()
+                .as_ref()
+                .is_some_and(|maps| maps.edits(file_id))
+        })
+}
+
 /// Runs `fingerprint` with the edited files' identities hashing as their
 /// positions before `edits`.
 pub fn fingerprint_before_edits(

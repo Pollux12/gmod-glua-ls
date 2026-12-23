@@ -91,7 +91,6 @@ impl MemoFootprint {
             dynamic_field_type_cache,
             installed_binding_type_cache,
             installed_definition_rhs_cache,
-            dynamic_field_definition_syntax_cache,
             dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
             asserting_callees_cache,

@@ -109,17 +109,6 @@ pub struct ScriptedSingletons {
     pub gamemode_names: FxHashSet<String>,
 }
 
-/// The syntax-derived facts about one dynamic-field definition site.
-///
-/// Both are a pure function of the definition's file tree, so they are read
-/// once per definition instead of re-walking from the root on every access
-/// position that consults it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DynamicFieldDefinitionSyntax {
-    pub member_id: Option<LuaMemberId>,
-    pub enclosing_assign_range: Option<TextRange>,
-}
-
 /// One installed binding at its call site, the identity of a bound value
 /// resolved through the RHS locator.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -450,8 +439,6 @@ pub struct LuaInferCache {
     pub installed_binding_type_cache: TrackedMap<InstalledBindingCacheKey, Option<LuaType>>,
     pub installed_definition_rhs_cache:
         TrackedMap<(InFiled<TextRange>, GmodRealm), Option<LuaType>>,
-    pub dynamic_field_definition_syntax_cache:
-        TrackedMap<InFiled<TextRange>, DynamicFieldDefinitionSyntax>,
     pub dynamic_field_shared_prefix_cache:
         TrackedMap<(u32, usize, VarRefCacheKey), (usize, Option<LuaType>)>,
     /// Dynamic fields being resolved, and where each began: a read of one is a
@@ -540,7 +527,6 @@ impl LuaInferCache {
             dynamic_field_type_cache: Default::default(),
             installed_binding_type_cache: Default::default(),
             installed_definition_rhs_cache: Default::default(),
-            dynamic_field_definition_syntax_cache: Default::default(),
             dynamic_field_shared_prefix_cache: Default::default(),
             dynamic_field_resolving: Default::default(),
             installed_binding_resolving: Default::default(),
@@ -1097,7 +1083,6 @@ impl LuaInferCache {
         self.dynamic_field_type_cache.clear_local();
         self.installed_binding_type_cache.clear_local();
         self.installed_definition_rhs_cache.clear_local();
-        self.dynamic_field_definition_syntax_cache.clear_local();
         self.dynamic_field_shared_prefix_cache.clear_local();
         self.dynamic_field_resolving.clear();
         self.installed_binding_resolving.clear();
@@ -1184,7 +1169,6 @@ impl LuaInferCache {
             dynamic_field_type_cache,
             installed_binding_type_cache,
             installed_definition_rhs_cache,
-            dynamic_field_definition_syntax_cache,
             dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
             asserting_callees_cache,
