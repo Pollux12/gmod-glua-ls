@@ -9,9 +9,9 @@ use rustc_hash::FxHashSet as HashSet;
 use smol_str::SmolStr;
 
 use glua_parser::{
-    BinaryOperator, LuaAssignStat, LuaAstNode, LuaBlock, LuaCallExpr, LuaChunk, LuaClosureExpr,
-    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaStat,
-    LuaVarExpr, NumberResult, PathTrait, UnaryOperator,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstPtr, LuaBlock, LuaCallExpr, LuaChunk,
+    LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken,
+    LuaLocalFuncStat, LuaStat, LuaVarExpr, NumberResult, PathTrait, UnaryOperator,
 };
 use rowan::{TextRange, TextSize};
 
@@ -551,7 +551,8 @@ fn get_type_at_flow_walk(
     let passed_to_call = OnceCell::new();
     let skip = FlowSkip::new(db, cache.get_file_id(), tree, root, var_ref_id);
     loop {
-        if !skip_lookup {
+        let calls_passed = !skip_lookup;
+        if calls_passed {
             antecedent_flow_id = skip.next_stop_past_calls(cache, antecedent_flow_id);
         }
         #[cfg(test)]
@@ -850,15 +851,17 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::Call(call_ptr) => {
-                let next = skip.next_stop_past_calls(cache, antecedent_flow_id);
-                if next != antecedent_flow_id {
-                    antecedent_flow_id = next;
-                    continue;
+                if !calls_passed {
+                    let next = skip.next_stop_past_calls(cache, antecedent_flow_id);
+                    if next != antecedent_flow_id {
+                        antecedent_flow_id = next;
+                        continue;
+                    }
                 }
-                let call_expr = call_ptr.to_node(root).ok_or(InferFailReason::None)?;
-                if call_expr_returns_never(db, cache, call_expr.clone()) {
+                if call_returns_never(db, cache, root, call_ptr) {
                     return Ok(LuaType::Never);
                 }
+                let call_expr = call_ptr.to_node(root).ok_or(InferFailReason::None)?;
 
                 // Statement form only: a `setmetatable` in value position
                 // (`return setmetatable(t, mt), t.field`) binds through the
@@ -1708,26 +1711,27 @@ fn call_flow_node_returns_never(
     let FlowNodeKind::Call(call_ptr) = &flow_node.kind else {
         return false;
     };
-    let Some(call_expr) = call_ptr.to_node(root) else {
-        return false;
-    };
-    call_expr_returns_never(db, cache, call_expr)
+    call_returns_never(db, cache, root, call_ptr)
 }
 
 /// The flow walk asks this of every call node it reaches, and the same call is
 /// reached again by every later query that walks through it, so the answer is
 /// memoised for as long as the types it reads hold still.
-pub(super) fn call_expr_returns_never(
+pub(super) fn call_returns_never(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    call_expr: glua_parser::LuaCallExpr,
+    root: &LuaChunk,
+    call_ptr: &LuaAstPtr<LuaCallExpr>,
 ) -> bool {
-    let syntax_id = call_expr.get_syntax_id();
+    let syntax_id = call_ptr.get_syntax_id();
     if let Some(returns_never) =
         cache.tracked_get(|cache| &mut cache.call_returns_never_cache, &syntax_id)
     {
         return returns_never;
     }
+    let Some(call_expr) = call_ptr.to_node(root) else {
+        return false;
+    };
 
     let frame = crate::db_index::derivation::open_frame();
     let returns_never = call_expr_returns_never_uncached(db, cache, call_expr);

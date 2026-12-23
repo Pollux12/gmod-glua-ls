@@ -3,7 +3,7 @@ use std::cell::{Cell, OnceCell};
 use glua_parser::{LuaAstNode, LuaCallExprStat, LuaChunk, LuaExpr, LuaIndexExpr, LuaIndexKey};
 use rowan::TextSize;
 
-use super::get_type_at_flow::{assignment_cannot_match, call_expr_returns_never};
+use super::get_type_at_flow::{assignment_cannot_match, call_returns_never};
 use super::{VarRefId, var_ref_passed_to_call};
 use crate::{
     AssignVarHint, ConditionNarrowingInfo, DbIndex, FileId, FlowId, FlowNodeKind, FlowTree,
@@ -268,7 +268,7 @@ fn call_passes(
             cache.get_file_id(),
             &call_expr,
         );
-    !binds_metatable && !call_expr_returns_never(db, cache, call_expr)
+    !binds_metatable && !call_returns_never(db, cache, root, &call_ptr)
 }
 
 /// Whether the names and paths `info` lists reach `var_ref_id`, whose
