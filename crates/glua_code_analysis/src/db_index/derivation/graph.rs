@@ -345,14 +345,17 @@ impl Record {
     }
 }
 
-/// The files whose positions `key` names, which an edit of one of them
-/// renames: its positional file and the files its expression key's type names.
+/// The files whose positions `key` names, or whose slot `key` owns:
+/// edits of those files rename its positions or need its live read keys
+/// snapshotted before removal.
 fn positional_files(key: &FactKey) -> impl Iterator<Item = FileId> {
+    let pos = key.positional_file();
+    let owned = key.owning_file().filter(|file_id| Some(*file_id) != pos);
     let referenced = key
         .expr_key_type()
         .map(crate::db_index::r#type::type_referenced_files)
         .unwrap_or_default();
-    key.positional_file().into_iter().chain(referenced)
+    pos.into_iter().chain(owned).chain(referenced)
 }
 
 /// The live slots of `keys` by each file whose positions their key names,
@@ -3370,6 +3373,9 @@ impl ReaderGraph {
             let mut read_slots = Vec::with_capacity(reads.len());
             let mut dropped_reads = Vec::new();
             for (key, fp) in reads {
+                if id.kind == DerivationKind::Source && key.owning_file() == Some(id.file_id) {
+                    continue;
+                }
                 let slot = self.intern_key(key, now);
                 let is_out = !out_slots.is_empty()
                     && if out_slots.len() <= 8 {
@@ -3845,6 +3851,28 @@ impl ReaderGraph {
         if let Some(slot) = self.table.find(key) {
             self.table.keys[slot as usize].readers.relabel(from, to);
         }
+    }
+
+    /// Every live key owned by one of `files` that has readers or derived keys.
+    /// File-owned `Source` outputs are not stored in `Source`'s record, so
+    /// removal snapshots them from the live read keys in the table instead.
+    pub fn file_owned_read_keys(&mut self, files: &FxHashSet<FileId>) -> Vec<HashedKey> {
+        if files.is_empty() || self.table.keys.is_empty() {
+            return Vec::new();
+        }
+        let slots = self.table.positional_slots(files);
+        slots
+            .into_iter()
+            .filter_map(|slot| {
+                let entry = &self.table.keys[slot as usize];
+                let key = entry.key.as_ref()?;
+                let owned = key
+                    .owning_file()
+                    .is_some_and(|file_id| files.contains(&file_id));
+                let observed = !entry.readers.is_empty() || self.table.derived.contains_key(&slot);
+                (owned && observed).then(|| HashedKey::new(key.clone()))
+            })
+            .collect()
     }
 
     /// Renames every recorded read and write of a key `edits` moved to the

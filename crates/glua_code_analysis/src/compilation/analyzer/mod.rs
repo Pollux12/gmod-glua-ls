@@ -997,6 +997,17 @@ fn replace_files(
                 }),
         );
     }
+    let any_existing = file_ids.iter().any(|file_id| {
+        db.reader_graph()
+            .derivations_of_file(*file_id)
+            .next()
+            .is_some()
+    });
+    if any_existing {
+        let owned_read = db.reader_graph_mut().file_owned_read_keys(&replaced);
+        touched.extend(owned_read.iter().cloned());
+        outputs.extend(owned_read);
+    }
     // A key read out of a removed output held, before the removal, what its
     // base did: its readers count against that, as the base's do.
     let derived = outputs
@@ -1176,6 +1187,9 @@ fn replace_files(
     let can_prune_touched =
         before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
     let mut total_source_outputs = 0usize;
+    let mut rebuilt_source_types: HashMap<FileId, HashSet<crate::LuaTypeOwner>> =
+        HashMap::default();
+    let track_rebuilt_types = engine.has_edits_to_apply();
     // Each batch's tails are computed together on the pool, outside every
     // recording evaluation, then published file by file in canonical order.
     let mut declared = declared.into_iter();
@@ -1194,7 +1208,7 @@ fn replace_files(
         });
         documented_count += documented.len();
         for ((file_id, (evaluation, context)), tail) in documented.into_iter().zip(tails) {
-            let (moved, output_count, derivations, graph_replace) =
+            let (moved, output_count, derivations, (id, reads, all_outputs)) =
                 document_source(db, file_id, evaluation, context, tail);
             total_source_outputs += output_count;
             if can_prune_touched && total_source_outputs > 32_768 {
@@ -1202,8 +1216,21 @@ fn replace_files(
             }
             touched.extend(moved);
             changed.extend(derivations);
-            pending_outputs_for_touched.push(graph_replace.2.clone());
-            pending_graph_replaces.push(graph_replace);
+            if track_rebuilt_types {
+                let entry = rebuilt_source_types.entry(file_id).or_default();
+                for key in &all_outputs {
+                    if let Some(owner) = key.key().as_type_owner() {
+                        entry.insert(owner);
+                    }
+                }
+            }
+            let kept_outputs = all_outputs
+                .iter()
+                .filter(|key| key.owning_file() != Some(file_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            pending_outputs_for_touched.push(all_outputs);
+            pending_graph_replaces.push((id, reads, kept_outputs));
         }
         crate::progress::advance_current_phase(documented_count, total, "files");
     }
@@ -1229,7 +1256,7 @@ fn replace_files(
     if let Some(edits) = &edits {
         engine.follow_removed_outputs(edits);
         touched = crate::profile::phase("reanalyze: follow edits", || {
-            follow_edits(db, engine, edits, touched)
+            follow_edits(db, engine, edits, touched, &rebuilt_source_types)
         });
     }
     if let Some(before) = before {
@@ -1253,6 +1280,7 @@ fn follow_edits(
     engine: &mut engine::Engine,
     edits: &derivation::EditMaps,
     touched: HashSet<derivation::HashedKey>,
+    rebuilt_source_types: &HashMap<FileId, HashSet<crate::LuaTypeOwner>>,
 ) -> HashSet<derivation::HashedKey> {
     let mut files = edits.files().collect::<Vec<_>>();
     files.sort();
@@ -1279,7 +1307,7 @@ fn follow_edits(
             derivation::DerivationKind::Source,
         ));
         let lost = crate::profile::phase("follow edits: remap indexes", || {
-            crate::remap_into_file(db, &remap)
+            crate::remap_into_file_with_rebuilt(db, &remap, rebuilt_source_types.get(&file_id))
         });
         let remap_writes = derivation::end();
         remapped.extend(remap_writes.moved().cloned());
