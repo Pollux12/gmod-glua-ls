@@ -2821,21 +2821,20 @@ fn type_has_visible_member_at_use(
     file_id: crate::FileId,
     position: rowan::TextSize,
 ) -> bool {
-    let visible_in_workspace = workspace_id
-        .and_then(|workspace_id| {
-            crate::semantic::find_members_with_key_in_workspace_for_file_at_offset(
-                db,
-                typ,
-                member_key.clone(),
-                false,
-                workspace_id,
-                file_id,
-                position,
-            )
-        })
-        .is_some_and(|members| !members.is_empty());
-    visible_in_workspace
-        && type_has_visible_static_member_at_use(db, typ, member_key, file_id, position)
+    type_has_visible_static_member_at_use(db, typ, member_key, file_id, position)
+        && workspace_id
+            .and_then(|workspace_id| {
+                crate::semantic::find_members_with_key_in_workspace_for_file_at_offset(
+                    db,
+                    typ,
+                    member_key.clone(),
+                    false,
+                    workspace_id,
+                    file_id,
+                    position,
+                )
+            })
+            .is_some_and(|members| !members.is_empty())
 }
 
 fn refined_initializer_type_for_decl(
