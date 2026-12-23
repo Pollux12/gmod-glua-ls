@@ -4238,7 +4238,6 @@ fn infer_custom_type_member(
         }
     }
 
-    cache.record_missed_member_read(db, owner, key);
     Err(InferFailReason::FieldNotFound)
 }
 
