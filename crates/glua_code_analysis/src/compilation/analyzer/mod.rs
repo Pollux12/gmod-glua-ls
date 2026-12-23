@@ -601,7 +601,6 @@ impl Reanalysis {
         self.engine.flush_slot_notifications(db);
         self.stage = db.analysis_stage();
         db.set_analysis_stage(derivation::AnalysisStage::Closed);
-        crate::profile::phase("reanalyze: flush", || db.flush_inference_derived_state());
     }
 
     /// Has a slice that ends with a worker superstep due leave its tasks to

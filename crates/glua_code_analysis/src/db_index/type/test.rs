@@ -136,7 +136,6 @@ mod test {
         );
         index.force_bind_type(owner(), LuaTypeCache::InferType(LuaType::Number));
 
-        index.flush_inference_derived_state();
         let fact = index.get_type_fact(&owner()).unwrap();
         assert_eq!(fact.typ(), &LuaType::Number);
         assert_eq!(fact.confidence(), LuaInferenceConfidence::Certain);
@@ -534,16 +533,13 @@ mod test {
             LuaTypeCache::InferType(LuaType::String),
             metadata.clone(),
         );
-        index.flush_inference_derived_state();
         assert!(index.get_inference_events_for_file(owner_file).is_empty());
         assert_eq!(index.get_inference_events_for_file(source_file).len(), 1);
 
         index.force_bind_type(owner.clone(), LuaTypeCache::InferType(LuaType::Number));
-        index.flush_inference_derived_state();
         assert!(index.get_inference_events_for_file(source_file).is_empty());
 
         index.force_bind_type_fact(owner, LuaTypeCache::InferType(LuaType::String), metadata);
-        index.flush_inference_derived_state();
         assert_eq!(index.get_inference_events_for_file(source_file).len(), 1);
         index.remove(owner_file);
         assert!(index.get_inference_events_for_file(source_file).is_empty());
@@ -582,7 +578,6 @@ mod test {
 
         index.force_bind_type(first_owner, LuaTypeCache::InferType(LuaType::Boolean));
 
-        index.flush_inference_derived_state();
         let remaining = index.get_inference_events_for_file(source_file);
         assert_eq!(remaining.len(), 1);
         assert_eq!(
@@ -625,7 +620,7 @@ mod test {
     }
 
     #[test]
-    fn inference_fact_definition_storage_and_reverse_support_are_file_scoped() {
+    fn a_definition_facts_event_is_reported_in_the_file_of_its_source() {
         let mut index = LuaTypeIndex::new();
         let definition = LuaDefinitionId::Declaration(LuaDeclId::new(file_id(), 10.into()));
         let support_file = FileId::new(2);
@@ -659,15 +654,10 @@ mod test {
         );
 
         index.bind_definition_fact(definition, fact.clone());
-        index.flush_inference_derived_state();
 
         assert_eq!(index.get_definition_fact(&definition), Some(&fact));
-        assert_eq!(
-            index.files_depending_on_inference_support(
-                &[support_file].into_iter().collect::<HashSet<_>>()
-            ),
-            [file_id()].into_iter().collect::<HashSet<_>>()
-        );
+        assert_eq!(index.get_inference_events_for_file(support_file).len(), 1);
+        assert!(index.get_inference_events_for_file(file_id()).is_empty());
     }
 
     #[test]
@@ -721,7 +711,6 @@ mod test {
             metadata,
         );
 
-        index.flush_inference_derived_state();
         let events = index.get_inference_events_for_file(file_id());
         assert_eq!(events.len(), 1, "{events:?}");
         let step = events[0]
@@ -748,27 +737,6 @@ mod test {
             [file_id()].into_iter().collect::<HashSet<_>>()
         );
         assert_eq!(db.get_inference_fact(&node), Some(fact));
-    }
-
-    #[test]
-    fn publishing_inference_facts_defers_the_derived_state_rebuild() {
-        let mut db = DbIndex::new();
-        let fact = LuaTypeFact::new(
-            LuaType::String,
-            LuaInferenceConfidence::Anchored,
-            anchored_metadata().provenance,
-        );
-        db.publish_inference_facts(vec![(LuaInferenceNodeId::TypeOwner(owner()), fact)]);
-        assert!(db.get_type_index().inference_derived_state_is_stale());
-
-        db.flush_inference_derived_state();
-        assert!(!db.get_type_index().inference_derived_state_is_stale());
-        assert_eq!(
-            db.get_type_index()
-                .get_inference_events_for_file(file_id())
-                .len(),
-            1
-        );
     }
 
     #[test]

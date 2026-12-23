@@ -220,10 +220,7 @@ fn file_inference_events(
     file_id: FileId,
 ) -> Vec<LuaInferenceDiagnosticEvent> {
     let db = semantic_model.get_db();
-    let mut events = db
-        .get_type_index()
-        .get_inference_events_for_file(file_id)
-        .to_vec();
+    let mut events = db.get_type_index().get_inference_events_for_file(file_id);
     events.extend(
         db.get_call_site_param_index()
             .get_inference_events_for_file(file_id),

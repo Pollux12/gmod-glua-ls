@@ -158,7 +158,6 @@ local recorded = Ledger.back
                 db.analysis_stage(),
                 derivation::recording(),
                 derivation::keys_lent(),
-                db.get_type_index().inference_derived_state_is_stale(),
             ));
         });
 
@@ -166,7 +165,7 @@ local recorded = Ledger.back
         assert!(
             boundaries
                 .iter()
-                .all(|boundary| *boundary == (AnalysisStage::Closed, false, false, false)),
+                .all(|boundary| *boundary == (AnalysisStage::Closed, false, false)),
             "{boundaries:?}"
         );
     }

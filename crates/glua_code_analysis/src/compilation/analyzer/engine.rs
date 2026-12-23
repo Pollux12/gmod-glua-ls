@@ -2393,16 +2393,14 @@ impl Engine {
     }
 
     /// Snapshots the index and the reader graph for `superstep`'s tasks. Tasks
-    /// that run detached do so while readers share the index, which is left
-    /// first as a pause leaves it, so the pause writes nothing the snapshot
-    /// shares; they stop only for an interrupt.
+    /// that run detached do so while readers share the index; they stop only
+    /// for an interrupt.
     fn start_tasks(&mut self, db: &mut DbIndex, superstep: &mut Superstep, detaching: bool) {
         let _snapshotting = crate::profile::PhaseGuard::new("superstep: snapshot");
         // Tasks lend no table, so stage rules that moved are marked here.
         let moved_rules = std::mem::take(self.moved_rules.get_mut());
         db.reader_graph_mut().mark_written(&moved_rules);
         if detaching {
-            db.flush_inference_derived_state();
             superstep.stop = StopSignal::new(Slice::Whole, None);
             superstep.stop.interrupt = self.interrupt.clone();
         }
@@ -7431,7 +7429,6 @@ function holder.receiver:Use() end
 
     /// [`recorded_digest`] of a workspace the relays settled in.
     fn relay_digest(ws: &mut VirtualWorkspace) -> Vec<String> {
-        ws.get_db_mut().flush_inference_derived_state();
         recorded_digest(ws)
     }
 

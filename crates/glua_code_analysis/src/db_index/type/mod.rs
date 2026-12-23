@@ -1614,10 +1614,6 @@ pub struct LuaTypeIndex {
     /// before sibling-collection widening or element appends.
     member_collection_bases: CowShards<LuaMemberId, LuaType>,
     definition_facts: CowShards<LuaDefinitionId, LuaTypeFact>,
-    inference_events_by_file: CowCell<HashMap<FileId, Arc<[LuaInferenceDiagnosticEvent]>>>,
-    support_dependents: CowCell<HashMap<LuaInferenceNodeId, HashSet<FileId>>>,
-    support_file_dependents: CowCell<HashMap<FileId, HashSet<FileId>>>,
-    derived_state_dirty: bool,
     /// Multiset fingerprint of every id in `full_name_type_map`, for
     /// `TypeDeclScan`.
     decl_scan_fingerprint: Fingerprint,
@@ -1749,10 +1745,6 @@ impl LuaTypeIndex {
             decl_write_claims: Default::default(),
             member_collection_bases: Default::default(),
             definition_facts: Default::default(),
-            inference_events_by_file: Default::default(),
-            support_dependents: Default::default(),
-            support_file_dependents: Default::default(),
-            derived_state_dirty: false,
             decl_scan_fingerprint: derivation::ABSENT,
             source_types: Default::default(),
             source_decl_locations: Default::default(),
@@ -2849,7 +2841,6 @@ impl LuaTypeIndex {
         let replaced = self.insert_type_cache(owner.clone(), cache);
         if replaced && self.fact_metadata.remove(&key).is_some() {
             self.drop_fact_refs(&owner);
-            self.mark_inference_derived_state_dirty();
         }
     }
 
@@ -2880,7 +2871,6 @@ impl LuaTypeIndex {
         self.insert_type_cache(owner.clone(), cache);
         if self.fact_metadata.remove(&key).is_some() {
             self.drop_fact_refs(&owner);
-            self.mark_inference_derived_state_dirty();
         }
         self.record_source_write(&owner);
     }
@@ -2919,18 +2909,7 @@ impl LuaTypeIndex {
         self.insert_type_cache(owner.clone(), cache);
         self.fact_metadata.insert(key, metadata);
         self.refresh_fact_refs(&owner);
-        self.mark_inference_derived_state_dirty();
         self.record_source_write(&owner);
-    }
-
-    pub fn force_bind_type_fact(
-        &mut self,
-        owner: LuaTypeOwner,
-        cache: LuaTypeCache,
-        metadata: LuaTypeFactMetadata,
-    ) {
-        self.force_bind_type_fact_unchecked(owner, cache, metadata);
-        self.mark_inference_derived_state_dirty();
     }
 
     /// Whether `owner`'s type is a contextual fallback: read off the slots its
@@ -2958,60 +2937,72 @@ impl LuaTypeIndex {
         Some(fact)
     }
 
-    pub fn bind_definition_fact(&mut self, definition: LuaDefinitionId, fact: LuaTypeFact) {
-        self.bind_definition_fact_unchecked(definition, fact);
-        self.mark_inference_derived_state_dirty();
-    }
-
     pub fn get_definition_fact(&self, definition: &LuaDefinitionId) -> Option<&LuaTypeFact> {
         derivation::note_read(|| FactKey::definition_fact(*definition));
         self.definition_facts.get(definition)
     }
 
-    pub fn get_inference_events_for_file(&self, file_id: FileId) -> &[LuaInferenceDiagnosticEvent] {
-        debug_assert!(
-            !self.derived_state_dirty,
-            "inference events read before a flush"
-        );
-        self.inference_events_by_file
+    /// The inference events reported at a source in `file_id`, each with the
+    /// fact it was read off, in canonical order. An event several facts carry
+    /// is read off the first of them, a definition fact after every owner's.
+    pub fn get_inference_events_for_file(
+        &self,
+        file_id: FileId,
+    ) -> Vec<LuaInferenceDiagnosticEvent> {
+        let owners = self
+            .fact_refs_by_file
             .get(&file_id)
-            .map(AsRef::as_ref)
-            .unwrap_or_default()
-    }
+            .into_iter()
+            .flatten()
+            .filter_map(|key| Some((key, self.types.get(key)?, self.fact_metadata.get(key)?)));
+        let definitions = self
+            .definition_fact_refs_by_file
+            .get(&file_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|definition| self.definition_facts.get(definition));
 
-    pub fn files_depending_on_inference_support<S: std::hash::BuildHasher>(
-        &self,
-        file_ids: &std::collections::HashSet<FileId, S>,
-    ) -> HashSet<FileId> {
-        debug_assert!(
-            !self.derived_state_dirty,
-            "support dependents read before a flush"
-        );
-        let mut dependents = HashSet::default();
-        for file_id in file_ids {
-            if let Some(files) = self.support_file_dependents.get(file_id) {
-                dependents.extend(files.iter().copied());
+        let mut events = Vec::new();
+        for (key, cache, metadata) in owners {
+            let mut fact = None;
+            for step in metadata.provenance.iter() {
+                if step.event.source.file_id == file_id {
+                    let fact = fact.get_or_insert_with(|| {
+                        LuaTypeFact::from_normalized_parts(
+                            cache.as_type().clone(),
+                            metadata.confidence,
+                            metadata.base_provenance_kind,
+                            metadata.provenance.clone(),
+                        )
+                    });
+                    events.push((&step.event, Some(key.to_owner()), fact.clone()));
+                }
             }
         }
-        dependents
-    }
-
-    /// The files whose inference read one of `nodes` as supporting evidence.
-    pub fn files_depending_on_inference_nodes(
-        &self,
-        nodes: &[LuaInferenceNodeId],
-    ) -> HashSet<FileId> {
-        debug_assert!(
-            !self.derived_state_dirty,
-            "support dependents read before a flush"
-        );
-        let mut dependents = HashSet::default();
-        for node in nodes {
-            if let Some(files) = self.support_dependents.get(node) {
-                dependents.extend(files.iter().copied());
+        for fact in definitions {
+            for step in fact.provenance() {
+                if step.event.source.file_id == file_id {
+                    events.push((&step.event, None, fact.clone()));
+                }
             }
         }
-        dependents
+        events.sort_by(|(left, left_owner, _), (right, right_owner, _)| {
+            left.stable_cmp(right)
+                .then_with(|| match (left_owner, right_owner) {
+                    (Some(left), Some(right)) => left.stable_cmp(right),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+        });
+        events.dedup_by(|(left, ..), (right, ..)| left == right);
+        events
+            .into_iter()
+            .map(|(event, _, fact)| LuaInferenceDiagnosticEvent {
+                event: event.clone(),
+                fact,
+            })
+            .collect()
     }
 
     pub fn get_type_cache(&self, owner: &LuaTypeOwner) -> Option<&LuaTypeCache> {
@@ -3237,11 +3228,11 @@ impl LuaTypeIndex {
         {
             return false;
         }
-        self.force_bind_type_fact_unchecked(owner, cache, metadata);
+        self.force_bind_type_fact(owner, cache, metadata);
         true
     }
 
-    pub(crate) fn force_bind_type_fact_unchecked(
+    pub fn force_bind_type_fact(
         &mut self,
         owner: LuaTypeOwner,
         cache: LuaTypeCache,
@@ -3395,7 +3386,6 @@ impl LuaTypeIndex {
                 }
             }
         }
-        self.mark_inference_derived_state_dirty();
     }
 
     pub(crate) fn reset_decl_claim(&mut self, decl_id: &LuaDeclId) {
@@ -3418,7 +3408,7 @@ impl LuaTypeIndex {
         }
     }
 
-    pub(crate) fn bind_definition_fact_unchecked(
+    pub fn bind_definition_fact(
         &mut self,
         definition: LuaDefinitionId,
         fact: LuaTypeFact,
@@ -3496,94 +3486,6 @@ impl LuaTypeIndex {
             &mut self.definition_fact_ref_files,
             definition,
         );
-    }
-
-    /// Marks the inference-derived state stale.
-    ///
-    /// The rebuild reads every fact in the index, so it is deferred to
-    /// [`flush_inference_derived_state`](Self::flush_inference_derived_state)
-    /// rather than run once per binding. No reader runs inside a slice of an
-    /// engine run, and each slice ends with a flush: the events are read by
-    /// the inference-trust diagnostic and the support dependents by reindex
-    /// expansion.
-    pub(crate) fn mark_inference_derived_state_dirty(&mut self) {
-        self.derived_state_dirty = true;
-    }
-
-    /// Whether a binding left the inference-derived state for a flush.
-    pub(crate) fn inference_derived_state_is_stale(&self) -> bool {
-        self.derived_state_dirty
-    }
-
-    /// Rebuilds the inference-derived state if any binding marked it stale.
-    pub(crate) fn flush_inference_derived_state(&mut self) {
-        if !self.derived_state_dirty {
-            return;
-        }
-        self.derived_state_dirty = false;
-
-        let mut events_by_file: HashMap<FileId, Vec<OwnedEvent>> = HashMap::default();
-        let mut support_dependents: HashMap<LuaInferenceNodeId, HashSet<FileId>> =
-            HashMap::default();
-
-        for (key, metadata) in &self.fact_metadata {
-            let Some(cache) = self.types.get(key) else {
-                continue;
-            };
-            let owner = key.to_owner();
-            let fact = LuaTypeFact::from_normalized_parts(
-                cache.as_type().clone(),
-                metadata.confidence,
-                metadata.base_provenance_kind,
-                metadata.provenance.clone(),
-            );
-            collect_fact_derived_state(
-                key.get_file_id(),
-                Some(&owner),
-                &fact,
-                &mut events_by_file,
-                &mut support_dependents,
-            );
-        }
-
-        for (definition, fact) in &self.definition_facts {
-            collect_fact_derived_state(
-                definition.file_id(),
-                None,
-                fact,
-                &mut events_by_file,
-                &mut support_dependents,
-            );
-        }
-
-        self.inference_events_by_file = events_by_file
-            .into_iter()
-            .map(|(file_id, mut events)| {
-                events.sort_by(|left, right| {
-                    left.0.event.stable_cmp(&right.0.event).then_with(|| {
-                        match (&left.1, &right.1) {
-                            (Some(left), Some(right)) => left.stable_cmp(right),
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => std::cmp::Ordering::Equal,
-                        }
-                    })
-                });
-                events.dedup_by(|left, right| left.0.event == right.0.event);
-                (
-                    file_id,
-                    events.into_iter().map(|(event, _)| event).collect(),
-                )
-            })
-            .collect();
-        self.support_file_dependents = Default::default();
-        for (node, dependents) in &support_dependents {
-            self.support_file_dependents
-                .entry(node.file_id())
-                .or_default()
-                .extend(dependents.iter().copied());
-        }
-        self.support_dependents = support_dependents.into();
     }
 
     pub fn iter_type_caches(&self) -> impl Iterator<Item = (LuaTypeOwner, &LuaTypeCache)> {
@@ -3748,13 +3650,8 @@ impl LuaTypeIndex {
             self.set_statement_type(&owner, statement);
         }
         updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
-        let mut changed_files = HashSet::default();
         for (owner, new_cache) in updates {
-            changed_files.insert(owner.get_file_id());
             self.insert_type_cache(owner, new_cache);
-        }
-        if !changed_files.is_empty() {
-            self.mark_inference_derived_state_dirty();
         }
         let mut collection_updates = Vec::new();
         for owner_file_id in self.cache_refs.owners_referencing_file(remap.file_id) {
@@ -3813,8 +3710,7 @@ impl LuaTypeIndex {
     /// other fact remaps each of its nodes, sources and nested identities to
     /// itself. A definition fact's payload comes from inference and can name
     /// another file's table literal or signature; its provenance names the
-    /// inference nodes the fact was derived from, which is what
-    /// `files_depending_on_inference_nodes` indexes.
+    /// inference nodes the fact was derived from.
     fn remap_inference_facts(&mut self, remap: &crate::FileRemap) -> Vec<crate::LostFact> {
         let mut lost_facts = Vec::new();
         let mut metadata_updates = Vec::new();
@@ -4487,11 +4383,6 @@ impl LuaIndex for LuaTypeIndex {
             self.drop_definition_fact_refs(&definition);
             derivation::note_write(|| FactKey::definition_fact(definition));
         }
-
-        if !changed_files.is_empty() {
-            self.mark_inference_derived_state_dirty();
-        }
-        self.flush_inference_derived_state();
     }
 
     fn clear(&mut self) {
@@ -4530,10 +4421,6 @@ impl LuaIndex for LuaTypeIndex {
         self.definition_facts.clear();
         self.definition_fact_ref_files.clear();
         self.definition_fact_refs_by_file.clear();
-        self.inference_events_by_file.clear();
-        self.support_dependents.clear();
-        self.support_file_dependents.clear();
-        self.derived_state_dirty = false;
     }
 }
 
@@ -4837,37 +4724,6 @@ fn remove_reverse_edges<K>(
             if keys.is_empty() {
                 by_file.remove(file_id);
             }
-        }
-    }
-}
-
-/// An inference event with the type owner whose fact carried it, `None` for a
-/// definition fact; duplicates of one event keep the first in owner order.
-type OwnedEvent = (LuaInferenceDiagnosticEvent, Option<LuaTypeOwner>);
-
-fn collect_fact_derived_state(
-    owner_file_id: FileId,
-    owner: Option<&LuaTypeOwner>,
-    fact: &LuaTypeFact,
-    events_by_file: &mut HashMap<FileId, Vec<OwnedEvent>>,
-    support_dependents: &mut HashMap<LuaInferenceNodeId, HashSet<FileId>>,
-) {
-    for step in fact.provenance() {
-        events_by_file
-            .entry(step.event.source.file_id)
-            .or_default()
-            .push((
-                LuaInferenceDiagnosticEvent {
-                    event: step.event.clone(),
-                    fact: fact.clone(),
-                },
-                owner.cloned(),
-            ));
-        for support in step.support.iter() {
-            support_dependents
-                .entry(support.clone())
-                .or_default()
-                .insert(owner_file_id);
         }
     }
 }
@@ -5805,12 +5661,6 @@ mod batch_removal_tests {
         assert_eq!(type_cache_types(left), type_cache_types(right));
         assert_eq!(left.fact_metadata, right.fact_metadata);
         assert_eq!(left.definition_facts, right.definition_facts);
-        assert_eq!(
-            left.inference_events_by_file,
-            right.inference_events_by_file
-        );
-        assert_eq!(left.support_dependents, right.support_dependents);
-        assert_eq!(left.support_file_dependents, right.support_file_dependents);
         assert_eq!(left.cache_refs, right.cache_refs);
         assert_eq!(left.fact_ref_files, right.fact_ref_files);
         assert_eq!(left.fact_refs_by_file, right.fact_refs_by_file);
@@ -5850,11 +5700,6 @@ mod batch_removal_tests {
             Some(&LuaTypeFact::certain(LuaType::Number))
         );
         assert_eq!(batched.get_inference_events_for_file(source_file).len(), 1);
-        assert_eq!(
-            batched
-                .files_depending_on_inference_support(&[first].into_iter().collect::<HashSet<_>>()),
-            [survivor].into_iter().collect::<HashSet<_>>()
-        );
     }
 
     /// The reverse lookup maps stay consistent with the primary maps: every
@@ -5976,7 +5821,6 @@ mod batch_removal_tests {
                     LuaTypeFact::certain(LuaType::Number),
                 );
             }
-            index.flush_inference_derived_state();
             index
         }
 
@@ -6010,15 +5854,6 @@ mod batch_removal_tests {
         assert_eq!(
             removed.definition_fact_refs_by_file,
             fresh.definition_fact_refs_by_file
-        );
-        assert_eq!(
-            removed.inference_events_by_file,
-            fresh.inference_events_by_file
-        );
-        assert_eq!(removed.support_dependents, fresh.support_dependents);
-        assert_eq!(
-            removed.support_file_dependents,
-            fresh.support_file_dependents
         );
         assert_eq!(removed.cache_refs, fresh.cache_refs);
     }
@@ -6209,10 +6044,6 @@ crate::db_index::cow_shards::task_fork_fields!(LuaTypeIndex {
     decl_write_claims,
     member_collection_bases,
     definition_facts,
-    inference_events_by_file,
-    support_dependents,
-    support_file_dependents,
-    derived_state_dirty,
     decl_scan_fingerprint => crate::db_index::cow_shards::rebuilt,
     source_types,
     source_decl_locations,

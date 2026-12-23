@@ -1426,14 +1426,6 @@ impl DbIndex {
         domain_mut!(self, references_index)
     }
 
-    /// Rebuilds the inference-derived state left stale by a batch of fact
-    /// bindings. See [`LuaTypeIndex::flush_inference_derived_state`].
-    pub fn flush_inference_derived_state(&mut self) {
-        if self.types_index.inference_derived_state_is_stale() {
-            domain_mut!(self, types_index).flush_inference_derived_state();
-        }
-    }
-
     pub fn get_type_index_mut(&mut self) -> &mut LuaTypeIndex {
         self.type_structure_revision = next_type_structure_revision();
         domain_mut!(self, types_index)
@@ -1506,7 +1498,7 @@ impl DbIndex {
 
             match node {
                 LuaInferenceNodeId::TypeOwner(owner) => {
-                    let file_id = domain_mut!(self, types_index).force_bind_type_fact_unchecked(
+                    let file_id = domain_mut!(self, types_index).force_bind_type_fact(
                         owner,
                         LuaTypeCache::InferType(fact.typ().clone()),
                         LuaTypeFactMetadata::from_fact(&fact),
@@ -1514,7 +1506,7 @@ impl DbIndex {
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::Definition(LuaDefinitionId::Declaration(decl_id)) => {
-                    let file_id = domain_mut!(self, types_index).force_bind_type_fact_unchecked(
+                    let file_id = domain_mut!(self, types_index).force_bind_type_fact(
                         LuaTypeOwner::Decl(decl_id),
                         LuaTypeCache::InferType(fact.typ().clone()),
                         LuaTypeFactMetadata::from_fact(&fact),
@@ -1522,8 +1514,8 @@ impl DbIndex {
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::Definition(definition) => {
-                    let file_id = domain_mut!(self, types_index)
-                        .bind_definition_fact_unchecked(definition, fact);
+                    let file_id =
+                        domain_mut!(self, types_index).bind_definition_fact(definition, fact);
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::SignatureParam { .. } => {}
@@ -1533,7 +1525,6 @@ impl DbIndex {
         if !changed_files.is_empty() {
             // The writes above go direct rather than through `get_type_index_mut`.
             self.type_structure_revision = next_type_structure_revision();
-            domain_mut!(self, types_index).mark_inference_derived_state_dirty();
         }
         changed_files
     }
