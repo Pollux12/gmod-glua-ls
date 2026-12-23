@@ -29,6 +29,10 @@ pub struct LuaReferenceIndex {
     index_reference: CowShards<LuaMemberKey, HashMap<FileId, SiteList<LuaSyntaxId>>>,
     /// Global-name reference sites: name → file → syntax ids in source order.
     global_references: CowShards<InternedName, HashMap<FileId, SiteList<LuaSyntaxId>>>,
+    /// Colon-call `IndexExpr` sites: method name → file → syntax ids in source order.
+    colon_call_sites: CowShards<InternedName, HashMap<FileId, SiteList<LuaSyntaxId>>>,
+    /// Distinct colon-call method names each file references, for O(file) removal.
+    file_colon_names: CowFileMap<Box<[InternedName]>>,
     string_references: CowFileMap<StringReference>,
     /// Doc type-name reference sites: file → type decl → ranges in source order.
     type_references: CowFileMap<HashMap<LuaTypeDeclId, SiteList<TextRange>>>,
@@ -69,6 +73,8 @@ impl LuaReferenceIndex {
             file_references: Default::default(),
             index_reference: Default::default(),
             global_references: Default::default(),
+            colon_call_sites: Default::default(),
+            file_colon_names: Default::default(),
             string_references: Default::default(),
             type_references: Default::default(),
             local_reassignments: Default::default(),
@@ -361,9 +367,20 @@ impl LuaReferenceIndex {
                 .get(name.as_str())
                 .copied()
                 .unwrap_or(derivation::ABSENT),
-            FactKey::IndexReferenceFiles(name) => derivation::fingerprint_of(
-                &self.collect_index_reference_files(name.as_smol_str(), |_, _| true),
-            ),
+            FactKey::IndexReferenceFiles(name) => {
+                let files = self.collect_index_reference_files(name.as_smol_str(), |_, _| true);
+                let colon_by_file = self.colon_call_sites.get(name.as_str());
+                let stamped: Vec<(FileId, u32)> = files
+                    .into_iter()
+                    .map(|file_id| {
+                        let colon_count = colon_by_file
+                            .and_then(|map| map.get(&file_id))
+                            .map_or(0, |sites| sites.len() as u32);
+                        (file_id, colon_count)
+                    })
+                    .collect();
+                derivation::fingerprint_of(&stamped)
+            }
             FactKey::DerivedReferences(file_id) if derivation::mapping_back() => {
                 self.recomputed_derived_file_fingerprint(*file_id)
             }
@@ -389,6 +406,19 @@ impl LuaReferenceIndex {
     ) -> Vec<FileId> {
         derivation::note_read(|| FactKey::IndexReferenceFiles(name.as_str().into()));
         self.collect_index_reference_files(name, includes)
+    }
+
+    pub(crate) fn colon_call_sites_for_name(&self, name: &str) -> Vec<(FileId, Vec<LuaSyntaxId>)> {
+        derivation::note_read(|| FactKey::IndexReferenceFiles(name.into()));
+        let Some(by_file) = self.colon_call_sites.get(name) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(FileId, Vec<LuaSyntaxId>)> = by_file
+            .iter()
+            .map(|(&file_id, sites)| (file_id, sites.to_vec()))
+            .collect();
+        out.sort_unstable_by_key(|(file_id, _)| *file_id);
+        out
     }
 
     fn collect_index_reference_files(
@@ -527,6 +557,22 @@ impl LuaReferenceIndex {
                 .or_default();
             merge_sites(slot, entry.sites);
             self.add_name_fingerprint(name, entry.fingerprint);
+        }
+        if !batch.colon_calls.entries.is_empty() {
+            let mut names = Vec::with_capacity(batch.colon_calls.entries.len());
+            for entry in batch.colon_calls.entries {
+                derivation::note_write(|| FactKey::ReferencesByName(entry.name.as_str().into()));
+                names.push(entry.name.clone());
+                let slot = self
+                    .colon_call_sites
+                    .entry(entry.name)
+                    .or_default()
+                    .entry(file_id)
+                    .or_default();
+                merge_sites(slot, entry.sites);
+            }
+            self.file_colon_names
+                .insert(file_id, names.into_boxed_slice());
         }
         for (string, fingerprint) in batch.string_fingerprints {
             derivation::note_write(|| FactKey::ReferencesByName(string.as_str().into()));
@@ -1005,6 +1051,20 @@ impl LuaIndex for LuaReferenceIndex {
             self.type_references.remove(&file_id),
         );
         self.local_reassignments.remove(&file_id);
+        if let Some(colon_names) = self.file_colon_names.remove(&file_id) {
+            for name in colon_names.iter() {
+                derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
+                let empty = if let Some(references) = self.colon_call_sites.get_mut(name) {
+                    references.remove(&file_id);
+                    references.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.colon_call_sites.remove(name);
+                }
+            }
+        }
 
         // Identify matching keys by shared read before mutating so untouched
         // CoW shards are never cloned.
@@ -1072,6 +1132,20 @@ impl LuaIndex for LuaReferenceIndex {
             self.file_fingerprints.remove(file_id);
             self.file_references.remove(file_id);
             self.local_reassignments.remove(file_id);
+            if let Some(colon_names) = self.file_colon_names.remove(file_id) {
+                for name in colon_names.iter() {
+                    derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
+                    let empty = if let Some(references) = self.colon_call_sites.get_mut(name) {
+                        references.remove(file_id);
+                        references.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        self.colon_call_sites.remove(name);
+                    }
+                }
+            }
             Self::remove_file_name_fingerprints(
                 &mut self.name_fingerprints,
                 *file_id,
@@ -1176,6 +1250,8 @@ impl LuaIndex for LuaReferenceIndex {
         self.derived_file_fingerprints.clear();
         self.derived_index_reference_holders.clear();
         self.global_references.clear();
+        self.colon_call_sites.clear();
+        self.file_colon_names.clear();
     }
 }
 
@@ -1356,6 +1432,8 @@ crate::db_index::cow_shards::task_fork_fields!(LuaReferenceIndex {
     file_references,
     index_reference,
     global_references,
+    colon_call_sites,
+    file_colon_names,
     string_references,
     type_references,
     local_reassignments,

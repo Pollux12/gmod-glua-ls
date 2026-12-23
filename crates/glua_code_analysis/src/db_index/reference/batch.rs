@@ -71,6 +71,7 @@ pub struct FileReferenceBatch {
     references_to_decl: HashMap<TextRange, LuaDeclId>,
     pub(super) globals: OrderedNameSites<InternedName>,
     pub(super) indexes: OrderedNameSites<LuaMemberKey>,
+    pub(super) colon_calls: OrderedNameSites<InternedName>,
     strings: HashMap<InternedName, Vec<TextRange>>,
     pub(super) string_fingerprints: HashMap<InternedName, Fingerprint>,
     pub(super) fingerprint: Fingerprint,
@@ -86,6 +87,7 @@ impl FileReferenceBatch {
             references_to_decl: HashMap::default(),
             globals: OrderedNameSites::default(),
             indexes: OrderedNameSites::default(),
+            colon_calls: OrderedNameSites::default(),
             strings: HashMap::default(),
             string_fingerprints: HashMap::default(),
             fingerprint: 0,
@@ -164,6 +166,11 @@ impl FileReferenceBatch {
             self.add_fingerprint(fingerprint);
         }
         self.revisions += 1;
+    }
+
+    pub fn add_colon_call_reference(&mut self, name: &str, syntax_id: LuaSyntaxId) {
+        let name = InternedName::new(name);
+        self.colon_calls.insert(name, syntax_id, 0);
     }
 
     pub fn add_string_reference(&mut self, string: &str, range: TextRange) {

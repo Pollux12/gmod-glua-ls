@@ -73,6 +73,19 @@ pub fn analyze_index_expr(analyzer: &mut DeclAnalyzer, index_expr: LuaIndexExpr)
     };
 
     let syntax_id = index_expr.get_syntax_id();
+    if let LuaMemberKey::Name(name) = &key
+        && index_expr
+            .get_index_token()
+            .is_some_and(|token| token.is_colon())
+        && index_expr
+            .syntax()
+            .parent()
+            .is_some_and(|parent| glua_parser::LuaCallExpr::can_cast(parent.kind().into()))
+    {
+        analyzer
+            .references
+            .add_colon_call_reference(name, syntax_id);
+    }
     let prefix = index_expr.get_prefix_expr()?;
     if let LuaExpr::NameExpr(name_expr) = prefix {
         let name_token = name_expr.get_name_token()?;

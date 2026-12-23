@@ -11,9 +11,9 @@ use glua_parser::{
     BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaBlock,
     LuaCallExpr, LuaChunk, LuaClosureExpr, LuaComment, LuaCommentOwner, LuaDocDescriptionOwner,
     LuaDocTag, LuaDocTagFileparam, LuaDocTagRealm, LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr,
-    LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken,
-    LuaLocalFuncStat, LuaLocalName, LuaLocalStat, LuaNameExpr, LuaParamName, LuaRepeatStat,
-    LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr,
+    LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexExpr, LuaIndexKey,
+    LuaLiteralToken, LuaLocalFuncStat, LuaLocalName, LuaLocalStat, LuaNameExpr, LuaParamName,
+    LuaRepeatStat, LuaStat, LuaSyntaxId, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr,
     LuaWhileStat, NumberResult, PathTrait,
 };
 
@@ -3578,7 +3578,7 @@ fn resolve_vgui_parent_calls(
 
 /// Folds every file's resolved vgui parent calls, and the calls that forward
 /// to a parent the files agree on, into the workspace parent chains.
-fn resolve_vgui_parent_relations(db: &mut DbIndex, context: &mut AnalyzeContext) {
+fn resolve_vgui_parent_relations(db: &mut DbIndex, _context: &mut AnalyzeContext) {
     let file_ids = db.get_gmod_class_metadata_index().vgui_parent_call_files();
     let mut forwarding_parent_candidates =
         HashMap::<(LuaTypeDeclId, String), ForwardingParentCandidate>::default();
@@ -3607,19 +3607,10 @@ fn resolve_vgui_parent_relations(db: &mut DbIndex, context: &mut AnalyzeContext)
     }
     let forwarding_parents =
         finalize_vgui_forwarding_parent_candidates(forwarding_parent_candidates);
-    for (file_id, forwarded) in
-        collect_vgui_forwarding_parent_calls(db, context, &forwarding_parents)
-    {
-        let Some(root) = db
-            .get_vfs()
-            .get_syntax_tree(&file_id)
-            .map(|tree| tree.get_red_root())
-        else {
-            continue;
-        };
-        let cache = context.infer_manager.get_infer_cache(file_id);
-        relations_by_file.push(resolve_vgui_parent_calls(db, cache, &root, &forwarded));
-    }
+    relations_by_file.extend(collect_vgui_forwarding_parent_relations(
+        db,
+        &forwarding_parents,
+    ));
 
     let mut direct_parents_by_child = HashMap::<LuaTypeDeclId, Vec<Vec<LuaTypeDeclId>>>::default();
     let mut relations_by_child = HashMap::<LuaTypeDeclId, Vec<ResolvedVguiParentSource>>::default();
@@ -3783,69 +3774,68 @@ fn finalize_vgui_forwarding_parent_candidates(
         .collect()
 }
 
-fn collect_vgui_forwarding_parent_calls(
-    db: &mut DbIndex,
-    context: &mut AnalyzeContext,
+fn collect_vgui_forwarding_parent_relations(
+    db: &DbIndex,
     forwarding_parents: &HashMap<(LuaTypeDeclId, String), Vec<LuaTypeDeclId>>,
-) -> Vec<(FileId, Vec<GmodVguiParentCallMetadata>)> {
+) -> Vec<Vec<ResolvedVguiParentRelation>> {
     if forwarding_parents.is_empty() {
         return Vec::new();
     }
-    let forwarding_method_names = forwarding_parents
+    let mut forwarding_method_names = forwarding_parents
         .keys()
         .map(|(_, method_name)| method_name.as_str())
-        .collect::<HashSet<_>>();
-    let mut file_ids = HashSet::default();
-    for method_name in &forwarding_method_names {
-        // Coupled to the scan's own condition below: an edge needs a colon
-        // call, whose IndexExpr site text contains the colon, so this drops
-        // only files the scan would discard anyway.
-        let candidates = db.get_reference_index().files_with_index_references(
-            &SmolStr::new(method_name),
-            |file_id, sites| {
-                let Some(text) = db.get_vfs().get_file_content(&file_id) else {
-                    return true;
-                };
-                sites.iter().any(|site| {
-                    site.get_kind() == LuaSyntaxKind::IndexExpr
-                        && text
-                            .get(std::ops::Range::<usize>::from(site.get_range()))
-                            .is_none_or(|source| source.contains(':'))
-                })
-            },
-        );
-        file_ids.extend(candidates);
-    }
-    let mut file_ids = file_ids.into_iter().collect::<Vec<_>>();
-    file_ids.sort_unstable();
-    let files = file_ids
-        .into_iter()
-        .filter_map(|file_id| {
-            db.get_vfs()
-                .get_syntax_tree(&file_id)
-                .map(|tree| (file_id, tree.get_red_root()))
-        })
         .collect::<Vec<_>>();
-    let mut forwarded = Vec::new();
-    for (file_id, root) in files {
-        let existing_call_syntax_ids = db
-            .get_gmod_class_metadata_index()
-            .get_vgui_parent_calls(&file_id)
-            .iter()
-            .map(|call| call.syntax_id)
-            .collect::<HashSet<_>>();
-        let cache = context.infer_manager.get_infer_cache(file_id);
-        let mut calls = Vec::new();
-        for call_expr in root.descendants_of::<LuaCallExpr>() {
-            if existing_call_syntax_ids.contains(&call_expr.get_syntax_id()) {
+    forwarding_method_names.sort_unstable();
+    forwarding_method_names.dedup();
+    let mut sites_by_file: std::collections::BTreeMap<FileId, Vec<LuaSyntaxId>> =
+        std::collections::BTreeMap::new();
+    for method_name in &forwarding_method_names {
+        for (file_id, sites) in db
+            .get_reference_index()
+            .colon_call_sites_for_name(method_name)
+        {
+            sites_by_file.entry(file_id).or_default().extend(sites);
+        }
+    }
+    let candidates: Vec<(FileId, Vec<LuaSyntaxId>)> = sites_by_file
+        .into_iter()
+        .map(|(file_id, mut sites)| {
+            sites.sort_unstable_by_key(|site| (site.get_range().start(), site.get_range().end()));
+            sites.dedup();
+            (file_id, sites)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let cache_options = crate::CacheOptions {
+        analysis_phase: crate::LuaAnalysisPhase::Force,
+        dynamic_fields_visible: true,
+        call_site_params_visible: true,
+    };
+    let per_file = super::parallel::map_items_recorded(&candidates, |(file_id, sites)| {
+        let mut cache = LuaInferCache::new(*file_id, cache_options.clone());
+        let mut existing_call_syntax_ids: Option<HashSet<LuaSyntaxId>> = None;
+        let mut relations = Vec::new();
+        for site in sites {
+            let Some(tree) = db
+                .get_vfs()
+                .syntax_tree_at_statement(file_id, site.get_range())
+            else {
                 continue;
-            }
+            };
+            let Some(method_index) = site
+                .to_node_from_root(&tree.get_red_root())
+                .and_then(LuaIndexExpr::cast)
+            else {
+                continue;
+            };
+            let Some(call_expr) = method_index.syntax().parent().and_then(LuaCallExpr::cast) else {
+                continue;
+            };
             if !call_expr.is_colon_call() {
                 continue;
             }
-            let Some(LuaExpr::IndexExpr(method_index)) = call_expr.get_prefix_expr() else {
-                continue;
-            };
             let Some(receiver) = method_index.get_prefix_expr() else {
                 continue;
             };
@@ -3853,10 +3843,7 @@ fn collect_vgui_forwarding_parent_calls(
             else {
                 continue;
             };
-            if !forwarding_method_names.contains(method_name.as_str()) {
-                continue;
-            }
-            let receiver_type_ids = resolve_vgui_parent_expr_type_ids(db, cache, receiver);
+            let receiver_type_ids = resolve_vgui_parent_expr_type_ids(db, &mut cache, receiver);
             let [receiver_type_id] = receiver_type_ids.as_slice() else {
                 continue;
             };
@@ -3868,23 +3855,41 @@ fn collect_vgui_forwarding_parent_calls(
             let [parent_type_id] = parent_type_ids.as_slice() else {
                 continue;
             };
+            let existing = existing_call_syntax_ids.get_or_insert_with(|| {
+                db.get_gmod_class_metadata_index()
+                    .get_vgui_parent_calls(file_id)
+                    .iter()
+                    .map(|call| call.syntax_id)
+                    .collect()
+            });
+            if existing.contains(&call_expr.get_syntax_id()) {
+                continue;
+            }
             let Some(child) = call_expr
                 .get_args_list()
                 .and_then(|args| args.get_args().next())
             else {
                 continue;
             };
-            calls.push(GmodVguiParentCallMetadata {
-                syntax_id: call_expr.get_syntax_id(),
-                child: GmodVguiParentSource::Expr(child.get_syntax_id()),
-                parent: GmodVguiParentSource::LiteralName(parent_type_id.get_name().to_string()),
+            let child_type_ids = resolve_vgui_parent_expr_type_ids(db, &mut cache, child);
+            let mut resolved_parent_ids = Vec::new();
+            if db.get_type_index().get_type_decl(parent_type_id).is_some() {
+                collect_panel_type_ids(
+                    db,
+                    &LuaType::Ref(parent_type_id.clone()),
+                    &mut resolved_parent_ids,
+                );
+                resolved_parent_ids.sort_by(|left, right| left.get_name().cmp(right.get_name()));
+                resolved_parent_ids.dedup();
+            }
+            relations.push(ResolvedVguiParentRelation {
+                child_type_ids,
+                parent: ResolvedVguiParentSource::Direct(resolved_parent_ids),
             });
         }
-        if !calls.is_empty() {
-            forwarded.push((file_id, calls));
-        }
-    }
-    forwarded
+        (!relations.is_empty()).then_some(relations)
+    });
+    per_file.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
