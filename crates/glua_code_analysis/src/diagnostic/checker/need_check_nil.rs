@@ -92,21 +92,14 @@ fn check_call_expr(
 ) -> Option<()> {
     let prefix = call_expr.get_prefix_expr()?;
 
-    let is_receiver_guarded_by_type_guard = if let LuaExpr::IndexExpr(index_expr) = &prefix
-        && let Some(receiver) = index_expr.get_prefix_expr()
-    {
-        is_short_circuit_type_guard_for_receiver(semantic_model, &call_expr, &receiver)
-            || is_non_nullable_receiver_self_type_guard(semantic_model, &call_expr, &receiver)
-    } else {
-        false
-    };
-
-    let is_receiver_known_non_nullable = is_receiver_guarded_by_type_guard;
-
     if let LuaExpr::IndexExpr(index_expr) = &prefix {
         let receiver = index_expr.get_prefix_expr()?;
-        if !is_receiver_known_non_nullable
-            && expr_has_invalidated_prior_nil_early_return(semantic_model, &receiver)
+        let is_guarded_by_type_guard = || {
+            is_short_circuit_type_guard_for_receiver(semantic_model, &call_expr, &receiver)
+                || is_non_nullable_receiver_self_type_guard(semantic_model, &call_expr, &receiver)
+        };
+        if expr_has_invalidated_prior_nil_early_return(semantic_model, &receiver)
+            && !is_guarded_by_type_guard()
         {
             let receiver_type = semantic_model.infer_expr(receiver.clone()).ok();
             let has_gmod_null = receiver_type
@@ -121,9 +114,7 @@ fn check_call_expr(
             );
             return Some(());
         }
-        if !is_receiver_known_non_nullable
-            && report_unsafe_receiver(context, semantic_model, &receiver)
-        {
+        if report_unsafe_receiver(context, semantic_model, &receiver, is_guarded_by_type_guard) {
             return Some(());
         }
     }
@@ -288,6 +279,7 @@ fn report_unsafe_receiver(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,
     receiver: &LuaExpr,
+    is_guarded_by_type_guard: impl FnOnce() -> bool,
 ) -> bool {
     let receiver_type = match semantic_model.infer_expr(receiver.clone()) {
         Ok(receiver_type) => receiver_type,
@@ -300,7 +292,12 @@ fn report_unsafe_receiver(
         Err(_) => return false,
     };
     let has_gmod_null = contains_gmod_null_type(semantic_model.get_db(), &receiver_type);
-    if receiver_type.is_nullable() {
+    let is_nullable = receiver_type.is_nullable();
+    if !(is_nullable || has_gmod_null) || is_guarded_by_type_guard() {
+        return false;
+    }
+
+    if is_nullable {
         if is_result_of_unguarded_child_call(semantic_model, receiver) {
             return false;
         }
@@ -343,10 +340,6 @@ fn report_unsafe_receiver(
 
         add_unsafe_receiver_diagnostic(context, receiver, diagnostic_code, has_gmod_null, true);
         return true;
-    }
-
-    if !has_gmod_null {
-        return false;
     }
 
     // NULL is truthy in GLua, so `not ent` does NOT prove entity validity.
@@ -3078,15 +3071,11 @@ fn is_non_nullable_receiver_self_type_guard(
     call_expr: &LuaCallExpr,
     receiver: &LuaExpr,
 ) -> bool {
-    if !call_expr.is_colon_call()
-        || !is_type_guard_call_guarding_expr(semantic_model, call_expr, receiver)
-    {
-        return false;
-    }
-
-    semantic_model
-        .infer_expr(receiver.clone())
-        .is_ok_and(|receiver_type| !receiver_type.is_nullable())
+    call_expr.is_colon_call()
+        && semantic_model
+            .infer_expr(receiver.clone())
+            .is_ok_and(|receiver_type| !receiver_type.is_nullable())
+        && is_type_guard_call_guarding_expr(semantic_model, call_expr, receiver)
 }
 
 fn short_circuit_left_call_for_right_call(call_expr: &LuaCallExpr) -> Option<LuaCallExpr> {
@@ -3117,18 +3106,18 @@ fn is_type_guard_call_guarding_expr(
         return true;
     }
 
-    if !call_returns_non_nullable_type_guard(semantic_model, guard_call) {
-        return false;
-    };
-
     if guard_call.is_colon_call()
         && let Some(LuaExpr::IndexExpr(index_expr)) = guard_call.get_prefix_expr()
         && let Some(self_expr) = index_expr.get_prefix_expr()
     {
-        if !is_stable_guard_expr(&self_expr) || !is_stable_guard_expr(receiver) {
-            return false;
-        }
-        return exprs_reference_same_var_or_text(semantic_model, &self_expr, receiver);
+        return is_stable_guard_expr(&self_expr)
+            && is_stable_guard_expr(receiver)
+            && exprs_reference_same_var_or_text(semantic_model, &self_expr, receiver)
+            && call_returns_non_nullable_type_guard(semantic_model, guard_call);
+    }
+
+    if !call_returns_non_nullable_type_guard(semantic_model, guard_call) {
+        return false;
     }
 
     let Some(first_arg) = guard_call
@@ -3513,12 +3502,13 @@ fn indexed_member_key_returns_non_nullable_type_guard(
         .get_member_index()
         .get_current_members_for_key(member_key)
         .into_iter()
-        .filter_map(|member| {
+        .any(|member| {
             db.get_type_index()
                 .get_type_cache(&member.get_id().into())
-                .map(|type_cache| type_cache.as_type().clone())
-        })
-        .any(|typ| type_returns_non_nullable_type_guard(semantic_model, &typ));
+                .is_some_and(|type_cache| {
+                    type_returns_non_nullable_type_guard(semantic_model, type_cache.as_type())
+                })
+        });
     semantic_model.get_cache().borrow_mut().tracked_insert(
         |cache| &mut cache.guard_member_key_cache,
         member_key.clone(),
