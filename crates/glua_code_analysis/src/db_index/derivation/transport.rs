@@ -5,11 +5,11 @@ use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 
 use super::graph::{Freshness, NewKey};
-use super::{Evaluation, HashedKey, KeyIdx, KeyTable, NamedRead, ReaderGraph, frames};
+use super::{Evaluation, Fingerprint, HashedKey, KeyIdx, KeyTable, NamedRead, ReaderGraph, frames};
 
 mod worker;
 pub(crate) use worker::{
-    ReadStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_slot_cache,
+    FactStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_slot_cache,
     compute_recorded, note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
@@ -53,6 +53,7 @@ const FLAG_TAINTS: u8 = 1 << 0;
 const FLAG_QUERY: u8 = 1 << 1;
 const FLAG_WINDOWED: u8 = 1 << 2;
 const FLAG_NEW: u8 = 1 << 3;
+const FLAG_SEEN: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WorkerEntry {
@@ -98,11 +99,26 @@ impl WorkerEntry {
             self.flags &= !FLAG_WINDOWED;
         }
     }
+
+    #[inline]
+    fn is_seen(self) -> bool {
+        self.flags & FLAG_SEEN != 0
+    }
+
+    /// Marks the entry written at stamp `now`: its value may have moved.
+    #[inline]
+    fn write(&mut self, now: u64) {
+        self.written = now;
+        self.flags &= !FLAG_SEEN;
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct WorkerKeys {
     entries: Vec<WorkerEntry>,
+    /// The fingerprint of each entry marked as having one, taken since the
+    /// latest write of it here.
+    seen: Vec<Fingerprint>,
     new_keys: Vec<HashedKey>,
     known: FxHashMap<KeyIdx, u32>,
     /// `WorkerKey::New` entries by their key's hash, as `entries[i].hash` holds them.
@@ -424,7 +440,7 @@ impl WorkerKeys {
         let (local, derived) = self.written_entries(key, snapshot);
         for marked in local.iter().chain(&derived) {
             self.last_written = self.last_written.max(now);
-            self.entries[*marked as usize].written = now;
+            self.entries[*marked as usize].write(now);
         }
         if local.is_none() {
             self.unread_writes.insert(key.clone());
@@ -462,7 +478,7 @@ impl WorkerKeys {
             self.last_written = self.last_written.max(now);
             let entry = &mut self.entries[*marked as usize];
             self.windows.entry(*marked).or_insert(entry.written);
-            entry.written = now;
+            entry.write(now);
             entry.set_windowed(true);
         }
     }
@@ -543,12 +559,61 @@ impl WorkerKeys {
         )
     }
 
-    /// Whether `key` was written here.
-    pub(crate) fn written_here(&self, key: &HashedKey, snapshot: &ReaderGraph) -> bool {
-        self.last_written != 0
-            && self
-                .find(key, snapshot)
-                .is_some_and(|local| self.entries[local as usize].written != 0)
+    /// The fingerprint of the entry `local` as it stands here, taken by
+    /// `fingerprint` once until the entry is written again. A query output is
+    /// fingerprinted each time: no write tells that its answer moved.
+    fn entry_fingerprint(
+        &mut self,
+        local: u32,
+        snapshot: &ReaderGraph,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        let at = local as usize;
+        let entry = self.entries[at];
+        if entry.is_seen() {
+            return self.seen[at];
+        }
+        let seen = fingerprint(match entry.key() {
+            WorkerKey::Known(slot) if entry.written == 0 => FactStateRef::Snapshot(slot),
+            _ => FactStateRef::Written(self.key(local, snapshot)),
+        });
+        if !entry.is_query() {
+            if self.seen.len() <= at {
+                self.seen.resize(self.entries.len(), 0);
+            }
+            self.seen[at] = seen;
+            self.entries[at].flags |= FLAG_SEEN;
+        }
+        seen
+    }
+
+    /// [`Self::entry_fingerprint`] of the key in the snapshot's `slot`.
+    fn slot_fingerprint(
+        &mut self,
+        slot: KeyIdx,
+        snapshot: &ReaderGraph,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        match self.known.get(&slot).copied() {
+            Some(local) => self.entry_fingerprint(local, snapshot, fingerprint),
+            None => fingerprint(FactStateRef::Snapshot(slot)),
+        }
+    }
+
+    /// [`Self::entry_fingerprint`] of `key`, whether or not it has an entry.
+    fn key_fingerprint(
+        &mut self,
+        key: &HashedKey,
+        snapshot: &ReaderGraph,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        if let Some(slot) = self.find_slot(snapshot, key) {
+            return self.slot_fingerprint(slot, snapshot, fingerprint);
+        }
+        match self.find_new(key) {
+            Some(local) => self.entry_fingerprint(local, snapshot, fingerprint),
+            None => fingerprint(FactStateRef::Written(key.key())),
+        }
     }
 
     /// The snapshot slot of the entry `local`, unless its key is new here.
@@ -562,11 +627,6 @@ impl WorkerKeys {
     /// Whether the entry `local` was written here.
     pub(crate) fn written_here_local(&self, local: u32) -> bool {
         self.entries[local as usize].written != 0
-    }
-
-    /// Whether the entry `local` was written here after stamp `stamp`.
-    pub(crate) fn written_after(&self, local: u32, stamp: u64) -> bool {
-        self.entries[local as usize].written > stamp
     }
 
     /// Every key written here.

@@ -860,17 +860,13 @@ pub(crate) fn compute_recorded<T>(
     WorkerResult { evaluation, value }
 }
 
-/// What a task's evaluation saw of one of its reads, short of fingerprinting
-/// it: whether another evaluation of its group moved it since it ended, the
-/// answer it took from the snapshot if it is a query output, the snapshot
-/// slot of a fact the task left as the snapshot holds it, or the key of one
-/// it wrote or the snapshot has no slot for.
+/// A fact as a task holds it, short of fingerprinting it: the snapshot slot
+/// of one the task left as the snapshot holds it, or the key of one it wrote
+/// or the snapshot has no slot for.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ReadStateRef<'a> {
-    Unseen,
-    Query(Fingerprint),
+pub(crate) enum FactStateRef<'a> {
     Snapshot(KeyIdx),
-    Fact(&'a FactKey),
+    Written(&'a FactKey),
 }
 
 /// Records the evaluations of one superstep task against a snapshot of the
@@ -984,58 +980,118 @@ impl TaskRecorder {
     /// What the evaluation the task ended at `at` saw of each of its reads,
     /// in order: a read of a key another member of its group wrote after it
     /// ended at stamp `ended`, unless `reset_before` accepts the key, is
-    /// unseen.
+    /// unseen, and a query output is what the task took from the snapshot.
     pub(crate) fn fingerprint_reads(
         &self,
         at: usize,
         ended: Option<u64>,
         reset_before: impl Fn(&HashedKey) -> bool,
-        mut fingerprint: impl FnMut(ReadStateRef<'_>) -> Fingerprint,
+        fingerprint: impl Fn(FactStateRef<'_>) -> Fingerprint,
     ) -> Vec<Fingerprint> {
         with_keys(|worker| {
-            let task = worker.task.as_ref().expect("a task records into its logs");
-            let snapshot = &worker.snapshot;
+            let WorkerContext {
+                snapshot,
+                keys,
+                queries,
+                task,
+                ..
+            } = worker;
+            let graph = &snapshot.graph;
+            let task = task.as_ref().expect("a task records into its logs");
             let reads = task.evaluations[at].0.read_slots(&task.read_pool);
-            let mut out = Vec::with_capacity(reads.len());
-            for local in reads {
-                let key = worker.keys.key(*local, &snapshot.graph);
-                let state = if ended.is_some_and(|ended| worker.keys.written_after(*local, ended))
-                    && !reset_before(&worker.keys.hashed_key(*local, &snapshot.graph))
-                {
-                    ReadStateRef::Unseen
-                } else if key.is_query_output() {
-                    ReadStateRef::Query(
-                        worker
-                            .queries
-                            .get(local)
-                            .map(|witness| witness.seen)
-                            .or_else(|| {
-                                snapshot
-                                    .queries
-                                    .get(&worker.keys.hashed_key(*local, &snapshot.graph))
-                                    .copied()
-                            })
-                            .unwrap_or(derivation::UNSEEN),
-                    )
-                } else {
-                    match worker.keys.snapshot_slot(*local) {
-                        Some(slot) if !worker.keys.written_here_local(*local) => {
-                            ReadStateRef::Snapshot(slot)
-                        }
-                        _ => ReadStateRef::Fact(key),
+            reads
+                .iter()
+                .map(|&local| {
+                    let entry = keys.entries[local as usize];
+                    if ended.is_some_and(|ended| entry.written > ended)
+                        && !reset_before(&keys.hashed_key(local, graph))
+                    {
+                        return derivation::UNSEEN;
                     }
-                };
-                out.push(fingerprint(state));
-            }
-            out
+                    if !entry.is_query() {
+                        return keys.entry_fingerprint(local, graph, &fingerprint);
+                    }
+                    queries
+                        .get(&local)
+                        .map(|witness| witness.seen)
+                        .or_else(|| {
+                            snapshot
+                                .queries
+                                .get(&keys.hashed_key(local, graph))
+                                .copied()
+                        })
+                        .unwrap_or(derivation::UNSEEN)
+                })
+                .collect()
         })
         .expect("the task recorder is installed")
     }
 
-    /// Whether the task wrote `key`, or a key it is read out of.
-    pub(crate) fn written_here(&self, key: &HashedKey) -> bool {
-        with_keys(|worker| worker.keys.written_here(key, &worker.snapshot.graph))
-            .expect("the task recorder is installed")
+    /// The reads of the evaluation the task ended at `at` that the task wrote
+    /// after stamp `since` and moved from what the evaluation `saw` of each,
+    /// with that.
+    pub(crate) fn reads_moved_since(
+        &self,
+        at: usize,
+        since: u64,
+        saw: &[Fingerprint],
+        fingerprint: impl Fn(FactStateRef<'_>) -> Fingerprint,
+    ) -> Vec<(HashedKey, Fingerprint)> {
+        with_keys(|worker| {
+            let WorkerContext {
+                snapshot,
+                keys,
+                task,
+                ..
+            } = worker;
+            let graph = &snapshot.graph;
+            let mut moved = Vec::new();
+            if keys.last_written <= since {
+                return moved;
+            }
+            let task = task.as_ref().expect("a task records into its logs");
+            let reads = task.evaluations[at].0.read_slots(&task.read_pool);
+            for (&local, &saw) in reads.iter().zip(saw) {
+                let entry = keys.entries[local as usize];
+                if entry.written > since
+                    && !entry.is_query()
+                    && !keys.key(local, graph).is_stage_rule()
+                    && keys.entry_fingerprint(local, graph, &fingerprint) != saw
+                {
+                    moved.push((keys.hashed_key(local, graph), saw));
+                }
+            }
+            moved
+        })
+        .expect("the task recorder is installed")
+    }
+
+    /// The fingerprint of `key` as the task holds it.
+    pub(crate) fn fingerprint(
+        &self,
+        key: &HashedKey,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        with_keys(|worker| {
+            worker
+                .keys
+                .key_fingerprint(key, &worker.snapshot.graph, fingerprint)
+        })
+        .expect("the task recorder is installed")
+    }
+
+    /// [`Self::fingerprint`] of the key in the snapshot's `slot`.
+    pub(crate) fn slot_fingerprint(
+        &self,
+        slot: KeyIdx,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        with_keys(|worker| {
+            worker
+                .keys
+                .slot_fingerprint(slot, &worker.snapshot.graph, fingerprint)
+        })
+        .expect("the task recorder is installed")
     }
 
     /// Stops recording and hands back what the task recorded.

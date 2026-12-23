@@ -5852,32 +5852,14 @@ fn reads_moved_in_task(
     records: &[(usize, Vec<derivation::Fingerprint>)],
     finished_stamp: u64,
 ) -> Vec<(HashedKey, derivation::Fingerprint)> {
-    let mut moved = Vec::new();
-    for (at, prev_seen) in records {
-        let mut idx = 0usize;
-        let written_this_slot = std::cell::Cell::new(false);
-        let _ = recorder.fingerprint_reads(
-            *at,
-            Some(finished_stamp),
-            |_| {
-                written_this_slot.set(true);
-                true
-            },
-            |state| {
-                let i = idx;
-                idx += 1;
-                if written_this_slot.replace(false)
-                    && let derivation::ReadStateRef::Fact(key) = state
-                    && !key.is_stage_rule()
-                    && db.fact_fingerprint(key) != prev_seen[i]
-                {
-                    moved.push((HashedKey::new(key.clone()), prev_seen[i]));
-                }
-                0
-            },
-        );
-    }
-    moved
+    records
+        .iter()
+        .flat_map(|(at, saw)| {
+            recorder.reads_moved_since(*at, finished_stamp, saw, |state| {
+                fingerprint_in_task(db, state)
+            })
+        })
+        .collect()
 }
 
 /// Runs `plan`'s groups on a fork of `frozen`, recording against `snapshot`,
@@ -5934,7 +5916,7 @@ fn run_task_on_worker(
                             .recorded
                             .push(member.kind.is_statement() && recorded_before);
                         if !touched.is_empty() {
-                            let moved = moved_in_task(&db, frozen, &written, *member);
+                            let moved = moved_in_task(&db, frozen, &recorder, &written, *member);
                             committed
                                 .moved
                                 .extend(moved.into_iter().map(|(key, seen)| (place, key, seen)));
@@ -5986,7 +5968,8 @@ fn run_task_on_worker(
                         all_fresh = false;
                     }
                     if !touched.is_empty() {
-                        for (key, seen) in moved_in_task(&db, frozen, &written, *member) {
+                        for (key, seen) in moved_in_task(&db, frozen, &recorder, &written, *member)
+                        {
                             per_group_moved[idx].push((m_idx, key, seen));
                         }
                     }
@@ -6082,9 +6065,10 @@ fn run_task_on_worker(
                         let started = profiling.then(std::time::Instant::now);
                         if member.kind.is_statement() {
                             let moved = &mut per_group_moved[idx];
-                            for (key, seen) in moved_in_task(&db, frozen, &written, member)
-                                .into_iter()
-                                .chain(sighted)
+                            for (key, seen) in
+                                moved_in_task(&db, frozen, &recorder, &written, member)
+                                    .into_iter()
+                                    .chain(sighted)
                             {
                                 if moved.iter().all(|(_, held, _)| *held != key) {
                                     moved.push((0, key, seen));
@@ -6213,7 +6197,10 @@ fn evaluate_on_worker(
         }
         let recomputing = outputs
             .iter()
-            .map(|key| (key.clone(), task_fingerprint(db, recorder, key)))
+            .map(|key| {
+                let seen = recorder.fingerprint(key, |state| fingerprint_in_task(db, state));
+                (key.clone(), seen)
+            })
             .collect::<FxHashMap<_, _>>();
         let written = derivation::capture_writes(|| {
             for key in outputs
@@ -6269,14 +6256,7 @@ fn evaluate_on_worker(
                         at,
                         ended,
                         |key| reset_before(&reset, key, position),
-                        |state| match state {
-                            derivation::ReadStateRef::Unseen => derivation::UNSEEN,
-                            derivation::ReadStateRef::Query(seen) => seen,
-                            derivation::ReadStateRef::Snapshot(slot) => db
-                                .reader_graph()
-                                .slot_fingerprint(slot, |key| db.fact_fingerprint(key)),
-                            derivation::ReadStateRef::Fact(key) => db.fact_fingerprint(key),
-                        },
+                        |state| fingerprint_in_task(db, state),
                     );
                     (at, id, seen)
                 })
@@ -6299,6 +6279,7 @@ fn evaluate_on_worker(
 fn moved_in_task(
     db: &DbIndex,
     frozen: &DbIndex,
+    recorder: &derivation::TaskRecorder,
     written: &FxHashSet<derivation::KeyIdx>,
     member: DerivationId,
 ) -> Vec<(HashedKey, derivation::Fingerprint)> {
@@ -6308,24 +6289,25 @@ fn moved_in_task(
     frozen
         .reader_graph()
         .reads_among(member, written)
-        .filter(|(key, seen)| !key.is_stage_rule() && db.fact_fingerprint(key) != *seen)
-        .map(|(key, seen)| (HashedKey::new(key.clone()), seen))
+        .filter(|(slot, key, seen)| {
+            !key.is_stage_rule()
+                && recorder.slot_fingerprint(*slot, |state| fingerprint_in_task(db, state)) != *seen
+        })
+        .map(|(_, key, seen)| (HashedKey::new(key.clone()), seen))
         .collect()
 }
 
-/// `key`'s fingerprint as a task's fork holds it: through the reader graph's
-/// cache when the task wrote neither it nor a key it is read out of, which
-/// leaves it as the superstep found it.
-fn task_fingerprint(
+/// The fingerprint of a fact as a task's fork holds it: through the reader
+/// graph's cache when the task left it as the superstep found it.
+fn fingerprint_in_task(
     db: &DbIndex,
-    recorder: &derivation::TaskRecorder,
-    key: &HashedKey,
+    state: derivation::FactStateRef<'_>,
 ) -> derivation::Fingerprint {
-    if recorder.written_here(key) {
-        db.fact_fingerprint(key)
-    } else {
-        db.reader_graph()
-            .current_fingerprint(key, |key| db.fact_fingerprint(key))
+    match state {
+        derivation::FactStateRef::Snapshot(slot) => db
+            .reader_graph()
+            .slot_fingerprint(slot, |key| db.fact_fingerprint(key)),
+        derivation::FactStateRef::Written(key) => db.fact_fingerprint(key),
     }
 }
 

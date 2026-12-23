@@ -4321,18 +4321,18 @@ impl ReaderGraph {
         }
     }
 
-    /// The reads `id` last recorded of the keys in `written`, with what it saw
-    /// of each.
+    /// The reads `id` last recorded of the keys in `written`, by slot, with
+    /// what it saw of each.
     pub(crate) fn reads_among<'a>(
         &'a self,
         id: DerivationId,
         written: &'a FxHashSet<KeyIdx>,
-    ) -> impl Iterator<Item = (&'a FactKey, Fingerprint)> + 'a {
+    ) -> impl Iterator<Item = (KeyIdx, &'a FactKey, Fingerprint)> + 'a {
         self.record(id)
             .into_iter()
             .flat_map(|(deriv, record)| record.reads().map(move |slot| (slot, deriv)))
             .filter(|(slot, _)| written.contains(slot))
-            .map(|(slot, deriv)| (self.table.key(slot), self.seen(slot, deriv)))
+            .map(|(slot, deriv)| (slot, self.table.key(slot), self.seen(slot, deriv)))
     }
 
     /// The keys `id` last read.
@@ -5324,10 +5324,18 @@ impl ReaderGraph {
     }
 
     pub fn outputs_of(&self, id: DerivationId) -> impl Iterator<Item = &FactKey> + '_ {
+        self.output_slots_of(id).map(|(_, key)| key)
+    }
+
+    /// [`Self::outputs_of`], each with its slot.
+    pub(crate) fn output_slots_of(
+        &self,
+        id: DerivationId,
+    ) -> impl Iterator<Item = (KeyIdx, &FactKey)> + '_ {
         self.record(id)
             .into_iter()
             .flat_map(|(_, record)| record.outputs())
-            .map(|key| self.key(key))
+            .map(|slot| (slot, self.key(slot)))
     }
 
     /// The derivations that write `key`.
