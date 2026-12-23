@@ -903,8 +903,30 @@ impl FlowTree {
         let mut definitions = Vec::new();
         let mut pending = vec![flow_id];
         let mut visited = HashSet::default();
+        let cursor = Cell::new(0);
+        let target_in = |flow_id| {
+            self.assignment_flow_info_near(flow_id, &cursor)?
+                .name_targets
+                .iter()
+                .find(|target| target.decl_id == decl_id)
+        };
 
-        while let Some(current) = pending.pop() {
+        'paths: while let Some(mut current) = pending.pop() {
+            while let Some((link, antecedent)) = self.single_link(current) {
+                let defines_nothing = match link {
+                    // Branches fork at conditions, so what precedes one is
+                    // followed once.
+                    FlowLink::Condition if !visited.insert(current) => continue 'paths,
+                    FlowLink::Condition | FlowLink::Call => true,
+                    FlowLink::Declaration(position) => position != decl_id.position,
+                    FlowLink::Assignment(_) => target_in(current).is_none(),
+                    FlowLink::Pass | FlowLink::Other => false,
+                };
+                if !defines_nothing {
+                    break;
+                }
+                current = antecedent;
+            }
             if !visited.insert(current) {
                 continue;
             }
@@ -913,11 +935,7 @@ impl FlowTree {
             };
 
             if let FlowNodeKind::Assignment(assignment, _) = &node.kind
-                && let Some(info) = self.get_assignment_flow_info(current)
-                && let Some(target) = info
-                    .name_targets
-                    .iter()
-                    .find(|target| target.decl_id == decl_id)
+                && let Some(target) = target_in(current)
             {
                 definitions.push(LuaDefinitionId::Assignment {
                     file_id: decl_id.file_id,
