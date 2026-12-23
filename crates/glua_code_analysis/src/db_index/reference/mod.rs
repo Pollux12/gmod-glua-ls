@@ -1,6 +1,7 @@
 mod batch;
 mod callers;
 mod file_reference;
+mod file_sites;
 mod string_reference;
 
 use std::sync::Arc;
@@ -12,6 +13,7 @@ pub use batch::FileReferenceBatch;
 use callers::FileCallers;
 pub(crate) use callers::{NamedFunction, NamesReaching};
 pub use file_reference::{DeclReference, DeclReferenceCell, FileReference};
+pub use file_sites::FileSites;
 use glua_parser::LuaSyntaxId;
 use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
@@ -29,11 +31,11 @@ use crate::{
 pub struct LuaReferenceIndex {
     file_references: CowFileMap<FileReference>,
     /// Member-key reference sites: key → file → syntax ids in source order.
-    index_reference: CowShards<LuaMemberKey, HashMap<FileId, SiteList<LuaSyntaxId>>>,
+    index_reference: CowShards<LuaMemberKey, FileSites>,
     /// Global-name reference sites: name → file → syntax ids in source order.
-    global_references: CowShards<InternedName, HashMap<FileId, SiteList<LuaSyntaxId>>>,
+    global_references: CowShards<InternedName, FileSites>,
     /// Colon-call `IndexExpr` sites: method name → file → syntax ids in source order.
-    colon_call_sites: CowShards<InternedName, HashMap<FileId, SiteList<LuaSyntaxId>>>,
+    colon_call_sites: CowShards<InternedName, FileSites>,
     /// Distinct colon-call method names each file references, for O(file) removal.
     file_colon_names: CowFileMap<Box<[InternedName]>>,
     /// Distinct member keys each file references in `index_reference`.
@@ -541,7 +543,7 @@ impl LuaReferenceIndex {
     pub fn is_name_site(&self, name: &SmolStr, file_id: FileId, syntax_id: LuaSyntaxId) -> bool {
         derivation::note_file_fact_read(derivation::FileFact::References, file_id);
         derivation::note_read(|| FactKey::DerivedReferences(file_id));
-        let in_file = |sites: Option<&HashMap<FileId, SiteList<LuaSyntaxId>>>| {
+        let in_file = |sites: Option<&FileSites>| {
             sites
                 .and_then(|sites| sites.get(&file_id))
                 .is_some_and(|ids| ids.contains(&syntax_id))
@@ -580,12 +582,11 @@ impl LuaReferenceIndex {
             for entry in batch.globals.entries {
                 derivation::note_write(|| FactKey::ReferencesByName(entry.name.as_str().into()));
                 global_names.push(entry.name.clone());
-                let slot = self
+                let (slot, _) = self
                     .global_references
                     .entry(entry.name.clone())
                     .or_default()
-                    .entry(file_id)
-                    .or_default();
+                    .file_mut(file_id);
                 merge_sites(slot, entry.sites);
                 self.add_name_fingerprint(entry.name, entry.fingerprint);
             }
@@ -597,12 +598,11 @@ impl LuaReferenceIndex {
                 let name = member_key_name(&entry.name);
                 derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
                 index_keys.push(entry.name.clone());
-                let slot = self
+                let (slot, _) = self
                     .index_reference
                     .entry(entry.name)
                     .or_default()
-                    .entry(file_id)
-                    .or_default();
+                    .file_mut(file_id);
                 merge_sites(slot, entry.sites);
                 self.add_name_fingerprint(name, entry.fingerprint);
             }
@@ -613,12 +613,11 @@ impl LuaReferenceIndex {
             for entry in batch.colon_calls.entries {
                 derivation::note_write(|| FactKey::ReferencesByName(entry.name.as_str().into()));
                 names.push(entry.name.clone());
-                let slot = self
+                let (slot, _) = self
                     .colon_call_sites
                     .entry(entry.name.clone())
                     .or_default()
-                    .entry(file_id)
-                    .or_default();
+                    .file_mut(file_id);
                 merge_sites(slot, entry.sites);
                 self.add_name_fingerprint(entry.name, entry.fingerprint);
             }
@@ -663,13 +662,12 @@ impl LuaReferenceIndex {
         let key = InternedName::new(name);
         derivation::note_write(|| FactKey::References(file_id));
         derivation::note_write(|| FactKey::ReferencesByName(key.as_str().into()));
-        let file_entry = self
+        let (sites, is_new_file_key) = self
             .global_references
             .entry(key.clone())
             .or_default()
-            .entry(file_id);
-        let is_new_file_key = matches!(file_entry, std::collections::hash_map::Entry::Vacant(_));
-        let inserted = insert_site(file_entry.or_default(), syntax_id);
+            .file_mut(file_id);
+        let inserted = insert_site(sites, syntax_id);
         if is_new_file_key {
             self.file_global_names
                 .get_or_insert_default(file_id)
@@ -717,13 +715,12 @@ impl LuaReferenceIndex {
         }
         derivation::note_write(|| FactKey::References(file_id));
         derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
-        let file_entry = self
+        let (sites, is_new_file_key) = self
             .index_reference
             .entry(key.clone())
             .or_default()
-            .entry(file_id);
-        let is_new_file_key = matches!(file_entry, std::collections::hash_map::Entry::Vacant(_));
-        let inserted = insert_site(file_entry.or_default(), syntax_id);
+            .file_mut(file_id);
+        let inserted = insert_site(sites, syntax_id);
         if is_new_file_key {
             self.file_index_keys
                 .get_or_insert_default(file_id)
@@ -963,9 +960,7 @@ impl LuaReferenceIndex {
     }
 
     /// Member-key reference sites: key → file → syntax ids.
-    pub fn iter_index_references(
-        &self,
-    ) -> impl Iterator<Item = (&LuaMemberKey, &HashMap<FileId, SiteList<LuaSyntaxId>>)> {
+    pub fn iter_index_references(&self) -> impl Iterator<Item = (&LuaMemberKey, &FileSites)> {
         self.index_reference.iter().inspect(|(key, _)| {
             derivation::note_read(|| {
                 FactKey::ReferencesByName(member_key_name(key).as_str().into())
@@ -974,9 +969,7 @@ impl LuaReferenceIndex {
     }
 
     /// Global-name reference sites: name → file → syntax ids.
-    pub fn iter_global_references(
-        &self,
-    ) -> impl Iterator<Item = (&SmolStr, &HashMap<FileId, SiteList<LuaSyntaxId>>)> {
+    pub fn iter_global_references(&self) -> impl Iterator<Item = (&SmolStr, &FileSites)> {
         self.global_references.iter().map(|(name, sites)| {
             derivation::note_read(|| FactKey::ReferencesByName(name.as_str().into()));
             (&**name, sites)
@@ -1104,82 +1097,7 @@ fn colon_call_fingerprint(file_id: FileId, name: &str, syntax_id: &LuaSyntaxId) 
 
 impl LuaIndex for LuaReferenceIndex {
     fn remove(&mut self, file_id: FileId) {
-        derivation::note_write(|| FactKey::References(file_id));
-        self.bump_file_revision(file_id);
-        self.remove_file_callers(file_id);
-        self.file_fingerprints.remove(&file_id);
-        self.file_references.remove(&file_id);
-        Self::remove_file_name_fingerprints(
-            &mut self.name_fingerprints,
-            file_id,
-            self.string_references.remove(&file_id),
-            self.type_references.remove(&file_id),
-        );
-        self.local_reassignments.remove(&file_id);
-        if let Some(colon_names) = self.file_colon_names.remove(&file_id) {
-            for name in colon_names.iter() {
-                let empty = if let Some(references) = self.colon_call_sites.get_mut(name) {
-                    for syntax_id in references.remove(&file_id).iter().flatten() {
-                        Self::sub_name_fingerprint(
-                            &mut self.name_fingerprints,
-                            name,
-                            colon_call_fingerprint(file_id, name, syntax_id),
-                        );
-                    }
-                    references.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.colon_call_sites.remove(name);
-                }
-            }
-        }
-
-        if let Some(index_keys) = self.file_index_keys.remove(&file_id) {
-            for key in index_keys.iter() {
-                let empty = if let Some(references) = self.index_reference.get_mut(key) {
-                    if let Some(syntax_ids) = references.remove(&file_id) {
-                        let name = member_key_name(key);
-                        for syntax_id in &syntax_ids {
-                            Self::sub_name_fingerprint(
-                                &mut self.name_fingerprints,
-                                &name,
-                                index_reference_fingerprint(file_id, key, syntax_id),
-                            );
-                        }
-                    }
-                    references.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.index_reference.remove(key);
-                }
-            }
-        }
-
-        if let Some(global_keys) = self.file_global_names.remove(&file_id) {
-            for key in global_keys.iter() {
-                let empty = if let Some(references) = self.global_references.get_mut(key) {
-                    if let Some(syntax_ids) = references.remove(&file_id) {
-                        for syntax_id in &syntax_ids {
-                            Self::sub_name_fingerprint(
-                                &mut self.name_fingerprints,
-                                key,
-                                global_reference_fingerprint(file_id, key, syntax_id),
-                            );
-                        }
-                    }
-                    references.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.global_references.remove(key);
-                }
-            }
-        }
+        self.remove_files(&[file_id]);
     }
 
     fn remove_files(&mut self, file_ids: &[FileId]) {
@@ -1189,29 +1107,18 @@ impl LuaIndex for LuaReferenceIndex {
         }
         let mut index_keys: HashMap<LuaMemberKey, Vec<FileId>> = HashMap::default();
         let mut global_keys: HashMap<InternedName, Vec<FileId>> = HashMap::default();
-        let removed_file_ids = file_ids.iter().copied().collect::<HashSet<_>>();
+        let mut colon_keys: HashMap<InternedName, Vec<FileId>> = HashMap::default();
+        let mut removed_file_ids = file_ids.to_vec();
+        removed_file_ids.sort_unstable();
+        removed_file_ids.dedup();
         for &file_id in &removed_file_ids {
             self.remove_file_callers(file_id);
             self.file_fingerprints.remove(&file_id);
             self.file_references.remove(&file_id);
             self.local_reassignments.remove(&file_id);
-            if let Some(colon_names) = self.file_colon_names.remove(&file_id) {
-                for name in colon_names.iter() {
-                    let empty = if let Some(references) = self.colon_call_sites.get_mut(name) {
-                        for syntax_id in references.remove(&file_id).iter().flatten() {
-                            Self::sub_name_fingerprint(
-                                &mut self.name_fingerprints,
-                                name,
-                                colon_call_fingerprint(file_id, name, syntax_id),
-                            );
-                        }
-                        references.is_empty()
-                    } else {
-                        false
-                    };
-                    if empty {
-                        self.colon_call_sites.remove(name);
-                    }
+            if let Some(names) = self.file_colon_names.remove(&file_id) {
+                for name in names.iter() {
+                    colon_keys.entry(name.clone()).or_default().push(file_id);
                 }
             }
             if let Some(keys) = self.file_index_keys.remove(&file_id) {
@@ -1232,48 +1139,49 @@ impl LuaIndex for LuaReferenceIndex {
             );
         }
 
-        for (key, files) in index_keys {
-            let empty = if let Some(references) = self.index_reference.get_mut(&key) {
-                let name = member_key_name(&key);
-                for file_id in files {
-                    if let Some(syntax_ids) = references.remove(&file_id) {
-                        for syntax_id in syntax_ids.iter() {
-                            Self::sub_name_fingerprint(
-                                &mut self.name_fingerprints,
-                                &name,
-                                index_reference_fingerprint(file_id, &key, syntax_id),
-                            );
-                        }
-                    }
+        for (name, files) in colon_keys {
+            if let Some(references) = self.colon_call_sites.get_mut(&name) {
+                references.remove_files(&files, |file_id, syntax_id| {
+                    Self::sub_name_fingerprint(
+                        &mut self.name_fingerprints,
+                        &name,
+                        colon_call_fingerprint(file_id, &name, syntax_id),
+                    );
+                });
+                if references.is_empty() {
+                    self.colon_call_sites.remove(&name);
                 }
-                references.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.index_reference.remove(&key);
+            }
+        }
+
+        for (key, files) in index_keys {
+            if let Some(references) = self.index_reference.get_mut(&key) {
+                let name = member_key_name(&key);
+                references.remove_files(&files, |file_id, syntax_id| {
+                    Self::sub_name_fingerprint(
+                        &mut self.name_fingerprints,
+                        &name,
+                        index_reference_fingerprint(file_id, &key, syntax_id),
+                    );
+                });
+                if references.is_empty() {
+                    self.index_reference.remove(&key);
+                }
             }
         }
 
         for (name, files) in global_keys {
-            let empty = if let Some(references) = self.global_references.get_mut(&name) {
-                for file_id in files {
-                    if let Some(syntax_ids) = references.remove(&file_id) {
-                        for syntax_id in syntax_ids.iter() {
-                            Self::sub_name_fingerprint(
-                                &mut self.name_fingerprints,
-                                &name,
-                                global_reference_fingerprint(file_id, &name, syntax_id),
-                            );
-                        }
-                    }
+            if let Some(references) = self.global_references.get_mut(&name) {
+                references.remove_files(&files, |file_id, syntax_id| {
+                    Self::sub_name_fingerprint(
+                        &mut self.name_fingerprints,
+                        &name,
+                        global_reference_fingerprint(file_id, &name, syntax_id),
+                    );
+                });
+                if references.is_empty() {
+                    self.global_references.remove(&name);
                 }
-                references.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.global_references.remove(&name);
             }
         }
     }

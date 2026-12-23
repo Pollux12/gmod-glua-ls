@@ -386,7 +386,7 @@ impl Search<'_> {
             for file_id in [index_files, global_files]
                 .into_iter()
                 .flatten()
-                .flat_map(HashMap::keys)
+                .flat_map(|sites| sites.iter().map(|(file_id, _)| file_id))
             {
                 if let Some(callers) = index.file_callers.get(file_id) {
                     self.visit(reached, &name, *file_id, callers);
