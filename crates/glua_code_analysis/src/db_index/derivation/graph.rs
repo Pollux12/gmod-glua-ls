@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::paged::{FingerprintPages, NO_GENERATION, PAGE, Paged, SparsePaged};
+use super::paged::{FingerprintPages, PAGE, Paged, SparsePaged};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
@@ -3167,8 +3167,6 @@ pub struct ReaderGraph {
     /// removes their outputs too, so they must run again when it is
     /// re-analysed.
     foreign_producers: FxHashMap<FileId, FxHashMap<DerivIdx, u32>>,
-    /// Cached fingerprints taken in an older generation are forgotten.
-    generation: u16,
     /// Slots [`Self::file_viewed_part`] left unreferenced, kept until every
     /// viewed record naming the graph as it stood is filed.
     held_releases: Vec<KeyIdx>,
@@ -3487,11 +3485,11 @@ impl ReaderGraph {
         let Some(fp) = self.table.fp_cache.get_or_init(slot as usize) else {
             return fingerprint(self.key(slot));
         };
-        if let Some(cached) = fp.get(self.generation) {
+        if let Some(cached) = fp.get() {
             return cached;
         }
         let current = fingerprint(self.key(slot));
-        fp.set(self.generation, current);
+        fp.set(current);
         current
     }
 
@@ -3607,17 +3605,14 @@ impl ReaderGraph {
 
     /// Forgets every cached fingerprint.
     pub fn forget_fingerprints(&mut self) {
-        self.generation = (self.generation + 1) % NO_GENERATION;
-        if self.generation == 0 {
-            self.table.fp_cache.clear_and_free();
-        }
+        self.table.fp_cache.clear_and_free();
         self.table.ensure_fp_cache();
     }
 
     /// Every key whose fingerprint is cached, with it.
     pub fn cached_fingerprints(&self) -> impl Iterator<Item = (&FactKey, Fingerprint)> {
         self.table.fp_cache.iter_existing().filter_map(|(idx, fp)| {
-            let current = fp.get(self.generation)?;
+            let current = fp.get()?;
             Some((self.table.keys.get(idx)?.key.as_ref()?, current))
         })
     }
@@ -4245,7 +4240,7 @@ impl ReaderGraph {
         self.table
             .fp_cache
             .get_existing(slot as usize)
-            .is_some_and(|fp| fp.get(self.generation).is_some())
+            .is_some_and(|fp| fp.get().is_some())
     }
 
     pub fn warm_reads(

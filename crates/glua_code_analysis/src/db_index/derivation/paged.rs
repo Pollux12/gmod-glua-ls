@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::Fingerprint;
+use super::{Fingerprint, UNSEEN};
 
 /// A vector in fixed-size pages: it grows a page at a time, never copying what
 /// it holds and never reserving more than one page beyond its length.
@@ -195,68 +195,48 @@ impl<T> SparsePaged<T> {
     }
 }
 
-/// A slot's generation while no fingerprint is cached for it.
-pub(super) const NO_GENERATION: u16 = u16::MAX;
-
+/// A slot with no fingerprint cached holds [`UNSEEN`], which no value
+/// fingerprints to.
 #[derive(Debug)]
-struct FingerprintPage {
-    current: [AtomicU64; SPARSE_PAGE],
-    generation: [AtomicU16; SPARSE_PAGE],
-}
+struct FingerprintPage([AtomicU64; SPARSE_PAGE]);
 
 impl FingerprintPage {
     fn boxed() -> Box<Self> {
-        Box::new(Self {
-            current: [const { AtomicU64::new(0) }; SPARSE_PAGE],
-            generation: [const { AtomicU16::new(NO_GENERATION) }; SPARSE_PAGE],
-        })
+        Box::new(Self([const { AtomicU64::new(UNSEEN) }; SPARSE_PAGE]))
     }
 
     fn slot(&self, index: usize) -> CachedFingerprint<'_> {
-        CachedFingerprint {
-            current: &self.current[index % SPARSE_PAGE],
-            generation: &self.generation[index % SPARSE_PAGE],
-        }
+        CachedFingerprint(&self.0[index % SPARSE_PAGE])
     }
 }
 
 impl Clone for FingerprintPage {
     fn clone(&self) -> Self {
-        let generation =
-            std::array::from_fn(|at| AtomicU16::new(self.generation[at].load(Ordering::Acquire)));
-        Self {
-            current: std::array::from_fn(|at| {
-                AtomicU64::new(self.current[at].load(Ordering::Relaxed))
-            }),
-            generation,
-        }
+        Self(std::array::from_fn(|at| {
+            AtomicU64::new(self.0[at].load(Ordering::Relaxed))
+        }))
     }
 }
 
 /// One slot of [`FingerprintPages`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct CachedFingerprint<'a> {
-    current: &'a AtomicU64,
-    generation: &'a AtomicU16,
-}
+pub(super) struct CachedFingerprint<'a>(&'a AtomicU64);
 
 impl CachedFingerprint<'_> {
-    /// The fingerprint cached in `generation`.
     #[inline]
-    pub(super) fn get(self, generation: u16) -> Option<Fingerprint> {
-        (self.generation.load(Ordering::Acquire) == generation)
-            .then(|| self.current.load(Ordering::Relaxed))
+    pub(super) fn get(self) -> Option<Fingerprint> {
+        let cached = self.0.load(Ordering::Relaxed);
+        (cached != UNSEEN).then_some(cached)
     }
 
     #[inline]
-    pub(super) fn set(self, generation: u16, fingerprint: Fingerprint) {
-        self.current.store(fingerprint, Ordering::Relaxed);
-        self.generation.store(generation, Ordering::Release);
+    pub(super) fn set(self, fingerprint: Fingerprint) {
+        self.0.store(fingerprint, Ordering::Relaxed);
     }
 
     #[inline]
     pub(super) fn forget(self) {
-        self.generation.store(NO_GENERATION, Ordering::Relaxed);
+        self.0.store(UNSEEN, Ordering::Relaxed);
     }
 }
 
