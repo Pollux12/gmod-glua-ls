@@ -4044,9 +4044,10 @@ impl Engine {
         for member in &batch {
             let widened = db.reader_graph().outputs_of(*member).any(|key| {
                 key.is_primary()
-                    && db.reader_graph().producers_of_fact(key).any(|producer| {
-                        producer.kind != DerivationKind::Source && producer != *member
-                    })
+                    && db
+                        .reader_graph()
+                        .evaluated_producers_of_fact(key)
+                        .any(|producer| producer != *member)
             });
             if widened {
                 self.stats.requeue_cause(*member, "batch member widened");
@@ -5870,9 +5871,10 @@ fn widened(db: &DbIndex, group: &[DerivationId]) -> bool {
     group.iter().any(|member| {
         db.reader_graph().outputs_of(*member).any(|key| {
             key.is_primary()
-                && db.reader_graph().producers_of_fact(key).any(|producer| {
-                    producer.kind != DerivationKind::Source && !group.contains(&producer)
-                })
+                && db
+                    .reader_graph()
+                    .evaluated_producers_of_fact(key)
+                    .any(|producer| !group.contains(&producer))
         })
     })
 }

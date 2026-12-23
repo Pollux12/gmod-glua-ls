@@ -1043,6 +1043,10 @@ impl HashedKey {
     pub fn key(&self) -> &FactKey {
         &self.key
     }
+
+    pub(crate) fn hash(&self) -> u64 {
+        self.hash
+    }
 }
 
 /// Sorts `keys` by their stored hashes on worker threads and drops repeats.

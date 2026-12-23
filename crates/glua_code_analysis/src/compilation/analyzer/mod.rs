@@ -1239,8 +1239,8 @@ fn replace_files(
     crate::progress::enter_phase("Reading annotations", total, "files");
     let mut documented_count = 0;
     let mut changed = Vec::new();
-    let mut pending_graph_replaces = Vec::with_capacity(total);
-    let mut pending_outputs_for_touched = Vec::new();
+    let mut pending_records = Vec::with_capacity(total);
+    let mut pending_outputs = Vec::new();
     let can_prune_touched =
         before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
     let mut total_source_outputs = 0usize;
@@ -1281,27 +1281,24 @@ fn replace_files(
                     }
                 }
             }
-            let kept_outputs = all_outputs
-                .iter()
-                .filter(|key| key.owning_file() != Some(file_id) || key.key().is_file_source())
-                .cloned()
-                .collect::<Vec<_>>();
-            pending_outputs_for_touched.push(all_outputs);
-            pending_graph_replaces.push((id, reads, kept_outputs));
+            pending_outputs.push(all_outputs);
+            pending_records.push((id, reads));
         }
         crate::progress::advance_current_phase(documented_count, total, "files");
     }
     crate::profile::phase("replace: graph batch", || {
-        db.reader_graph_mut().replace_batch(pending_graph_replaces)
+        let records = pending_records.into_iter().zip(&pending_outputs);
+        db.reader_graph_mut()
+            .replace_batch(records.map(|((id, reads), outputs)| (id, reads, outputs.as_slice())))
     });
     if !can_prune_touched || total_source_outputs <= 32_768 {
-        for outputs in pending_outputs_for_touched {
+        for outputs in pending_outputs {
             touched.extend(outputs);
         }
     } else {
         use rayon::prelude::*;
         let graph = db.reader_graph();
-        let live_touched: Vec<derivation::HashedKey> = pending_outputs_for_touched
+        let live_touched: Vec<derivation::HashedKey> = pending_outputs
             .into_par_iter()
             .flat_map_iter(|outputs| outputs.into_iter())
             .filter(|key| graph.has_readers_or_derived(key))

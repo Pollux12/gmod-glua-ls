@@ -2792,6 +2792,10 @@ pub struct ReaderGraph {
     derivations: Paged<DerivSlot>,
     free_derivations: Vec<DerivIdx>,
     by_file: FxHashMap<FileId, Vec<DerivIdx>>,
+    /// The hashes of the keys each file's source layer writes in its own file,
+    /// sorted. They are no outputs of its record: only re-analysing the file
+    /// replaces them, and that writes all of them.
+    own_source_outputs: FxHashMap<FileId, (DerivationId, Arc<[u32]>)>,
     /// Derivations that produce keys owned by another file, by that file,
     /// with how many such keys each produces. Removing the file's facts
     /// removes their outputs too, so they must run again when it is
@@ -3369,19 +3373,29 @@ impl ReaderGraph {
     /// the readers of the keys they read are updated a page of slots at a
     /// time on worker threads.
     /// Replaces many derivations' records in one batched graph update.
-    pub fn replace_batch(
+    pub fn replace_batch<'a>(
         &mut self,
-        batch: Vec<(DerivationId, Vec<(HashedKey, Fingerprint)>, Vec<HashedKey>)>,
+        batch: impl IntoIterator<Item = (DerivationId, Vec<(HashedKey, Fingerprint)>, &'a [HashedKey])>,
     ) {
-        if batch.is_empty() {
-            return;
-        }
         let now = super::new_stamp();
-        let mut kept = Vec::with_capacity(batch.len());
+        let mut kept = Vec::new();
         for (id, reads, outputs) in batch {
-            let mut out_slots = Vec::with_capacity(outputs.len());
+            let mut out_slots = Vec::new();
+            let mut own = Vec::new();
             for key in outputs {
-                out_slots.push(self.intern_key(key, now));
+                if id.kind == DerivationKind::Source
+                    && key.owning_file() == Some(id.file_id)
+                    && !key.key().is_file_source()
+                {
+                    own.push(key.hash() as u32);
+                } else {
+                    out_slots.push(self.intern_key(key.clone(), now));
+                }
+            }
+            if id.kind == DerivationKind::Source {
+                own.sort_unstable();
+                own.dedup();
+                self.own_source_outputs.insert(id.file_id, (id, own.into()));
             }
             if out_slots.len() > 1 {
                 out_slots.sort_unstable();
@@ -3421,6 +3435,9 @@ impl ReaderGraph {
                 outputs: out_slots,
                 new_outputs: Vec::new(),
             });
+        }
+        if kept.is_empty() {
+            return;
         }
         let mut released = Vec::new();
         self.replace_all_kept(kept, &mut released, super::new_stamp);
@@ -3624,6 +3641,7 @@ impl ReaderGraph {
             .filter_map(|file_id| {
                 self.file_fact_revisions.remove(file_id);
                 self.diagnosed_file_revisions.remove(file_id);
+                self.own_source_outputs.remove(file_id);
                 self.by_file.remove(file_id)
             })
             .flatten()
@@ -4823,15 +4841,34 @@ impl ReaderGraph {
             .map(|key| self.key(key))
     }
 
+    /// The derivations that write `key`.
     pub fn producers(&self, key: &HashedKey) -> impl Iterator<Item = DerivationId> + '_ {
         self.producers_at(self.table.find(key))
+            .chain(self.own_source_of(key.key(), key.hash() as u32))
     }
 
     pub(crate) fn producers_of_fact(
         &self,
         key: &FactKey,
     ) -> impl Iterator<Item = DerivationId> + '_ {
+        let hash = HashedKey::hash_fact(key) as u32;
+        self.producers_at(self.table.find_half(key, hash))
+            .chain(self.own_source_of(key, hash))
+    }
+
+    /// The derivations other than a source layer that write `key`.
+    pub(crate) fn evaluated_producers_of_fact(
+        &self,
+        key: &FactKey,
+    ) -> impl Iterator<Item = DerivationId> + '_ {
         self.producers_at(self.table.find_half(key, HashedKey::hash_fact(key) as u32))
+            .filter(|id| id.kind != DerivationKind::Source)
+    }
+
+    /// The source layer of the file owning `key`, if it writes the key.
+    fn own_source_of(&self, key: &FactKey, hash: u32) -> Option<DerivationId> {
+        let (source, own) = self.own_source_outputs.get(&key.owning_file()?)?;
+        own.binary_search(&hash).is_ok().then_some(*source)
     }
 
     fn producers_at(&self, slot: Option<KeyIdx>) -> impl Iterator<Item = DerivationId> + '_ {
