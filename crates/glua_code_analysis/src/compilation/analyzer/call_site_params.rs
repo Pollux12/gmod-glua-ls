@@ -727,7 +727,18 @@ fn collect_ordinary_params(
     let Some(signature) = db.get_signature_index().get_declared(&id) else {
         return;
     };
-    if signature.params.is_empty() || db.get_signature_index().local_func_decl_for(&id).is_some() {
+    let is_receiver_or_documented = |idx: usize, name: &str| {
+        name == "..."
+            || (idx == 0 && !signature.is_colon_define && (name == "self" || call.is_colon_call()))
+            || signature.param_docs.contains_key(&idx)
+    };
+    if signature
+        .params
+        .iter()
+        .enumerate()
+        .all(|(idx, name)| is_receiver_or_documented(idx, name))
+        || db.get_signature_index().local_func_decl_for(&id).is_some()
+    {
         return;
     }
     let realms = db.get_gmod_infer_index();
@@ -796,9 +807,7 @@ fn collect_ordinary_params(
                 )
             })
         });
-        if name == "..."
-            || (idx == 0 && !signature.is_colon_define && (name == "self" || call.is_colon_call()))
-            || signature.param_docs.contains_key(&idx)
+        if is_receiver_or_documented(idx, name)
             || has_gmod_param_name_hint(db, id.get_file_id(), name)
             || feeds_installed_value
             || is_installer_param(db, id, idx)
