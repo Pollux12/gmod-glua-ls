@@ -392,9 +392,10 @@ pub struct LuaInferCache {
     /// origin now: index refs with an origin, and a seeded `self` by
     /// reference and by declaration.
     pub(crate) keyed: Vec<u64>,
-    pub param_type_cache: Untracked<FxHashMap<LuaDeclId, CacheEntry<LuaType>>>,
-    pub(crate) param_type_source_cache:
-        Untracked<FxHashMap<LuaDeclId, CacheEntry<ParamInferenceSource>>>,
+    /// Each parameter's type and where it came from.
+    pub(crate) param_type_cache: TrackedMap<LuaDeclId, CacheEntry<(LuaType, ParamInferenceSource)>>,
+    /// The parameters being inferred, and where each began.
+    pub(crate) param_in_progress: FxHashMap<LuaDeclId, derivation::ScopeMark>,
     /// The variable each expression names, if any.
     pub expr_var_ref_id_cache: TrackedMap<LuaSyntaxId, Option<VarRefId>>,
     /// Field comparisons with a literal whose owner is being narrowed by them,
@@ -580,7 +581,7 @@ impl LuaInferCache {
             index_ref_origin_type_cache: Default::default(),
             keyed: Vec::new(),
             param_type_cache: Default::default(),
-            param_type_source_cache: Default::default(),
+            param_in_progress: Default::default(),
             expr_var_ref_id_cache: Default::default(),
             field_literal_narrowing: Default::default(),
             scripted_global_singleton_type_cache: None,
@@ -1182,8 +1183,8 @@ impl LuaInferCache {
         self.unambiguous_int_const_cache.0.clear();
         self.index_ref_origin_type_cache.clear();
         self.keyed.clear();
-        self.param_type_cache.0.clear();
-        self.param_type_source_cache.0.clear();
+        self.param_type_cache.clear_local();
+        self.param_in_progress.clear();
         self.field_literal_narrowing.clear();
         self.self_type_cache.clear_local();
         self.self_base_seed = None;
@@ -1243,8 +1244,7 @@ impl LuaInferCache {
         release_map(&mut self.baseline_flow_memo);
         release_map(&mut self.unambiguous_int_const_cache.0);
         release_map(&mut self.index_ref_origin_type_cache);
-        release_map(&mut self.param_type_cache.0);
-        release_map(&mut self.param_type_source_cache.0);
+        release_map(&mut self.param_in_progress);
         release_map(&mut self.field_literal_narrowing);
         release_map(&mut self.decl_cache.0);
         release_map(&mut self.for_range_iter_var_type_cache.0);
@@ -1281,6 +1281,7 @@ impl LuaInferCache {
             constant_expr_cache,
             expr_var_ref_id_cache,
             self_type_cache,
+            param_type_cache,
             dynamic_field_resolution_cache,
             exact_table_member_cache,
             local_class_tables_cache,

@@ -211,6 +211,7 @@ impl LuaInferCache {
             constant_expr_cache,
             expr_var_ref_id_cache,
             self_type_cache,
+            param_type_cache,
             dynamic_field_resolution_cache,
             exact_table_member_cache,
             local_class_tables_cache,

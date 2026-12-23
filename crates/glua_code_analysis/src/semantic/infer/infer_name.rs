@@ -2343,41 +2343,49 @@ pub fn infer_param_with_cache(
     cache: &mut LuaInferCache,
     decl: &LuaDecl,
 ) -> InferResult {
+    infer_param_entry(db, cache, decl).map(|(typ, _)| typ)
+}
+
+/// The type of the param `decl` and where it came from.
+fn infer_param_entry(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    decl: &LuaDecl,
+) -> Result<(LuaType, ParamInferenceSource), InferFailReason> {
     let decl_id = decl.get_id();
-    if let Some(cache_entry) = cache.param_type_cache.get(&decl_id) {
-        return match cache_entry {
-            CacheEntry::Cache(typ) => Ok(typ.clone()),
-            CacheEntry::Error(reason) => Err(InferFailReason::clone(reason)),
-            CacheEntry::Ready => Err(InferFailReason::RecursiveInfer),
-        };
+    if let Some(mark) = cache.param_in_progress.get(&decl_id) {
+        crate::db_index::derivation::consult_cycle(*mark);
+        return Err(InferFailReason::RecursiveInfer);
+    }
+    match cache.tracked_get(|cache| &mut cache.param_type_cache, &decl_id) {
+        Some(CacheEntry::Cache(entry)) => return Ok(entry),
+        Some(CacheEntry::Error(reason)) => return Err(InferFailReason::clone(&reason)),
+        Some(CacheEntry::Ready) | None => {}
     }
 
-    cache.param_type_cache.insert(decl_id, CacheEntry::Ready);
+    let frame = crate::db_index::derivation::open_frame();
+    cache
+        .param_in_progress
+        .insert(decl_id, crate::db_index::derivation::scope_mark());
     let result = infer_param_inner(db, Some(cache), decl, true);
+    cache.param_in_progress.remove(&decl_id);
+    let provenance = cache.close_frame(frame);
     match &result {
-        Ok((typ, source)) => {
+        Ok(entry) => {
             cache
                 .param_type_cache
-                .insert(decl_id, CacheEntry::Cache(typ.clone()));
-            cache
-                .param_type_source_cache
-                .insert(decl_id, CacheEntry::Cache(*source));
+                .insert(decl_id, CacheEntry::Cache(entry.clone()), provenance);
         }
-        Err(reason) if cache.get_config().analysis_phase.is_diagnostics() => {
+        Err(reason)
+            if provenance.is_some() || cache.get_config().analysis_phase.is_diagnostics() =>
+        {
             cache
                 .param_type_cache
-                .insert(decl_id, CacheEntry::error(reason.clone()));
-            cache
-                .param_type_source_cache
-                .insert(decl_id, CacheEntry::error(reason.clone()));
+                .insert(decl_id, CacheEntry::error(reason.clone()), provenance);
         }
-        Err(_) => {
-            cache.param_type_cache.remove(&decl_id);
-            cache.param_type_source_cache.remove(&decl_id);
-        }
+        Err(_) => cache.param_type_cache.remove(&decl_id),
     }
-
-    result.map(|(typ, _)| typ)
+    result
 }
 
 pub(crate) fn infer_param_is_weak(db: &DbIndex, cache: &mut LuaInferCache, decl: &LuaDecl) -> bool {
@@ -2390,11 +2398,9 @@ pub(crate) fn infer_param_source(
     cache: &mut LuaInferCache,
     decl: &LuaDecl,
 ) -> Option<ParamInferenceSource> {
-    let _ = infer_param_with_cache(db, cache, decl);
-    match cache.param_type_source_cache.get(&decl.get_id()) {
-        Some(CacheEntry::Cache(source)) => Some(*source),
-        _ => None,
-    }
+    infer_param_entry(db, cache, decl)
+        .ok()
+        .map(|(_, source)| source)
 }
 
 fn direct_table_field_from_member_id(
