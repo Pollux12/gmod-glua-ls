@@ -107,7 +107,7 @@ pub(crate) struct WorkerKeys {
     known: FxHashMap<KeyIdx, u32>,
     /// `WorkerKey::New` entries by their key's hash, as `entries[i].hash` holds them.
     lookup: HashTable<u32>,
-    /// Per-worker 2-way front cache for `ReaderGraph::find_slot`.
+    /// The slots and entries of the keys looked up last.
     slot_cache: worker::SlotCache,
     /// The entries an evaluation here computes again, each with the stamp it
     /// was written at before; see [`KeyTable::open_window`].
@@ -245,20 +245,12 @@ impl WorkerKeys {
         self.slot_cache.release();
     }
 
-    pub(super) fn find_slot_mut(
-        &mut self,
-        snapshot: &ReaderGraph,
-        key: &HashedKey,
-    ) -> Option<KeyIdx> {
-        self.slot_cache.find_or_insert(snapshot, key)
-    }
-
-    pub(super) fn find_slot_readonly(
-        &self,
-        snapshot: &ReaderGraph,
-        key: &HashedKey,
-    ) -> Option<KeyIdx> {
-        self.slot_cache.find_readonly(snapshot, key)
+    /// The slot `snapshot` has for `key`.
+    pub(super) fn find_slot(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<KeyIdx> {
+        match self.slot_cache.find(snapshot, key) {
+            Some(held) => Some(held.slot),
+            None => snapshot.find_slot(key),
+        }
     }
 
     fn push(&mut self, key: WorkerKey, hash: u64, snapshot: &ReaderGraph) -> u32 {
@@ -300,10 +292,13 @@ impl WorkerKeys {
         local
     }
 
-    fn known(&mut self, slot: KeyIdx, hash: u64, snapshot: &ReaderGraph) -> u32 {
+    /// The entry of the snapshot's `slot`, whose key's hash is `hash` if the
+    /// caller has it.
+    fn known(&mut self, slot: KeyIdx, hash: Option<u64>, snapshot: &ReaderGraph) -> u32 {
         if let Some(local) = self.known.get(&slot) {
             return *local;
         }
+        let hash = hash.unwrap_or_else(|| HashedKey::hash_fact(snapshot.key(slot)));
         let local = self.push(WorkerKey::Known(slot), hash, snapshot);
         self.known.insert(slot, local);
         local
@@ -322,18 +317,25 @@ impl WorkerKeys {
     }
 
     fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
-        let (slot, at) = match self.slot_cache.look_up(snapshot, &key) {
-            worker::Cached::Entry(local) => return local,
-            worker::Cached::Slot(slot, at) => (slot, at),
+        let slot = match self.slot_cache.find(snapshot, &key) {
+            Some(held) => {
+                if let Some(local) = self.slot_cache.entry_of(held) {
+                    return local;
+                }
+                held.slot
+            }
+            None => {
+                if let Some(local) = self.find_new(&key) {
+                    return local;
+                }
+                match snapshot.find_slot(&key) {
+                    Some(slot) => slot,
+                    None => return self.push_new(key, snapshot),
+                }
+            }
         };
-        let local = match slot {
-            Some(slot) => self.known(slot, key.hash, snapshot),
-            None => match self.find_new(&key) {
-                Some(local) => local,
-                None => self.push_new(key, snapshot),
-            },
-        };
-        self.slot_cache.keep_entry(at, local);
+        let local = self.known(slot, Some(key.hash), snapshot);
+        self.slot_cache.keep(key.hash, slot, local);
         local
     }
 
@@ -346,10 +348,21 @@ impl WorkerKeys {
 
     /// The entry `key` has here, without adding one.
     fn find(&self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        if let Some(slot) = self.slot_cache.find_readonly(snapshot, key) {
-            return self.known.get(&slot).copied();
-        }
-        self.find_new(key)
+        let slot = match self.slot_cache.find(snapshot, key) {
+            Some(held) => {
+                if let Some(local) = self.slot_cache.entry_of(held) {
+                    return Some(local);
+                }
+                Some(held.slot)
+            }
+            None => {
+                if let Some(local) = self.find_new(key) {
+                    return Some(local);
+                }
+                snapshot.find_slot(key)
+            }
+        };
+        self.known.get(&slot?).copied()
     }
 
     /// The entries a write of `key` marks, its own first: one if anything
@@ -362,15 +375,12 @@ impl WorkerKeys {
         snapshot: &ReaderGraph,
     ) -> (Option<u32>, Vec<u32>) {
         let mut derived = Vec::new();
-        let local = match self.slot_cache.find_or_insert(snapshot, key) {
+        let local = match self.find_slot(snapshot, key) {
             Some(slot) => {
-                let local = self.known(slot, key.hash, snapshot);
+                let local = self.known(slot, Some(key.hash), snapshot);
+                self.slot_cache.keep(key.hash, slot, local);
                 for derived_slot in snapshot.keys().derived_slots_of(slot, key) {
-                    derived.push(self.known(
-                        *derived_slot,
-                        HashedKey::hash_fact(snapshot.key(*derived_slot)),
-                        snapshot,
-                    ));
+                    derived.push(self.known(*derived_slot, None, snapshot));
                 }
                 Some(local)
             }
@@ -608,8 +618,7 @@ impl WorkerKeys {
         while let Some(key) = base {
             let key = HashedKey::new(key);
             if self
-                .slot_cache
-                .find_readonly(snapshot, &key)
+                .find_slot(snapshot, &key)
                 .is_some_and(|slot| snapshot.keys().taints(slot))
             {
                 return true;
@@ -753,8 +762,13 @@ impl WorkerKeys {
         slot: KeyIdx,
         snapshot: &ReaderGraph,
     ) -> Option<u32> {
-        let key = snapshot.keys().live_key(slot)?;
-        let local = self.known(slot, HashedKey::hash_fact(key), snapshot);
+        let local = match self.known.get(&slot) {
+            Some(local) => *local,
+            None => {
+                snapshot.live_key(slot)?;
+                self.known(slot, None, snapshot)
+            }
+        };
         self.log(evaluation, local, snapshot);
         Some(local)
     }

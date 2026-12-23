@@ -208,12 +208,13 @@ impl WorkerContext {
         &self.snapshot.graph
     }
 
-    pub(in super::super) fn find_slot_mut(&mut self, key: &HashedKey) -> Option<KeyIdx> {
-        self.keys.find_slot_mut(&self.snapshot.graph, key)
+    pub(in super::super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
+        self.keys.find_slot(&self.snapshot.graph, key)
     }
 
-    pub(in super::super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
-        self.keys.find_slot_readonly(&self.snapshot.graph, key)
+    /// The snapshot slot of the entry `local`, unless its key is new here.
+    pub(in super::super) fn snapshot_slot(&self, local: u32) -> Option<KeyIdx> {
+        self.keys.snapshot_slot(local)
     }
 
     pub(in super::super) fn record(&mut self, evaluation: &mut Evaluation, key: HashedKey) -> u32 {
@@ -404,89 +405,52 @@ fn finish_replay(evaluation: &mut Evaluation, has_query: bool, tainted: bool) {
 
 const SLOT_CACHE_SETS: usize = 4096;
 const SLOT_CACHE_MASK: usize = SLOT_CACHE_SETS - 1;
-const ABSENT_SLOT: u32 = u32::MAX;
 
-#[derive(Debug, Default)]
-struct SlotCacheWay {
-    epoch: u64,
-    /// The task `local` belongs to.
+/// A key the snapshot has a slot for, told by its hash and that slot.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CachedSlot {
+    /// The task that looked the key up.
     task: u64,
     hash: u64,
-    key: Option<FactKey>,
-    slot: u32,
+    pub(super) slot: KeyIdx,
     /// The key's entry in the [`WorkerKeys`] of `task`.
     local: u32,
 }
 
-impl SlotCacheWay {
-    #[inline]
-    fn holds(&self, epoch: u64, key: &HashedKey) -> bool {
-        self.epoch == epoch && self.hash == key.hash && self.key.as_ref() == Some(key.key())
-    }
+const _: () = assert!(std::mem::size_of::<CachedSlot>() == 24);
 
-    #[inline]
-    fn slot(&self) -> Option<KeyIdx> {
-        (self.slot != ABSENT_SLOT).then_some(self.slot)
-    }
-}
-
-#[derive(Debug, Default)]
-struct SlotCacheSet {
-    ways: [SlotCacheWay; 2],
-    next_replace: u8,
-}
-
-/// Per-worker 2-way set-associative front cache for `ReaderGraph::find_slot`.
-/// Borrowed from a thread-local pool once per task so lookups inside a task do
-/// zero TLS accesses and zero `RefCell` borrows.
+/// The snapshot slots of the keys the tasks of a thread looked up last, in
+/// sets of two, the latest first.
 #[derive(Debug, Default)]
 pub(super) struct SlotCache {
-    sets: Vec<SlotCacheSet>,
+    sets: Vec<[CachedSlot; 2]>,
+    /// The release epoch of the snapshot the slots are of.
     epoch: u64,
+    /// Newer than any task of another epoch that kept a slot here.
+    since: u64,
     task: u64,
-    replacements: u64,
-}
-
-/// What [`SlotCache::look_up`] knows of a key.
-pub(super) enum Cached {
-    Entry(u32),
-    /// The key's snapshot slot, and where [`SlotCache::keep_entry`] keeps the
-    /// entry the task gives it.
-    Slot(Option<KeyIdx>, Option<CachedAt>),
-}
-
-/// A way of a [`SlotCache`], good until any way is replaced.
-pub(super) struct CachedAt {
-    set: usize,
-    way: usize,
-    replacements: u64,
 }
 
 impl SlotCache {
+    /// This thread's cache, for a new task of `epoch`.
     pub(super) fn take(epoch: u64) -> Self {
-        if epoch == 0 {
-            return Self::default();
+        let mut cache = SLOT_CACHE_POOL.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
+        if cache.sets.is_empty() {
+            cache.sets = vec![Default::default(); SLOT_CACHE_SETS];
         }
-        let mut sets = SLOT_CACHE_POOL.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
-        if sets.is_empty() {
-            sets.resize_with(SLOT_CACHE_SETS, SlotCacheSet::default);
+        if cache.epoch != epoch {
+            cache.epoch = epoch;
+            cache.since = derivation::new_stamp();
         }
-        Self {
-            sets,
-            epoch,
-            task: derivation::new_stamp(),
-            replacements: 0,
-        }
+        cache.task = derivation::new_stamp();
+        cache
     }
 
     pub(super) fn release(&mut self) {
-        if !self.sets.is_empty() {
-            let sets = std::mem::take(&mut self.sets);
-            SLOT_CACHE_POOL.with(|pool| {
-                *pool.borrow_mut() = sets;
-            });
+        let cache = std::mem::take(self);
+        if !cache.sets.is_empty() {
+            SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = cache);
         }
-        self.epoch = 0;
     }
 
     #[inline]
@@ -494,104 +458,52 @@ impl SlotCache {
         ((hash ^ (hash >> 32)) as usize) & SLOT_CACHE_MASK
     }
 
+    /// What is kept of `key`, if `snapshot` still has it in the slot kept.
     #[inline]
-    pub(super) fn find_readonly(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<KeyIdx> {
-        if self.epoch == 0 {
-            return snapshot.find_slot(key);
-        }
-        let set = &self.sets[Self::set_index(key.hash)];
-        match set.ways.iter().find(|way| way.holds(self.epoch, key)) {
-            Some(way) => way.slot(),
-            None => snapshot.find_slot(key),
-        }
+    pub(super) fn find(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<CachedSlot> {
+        self.sets
+            .get(Self::set_index(key.hash))?
+            .iter()
+            .find(|held| {
+                held.hash == key.hash
+                    && held.task > self.since
+                    && snapshot.live_key(held.slot) == Some(key.key())
+            })
+            .copied()
     }
 
+    /// The entry of a key found here, if this task gave it one.
     #[inline]
-    pub(super) fn find_or_insert(
-        &mut self,
-        snapshot: &ReaderGraph,
-        key: &HashedKey,
-    ) -> Option<KeyIdx> {
-        if self.epoch == 0 {
-            return snapshot.find_slot(key);
-        }
-        let (set, way) = self.way(snapshot, key);
-        self.sets[set].ways[way].slot()
+    pub(super) fn entry_of(&self, held: CachedSlot) -> Option<u32> {
+        (held.task == self.task).then_some(held.local)
     }
 
-    /// The entry the task gave `key` if it is cached, else its slot.
+    /// Keeps `local`, the entry this task gave the key in `slot`.
     #[inline]
-    pub(super) fn look_up(&mut self, snapshot: &ReaderGraph, key: &HashedKey) -> Cached {
-        if self.epoch == 0 {
-            return Cached::Slot(snapshot.find_slot(key), None);
-        }
-        let (set, way) = self.way(snapshot, key);
-        let held = &self.sets[set].ways[way];
-        if held.task == self.task {
-            return Cached::Entry(held.local);
-        }
-        let at = CachedAt {
-            set,
-            way,
-            replacements: self.replacements,
+    pub(super) fn keep(&mut self, hash: u64, slot: KeyIdx, local: u32) {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return;
         };
-        Cached::Slot(held.slot(), Some(at))
-    }
-
-    /// Keeps `local`, the entry the task gave the key looked up at `at`,
-    /// unless a way was replaced since.
-    #[inline]
-    pub(super) fn keep_entry(&mut self, at: Option<CachedAt>, local: u32) {
-        if let Some(at) = at
-            && at.replacements == self.replacements
-        {
-            let way = &mut self.sets[at.set].ways[at.way];
-            way.task = self.task;
-            way.local = local;
+        if set[0].hash != hash || set[0].slot != slot {
+            set[1] = set[0];
         }
-    }
-
-    /// Where `key` is cached, put there if it was not.
-    #[inline]
-    fn way(&mut self, snapshot: &ReaderGraph, key: &HashedKey) -> (usize, usize) {
-        let at = Self::set_index(key.hash);
-        let set = &mut self.sets[at];
-        for way in 0..2 {
-            if set.ways[way].holds(self.epoch, key) {
-                set.next_replace = (way ^ 1) as u8;
-                return (at, way);
-            }
-        }
-        let found = snapshot.find_slot(key);
-        let replace = if set.ways[0].epoch != self.epoch {
-            0
-        } else if set.ways[1].epoch != self.epoch {
-            1
-        } else {
-            (set.next_replace & 1) as usize
+        set[0] = CachedSlot {
+            task: self.task,
+            hash,
+            slot,
+            local,
         };
-        set.next_replace = (replace ^ 1) as u8;
-        set.ways[replace] = SlotCacheWay {
-            epoch: self.epoch,
-            task: 0,
-            hash: key.hash,
-            key: Some(key.key().clone()),
-            slot: found.unwrap_or(ABSENT_SLOT),
-            local: 0,
-        };
-        self.replacements += 1;
-        (at, replace)
     }
 }
 
 thread_local! {
     static WORKER: RefCell<Option<WorkerContext>> = const { RefCell::new(None) };
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
-    static SLOT_CACHE_POOL: RefCell<Vec<SlotCacheSet>> = const { RefCell::new(Vec::new()) };
+    static SLOT_CACHE_POOL: RefCell<SlotCache> = RefCell::default();
 }
 
 pub(crate) fn clear_slot_cache() {
-    SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = Vec::new());
+    SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = SlotCache::default());
 }
 
 struct QueryView {
