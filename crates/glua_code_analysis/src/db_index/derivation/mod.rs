@@ -2247,6 +2247,12 @@ impl Evaluation {
         let id = self.id;
         self.outputs.sort_unstable_by_key(|key| key.hash);
         self.outputs.dedup();
+        self.outputs.shrink_to_fit();
+        if id.kind == DerivationKind::Source {
+            self.reads
+                .retain(|key| key.owning_file() != Some(id.file_id));
+            self.reads.shrink_to_fit();
+        }
         for key in &self.reads {
             if self.staged.contains_key(key) {
                 continue;
