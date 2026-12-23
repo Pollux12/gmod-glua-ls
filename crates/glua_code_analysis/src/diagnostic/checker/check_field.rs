@@ -535,7 +535,7 @@ fn check_index_expr(
         code,
         DiagnosticCode::UndefinedField | DiagnosticCode::UndefinedMethod
     ) && has_unresolved_metatable_index(
-        db,
+        context,
         semantic_model,
         &prefix_typ,
         Some(index_expr.get_position()),
@@ -549,16 +549,15 @@ fn check_index_expr(
     ) && !is_enum_type(db, &prefix_typ)
         && (is_nil_guarded_in_scope(index_expr, || {
             weak_receiver.unwrap_or_else(|| receiver_is_weak(semantic_model, index_expr))
-        })
-            || (allows_nil_safe_expr_undefined_field_suppression(
-                semantic_model,
-                &prefix_typ,
-                &index_key,
-            ) && crate::compilation::analyzer::is_member_path_presence_guarded(
-                db,
-                &mut semantic_model.get_cache().borrow_mut(),
-                index_expr,
-            )))
+        }) || (allows_nil_safe_expr_undefined_field_suppression(
+            semantic_model,
+            &prefix_typ,
+            &index_key,
+        ) && crate::compilation::analyzer::is_member_path_presence_guarded(
+            db,
+            &mut semantic_model.get_cache().borrow_mut(),
+            index_expr,
+        )))
     {
         return Some(());
     }
@@ -952,17 +951,23 @@ fn metatable_leaves_members_open(
 }
 
 pub(super) fn has_unresolved_metatable_index(
-    db: &DbIndex,
+    context: &DiagnosticContext,
     semantic_model: &SemanticModel,
     prefix_typ: &LuaType,
     position: Option<rowan::TextSize>,
 ) -> bool {
     let mut visited = rustc_hash::FxHashSet::default();
-    has_unresolved_metatable_index_inner(db, semantic_model, prefix_typ, position, &mut visited)
+    has_unresolved_metatable_index_inner(
+        context,
+        semantic_model,
+        prefix_typ,
+        position,
+        &mut visited,
+    )
 }
 
 fn has_unresolved_metatable_index_inner(
-    db: &DbIndex,
+    context: &DiagnosticContext,
     semantic_model: &SemanticModel,
     prefix_typ: &LuaType,
     position: Option<rowan::TextSize>,
@@ -973,35 +978,38 @@ fn has_unresolved_metatable_index_inner(
     }
     match prefix_typ {
         LuaType::TableConst(table_range) => {
-            table_metatables(db, table_range).iter().any(|metatable| {
-                metatable_leaves_members_open(
-                    db,
-                    semantic_model,
-                    &LuaType::TableConst(table_range.clone()),
-                    metatable,
-                    position,
-                )
-            })
+            table_metatables(context.db, table_range)
+                .iter()
+                .any(|metatable| {
+                    metatable_leaves_members_open(
+                        context.db,
+                        semantic_model,
+                        &LuaType::TableConst(table_range.clone()),
+                        metatable,
+                        position,
+                    )
+                })
         }
         LuaType::Instance(instance) => has_unresolved_metatable_index_inner(
-            db,
+            context,
             semantic_model,
             instance.get_base(),
             position,
             visited,
         ),
-        LuaType::Ref(_) | LuaType::Def(_) => crate::semantic::code_index_function(db, prefix_typ)
-            .is_some_and(|index_function| {
-                crate::semantic::index_function_is_open(db, Some(prefix_typ), &index_function)
-            }),
+        LuaType::Ref(_) | LuaType::Def(_) => context.class_index_is_open(prefix_typ),
         LuaType::Union(union) => match union.nullable_inner() {
-            Some(typ) => {
-                has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)
-            }
+            Some(typ) => has_unresolved_metatable_index_inner(
+                context,
+                semantic_model,
+                typ,
+                position,
+                visited,
+            ),
             None => union.types().any(|typ| {
                 !typ.is_nil()
                     && has_unresolved_metatable_index_inner(
-                        db,
+                        context,
                         semantic_model,
                         typ,
                         position,
@@ -1010,10 +1018,10 @@ fn has_unresolved_metatable_index_inner(
             }),
         },
         LuaType::MergedTable(merged) => merged.get_types().iter().any(|typ| {
-            has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)
+            has_unresolved_metatable_index_inner(context, semantic_model, typ, position, visited)
         }),
         LuaType::MultiLineUnion(union) => union.get_unions().iter().any(|(typ, _)| {
-            has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)
+            has_unresolved_metatable_index_inner(context, semantic_model, typ, position, visited)
         }),
         _ => false,
     }

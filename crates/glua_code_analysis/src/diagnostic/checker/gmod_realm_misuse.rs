@@ -642,7 +642,7 @@ fn resolve_callee_realms(
         && let Some(owner_expr) = index_expr.get_prefix_expr()
         && let Ok(owner_type) = semantic_model.infer_expr(owner_expr)
         && super::check_field::has_unresolved_metatable_index(
-            semantic_model.get_db(),
+            context,
             semantic_model,
             &owner_type,
             Some(call_expr.get_position()),

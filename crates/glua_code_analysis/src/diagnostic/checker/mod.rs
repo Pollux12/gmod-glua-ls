@@ -54,6 +54,7 @@ use glua_parser::{
 };
 use lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString};
 use rowan::{TextRange, TextSize};
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -565,6 +566,7 @@ pub struct DiagnosticContext<'a> {
     assignment_prefix_events: Option<Arc<AssignmentPrefixEvents>>,
     file_buckets: Option<Arc<FileNodeBuckets>>,
     enable_cache: RefCell<HashMap<DiagnosticCode, bool>>,
+    open_class_index_cache: RefCell<FxHashMap<LuaType, bool>>,
 }
 
 impl<'a> DiagnosticContext<'a> {
@@ -584,6 +586,7 @@ impl<'a> DiagnosticContext<'a> {
             assignment_prefix_events: None,
             file_buckets: None,
             enable_cache: RefCell::new(HashMap::new()),
+            open_class_index_cache: RefCell::default(),
         }
     }
 
@@ -604,6 +607,7 @@ impl<'a> DiagnosticContext<'a> {
             assignment_prefix_events: None,
             file_buckets: None,
             enable_cache: RefCell::new(HashMap::new()),
+            open_class_index_cache: RefCell::default(),
         }
     }
 
@@ -617,6 +621,21 @@ impl<'a> DiagnosticContext<'a> {
 
     pub fn get_file_id(&self) -> FileId {
         self.file_id
+    }
+
+    /// Whether code gives `class` an `__index` function that may provide any member.
+    fn class_index_is_open(&self, class: &LuaType) -> bool {
+        if let Some(is_open) = self.open_class_index_cache.borrow().get(class) {
+            return *is_open;
+        }
+        let is_open =
+            crate::semantic::code_index_function(self.db, class).is_some_and(|index_function| {
+                crate::semantic::index_function_is_open(self.db, Some(class), &index_function)
+            });
+        self.open_class_index_cache
+            .borrow_mut()
+            .insert(class.clone(), is_open);
+        is_open
     }
 
     pub fn get_assignment_prefix_events(&mut self, root: &LuaChunk) -> Arc<AssignmentPrefixEvents> {
