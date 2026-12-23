@@ -2028,6 +2028,16 @@ impl DbIndex {
     /// index shared their storage back into it, once the frozen index and
     /// the forks are gone.
     pub(crate) fn flatten_installs(&mut self) {
+        static IDLE_TREES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let idle = IDLE_TREES.get_or_init(|| {
+            let idle = std::env::var("EXP_IDLE_TREES").ok()?;
+            idle.parse().ok().filter(|idle| *idle > 0)
+        });
+        if let Some(idle) = *idle
+            && let Some(vfs) = Arc::get_mut(&mut self.vfs)
+        {
+            vfs.evict_idle_trees(idle);
+        }
         macro_rules! flatten {
             ($($domain:ident),*; $($field:ident),*) => {
                 rayon::scope(|scope| {

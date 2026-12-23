@@ -22,6 +22,7 @@ use lsp_types::Uri;
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use text_memo::TextMemo;
 pub(crate) use text_memo::{ClosureTarget, FieldDefinitionSyntax};
@@ -44,7 +45,10 @@ pub struct Vfs {
     remote_file_id_map: FxHashMap<Uri, FileId>,
     file_data: Vec<Option<Arc<FileContent>>>,
     line_index_map: FxHashMap<FileId, Arc<OnceLock<LineIndex>>>,
-    tree_map: FxHashMap<FileId, Arc<OnceLock<LuaSyntaxTree>>>,
+    tree_map: FxHashMap<FileId, Arc<TreeCell>>,
+    /// How often [`Vfs::evict_idle_trees`] ran, which [`TreeCell::read_at`]
+    /// counts in.
+    tree_epoch: u32,
     text_memos: FxHashMap<FileId, Arc<TextMemo>>,
     emmyrc: Option<Arc<Emmyrc>>,
     /// Monotonic counter bumped whenever file *content* (or existence) changes.
@@ -89,6 +93,31 @@ fn statement_around(tree: &LuaSyntaxTree, range: TextRange) -> Option<LuaSyntaxN
         .or_else(|| top_level_statement(tree, range))
 }
 
+/// A file's syntax tree, parsed when it is first read.
+#[derive(Debug, Default)]
+struct TreeCell {
+    tree: OnceLock<LuaSyntaxTree>,
+    /// The [`Vfs::tree_epoch`] the tree was last read in.
+    read_at: AtomicU32,
+}
+
+impl TreeCell {
+    fn parsed(tree: LuaSyntaxTree, epoch: u32) -> Arc<Self> {
+        Arc::new(Self {
+            tree: OnceLock::from(tree),
+            read_at: AtomicU32::new(epoch),
+        })
+    }
+}
+
+impl std::ops::Deref for TreeCell {
+    type Target = OnceLock<LuaSyntaxTree>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tree
+    }
+}
+
 /// Staged text a later stage replaced, to drop off the lock.
 #[derive(Default)]
 pub struct DeferredVfsDrop {
@@ -98,7 +127,7 @@ pub struct DeferredVfsDrop {
 /// Evicted syntax trees and line indexes, to drop off any analysis lock.
 #[derive(Default)]
 pub struct EvictedVfsData {
-    trees: Vec<Arc<OnceLock<LuaSyntaxTree>>>,
+    trees: Vec<Arc<TreeCell>>,
     line_indexes: Vec<Arc<OnceLock<LineIndex>>>,
 }
 
@@ -137,6 +166,7 @@ impl Vfs {
             file_data: Vec::new(),
             line_index_map: FxHashMap::default(),
             tree_map: FxHashMap::default(),
+            tree_epoch: 0,
             text_memos: FxHashMap::default(),
             emmyrc: None,
             content_revision: 0,
@@ -346,6 +376,9 @@ impl Vfs {
 
     fn tree_for(&self, id: &FileId) -> Option<&LuaSyntaxTree> {
         let cell = self.tree_map.get(id)?;
+        if cell.read_at.load(Ordering::Relaxed) != self.tree_epoch {
+            cell.read_at.store(self.tree_epoch, Ordering::Relaxed);
+        }
         if let Some(tree) = cell.get() {
             return Some(tree);
         }
@@ -607,7 +640,7 @@ impl Vfs {
             match staged.parsed {
                 Some((tree, line_index)) => {
                     self.tree_map
-                        .insert(*file_id, Arc::new(OnceLock::from(tree)));
+                        .insert(*file_id, TreeCell::parsed(tree, self.tree_epoch));
                     self.line_index_map
                         .insert(*file_id, Arc::new(OnceLock::from(line_index)));
                     self.text_memos.insert(*file_id, Arc::default());
@@ -663,13 +696,14 @@ impl Vfs {
             )
         };
         for id in evicted_ids {
-            self.tree_map.insert(id, Arc::new(OnceLock::new()));
+            self.tree_map.insert(id, Arc::default());
         }
         for memo in self.text_memos.values_mut() {
             *memo = Arc::default();
         }
         for (id, tree) in ids.into_iter().zip(trees) {
-            self.tree_map.insert(id, Arc::new(OnceLock::from(tree)));
+            self.tree_map
+                .insert(id, TreeCell::parsed(tree, self.tree_epoch));
         }
         let staged = self
             .staged
@@ -893,9 +927,7 @@ impl Vfs {
         let mut evicted = EvictedVfsData::default();
         for (file_id, cell) in &mut self.tree_map {
             if !keep(file_id) && cell.get().is_some() {
-                evicted
-                    .trees
-                    .push(std::mem::replace(cell, Arc::new(OnceLock::new())));
+                evicted.trees.push(std::mem::take(cell));
             }
         }
         for (file_id, cell) in &mut self.line_index_map {
@@ -906,6 +938,27 @@ impl Vfs {
             }
         }
         evicted
+    }
+
+    /// Drops the syntax trees nothing read since `idle` earlier calls. A later
+    /// read parses the text again.
+    pub(crate) fn evict_idle_trees(&mut self, idle: u32) {
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        if !self.tree_epoch.is_multiple_of(idle) {
+            return;
+        }
+        let evicted = self
+            .tree_map
+            .values_mut()
+            .filter(|cell| {
+                let read_at = cell.read_at.load(Ordering::Relaxed);
+                cell.get().is_some() && self.tree_epoch.wrapping_sub(read_at) > idle
+            })
+            .map(std::mem::take)
+            .collect::<Vec<_>>();
+        if !evicted.is_empty() {
+            crate::db_index::cow_shards::drop_apart(evicted);
+        }
     }
 
     pub fn get_syntax_tree(&self, id: &FileId) -> Option<&LuaSyntaxTree> {
@@ -1602,6 +1655,25 @@ mod tests {
                 .to_string(),
             text_b
         );
+    }
+
+    #[test]
+    fn only_trees_nothing_reads_are_idle() {
+        let mut vfs = new_vfs();
+        let [read, idle] = ["file:///read.lua", "file:///idle.lua"].map(|uri| {
+            let uri: Uri = uri.parse().expect("valid uri");
+            vfs.set_file_content(&uri, Some("return 1\n".to_string()))
+        });
+        vfs.take_staged(&[read, idle]);
+
+        for _ in 0..4 {
+            assert!(vfs.get_syntax_tree(&read).is_some());
+            vfs.evict_idle_trees(2);
+        }
+
+        assert!(vfs.tree_map[&read].get().is_some());
+        assert!(vfs.tree_map[&idle].get().is_none());
+        assert!(vfs.get_syntax_tree(&idle).is_some());
     }
 
     #[test]

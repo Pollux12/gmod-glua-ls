@@ -5,7 +5,8 @@ use std::sync::Arc;
 use internment::ArcIntern;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::db_index::cow_shards::CowShards;
+use crate::db_index::cow_map::CowMap;
+use crate::db_index::cow_shards::{CowShards, MapOf, Merged};
 use rowan::TextRange;
 use smol_str::SmolStr;
 
@@ -264,7 +265,7 @@ impl InstalledSlot {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InstalledOwnerMap {
-    fields: HashMap<SmolStr, InstalledSlot>,
+    fields: CowMap<SmolStr, InstalledSlot>,
     open_sites: HashSet<InFiled<TextRange>>,
 }
 
@@ -288,7 +289,7 @@ impl InstalledOwnerMap {
     }
 
     fn add_entry(&mut self, field_name: SmolStr, entry: InstalledSlotEntry) {
-        self.fields.entry(field_name).or_default().add_entry(entry);
+        self.fields.get_or_default(field_name).add_entry(entry);
     }
 
     fn remove_site(&mut self, field_name: &str, site: &InFiled<TextRange>) {
@@ -691,7 +692,7 @@ impl crate::db_index::cow_shards::TaskFork for ForkTouchedNames {
 /// does not deep-copy untouched large owners (such as `Entity` or `GM`) and
 /// shard equality compares unchanged owners in O(1).
 #[derive(Debug, Default, Clone, Eq)]
-struct OwnerFieldMap(Arc<HashMap<SmolStr, DefSites>>);
+struct OwnerFieldMap(Arc<CowMap<SmolStr, DefSites>>);
 
 impl PartialEq for OwnerFieldMap {
     fn eq(&self, other: &Self) -> bool {
@@ -700,7 +701,7 @@ impl PartialEq for OwnerFieldMap {
 }
 
 impl Deref for OwnerFieldMap {
-    type Target = HashMap<SmolStr, DefSites>;
+    type Target = CowMap<SmolStr, DefSites>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -708,12 +709,12 @@ impl Deref for OwnerFieldMap {
 }
 
 impl OwnerFieldMap {
-    fn make_mut(&mut self) -> &mut HashMap<SmolStr, DefSites> {
+    fn make_mut(&mut self) -> &mut CowMap<SmolStr, DefSites> {
         Arc::make_mut(&mut self.0)
     }
 }
 
-impl crate::db_index::cow_shards::MapOf for OwnerFieldMap {
+impl MapOf for OwnerFieldMap {
     type Key = SmolStr;
     type Value = DefSites;
 
@@ -743,6 +744,14 @@ impl crate::db_index::cow_shards::MapOf for OwnerFieldMap {
 
     fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    fn changed(
+        frozen: Option<&Self>,
+        fork: Option<&Self>,
+        visit: impl FnMut(&SmolStr, Option<&DefSites>, Option<&DefSites>) -> Merged,
+    ) -> Merged {
+        CowMap::changed(frozen.map(Deref::deref), fork.map(Deref::deref), visit)
     }
 }
 
@@ -1032,13 +1041,10 @@ fn merge_field_definitions(into: &mut OwnerFieldMap, from: OwnerFieldMap) {
         return;
     }
     let target = into.make_mut();
-    for (field_name, definitions) in Arc::unwrap_or_clone(from.0) {
+    for (field_name, definitions) in Arc::unwrap_or_clone(from.0).into_entries() {
         // The canonical order and the no-duplicates rule `add_field_inner`
         // maintains on insert have to survive the merge.
-        target
-            .entry(field_name)
-            .or_default()
-            .merge_from(definitions);
+        target.get_or_default(field_name).merge_from(definitions);
     }
 }
 
@@ -1099,7 +1105,7 @@ fn merge_definitions(
     current: &mut Option<Vec<InFiled<TextRange>>>,
     frozen: Option<&Vec<InFiled<TextRange>>>,
     fork: Option<&Vec<InFiled<TextRange>>>,
-) -> crate::db_index::cow_shards::Merged {
+) -> Merged {
     crate::db_index::cow_shards::merge_sorted_by(current, frozen, fork, definition_sort_key)
 }
 
@@ -1107,7 +1113,7 @@ fn merge_def_sites(
     current: &mut Option<DefSites>,
     frozen: Option<&DefSites>,
     fork: Option<&DefSites>,
-) -> crate::db_index::cow_shards::Merged {
+) -> Merged {
     let to_vec = |sites: Option<&DefSites>| sites.map(|sites| sites.to_vec());
     let mut merged = to_vec(current.as_ref());
     crate::db_index::cow_shards::merge_sorted_by(
@@ -1186,8 +1192,7 @@ impl DynamicFieldIndex {
             .entry(owner.clone())
             .or_default()
             .make_mut()
-            .entry(field_name.clone())
-            .or_default();
+            .get_or_default(field_name.clone());
         let is_new_direct = direct_definitions.insert_sorted(definition);
         if is_new_direct && let DynamicFieldOwner::Type(type_id) = &owner {
             let held = self
@@ -1544,8 +1549,7 @@ impl DynamicFieldIndex {
             .entry(owner.clone())
             .or_default()
             .make_mut()
-            .entry(field_name.clone())
-            .or_default();
+            .get_or_default(field_name.clone());
         let is_new_direct = direct_definitions.insert_sorted(definition.clone());
         if is_new_direct && let DynamicFieldOwner::Type(type_id) = owner {
             let held = self
@@ -1563,8 +1567,7 @@ impl DynamicFieldIndex {
             .entry(owner.clone())
             .or_default()
             .make_mut()
-            .entry(field_name.clone())
-            .or_default()
+            .get_or_default(field_name.clone())
             .insert_sorted(definition);
     }
 
@@ -1682,8 +1685,7 @@ impl DynamicFieldIndex {
             .entry(owner.clone())
             .or_default()
             .make_mut()
-            .entry(field_name.clone())
-            .or_default();
+            .get_or_default(field_name.clone());
         let is_new_definition = field_definitions.insert_sorted(InFiled::new(site.file_id, range));
 
         if is_new_definition {
@@ -2360,7 +2362,7 @@ impl DynamicFieldIndex {
         definition.file_id == file_id
     }
 
-    pub fn get_fields(&self, owner: &DynamicFieldOwner) -> Option<&HashMap<SmolStr, DefSites>> {
+    pub fn get_fields(&self, owner: &DynamicFieldOwner) -> Option<&CowMap<SmolStr, DefSites>> {
         derivation::note_dynamic_field_read(owner, None);
         self.field_definitions.get(owner).map(Deref::deref)
     }
@@ -2374,7 +2376,7 @@ impl DynamicFieldIndex {
     pub fn get_direct_fields(
         &self,
         owner: &DynamicFieldOwner,
-    ) -> Option<&HashMap<SmolStr, DefSites>> {
+    ) -> Option<&CowMap<SmolStr, DefSites>> {
         derivation::note_dynamic_field_read(owner, None);
         self.direct_field_definitions.get(owner).map(Deref::deref)
     }
@@ -2523,7 +2525,7 @@ impl DynamicFieldIndex {
     /// Every owner's field-definition sites, for whole-index snapshots.
     pub fn iter_all_field_definitions(
         &self,
-    ) -> impl Iterator<Item = (&DynamicFieldOwner, &HashMap<SmolStr, DefSites>)> {
+    ) -> impl Iterator<Item = (&DynamicFieldOwner, &CowMap<SmolStr, DefSites>)> {
         self.field_definitions
             .iter()
             .map(|(owner, fields)| (owner, &**fields))
@@ -2535,7 +2537,7 @@ impl DynamicFieldIndex {
     /// between the direct and propagated tiers leaves the union unchanged.
     pub fn iter_all_direct_field_definitions(
         &self,
-    ) -> impl Iterator<Item = (&DynamicFieldOwner, &HashMap<SmolStr, DefSites>)> {
+    ) -> impl Iterator<Item = (&DynamicFieldOwner, &CowMap<SmolStr, DefSites>)> {
         self.direct_field_definitions
             .iter()
             .map(|(owner, fields)| (owner, &**fields))
@@ -2676,42 +2678,38 @@ impl DynamicFieldIndex {
 
     /// The names of `owner` whose slot `fork`, a task fork of `frozen`,
     /// changed.
-    fn changed_names<'a>(
-        frozen: &'a Self,
-        fork: &'a Self,
+    fn changed_names(
+        frozen: &Self,
+        fork: &Self,
         owner: &DynamicFieldOwner,
-        names: &mut HashSet<&'a SmolStr>,
+        names: &mut HashSet<SmolStr>,
     ) {
         if let Some(touched) = &fork.fork_touched.names
             && !fork.fork_touched.whole_owners.contains(owner)
         {
             if let Some(owner_names) = touched.get(owner) {
-                names.extend(owner_names.iter());
+                names.extend(owner_names.iter().cloned());
             }
             return;
         }
-        fn changed<'a, V: PartialEq>(
-            frozen: Option<&'a HashMap<SmolStr, V>>,
-            fork: Option<&'a HashMap<SmolStr, V>>,
-            names: &mut HashSet<&'a SmolStr>,
+        fn changed<M: MapOf<Key = SmolStr>>(
+            frozen: Option<&M>,
+            fork: Option<&M>,
+            names: &mut HashSet<SmolStr>,
         ) {
-            let value = |map: Option<&'a HashMap<SmolStr, V>>, name: &SmolStr| {
-                map.and_then(|map| map.get(name))
-            };
-            for name in frozen.into_iter().chain(fork).flat_map(HashMap::keys) {
-                if value(frozen, name) != value(fork, name) {
-                    names.insert(name);
-                }
-            }
+            let _ = M::changed(frozen, fork, |name, _, _| {
+                names.insert(name.clone());
+                Ok(())
+            });
         }
         changed(
-            frozen.field_definitions.get(owner).map(Deref::deref),
-            fork.field_definitions.get(owner).map(Deref::deref),
+            frozen.field_definitions.get(owner),
+            fork.field_definitions.get(owner),
             names,
         );
         changed(
-            frozen.direct_field_definitions.get(owner).map(Deref::deref),
-            fork.direct_field_definitions.get(owner).map(Deref::deref),
+            frozen.direct_field_definitions.get(owner),
+            fork.direct_field_definitions.get(owner),
             names,
         );
         changed(
@@ -2732,11 +2730,14 @@ impl DynamicFieldIndex {
         &self,
         owner: DynamicFieldOwner,
         digest: Fingerprint,
-        names: HashSet<&SmolStr>,
+        names: HashSet<SmolStr>,
     ) -> OwnerSlotsToRebuild {
         let slots = names
             .into_iter()
-            .map(|name| (name.clone(), self.named_slot_fingerprint(&owner, name)))
+            .map(|name| {
+                let slot = self.named_slot_fingerprint(&owner, &name);
+                (name, slot)
+            })
             .collect();
         OwnerSlotsToRebuild {
             owner,
@@ -2890,15 +2891,13 @@ impl DynamicFieldIndex {
                 .entry(owner.clone())
                 .or_default()
                 .make_mut()
-                .entry(field_name.clone())
-                .or_default()
+                .get_or_default(field_name.clone())
                 .insert_sorted(definition.clone());
             self.direct_field_definitions
                 .entry(owner.clone())
                 .or_default()
                 .make_mut()
-                .entry(field_name.clone())
-                .or_default()
+                .get_or_default(field_name.clone())
                 .insert_sorted(definition.clone());
         }
         if let DynamicFieldOwner::Type(type_id) = owner {
@@ -4442,7 +4441,7 @@ fn merge_installed_owner_map(
     current: &mut Option<InstalledOwnerMap>,
     frozen: Option<&InstalledOwnerMap>,
     fork: Option<&InstalledOwnerMap>,
-) -> crate::db_index::cow_shards::Merged {
+) -> Merged {
     fn apply_entries(
         current: &mut Vec<InstalledSlotEntry>,
         base: &[InstalledSlotEntry],
@@ -4476,32 +4475,24 @@ fn merge_installed_owner_map(
     let empty = InstalledOwnerMap::default();
     let base = frozen.unwrap_or(&empty);
     let fork = fork.unwrap_or(&empty);
-    let mut field_names: HashSet<SmolStr> = HashSet::default();
-    field_names.extend(base.fields.keys().cloned());
-    field_names.extend(fork.fields.keys().cloned());
-    for name in field_names {
-        let base_entries = base
-            .fields
-            .get(&name)
-            .map(|slot| slot.entries.as_slice())
-            .unwrap_or(&[]);
-        let fork_entries = fork
-            .fields
-            .get(&name)
-            .map(|slot| slot.entries.as_slice())
-            .unwrap_or(&[]);
+    CowMap::changed(Some(&base.fields), Some(&fork.fields), |name, was, now| {
         let mut entries = merged
             .fields
-            .get(&name)
+            .get(name)
             .map(|slot| slot.entries.clone())
             .unwrap_or_default();
-        apply_entries(&mut entries, base_entries, fork_entries);
+        let was: &[InstalledSlotEntry] = was.map_or(&[], |slot| &slot.entries);
+        let now: &[InstalledSlotEntry] = now.map_or(&[], |slot| &slot.entries);
+        apply_entries(&mut entries, was, now);
         if entries.is_empty() {
-            merged.fields.remove(&name);
+            merged.fields.remove(name);
         } else {
-            merged.fields.insert(name, InstalledSlot { entries });
+            merged
+                .fields
+                .insert(name.clone(), InstalledSlot { entries });
         }
-    }
+        Ok(())
+    })?;
     let mut open = merged.open_sites.clone();
     apply_set(&mut open, &base.open_sites, &fork.open_sites);
     merged.open_sites = open;

@@ -11,7 +11,8 @@ mod type_visit_trait;
 mod types;
 
 use super::traits::LuaIndex;
-use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards, ShardKey};
+use crate::db_index::cow_map::CowMap;
+use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards, MapOf, ShardKey};
 use crate::db_index::derivation::{self, DerivationId, FactKey, Fingerprint};
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclId, LuaDeclSourceKey, LuaMemberId, LuaMemberOwner,
@@ -1118,28 +1119,28 @@ impl TypeCacheRef {
 /// so incremental expansion is a lookup instead of a scan over every cache.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct TypeCacheRefIndex {
-    owner_refs: CowShards<FileId, HashMap<TypeCacheRef, u32>>,
-    ref_owners: CowShards<TypeCacheRef, HashSet<FileId>>,
-    refs_by_file: CowShards<FileId, HashSet<TypeCacheRef>>,
+    owner_refs: CowShards<FileId, CowMap<TypeCacheRef, u32>>,
+    ref_owners: CowShards<TypeCacheRef, CowMap<FileId, ()>>,
+    refs_by_file: CowShards<FileId, CowMap<TypeCacheRef, ()>>,
 }
 
 impl TypeCacheRefIndex {
     fn add(&mut self, owner_file_id: FileId, typ: &LuaType) {
         let owner_entry = self.owner_refs.entry(owner_file_id).or_default();
         for type_ref in collect_type_cache_refs(typ) {
-            let count = owner_entry.entry(type_ref.clone()).or_insert(0);
+            let count = owner_entry.get_or_default(type_ref.clone());
             *count += 1;
             if *count == 1 {
                 if let Some(file_id) = type_ref.file_id() {
                     self.refs_by_file
                         .entry(file_id)
                         .or_default()
-                        .insert(type_ref.clone());
+                        .insert(type_ref.clone(), ());
                 }
                 self.ref_owners
                     .entry(type_ref)
                     .or_default()
-                    .insert(owner_file_id);
+                    .insert(owner_file_id, ());
             }
         }
     }
@@ -1174,7 +1175,7 @@ impl TypeCacheRefIndex {
         let Some(owner_entry) = self.owner_refs.remove(&owner_file_id) else {
             return;
         };
-        for type_ref in owner_entry.into_keys() {
+        for (type_ref, _) in owner_entry.into_entries() {
             self.drop_owner(&type_ref, owner_file_id);
         }
     }
@@ -1207,21 +1208,10 @@ impl TypeCacheRefIndex {
         for file_id in CowShards::changed_keys(&frozen.owner_refs, &fork.owner_refs) {
             let was = frozen.owner_refs.get(&file_id);
             let now = fork.owner_refs.get(&file_id);
-            if let Some(now) = now {
-                for (type_ref, &now_count) in now {
-                    let was_count = was.and_then(|m| m.get(type_ref)).copied();
-                    if was_count != Some(now_count) {
-                        out.push((file_id, type_ref.clone()));
-                    }
-                }
-            }
-            if let Some(was) = was {
-                for type_ref in was.keys() {
-                    if !now.is_some_and(|m| m.contains_key(type_ref)) {
-                        out.push((file_id, type_ref.clone()));
-                    }
-                }
-            }
+            let _ = CowMap::changed(was, now, |type_ref, _, _| {
+                out.push((file_id, type_ref.clone()));
+                Ok(())
+            });
         }
         out
     }
@@ -1258,7 +1248,7 @@ impl TypeCacheRefIndex {
             if self
                 .ref_owners
                 .get(&type_ref)
-                .is_some_and(|owners| owners.contains(&owner_file_id))
+                .is_some_and(|owners| owners.contains_key(&owner_file_id))
             {
                 continue;
             }
@@ -1266,29 +1256,34 @@ impl TypeCacheRefIndex {
                 self.refs_by_file
                     .entry(file_id)
                     .or_default()
-                    .insert(type_ref.clone());
+                    .insert(type_ref.clone(), ());
             }
             self.ref_owners
                 .entry(type_ref)
                 .or_default()
-                .insert(owner_file_id);
+                .insert(owner_file_id, ());
         }
     }
 
-    fn owners(&self, type_ref: &TypeCacheRef) -> Option<&HashSet<FileId>> {
-        self.ref_owners.get(type_ref)
+    fn owners(&self, type_ref: &TypeCacheRef) -> impl Iterator<Item = FileId> {
+        self.ref_owners
+            .get(type_ref)
+            .into_iter()
+            .flat_map(CowMap::keys)
+            .copied()
     }
 
     fn refs_into_file(&self, file_id: FileId) -> impl Iterator<Item = &TypeCacheRef> {
-        self.refs_by_file.get(&file_id).into_iter().flatten()
+        self.refs_by_file
+            .get(&file_id)
+            .into_iter()
+            .flat_map(CowMap::keys)
     }
 
     fn owners_referencing_file(&self, file_id: FileId) -> impl Iterator<Item = FileId> {
         let mut seen = HashSet::default();
         self.refs_into_file(file_id)
-            .filter_map(|type_ref| self.ref_owners.get(type_ref))
-            .flatten()
-            .copied()
+            .flat_map(move |type_ref| self.owners(type_ref))
             .filter(move |owner_file_id| seen.insert(*owner_file_id))
     }
 }
@@ -4105,10 +4100,7 @@ impl LuaTypeIndex {
                     continue;
                 }
 
-                let Some(owners) = self.cache_refs.owners(&TypeCacheRef::Decl(decl_id.clone()))
-                else {
-                    continue;
-                };
+                let type_ref = TypeCacheRef::Decl(decl_id.clone());
                 let Some(decl) = self.full_name_type_map.get(decl_id) else {
                     continue;
                 };
@@ -4120,7 +4112,7 @@ impl LuaTypeIndex {
                     continue;
                 }
 
-                dependent_files.extend(owners.iter().copied().filter(|owner_file_id| {
+                dependent_files.extend(self.cache_refs.owners(&type_ref).filter(|owner_file_id| {
                     !file_ids.contains(owner_file_id)
                         && !locations
                             .iter()
@@ -4147,9 +4139,7 @@ impl LuaTypeIndex {
     pub fn files_with_type_caches_referencing(&self, refs: &[TypeCacheRef]) -> HashSet<FileId> {
         let mut dependent_files = HashSet::default();
         for type_ref in refs {
-            if let Some(owners) = self.cache_refs.owners(type_ref) {
-                dependent_files.extend(owners.iter().copied());
-            }
+            dependent_files.extend(self.cache_refs.owners(type_ref));
         }
         dependent_files
     }
@@ -5114,8 +5104,7 @@ mod super_type_tests {
                 refs.owner_refs
                     .get(&owner_file)
                     .and_then(|counts| counts.get(&type_ref)),
-                refs.owners(&type_ref)
-                    .is_some_and(|owners| owners.contains(&owner_file)),
+                refs.owners(&type_ref).any(|owner| owner == owner_file),
                 refs.refs_into_file(FileId::new(9))
                     .any(|held| *held == type_ref),
             ),
@@ -5141,7 +5130,7 @@ mod super_type_tests {
         assert!(!refs.install_task(&frozen, second));
         assert_eq!(
             (
-                refs.owners(&type_ref),
+                refs.ref_owners.get(&type_ref),
                 refs.refs_into_file(FileId::new(9)).count()
             ),
             (None, 0)

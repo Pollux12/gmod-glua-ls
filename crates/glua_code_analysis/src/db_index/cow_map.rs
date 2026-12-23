@@ -1,5 +1,6 @@
 //! A hash map whose clones share what neither side writes.
 
+use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 use std::sync::{Arc, OnceLock};
 
@@ -21,7 +22,7 @@ const WHOLE_ENTRIES: usize = 2 * PAGE_ENTRIES;
 ///
 /// Iteration order is unspecified; callers that need a stable order sort.
 #[derive(Clone)]
-pub(crate) enum CowMap<K, V> {
+pub enum CowMap<K, V> {
     Whole(Page<K, V>),
     Split(Box<Split<K, V>>),
 }
@@ -30,7 +31,7 @@ const _: () = assert!(std::mem::size_of::<CowMap<u64, u64>>() == 32);
 
 /// A power of two of pages, and how many entries they hold together.
 #[derive(Clone)]
-pub(crate) struct Split<K, V> {
+pub struct Split<K, V> {
     pages: Vec<Arc<Page<K, V>>>,
     len: usize,
 }
@@ -42,7 +43,7 @@ fn splits() -> bool {
 
 /// The page of `pages` that holds `key`, from hash bits a page's own table
 /// uses for neither its buckets nor its control bytes.
-fn page_of<K: Hash>(key: &K, pages: usize) -> usize {
+fn page_of<Q: Hash + ?Sized>(key: &Q, pages: usize) -> usize {
     (FxBuildHasher.hash_one(key) >> 40) as usize & (pages - 1)
 }
 
@@ -61,11 +62,19 @@ impl<K: Eq + Hash + Clone, V: Clone> Split<K, V> {
         }
     }
 
-    fn page(&self, key: &K) -> &Page<K, V> {
+    fn page<Q>(&self, key: &Q) -> &Page<K, V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         &self.pages[page_of(key, self.pages.len())]
     }
 
-    fn page_mut(&mut self, key: &K) -> &mut Page<K, V> {
+    fn page_mut<Q>(&mut self, key: &Q) -> &mut Page<K, V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         let at = page_of(key, self.pages.len());
         Arc::make_mut(&mut self.pages[at])
     }
@@ -122,18 +131,30 @@ impl<K, V> CowMap<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         match self {
             Self::Whole(map) => map.get(key),
             Self::Split(split) => split.page(key).get(key),
         }
     }
 
-    pub(crate) fn contains_key(&self, key: &K) -> bool {
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         self.get(key).is_some()
     }
 
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         match self {
             Self::Whole(map) => map.get_mut(key),
             Self::Split(split) => {
@@ -176,7 +197,11 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
         }
     }
 
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         match self {
             Self::Whole(map) => map.remove(key),
             Self::Split(split) => {
@@ -188,6 +213,15 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
                 was
             }
         }
+    }
+
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (K, V)> {
+        let (map, pages) = match self {
+            Self::Whole(map) => (map, Vec::new()),
+            Self::Split(split) => (Page::default(), split.pages),
+        };
+        map.into_iter()
+            .chain(pages.into_iter().flat_map(Arc::unwrap_or_clone))
     }
 
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
@@ -235,7 +269,7 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
     }
 }
 
-pub(crate) struct Iter<'a, K, V> {
+pub struct Iter<'a, K, V> {
     page: std::collections::hash_map::Iter<'a, K, V>,
     pages: std::slice::Iter<'a, Arc<Page<K, V>>>,
     left: usize,
@@ -296,6 +330,8 @@ impl<K: Eq + Hash + Clone, V: Clone + PartialEq> PartialEq for CowMap<K, V> {
         }
     }
 }
+
+impl<K: Eq + Hash + Clone, V: Clone + Eq> Eq for CowMap<K, V> {}
 
 impl<K: Eq + Hash + Clone, V: Clone + PartialEq> MapOf for CowMap<K, V> {
     type Key = K;
@@ -415,6 +451,7 @@ mod tests {
         plain.retain(|key, _| key % 3 == 0);
         assert_eq!(map.len(), plain.len());
         assert_eq!(sorted(&map), plain);
+        assert_eq!(map.into_entries().collect::<BTreeMap<_, _>>(), plain);
     }
 
     #[test]
