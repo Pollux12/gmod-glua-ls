@@ -1623,6 +1623,9 @@ pub struct LuaTypeIndex {
     /// Multiset fingerprint of every id in `full_name_type_map`, for
     /// `TypeDeclScan`.
     decl_scan_fingerprint: Fingerprint,
+    /// Every id in `full_name_type_map` whose name has a dot, the only ones a
+    /// namespace can hold.
+    dotted_decls: CowCell<HashSet<LuaTypeDeclId>>,
     /// The cache and metadata the source layer left each owner something else
     /// wrote over; [`Self::types`] holds the others itself, marked. A reset
     /// restores these. See [`derivation::writes_source`].
@@ -1770,6 +1773,7 @@ impl LuaTypeIndex {
             member_collection_bases: Default::default(),
             definition_facts: Default::default(),
             decl_scan_fingerprint: derivation::ABSENT,
+            dotted_decls: Default::default(),
             source_types: Default::default(),
             derived_call_types: Default::default(),
             source_decl_locations: Default::default(),
@@ -2256,61 +2260,40 @@ impl LuaTypeIndex {
     ) -> HashMap<String, Option<LuaTypeDeclId>> {
         derivation::note_read(|| FactKey::TypeDeclScan);
         let mut result = HashMap::default();
-        let all_type_ids = self.full_name_type_map.keys().collect::<Vec<_>>();
-        if let Some(ns) = self.get_file_namespace(&file_id) {
-            let prefix = &format!("{}.{}", ns, prefix);
-            for id in all_type_ids.clone() {
-                let id_name = id.get_name();
-
-                if let Some(rest_name) = id_name.strip_prefix(prefix) {
-                    if let Some(i) = rest_name.find('.') {
-                        let name = rest_name[..i].to_string();
-                        result.entry(name).or_insert(None);
-                    } else {
-                        result.insert(rest_name.to_string(), Some(id.clone()));
-                    }
-                }
-            }
-        }
-
-        if let Some(usings) = self.get_file_using_namespace(&file_id) {
-            for ns in usings {
-                let prefix = &format!("{}.{}", ns, prefix);
-                for id in all_type_ids.clone() {
-                    let id_name = id.get_name();
-
-                    if let Some(rest_name) = id_name.strip_prefix(prefix) {
-                        if let Some(i) = rest_name.find('.') {
-                            let name = rest_name[..i].to_string();
-                            result.entry(name).or_insert(None);
-                        } else {
-                            result.insert(rest_name.to_string(), Some(id.clone()));
-                        }
-                    }
-                }
-            }
-        }
-
-        for id in all_type_ids {
-            let id_name = match id.get_id() {
-                LuaTypeIdentifier::Local(f_id, name) => {
-                    if f_id != &file_id {
-                        continue;
-                    }
-                    name
-                }
-                LuaTypeIdentifier::Global(name) => name,
+        let mut collect = |id: &LuaTypeDeclId, prefix: &str| {
+            let Some(rest_name) = id.get_name().strip_prefix(prefix) else {
+                return;
             };
-            if id_name.starts_with(prefix)
-                && let Some(rest_name) = id_name.strip_prefix(prefix)
-            {
-                if let Some(i) = rest_name.find('.') {
-                    let name = rest_name[..i].to_string();
-                    result.entry(name).or_insert(None);
-                } else {
-                    result.insert(rest_name.to_string(), Some(id.clone()));
-                }
+            if let Some(i) = rest_name.find('.') {
+                result.entry(rest_name[..i].to_string()).or_insert(None);
+            } else {
+                result.insert(rest_name.to_string(), Some(id.clone()));
             }
+        };
+
+        let usings = self.get_file_using_namespace(&file_id);
+        for ns in self
+            .get_file_namespace(&file_id)
+            .into_iter()
+            .chain(usings.into_iter().flatten())
+        {
+            let prefix = format!("{ns}.{prefix}");
+            for id in self.dotted_decls.iter() {
+                collect(id, &prefix);
+            }
+        }
+
+        let mut collect_visible = |id: &LuaTypeDeclId| {
+            if !matches!(id.get_id(), LuaTypeIdentifier::Local(owner, _) if *owner != file_id) {
+                collect(id, prefix);
+            }
+        };
+        if prefix.contains('.') {
+            self.dotted_decls.iter().for_each(&mut collect_visible);
+        } else {
+            self.full_name_type_map
+                .keys()
+                .for_each(&mut collect_visible);
         }
 
         result
@@ -3999,6 +3982,9 @@ impl LuaTypeIndex {
         self.decl_scan_fingerprint = self
             .decl_scan_fingerprint
             .wrapping_add(derivation::fingerprint_of(decl_id.get_id()));
+        if decl_id.get_name().contains('.') {
+            self.dotted_decls.insert(decl_id.clone());
+        }
         derivation::note_write(|| FactKey::TypeDeclScan);
     }
 
@@ -4006,6 +3992,9 @@ impl LuaTypeIndex {
         self.decl_scan_fingerprint = self
             .decl_scan_fingerprint
             .wrapping_sub(derivation::fingerprint_of(decl_id.get_id()));
+        if decl_id.get_name().contains('.') {
+            self.dotted_decls.remove(decl_id);
+        }
         derivation::note_write(|| FactKey::TypeDeclScan);
     }
 
@@ -4506,6 +4495,7 @@ impl LuaIndex for LuaTypeIndex {
     fn clear(&mut self) {
         self.note_clear_writes();
         self.decl_scan_fingerprint = derivation::ABSENT;
+        self.dotted_decls.clear();
         self.file_types.clear();
         self.declaration_sites.clear();
         self.file_namespace.clear();
@@ -6181,6 +6171,7 @@ crate::db_index::cow_shards::task_fork_fields!(LuaTypeIndex {
     member_collection_bases,
     definition_facts,
     decl_scan_fingerprint => crate::db_index::cow_shards::rebuilt,
+    dotted_decls => crate::db_index::cow_shards::merge_set,
     source_types,
     derived_call_types,
     source_decl_locations,
