@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -2595,6 +2595,11 @@ fn get_type_at_assign_stat(
     policy: FlowWalkPolicy,
 ) -> Result<ResultTypeOrContinue, InferFailReason> {
     let (vars, exprs) = assign_stat.get_var_and_expr_list();
+    let key_name = LazyCell::new(|| {
+        numeric_table_index_query_key_name(var_ref_id)
+            .map(smol_str::SmolStr::new)
+            .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id))
+    });
     for (i, var) in vars.iter().cloned().enumerate() {
         if let Some(prefix_collection_type) = maybe_get_collection_append_assignment_type(
             db, tree, cache, root, var_ref_id, flow_id, flow_node, &var, &exprs, i, policy,
@@ -2606,10 +2611,9 @@ fn get_type_at_assign_stat(
             continue;
         };
 
-        if numeric_table_index_query_key_name(var_ref_id)
-            .map(smol_str::SmolStr::new)
-            .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id))
-            .is_some_and(|key_name| var_ref_is_name(db, &maybe_ref_id, &key_name))
+        if key_name
+            .as_ref()
+            .is_some_and(|key_name| var_ref_is_name(db, &maybe_ref_id, key_name))
         {
             return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
         }
@@ -2637,15 +2641,9 @@ fn get_type_at_assign_stat(
                     db, cache, var_ref_id,
                 )?));
             }
-            if numeric_table_index_query_key_name(var_ref_id)
-                .map(smol_str::SmolStr::new)
-                .or_else(|| {
-                    numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id)
-                })
-                .is_some_and(|key_name| {
-                    assignment_vars_write_dynamic_key_name(db, cache, &vars, &key_name)
-                })
-            {
+            if key_name.as_ref().is_some_and(|key_name| {
+                assignment_vars_write_dynamic_key_name(db, cache, &vars, key_name)
+            }) {
                 return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
             }
             let Some(expr_type) = infer_assigned_value_type_at(db, cache, &exprs, i)? else {
@@ -2676,13 +2674,9 @@ fn get_type_at_assign_stat(
             continue;
         }
 
-        if numeric_table_index_query_key_name(var_ref_id)
-            .map(smol_str::SmolStr::new)
-            .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id))
-            .is_some_and(|key_name| {
-                assignment_vars_write_dynamic_key_name(db, cache, &vars, &key_name)
-            })
-        {
+        if key_name.as_ref().is_some_and(|key_name| {
+            assignment_vars_write_dynamic_key_name(db, cache, &vars, key_name)
+        }) {
             return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
         }
 
