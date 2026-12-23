@@ -38,15 +38,16 @@ pub(crate) fn evaluate_call_roles(db: &mut DbIndex) {
     db.update_gmod_call_roles(Arc::new(roles), &changes.keys);
 }
 
-/// The functions that can produce a net operation, directly or through other
-/// such functions.
+/// The names a call has to be written with for it to expand into a net
+/// operation: the operations' own, and those of the functions that can produce
+/// one, directly or through other such functions. Resolution matches
+/// declarations by written name.
 pub(crate) fn evaluate_net_helper_names(db: &mut DbIndex) {
     if !db.get_emmyrc().gmod.enabled {
         return;
     }
     let op_names = db.get_gmod_network_index().op_names();
-    let mut names = net_producing_function_names(db, &op_names);
-    names.extend(op_names.iter().cloned());
+    let names = db.get_reference_index().names_reaching(&op_names);
     db.get_gmod_network_index_mut().set_helper_names(names);
 }
 

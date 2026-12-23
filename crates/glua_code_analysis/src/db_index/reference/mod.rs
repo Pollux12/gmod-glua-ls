@@ -1,4 +1,5 @@
 mod batch;
+mod callers;
 mod file_reference;
 mod string_reference;
 
@@ -8,6 +9,8 @@ use crate::db_index::cow_shards::{CowCell, CowFileMap, CowShards};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 pub use batch::FileReferenceBatch;
+use callers::FileCallers;
+pub(crate) use callers::NamedFunction;
 pub use file_reference::{DeclReference, DeclReferenceCell, FileReference};
 use glua_parser::LuaSyntaxId;
 use rowan::{TextRange, TextSize};
@@ -19,7 +22,7 @@ use super::{
 };
 use crate::{
     FileId, InFiled,
-    db_index::derivation::{self, DerivationId, FactKey, Fingerprint},
+    db_index::derivation::{self, DerivationId, FactKey, Fingerprint, SetFingerprint},
 };
 
 #[derive(Debug, Clone)]
@@ -37,6 +40,10 @@ pub struct LuaReferenceIndex {
     file_index_keys: CowFileMap<Vec<LuaMemberKey>>,
     /// Distinct global names each file references in `global_references`.
     file_global_names: CowFileMap<Vec<InternedName>>,
+    /// Which names each file's named functions refer to.
+    file_callers: CowFileMap<FileCallers>,
+    /// The sum of every file's `file_callers`.
+    callers_fingerprint: SetFingerprint,
     string_references: CowFileMap<StringReference>,
     /// Doc type-name reference sites: file → type decl → ranges in source order.
     type_references: CowFileMap<HashMap<LuaTypeDeclId, SiteList<TextRange>>>,
@@ -81,6 +88,8 @@ impl LuaReferenceIndex {
             file_colon_names: Default::default(),
             file_index_keys: Default::default(),
             file_global_names: Default::default(),
+            file_callers: Default::default(),
+            callers_fingerprint: Default::default(),
             string_references: Default::default(),
             type_references: Default::default(),
             local_reassignments: Default::default(),
@@ -399,6 +408,14 @@ impl LuaReferenceIndex {
                     .collect();
                 derivation::fingerprint_of(&stamped)
             }
+            FactKey::NamedCallers if derivation::mapping_back() => {
+                let mut sum = SetFingerprint::default();
+                for (_, callers) in self.file_callers.iter() {
+                    sum.insert(callers);
+                }
+                sum.get()
+            }
+            FactKey::NamedCallers => self.callers_fingerprint.get(),
             FactKey::DerivedReferences(file_id) if derivation::mapping_back() => {
                 self.recomputed_derived_file_fingerprint(*file_id)
             }
@@ -607,6 +624,7 @@ impl LuaReferenceIndex {
             derivation::note_write(|| FactKey::ReferencesByName(string.as_str().into()));
             self.add_name_fingerprint(string, fingerprint);
         }
+        self.set_file_callers(file_id, batch.callers);
         self.string_references.insert(file_id, strings);
         if batch.fingerprinted {
             self.add_file_fingerprint(file_id, batch.fingerprint);
@@ -1079,6 +1097,7 @@ impl LuaIndex for LuaReferenceIndex {
     fn remove(&mut self, file_id: FileId) {
         derivation::note_write(|| FactKey::References(file_id));
         self.bump_file_revision(file_id);
+        self.remove_file_callers(file_id);
         self.file_fingerprints.remove(&file_id);
         self.file_references.remove(&file_id);
         Self::remove_file_name_fingerprints(
@@ -1158,6 +1177,7 @@ impl LuaIndex for LuaReferenceIndex {
         let mut global_keys: HashMap<InternedName, Vec<FileId>> = HashMap::default();
         let removed_file_ids = file_ids.iter().copied().collect::<HashSet<_>>();
         for &file_id in &removed_file_ids {
+            self.remove_file_callers(file_id);
             self.file_fingerprints.remove(&file_id);
             self.file_references.remove(&file_id);
             self.local_reassignments.remove(&file_id);
@@ -1252,7 +1272,10 @@ impl LuaIndex for LuaReferenceIndex {
             for name in self.name_fingerprints.keys() {
                 derivation::note_write(|| FactKey::ReferencesByName(name.as_str().into()));
             }
+            derivation::note_write(|| FactKey::NamedCallers);
         }
+        self.file_callers.clear();
+        self.callers_fingerprint = SetFingerprint::default();
         self.file_fingerprints.clear();
         self.name_fingerprints.clear();
         self.file_revision.clear();
@@ -1453,6 +1476,8 @@ crate::db_index::cow_shards::task_fork_fields!(LuaReferenceIndex {
     file_colon_names,
     file_index_keys,
     file_global_names,
+    file_callers,
+    callers_fingerprint,
     string_references,
     type_references,
     local_reassignments,

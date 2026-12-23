@@ -446,16 +446,6 @@ fn assemble_file_data(calls: &FxHashMap<TextRange, CallFlows>) -> FileNetworkDat
     }
 }
 
-/// What one reference site in one file contributes to the net-helper name
-/// closure: the written names of the functions enclosing the sites, and the
-/// local declarations those functions are bound to (whose own references carry
-/// the chain onward).
-#[derive(Debug, Clone, Default)]
-pub struct NetNameExpansion {
-    pub names: Vec<SmolStr>,
-    pub locals: Vec<LuaDeclId>,
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct GmodNetworkIndex {
     /// What each file's calls filed, by call range.

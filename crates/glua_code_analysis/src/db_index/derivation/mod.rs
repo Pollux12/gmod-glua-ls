@@ -776,6 +776,8 @@ pub enum FactKey {
     /// Name-keyed references across files.
     ReferencesByName(FactName),
     IndexReferenceFiles(FactName),
+    /// Which names every file's named functions refer to.
+    NamedCallers,
     /// The member-key references derivations resolved in one file.
     DerivedReferences(FileId),
     /// Numeric-range populations of one global table.
@@ -1695,6 +1697,7 @@ impl FactKey {
             | K::GlobalScan
             | K::ReferencesByName(_)
             | K::IndexReferenceFiles(_)
+            | K::NamedCallers
             | K::NumericPopulation(_)
             | K::AccessorFunc(_)
             | K::TypeContrib(_)

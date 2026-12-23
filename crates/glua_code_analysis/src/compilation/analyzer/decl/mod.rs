@@ -7,10 +7,10 @@ pub(crate) mod stats;
 use rustc_hash::FxHashSet;
 
 use crate::db_index::{
-    DbIndex, FileReferenceBatch, GmodScopedClassInfo, LegacyModuleEnv, LuaScopeKind,
+    DbIndex, FileReferenceBatch, GmodScopedClassInfo, LegacyModuleEnv, LuaScopeKind, NamedFunction,
 };
 
-use super::{ScriptedScopes, common::estimate_file_index_entries};
+use super::{ScriptedScopes, common::estimate_file_index_entries, gmod::named_function};
 use glua_parser::{
     LuaAssignStat, LuaAst, LuaAstNode, LuaBlock, LuaChunk, LuaFuncStat, LuaNameExpr, LuaSyntaxKind,
     LuaVarExpr,
@@ -50,11 +50,13 @@ pub(super) fn walk_file(db: &DbIndex, file_id: FileId, scopes: &ScriptedScopes) 
     let assignment_sites = analyzer.take_assignment_sites();
     let DeclAnalyzer {
         decl,
-        references,
+        mut references,
+        named_functions,
         ops,
         delta,
         ..
     } = analyzer;
+    references.set_named_functions(named_functions);
     let reassignments =
         collect_local_reassignments(&references, Some(&decl), &assignment_sites, file_id);
     DeclWalk {
@@ -178,6 +180,9 @@ fn walk_node_enter(analyzer: &mut DeclAnalyzer, node: LuaAst) {
             analyzer
                 .ops
                 .push(DeclOp::FunctionScopeRange(expr.get_range()));
+            analyzer
+                .named_functions
+                .extend(named_function(analyzer.get_file_id(), &expr));
             exprs::analyze_closure_expr(analyzer, expr);
         }
         LuaAst::LuaTableExpr(expr) => {
@@ -251,6 +256,7 @@ pub struct DeclAnalyzer<'a> {
     is_meta: bool,
     file_namespace: Option<String>,
     references: FileReferenceBatch,
+    named_functions: Vec<NamedFunction>,
     ops: Vec<DeclOp>,
     delta: ContextDelta,
 }
@@ -283,6 +289,7 @@ impl<'a> DeclAnalyzer<'a> {
             is_meta: false,
             file_namespace: None,
             references: FileReferenceBatch::new(file_id),
+            named_functions: Vec::new(),
             ops: Vec::new(),
             delta: ContextDelta::default(),
         }

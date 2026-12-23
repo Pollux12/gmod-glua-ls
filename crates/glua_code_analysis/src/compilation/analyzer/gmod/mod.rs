@@ -42,8 +42,8 @@ use crate::{
         GmodNetReceiveSiteMetadata, GmodRealm, GmodRealmFileMetadata, GmodRealmRange,
         GmodScopedClassInfo, GmodStateMask, GmodSystemFileMetadata, GmodTimerKind,
         GmodTimerSiteMetadata, LoaderClassBinding, LoaderClassContribution, LoaderClassShape,
-        LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NetFlowFrame, NetFlowKind,
-        NetNameExpansion, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow, NetSendFlow,
+        LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NamedFunction, NetFlowFrame,
+        NetFlowKind, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow, NetSendFlow,
         NetSendKind, TableNumericRangePopulation, WorkspaceKind,
     },
     infer_expr,
@@ -2092,164 +2092,13 @@ fn var_expr_written_name(var_expr: &LuaVarExpr) -> Option<SmolStr> {
     }
 }
 
-/// The names a call has to be written with for it to expand into a net helper.
-///
-/// The helpers that can answer yes are a small fixed set, and resolution
-/// matches declarations by written name, so a call written with a name no such
-/// helper carries cannot expand into one.
-///
-/// Seeded from the net operations' own references, then grown outward: each
-/// site is walked *up* to the function containing it, and that function's own
-/// call sites come from the reference index, whose enclosing functions are the
-/// next level. The set settles when a round adds no new site.
-///
-/// Nothing is scanned. The cost is proportional to how much net code the
-/// workspace actually has, not to its size.
-pub(super) fn net_producing_function_names(
-    db: &DbIndex,
-    op_names: &HashSet<SmolStr>,
-) -> HashSet<SmolStr> {
-    let reference_index = db.get_reference_index();
-    let mut names: HashSet<SmolStr> = HashSet::default();
-    let mut visited_decls: HashSet<LuaDeclId> = HashSet::default();
-    // Seeded from the net operations' own references rather than from the
-    // pre-pass's recorded call sites: that record is only written for files
-    // that also need hook metadata, so it is not a complete list of net ops.
-    // The reference index records every reference unconditionally.
-    let mut expanded_names: HashSet<SmolStr> = op_names.clone();
-    let mut pending_names: Vec<SmolStr> = op_names.iter().cloned().collect();
-    let mut pending_decls: Vec<LuaDeclId> = Vec::new();
-
-    while !pending_names.is_empty() || !pending_decls.is_empty() {
-        // Every pending name and declaration is one level of the closure; the
-        // set it settles on does not depend on the order they are expanded in.
-        pending_names.sort_unstable();
-        pending_decls
-            .sort_unstable_by_key(|decl_id| (decl_id.file_id.id, u32::from(decl_id.position)));
-        // Group all sites for this BFS level by file so each file's syntax
-        // tree is resolved once per level instead of once per pending name.
-        let mut by_file: std::collections::BTreeMap<FileId, Vec<LuaSyntaxId>> =
-            std::collections::BTreeMap::new();
-        for name in pending_names.drain(..) {
-            let mut files = reference_index
-                .files_referencing_name(&name)
-                .into_iter()
-                .collect::<Vec<_>>();
-            files.sort_unstable();
-            for file_id in files {
-                by_file
-                    .entry(file_id)
-                    .or_default()
-                    .extend(reference_index.name_references_in_file(&name, file_id));
-            }
-        }
-        for decl_id in pending_decls.drain(..) {
-            by_file
-                .entry(decl_id.file_id)
-                .or_default()
-                .extend(decl_read_sites(db, decl_id));
-        }
-        let sites: Vec<(FileId, Vec<LuaSyntaxId>)> = by_file
-            .into_iter()
-            .map(|(file_id, mut file_sites)| {
-                file_sites.sort_unstable();
-                file_sites.dedup();
-                (file_id, file_sites)
-            })
-            .collect();
-        let expansions = super::parallel::map_items_recorded(&sites, |(file_id, sites)| {
-            expand_sites(db, *file_id, sites)
-        });
-
-        for expansion in expansions {
-            // A local enters neither name-keyed reference table, so a chain
-            // through local wrappers only continues if the next level comes
-            // from the declaration's own references.
-            for decl_id in expansion.locals {
-                if visited_decls.insert(decl_id) {
-                    pending_decls.push(decl_id);
-                }
-            }
-            // A newly named function's callers are the next level, and the
-            // reference index already knows where they are.
-            for name in expansion.names {
-                names.insert(name.clone());
-                if expanded_names.insert(name.clone()) {
-                    pending_names.push(name);
-                }
-            }
-        }
-    }
-
-    names
-}
-
-/// One file's contribution for a set of reference sites: the written name of
-/// each site's innermost named enclosing closure, past the callbacks it
-/// defines, and that closure's local binding when it has one.
-///
-fn expand_sites(db: &DbIndex, file_id: FileId, sites: &[LuaSyntaxId]) -> NetNameExpansion {
-    let mut expansion = NetNameExpansion::default();
-    let vfs = db.get_vfs();
-    let mut root: Option<LuaSyntaxNode> = None;
-    let mut last_top_range: Option<TextRange> = None;
-    for syntax_id in sites {
-        let range = syntax_id.get_range();
-        // The site's closure and the statement naming it lie within the
-        // top-level statement around the site. Reuse the recorded top-level
-        // statement and red root when consecutive sites share the same one.
-        if last_top_range.is_none_or(|top| !top.contains_range(range)) {
-            let Some(tree) = vfs.syntax_tree_around(&file_id, range) else {
-                continue;
-            };
-            if root.is_none() {
-                root = Some(tree.get_red_root());
-            }
-            last_top_range = None;
-        }
-        let Some(root_ref) = root.as_ref() else {
-            continue;
-        };
-        let Some(node) = syntax_id.to_node_from_root(root_ref) else {
-            continue;
-        };
-        if last_top_range.is_none() {
-            last_top_range = node
-                .ancestors()
-                .find(|ancestor| {
-                    ancestor
-                        .parent()
-                        .and_then(|block| block.parent())
-                        .is_some_and(|chunk| chunk == *root_ref)
-                })
-                .map(|stmt| stmt.text_range());
-        }
-        let Some((closure, name)) = node
-            .ancestors()
-            .filter_map(LuaClosureExpr::cast)
-            .find_map(|closure| closure_declared_name(&closure).map(|name| (closure, name)))
-        else {
-            continue;
-        };
-        if let Some(decl_id) = closure_local_decl_id(file_id, &closure) {
-            expansion.locals.push(decl_id);
-        }
-        expansion.names.push(name);
-    }
-    expansion
-}
-
-/// Every place a local declaration is read, from the reference index.
-fn decl_read_sites(db: &DbIndex, decl_id: LuaDeclId) -> Vec<LuaSyntaxId> {
-    let Some(references) = db.get_reference_index().decl_references(&decl_id) else {
-        return Vec::new();
-    };
-    references
-        .cells
-        .iter()
-        .filter(|cell| !cell.is_write)
-        .map(|cell| LuaSyntaxId::new(glua_parser::LuaSyntaxKind::NameExpr.into(), cell.range))
-        .collect()
+/// `closure` with the name it is written under, if it is written under one.
+pub(super) fn named_function(file_id: FileId, closure: &LuaClosureExpr) -> Option<NamedFunction> {
+    Some(NamedFunction {
+        range: closure.get_range(),
+        name: closure_declared_name(closure)?,
+        local: closure_local_decl_id(file_id, closure),
+    })
 }
 
 /// The declaration a closure is bound to, when that binding is a local.

@@ -5,7 +5,7 @@ use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
-    DeclReferenceCell, FileReference, StringReference, decl_reference_fingerprint,
+    DeclReferenceCell, FileCallers, FileReference, StringReference, decl_reference_fingerprint,
     global_reference_fingerprint, index_reference_fingerprint, string_reference_fingerprint,
 };
 use crate::{
@@ -67,13 +67,14 @@ impl<K: Clone + Eq + Hash> OrderedNameSites<K> {
 /// `add_string_reference` would, made in order on a file with no references.
 pub struct FileReferenceBatch {
     file_id: FileId,
-    decl_references: HashMap<LuaDeclId, (Vec<DeclReferenceCell>, bool)>,
+    pub(super) decl_references: HashMap<LuaDeclId, (Vec<DeclReferenceCell>, bool)>,
     references_to_decl: HashMap<TextRange, LuaDeclId>,
     pub(super) globals: OrderedNameSites<InternedName>,
     pub(super) indexes: OrderedNameSites<LuaMemberKey>,
     pub(super) colon_calls: OrderedNameSites<InternedName>,
     strings: HashMap<InternedName, Vec<TextRange>>,
     pub(super) string_fingerprints: HashMap<InternedName, Fingerprint>,
+    pub(super) callers: FileCallers,
     pub(super) fingerprint: Fingerprint,
     pub(super) fingerprinted: bool,
     pub(super) revisions: u64,
@@ -90,6 +91,7 @@ impl FileReferenceBatch {
             colon_calls: OrderedNameSites::default(),
             strings: HashMap::default(),
             string_fingerprints: HashMap::default(),
+            callers: FileCallers::default(),
             fingerprint: 0,
             fingerprinted: false,
             revisions: 0,

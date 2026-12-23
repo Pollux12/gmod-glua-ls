@@ -126,7 +126,7 @@ mod test {
         ] {
             assert!(graph.contains(DerivationId::workspace(kind)), "{kind:?}");
         }
-        assert!(syntax_readers(&ws).contains(&DerivationKind::NetHelperNames));
+        assert_eq!(syntax_readers(&ws), BTreeSet::new());
 
         let mut texts = FILES
             .iter()
