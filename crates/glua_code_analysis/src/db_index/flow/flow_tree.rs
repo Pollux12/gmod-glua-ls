@@ -222,8 +222,13 @@ pub struct BranchLabelInfo {
     /// `common_predecessor` on every branch, narrowed at most.
     pub written_capability: FileNarrowingCapability,
     /// The names whose fields the branches can change: those written, or tested
-    /// by a condition that tests an equality.
+    /// by a condition that tests an equality, the split's own included.
     pub field_root_names: CompactNameSet,
+    /// The access paths the condition of the split itself tests, which the
+    /// branches start out narrowed by.
+    pub split_index_paths: CompactNameSet,
+    /// Whether that condition tests an index with no stable path.
+    pub split_has_opaque_index: bool,
 }
 
 #[derive(Debug, Clone, Default, Hash)]

@@ -10931,4 +10931,20 @@ _2 = a[1]
             any!(contains_substring("text"), contains_substring("string"))
         );
     }
+
+    #[gtest]
+    fn a_field_an_if_compares_keeps_both_outcomes_when_its_body_tests_the_root() {
+        let body = r#"
+            local root = {}
+            root.saved = "text"
+            root.part = 1
+            if root.part ~= root.saved then
+                if root.open then end
+            end
+            local seen = root.part"#;
+        expect_that!(
+            local_in_function(body, "seen"),
+            any!(contains_substring("text"), contains_substring("string"))
+        );
+    }
 }

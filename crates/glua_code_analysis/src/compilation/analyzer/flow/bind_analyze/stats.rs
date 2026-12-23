@@ -572,6 +572,7 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     if let Some(condition_expr) = if_stat.get_condition_expr() {
         bind_condition_expr(binder, condition_expr, current, then_label, else_label);
     }
+    let split_capability = binder.narrowing_capability_since(pre_condition);
 
     // Snapshot modification counters before binding any branch blocks.
     // The outer condition belongs to the split itself; including it in the
@@ -645,7 +646,7 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     let (has_name, has_index, has_casts, _) = binder.check_new_modifications(saved);
     let narrowed_since = if a_branch_ends { pre_condition } else { saved };
     let narrowing_capability = binder.narrowing_capability_since(narrowed_since);
-    let field_root_names = binder.field_root_names_since(narrowed_since);
+    let field_root_names = binder.field_root_names_since(pre_condition);
     let written_capability = binder.written_capability_since(saved);
     binder.set_branch_label_info(
         post_if_label,
@@ -658,6 +659,8 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
             narrowing_capability,
             written_capability,
             field_root_names,
+            split_index_paths: split_capability.referenced_index_paths,
+            split_has_opaque_index: split_capability.has_opaque_index_target,
         },
     );
 
