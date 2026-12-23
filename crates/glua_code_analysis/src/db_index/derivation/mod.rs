@@ -3134,34 +3134,46 @@ fn log_recorded(evaluation: &mut Evaluation, slot: KeyIdx) {
 /// building and hashing the key. The identity must be unique to the key for as
 /// long as the recorded key lives.
 fn note_read_by(identity: (u8, u128), key: impl FnOnce() -> FactKey) {
+    with_reader(|evaluation| record_read_by(evaluation, identity, key));
+}
+
+/// Runs `f` on the evaluation recording on this thread, where its reads are
+/// tracked.
+fn with_reader(f: impl FnOnce(&mut Evaluation)) {
     if UNTRACKED.with(|depth| depth.get() > 0) {
         return;
     }
     CURRENT.with(|current| {
         if let Some(evaluation) = current.borrow_mut().as_mut() {
-            NOTED_READS.with(|count| count.set(count.get() + 1));
-            let mut key = Some(key);
-            if transport::with_keys(|worker| {
-                let key = key.take().expect("a key to record");
-                worker.record_identity(evaluation, identity, key);
-            })
-            .is_some()
-            {
-                return;
-            }
-            let Some(key) = key else { return };
-            match evaluation.read_identities.get(&identity).copied() {
-                Some(slot) => log_recorded(evaluation, slot),
-                None => {
-                    if let Some(slot) = record_read(evaluation, HashedKey::new(key())) {
-                        evaluation.read_identities.insert(identity, slot);
-                    } else {
-                        evaluation.read_identities.insert(identity, KeyIdx::MAX);
-                    }
-                }
-            }
+            f(evaluation);
         }
     });
+}
+
+/// [`note_read_by`] by `evaluation`.
+fn record_read_by(
+    evaluation: &mut Evaluation,
+    identity: (u8, u128),
+    key: impl FnOnce() -> FactKey,
+) {
+    NOTED_READS.with(|count| count.set(count.get() + 1));
+    let mut key = Some(key);
+    if transport::with_keys(|worker| {
+        let key = key.take().expect("a key to record");
+        worker.record_identity(evaluation, identity, key);
+    })
+    .is_some()
+    {
+        return;
+    }
+    let Some(key) = key else { return };
+    match evaluation.read_identities.get(&identity).copied() {
+        Some(slot) => log_recorded(evaluation, slot),
+        None => {
+            let slot = record_read(evaluation, HashedKey::new(key())).unwrap_or(KeyIdx::MAX);
+            evaluation.read_identities.insert(identity, slot);
+        }
+    }
 }
 
 /// A read [`note_named_read`] recorded: the owner identity and name that
@@ -3363,10 +3375,16 @@ pub(crate) fn evaluates_file(file_id: FileId) -> bool {
 
 /// Records a read of `file_id`'s `fact`.
 pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
-    if fact.is_file_source() && evaluates_file(file_id) {
-        return;
-    }
-    note_read_by((fact as u8, u128::from(file_id.id)), || match fact {
+    with_reader(|evaluation| {
+        if !fact.is_file_source() || evaluation.id.file_id != file_id {
+            record_file_fact_read(evaluation, fact, file_id);
+        }
+    });
+}
+
+fn record_file_fact_read(evaluation: &mut Evaluation, fact: FileFact, file_id: FileId) {
+    let identity = (fact as u8, u128::from(file_id.id));
+    record_read_by(evaluation, identity, || match fact {
         FileFact::GmodRealm => FactKey::GmodRealm(file_id),
         FileFact::GmodInferFile => FactKey::GmodInferFile(file_id),
         FileFact::GmodHookEmits => FactKey::GmodHookEmits(file_id),
@@ -3469,14 +3487,18 @@ fn file_position(file_id: FileId, position: TextSize) -> u128 {
 
 /// Records a read of the realm at `offset` in `file_id`.
 pub fn note_realm_at_read(file_id: FileId, offset: TextSize) {
-    // A derivation's own file's realm moves as a whole for it: an edit of the
-    // file replaces its derivations, and the load graph moves every offset.
-    if evaluates_file(file_id) {
-        note_file_fact_read(FileFact::GmodRealm, file_id);
-        return;
-    }
-    note_read_by((u8::MAX - 9, file_position(file_id, offset)), || {
-        FactKey::GmodRealmAt(file_id, offset)
+    with_reader(|evaluation| {
+        // A derivation's own file's realm moves as a whole for it: an edit of
+        // the file replaces its derivations, and the load graph moves every
+        // offset.
+        if evaluation.id.file_id == file_id {
+            record_file_fact_read(evaluation, FileFact::GmodRealm, file_id);
+            return;
+        }
+        let identity = (u8::MAX - 9, file_position(file_id, offset));
+        record_read_by(evaluation, identity, || {
+            FactKey::GmodRealmAt(file_id, offset)
+        });
     });
 }
 
@@ -3490,11 +3512,13 @@ pub fn note_realm_inputs_read(file_id: FileId) {
 /// Records a read of the `---@realm` annotation covering `offset` in
 /// `file_id`.
 pub fn note_member_realm_at_read(file_id: FileId, offset: TextSize) {
-    if evaluates_file(file_id) {
-        return;
-    }
-    note_read_by((u8::MAX - 10, file_position(file_id, offset)), || {
-        FactKey::GmodMemberRealmAt(file_id, offset)
+    with_reader(|evaluation| {
+        if evaluation.id.file_id != file_id {
+            let identity = (u8::MAX - 10, file_position(file_id, offset));
+            record_read_by(evaluation, identity, || {
+                FactKey::GmodMemberRealmAt(file_id, offset)
+            });
+        }
     });
 }
 
