@@ -1,6 +1,7 @@
 use std::ops::Deref;
 
 use super::{LuaMemberId, member_id_sort_key};
+use crate::db_index::reserve_tight;
 
 /// The ids filed under one owner-key slot, in the slot's sort order. Most
 /// slots hold one id, which then lives inline, without a list.
@@ -55,6 +56,7 @@ impl SlotIds {
                 *self = Self::Many(Box::new(pair));
             }
             Self::Many(ids) => {
+                reserve_tight(ids);
                 ids.insert(at, id);
             }
         }

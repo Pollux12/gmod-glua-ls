@@ -6,6 +6,8 @@ use std::hash::{BuildHasher, Hash};
 use hashbrown::{HashTable, hash_table};
 use rustc_hash::FxBuildHasher;
 
+use super::reserve_tight;
+
 fn hash_of<Q: Hash + ?Sized>(key: &Q) -> u64 {
     FxBuildHasher.hash_one(key)
 }
@@ -168,9 +170,7 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
     /// Adds an entry the map does not hold, returning where.
     fn push(&mut self, hash: u64, key: K, value: V) -> usize {
         let at = self.entries.len();
-        if at == self.entries.capacity() {
-            self.entries.reserve_exact(at / 8 + 1);
-        }
+        reserve_tight(&mut self.entries);
         let place = u32::try_from(at).expect("a map's entries are counted in 32 bits");
         self.entries.push((key, value));
         let entries = &self.entries;

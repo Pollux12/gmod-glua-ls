@@ -14,7 +14,10 @@ use super::traits::LuaIndex;
 use crate::{
     DbIndex, FileId, GlobalId, InFiled, LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSignatureId,
     LuaTypeDeclId,
-    db_index::derivation::{self, FactKey, Fingerprint},
+    db_index::{
+        derivation::{self, FactKey, Fingerprint},
+        reserve_tight,
+    },
 };
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -879,9 +882,10 @@ impl SiteContributions {
                 let Self::OneNamed(owner, name, range) = std::mem::take(self) else {
                     unreachable!()
                 };
-                let mut data = Box::new(SiteContributionsData::default());
-                data.named.push((owner, name, range));
-                *self = Self::Many(data);
+                *self = Self::Many(Box::new(SiteContributionsData {
+                    named: vec![(owner, name, range)],
+                    ..Default::default()
+                }));
                 let Self::Many(data) = self else {
                     unreachable!()
                 };
@@ -896,26 +900,28 @@ impl SiteContributions {
         match self {
             Self::Empty => *self = Self::OneNamed(owner, field_name, range),
             Self::OneNamed(..) | Self::Many(_) => {
-                self.as_many_mut().named.push((owner, field_name, range));
+                let named = &mut self.as_many_mut().named;
+                reserve_tight(named);
+                named.push((owner, field_name, range));
             }
         }
     }
 
     fn push_wildcard(&mut self, owner: DynamicFieldOwner, range: TextRange) {
         let wildcards = &mut self.as_many_mut().wildcards;
-        reserve_first(wildcards);
+        reserve_tight(wildcards);
         wildcards.push((owner, range));
     }
 
     fn push_finite(&mut self, owner: DynamicFieldOwner, member_id: LuaMemberId) {
         let finite = &mut self.as_many_mut().finite;
-        reserve_first(finite);
+        reserve_tight(finite);
         finite.push((owner, member_id));
     }
 
     fn push_unattributed(&mut self, field_name: SmolStr, range: TextRange) {
         let unattributed = &mut self.as_many_mut().unattributed;
-        reserve_first(unattributed);
+        reserve_tight(unattributed);
         unattributed.push((ArcIntern::new(field_name), range));
     }
 
@@ -1072,7 +1078,7 @@ fn insert_definition(into: &mut Vec<InFiled<TextRange>>, definition: InFiled<Tex
     if into.get(at) == Some(&definition) {
         return false;
     }
-    reserve_first(into);
+    reserve_tight(into);
     into.insert(at, definition);
     true
 }
@@ -1103,14 +1109,6 @@ fn record_slot_entries(
             )
         })
         .collect()
-}
-
-/// Most lists hold one entry: the first insert gets room for one, later
-/// ones grow as usual.
-fn reserve_first<T>(list: &mut Vec<T>) {
-    if list.capacity() == 0 {
-        list.reserve_exact(1);
-    }
 }
 
 /// Merges two tasks' changes to one list of definition sites, which stays in

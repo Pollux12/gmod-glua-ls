@@ -1,6 +1,9 @@
 use glua_parser::LuaSyntaxId;
 
-use crate::{FileId, db_index::SiteList};
+use crate::{
+    FileId,
+    db_index::{SiteList, reserve_tight},
+};
 
 /// The sites a name is referenced at: each file's in source order, the files
 /// in id order.
@@ -35,10 +38,7 @@ impl FileSites {
         let (at, is_new) = match self.find(file_id) {
             Ok(at) => (at, false),
             Err(at) => {
-                let len = self.files.len();
-                if len == self.files.capacity() {
-                    self.files.reserve_exact(len / 8 + 1);
-                }
+                reserve_tight(&mut self.files);
                 self.files.insert(at, (file_id, SiteList::default()));
                 (at, true)
             }

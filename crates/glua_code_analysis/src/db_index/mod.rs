@@ -87,6 +87,7 @@ pub use schema::*;
 pub use semantic_decl::*;
 pub use signature::*;
 pub use site_list::SiteList;
+pub(crate) use site_list::reserve_tight;
 pub use traits::LuaIndex;
 pub use r#type::*;
 
