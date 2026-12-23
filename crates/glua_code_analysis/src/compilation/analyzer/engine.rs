@@ -396,11 +396,12 @@ impl Queue {
         &mut self,
         rank: u8,
         entries: usize,
+        max_files: usize,
     ) -> (
         Vec<(crate::FileId, Vec<(DerivationId, Reason)>)>,
         Option<u64>,
     ) {
-        let Some(cut) = self.rank_cut(rank, entries) else {
+        let Some(cut) = self.rank_cut(rank, entries, max_files) else {
             return (self.take_rank(rank), None);
         };
         let mut taken = Vec::new();
@@ -449,7 +450,7 @@ impl Queue {
     /// The file key [`Self::take_rank_bounded`] stops before: that of the
     /// first file after those, in order, whose entries come to `entries`.
     /// `None` when the rank's files come to no more.
-    fn rank_cut(&self, rank: u8, entries: usize) -> Option<u64> {
+    fn rank_cut(&self, rank: u8, entries: usize, max_files: usize) -> Option<u64> {
         let range = |reason| {
             self.order
                 .range((rank, reason, 0, DerivationId::floor())..)
@@ -462,6 +463,7 @@ impl Queue {
         };
         let (mut changed, mut read) = (range(Reason::Changed), range(Reason::Read));
         let mut count = 0;
+        let mut files = 0;
         let mut current = None;
         loop {
             let file_key = match (changed.peek(), read.peek()) {
@@ -471,10 +473,11 @@ impl Queue {
                 (None, None) => return None,
             }?;
             if current != Some(file_key) {
-                if count >= entries {
+                if count >= entries || files >= max_files {
                     return Some(file_key);
                 }
                 current = Some(file_key);
+                files += 1;
             }
             count += 1;
         }
@@ -1987,7 +1990,8 @@ impl Engine {
             }
         };
         let (taken, cut) = crate::profile::phase("dispatch: take rank", || {
-            self.worklist.take_rank_bounded(rank, entries_limit)
+            self.worklist
+                .take_rank_bounded(rank, entries_limit, SUPERSTEP_MAX_FILES)
         });
         self.superstep_sweep = Some(match self.superstep_sweep {
             Some((prev_rank, None)) if prev_rank == rank => (rank, None),
@@ -5872,7 +5876,12 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// The queued entries one worker superstep takes at most, short of a file's:
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
-const SUPERSTEP_ENTRIES: usize = 65_536;
+const SUPERSTEP_ENTRIES: usize = 16_384;
+
+/// The distinct files one worker superstep takes at most: keeps per-file
+/// ranks (which have 1 entry per file) from holding thousands of forked
+/// indexes and recordings in memory simultaneously.
+const SUPERSTEP_MAX_FILES: usize = 256;
 
 /// How often a worker superstep runs one derivation within a stage before the
 /// stage settles on the serial loop.
@@ -6807,7 +6816,7 @@ print(tuned{index})"
         queue.insert(workspace, Reason::Changed);
         let rank = DerivationKind::LocalStat.rank();
 
-        let (bounded, cut) = queue.take_rank_bounded(rank, 3);
+        let (bounded, cut) = queue.take_rank_bounded(rank, 3, usize::MAX);
         assert_eq!(cut, Some(Schedule::Canonical.file_key(third)));
         let rest = queue.take_rank(rank);
 
@@ -6828,6 +6837,14 @@ print(tuned{index})"
                 true
             )
         );
+
+        for file_id in [first, second, third] {
+            queue.insert(statement_in(file_id, 0), Reason::Changed);
+        }
+        let (by_files, cut) = queue.take_rank_bounded(rank, usize::MAX, 2);
+        assert_eq!(cut, Some(Schedule::Canonical.file_key(third)));
+        assert_eq!(by_files.len(), 2);
+        assert_eq!(queue.take_rank(rank).len(), 1);
     }
 
     #[test]

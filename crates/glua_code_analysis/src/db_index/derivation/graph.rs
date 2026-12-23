@@ -2835,6 +2835,12 @@ impl ReaderGraph {
         }
     }
 
+    /// Drops cached fingerprint pages while leaving caching enabled so later
+    /// readers (such as diagnostics) only allocate pages for keys they touch.
+    pub fn clear_fingerprint_cache(&mut self) {
+        self.table.fp_cache.clear_and_free();
+    }
+
     /// Frees the ephemeral fingerprint cache (and stamps if no windows are open)
     /// once diagnostics have settled; re-enabled automatically on the next
     /// reanalysis. Returns whether any cache pages were freed.

@@ -690,6 +690,7 @@ impl Reanalysis {
         let evaluated_files = self.engine.evaluated_files();
         if evaluated_files.len() >= 64 {
             db.reader_graph_mut().shrink_reader_sets();
+            db.reader_graph_mut().clear_fingerprint_cache();
         } else {
             db.reader_graph_mut().clear_stamps_if_settled();
         }
