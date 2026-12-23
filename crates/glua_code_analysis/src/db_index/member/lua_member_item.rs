@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     sync::Arc,
 };
 
@@ -11,6 +11,7 @@ use crate::{
 };
 use glua_parser::{BinaryOperator, LuaAssignStat, LuaAstNode, LuaExpr, LuaSyntaxNode, PathTrait};
 use rowan::TextSize;
+use rustc_hash::FxHashSet;
 
 use super::{LuaMemberFeature, LuaMemberId, LuaMemberOwner};
 
@@ -423,7 +424,8 @@ fn expand_member_ids_with_owner_key_history(
     member_ids: &[LuaMemberId],
 ) -> Vec<LuaMemberId> {
     let mut expanded = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
+    let mut expanded_slots = Vec::new();
     let member_index = db.get_member_index();
 
     for member_id in member_ids.iter().copied() {
@@ -436,9 +438,13 @@ fn expand_member_ids_with_owner_key_history(
             continue;
         };
 
-        for historical_member in
-            member_index.get_current_owner_members_for_key(owner, member.get_key())
-        {
+        let slot = (owner, member.get_key());
+        if expanded_slots.contains(&slot) {
+            continue;
+        }
+        expanded_slots.push(slot);
+
+        for historical_member in member_index.get_current_owner_members_for_key(slot.0, slot.1) {
             push_unique_member_id(&mut expanded, &mut seen, historical_member.get_id());
         }
     }
@@ -448,7 +454,7 @@ fn expand_member_ids_with_owner_key_history(
 
 fn push_unique_member_id(
     member_ids: &mut Vec<LuaMemberId>,
-    seen: &mut HashSet<LuaMemberId>,
+    seen: &mut FxHashSet<LuaMemberId>,
     member_id: LuaMemberId,
 ) {
     if seen.insert(member_id) {
@@ -484,7 +490,11 @@ impl<'a> OffsetVisibilityQuery<'a> {
         let site = self.site;
         let mut visible = Vec::new();
         for (index, member_id) in member_ids.iter().enumerate() {
-            let caller_root = self.caller_root();
+            let caller_root = if member_id.file_id == site.file_id {
+                self.caller_root()
+            } else {
+                None
+            };
             if member_visible_at_offset_with_root(db, *member_id, site, caller_root) {
                 visible.push(index);
             }
@@ -1477,11 +1487,14 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
             .unwrap_or_default();
     }
 
-    let mut fallback_member_ids: Vec<LuaMemberId> = priority_tiers
-        .first()
-        .map(|(_, indices)| indices.iter().map(|&index| member_ids[index]).collect())
-        .unwrap_or_default();
-    sort_member_ids_for_caller(db, caller_realm, &mut fallback_member_ids);
+    let fallback_member_ids = || {
+        let mut fallback: Vec<LuaMemberId> = priority_tiers
+            .first()
+            .map(|(_, indices)| indices.iter().map(|&index| member_ids[index]).collect())
+            .unwrap_or_default();
+        sort_member_ids_for_caller(db, caller_realm, &mut fallback);
+        fallback
+    };
 
     let member_index = db.get_member_index();
     let infer_index = db.get_gmod_infer_index();
@@ -1552,10 +1565,10 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
     }
 
     if result.is_empty() && caller_realm.state_mask().is_empty() {
-        return fallback_member_ids;
+        return fallback_member_ids();
     }
 
-    supplement_function_assignment_shape_members(db, &fallback_member_ids, &mut result);
+    supplement_function_assignment_shape_members(db, fallback_member_ids, &mut result);
 
     sort_member_ids_for_caller(db, caller_realm, &mut result);
     result
@@ -1611,14 +1624,14 @@ fn select_member_ids_by_workspace_and_realm(
             .unwrap_or_default();
     }
 
-    let fallback_member_ids = priority_tiers
-        .first()
-        .map(|(_, member_ids)| {
-            let mut member_ids = member_ids.clone();
-            sort_member_ids_for_caller(db, caller_realm, &mut member_ids);
-            member_ids
-        })
-        .unwrap_or_default();
+    let fallback_member_ids = || {
+        let mut fallback = priority_tiers
+            .first()
+            .map(|(_, member_ids)| member_ids.clone())
+            .unwrap_or_default();
+        sort_member_ids_for_caller(db, caller_realm, &mut fallback);
+        fallback
+    };
 
     let member_index = db.get_member_index();
     let infer_index = db.get_gmod_infer_index();
@@ -1634,9 +1647,10 @@ fn select_member_ids_by_workspace_and_realm(
     let mut all_seen_are_non_meta = true;
     let mut can_supplement_from_library = false;
 
-    for (priority, tier_member_ids) in priority_tiers {
+    for (priority, tier_member_ids) in &priority_tiers {
         let compatible_member_ids = tier_member_ids
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|member_id| {
                 let member_realm = member_effective_realm(infer_index, member_id);
                 is_realm_compatible(caller_realm, member_realm)
@@ -1687,10 +1701,10 @@ fn select_member_ids_by_workspace_and_realm(
     }
 
     if result.is_empty() && caller_realm.state_mask().is_empty() {
-        return fallback_member_ids;
+        return fallback_member_ids();
     }
 
-    supplement_function_assignment_shape_members(db, &fallback_member_ids, &mut result);
+    supplement_function_assignment_shape_members(db, fallback_member_ids, &mut result);
 
     sort_member_ids_for_caller(db, caller_realm, &mut result);
     result
@@ -1698,7 +1712,7 @@ fn select_member_ids_by_workspace_and_realm(
 
 fn supplement_function_assignment_shape_members(
     db: &DbIndex,
-    fallback_member_ids: &[LuaMemberId],
+    fallback_member_ids: impl FnOnce() -> Vec<LuaMemberId>,
     result: &mut Vec<LuaMemberId>,
 ) {
     if result.is_empty()
@@ -1709,10 +1723,9 @@ fn supplement_function_assignment_shape_members(
         return;
     }
 
-    let existing = result.iter().copied().collect::<HashSet<_>>();
-    let supplements = fallback_member_ids
-        .iter()
-        .copied()
+    let existing = result.iter().copied().collect::<FxHashSet<_>>();
+    let supplements = fallback_member_ids()
+        .into_iter()
         .filter(|member_id| !existing.contains(member_id))
         .filter(|member_id| is_function_scoped_assignment_file_define(db, *member_id))
         .filter(|member_id| !member_type_is_uninformative(db, *member_id))
@@ -1732,7 +1745,7 @@ fn sort_member_ids_for_caller(
     member_ids: &mut [LuaMemberId],
 ) {
     let infer_index = db.get_gmod_infer_index();
-    member_ids.sort_by_key(|member_id| {
+    member_ids.sort_by_cached_key(|member_id| {
         let member_realm = member_effective_realm(infer_index, member_id);
         (
             realm_match_rank(caller_realm, member_realm),

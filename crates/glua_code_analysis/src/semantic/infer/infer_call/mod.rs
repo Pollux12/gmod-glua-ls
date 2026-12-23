@@ -419,15 +419,11 @@ fn infer_call_expr_func_miss(
                     _ => None,
                 };
                 unwrapp_return_type(db, cache, func_ret, call_expr, callee).map(|new_ret| {
-                    LuaFunctionType::new(
-                        func_ty.get_async_state(),
-                        func_ty.is_colon_define(),
-                        func_ty.is_variadic(),
-                        func_ty.get_params().to_vec(),
-                        new_ret,
+                    Arc::new(
+                        Arc::unwrap_or_clone(func_ty)
+                            .with_ret(new_ret)
+                            .with_call_arg_roles(Vec::new()),
                     )
-                    .with_optional_params(func_ty.get_optional_params().to_vec())
-                    .into()
                 })
             }
         }
@@ -476,22 +472,18 @@ fn refine_known_vgui_panel_return(
     return_type: LuaType,
     call_expr: &LuaCallExpr,
 ) -> LuaType {
-    if !db.get_emmyrc().gmod.enabled {
+    if !db.get_emmyrc().gmod.enabled
+        || matches!(return_type, LuaType::Def(_) | LuaType::Ref(_))
+    {
         return return_type;
     }
+    let Some(type_id) = single_non_nil_instance_type_id(&return_type) else {
+        return return_type;
+    };
     let Some(prefix_expr) = call_expr.get_prefix_expr() else {
         return return_type;
     };
     let Some(args) = call_expr.get_args_list() else {
-        return return_type;
-    };
-    if !args.get_args().enumerate().any(|(arg_idx, _)| {
-        check_vgui_panel_ref_role(db, cache, &prefix_expr, arg_idx, call_expr.is_colon_call())
-    }) {
-        return return_type;
-    }
-
-    let Some(type_id) = single_non_nil_instance_type_id(&return_type) else {
         return return_type;
     };
     let is_registered = db
@@ -508,6 +500,11 @@ fn refine_known_vgui_panel_return(
         })
         && !is_registered;
     if is_placeholder || (!type_decl_is_vgui_panel(db, &type_id, 0) && !is_registered) {
+        return return_type;
+    }
+    if !args.get_args().enumerate().any(|(arg_idx, _)| {
+        check_vgui_panel_ref_role(db, cache, &prefix_expr, arg_idx, call_expr.is_colon_call())
+    }) {
         return return_type;
     }
 
@@ -819,7 +816,7 @@ fn infer_tpl_ref_call(
 fn infer_doc_function(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    func: &LuaFunctionType,
+    func: &Arc<LuaFunctionType>,
     call_expr: LuaCallExpr,
     _: Option<usize>,
     prefix_signature_id: Option<LuaSignatureId>,
@@ -828,11 +825,11 @@ fn infer_doc_function(
         let instantiation =
             instantiate_func_generic_with_bindings(db, cache, func, call_expr.clone())?;
         cache.record_generic_call_bindings(call_expr.get_syntax_id(), instantiation.bindings);
-        return Ok(Arc::new(declared_definition_return(
+        return Ok(declared_definition_return(
             db,
             prefix_signature_id,
-            instantiation.function,
-        )));
+            Arc::new(instantiation.function),
+        ));
     }
 
     // Handle self-type substitution for functions with SelfInfer in return type
@@ -867,7 +864,7 @@ fn infer_doc_function(
             db,
             cache,
             signature,
-            specialized.as_deref().unwrap_or(func),
+            specialized.as_ref().unwrap_or(func),
             &call_expr,
         ));
     }
@@ -1127,24 +1124,21 @@ fn infer_signature_doc_function(
         }
 
         let fake_doc_function =
-            apply_signature_return_kinds_to_function(signature, &fake_doc_function);
-        let fake_doc_function = Arc::new(declared_definition_return(
-            db,
-            Some(signature_id),
-            fake_doc_function.as_ref().clone(),
-        ));
+            apply_signature_return_kinds_to_function(signature, fake_doc_function);
+        let fake_doc_function =
+            declared_definition_return(db, Some(signature_id), fake_doc_function);
         let fake_doc_function = specialize_nil_guarded_return_for_call(
             db,
             cache,
             signature,
-            fake_doc_function.as_ref(),
+            &fake_doc_function,
             &call_expr,
         );
         let fake_doc_function = specialize_falsy_param_returns_for_call(
             db,
             cache,
             signature,
-            fake_doc_function.as_ref(),
+            &fake_doc_function,
             &call_expr,
         );
         let fake_doc_function = specialize_return_aliases_for_call(
@@ -1170,7 +1164,7 @@ fn infer_signature_doc_function(
             cache,
             signature_id,
             signature,
-            fake_doc_function.as_ref(),
+            fake_doc_function,
             &call_expr,
         ))
     } else {
@@ -1185,7 +1179,7 @@ fn infer_signature_doc_function(
         .with_optional_params(signature.get_param_optional_flags());
         new_overloads.push(apply_signature_return_kinds_to_function(
             signature,
-            &fake_doc_function,
+            fake_doc_function,
         ));
 
         let main_idx = new_overloads.len() - 1;
@@ -1198,20 +1192,10 @@ fn infer_signature_doc_function(
             is_generic,
             args_count,
         )?;
-        let resolved = specialize_nil_guarded_return_for_call(
-            db,
-            cache,
-            signature,
-            resolved.as_ref(),
-            &call_expr,
-        );
-        let resolved = specialize_falsy_param_returns_for_call(
-            db,
-            cache,
-            signature,
-            resolved.as_ref(),
-            &call_expr,
-        );
+        let resolved =
+            specialize_nil_guarded_return_for_call(db, cache, signature, &resolved, &call_expr);
+        let resolved =
+            specialize_falsy_param_returns_for_call(db, cache, signature, &resolved, &call_expr);
         let resolved = specialize_return_aliases_for_call(
             db,
             cache,
@@ -1226,7 +1210,7 @@ fn infer_signature_doc_function(
             cache,
             signature_id,
             signature,
-            resolved.as_ref(),
+            resolved,
             &call_expr,
         ))
     }
@@ -1745,7 +1729,7 @@ fn specialize_registered_convar_return_for_call(
     cache: &mut LuaInferCache,
     signature_id: LuaSignatureId,
     signature: &LuaSignature,
-    func: &LuaFunctionType,
+    func: Arc<LuaFunctionType>,
     call_expr: &LuaCallExpr,
 ) -> Arc<LuaFunctionType> {
     if let Some(registered_convar_type) = get_registered_convar_type_at_signature_call(
@@ -1754,7 +1738,7 @@ fn specialize_registered_convar_return_for_call(
         signature_id,
         signature,
         call_expr,
-        func,
+        &func,
     ) {
         return Arc::new(
             LuaFunctionType::new(
@@ -1767,7 +1751,7 @@ fn specialize_registered_convar_return_for_call(
             .with_optional_params(func.get_optional_params().to_vec()),
         );
     }
-    Arc::new(func.clone())
+    func
 }
 
 // A local traversal memo: None marks an active alias or enum. An active
@@ -1830,15 +1814,15 @@ fn specialize_nil_guarded_return_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     signature: &LuaSignature,
-    func_ty: &LuaFunctionType,
+    func_ty: &Arc<LuaFunctionType>,
     call_expr: &LuaCallExpr,
 ) -> Arc<LuaFunctionType> {
     if signature.nil_return_guard_params().is_empty() || !func_ty.get_ret().is_nullable() {
-        return Arc::new(func_ty.clone());
+        return Arc::clone(func_ty);
     }
 
     let Some(args) = call_expr.get_args_list() else {
-        return Arc::new(func_ty.clone());
+        return Arc::clone(func_ty);
     };
     let args = args.get_args().collect::<Vec<_>>();
 
@@ -1851,7 +1835,7 @@ fn specialize_nil_guarded_return_for_call(
     });
 
     if !guard_satisfied {
-        return Arc::new(func_ty.clone());
+        return Arc::clone(func_ty);
     }
 
     Arc::new(
@@ -1870,14 +1854,14 @@ fn specialize_falsy_param_returns_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     signature: &LuaSignature,
-    func_ty: &LuaFunctionType,
+    func_ty: &Arc<LuaFunctionType>,
     call_expr: &LuaCallExpr,
 ) -> Arc<LuaFunctionType> {
     if (signature.falsy_param_nil_free_return_slots().is_empty()
         && signature.falsy_param_return_aliases().is_empty())
         || !func_ty.get_ret().is_nullable()
     {
-        return Arc::new(func_ty.clone());
+        return Arc::clone(func_ty);
     }
 
     let args = call_expr
@@ -1926,7 +1910,7 @@ fn specialize_falsy_param_returns_for_call(
     }
 
     if !changed {
-        return Arc::new(func_ty.clone());
+        return Arc::clone(func_ty);
     }
 
     Arc::new(
@@ -2116,7 +2100,7 @@ fn infer_type_doc_function(
 
                 overloads.push(apply_signature_return_kinds_to_function(
                     signature,
-                    signature.to_call_operator_func_type().as_ref(),
+                    Arc::unwrap_or_clone(signature.to_call_operator_func_type()),
                 ));
             }
             _ => {}
@@ -2179,7 +2163,10 @@ fn infer_generic_type_doc_function(
                 let typ = LuaType::DocFunction(signature.to_call_operator_func_type());
                 let new_f = instantiate_type_generic(db, &typ, &substitutor);
                 if let LuaType::DocFunction(f) = new_f {
-                    overloads.push(apply_signature_return_kinds_to_function(signature, &f));
+                    overloads.push(apply_signature_return_kinds_to_function(
+                        signature,
+                        Arc::unwrap_or_clone(f),
+                    ));
                 }
                 // todo: support overload?
             }
@@ -2332,7 +2319,7 @@ fn call_metamethod_type_to_func(
 
             let base = apply_signature_return_kinds_to_function(
                 signature,
-                signature.to_call_operator_func_type().as_ref(),
+                Arc::unwrap_or_clone(signature.to_call_operator_func_type()),
             );
             if let Some((cache, call_expr)) = call_ctx {
                 let args = call_expr
@@ -2521,7 +2508,7 @@ fn infer_union(
                     }
                     base_signatures.push(apply_signature_return_kinds_to_function(
                         signature,
-                        &fake_doc_function,
+                        fake_doc_function,
                     ));
                 }
             }
@@ -2937,19 +2924,14 @@ fn signature_is_generic(
 
 fn apply_signature_return_kinds_to_function(
     signature: &LuaSignature,
-    function: &LuaFunctionType,
+    function: LuaFunctionType,
 ) -> Arc<LuaFunctionType> {
     let return_type = apply_signature_return_kinds(signature, function.get_ret().clone());
 
     Arc::new(
-        LuaFunctionType::new(
-            function.get_async_state(),
-            function.is_colon_define(),
-            function.is_variadic(),
-            function.get_params().to_vec(),
-            return_type,
-        )
-        .with_optional_params(function.get_optional_params().to_vec()),
+        function
+            .with_ret(return_type)
+            .with_call_arg_roles(Vec::new()),
     )
 }
 
@@ -2995,8 +2977,8 @@ fn apply_signature_return_kinds(signature: &LuaSignature, return_type: LuaType) 
 fn declared_definition_return(
     db: &DbIndex,
     signature_id: Option<LuaSignatureId>,
-    function: LuaFunctionType,
-) -> LuaFunctionType {
+    function: Arc<LuaFunctionType>,
+) -> Arc<LuaFunctionType> {
     let is_definition_return = signature_id
         .and_then(|signature_id| db.get_signature_index().get(&signature_id))
         .is_some_and(|signature| {
@@ -3028,14 +3010,16 @@ fn declared_definition_return(
         [single] => apply_definition_return_type(single.clone()),
         _ => LuaType::Table,
     };
-    LuaFunctionType::new(
-        function.get_async_state(),
-        function.is_colon_define(),
-        function.is_variadic(),
-        function.get_params().to_vec(),
-        ret,
+    Arc::new(
+        LuaFunctionType::new(
+            function.get_async_state(),
+            function.is_colon_define(),
+            function.is_variadic(),
+            function.get_params().to_vec(),
+            ret,
+        )
+        .with_optional_params(function.get_optional_params().to_vec()),
     )
-    .with_optional_params(function.get_optional_params().to_vec())
 }
 
 fn apply_return_kind(return_kind: ReturnTypeKind, return_type: LuaType) -> LuaType {

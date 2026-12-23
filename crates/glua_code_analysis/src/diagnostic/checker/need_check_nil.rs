@@ -3500,8 +3500,17 @@ fn indexed_member_key_returns_non_nullable_type_guard(
     semantic_model: &SemanticModel,
     member_key: &crate::LuaMemberKey,
 ) -> bool {
+    let cached = semantic_model
+        .get_cache()
+        .borrow_mut()
+        .tracked_get(|cache| &mut cache.guard_member_key_cache, member_key);
+    if let Some(guards) = cached {
+        return guards;
+    }
+    let frame = crate::db_index::derivation::open_frame();
     let db = semantic_model.get_db();
-    db.get_member_index()
+    let guards = db
+        .get_member_index()
         .get_current_members_for_key(member_key)
         .into_iter()
         .filter_map(|member| {
@@ -3509,7 +3518,14 @@ fn indexed_member_key_returns_non_nullable_type_guard(
                 .get_type_cache(&member.get_id().into())
                 .map(|type_cache| type_cache.as_type().clone())
         })
-        .any(|typ| type_returns_non_nullable_type_guard(semantic_model, &typ))
+        .any(|typ| type_returns_non_nullable_type_guard(semantic_model, &typ));
+    semantic_model.get_cache().borrow_mut().tracked_insert(
+        |cache| &mut cache.guard_member_key_cache,
+        member_key.clone(),
+        guards,
+        frame,
+    );
+    guards
 }
 
 fn type_returns_non_nullable_type_guard(semantic_model: &SemanticModel, typ: &LuaType) -> bool {

@@ -517,8 +517,8 @@ impl Hash for LuaTypeDeclId {
 /// lookup constructs an id, and `ArcIntern::new` pays a SipHash string hash
 /// plus a shard write-lock on each call; the same handful of names dominate
 /// any corpus, so a bounded per-thread map takes the hit once per name per
-/// worker instead. Capped: past the cap the pool is consulted directly, which
-/// is correct but uncached — the cap bounds per-thread memory, not behavior.
+/// worker instead. A full map starts over, so it keeps to the names a worker
+/// is on; the cap bounds per-thread memory, not behavior.
 mod decl_id_intern {
     use super::{FileId, LuaTypeDeclId};
     use rustc_hash::FxHashMap;
@@ -541,9 +541,10 @@ mod decl_id_intern {
                 return id.clone();
             }
             let id = LuaTypeDeclId::interned_global(name);
-            if cache.len() < CAP {
-                cache.insert(SmolStr::new(name), id.clone());
+            if cache.len() == CAP {
+                cache.clear();
             }
+            cache.insert(SmolStr::new(name), id.clone());
             id
         })
     }
@@ -555,9 +556,10 @@ mod decl_id_intern {
                 return id.clone();
             }
             let id = LuaTypeDeclId::interned_local(file_id, name);
-            if cache.len() < CAP {
-                cache.insert((file_id, SmolStr::new(name)), id.clone());
+            if cache.len() == CAP {
+                cache.clear();
             }
+            cache.insert((file_id, SmolStr::new(name)), id.clone());
             id
         })
     }

@@ -8,8 +8,8 @@ use smol_str::SmolStr;
 /// (`a.b.c`) and name literals are interned on every expression they appear
 /// in, and `ArcIntern::new` pays a SipHash string hash plus a shard write-lock
 /// each call; a bounded per-thread map takes that hit once per string per
-/// worker instead. Capped: past the cap the pool is consulted directly, which
-/// is correct but uncached — the cap bounds per-thread memory, not behavior.
+/// worker instead. A full map starts over, so it keeps to the names a worker
+/// is on; the cap bounds per-thread memory, not behavior.
 const CAP: usize = 8192;
 
 thread_local! {
@@ -24,9 +24,10 @@ pub(crate) fn intern_smol_str(name: &str) -> ArcIntern<SmolStr> {
             return interned.clone();
         }
         let interned = ArcIntern::new(SmolStr::new(name));
-        if cache.len() < CAP {
-            cache.insert(SmolStr::new(name), interned.clone());
+        if cache.len() == CAP {
+            cache.clear();
         }
+        cache.insert(SmolStr::new(name), interned.clone());
         interned
     })
 }

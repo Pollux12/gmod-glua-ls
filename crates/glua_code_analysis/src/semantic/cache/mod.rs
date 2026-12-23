@@ -437,6 +437,9 @@ pub struct LuaInferCache {
         ),
         Result<LuaType, InferFailReason>,
     >,
+    /// Whether some member of the name returns a type guard or guards its
+    /// receiver.
+    pub(crate) guard_member_key_cache: TrackedMap<crate::LuaMemberKey, bool>,
     /// What each global name holds where the given states run, outside a
     /// legacy module.
     pub(crate) global_type_cache: TrackedMap<
@@ -543,6 +546,7 @@ impl LuaInferCache {
             dynamic_field_resolution_cache: Default::default(),
             exact_table_member_cache: Default::default(),
             owner_raw_member_type_cache: Default::default(),
+            guard_member_key_cache: Default::default(),
             global_type_cache: Default::default(),
             local_class_table_member_ids_cache: Default::default(),
             dynamic_field_type_cache: Default::default(),
@@ -1119,6 +1123,7 @@ impl LuaInferCache {
         self.for_range_iter_var_type_cache.0.clear();
         self.in_place_ipairs_transform_cache.0.clear();
         self.owner_raw_member_type_cache.clear_local();
+        self.guard_member_key_cache.clear_local();
         self.global_type_cache.clear_local();
         self.dynamic_field_type_cache.clear_local();
         self.installed_binding_type_cache.clear_local();
@@ -1214,6 +1219,7 @@ impl LuaInferCache {
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            guard_member_key_cache,
             global_type_cache,
             gamemode_class_cache,
         );
