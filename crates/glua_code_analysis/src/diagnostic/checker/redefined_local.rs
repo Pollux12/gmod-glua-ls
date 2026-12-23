@@ -80,7 +80,7 @@ fn check_scope_for_redefined_locals(
 
     for child in scope.get_children() {
         if let ScopeOrDeclId::Decl(decl_id) = child
-            && let Some(decl) = decl_tree.get_decl(decl_id)
+            && let Some(decl) = decl_tree.get_decl(&decl_id)
         {
             let name = decl.get_name().to_string();
             if decl.is_local() && !decl.is_macro_local() && name != "..." && !name.starts_with("_")
@@ -89,9 +89,9 @@ fn check_scope_for_redefined_locals(
                     continue;
                 }
                 if gmod_enabled
-                    && scoped_authoring_local_overrides_runtime_table(db, *file_id, &name, *decl_id)
+                    && scoped_authoring_local_overrides_runtime_table(db, *file_id, &name, decl_id)
                 {
-                    diagnostics.insert(*decl_id);
+                    diagnostics.insert(decl_id);
                 }
                 if visible_locals.contains_key(&name) {
                     let old_decl = visible_locals
@@ -111,20 +111,20 @@ fn check_scope_for_redefined_locals(
                             syntax_registrations,
                         )
                     {
-                        insert_visible_local(visible_locals, changes, name, *decl_id);
+                        insert_visible_local(visible_locals, changes, name, decl_id);
                         continue;
                     }
 
-                    diagnostics.insert(*decl_id);
+                    diagnostics.insert(decl_id);
                 }
-                insert_visible_local(visible_locals, changes, name, *decl_id);
+                insert_visible_local(visible_locals, changes, name, decl_id);
             }
         }
     }
 
     for child in scope.get_children() {
         if let ScopeOrDeclId::Scope(scope_id) = child
-            && let Some(child_scope) = decl_tree.get_scope(scope_id)
+            && let Some(child_scope) = decl_tree.get_scope(&scope_id)
         {
             check_scope_for_redefined_locals(
                 db,

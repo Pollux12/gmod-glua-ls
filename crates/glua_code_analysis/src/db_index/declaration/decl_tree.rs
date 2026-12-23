@@ -11,10 +11,16 @@ use crate::db_index::derivation::{self, FactKey, Fingerprint};
 use crate::{FileId, db_index::LuaMemberId};
 use decl::LuaDecl;
 use rowan::{TextRange, TextSize};
-use scope::{LuaScope, LuaScopeId, LuaScopeKind, ScopeOrDeclId};
+use scope::{LuaScope, LuaScopeId, LuaScopeKind, ScopeChild, ScopeOrDeclId};
 use smol_str::SmolStr;
 
-type InterestingEntry = ((TextSize, u32), InterestingChild);
+/// Where a child `base_walk_up` visits sits among its siblings: its position,
+/// then its index.
+type InterestingKey = (TextSize, u32);
+
+/// A child `base_walk_up` visits that can match: a direct declaration, or a
+/// child scope visited for its own direct declarations via `walk_over_scope`.
+type InterestingEntry = (InterestingKey, ScopeChild);
 
 /// Inline single-entry fast path for scope child lists: the vast majority of
 /// `(scope, name)` buckets hold exactly one declaration or statement scope.
@@ -32,10 +38,10 @@ impl InterestingEntries {
         }
     }
 
-    fn insert(&mut self, key: (TextSize, u32), child: InterestingChild) {
+    fn insert(&mut self, key: InterestingKey, child: ScopeChild) {
         match self {
             Self::One(existing) => {
-                if existing.0 == key && matches!(child, InterestingChild::Scope(_)) {
+                if existing.0 == key && child.is_scope() {
                     return;
                 }
                 let first = *existing;
@@ -47,7 +53,7 @@ impl InterestingEntries {
                 *self = Self::Many(Box::new(pair));
             }
             Self::Many(entries) => match entries.binary_search_by_key(&key, |(key, _)| *key) {
-                Ok(_) if matches!(child, InterestingChild::Scope(_)) => {}
+                Ok(_) if child.is_scope() => {}
                 Ok(at) | Err(at) => entries.insert(at, (key, child)),
             },
         }
@@ -216,7 +222,7 @@ impl LuaDeclarationTree {
     /// that answers `None` directly. Debug builds check every answer against
     /// the linear scan.
     fn find_child_scope(&self, scope: &LuaScope, position: TextSize) -> Option<&LuaScope> {
-        let children = scope.get_children();
+        let children = scope.children();
 
         // First index whose nearest scope at or before it starts past
         // `position`. Every entry before `lo` keys at or before `position`,
@@ -225,7 +231,7 @@ impl LuaDeclarationTree {
         let mut hi = children.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let past_position = match last_child_scope(&children[lo..=mid]) {
+            let past_position = match self.last_child_scope(&children[lo..=mid]) {
                 None => false,
                 Some(child_id) => match self.scopes.get(child_id.id as usize) {
                     Some(child_scope) => child_scope.get_position() > position,
@@ -240,7 +246,8 @@ impl LuaDeclarationTree {
         }
         // Scopes from `lo` on start past `position`, and earlier ones end no
         // later than the last scope before `lo` starts, so only it can contain.
-        let hit = last_child_scope(&children[..lo])
+        let hit = self
+            .last_child_scope(&children[..lo])
             .and_then(|child_id| self.scopes.get(child_id.id as usize))
             .filter(|candidate| candidate.get_range().contains(position));
         #[cfg(debug_assertions)]
@@ -253,13 +260,21 @@ impl LuaDeclarationTree {
         hit
     }
 
+    /// The last scope among `children`.
+    fn last_child_scope(&self, children: &[ScopeChild]) -> Option<LuaScopeId> {
+        let child = children.iter().rev().find(|child| child.is_scope())?;
+        match child.resolve(self.file_id) {
+            ScopeOrDeclId::Scope(scope_id) => Some(scope_id),
+            ScopeOrDeclId::Decl(_) => None,
+        }
+    }
+
     /// Reference implementation of [`Self::find_child_scope`]'s inner step,
     /// kept to pin the fast path in debug builds and as the fallback for
     /// unresolvable keys in all builds.
     fn linear_find_child_scope(&self, scope: &LuaScope, position: TextSize) -> Option<&LuaScope> {
         scope
             .get_children()
-            .iter()
             .filter_map(|child| match child {
                 ScopeOrDeclId::Scope(child_id) => self.scopes.get(child_id.id as usize),
                 ScopeOrDeclId::Decl(_) => None,
@@ -302,13 +317,13 @@ impl LuaDeclarationTree {
             // over `children` would, minus the elided scopes.
             let end = interesting.partition_point(|(key, _)| key.0 < start_pos);
             for (_, child) in interesting[..end].iter().rev() {
-                match child {
-                    InterestingChild::Decl(decl_id) => {
-                        if f((*decl_id).into()) {
+                match child.resolve(self.file_id) {
+                    ScopeOrDeclId::Decl(decl_id) => {
+                        if f(decl_id.into()) {
                             return;
                         }
                     }
-                    InterestingChild::Scope(scope_id) => {
+                    ScopeOrDeclId::Scope(scope_id) => {
                         let Some(child_scope) = self.scopes.get(scope_id.id as usize) else {
                             continue;
                         };
@@ -353,7 +368,7 @@ impl LuaDeclarationTree {
             }
             LuaScopeKind::Repeat => {
                 if level == 0
-                    && let Some(ScopeOrDeclId::Scope(scope_id)) = scope.get_children().first()
+                    && let Some(ScopeOrDeclId::Scope(scope_id)) = scope.get_children().next()
                 {
                     let scope = match self.scopes.get(scope_id.id as usize) {
                         Some(scope) => scope,
@@ -464,7 +479,7 @@ impl LuaDeclarationTree {
                 &mut self.interesting_children,
                 scope_id.id,
                 (decl_id.position, vec_index),
-                InterestingChild::Decl(decl_id),
+                ScopeChild::decl(decl_id),
             );
             if let Some(name) = decl_name.as_ref() {
                 insert_named_interesting_child(
@@ -472,7 +487,7 @@ impl LuaDeclarationTree {
                     scope_id.id,
                     name,
                     (decl_id.position, vec_index),
-                    InterestingChild::Decl(decl_id),
+                    ScopeChild::decl(decl_id),
                 );
             }
         }
@@ -495,7 +510,7 @@ impl LuaDeclarationTree {
                 &mut self.interesting_children,
                 parent_id.id,
                 scope_key,
-                InterestingChild::Scope(scope_id),
+                ScopeChild::scope(scope_id),
             );
             if let Some(name) = decl_name.as_ref() {
                 insert_named_interesting_child(
@@ -503,7 +518,7 @@ impl LuaDeclarationTree {
                     parent_id.id,
                     name,
                     scope_key,
-                    InterestingChild::Scope(scope_id),
+                    ScopeChild::scope(scope_id),
                 );
             }
         }
@@ -543,14 +558,12 @@ impl LuaDeclarationTree {
                         .unwrap_or(u32::MAX),
                     child
                         .get_children()
-                        .iter()
                         .any(|entry| matches!(entry, ScopeOrDeclId::Decl(_))),
                     child
                         .get_children()
-                        .iter()
                         .filter_map(|entry| match entry {
                             ScopeOrDeclId::Decl(decl_id) => {
-                                self.get_decl(decl_id).map(LuaDecl::interned_name)
+                                self.get_decl(&decl_id).map(LuaDecl::interned_name)
                             }
                             ScopeOrDeclId::Scope(_) => None,
                         })
@@ -570,7 +583,7 @@ impl LuaDeclarationTree {
             &mut self.interesting_children,
             parent_id.id,
             (position, vec_index),
-            InterestingChild::Scope(child_id),
+            ScopeChild::scope(child_id),
         );
         for name in &names {
             insert_named_interesting_child(
@@ -578,7 +591,7 @@ impl LuaDeclarationTree {
                 parent_id.id,
                 name,
                 (position, vec_index),
-                InterestingChild::Scope(child_id),
+                ScopeChild::scope(child_id),
             );
         }
     }
@@ -599,6 +612,9 @@ impl LuaDeclarationTree {
         self.decls.shrink_to_fit();
         self.module_decls_by_name.shrink_to_fit();
         self.scopes.shrink_to_fit();
+        for scope in &mut self.scopes {
+            scope.shrink_to_fit();
+        }
         self.scope_child_index.shrink_to_fit();
         self.interesting_children.shrink_to_fit();
         for entries in self.interesting_children.values_mut() {
@@ -616,30 +632,14 @@ impl LuaDeclarationTree {
     }
 }
 
-/// The last scope among `entries`.
-fn last_child_scope(entries: &[ScopeOrDeclId]) -> Option<&LuaScopeId> {
-    entries.iter().rev().find_map(|entry| match entry {
-        ScopeOrDeclId::Scope(scope_id) => Some(scope_id),
-        ScopeOrDeclId::Decl(_) => None,
-    })
-}
-
-/// A child `base_walk_up` visits that can match: a direct declaration, or a
-/// child scope visited for its own direct declarations via `walk_over_scope`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InterestingChild {
-    Decl(LuaDeclId),
-    Scope(LuaScopeId),
-}
-
 /// Files `child` under `scope_id`'s ordered visit set, keeping `(position,
 /// child index)` order. Scope entries deduplicate by key, so a scope files
 /// once however many declarations it gains.
 fn insert_interesting_child(
     interesting: &mut FxHashMap<u32, InterestingEntries>,
     scope_id: u32,
-    key: (TextSize, u32),
-    child: InterestingChild,
+    key: InterestingKey,
+    child: ScopeChild,
 ) {
     match interesting.entry(scope_id) {
         std::collections::hash_map::Entry::Vacant(slot) => {
@@ -655,8 +655,8 @@ fn insert_named_interesting_child(
     interesting: &mut HashTable<NamedInterestingBucket>,
     scope_id: u32,
     name: &ArcIntern<SmolStr>,
-    key: (TextSize, u32),
-    child: InterestingChild,
+    key: InterestingKey,
+    child: ScopeChild,
 ) {
     let hash = named_bucket_hash(scope_id, name.as_str());
     if let Some(bucket) = interesting.find_mut(hash, |bucket| {
