@@ -9,7 +9,7 @@ use glua_parser::{BinaryOperator, LuaAssignStat, LuaAstNode, LuaExpr, LuaSyntaxN
 use rowan::TextSize;
 use rustc_hash::FxHashSet;
 
-use super::{LuaMemberFeature, LuaMemberId, LuaMemberOwner};
+use super::{LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberOwner};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LuaMemberIndexItem {
@@ -221,34 +221,17 @@ impl LuaMemberIndexItem {
             }
         }
 
-        // One borrowed candidate set for the whole query: every stage below
-        // selects indices into it, so the ids are materialised once, in the
-        // output, instead of once per stage.
         let member_ids = self.member_ids_slice();
-        let caller_file_id = &site.file_id;
         let mut query = OffsetVisibilityQuery::new(db, site);
-        let mut visible = query.visible_indices(member_ids);
-        // `expanded` owns the history-expanded set only when the branch below
-        // takes it; `base` borrows whichever candidate set is current.
-        let expanded: Vec<LuaMemberId>;
-        let mut base = member_ids;
-        if !exact && (visible.is_empty() || query.should_expand_history(base, &visible)) {
-            let historical = expand_member_ids_with_owner_key_history(db, base);
-            if historical.as_slice() != base {
-                visible = query.visible_indices(&historical);
-                expanded = historical;
-                base = &expanded;
+        let mut visible = query.visible_members(member_ids);
+        if !exact && (visible.is_empty() || query.should_expand_history(&visible)) {
+            let historical = expand_member_ids_with_owner_key_history(db, member_ids);
+            if historical.as_slice() != member_ids {
+                visible = query.visible_members(&historical);
             }
         }
-        let priority_tiers =
-            get_member_id_priority_tier_indices(db, caller_file_id, base, &visible);
-        select_member_ids_by_workspace_and_realm_from_indices(
-            db,
-            caller_file_id,
-            priority_tiers,
-            base,
-            caller_realm,
-        )
+        let priority_tiers = get_member_priority_tiers(db, &site.file_id, visible);
+        select_members_by_workspace_and_realm(db, &site.file_id, priority_tiers, caller_realm)
     }
 
     pub fn visible_member_ids_with_realm_at_offset_from_history(
@@ -296,9 +279,8 @@ fn visible_single_member_id_at_site(
     site: &CallerSite,
     caller_realm: GmodRealm,
 ) -> Option<LuaMemberId> {
-    if !member_visible_at_offset(db, member_id, site)
-        || should_expand_function_assignment_history(db, &[member_id], site)
-    {
+    let member = visible_member_at_offset(db, member_id, site, None)?;
+    if needs_function_assignment_history(db, member, site) {
         return None;
     }
 
@@ -322,26 +304,18 @@ fn visible_single_member_id_at_site(
     }
 }
 
-fn should_expand_function_assignment_history(
-    db: &DbIndex,
-    member_ids: &[LuaMemberId],
-    site: &CallerSite,
-) -> bool {
-    member_ids.iter().copied().any(|member_id| {
-        is_function_scoped_assignment_file_define(db, member_id)
-            && !member_assignment_shares_enclosing_function(db, member_id, site)
-    })
+/// Whether `member` is a function-scoped assignment `site` does not share the
+/// enclosing function with, so the owner-key history must be consulted too.
+fn needs_function_assignment_history(db: &DbIndex, member: &LuaMember, site: &CallerSite) -> bool {
+    is_function_scoped_assignment_file_define(db, member)
+        && !member_assignment_shares_enclosing_function(db, member.get_id(), site)
 }
 
-fn is_function_scoped_assignment_file_define(db: &DbIndex, member_id: LuaMemberId) -> bool {
-    let Some(member) = db.get_member_index().get_member(&member_id) else {
-        return false;
-    };
-    member.get_feature().is_file_define()
-        && member.get_syntax_id().get_kind() == glua_parser::LuaSyntaxKind::IndexExpr
+fn is_function_scoped_assignment_file_define(db: &DbIndex, member: &LuaMember) -> bool {
+    member.is_assignment_define()
         && db
             .get_member_index()
-            .member_function_scope_range(member_id)
+            .member_function_scope_range(member.get_id())
             .is_some()
 }
 
@@ -367,52 +341,42 @@ fn visible_member_ids_at_offset(
     member_ids: &[LuaMemberId],
     site: &CallerSite,
 ) -> Vec<LuaMemberId> {
-    let visible = member_ids
+    let mut visible = member_ids
         .iter()
-        .copied()
-        .filter(|member_id| member_visible_at_offset(db, *member_id, site))
+        .filter_map(|member_id| visible_member_at_offset(db, *member_id, site, None))
         .collect();
-    drop_overwritten_writers(db, visible)
+    drop_overwritten_writers(db, &mut visible);
+    visible.into_iter().map(LuaMember::get_id).collect()
 }
 
 /// A plain top-level write, `x.y = v` outside any function and any branch,
 /// replaces whatever the same file wrote to the slot before it, so a reader
 /// who sees that write does not see those earlier writers.
-fn drop_overwritten_writers(db: &DbIndex, visible: Vec<LuaMemberId>) -> Vec<LuaMemberId> {
+fn drop_overwritten_writers(db: &DbIndex, visible: &mut Vec<&LuaMember>) {
     let overwriters = visible
         .iter()
-        .copied()
-        .filter(|member_id| is_top_level_overwriting_assignment(db, *member_id))
+        .filter(|member| is_top_level_overwriting_assignment(db, member))
+        .map(|member| (member.get_file_id(), member.get_id().get_position()))
         .collect::<Vec<_>>();
     if overwriters.is_empty() {
-        return visible;
+        return;
     }
-    visible
-        .into_iter()
-        .filter(|member_id| {
-            !db.get_member_index()
-                .get_member(member_id)
-                .is_some_and(|member| member.get_feature().is_file_define())
-                || !overwriters.iter().any(|overwriter| {
-                    overwriter.file_id == member_id.file_id
-                        && member_id.get_position() < overwriter.get_position()
-                })
-        })
-        .collect()
+    visible.retain(|member| {
+        !member.get_feature().is_file_define()
+            || !overwriters.iter().any(|(file_id, position)| {
+                *file_id == member.get_file_id() && member.get_id().get_position() < *position
+            })
+    });
 }
 
-fn is_top_level_overwriting_assignment(db: &DbIndex, member_id: LuaMemberId) -> bool {
+fn is_top_level_overwriting_assignment(db: &DbIndex, member: &LuaMember) -> bool {
     let member_index = db.get_member_index();
-    let Some(member) = member_index.get_member(&member_id) else {
-        return false;
-    };
-    member.get_feature().is_file_define()
-        && member.get_syntax_id().get_kind() == glua_parser::LuaSyntaxKind::IndexExpr
+    member.is_assignment_define()
         && !matches!(member.get_key(), super::LuaMemberKey::ExprType(_))
         && member_index
-            .member_function_scope_range(member_id)
+            .member_function_scope_range(member.get_id())
             .is_none()
-        && !member_index.is_non_overwriting_assignment_member(member_id)
+        && !member_index.is_non_overwriting_assignment_member(member.get_id())
 }
 
 fn expand_member_ids_with_owner_key_history(
@@ -478,25 +442,21 @@ impl<'a> OffsetVisibilityQuery<'a> {
         }
     }
 
-    /// Indices into `member_ids` that are visible at the caller position: the
-    /// offset filter plus the overwritten-writer drop, in a single pass that
-    /// never materialises an id vector of its own.
-    fn visible_indices(&mut self, member_ids: &[LuaMemberId]) -> Vec<usize> {
+    /// The members of `member_ids` visible at the caller position, in order.
+    fn visible_members(&mut self, member_ids: &[LuaMemberId]) -> Vec<&'a LuaMember> {
         let db = self.db;
         let site = self.site;
         let mut visible = Vec::new();
-        for (index, member_id) in member_ids.iter().enumerate() {
+        for member_id in member_ids {
             let caller_root = if member_id.file_id == site.file_id {
                 self.caller_root()
             } else {
                 None
             };
-            if member_visible_at_offset_with_root(db, *member_id, site, caller_root) {
-                visible.push(index);
-            }
+            visible.extend(visible_member_at_offset(db, *member_id, site, caller_root));
         }
-        drop_overwritten_writer_indices(db, member_ids, &mut visible);
-        self.drop_later_method_decl_indices(member_ids, &mut visible);
+        drop_overwritten_writers(db, &mut visible);
+        self.drop_later_method_decls(&mut visible);
         visible
     }
 
@@ -504,51 +464,34 @@ impl<'a> OffsetVisibilityQuery<'a> {
     /// caller in the same execution region, which have not run yet there,
     /// when another definition before or outside the caller remains to name
     /// what the access reads.
-    fn drop_later_method_decl_indices(&self, member_ids: &[LuaMemberId], visible: &mut Vec<usize>) {
-        let db = self.db;
+    fn drop_later_method_decls(&self, visible: &mut Vec<&LuaMember>) {
         let site = self.site;
-        let member_index = db.get_member_index();
-        let not_yet_run = |member_id: &LuaMemberId| {
-            member_id.file_id == site.file_id
-                && member_index.get_member(member_id).is_some_and(|member| {
-                    matches!(member.get_feature(), LuaMemberFeature::FileMethodDecl)
-                        && member.get_range().start() > site.position()
-                })
+        let not_yet_run = |member: &LuaMember| {
+            member.get_file_id() == site.file_id
+                && matches!(member.get_feature(), LuaMemberFeature::FileMethodDecl)
+                && member.get_range().start() > site.position()
                 && same_file_define_shares_execution_region(
-                    db,
-                    *member_id,
+                    self.db,
+                    member.get_id(),
                     &site.file_id,
                     site.position(),
                 )
         };
-        let at_site = |member_id: &LuaMemberId| {
-            member_id.file_id == site.file_id
-                && member_index
-                    .get_member(member_id)
-                    .is_some_and(|member| member.get_range().contains(site.position()))
+        let at_site = |member: &LuaMember| {
+            member.get_file_id() == site.file_id && member.get_range().contains(site.position())
         };
-        let has_prior_or_external = visible.iter().any(|&index| {
-            let member_id = &member_ids[index];
-            !not_yet_run(member_id) && !at_site(member_id)
-        });
+        let has_prior_or_external = visible
+            .iter()
+            .any(|member| !not_yet_run(member) && !at_site(member));
         if has_prior_or_external {
-            visible.retain(|&index| !not_yet_run(&member_ids[index]));
+            visible.retain(|member| !not_yet_run(member));
         }
     }
 
-    /// Whether any visible member is a function-scoped assignment the caller
-    /// does not share its enclosing function with, in which case the owner-key
-    /// history must be consulted too. Same predicate as
-    /// `should_expand_function_assignment_history`, over selected indices.
-    fn should_expand_history(&self, member_ids: &[LuaMemberId], visible: &[usize]) -> bool {
-        let db = self.db;
+    fn should_expand_history(&self, visible: &[&LuaMember]) -> bool {
         visible
             .iter()
-            .map(|&index| member_ids[index])
-            .any(|member_id| {
-                is_function_scoped_assignment_file_define(db, member_id)
-                    && !member_assignment_shares_enclosing_function(db, member_id, self.site)
-            })
+            .any(|member| needs_function_assignment_history(self.db, member, self.site))
     }
 
     /// The caller file's red root, fetched at most once per query. Only
@@ -568,49 +511,24 @@ impl<'a> OffsetVisibilityQuery<'a> {
     }
 }
 
-/// Index analogue of `drop_overwritten_writers`: drops the visible entries a
-/// plain top-level write in the same file overwrote, without materialising an
-/// id vector.
-fn drop_overwritten_writer_indices(
-    db: &DbIndex,
-    member_ids: &[LuaMemberId],
-    visible: &mut Vec<usize>,
-) {
-    let mut overwriters = Vec::new();
-    for &index in visible.iter() {
-        let member_id = member_ids[index];
-        if is_top_level_overwriting_assignment(db, member_id) {
-            overwriters.push((member_id.file_id, member_id.get_position()));
-        }
-    }
-    if overwriters.is_empty() {
-        return;
-    }
-    let member_index = db.get_member_index();
-    visible.retain(|index| {
-        let member_id = &member_ids[*index];
-        !member_index
-            .get_member(member_id)
-            .is_some_and(|member| member.get_feature().is_file_define())
-            || !overwriters.iter().any(|(file_id, position)| {
-                *file_id == member_id.file_id && member_id.get_position() < *position
-            })
-    });
-}
-
-fn member_visible_at_offset(db: &DbIndex, member_id: LuaMemberId, site: &CallerSite) -> bool {
-    member_visible_at_offset_with_root(db, member_id, site, None)
-}
-
-fn member_visible_at_offset_with_root(
-    db: &DbIndex,
+fn visible_member_at_offset<'a>(
+    db: &'a DbIndex,
     member_id: LuaMemberId,
     site: &CallerSite,
     caller_root: Option<&LuaSyntaxNode>,
+) -> Option<&'a LuaMember> {
+    db.get_member_index()
+        .get_member(&member_id)
+        .filter(|member| member_visible_at_offset(db, member, site, caller_root))
+}
+
+fn member_visible_at_offset(
+    db: &DbIndex,
+    member: &LuaMember,
+    site: &CallerSite,
+    caller_root: Option<&LuaSyntaxNode>,
 ) -> bool {
-    let Some(member) = db.get_member_index().get_member(&member_id) else {
-        return false;
-    };
+    let member_id = member.get_id();
     if member_id.file_id != site.file_id || !member.get_feature().is_file_define() {
         return true;
     }
@@ -632,7 +550,7 @@ fn member_visible_at_offset_with_root(
         );
     }
 
-    !member_hidden_by_enclosing_assignment_with_root(db, member_id, caller_position, caller_root)
+    !member_hidden_by_enclosing_assignment(db, member_id, caller_position, caller_root)
 }
 
 fn same_file_define_shares_execution_region(
@@ -657,16 +575,13 @@ fn same_file_define_shares_execution_region(
     member_function == caller_function
 }
 
-fn member_hidden_by_enclosing_assignment_with_root(
+fn member_hidden_by_enclosing_assignment(
     db: &DbIndex,
     member_id: LuaMemberId,
     caller_position: TextSize,
     caller_root: Option<&LuaSyntaxNode>,
 ) -> bool {
-    let Some(member) = db.get_member_index().get_member(&member_id) else {
-        return false;
-    };
-    let member_range = member.get_range();
+    let member_range = member_id.get_syntax_id().get_range();
     // The assignment enclosing the member lies in the member's top-level
     // statement, which is all the probe reads.
     let Some(tree) = db
@@ -677,7 +592,7 @@ fn member_hidden_by_enclosing_assignment_with_root(
     };
     // The caller file's root, shared across every member one query probes:
     // the probe only runs for same-file members (see
-    // `member_visible_at_offset_with_root`), so it covers this member.
+    // `member_visible_at_offset`), so it covers this member.
     let fetched_root = caller_root.is_none().then(|| tree.get_red_root());
     let Some(root) = caller_root.or(fetched_root.as_ref()) else {
         return false;
@@ -1424,27 +1339,24 @@ fn infer_caller_file_realm(db: &DbIndex, caller_file_id: &FileId) -> GmodRealm {
         .unwrap_or(GmodRealm::Unknown)
 }
 
-/// Index analogue of `get_member_id_priority_tiers`: groups the selected
-/// indices by workspace resolution tier without cloning any id.
-fn get_member_id_priority_tier_indices(
+/// [`get_member_id_priority_tiers`] for members already looked up.
+fn get_member_priority_tiers<'a>(
     db: &DbIndex,
     caller_file_id: &FileId,
-    member_ids: &[LuaMemberId],
-    visible: &[usize],
-) -> Vec<(WorkspaceResolutionKey, Vec<usize>)> {
+    visible: Vec<&'a LuaMember>,
+) -> Vec<(WorkspaceResolutionKey, Vec<&'a LuaMember>)> {
     let module_index = db.get_module_index();
     let Some(caller_workspace_id) = module_index.get_workspace_id(*caller_file_id) else {
         return vec![(
             WorkspaceResolutionKey::new(0, 0, crate::WorkspaceId { id: 0 }),
-            visible.to_vec(),
+            visible,
         )];
     };
 
     let mut priority_tiers = BTreeMap::new();
-    for &index in visible {
-        let member_id = &member_ids[index];
+    for member in visible {
         let candidate_workspace_id = module_index
-            .get_workspace_id(member_id.file_id)
+            .get_workspace_id(member.get_file_id())
             .unwrap_or(crate::WorkspaceId::MAIN);
         let Some(priority) =
             module_index.workspace_resolution_key(caller_workspace_id, candidate_workspace_id)
@@ -1455,28 +1367,25 @@ fn get_member_id_priority_tier_indices(
         priority_tiers
             .entry(priority)
             .or_insert_with(Vec::new)
-            .push(index);
+            .push(member);
     }
 
     priority_tiers.into_iter().collect()
 }
 
-/// Index analogue of `select_member_ids_by_workspace_and_realm`: the same
-/// tier walk over indices into `member_ids`, materialising ids only into the
-/// returned vector.
-fn select_member_ids_by_workspace_and_realm_from_indices(
+/// [`select_member_ids_by_workspace_and_realm`] for members already looked up.
+fn select_members_by_workspace_and_realm(
     db: &DbIndex,
     caller_file_id: &FileId,
-    priority_tiers: Vec<(WorkspaceResolutionKey, Vec<usize>)>,
-    member_ids: &[LuaMemberId],
+    priority_tiers: Vec<(WorkspaceResolutionKey, Vec<&LuaMember>)>,
     caller_realm: GmodRealm,
 ) -> Vec<LuaMemberId> {
     if !db.get_emmyrc().gmod.enabled {
         return priority_tiers
             .first()
-            .map(|(_, indices)| {
+            .map(|(_, members)| {
                 let mut selected: Vec<LuaMemberId> =
-                    indices.iter().map(|&index| member_ids[index]).collect();
+                    members.iter().map(|member| member.get_id()).collect();
                 sort_member_ids_for_caller(db, caller_realm, &mut selected);
                 selected
             })
@@ -1486,13 +1395,12 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
     let fallback_member_ids = || {
         let mut fallback: Vec<LuaMemberId> = priority_tiers
             .first()
-            .map(|(_, indices)| indices.iter().map(|&index| member_ids[index]).collect())
+            .map(|(_, members)| members.iter().map(|member| member.get_id()).collect())
             .unwrap_or_default();
         sort_member_ids_for_caller(db, caller_realm, &mut fallback);
         fallback
     };
 
-    let member_index = db.get_member_index();
     let infer_index = db.get_gmod_infer_index();
     let caller_is_main = db
         .get_module_index()
@@ -1506,28 +1414,26 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
     let mut all_seen_are_non_meta = true;
     let mut can_supplement_from_library = false;
 
-    for (priority, tier_indices) in &priority_tiers {
-        let compatible_indices = tier_indices
+    for (priority, tier_members) in &priority_tiers {
+        let compatible_members = tier_members
             .iter()
             .copied()
-            .filter(|&index| {
-                let member_realm = member_effective_realm(infer_index, &member_ids[index]);
+            .filter(|member| {
+                let member_realm = member_effective_realm(infer_index, &member.get_id());
                 is_realm_compatible(caller_realm, member_realm)
             })
             .collect::<Vec<_>>();
 
-        if compatible_indices.is_empty() {
+        if compatible_members.is_empty() {
             continue;
         }
 
         if !found_first_compatible {
             // First compatible tier: include all its realm-compatible members.
-            let has_meta = compatible_indices.iter().any(|&index| {
-                member_index
-                    .get_member(&member_ids[index])
-                    .is_some_and(|m| m.get_feature().is_meta_decl())
-            });
-            result.extend(compatible_indices.iter().map(|&index| member_ids[index]));
+            let has_meta = compatible_members
+                .iter()
+                .any(|member| member.get_feature().is_meta_decl());
+            result.extend(compatible_members.iter().map(|member| member.get_id()));
             found_first_compatible = true;
             all_seen_are_non_meta = !has_meta;
             can_supplement_from_library =
@@ -1537,22 +1443,18 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
             // annotated member from this lower-priority tier — meta decls
             // and doc-sourced file decls both state a contract that
             // resolve_member_type prefers via meta_override_file_define.
-            let decl_members: Vec<_> = compatible_indices
-                .iter()
-                .map(|&index| member_ids[index])
-                .filter(|member_id| {
-                    member_index.get_member(member_id).is_some_and(|m| {
-                        m.get_feature().is_meta_decl()
+            result.extend(
+                compatible_members
+                    .iter()
+                    .filter(|member| {
+                        member.get_feature().is_meta_decl()
                             || db
                                 .get_type_index()
-                                .get_type_cache(&m.get_id().into())
+                                .get_type_cache(&member.get_id().into())
                                 .is_some_and(|cache| cache.is_doc())
                     })
-                })
-                .collect();
-            if !decl_members.is_empty() {
-                result.extend(decl_members);
-            }
+                    .map(|member| member.get_id()),
+            );
             // Each library root has its own tier. Once the first compatible
             // lower tier is examined, later libraries must not supply
             // metadata for the same member.
@@ -1723,7 +1625,11 @@ fn supplement_function_assignment_shape_members(
     let supplements = fallback_member_ids()
         .into_iter()
         .filter(|member_id| !existing.contains(member_id))
-        .filter(|member_id| is_function_scoped_assignment_file_define(db, *member_id))
+        .filter(|member_id| {
+            db.get_member_index()
+                .get_member(member_id)
+                .is_some_and(|member| is_function_scoped_assignment_file_define(db, member))
+        })
         .filter(|member_id| !member_type_is_uninformative(db, *member_id))
         .collect::<Vec<_>>();
     result.extend(supplements);
