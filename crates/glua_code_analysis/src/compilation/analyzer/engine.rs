@@ -666,7 +666,7 @@ pub(crate) struct Engine {
     /// What the derivations of the files re-analysed wrote, as it stood
     /// before they were removed: what a reader settled on of it, whatever it
     /// saw while the files were rebuilt.
-    removed_outputs: FxHashMap<HashedKey, derivation::Fingerprint>,
+    removed_outputs: FxHashMap<FactKey, derivation::Fingerprint>,
     /// What the statements of the files being removed wrote on facts that
     /// moved since, before a loop check counted those.
     unchecked_outputs: FxHashSet<HashedKey>,
@@ -865,13 +865,45 @@ fn absorb(
     group.1.extend(reach);
 }
 
-/// A fact that moved under a statement: what the statement had seen of it,
-/// and whether it moved once the run was settled, at the last stage.
+/// A fact that moved under a statement, and what the statement had seen of it.
 #[derive(Debug, Clone)]
 struct Moved {
-    key: HashedKey,
+    key: FactKey,
+    /// [`LANDED_LATE`] for an absent fact that moved at the last stage.
     seen: derivation::Fingerprint,
-    settled: bool,
+}
+
+/// No value fingerprints to it.
+const LANDED_LATE: derivation::Fingerprint = derivation::UNSEEN - 1;
+
+const _: () = assert!(std::mem::size_of::<Moved>() == 24);
+
+impl Moved {
+    /// `settled`: `key` moved once the run was settled, at the last stage.
+    fn new(key: FactKey, seen: derivation::Fingerprint, settled: bool) -> Self {
+        Self {
+            key,
+            seen: if settled && seen == derivation::ABSENT {
+                LANDED_LATE
+            } else {
+                seen
+            },
+        }
+    }
+
+    fn seen(&self) -> derivation::Fingerprint {
+        if self.landed_late() {
+            derivation::ABSENT
+        } else {
+            self.seen
+        }
+    }
+
+    /// Whether the fact was absent when the statement read it and landed at
+    /// the last stage.
+    fn landed_late(&self) -> bool {
+        self.seen == LANDED_LATE
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +1119,9 @@ impl Engine {
             } else {
                 held
             };
-            self.removed_outputs.entry(key).or_insert(settled);
+            self.removed_outputs
+                .entry(key.into_key())
+                .or_insert(settled);
         }
     }
 
@@ -1095,13 +1129,7 @@ impl Engine {
     pub(crate) fn follow_removed_outputs(&mut self, edits: &derivation::EditMaps) {
         self.removed_outputs = std::mem::take(&mut self.removed_outputs)
             .into_iter()
-            .map(|(key, fingerprint)| {
-                let key = edits
-                    .map_key(&key)
-                    .filter(|moved| moved != key.key())
-                    .map_or(key, HashedKey::new);
-                (key, fingerprint)
-            })
+            .map(|(key, fingerprint)| (edits.map_key(&key).unwrap_or(key), fingerprint))
             .collect();
     }
 
@@ -1545,15 +1573,11 @@ impl Engine {
         if reader.kind.is_statement() {
             let settled = db.analysis_stage() == AnalysisStage::Closed;
             let moved = self.moved_from.entry(reader).or_default();
-            if moved.iter().all(|moved| moved.key != *key) {
+            if moved.iter().all(|moved| moved.key != *key.key()) {
                 if moved.is_empty() {
                     moved.reserve_exact(1);
                 }
-                moved.push(Moved {
-                    key: key.clone(),
-                    seen,
-                    settled,
-                });
+                moved.push(Moved::new(key.key().clone(), seen, settled));
             }
         }
     }
@@ -2463,8 +2487,8 @@ impl Engine {
             };
             let statement = member.kind.is_statement();
             while let Some((_, key, seen)) = task_moved.next_if(|(at, ..)| *at == place) {
-                if statement && moved.iter().all(|held| held.key != key) {
-                    moved.push(Moved { key, seen, settled });
+                if statement && moved.iter().all(|held| held.key != *key.key()) {
+                    moved.push(Moved::new(key.into_key(), seen, settled));
                 }
             }
             if statement {
@@ -3203,13 +3227,8 @@ impl Engine {
             .reader_graph()
             .reads_of(member)
             .filter_map(|key| {
-                let key = HashedKey::new(key.clone());
-                let seen = *self.removed_outputs.get(&key)?;
-                Some(Moved {
-                    key,
-                    seen,
-                    settled: true,
-                })
+                let seen = *self.removed_outputs.get(key)?;
+                Some(Moved::new(key.clone(), seen, true))
             })
             .collect::<Vec<_>>();
         self.settled_on(member, removed);
@@ -3313,7 +3332,8 @@ impl Engine {
                 // supplies any more.
                 self.net_moved(db, member, moved)
                     && (self.removed_outputs.contains_key(&moved.key) || {
-                        let mut producers = graph.producers(&moved.key).peekable();
+                        let key = HashedKey::new(moved.key.clone());
+                        let mut producers = graph.producers(&key).peekable();
                         producers.peek().is_none()
                             || producers.any(|producer| lp.binary_search(&producer).is_err())
                     })
@@ -3381,10 +3401,10 @@ impl Engine {
                     .filter(|moved| self.net_moved(db, *root, moved))
                     .map(|moved| {
                         format!(
-                            "{:?} seen={} settled={} removed={:?} from_before={}",
-                            moved.key.key(),
-                            moved.seen,
-                            moved.settled,
+                            "{:?} seen={} landed_late={} removed={:?} from_before={}",
+                            moved.key,
+                            moved.seen(),
+                            moved.landed_late(),
                             self.removed_outputs.get(&moved.key),
                             self.from_before.contains(root)
                         )
@@ -5700,7 +5720,7 @@ impl UnsettledEdits {
 
 /// What [`Engine::net_moved`] judges a moved fact by.
 struct NetMoves<'a> {
-    removed_outputs: &'a FxHashMap<HashedKey, derivation::Fingerprint>,
+    removed_outputs: &'a FxHashMap<FactKey, derivation::Fingerprint>,
     from_before: &'a FxHashSet<DerivationId>,
     settled_early: &'a FxHashSet<DerivationId>,
     ran: &'a FxHashSet<DerivationId>,
@@ -5710,10 +5730,10 @@ struct NetMoves<'a> {
 impl NetMoves<'_> {
     fn moved(&self, db: &DbIndex, member: DerivationId, moved: &Moved) -> bool {
         let removed = self.removed_outputs.get(&moved.key).copied();
-        ((moved.settled && moved.seen == derivation::ABSENT)
-            || removed.is_some()
-            || self.settled_before_run(member))
-            && !holds(db, self.edits, &moved.key)(removed.unwrap_or(moved.seen))
+        (moved.landed_late() || removed.is_some() || self.settled_before_run(member))
+            && !holds(db, self.edits, &HashedKey::new(moved.key.clone()))(
+                removed.unwrap_or(moved.seen()),
+            )
     }
 
     /// Whether statement `member` holds what a run that settled before this
@@ -7422,14 +7442,14 @@ print(tuned{index})"
         HashedKey::new(FactKey::type_cache(&owner(position)))
     }
 
-    fn settled_reads(engine: &Engine) -> Vec<(DerivationId, Vec<(HashedKey, u64, bool)>)> {
+    fn settled_reads(engine: &Engine) -> Vec<(DerivationId, Vec<(HashedKey, u64)>)> {
         let mut members = engine
             .settled_on
             .iter()
             .map(|(member, moved)| {
                 let moved = moved
                     .iter()
-                    .map(|moved| (moved.key.clone(), moved.seen, moved.settled))
+                    .map(|moved| (HashedKey::new(moved.key.clone()), moved.seen()))
                     .collect::<Vec<_>>();
                 (*member, moved)
             })
@@ -7459,14 +7479,9 @@ print(tuned{index})"
             rerun: false,
             entries: vec![(first, Reason::Changed)],
         };
-        engine.moved_from.insert(
-            second,
-            vec![Moved {
-                key: moved_key(1),
-                seen: 7,
-                settled: false,
-            }],
-        );
+        engine
+            .moved_from
+            .insert(second, vec![Moved::new(moved_key(1).into_key(), 7, false)]);
         let mut moved = vec![
             (0, moved_key(0), 1),
             (1, moved_key(1), 2),
@@ -7477,12 +7492,9 @@ print(tuned{index})"
         ];
         let settled = db.analysis_stage() == AnalysisStage::Closed;
         let mut expected = vec![
-            (first, vec![(moved_key(0), 1, settled)]),
-            (
-                second,
-                vec![(moved_key(1), 7, false), (moved_key(2), 3, settled)],
-            ),
-            (third, vec![(moved_key(4), 6, settled)]),
+            (first, vec![(moved_key(0), 1)]),
+            (second, vec![(moved_key(1), 7), (moved_key(2), 3)]),
+            (third, vec![(moved_key(4), 6)]),
         ];
         for idx in 4..512 {
             let position = idx as u32 * 10;
@@ -7490,7 +7502,7 @@ print(tuned{index})"
             let key = moved_key(position);
             group.members.push(member);
             moved.push((idx, key.clone(), 1));
-            expected.push((member, vec![(key, 1, settled)]));
+            expected.push((member, vec![(key, 1)]));
         }
 
         engine.commit_group(
@@ -7556,21 +7568,12 @@ print(tuned{index})"
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
         // What two members settled on before the release: `passed` is only the
         // nonclosing pass's, `upstream` is from outside the loop.
-        engine.settled_on.insert(
-            first,
-            vec![Moved {
-                key: passed.clone(),
-                seen: 1,
-                settled: false,
-            }],
-        );
+        engine
+            .settled_on
+            .insert(first, vec![Moved::new(passed.clone().into_key(), 1, false)]);
         engine.settled_on.insert(
             second,
-            vec![Moved {
-                key: upstream.clone(),
-                seen: 1,
-                settled: false,
-            }],
+            vec![Moved::new(upstream.clone().into_key(), 1, false)],
         );
 
         let mut early = vec![first, second];
@@ -7609,20 +7612,15 @@ print(tuned{index})"
         graph.replace(unchecked, Vec::new(), vec![written.clone()], |_| 0);
         graph.replace(settled, Vec::new(), vec![kept.clone()], |_| 0);
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
-        engine.settled_on.insert(
-            unchecked,
-            vec![Moved {
-                key: moved,
-                seen: 1,
-                settled: true,
-            }],
-        );
+        engine
+            .settled_on
+            .insert(unchecked, vec![Moved::new(moved.into_key(), 1, true)]);
 
         engine.note_unchecked_outputs(db, &[FileId::new(FILE)]);
         engine.note_removed_outputs([(written.clone(), 5), (kept.clone(), 5)]);
 
         assert_eq!(
-            [&written, &kept].map(|key| engine.removed_outputs[key]),
+            [&written, &kept].map(|key| engine.removed_outputs[key.key()]),
             [derivation::UNSEEN, 5]
         );
     }
@@ -8001,9 +7999,9 @@ print(tuned{index})"
                 .moved_from
                 .get(&statement(READER))
                 .is_some_and(|moved| moved.iter().any(|entry| matches!(
-                    entry.key.key(),
+                    &entry.key,
                     FactKey::MemberOwnerMap(_)
-                ) && entry.seen
+                ) && entry.seen()
                     == derivation::ABSENT))
         );
         assert!(engine.run(db, &recipe, Slice::Whole));

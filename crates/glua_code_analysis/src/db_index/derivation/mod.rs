@@ -1054,6 +1054,10 @@ impl HashedKey {
         &self.key
     }
 
+    pub(crate) fn into_key(self) -> FactKey {
+        self.key
+    }
+
     pub(crate) fn hash(&self) -> u64 {
         self.hash
     }
