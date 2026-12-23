@@ -69,7 +69,7 @@ use crate::{
 
 use super::{
     InferFailReason, InferResult, infer_expr,
-    infer_name::{contains_self_infer, infer_global_type},
+    infer_name::{contains_self_infer, infer_global_type_cached},
 };
 
 /// The tables a member lookup is walking, the per-call table whose base
@@ -6330,7 +6330,7 @@ fn infer_member_by_index_table_generic(
 
 fn infer_global_field_member(
     db: &DbIndex,
-    cache: &LuaInferCache,
+    cache: &mut LuaInferCache,
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
     let member_key = index_expr.get_index_key().ok_or(InferFailReason::None)?;
@@ -6339,12 +6339,7 @@ fn infer_global_field_member(
         LuaIndexKey::String(string) => Cow::Owned(string.get_value()),
         _ => return Err(InferFailReason::None),
     };
-    infer_global_type(
-        db,
-        Some(cache.get_file_id()),
-        Some(index_expr.get_position()),
-        &name,
-    )
+    infer_global_type_cached(db, cache, Some(index_expr.get_position()), &name)
 }
 
 fn infer_namespace_member(

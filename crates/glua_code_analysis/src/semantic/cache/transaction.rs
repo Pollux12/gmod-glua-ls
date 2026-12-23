@@ -221,6 +221,7 @@ impl LuaInferCache {
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            global_type_cache,
             gamemode_class_cache
         );
         if let Some(undo) = &self.transaction {

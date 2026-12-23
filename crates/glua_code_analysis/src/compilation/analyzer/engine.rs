@@ -375,6 +375,15 @@ impl Queue {
         self.order.first().map(|(rank, ..)| *rank)
     }
 
+    fn drain_into(&mut self, target: &mut Self) {
+        let entries = std::mem::take(&mut self.order);
+        self.reasons.clear();
+        self.files = FileCounts::default();
+        for (_, reason, _, id) in entries {
+            target.insert(id, reason);
+        }
+    }
+
     /// Whether `file_id` has any queued entry at `rank`.
     fn has_file_at(&self, rank: u8, file_id: crate::FileId) -> bool {
         let file_key = self.file_key(file_id);
@@ -897,6 +906,7 @@ thread_local! {
     static TEST_SLOT_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_SUPERSTEP: std::cell::Cell<Option<SuperstepMode>> = const { std::cell::Cell::new(None) };
     static TEST_SUPERSTEP_ENTRIES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_SETTLE_RANK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Until the guard drops, engines this thread creates run the serial engine.
@@ -1832,6 +1842,14 @@ impl Engine {
             if !on_workers {
                 self.requeue_carried();
             }
+            if !interrupted
+                && exp_settle_rank()
+                && self.carried.is_empty()
+                && self.schedule != Schedule::Deferred
+                && self.settle_lower_rank_before_advancing(db)
+            {
+                continue;
+            }
             let superstep_due = on_workers
                 && (!self.carried.is_empty()
                     || self
@@ -1942,6 +1960,46 @@ impl Engine {
             self.report_unsettled(db);
         }
         self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
+        true
+    }
+
+    fn settle_lower_rank_before_advancing(&mut self, db: &DbIndex) -> bool {
+        let Some(work_rank) = self.worklist.first_rank() else {
+            return false;
+        };
+        let rank_advanced = self
+            .superstep_sweep
+            .is_some_and(|(rank, _)| rank < work_rank)
+            || self
+                .cursor
+                .is_some_and(|(id, _)| id.kind.rank() < work_rank);
+        if rank_advanced && !self.pending_slot_notifications.is_empty() {
+            self.flush_slot_notifications(db);
+            if self
+                .worklist
+                .first_rank()
+                .is_some_and(|rank| rank < work_rank)
+            {
+                return true;
+            }
+        }
+        let Some(work_rank) = self.worklist.first_rank() else {
+            return false;
+        };
+        let Some(back_rank) = self.next_round.first_rank() else {
+            return false;
+        };
+        if back_rank >= work_rank {
+            return false;
+        }
+        if !self.pending_slot_notifications.is_empty() {
+            self.flush_slot_notifications(db);
+        }
+        self.next_round.drain_into(&mut self.worklist);
+        self.cursor = None;
+        self.superstep_sweep = None;
+        self.stats.rounds += 1;
+        self.stats.round_started(self.worklist.order.len());
         true
     }
 
@@ -6231,6 +6289,19 @@ fn superstep_mode() -> SuperstepMode {
     })
 }
 
+fn exp_settle_rank() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_SETTLE_RANK.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("EXP_SETTLE_RANK")
+            .ok()
+            .is_some_and(|value| value != "0" && !value.is_empty())
+    })
+}
+
 fn check_settled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("GLUALS_CHECK_SETTLED").is_some())
@@ -8785,6 +8856,129 @@ function holder.receiver:Use() end
             assert!(serial_runs <= 2, "{schedule:?} serial runs={serial_runs}");
             assert_eq!(sliced_ty, whole_ty, "{schedule:?} sliced vs whole");
             assert_eq!(serial_ty, whole_ty, "{schedule:?} serial vs whole");
+        }
+    }
+
+    #[test]
+    fn settle_rank_finishes_lower_rank_before_running_higher_rank() {
+        struct DownstreamRank {
+            first_file: FileId,
+            second_file: FileId,
+        }
+
+        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
+            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
+        }
+
+        impl Recipe for DownstreamRank {
+            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+                match id.kind {
+                    DerivationKind::LocalStat if id.file_id == self.first_file => {
+                        let value = db
+                            .get_type_index()
+                            .get_type_cache(&owner_in(self.second_file, 0))
+                            .map(|cache| cache.as_type().clone())
+                            .unwrap_or(LuaType::Unknown);
+                        db.get_type_index_mut().force_bind_type(
+                            owner_in(self.first_file, 0),
+                            LuaTypeCache::InferType(value),
+                        );
+                    }
+                    DerivationKind::LocalStat => {
+                        db.get_type_index_mut().force_bind_type(
+                            owner_in(self.second_file, 0),
+                            LuaTypeCache::InferType(text("settled")),
+                        );
+                    }
+                    DerivationKind::ChunkReturn => {
+                        let value = db
+                            .get_type_index()
+                            .get_type_cache(&owner_in(self.first_file, 0))
+                            .map(|cache| cache.as_type().clone())
+                            .unwrap_or(LuaType::Unknown);
+                        db.get_type_index_mut().force_bind_type(
+                            owner_in(id.file_id, 1),
+                            LuaTypeCache::InferType(value),
+                        );
+                    }
+                    other => unreachable!("unexpected kind {other:?}"),
+                }
+            }
+
+            fn splits(&self, _: DerivationKind) -> bool {
+                false
+            }
+
+            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+                unreachable!()
+            }
+
+            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+                unreachable!()
+            }
+        }
+
+        let run_case = |settle_rank: bool, schedule: Schedule| {
+            let _flag = {
+                TEST_SETTLE_RANK.with(|flag| flag.set(Some(settle_rank)));
+                OnDrop(|| TEST_SETTLE_RANK.with(|flag| flag.set(None)))
+            };
+            let mut ws = VirtualWorkspace::new();
+            let first = ws.def_file("lua/autorun/a.lua", "local x = 1\n");
+            let second = ws.def_file("lua/autorun/b.lua", "local y = 1\n");
+            let recipe = DownstreamRank {
+                first_file: first,
+                second_file: second,
+            };
+            let db = ws.get_db_mut();
+            let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
+            engine.changed(statement_in(first, 0));
+            engine.changed(statement_in(second, 0));
+            engine.changed(DerivationId::new(
+                DerivationKind::ChunkReturn,
+                first,
+                LuaSyntaxId::new(
+                    LuaSyntaxKind::Chunk.into(),
+                    TextRange::new(TextSize::new(0), TextSize::new(1)),
+                ),
+            ));
+            engine.changed(DerivationId::new(
+                DerivationKind::ChunkReturn,
+                second,
+                LuaSyntaxId::new(
+                    LuaSyntaxKind::Chunk.into(),
+                    TextRange::new(TextSize::new(0), TextSize::new(1)),
+                ),
+            ));
+            engine.open(db);
+            assert!(engine.run(db, &recipe, Slice::Whole));
+            let settled = db
+                .get_type_index()
+                .get_type_cache(&owner_in(first, 1))
+                .map(|cache| cache.as_type().clone());
+            (
+                engine.stats.evaluations(DerivationKind::ChunkReturn),
+                settled,
+            )
+        };
+
+        for schedule in [
+            Schedule::Canonical,
+            Schedule::Reversed,
+            Schedule::Shuffled(7),
+        ] {
+            let (base_evals, base_ty) = run_case(false, schedule);
+            let (opt_evals, opt_ty) = run_case(true, schedule);
+            assert_eq!(opt_ty, base_ty, "{schedule:?}");
+            assert_eq!(opt_ty, Some(text("settled")), "{schedule:?}");
+            assert_eq!(
+                opt_evals, 2,
+                "{schedule:?} should run ChunkReturn once per file"
+            );
+            assert!(
+                base_evals >= opt_evals,
+                "{schedule:?} baseline={base_evals} opt={opt_evals}"
+            );
         }
     }
 }

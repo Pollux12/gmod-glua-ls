@@ -13,7 +13,7 @@ use crate::{
     semantic::cache::FlowOrigin,
     semantic::infer::{
         InferResult,
-        infer_name::{find_decl_member_type, infer_global_type},
+        infer_name::{find_decl_member_type, infer_global_type_cached},
     },
 };
 pub(crate) use condition_flow::{
@@ -499,7 +499,7 @@ pub fn get_var_ref_type(
                 let should_fallback = typ.is_nil() || matches!(typ, LuaType::TableConst(_));
                 if should_fallback
                     && let Ok(global_type) =
-                        infer_global_type(db, Some(cache.get_file_id()), None, decl.get_name())
+                        infer_global_type_cached(db, cache, None, decl.get_name())
                     && (global_type.is_custom_type()
                         || (!global_type.is_nil()
                             && !global_type.is_nullable()
@@ -517,7 +517,7 @@ pub fn get_var_ref_type(
             }
 
             let name = decl.get_name();
-            return infer_global_type(db, Some(cache.get_file_id()), None, name);
+            return infer_global_type_cached(db, cache, None, name);
         }
 
         if let Some(type_cache) = db.get_type_index().get_type_cache(&decl.get_id().into()) {
@@ -530,13 +530,10 @@ pub fn get_var_ref_type(
     } else if let Some(member_id) = var_ref_id.get_member_id_ref() {
         find_decl_member_type(db, member_id)
     } else if let VarRefId::GlobalName(name, position) = var_ref_id {
-        Ok(infer_global_type(
-            db,
-            Some(cache.get_file_id()),
-            Some(*position),
-            name.as_str(),
+        Ok(
+            infer_global_type_cached(db, cache, Some(*position), name.as_str())
+                .unwrap_or(LuaType::Unknown),
         )
-        .unwrap_or(LuaType::Unknown))
     } else {
         if let Some(type_cache) = cache.get_index_ref_origin_type_cache(var_ref_id)
             && let CacheEntry::Cache(ty) = type_cache

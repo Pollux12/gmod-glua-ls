@@ -142,15 +142,15 @@ pub fn infer_name_expr(
                     if decl_id.is_none()
                         && let Ok(typ) = &narrow_res
                         && let Some(global_type) =
-                            positional_global_table_fallback(db, file_id, &name_expr, typ)
+                            positional_global_table_fallback(db, cache, &name_expr, typ)
                     {
                         return Ok(global_type);
                     }
                     narrow_res.or_else(|_| {
-                        infer_global_type(db, Some(file_id), Some(name_expr.get_position()), name)
+                        infer_global_type_cached(db, cache, Some(name_expr.get_position()), name)
                     })
                 }
-                None => infer_global_type(db, Some(file_id), Some(name_expr.get_position()), name),
+                None => infer_global_type_cached(db, cache, Some(name_expr.get_position()), name),
             }
         }
     };
@@ -321,7 +321,7 @@ fn infer_local_decl_name_type(
 
 fn positional_global_table_fallback(
     db: &DbIndex,
-    file_id: FileId,
+    cache: &mut LuaInferCache,
     name_expr: &LuaNameExpr,
     typ: &LuaType,
 ) -> Option<LuaType> {
@@ -331,7 +331,7 @@ fn positional_global_table_fallback(
     let name_token = name_expr.get_name_token()?;
     let name = name_token.get_name_text();
     let global_type =
-        infer_global_type(db, Some(file_id), Some(name_expr.get_position()), name).ok()?;
+        infer_global_type_cached(db, cache, Some(name_expr.get_position()), name).ok()?;
     (global_type.is_custom_type()
         || (!global_type.is_nil()
             && !global_type.is_nullable()
@@ -2877,6 +2877,45 @@ pub fn infer_global_type(
     name: &str,
 ) -> InferResult {
     infer_global_type_impl(db, current_file_id, call_offset, name, false)
+}
+
+/// [`infer_global_type`] for a read in the cache's file. Outside a legacy
+/// module it takes the offset only for the states that run there.
+pub(crate) fn infer_global_type_cached(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_offset: Option<TextSize>,
+    name: &str,
+) -> InferResult {
+    let file_id = cache.get_file_id();
+    if !crate::experiments::global_types()
+        || call_offset.is_some_and(|offset| {
+            db.get_module_index()
+                .get_legacy_module_env_at(file_id, offset)
+                .is_some()
+        })
+    {
+        return infer_global_type(db, Some(file_id), call_offset, name);
+    }
+    let states = call_offset
+        .filter(|_| db.get_emmyrc().gmod.enabled)
+        .map(|offset| {
+            db.get_gmod_infer_index()
+                .get_state_mask_at_offset(&file_id, offset)
+        });
+    let cache_key = (smol_str::SmolStr::new(name), states);
+    if let Some(cached) = cache.tracked_get(|cache| &mut cache.global_type_cache, &cache_key) {
+        return cached;
+    }
+    let frame = crate::db_index::derivation::open_frame();
+    let result = infer_global_type(db, Some(file_id), call_offset, name);
+    cache.tracked_insert(
+        |cache| &mut cache.global_type_cache,
+        cache_key,
+        result.clone(),
+        frame,
+    );
+    result
 }
 
 fn record_missing_global_read(db: &DbIndex, name: &str) {

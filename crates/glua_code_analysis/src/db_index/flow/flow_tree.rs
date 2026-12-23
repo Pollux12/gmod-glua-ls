@@ -58,6 +58,17 @@ impl CompactNameSet {
     }
 }
 
+/// Names hash by their text, in sorted order: an interned name hashes its
+/// pointer, which a name freed and interned again does not keep.
+impl Hash for CompactNameSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for name in &self.0 {
+            name.as_str().hash(state);
+        }
+    }
+}
+
 impl FromIterator<ArcIntern<SmolStr>> for CompactNameSet {
     fn from_iter<T: IntoIterator<Item = ArcIntern<SmolStr>>>(items: T) -> Self {
         Self::from_vec(items.into_iter().collect())

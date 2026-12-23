@@ -26,7 +26,7 @@ use crate::{
     semantic::gmod_call_effect::{GmodCallWriteEffect, gmod_call_write_effect},
     semantic::infer::{
         InferResult, VarRefId, infer_expr_list_value_type_at,
-        infer_name::infer_global_type,
+        infer_name::infer_global_type_cached,
         infer_param_with_cache,
         narrow::{
             ResultTypeOrContinue,
@@ -2239,9 +2239,8 @@ fn condition_can_narrow_var_ref(
 ) -> bool {
     condition_reaches_var_ref(info, var_ref_id, || {
         let decl_id = match var_ref_id {
-            VarRefId::VarRef(decl_id) | VarRefId::IndexRef(VarRefRootId::Decl(decl_id), _) => {
-                decl_id
-            }
+            VarRefId::VarRef(decl_id)
+            | VarRefId::IndexRef(crate::VarRefRootId::Decl(decl_id), _) => decl_id,
             _ => return None,
         };
         db.get_decl_index()
@@ -4089,12 +4088,11 @@ fn typed_global_nil_placeholder_type(
 ) -> Option<LuaType> {
     let declared_type = match var_ref_id {
         VarRefId::GlobalName(name, position) => {
-            infer_global_type(db, Some(cache.get_file_id()), Some(*position), name).ok()
+            infer_global_type_cached(db, cache, Some(*position), name).ok()
         }
         VarRefId::VarRef(decl_id) => db.get_decl_index().get_decl(decl_id).and_then(|decl| {
-            decl.is_global().then(|| {
-                infer_global_type(db, Some(cache.get_file_id()), None, decl.get_name()).ok()
-            })?
+            decl.is_global()
+                .then(|| infer_global_type_cached(db, cache, None, decl.get_name()).ok())?
         }),
         _ => None,
     };

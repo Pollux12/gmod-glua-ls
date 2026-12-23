@@ -96,6 +96,7 @@ impl MemoFootprint {
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            global_type_cache,
             gamemode_class_cache,
         );
         let member_query_cache = &cache.member_query_cache;
