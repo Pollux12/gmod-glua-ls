@@ -1435,8 +1435,12 @@ impl Engine {
             .with_min_len(KEYS_PER_JOB)
             .map(|(key, slot)| {
                 (!key.key().is_query_output()).then(|| {
+                    let current = || graph.slot_fingerprint(*slot, |key| db.fact_fingerprint(key));
                     graph
-                        .stale_readers_seen_slot(*slot, holds(db, edits, key))
+                        .stale_readers_seen_slot(
+                            *slot,
+                            holds_current(db, edits, key, current),
+                        )
                         .collect()
                 })
             })
@@ -1504,17 +1508,25 @@ impl Engine {
         let pending = std::mem::take(&mut self.pending_slot_notifications)
             .into_iter()
             .collect::<Vec<_>>();
-        let pending = crate::profile::phase("engine: sort slot notifications", || {
-            let mut named = pending
-                .into_par_iter()
-                .map(|key| (format!("{:?}", key.key()), key))
-                .collect::<Vec<_>>();
-            named.sort_by(|(left, _), (right, _)| left.cmp(right));
-            named.into_iter().map(|(_, key)| key).collect::<Vec<_>>()
-        });
         let found = self.stale_readers_of(db, &pending.iter().collect::<Vec<_>>());
-        for (key, readers) in pending.iter().zip(found) {
-            self.queue_readers_now(db, key, readers);
+        // Only the order of the keys that queue something shows.
+        let (idle, queueing) = pending
+            .into_iter()
+            .zip(found)
+            .partition::<Vec<_>, _>(|(_, readers)| readers.as_ref().is_some_and(Vec::is_empty));
+        for (key, readers) in idle {
+            self.queue_readers_now(db, &key, readers);
+        }
+        let queueing = crate::profile::phase("engine: sort slot notifications", || {
+            let mut named = queueing
+                .into_par_iter()
+                .map(|(key, readers)| (format!("{:?}", key.key()), key, readers))
+                .collect::<Vec<_>>();
+            named.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+            named
+        });
+        for (_, key, readers) in queueing {
+            self.queue_readers_now(db, &key, readers);
         }
         // What the flush did not queue read what it read before.
         for query in std::mem::take(&mut self.pending_stale_queries) {
@@ -2548,7 +2560,8 @@ impl Engine {
             .par_iter()
             .map(|(_, entries)| {
                 entries
-                    .iter()
+                    .par_iter()
+                    .with_min_len(KEYS_PER_JOB)
                     .map(|(id, reason)| {
                         if stage < id.kind.first_stage() || id.kind.is_query() {
                             return None;
@@ -2753,9 +2766,9 @@ impl Engine {
             .collect::<Vec<_>>();
         let touched = || tasks.iter().flat_map(|(_, _, touched, ..)| touched);
         derivation::advance_write_generation();
-        if !self.before_edits_mut().is_empty() {
+        if !self.edits.before_mut().is_empty() {
             let graph = db.reader_graph();
-            let before_edits = self.before_edits_mut();
+            let before_edits = self.edits.before_mut();
             for key in touched() {
                 forget_before_edits(before_edits, graph, key);
             }
@@ -3196,21 +3209,50 @@ impl Engine {
     /// removed derivation's output counts against what it held before the
     /// removal.
     fn net_moved(&self, db: &DbIndex, member: DerivationId, moved: &Moved) -> bool {
-        let removed = self.removed_outputs.get(&moved.key).copied();
-        ((moved.settled && moved.seen == derivation::ABSENT)
-            || removed.is_some()
-            || self.settled_before_run(member))
-            && !self.key_holds(db, &moved.key)(removed.unwrap_or(moved.seen))
+        self.net_moves().moved(db, member, moved)
     }
 
-    /// Whether statement `member` holds what a run that settled before this
-    /// one left: it ran in this run with a record from before it, or it is a
-    /// reader that has not run in it yet; or what a loop cleared with its own
-    /// held on the way.
-    fn settled_before_run(&self, member: DerivationId) -> bool {
-        self.from_before.contains(&member)
-            || self.settled_early.contains(&member)
-            || !self.ran.contains(&member)
+    fn net_moves(&self) -> NetMoves<'_> {
+        NetMoves {
+            removed_outputs: &self.removed_outputs,
+            from_before: &self.from_before,
+            settled_early: &self.settled_early,
+            ran: &self.ran,
+            edits: &self.edits,
+        }
+    }
+
+    /// The members among `settled` that a fact net-moved under (see
+    /// [`Self::net_moved`]), checked on worker threads but for query outputs,
+    /// whose fingerprint may compute the query.
+    fn net_moved_members<'a>(
+        &self,
+        db: &DbIndex,
+        settled: impl Iterator<Item = (&'a DerivationId, &'a Vec<Moved>)>,
+    ) -> BTreeSet<DerivationId> {
+        let moves = self.net_moves();
+        let settled = settled.collect::<Vec<_>>();
+        let on_queries = |moved: &&Moved| moved.key.is_query_output();
+        let (roots, unmoved) = settled
+            .into_par_iter()
+            .with_min_len(KEYS_PER_JOB)
+            .partition::<Vec<_>, Vec<_>, _>(|(member, moved)| {
+                moved
+                    .iter()
+                    .filter(|moved| !on_queries(moved))
+                    .any(|moved| moves.moved(db, **member, moved))
+            });
+        let on_moved_queries = unmoved.into_iter().filter(|(member, moved)| {
+            moved
+                .iter()
+                .filter(on_queries)
+                .any(|moved| moves.moved(db, **member, moved))
+        });
+        roots
+            .into_iter()
+            .chain(on_moved_queries)
+            .map(|(member, _)| *member)
+            .collect()
     }
 
     /// Whether a fact `member` of `lp` reads from outside the loop now holds
@@ -3288,17 +3330,12 @@ impl Engine {
         let _roots = crate::profile::PhaseGuard::new("loops: roots");
         // A loop is cleared for a member that read a fact that net-moved, so
         // only such members can be roots of one.
-        let roots = self
-            .settled_on
-            .iter()
-            .filter(|(member, _)| since.as_ref().is_none_or(|since| since.contains(*member)))
-            .filter(|(member, moved)| {
-                moved
-                    .iter()
-                    .any(|moved| self.net_moved(db, **member, moved))
-            })
-            .map(|(member, _)| *member)
-            .collect::<BTreeSet<_>>();
+        let roots = self.net_moved_members(
+            db,
+            self.settled_on
+                .iter()
+                .filter(|(member, _)| since.as_ref().is_none_or(|since| since.contains(*member))),
+        );
         if crate::profile::tracing_evaluations() {
             for root in &roots {
                 let moved = self.settled_on[root]
@@ -3446,17 +3483,13 @@ impl Engine {
         // downstream of one of theirs waits for it.
         let roots = {
             let _roots = crate::profile::PhaseGuard::new("release: loops roots");
-            released
-                .iter()
-                .filter_map(|reader| self.moved_from.get_key_value(reader))
-                .chain(&self.settled_on)
-                .filter(|(member, moved)| {
-                    moved
-                        .iter()
-                        .any(|moved| self.net_moved(db, **member, moved))
-                })
-                .map(|(member, _)| *member)
-                .collect::<BTreeSet<_>>()
+            self.net_moved_members(
+                db,
+                released
+                    .iter()
+                    .filter_map(|reader| self.moved_from.get_key_value(reader))
+                    .chain(&self.settled_on),
+            )
         };
         if roots.is_empty() {
             return false;
@@ -5618,6 +5651,35 @@ impl UnsettledEdits {
     }
 }
 
+/// What [`Engine::net_moved`] judges a moved fact by.
+struct NetMoves<'a> {
+    removed_outputs: &'a FxHashMap<HashedKey, derivation::Fingerprint>,
+    from_before: &'a FxHashSet<DerivationId>,
+    settled_early: &'a FxHashSet<DerivationId>,
+    ran: &'a FxHashSet<DerivationId>,
+    edits: &'a UnsettledEdits,
+}
+
+impl NetMoves<'_> {
+    fn moved(&self, db: &DbIndex, member: DerivationId, moved: &Moved) -> bool {
+        let removed = self.removed_outputs.get(&moved.key).copied();
+        ((moved.settled && moved.seen == derivation::ABSENT)
+            || removed.is_some()
+            || self.settled_before_run(member))
+            && !holds(db, self.edits, &moved.key)(removed.unwrap_or(moved.seen))
+    }
+
+    /// Whether statement `member` holds what a run that settled before this
+    /// one left: it ran in this run with a record from before it, or it is a
+    /// reader that has not run in it yet; or what a loop cleared with its own
+    /// held on the way.
+    fn settled_before_run(&self, member: DerivationId) -> bool {
+        self.from_before.contains(&member)
+            || self.settled_early.contains(&member)
+            || !self.ran.contains(&member)
+    }
+}
+
 /// Whether reads of `key` that saw a fingerprint still hold: the value is the
 /// same, or the same once `edits`' moves are undone.
 fn holds<'a>(
@@ -5625,9 +5687,19 @@ fn holds<'a>(
     edits: &'a UnsettledEdits,
     key: &'a HashedKey,
 ) -> impl Fn(derivation::Fingerprint) -> bool + 'a {
+    holds_current(db, edits, key, || current_fingerprint(db, key))
+}
+
+/// [`holds`], with `key`'s fingerprint as `current` takes it.
+fn holds_current<'a>(
+    db: &'a DbIndex,
+    edits: &'a UnsettledEdits,
+    key: &'a HashedKey,
+    take_current: impl Fn() -> derivation::Fingerprint + 'a,
+) -> impl Fn(derivation::Fingerprint) -> bool + 'a {
     let current = std::cell::OnceCell::new();
     move |seen| {
-        seen == *current.get_or_init(|| current_fingerprint(db, key))
+        seen == *current.get_or_init(&take_current)
             || edits.undone_to(db, key, seen).next().is_some()
     }
 }
