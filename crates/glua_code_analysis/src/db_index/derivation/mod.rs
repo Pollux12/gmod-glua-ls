@@ -3055,6 +3055,9 @@ impl Evaluation {
 /// Records a read of `key`, interned if a key table is lent, else as its
 /// slot in the viewed graph if it has one. Returns its slot in the lent table.
 fn record_read(evaluation: &mut Evaluation, key: HashedKey) -> Option<KeyIdx> {
+    if key.owning_file() == Some(evaluation.id.file_id) && key.key().is_file_source() {
+        return None;
+    }
     let mut key = Some(key);
     if let Some(local) = transport::with_keys(|worker| {
         worker.record(evaluation, key.take().expect("a key to record"))
@@ -3107,6 +3110,9 @@ fn record_read(evaluation: &mut Evaluation, key: HashedKey) -> Option<KeyIdx> {
 }
 
 fn log_recorded(evaluation: &mut Evaluation, slot: KeyIdx) {
+    if slot == KeyIdx::MAX {
+        return;
+    }
     if transport::with_keys(|worker| worker.log(evaluation, slot)).is_none() {
         KEYS.with(|keys| {
             if let Some(table) = keys.borrow_mut().as_mut() {
