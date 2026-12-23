@@ -6,6 +6,7 @@ use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
 use super::{LuaDeclId, decl, scope};
+use crate::db_index::DenseMap;
 use crate::db_index::derivation::{self, FactKey, Fingerprint};
 use crate::{FileId, db_index::LuaMemberId};
 use decl::LuaDecl;
@@ -68,7 +69,7 @@ fn named_bucket_hash(scope_id: u32, name: &str) -> u64 {
 #[derive(Debug, Clone)]
 pub struct LuaDeclarationTree {
     file_id: FileId,
-    decls: FxHashMap<LuaDeclId, LuaDecl>,
+    decls: DenseMap<LuaDeclId, LuaDecl>,
     module_decls_by_name: FxHashMap<String, BTreeMap<TextSize, LuaDeclId>>,
     scopes: Vec<LuaScope>,
     /// Each scope's index in its parent's `children`, parallel to `scopes`.
@@ -89,7 +90,7 @@ impl LuaDeclarationTree {
     pub fn new(file_id: FileId) -> Self {
         Self {
             file_id,
-            decls: FxHashMap::default(),
+            decls: DenseMap::default(),
             module_decls_by_name: FxHashMap::default(),
             scopes: Vec::new(),
             scope_child_index: Vec::new(),
@@ -590,7 +591,7 @@ impl LuaDeclarationTree {
         self.scopes.get(scope_id.id as usize)
     }
 
-    pub fn get_decls(&self) -> &FxHashMap<LuaDeclId, LuaDecl> {
+    pub fn get_decls(&self) -> &DenseMap<LuaDeclId, LuaDecl> {
         &self.decls
     }
 
