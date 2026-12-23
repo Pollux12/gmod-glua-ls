@@ -2471,6 +2471,7 @@ impl Engine {
             db.queries().ready_outputs(),
         );
         superstep.tasks = Some(StartedTasks {
+            finishing: self.finishing_tasks(superstep.rank, &superstep.plans),
             frozen: db.fork(),
             snapshot: Some(snapshot),
             quarantine,
@@ -2478,6 +2479,24 @@ impl Engine {
             profiling: self.stats.profiling(),
             outcomes: None,
         });
+    }
+
+    /// For each of `plans`, whether running all of it finishes its file at
+    /// `rank`: no other plan touches the file, and nothing of it is queued.
+    fn finishing_tasks(&self, rank: u8, plans: &[TaskPlan]) -> Vec<bool> {
+        if !releases_before_install(rank) {
+            return vec![false; plans.len()];
+        }
+        let mut tasks_of = FxHashMap::<crate::FileId, usize>::default();
+        for file_id in plans.iter().flat_map(TaskPlan::files) {
+            *tasks_of.entry(file_id).or_default() += 1;
+        }
+        plans
+            .iter()
+            .map(|plan| {
+                tasks_of[&plan.file_id] == 1 && !self.worklist.has_file_at(rank, plan.file_id)
+            })
+            .collect()
     }
 
     /// Installs the forks of the tasks that ran and files what they
@@ -4966,6 +4985,9 @@ pub(crate) struct Superstep {
 /// The snapshot a superstep's tasks run on, and what they ran once they did.
 struct StartedTasks {
     frozen: DbIndex,
+    /// For each task, whether its file is finished at the rank once the task
+    /// ran every group.
+    finishing: Vec<bool>,
     snapshot: Option<derivation::RecordingSnapshot>,
     quarantine: derivation::ReleaseQuarantine,
     cost: Option<Vec<f64>>,
@@ -4991,6 +5013,7 @@ impl Superstep {
         let cost = tasks.cost.take();
         let snapshot = tasks.snapshot.take().expect("a superstep's tasks run once");
         let (frozen, profiling, stop) = (&tasks.frozen, tasks.profiling, &self.stop);
+        let (rank, finishing) = (self.rank, &tasks.finishing);
         let started = std::time::Instant::now();
         let mut outcomes =
             super::parallel::map_indexed_tasks_collect(db, &files, cost, |_, idx| {
@@ -5002,6 +5025,7 @@ impl Superstep {
                     recipe,
                     profiling,
                     stop,
+                    finishing[idx].then_some(rank),
                 );
                 let elapsed = started.elapsed();
                 crate::profile::add_phase("superstep: task cpu", elapsed, 0);
@@ -5807,7 +5831,9 @@ fn reads_moved_in_task(
 
 /// Runs `plan`'s groups on a fork of `frozen`, recording against `snapshot`,
 /// until `stop` is reached: the groups that ran are the first of the plan's.
-/// `None` for a task that stopped before its first group.
+/// `None` for a task that stopped before its first group. A task that ran them
+/// all lets go of its file's caches if that finishes the file at a rank,
+/// `finishes`, so the recording keeps no log only they point into.
 fn run_task_on_worker(
     frozen: &DbIndex,
     snapshot: &derivation::RecordingSnapshot,
@@ -5815,6 +5841,7 @@ fn run_task_on_worker(
     recipe: &dyn Recipe,
     profiling: bool,
     stop: &StopSignal,
+    finishes: Option<u8>,
 ) -> Option<TaskOutcome> {
     if stop.reached() {
         return None;
@@ -6073,6 +6100,11 @@ fn run_task_on_worker(
             }
         });
     });
+    if let Some(rank) = finishes
+        && groups.len() == plan.groups.len()
+    {
+        recipe.release_file_caches(rank, &[plan.file_id]);
+    }
     let reruns = derivation::take_reruns();
     Some(TaskOutcome {
         fork: db,
