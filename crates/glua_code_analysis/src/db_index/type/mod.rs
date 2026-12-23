@@ -1489,10 +1489,19 @@ impl CompactTypeOwner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct TypeFact {
     cache: LuaTypeCache,
     read: derivation::FactRead,
+    /// Whether the source layer typed the owner. `cache` is what it wrote
+    /// unless [`LuaTypeIndex::source_types`] keeps that apart.
+    from_source: bool,
+}
+
+impl PartialEq for TypeFact {
+    fn eq(&self, other: &Self) -> bool {
+        self.cache == other.cache
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<LuaType>() == 16);
@@ -1613,7 +1622,8 @@ pub struct LuaTypeIndex {
     /// Multiset fingerprint of every id in `full_name_type_map`, for
     /// `TypeDeclScan`.
     decl_scan_fingerprint: Fingerprint,
-    /// Each owner's cache and metadata as the source layer left them; a reset
+    /// The cache and metadata the source layer left each owner something else
+    /// wrote over; [`Self::types`] holds the others itself, marked. A reset
     /// restores these. See [`derivation::writes_source`].
     source_types: CowShards<CompactTypeOwner, (LuaTypeCache, Option<LuaTypeFactMetadata>)>,
     /// The calls holding a type other than their source layer's; see
@@ -2789,8 +2799,8 @@ impl LuaTypeIndex {
         {
             return;
         }
-        self.commit_type_cache(owner.clone(), cache);
-        self.record_source_write(&owner);
+        let replaced = self.commit_type_cache(owner.clone(), cache);
+        self.record_source_write(&owner, replaced);
     }
 
     /// The write that seeded `decl_id`'s type: its source position, and whether
@@ -2849,12 +2859,13 @@ impl LuaTypeIndex {
         }
     }
 
-    fn commit_type_cache(&mut self, owner: LuaTypeOwner, cache: LuaTypeCache) {
+    fn commit_type_cache(&mut self, owner: LuaTypeOwner, cache: LuaTypeCache) -> bool {
         let key = CompactTypeOwner::from_owner(&owner);
         let replaced = self.insert_type_cache(owner.clone(), cache);
         if replaced && self.fact_metadata.remove(&key).is_some() {
             self.drop_fact_refs(&owner);
         }
+        replaced
     }
 
     /// The type-cache owners recorded for a file, used to re-derive a file's
@@ -2881,11 +2892,11 @@ impl LuaTypeIndex {
             return;
         }
         let key = CompactTypeOwner::from_owner(&owner);
-        self.insert_type_cache(owner.clone(), cache);
+        let replaced = self.insert_type_cache(owner.clone(), cache);
         if self.fact_metadata.remove(&key).is_some() {
             self.drop_fact_refs(&owner);
         }
-        self.record_source_write(&owner);
+        self.record_source_write(&owner, replaced);
     }
 
     /// Fact-carrying counterpart of [`bind_type`](Self::bind_type); the same
@@ -2919,10 +2930,10 @@ impl LuaTypeIndex {
             return;
         }
 
-        self.insert_type_cache(owner.clone(), cache);
+        let replaced = self.insert_type_cache(owner.clone(), cache);
         self.fact_metadata.insert(key, metadata);
         self.refresh_fact_refs(&owner);
-        self.record_source_write(&owner);
+        self.record_source_write(&owner, replaced);
     }
 
     /// Whether `owner`'s type is a contextual fallback: read off the slots its
@@ -3035,7 +3046,31 @@ impl LuaTypeIndex {
         }
         derivation::note_read(|| FactKey::FileText(file));
         let key = CompactTypeOwner::from_owner(owner);
-        self.source_types.get(&key).map(|(cache, _)| cache)
+        self.source_type(&key).map(|(cache, _)| cache)
+    }
+
+    /// The cache and metadata the source layer left the owner of `key`.
+    fn source_type(
+        &self,
+        key: &CompactTypeOwner,
+    ) -> Option<(&LuaTypeCache, Option<&LuaTypeFactMetadata>)> {
+        if let Some((cache, metadata)) = self.source_types.get(key) {
+            return Some((cache, metadata.as_ref()));
+        }
+        let stored = self.types.get(key).filter(|stored| stored.from_source)?;
+        Some((&stored.cache, self.fact_metadata.get(key)))
+    }
+
+    /// Keeps the source value of `key` apart from what is about to be written
+    /// over it, its cache or its metadata.
+    fn keep_source_type(&mut self, key: &CompactTypeOwner) {
+        let Some(stored) = self.types.get(key).filter(|stored| stored.from_source) else {
+            return;
+        };
+        if !self.source_types.contains_key(key) {
+            let kept = (stored.cache.clone(), self.fact_metadata.get(key).cloned());
+            self.source_types.insert(*key, kept);
+        }
     }
 
     /// The type bound to the expression `id` itself. Of an expression of the
@@ -3197,7 +3232,7 @@ impl LuaTypeIndex {
         };
         let key = CompactTypeOwner::from_owner(owner);
         let stored = self.types.get(&key).map(|stored| &stored.cache);
-        let derived = stored != self.source_types.get(&key).map(|(cache, _)| cache);
+        let derived = stored != self.source_type(&key).map(|(cache, _)| cache);
         debug_assert!(
             !derived || derivations_type(id.value),
             "a derivation typed {id:?}, which its file reads without a record"
@@ -3313,10 +3348,10 @@ impl LuaTypeIndex {
             return file_id;
         }
         let key = CompactTypeOwner::from_owner(&owner);
-        self.insert_type_cache(owner.clone(), cache);
+        let replaced = self.insert_type_cache(owner.clone(), cache);
         self.fact_metadata.insert(key, metadata);
         self.refresh_fact_refs(&owner);
-        self.record_source_write(&owner);
+        self.record_source_write(&owner, replaced);
         file_id
     }
 
@@ -3339,6 +3374,7 @@ impl LuaTypeIndex {
         let file_id = owner.get_file_id();
         let key = CompactTypeOwner::from_owner(&owner);
         self.cache_refs.add(file_id, cache.as_type());
+        self.keep_source_type(&key);
         let previous = match self.types.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 std::mem::replace(&mut entry.get_mut().cache, cache)
@@ -3347,6 +3383,7 @@ impl LuaTypeIndex {
                 entry.insert(TypeFact {
                     cache,
                     read: derivation::FactRead::default(),
+                    from_source: false,
                 });
                 return false;
             }
@@ -3382,21 +3419,26 @@ impl LuaTypeIndex {
     }
 
     /// Keeps `owner`'s current value as its source value when the write that
-    /// just landed belongs to the source layer.
-    fn record_source_write(&mut self, owner: &LuaTypeOwner) {
+    /// just landed, over another value if `replaced`, belongs to the source
+    /// layer. An owner a derivation typed first is not marked: its mark alone
+    /// would not tell its value apart from the derivation's to a merge.
+    fn record_source_write(&mut self, owner: &LuaTypeOwner, replaced: bool) {
         if !derivation::writes_source() {
             self.file_derived_call_type(owner);
             return;
         }
         let key = CompactTypeOwner::from_owner(owner);
-        match self.types.get(&key) {
-            Some(cache) => {
-                let metadata = self.fact_metadata.get(&key).cloned();
-                self.source_types
-                    .insert(key, (cache.cache.clone(), metadata));
-            }
-            None => {
-                self.source_types.remove(&key);
+        let Some(stored) = self.types.get(&key) else {
+            return;
+        };
+        if replaced && !stored.from_source {
+            let kept = (stored.cache.clone(), self.fact_metadata.get(&key).cloned());
+            self.source_types.insert(key, kept);
+        } else {
+            let marked = stored.from_source;
+            self.source_types.remove(&key);
+            if !marked && let Some(stored) = self.types.get_mut(&key) {
+                stored.from_source = true;
             }
         }
         self.file_derived_call_type(owner);
@@ -3406,7 +3448,9 @@ impl LuaTypeIndex {
     /// wrote over it; under a fallback covering it, what the statements left.
     pub(crate) fn reset_type_cache(&mut self, owner: &LuaTypeOwner) {
         let key = CompactTypeOwner::from_owner(owner);
-        let source = self.source_types.get(&key).cloned();
+        let source = self
+            .source_type(&key)
+            .map(|(cache, metadata)| (cache.clone(), metadata.cloned()));
         if self.statement_type(owner).is_some() {
             let (cache, metadata) =
                 source.map_or((None, None), |(cache, metadata)| (Some(cache), metadata));
@@ -3443,6 +3487,7 @@ impl LuaTypeIndex {
                 if let LuaTypeOwner::Decl(decl_id) = owner {
                     self.unbind_decl(decl_id);
                 }
+                self.keep_source_type(&key);
                 if let Some(previous) = self.types.remove(&key) {
                     self.cache_refs
                         .remove(owner.get_file_id(), previous.as_type());
@@ -3832,8 +3877,9 @@ impl LuaTypeIndex {
         metadata_updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (owner, metadata) in metadata_updates {
             derivation::note_write(|| FactKey::type_cache(&owner));
-            self.fact_metadata
-                .insert(CompactTypeOwner::from_owner(&owner), metadata);
+            let key = CompactTypeOwner::from_owner(&owner);
+            self.keep_source_type(&key);
+            self.fact_metadata.insert(key, metadata);
         }
 
         let mut fact_updates = Vec::new();
