@@ -888,6 +888,7 @@ impl DbIndex {
             K::PropertyTypeDecl(_)
             | K::PropertyMember(_)
             | K::PropertyDecl(_)
+            | K::PropertyDeclMarks(_)
             | K::PropertySignature(_)
             | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
             K::Global(_) | K::GlobalScan => self.global_index.fact_fingerprint(key),

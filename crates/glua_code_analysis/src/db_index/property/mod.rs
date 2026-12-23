@@ -125,6 +125,21 @@ fn documented_by_evaluated_file(owner_id: &LuaSemanticDeclId) -> bool {
     }
 }
 
+/// What of `property` lets a use of its owner be reported.
+fn use_marks(property: Option<&LuaCommonProperty>) -> impl std::hash::Hash + '_ {
+    (
+        property.and_then(LuaCommonProperty::deprecated),
+        property.and_then(LuaCommonProperty::attribute_uses),
+        property.and_then(LuaCommonProperty::version_conds),
+        property.map_or(VisibilityKind::Public, |property| property.visibility),
+        property.is_some_and(|property| {
+            property
+                .decl_features
+                .has_feature(PropertyDeclFeature::ReadOnly)
+        }),
+    )
+}
+
 /// Records a read of what the docs of `owner_id` tell inference: for a
 /// member, part of the member object, which whoever asks has read.
 fn note_inferred_docs_read(owner_id: &LuaSemanticDeclId) {
@@ -481,6 +496,13 @@ impl LuaPropertyIndex {
         self.property_of(owner_id)
     }
 
+    /// Records a read of whether a use of `decl_id` can be reported.
+    pub(crate) fn note_use_marks_read(&self, decl_id: LuaDeclId) {
+        if !derivation::evaluates_file(decl_id.file_id) {
+            derivation::note_read(|| FactKey::PropertyDeclMarks(decl_id));
+        }
+    }
+
     fn property_of(&self, owner_id: &LuaSemanticDeclId) -> Option<&LuaCommonProperty> {
         self.property_owners_map
             .get(owner_id)
@@ -512,16 +534,16 @@ impl LuaPropertyIndex {
         self.property_of(owner_id)?.default_value()
     }
 
-    /// What the docs of the member `id` tell inference: the part of its
-    /// [`FactKey::MemberObject`] that [`note_inferred_docs_read`] reads.
+    /// What the docs of the member `id` tell inference, the part of its
+    /// [`FactKey::MemberObject`] that [`note_inferred_docs_read`] reads, and
+    /// whether a use of it can be reported.
     pub(crate) fn member_docs(&self, id: LuaMemberId) -> impl std::hash::Hash + '_ {
         let property_id = self.property_owners_map.get(&LuaSemanticDeclId::Member(id));
         let property = property_id.and_then(|id| self.properties.get(id));
         (
             property_id.and_then(|id| self.signature_owner_by_property.get(id)),
-            property.and_then(LuaCommonProperty::version_conds),
-            property.and_then(LuaCommonProperty::attribute_uses),
             property.and_then(LuaCommonProperty::default_value),
+            use_marks(property),
         )
     }
 
@@ -708,6 +730,10 @@ impl LuaPropertyIndex {
             ));
         }
         match key {
+            FactKey::PropertyDeclMarks(decl_id) => {
+                let property = self.property_of(&LuaSemanticDeclId::LuaDecl(*decl_id));
+                derivation::fingerprint_of(&use_marks(property))
+            }
             FactKey::DeclDefault(decl_id) => {
                 derivation::fingerprint_opt(self.inferred_string_defaults.get(decl_id))
             }

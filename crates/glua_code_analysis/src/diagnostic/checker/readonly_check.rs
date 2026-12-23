@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     Checker, DiagnosticContext, PrecomputedPropertyNameCandidates,
-    precompute_property_name_candidates,
+    property_name_candidates::property_name_candidates,
 };
 
 pub struct ReadOnlyChecker;
@@ -21,7 +21,7 @@ impl Checker for ReadOnlyChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::ReadOnly];
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
-        let candidates = ReadOnlyCandidates::new(context, semantic_model.get_db());
+        let candidates = ReadOnlyCandidates::new(context);
         if candidates.is_empty() {
             return;
         }
@@ -49,12 +49,9 @@ struct ReadOnlyCandidates {
 }
 
 impl ReadOnlyCandidates {
-    fn new(context: &DiagnosticContext, db: &crate::DbIndex) -> Self {
+    fn new(context: &mut DiagnosticContext) -> Self {
         Self {
-            candidates: context
-                .get_shared_data_arc()
-                .map(|shared_data| shared_data.property_name_candidates.clone())
-                .unwrap_or_else(|| Arc::new(precompute_property_name_candidates(db))),
+            candidates: property_name_candidates(context),
         }
     }
 

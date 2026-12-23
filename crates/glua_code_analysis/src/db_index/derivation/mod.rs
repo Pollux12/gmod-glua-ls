@@ -765,6 +765,9 @@ pub enum FactKey {
     PropertyMember(CompactMemberId),
     /// A property (docs, attributes, visibility) of a declaration.
     PropertyDecl(LuaDeclId),
+    /// Whether a use of a declaration can be reported, read out of its
+    /// [`FactKey::PropertyDecl`].
+    PropertyDeclMarks(LuaDeclId),
     /// A property (docs, attributes, visibility) of a signature.
     PropertySignature(LuaSignatureId),
     /// A declaration's inferred string default.
@@ -1419,7 +1422,7 @@ impl FactKey {
     pub fn positional_file(&self) -> Option<FileId> {
         match self {
             FactKey::PropertyMember(id) => Some(id.file_id()),
-            FactKey::PropertyDecl(id) => Some(id.file_id),
+            FactKey::PropertyDecl(id) | FactKey::PropertyDeclMarks(id) => Some(id.file_id),
             FactKey::PropertySignature(id) => Some(id.get_file_id()),
             FactKey::PropertyTypeDecl(_) => None,
             FactKey::NetDefinitionUses(site) | FactKey::NetReadSite(site) => Some(site.file_id),
@@ -1460,6 +1463,7 @@ impl FactKey {
                 | FactKey::TypeDeclLocations(_)
                 | FactKey::TypeSupers(_)
                 | FactKey::FunctionSummaries(_)
+                | FactKey::PropertyDecl(_)
         )
     }
 
@@ -1477,6 +1481,7 @@ impl FactKey {
                 | FactKey::MemberMarks(_)
                 | FactKey::IndexReferenceFiles(_)
                 | FactKey::DeclReferences(_)
+                | FactKey::PropertyDeclMarks(_)
                 | FactKey::SpecialCallForDecl(_, _)
                 | FactKey::SpecialCallFor(_, _)
                 | FactKey::CallTargetRole(_)
@@ -1503,6 +1508,7 @@ impl FactKey {
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
             }
+            FactKey::PropertyDeclMarks(decl_id) => Some(FactKey::PropertyDecl(*decl_id)),
             FactKey::IndexReferenceFiles(name) => Some(FactKey::ReferencesByName(name.clone())),
             FactKey::DeclReferences(decl_id) => Some(FactKey::References(decl_id.file_id)),
             FactKey::SpecialCallForDecl(file_id, _) | FactKey::SpecialCallFor(file_id, _) => {
@@ -1710,6 +1716,7 @@ impl FactKey {
             | K::PropertyTypeDecl(_)
             | K::PropertyMember(_)
             | K::PropertyDecl(_)
+            | K::PropertyDeclMarks(_)
             | K::PropertySignature(_)
             | K::Global(_)
             | K::GlobalScan

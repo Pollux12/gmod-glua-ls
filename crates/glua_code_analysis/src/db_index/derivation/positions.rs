@@ -327,6 +327,7 @@ impl EditMaps {
                 K::PropertyMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
             }
             K::PropertyDecl(id) => K::PropertyDecl(self.decl_id(*id)?),
+            K::PropertyDeclMarks(id) => K::PropertyDeclMarks(self.decl_id(*id)?),
             K::PropertySignature(id) => K::PropertySignature(self.signature_id(*id)?),
             K::PropertyTypeDecl(_) => key.clone(),
             other => other.clone(),
