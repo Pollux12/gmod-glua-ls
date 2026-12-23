@@ -4532,17 +4532,15 @@ impl Engine {
                 run_group(
                     db,
                     group,
-                    own,
-                    joint,
+                    own.into_iter().zip(joint),
                     &mut reset,
                     &mut cleared,
                     |db, member| {
                         let _recording = derivation::begin(member);
                         recipe.evaluate(db, member);
-                        let evaluation = derivation::end();
-                        let outputs = evaluation.outputs().cloned().collect();
-                        (evaluation, outputs)
+                        derivation::end()
                     },
+                    |evaluation| evaluation.outputs().cloned().collect(),
                 )
             });
             touched.extend(cleared);
@@ -5927,10 +5925,7 @@ fn run_task_on_worker(
                     touch(group_touched, &mut touched, &mut written);
                     groups.push(GroupRun {
                         members: group.members.clone(),
-                        records: records
-                            .into_iter()
-                            .map(|(at, _, seen)| (at, seen))
-                            .collect(),
+                        records,
                         rerun: group.rerun,
                         all_fresh,
                         exec_seq: at,
@@ -5978,7 +5973,7 @@ fn run_task_on_worker(
                     evaluate_on_worker(&mut db, &recorder, &group.members, &[], recipe);
                 let mut primary = Vec::new();
                 let mut canonical = false;
-                for (at, _, _) in &records {
+                for (at, _) in &records {
                     recorder.with_ended(*at, |evaluation, req_canon| {
                         canonical |= req_canon;
                         for key in evaluation.outputs() {
@@ -6008,10 +6003,7 @@ fn run_task_on_worker(
                 touch(group_touched, &mut touched, &mut written);
                 results[idx] = Some(GroupRun {
                     members: group.members.clone(),
-                    records: records
-                        .into_iter()
-                        .map(|(at, _, seen)| (at, seen))
-                        .collect(),
+                    records,
                     rerun: group.rerun,
                     all_fresh,
                     exec_seq,
@@ -6084,7 +6076,7 @@ fn run_task_on_worker(
                         );
                         let mut primary = Vec::new();
                         let mut canonical = false;
-                        for (at, _, _) in &records {
+                        for (at, _) in &records {
                             recorder.with_ended(*at, |evaluation, req_canon| {
                                 canonical |= req_canon;
                                 for key in evaluation.outputs() {
@@ -6113,10 +6105,7 @@ fn run_task_on_worker(
                         }
                         touch(group_touched, &mut touched, &mut written);
                         let run = results[idx].as_mut().expect("ran in pass 1");
-                        run.records = records
-                            .into_iter()
-                            .map(|(at, _, seen)| (at, seen))
-                            .collect();
+                        run.records = records;
                         run.reran_in_task = true;
                         if let Some(started) = started {
                             let extra = started.elapsed();
@@ -6167,7 +6156,6 @@ fn run_task_on_worker(
 /// each evaluation read as the fork holds it. Returns the evaluations to file
 /// with what each saw of its reads, and adds every key the group touched to
 /// `touched`.
-#[allow(clippy::type_complexity)]
 fn evaluate_on_worker(
     db: &mut DbIndex,
     recorder: &derivation::TaskRecorder,
@@ -6175,7 +6163,7 @@ fn evaluate_on_worker(
     prior_outputs: &[HashedKey],
     recipe: &dyn Recipe,
 ) -> (
-    Vec<(usize, DerivationId, Vec<derivation::Fingerprint>)>,
+    Vec<(usize, Vec<derivation::Fingerprint>)>,
     FxHashSet<HashedKey>,
 ) {
     let mut touched = FxHashSet::default();
@@ -6186,25 +6174,24 @@ fn evaluate_on_worker(
         let deferred = resets.deferred();
         let GroupResets { front, own, joint } = resets;
         let mut reset = FxHashMap::default();
-        let mut outputs = discarded.clone();
+        let mut recomputing = FxHashMap::default();
         for member in group {
-            outputs.extend(
-                db.reader_graph()
-                    .outputs_of(*member)
-                    .cloned()
-                    .map(HashedKey::new),
-            );
+            for (slot, key) in db.reader_graph().output_slots_of(*member) {
+                recomputing
+                    .entry(HashedKey::new(key.clone()))
+                    .or_insert_with(|| {
+                        recorder.slot_fingerprint(slot, |state| fingerprint_in_task(db, state))
+                    });
+            }
         }
-        let recomputing = outputs
-            .iter()
-            .map(|key| {
-                let seen = recorder.fingerprint(key, |state| fingerprint_in_task(db, state));
-                (key.clone(), seen)
-            })
-            .collect::<FxHashMap<_, _>>();
+        for key in &discarded {
+            recomputing.entry(key.clone()).or_insert_with(|| {
+                recorder.fingerprint(key, |state| fingerprint_in_task(db, state))
+            });
+        }
         let written = derivation::capture_writes(|| {
-            for key in outputs
-                .iter()
+            for key in recomputing
+                .keys()
                 .filter(|key| key.is_primary() && !deferred.contains(*key))
             {
                 db.reset_fact(key);
@@ -6213,7 +6200,6 @@ fn evaluate_on_worker(
         if group.len() > 1 {
             reset.extend(front.iter().chain(&written).map(|key| (key.clone(), 0)));
         }
-        touched.extend(outputs);
         touched.extend(written);
         derivation::note_recomputing(recomputing.keys().cloned());
         derivation::note_written(
@@ -6226,20 +6212,18 @@ fn evaluate_on_worker(
         let (evaluations, found) = run_group(
             db,
             group,
-            own,
-            joint,
+            own.into_iter().zip(joint),
             &mut reset,
             &mut cleared,
             |db, member| {
                 recorder.begin(member);
                 recipe.evaluate(db, member);
-                let at = recorder.end();
-                let outputs = recorder
-                    .with_ended(at, |evaluation, _| evaluation.outputs().cloned().collect());
-                (at, outputs)
+                recorder.end()
             },
+            |at| recorder.with_ended(*at, |evaluation, _| evaluation.outputs().cloned().collect()),
         );
         derivation::note_recomputed(|key| recomputing.get(key) == Some(&db.fact_fingerprint(key)));
+        touched.extend(recomputing.into_keys());
         touched.extend(cleared);
         for (at, _) in &evaluations {
             recorder.with_ended(*at, |evaluation, _| {
@@ -6251,14 +6235,13 @@ fn evaluate_on_worker(
                 .into_iter()
                 .enumerate()
                 .map(|(position, (at, ended))| {
-                    let id = recorder.with_ended(at, |evaluation, _| evaluation.id);
                     let seen = recorder.fingerprint_reads(
                         at,
                         ended,
                         |key| reset_before(&reset, key, position),
                         |state| fingerprint_in_task(db, state),
                     );
-                    (at, id, seen)
+                    (at, seen)
                 })
                 .collect();
             return (records, touched);
@@ -6387,26 +6370,30 @@ fn reset_before(reset: &FxHashMap<HashedKey, usize>, key: &HashedKey, position: 
 }
 
 /// Runs `group`'s members in order, each resetting first the keys `resets`
-/// defers to it, and notes in `reset` the position at which each joint key
-/// and what its reset wrote was reset. Stops at the first sign that two
-/// members write a primary key not reset before either ran: a key reset as a
-/// member runs that an earlier one wrote, or a key two members wrote. Returns
-/// the evaluations, each but the last with the stamp it ended at, and the
-/// keys that stopped it (none if it ran through).
+/// defers to it, its own and the joint ones (none for a group of one), and
+/// notes in `reset` the position at which each joint key and what its reset
+/// wrote was reset. Stops at the first sign that two members write a primary
+/// key not reset before either ran: a key reset as a member runs that an
+/// earlier one wrote, or a key two members wrote. Returns the evaluations, each
+/// but the last with the stamp it ended at, and the keys that stopped it (none
+/// if it ran through).
 fn run_group<E>(
     db: &mut DbIndex,
     group: &[DerivationId],
-    own: Vec<Vec<HashedKey>>,
-    joint: Vec<Vec<HashedKey>>,
+    resets: impl IntoIterator<Item = (Vec<HashedKey>, Vec<HashedKey>)>,
     reset: &mut FxHashMap<HashedKey, usize>,
     cleared: &mut FxHashSet<HashedKey>,
-    mut evaluate: impl FnMut(&mut DbIndex, DerivationId) -> (E, Vec<HashedKey>),
+    mut evaluate: impl FnMut(&mut DbIndex, DerivationId) -> E,
+    outputs: impl Fn(&E) -> Vec<HashedKey>,
 ) -> (Vec<(E, Option<u64>)>, FxHashSet<HashedKey>) {
+    if let [member] = group {
+        return (vec![(evaluate(db, *member), None)], FxHashSet::default());
+    }
     let mut evaluations = Vec::with_capacity(group.len());
     // Each primary key written before it was reset, with the position of the
     // member that wrote it first.
     let mut writers = FxHashMap::<HashedKey, usize>::default();
-    let steps = group.iter().zip(own.into_iter().zip(joint));
+    let steps = group.iter().zip(resets);
     for (position, (member, (own, joint))) in steps.enumerate() {
         let taken = own
             .iter()
@@ -6435,9 +6422,9 @@ fn run_group<E>(
             derivation::note_written(moved.iter().cloned());
             cleared.extend(moved);
         }
-        let (evaluation, outputs) = evaluate(db, *member);
+        let evaluation = evaluate(db, *member);
         let mut found = FxHashSet::default();
-        for key in outputs
+        for key in outputs(&evaluation)
             .iter()
             .filter(|key| key.is_primary() && !reset.contains_key(*key))
         {
