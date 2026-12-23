@@ -1,16 +1,15 @@
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::FxHashMap as HashMap;
-
 use super::member_id_sort_key;
-use crate::db_index::cow_shards::Merged;
+use crate::db_index::cow_map::CowMap;
+use crate::db_index::cow_shards::{MapOf, Merged};
 use crate::db_index::derivation::{Fingerprint, fingerprint_of, mapping_back};
 use crate::{LuaMemberId, LuaMemberIndexItem, LuaMemberKey};
 
 #[allow(unused)]
 #[derive(Debug, Clone)]
 pub struct LuaOwnerMembers {
-    members: Arc<HashMap<LuaMemberKey, LuaMemberIndexItem>>,
+    members: Arc<CowMap<LuaMemberKey, LuaMemberIndexItem>>,
     // `members` is private and these four mutators are the complete id-set
     // invalidation surface: `add_member`, `get_member_mut`, `iter_mut`, and
     // `remove_member`.
@@ -81,7 +80,7 @@ fn item_fingerprint(key: &LuaMemberKey, item: &LuaMemberIndexItem) -> Fingerprin
 impl LuaOwnerMembers {
     pub fn new() -> Self {
         Self {
-            members: Arc::new(HashMap::default()),
+            members: Arc::new(CowMap::default()),
             sorted_ids_cache: OnceLock::new(),
             sorted_expr_ids_cache: OnceLock::new(),
             resolve_state: OwnerMemberStatus::UnResolved,
@@ -138,25 +137,11 @@ impl LuaOwnerMembers {
             }
             Ok(())
         };
-        let mut matched_in_frozen = 0usize;
-        for (key, value) in fork.members.iter() {
-            let before = frozen.members.get(key);
-            if before.is_some() {
-                matched_in_frozen += 1;
-            }
-            if before == Some(value) {
-                continue;
-            }
-            apply_key(merged, key, before, Some(value))?;
-        }
-        if matched_in_frozen < frozen.members.len() {
-            for (key, before) in frozen.members.iter() {
-                if fork.members.contains_key(key) {
-                    continue;
-                }
-                apply_key(merged, key, Some(before), None)?;
-            }
-        }
+        CowMap::changed(
+            Some(&*frozen.members),
+            Some(&*fork.members),
+            |key, before, value| apply_key(merged, key, before, value),
+        )?;
         if fork.resolve_state != frozen.resolve_state {
             merged.resolve_state = fork.resolve_state.clone();
         }

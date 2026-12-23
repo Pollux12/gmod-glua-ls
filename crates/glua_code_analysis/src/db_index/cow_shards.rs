@@ -2139,6 +2139,20 @@ pub(crate) fn merge_map<M: MapOf>(
     }
 
     let merged = current.get_or_insert_with(M::default);
+    M::changed(frozen, fork, |key, before, value| {
+        apply_entry(merged, key, before, value, inner)
+    })?;
+    prune(current, M::is_empty);
+    Ok(())
+}
+
+/// Visits each key whose value differs between `frozen` and `fork`, with both
+/// values, comparing every entry.
+pub(crate) fn changed_entries<M: MapOf>(
+    frozen: Option<&M>,
+    fork: Option<&M>,
+    mut visit: impl FnMut(&M::Key, Option<&M::Value>, Option<&M::Value>) -> Merged,
+) -> Merged {
     let mut matched_in_frozen = 0usize;
     if let Some(fork_map) = fork {
         for (key, value) in fork_map.iter_of() {
@@ -2146,23 +2160,20 @@ pub(crate) fn merge_map<M: MapOf>(
             if before.is_some() {
                 matched_in_frozen += 1;
             }
-            if before == Some(value) {
-                continue;
+            if before != Some(value) {
+                visit(key, before, Some(value))?;
             }
-            apply_entry(merged, key, before, Some(value), inner)?;
         }
     }
     if let Some(frozen_map) = frozen
         && matched_in_frozen < frozen_map.len_of()
     {
         for (key, before) in frozen_map.iter_of() {
-            if fork.is_some_and(|map| map.entry_of(key).is_some()) {
-                continue;
+            if fork.is_none_or(|map| map.entry_of(key).is_none()) {
+                visit(key, Some(before), None)?;
             }
-            apply_entry(merged, key, Some(before), None, inner)?;
         }
     }
-    prune(current, M::is_empty);
     Ok(())
 }
 
@@ -2177,6 +2188,16 @@ pub(crate) trait MapOf: Clone + Default {
     fn take_entry(&mut self, key: &Self::Key) -> Option<Self::Value>;
     fn drop_entry(&mut self, key: &Self::Key);
     fn is_empty(&self) -> bool;
+
+    /// [`changed_entries`], for a map that can tell what `fork`, cloned from
+    /// `frozen`, still shares with it.
+    fn changed(
+        frozen: Option<&Self>,
+        fork: Option<&Self>,
+        visit: impl FnMut(&Self::Key, Option<&Self::Value>, Option<&Self::Value>) -> Merged,
+    ) -> Merged {
+        changed_entries(frozen, fork, visit)
+    }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone + PartialEq, S: BuildHasher + Default + Clone> MapOf

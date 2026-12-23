@@ -74,6 +74,14 @@ impl SlotIds {
         }
     }
 
+    /// Whether a slot kept in [`member_id_sort_key`] order holds `id`.
+    pub(super) fn holds_sorted(&self, id: LuaMemberId) -> bool {
+        self.binary_search_by_key(&member_id_sort_key(id), |existing| {
+            member_id_sort_key(*existing)
+        })
+        .is_ok()
+    }
+
     /// Drops `id` from a slot kept in [`member_id_sort_key`] order. Returns
     /// whether it was there.
     pub(super) fn remove_sorted(&mut self, id: LuaMemberId) -> bool {

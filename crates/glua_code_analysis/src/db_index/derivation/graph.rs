@@ -3104,6 +3104,13 @@ pub struct ReaderGraph {
     file_fact_revisions: FxHashMap<FileId, u64>,
     next_file_fact_revision: u64,
     diagnosed_file_revisions: FxHashMap<FileId, u64>,
+    /// How many keys there were when [`Self::pack`] last ran.
+    packed_keys: usize,
+}
+
+fn packs_after_build() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(test) || std::env::var_os("EXP_PACK").is_some())
 }
 
 impl ReaderGraph {
@@ -3140,11 +3147,44 @@ impl ReaderGraph {
         if self.table.keys.len() < 10_000 {
             return;
         }
+        if self.table.keys.len() >= 2 * self.packed_keys && packs_after_build() {
+            self.pack();
+            return;
+        }
         self.table.keys.pages_mut().par_iter_mut().for_each(|page| {
             for slot in page.iter_mut() {
                 slot.readers.shrink_to_fit();
             }
         });
+    }
+
+    /// Moves every reader list and record into allocations of its exact size,
+    /// made one after another: a build grows them bit by bit, which leaves
+    /// them spread over half-empty allocator pages.
+    fn pack(&mut self) {
+        use rayon::prelude::*;
+        self.table.keys.pages_mut().par_iter_mut().for_each(|page| {
+            let packed = page
+                .iter()
+                .map(|slot| slot.readers.clone())
+                .collect::<Vec<_>>();
+            for (slot, readers) in page.iter_mut().zip(packed) {
+                slot.readers = readers;
+            }
+        });
+        self.derivations
+            .pages_mut()
+            .par_iter_mut()
+            .for_each(|page| {
+                let packed = page
+                    .iter()
+                    .map(|slot| slot.record.clone())
+                    .collect::<Vec<_>>();
+                for (slot, record) in page.iter_mut().zip(packed) {
+                    slot.record = record;
+                }
+            });
+        self.packed_keys = self.table.keys.len();
     }
 
     /// Frees ephemeral per-reanalysis stamp arrays when no windows are open.

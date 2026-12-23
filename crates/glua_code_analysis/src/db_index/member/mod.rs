@@ -7,6 +7,7 @@ mod lua_owner_members;
 mod slot_ids;
 mod test;
 
+use crate::db_index::cow_map::CowMap;
 use crate::db_index::cow_shards::{CowCell, CowShardSet, CowShards, ShardKey};
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -33,7 +34,7 @@ pub use lua_member_owner::LuaMemberOwner;
 /// Two of these are kept. The visible one answers lookups; the history one also
 /// keeps members a later write displaced, so a removal can still find where they
 /// were filed.
-type OwnerKeyMap = CowShards<LuaMemberOwner, HashMap<LuaMemberKey, SlotIds>>;
+type OwnerKeyMap = CowShards<LuaMemberOwner, CowMap<LuaMemberKey, SlotIds>>;
 
 /// Files `id` in its slot unless the slot already holds it.
 fn push_owner_key_id_unique(
@@ -45,8 +46,7 @@ fn push_owner_key_id_unique(
     target
         .entry(owner)
         .or_default()
-        .entry(key)
-        .or_default()
+        .get_or_default(key)
         .insert_sorted(id)
 }
 
@@ -84,6 +84,13 @@ fn remove_owner_key_id(
     key: &LuaMemberKey,
     id: LuaMemberId,
 ) -> bool {
+    let holds = target
+        .get(owner)
+        .and_then(|owner_items| owner_items.get(key))
+        .is_some_and(|member_ids| member_ids.holds_sorted(id));
+    if !holds {
+        return false;
+    }
     let Some(owner_items) = target.get_mut(owner) else {
         return false;
     };
@@ -3867,7 +3874,7 @@ impl LuaMemberIndex {
                 for key in visible
                     .iter()
                     .chain(displaced.iter())
-                    .flat_map(HashMap::keys)
+                    .flat_map(CowMap::keys)
                 {
                     note_slot_history_write(&owner, key);
                 }
@@ -3875,7 +3882,7 @@ impl LuaMemberIndex {
             for key in visible
                 .iter()
                 .chain(displaced.iter())
-                .flat_map(HashMap::keys)
+                .flat_map(CowMap::keys)
             {
                 self.preserved_co_writer_reconciled
                     .remove(&(owner.clone(), key.clone()));
