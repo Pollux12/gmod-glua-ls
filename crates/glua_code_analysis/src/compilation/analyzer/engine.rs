@@ -236,6 +236,7 @@ impl Parked {
 #[derive(Default)]
 struct Queue {
     schedule: Schedule,
+    file_tiers: Option<std::sync::Arc<[u8]>>,
     order: BTreeSet<(u8, Reason, u64, DerivationId)>,
     reasons: FxHashMap<DerivationId, Reason>,
     files: FileCounts,
@@ -243,19 +244,33 @@ struct Queue {
 
 impl Queue {
     fn new(schedule: Schedule) -> Self {
+        Self::with_tiers(schedule, None)
+    }
+
+    fn with_tiers(schedule: Schedule, file_tiers: Option<std::sync::Arc<[u8]>>) -> Self {
         Self {
             schedule,
+            file_tiers,
             ..Self::default()
         }
     }
 
+    fn file_key(&self, file_id: crate::FileId) -> u64 {
+        match self.schedule {
+            Schedule::Canonical | Schedule::Deferred => {
+                if let Some(tiers) = self.file_tiers.as_deref() {
+                    let tier = tiers.get(file_id.id as usize).copied().unwrap_or(5);
+                    ((tier as u64) << 56) | u64::from(file_id.id)
+                } else {
+                    u64::from(file_id.id)
+                }
+            }
+            Schedule::Reversed | Schedule::Shuffled(_) => self.schedule.file_key(file_id),
+        }
+    }
+
     fn entry(&self, id: DerivationId, reason: Reason) -> (u8, Reason, u64, DerivationId) {
-        (
-            id.kind.rank(),
-            reason,
-            self.schedule.file_key(id.file_id),
-            id,
-        )
+        (id.kind.rank(), reason, self.file_key(id.file_id), id)
     }
 
     /// Queues `id`; a changed entry stays changed.
@@ -324,7 +339,7 @@ impl Queue {
 
     /// Whether `file_id` has any queued entry at `rank`.
     fn has_file_at(&self, rank: u8, file_id: crate::FileId) -> bool {
-        let file_key = self.schedule.file_key(file_id);
+        let file_key = self.file_key(file_id);
         [Reason::Changed, Reason::Read].into_iter().any(|reason| {
             self.order
                 .range((rank, reason, file_key, DerivationId::floor())..)
@@ -476,6 +491,15 @@ impl Queue {
                 if count >= entries || files >= max_files {
                     return Some(file_key);
                 }
+                if self.file_tiers.is_some()
+                    && let Some(prev) = current
+                {
+                    let prev_tier = prev >> 56;
+                    let next_tier = file_key >> 56;
+                    if prev_tier <= 3 && next_tier > prev_tier {
+                        return Some(file_key);
+                    }
+                }
                 current = Some(file_key);
                 files += 1;
             }
@@ -485,7 +509,7 @@ impl Queue {
 
     /// Takes out every entry of `file_id` at `rank`.
     fn take_file_at(&mut self, rank: u8, file_id: crate::FileId) -> Vec<(DerivationId, Reason)> {
-        let file_key = self.schedule.file_key(file_id);
+        let file_key = self.file_key(file_id);
         let mut taken = Vec::new();
         for reason in [Reason::Changed, Reason::Read] {
             let ids = self
@@ -747,6 +771,7 @@ pub(crate) struct Engine {
     /// and detached installs, and resets at round, stage, focus and loop
     /// boundaries.
     superstep_sweep: Option<(u8, Option<u64>)>,
+    file_tiers: Option<std::sync::Arc<[u8]>>,
 }
 
 /// The seconds a group of each file's superstep task took at each rank, by
@@ -855,7 +880,16 @@ pub(crate) fn serial_engine() -> impl Drop {
 }
 
 impl Engine {
+    #[cfg(test)]
     pub(crate) fn new(edits: derivation::EditMaps, schedule: Schedule) -> Self {
+        Self::with_file_tiers(edits, schedule, None)
+    }
+
+    pub(crate) fn with_file_tiers(
+        edits: derivation::EditMaps,
+        schedule: Schedule,
+        file_tiers: Option<std::sync::Arc<[u8]>>,
+    ) -> Self {
         let batch_slot_notifications = true;
         #[cfg(test)]
         let batch_slot_notifications =
@@ -867,8 +901,9 @@ impl Engine {
             schedule,
             batch_slot_notifications,
             superstep,
-            worklist: Queue::new(schedule),
-            next_round: Queue::new(schedule),
+            worklist: Queue::with_tiers(schedule, file_tiers.clone()),
+            next_round: Queue::with_tiers(schedule, file_tiers.clone()),
+            file_tiers,
             to_follow: edits.clone(),
             edits,
             touched_keys: Some(FxHashSet::default()),
@@ -1080,7 +1115,7 @@ impl Engine {
             && self.superstep_sweep.is_some_and(|(rank, cut)| {
                 id.kind.rank() < rank
                     || (id.kind.rank() == rank
-                        && cut.is_none_or(|cut| self.worklist.schedule.file_key(id.file_id) < cut))
+                        && cut.is_none_or(|cut| self.worklist.file_key(id.file_id) < cut))
             })
         {
             self.next_round.insert(id, reason);
@@ -1826,7 +1861,9 @@ impl Engine {
                     break;
                 }
                 let schedule = self.next_round.schedule;
-                self.worklist = std::mem::replace(&mut self.next_round, Queue::new(schedule));
+                let tiers = self.next_round.file_tiers.clone();
+                self.worklist =
+                    std::mem::replace(&mut self.next_round, Queue::with_tiers(schedule, tiers));
                 self.cursor = None;
                 self.superstep_sweep = None;
                 self.stats.rounds += 1;
@@ -3736,8 +3773,8 @@ impl Engine {
             db.reader_graph_mut()
                 .release_held(|key| unchanged.contains(key));
             debug_assert!(self.worklist.is_empty() && self.next_round.is_empty());
-            self.worklist = Queue::new(self.schedule);
-            self.next_round = Queue::new(self.schedule);
+            self.worklist = Queue::with_tiers(self.schedule, self.file_tiers.clone());
+            self.next_round = Queue::with_tiers(self.schedule, self.file_tiers.clone());
         }
         let mut queued = 0;
         let _warm = crate::profile::PhaseGuard::new("release: warm");

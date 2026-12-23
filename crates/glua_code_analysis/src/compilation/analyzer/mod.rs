@@ -428,6 +428,53 @@ pub(crate) struct Reanalysis {
     stale: Option<Vec<FileId>>,
 }
 
+fn file_schedule_tiers(db: &DbIndex) -> std::sync::Arc<[u8]> {
+    let module_index = db.get_module_index();
+    let vfs = db.get_vfs();
+    let file_ids = vfs.get_all_file_ids();
+    let max_id = file_ids
+        .iter()
+        .map(|file_id| file_id.id as usize)
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut tiers = vec![5u8; max_id];
+    for file_id in file_ids {
+        let workspace_kind = module_index
+            .get_workspace_id(file_id)
+            .map(|id| module_index.get_workspace_kind(id));
+        let tier = match workspace_kind {
+            Some(crate::WorkspaceKind::Std) => 0,
+            Some(crate::WorkspaceKind::Library | crate::WorkspaceKind::Remote) => 1,
+            _ => match vfs.get_file_path(&file_id) {
+                Some(path) => {
+                    let normalized = path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    let file_name = normalized.rsplit('/').next().unwrap_or("");
+                    if normalized.contains("/lua/includes/") {
+                        2
+                    } else if normalized.contains("/gamemodes/base/") {
+                        3
+                    } else if normalized.contains("/gamemodes/sandbox/")
+                        || normalized.contains("/lua/autorun/")
+                        || normalized.contains("/lua/derma/")
+                        || file_name == "shared.lua"
+                        || file_name.starts_with("sh_")
+                    {
+                        4
+                    } else {
+                        5
+                    }
+                }
+                None => 5,
+            },
+        };
+        tiers[file_id.id as usize] = tier;
+    }
+    tiers.into()
+}
+
 impl Reanalysis {
     /// Starts re-analysing `file_ids`: rebuilds their source layers and
     /// queues their derivations and whatever read a fact that moved.
@@ -439,7 +486,9 @@ impl Reanalysis {
         mut scopes: ScopesCache,
         interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        let mut engine = engine::Engine::new(edits, schedule);
+        let tiers = (schedule == engine::Schedule::Canonical && file_ids.len() >= 16)
+            .then(|| file_schedule_tiers(db));
+        let mut engine = engine::Engine::with_file_tiers(edits, schedule, tiers);
         engine.interrupt_with(interrupt);
         let pass = start_pass(db, &mut engine, file_ids, &mut scopes, HashSet::default());
         let mut reanalysis = Self {
