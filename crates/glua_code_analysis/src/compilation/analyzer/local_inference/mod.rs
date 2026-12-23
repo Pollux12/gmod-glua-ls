@@ -33,21 +33,7 @@ use crate::db_index::derivation::{self, Provenance, Reuse};
 
 #[cfg(test)]
 thread_local! {
-    static TEST_LOCAL_FALLBACK_MEMO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static MEMO_UNGUARDED_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn exp_local_fallback_memo() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_LOCAL_FALLBACK_MEMO.with(std::cell::Cell::get) {
-        return enabled;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("EXP_LOCAL_FALLBACK_MEMO")
-            .ok()
-            .is_some_and(|value| value != "0" && !value.is_empty())
-    })
 }
 
 fn cache_view_gates(cache: &LuaInferCache) -> derivation::Gates {

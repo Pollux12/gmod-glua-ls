@@ -3191,11 +3191,6 @@ pub struct ReaderGraph {
     packed_keys: usize,
 }
 
-fn packs_after_build() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| cfg!(test) || std::env::var_os("EXP_PACK").is_some())
-}
-
 impl ReaderGraph {
     pub(crate) fn file_fact_revision(&self, file_id: FileId) -> u64 {
         self.file_fact_revisions.get(&file_id).copied().unwrap_or(0)
@@ -3230,7 +3225,7 @@ impl ReaderGraph {
         if self.table.keys.len() < 10_000 {
             return;
         }
-        if self.table.keys.len() >= 2 * self.packed_keys && packs_after_build() {
+        if self.table.keys.len() >= 2 * self.packed_keys {
             self.pack();
             return;
         }
@@ -3925,38 +3920,7 @@ impl ReaderGraph {
                     }
                     prepared
                 });
-                if files_in_parts() {
-                    self.file_prepared(prepared, released, dropped_producers.as_deref_mut());
-                    continue;
-                }
-                let (derivations, table) = (&self.derivations, &self.table);
-                let diffed = crate::profile::phase("records: kept diff", || {
-                    prepared
-                        .into_par_iter()
-                        .map(|prepared| {
-                            let old = derivations[prepared.deriv as usize].record.as_ref();
-                            prepared.diff(old, Some(table))
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let ops = crate::profile::phase("records: kept finish", || {
-                    diffed
-                        .into_iter()
-                        .map(|diffed| {
-                            self.finish_kept(
-                                diffed,
-                                released,
-                                Some(&mut unsorted_files),
-                                false,
-                                dropped_producers.as_deref_mut(),
-                            )
-                            .1
-                        })
-                        .collect::<Vec<_>>()
-                });
-                crate::profile::phase("records: apply reader ops", || {
-                    apply_reader_ops(&mut self.table.keys, ops)
-                });
+                self.file_prepared(prepared, released, dropped_producers.as_deref_mut());
             }
         } else {
             let mut ops = Vec::with_capacity(records.len());
@@ -4860,249 +4824,9 @@ impl ReaderGraph {
         &self,
         roots: impl IntoIterator<Item = DerivationId>,
         follows: impl Fn(DerivationKind) -> bool + Sync,
-        mut selects: impl FnMut(&[DerivationId]) -> bool,
+        selects: impl FnMut(&[DerivationId]) -> bool,
     ) -> Vec<Vec<DerivationId>> {
-        if loops_along_writes() {
-            return self.read_loops_along_writes(roots, follows, selects, NODES_PER_JOB);
-        }
-        // Tarjan's algorithm along reads, from each root not yet visited,
-        // restricted to derivations downstream of `roots`. Forward BFS uses
-        // compact bitsets and Tarjan reads producers directly from the key
-        // table, assigning dense local indices only to visited derivations.
-        struct Visit {
-            local: u32,
-            start: usize,
-            next: usize,
-        }
-        let roots = roots
-            .into_iter()
-            .filter_map(|root| self.deriv_slot(&root))
-            .collect::<Vec<_>>();
-        if roots.is_empty() {
-            return Vec::new();
-        }
-        let mut downstream_derivs = vec![0u64; self.derivations.len().div_ceil(64)];
-        let mut pending = Vec::<DerivIdx>::with_capacity(roots.len());
-        let mut reachable_count = 0usize;
-        for &root in &roots {
-            let word = &mut downstream_derivs[root as usize >> 6];
-            let mask = 1u64 << (root & 63);
-            if *word & mask == 0 {
-                *word |= mask;
-                reachable_count += 1;
-                pending.push(root);
-            }
-        }
-        let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
-        let mut interesting = vec![0u64; self.table.keys.len().div_ceil(64)];
-        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
-        while let Some(deriv) = pending.pop() {
-            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
-                continue;
-            };
-            for output in record.outputs() {
-                let word = &mut seen_slots[output as usize >> 6];
-                let mask = 1u64 << (output & 63);
-                if *word & mask != 0 {
-                    continue;
-                }
-                *word |= mask;
-                interesting[output as usize >> 6] |= mask;
-                let derived = self.table.derived_slots(output);
-                for &d in derived {
-                    interesting[d as usize >> 6] |= 1u64 << (d & 63);
-                    derived_to_base.insert(d, output);
-                }
-                for &slot in std::iter::once(&output).chain(derived) {
-                    for (_, readers) in self.table.keys[slot as usize].readers.groups() {
-                        for reader in readers.iter() {
-                            let w = &mut downstream_derivs[reader as usize >> 6];
-                            let m = 1u64 << (reader & 63);
-                            if *w & m == 0 && follows(self.derivations[reader as usize].id.kind) {
-                                *w |= m;
-                                reachable_count += 1;
-                                pending.push(reader);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if reachable_count < 2 {
-            return Vec::new();
-        }
-        let producers_read_by = |deriv: DerivIdx, producers: &mut Vec<DerivIdx>| {
-            producers.clear();
-            let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
-                return;
-            };
-            let has_derived = !derived_to_base.is_empty();
-            for slot in record.reads() {
-                let word_idx = slot as usize >> 6;
-                let mask = 1u64 << (slot & 63);
-                if interesting[word_idx] & mask == 0 {
-                    continue;
-                }
-                if seen_slots[word_idx] & mask != 0 {
-                    for p in self.table.producers(slot) {
-                        if p != deriv
-                            && (downstream_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0
-                        {
-                            producers.push(p);
-                        }
-                    }
-                }
-                if has_derived && let Some(&base) = derived_to_base.get(&slot) {
-                    for p in self.table.producers(base) {
-                        if p != deriv
-                            && (downstream_derivs[p as usize >> 6] & (1u64 << (p & 63))) != 0
-                        {
-                            producers.push(p);
-                        }
-                    }
-                }
-            }
-            producers.sort_unstable();
-            producers.dedup();
-        };
-        let mut tarjan_id = FxHashMap::<DerivIdx, u32>::default();
-        let mut local_to_deriv = Vec::<DerivIdx>::new();
-        let mut order = Vec::<(u32, u32)>::new();
-        let mut next_index = 0u32;
-        let mut stack = Vec::<u32>::new();
-        let mut on_stack = Vec::<bool>::new();
-        let mut loops = Vec::new();
-        let mut component_of = Vec::<usize>::new();
-        let mut downstream = Vec::<bool>::new();
-        let mut reads_selected = Vec::<bool>::new();
-        let mut calls = Vec::new();
-        let mut members = Vec::new();
-        let mut producers = Vec::new();
-        let mut producer_stack = Vec::<DerivIdx>::new();
-        let mut visit = |deriv: DerivIdx,
-                         tarjan_id: &mut FxHashMap<DerivIdx, u32>,
-                         local_to_deriv: &mut Vec<DerivIdx>,
-                         order: &mut Vec<(u32, u32)>,
-                         next_index: &mut u32,
-                         stack: &mut Vec<u32>,
-                         on_stack: &mut Vec<bool>,
-                         component_of: &mut Vec<usize>,
-                         reads_selected: &mut Vec<bool>,
-                         producer_stack: &mut Vec<DerivIdx>| {
-            let local = u32::try_from(local_to_deriv.len()).expect("fewer than 2^32 derivations");
-            tarjan_id.insert(deriv, local);
-            local_to_deriv.push(deriv);
-            order.push((*next_index, *next_index));
-            *next_index += 1;
-            stack.push(local);
-            on_stack.push(true);
-            component_of.push(usize::MAX);
-            reads_selected.push(false);
-            producers_read_by(deriv, &mut producers);
-            let start = producer_stack.len();
-            producer_stack.extend_from_slice(&producers);
-            Visit {
-                local,
-                start,
-                next: start,
-            }
-        };
-        for root in roots {
-            if tarjan_id.contains_key(&root) {
-                continue;
-            }
-            calls.push(visit(
-                root,
-                &mut tarjan_id,
-                &mut local_to_deriv,
-                &mut order,
-                &mut next_index,
-                &mut stack,
-                &mut on_stack,
-                &mut component_of,
-                &mut reads_selected,
-                &mut producer_stack,
-            ));
-            while let Some(top) = calls.last_mut() {
-                if let Some(producer) = producer_stack.get(top.next).copied() {
-                    top.next += 1;
-                    let reader = top.local as usize;
-                    if let Some(&producer_local) = tarjan_id.get(&producer) {
-                        let producer_index = producer_local as usize;
-                        if on_stack[producer_index] {
-                            order[reader].1 = order[reader].1.min(order[producer_index].0);
-                        } else if downstream[component_of[producer_index]] {
-                            reads_selected[reader] = true;
-                        }
-                    } else {
-                        let call = visit(
-                            producer,
-                            &mut tarjan_id,
-                            &mut local_to_deriv,
-                            &mut order,
-                            &mut next_index,
-                            &mut stack,
-                            &mut on_stack,
-                            &mut component_of,
-                            &mut reads_selected,
-                            &mut producer_stack,
-                        );
-                        calls.push(call);
-                    }
-                    continue;
-                }
-                let finished = calls.pop().expect("a call");
-                producer_stack.truncate(finished.start);
-                let (index, low) = order[finished.local as usize];
-                if let Some(parent) = calls.last() {
-                    let parent_low = &mut order[parent.local as usize].1;
-                    *parent_low = (*parent_low).min(low);
-                }
-                if index != low {
-                    continue;
-                }
-                members.clear();
-                loop {
-                    let member = stack.pop().expect("on the stack");
-                    on_stack[member as usize] = false;
-                    members.push(member);
-                    if member == finished.local {
-                        break;
-                    }
-                }
-                let component_index = downstream.len();
-                for member in &members {
-                    component_of[*member as usize] = component_index;
-                }
-                let upstream_selected = members
-                    .iter()
-                    .any(|member| reads_selected[*member as usize]);
-                let mut component = Vec::new();
-                let selected = if members.len() > 1 {
-                    component = members
-                        .iter()
-                        .map(|member| {
-                            self.derivations[local_to_deriv[*member as usize] as usize].id
-                        })
-                        .collect();
-                    component.sort_unstable();
-                    selects(&component)
-                } else {
-                    false
-                };
-                downstream.push(upstream_selected || selected);
-                if selected && !upstream_selected {
-                    loops.push(component);
-                }
-                if (upstream_selected || selected)
-                    && let Some(parent) = calls.last()
-                {
-                    reads_selected[parent.local as usize] = true;
-                }
-            }
-        }
-        loops.sort_unstable();
-        loops
+        self.read_loops_along_writes(roots, follows, selects, NODES_PER_JOB)
     }
 
     /// [`Self::read_loops`] along what each derivation writes: worker threads
@@ -6009,11 +5733,6 @@ impl WrittenWalk {
     }
 }
 
-fn loops_along_writes() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("EXP_LOOPS").is_some())
-}
-
 /// A record whose derivation and outputs are interned, to diff against the
 /// record it replaces.
 struct PreparedRecord {
@@ -6214,11 +5933,6 @@ fn count_foreign(
             }
         }
     }
-}
-
-fn files_in_parts() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("EXP_FILE_PARTS").is_some())
 }
 
 /// The runs of `slots` that `changes`, sorted by the slot `slot_of` gives

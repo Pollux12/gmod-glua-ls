@@ -369,12 +369,6 @@ impl Recipes {
 
 const CACHE_SHARDS: usize = 64;
 
-fn drop_with_task() -> bool {
-    static DROP: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("EXP_DROP_TASK").is_some());
-    *DROP
-}
-
 struct ActiveFileTask {
     file_id: FileId,
     cache: Option<crate::LuaInferCache>,
@@ -876,9 +870,7 @@ impl super::engine::Recipe for Recipes {
                             .as_mut()
                             .and_then(|ctx| ctx.infer_manager.take_file(task.file_id))
                     });
-                    if let Some(mut cache) = cache
-                        && !drop_with_task()
-                    {
+                    if let Some(mut cache) = cache {
                         cache.park();
                         self.recipes
                             .cache_shard(task.file_id)
@@ -984,15 +976,12 @@ impl super::engine::Recipe for Recipes {
                 if !guesses_locals(db) {
                     return;
                 }
-                let mut memo = local_inference::exp_local_fallback_memo()
-                    .then(|| self.take_local_fallback_memo(id.file_id));
+                let mut memo = self.take_local_fallback_memo(id.file_id);
                 let (mut cache, from_task) = self.take_active_cache(id.file_id);
-                let scan = local_inference::scan_file(db, &mut cache, id.file_id, memo.as_mut());
+                let scan = local_inference::scan_file(db, &mut cache, id.file_id, Some(&mut memo));
                 self.return_active_cache(id.file_id, cache, from_task);
                 if scan.is_idle() {
-                    if let Some(memo) = memo {
-                        self.store_local_fallback_memo(id.file_id, memo);
-                    }
+                    self.store_local_fallback_memo(id.file_id, memo);
                     return;
                 }
                 let evidence = scan.into_evidence();
@@ -1000,11 +989,9 @@ impl super::engine::Recipe for Recipes {
                     if let Some(evidence) = evidence {
                         local_inference::publish_unguarded_children(db, context, evidence);
                     }
-                    local_inference::stabilize_unknown_locals(db, context, memo.as_mut());
+                    local_inference::stabilize_unknown_locals(db, context, Some(&mut memo));
                 });
-                if let Some(memo) = memo {
-                    self.store_local_fallback_memo(id.file_id, memo);
-                }
+                self.store_local_fallback_memo(id.file_id, memo);
             }
             DerivationKind::GmodHelperScan
             | DerivationKind::ValidGuardScan

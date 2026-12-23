@@ -2887,13 +2887,11 @@ pub(crate) fn infer_global_type_cached(
     name: &str,
 ) -> InferResult {
     let file_id = cache.get_file_id();
-    if !crate::experiments::global_types()
-        || call_offset.is_some_and(|offset| {
-            db.get_module_index()
-                .get_legacy_module_env_at(file_id, offset)
-                .is_some()
-        })
-    {
+    if call_offset.is_some_and(|offset| {
+        db.get_module_index()
+            .get_legacy_module_env_at(file_id, offset)
+            .is_some()
+    }) {
         return infer_global_type(db, Some(file_id), call_offset, name);
     }
     let states = call_offset

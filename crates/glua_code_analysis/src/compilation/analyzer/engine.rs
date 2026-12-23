@@ -229,22 +229,6 @@ impl Parked {
     }
 }
 
-const LEVEL_STRIDE: u8 = 45;
-
-pub(super) fn exp_tier() -> u8 {
-    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
-        std::env::var("EXP_TIER")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0)
-    });
-    *MODE
-}
-
-fn exp_tier_phases() -> u8 {
-    exp_tier().saturating_sub(1)
-}
-
 /// Queued derivations in the order a round takes them.
 #[derive(Default)]
 struct Queue {
@@ -282,33 +266,8 @@ impl Queue {
         }
     }
 
-    fn level(&self, id: DerivationId) -> u8 {
-        let phases = exp_tier_phases();
-        if phases == 0 || id.file_id == crate::FileId::VIRTUAL {
-            return id.kind.rank()
-                + if phases > 0 && self.file_tiers.is_some() {
-                    phases * LEVEL_STRIDE
-                } else {
-                    0
-                };
-        }
-        match self.file_tiers.as_deref() {
-            Some(tiers) => {
-                let tier = tiers.get(id.file_id.id as usize).copied().unwrap_or(5);
-                tier.saturating_sub(1).min(phases) * LEVEL_STRIDE + id.kind.rank()
-            }
-            None => id.kind.rank(),
-        }
-    }
-
-    /// The entries of phases before that of `level`.
-    fn holds_before_phase_of(&self, level: u8) -> bool {
-        self.first_rank()
-            .is_some_and(|first| first / LEVEL_STRIDE < level / LEVEL_STRIDE)
-    }
-
     fn entry(&self, id: DerivationId, reason: Reason) -> (u8, Reason, u64, DerivationId) {
-        (self.level(id), reason, self.file_key(id.file_id), id)
+        (id.kind.rank(), reason, self.file_key(id.file_id), id)
     }
 
     /// Queues `id`; a changed entry stays changed.
@@ -373,15 +332,6 @@ impl Queue {
     /// The rank of the first queued entry.
     fn first_rank(&self) -> Option<u8> {
         self.order.first().map(|(rank, ..)| *rank)
-    }
-
-    fn drain_into(&mut self, target: &mut Self) {
-        let entries = std::mem::take(&mut self.order);
-        self.reasons.clear();
-        self.files = FileCounts::default();
-        for (_, reason, _, id) in entries {
-            target.insert(id, reason);
-        }
     }
 
     /// Whether `file_id` has any queued entry at `rank`.
@@ -906,9 +856,6 @@ thread_local! {
     static TEST_SLOT_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_SUPERSTEP: std::cell::Cell<Option<SuperstepMode>> = const { std::cell::Cell::new(None) };
     static TEST_SUPERSTEP_ENTRIES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static TEST_SETTLE_RANK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_SKIP_COLD_WIDENED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_SETTLE_FILE_TASK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Until the guard drops, engines this thread creates run the serial engine.
@@ -1141,8 +1088,8 @@ impl Engine {
             && self.task != Some(id.file_id)
             && !self.cycle_members.contains(&id)
             && self.superstep_sweep.is_some_and(|(rank, cut)| {
-                self.worklist.level(id) < rank
-                    || (self.worklist.level(id) == rank
+                id.kind.rank() < rank
+                    || (id.kind.rank() == rank
                         && cut.is_none_or(|cut| self.worklist.file_key(id.file_id) < cut))
             })
         {
@@ -1153,9 +1100,7 @@ impl Engine {
             self.worklist.insert(id, reason);
             return;
         };
-        if self.worklist.schedule == Schedule::Deferred
-            || self.worklist.level(id) < self.worklist.level(cursor)
-        {
+        if self.worklist.schedule == Schedule::Deferred || id.kind.rank() < cursor.kind.rank() {
             self.next_round.insert(id, reason);
         } else if cursor_reason.is_some_and(|cursor_reason| {
             !self.cycle_members.contains(&id)
@@ -1165,18 +1110,6 @@ impl Engine {
             self.next_round.insert(id, reason);
         } else {
             self.worklist.insert(id, reason);
-        }
-    }
-
-    pub(super) fn set_file_tiers(&mut self, tiers: std::sync::Arc<[u8]>) {
-        self.file_tiers = Some(tiers.clone());
-        for queue in [&mut self.worklist, &mut self.next_round] {
-            let schedule = queue.schedule;
-            let previous =
-                std::mem::replace(queue, Queue::with_tiers(schedule, Some(tiers.clone())));
-            for (id, reason) in previous.reasons {
-                queue.insert(id, reason);
-            }
         }
     }
 
@@ -1842,29 +1775,8 @@ impl Engine {
             self.file_queries(db);
             let interrupted = slice.yields() && self.interrupted();
             let on_workers = self.superstep == SuperstepMode::Workers && !self.serial_stage;
-            if exp_tier_phases() > 0
-                && self.carried.is_empty()
-                && let Some(first) = self.worklist.first_rank()
-                && self.next_round.holds_before_phase_of(first)
-            {
-                while self.next_round.holds_before_phase_of(first) {
-                    if let Some((id, reason)) = self.next_round.pop_first() {
-                        self.worklist.insert(id, reason);
-                    }
-                }
-                self.cursor = None;
-                self.superstep_sweep = None;
-            }
             if !on_workers {
                 self.requeue_carried();
-            }
-            if !interrupted
-                && exp_settle_rank()
-                && self.carried.is_empty()
-                && self.schedule != Schedule::Deferred
-                && self.settle_lower_rank_before_advancing(db)
-            {
-                continue;
             }
             let superstep_due = on_workers
                 && (!self.carried.is_empty()
@@ -1979,46 +1891,6 @@ impl Engine {
         true
     }
 
-    fn settle_lower_rank_before_advancing(&mut self, db: &DbIndex) -> bool {
-        let Some(work_rank) = self.worklist.first_rank() else {
-            return false;
-        };
-        let rank_advanced = self
-            .superstep_sweep
-            .is_some_and(|(rank, _)| rank < work_rank)
-            || self
-                .cursor
-                .is_some_and(|(id, _)| self.worklist.level(id) < work_rank);
-        if rank_advanced && !self.pending_slot_notifications.is_empty() {
-            self.flush_slot_notifications(db);
-            if self
-                .worklist
-                .first_rank()
-                .is_some_and(|rank| rank < work_rank)
-            {
-                return true;
-            }
-        }
-        let Some(work_rank) = self.worklist.first_rank() else {
-            return false;
-        };
-        let Some(back_rank) = self.next_round.first_rank() else {
-            return false;
-        };
-        if back_rank >= work_rank {
-            return false;
-        }
-        if !self.pending_slot_notifications.is_empty() {
-            self.flush_slot_notifications(db);
-        }
-        self.next_round.drain_into(&mut self.worklist);
-        self.cursor = None;
-        self.superstep_sweep = None;
-        self.stats.rounds += 1;
-        self.stats.round_started(self.worklist.order.len());
-        true
-    }
-
     /// Under `GLUALS_CHECK_SETTLED`, prints every derivation a settled run
     /// left with a read that no longer holds: a reader the run failed to
     /// queue.
@@ -2122,7 +1994,7 @@ impl Engine {
             self.requeue(serial);
             let rank = plans
                 .first()
-                .map(|plan| self.worklist.level(plan.groups[0].members[0]))?;
+                .map(|plan| plan.groups[0].members[0].kind.rank())?;
             self.stats.supersteps += 1;
             return Some(Superstep {
                 rank,
@@ -2146,11 +2018,11 @@ impl Engine {
         let entries_limit = {
             #[cfg(test)]
             {
-                TEST_SUPERSTEP_ENTRIES.with(|limit| limit.get().unwrap_or(superstep_entries()))
+                TEST_SUPERSTEP_ENTRIES.with(|limit| limit.get().unwrap_or(SUPERSTEP_ENTRIES))
             }
             #[cfg(not(test))]
             {
-                superstep_entries()
+                SUPERSTEP_ENTRIES
             }
         };
         let (taken, cut) = crate::profile::phase("dispatch: take rank", || {
@@ -2205,9 +2077,9 @@ impl Engine {
                 }
             }
             if !groups.is_empty() {
-                let shard_min = if rank % LEVEL_STRIDE == DerivationKind::DynamicFieldWrite.rank() {
+                let shard_min = if rank == DerivationKind::DynamicFieldWrite.rank() {
                     Some((32usize, 16usize))
-                } else if rank % LEVEL_STRIDE == DerivationKind::CallTarget.rank() {
+                } else if rank == DerivationKind::CallTarget.rank() {
                     Some((192usize, 128usize))
                 } else {
                     None
@@ -2322,7 +2194,7 @@ impl Engine {
                     && !self.next_round.has_file_at(rank, file_id)
             });
             if !touched_files.is_empty() {
-                recipe.release_file_caches(rank % LEVEL_STRIDE, &touched_files);
+                recipe.release_file_caches(rank, &touched_files);
             }
         }
     }
@@ -2807,26 +2679,20 @@ impl Engine {
         });
         drop(checking);
         let _after = crate::profile::PhaseGuard::new("superstep: after");
-        let skip_cold = exp_skip_cold_widened();
-        let cold_pos = if skip_cold {
-            let mut pos = FxHashMap::<DerivationId, (usize, usize, usize)>::default();
-            for (task_idx, (_, groups, _, _, conflicted)) in tasks.iter().enumerate() {
-                if *conflicted {
+        let mut cold_pos = FxHashMap::<DerivationId, (usize, usize, usize)>::default();
+        for (task_idx, (_, groups, _, _, conflicted)) in tasks.iter().enumerate() {
+            if *conflicted {
+                continue;
+            }
+            for group in groups {
+                if group.reran_in_task || !group.all_fresh {
                     continue;
                 }
-                for group in groups {
-                    if group.reran_in_task || !group.all_fresh {
-                        continue;
-                    }
-                    for (member_idx, &member) in group.members.iter().enumerate() {
-                        pos.insert(member, (task_idx, group.exec_seq, member_idx));
-                    }
+                for (member_idx, &member) in group.members.iter().enumerate() {
+                    cold_pos.insert(member, (task_idx, group.exec_seq, member_idx));
                 }
             }
-            pos
-        } else {
-            FxHashMap::default()
-        };
+        }
         let widened = tasks
             .par_iter()
             .enumerate()
@@ -2835,8 +2701,7 @@ impl Engine {
                     .iter()
                     .filter(|group| {
                         widened(db, &group.members)
-                            && !(skip_cold
-                                && !*conflicted
+                            && !(!*conflicted
                                 && cold_group_already_canonical(
                                     db,
                                     task_idx,
@@ -3077,7 +2942,7 @@ impl Engine {
         file_id: crate::FileId,
         entries: Vec<(DerivationId, Reason)>,
     ) -> Vec<DerivationId> {
-        let mut local = Queue::with_tiers(self.worklist.schedule, self.file_tiers.clone());
+        let mut local = Queue::new(self.worklist.schedule);
         for (id, reason) in entries {
             if !self.ran_in_root_list(id) {
                 local.insert(id, reason);
@@ -5957,7 +5822,7 @@ fn run_task_on_worker(
     let mut db = frozen.task_fork();
     let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
-    let settle_task = exp_settle_file_task() && plan.groups.len() > 1;
+    let settle_task = plan.groups.len() > 1;
     let mut groups = Vec::with_capacity(plan.groups.len());
     let mut committed = CommittedRuns::default();
     super::parallel::in_task(&plan.files(), || {
@@ -6689,23 +6554,10 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// bounds what it holds.
 const SUPERSTEP_ENTRIES: usize = 16_384;
 
-fn superstep_entries() -> usize {
-    static ENTRIES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ENTRIES.get_or_init(|| {
-        std::env::var("EXP_SUPERSTEP_ENTRIES")
-            .ok()
-            .and_then(|entries| entries.parse().ok())
-            .unwrap_or(SUPERSTEP_ENTRIES)
-    })
-}
-
 /// Whether a superstep at `rank` lets go of the memos of the files it finished
 /// before it installs what they wrote, rather than after.
 fn releases_before_install(rank: u8) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("EXP_EARLY_RELEASE").is_some())
-        && rank != DerivationKind::DynamicFieldWrite.rank()
-        && rank != DerivationKind::NetFlows.rank()
+    rank != DerivationKind::DynamicFieldWrite.rank() && rank != DerivationKind::NetFlows.rank()
 }
 
 /// The distinct files one worker superstep takes at most.
@@ -6763,45 +6615,6 @@ fn superstep_mode() -> SuperstepMode {
     *MODE.get_or_init(|| match std::env::var("GLUALS_SUPERSTEP").as_deref() {
         Ok("off") => SuperstepMode::Off,
         _ => SuperstepMode::Workers,
-    })
-}
-
-fn exp_settle_rank() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_SETTLE_RANK.with(std::cell::Cell::get) {
-        return enabled;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("EXP_SETTLE_RANK")
-            .ok()
-            .is_some_and(|value| value != "0" && !value.is_empty())
-    })
-}
-
-fn exp_skip_cold_widened() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_SKIP_COLD_WIDENED.with(std::cell::Cell::get) {
-        return enabled;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("EXP_SKIP_COLD_WIDENED")
-            .ok()
-            .is_some_and(|value| value != "0" && !value.is_empty())
-    })
-}
-
-fn exp_settle_file_task() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_SETTLE_FILE_TASK.with(std::cell::Cell::get) {
-        return enabled;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("EXP_SETTLE_FILE_TASK")
-            .ok()
-            .is_some_and(|value| value != "0" && !value.is_empty())
     })
 }
 
@@ -9363,130 +9176,7 @@ function holder.receiver:Use() end
     }
 
     #[test]
-    fn settle_rank_finishes_lower_rank_before_running_higher_rank() {
-        struct DownstreamRank {
-            first_file: FileId,
-            second_file: FileId,
-        }
-
-        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
-            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
-        }
-
-        impl Recipe for DownstreamRank {
-            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
-                match id.kind {
-                    DerivationKind::LocalStat if id.file_id == self.first_file => {
-                        let value = db
-                            .get_type_index()
-                            .get_type_cache(&owner_in(self.second_file, 0))
-                            .map(|cache| cache.as_type().clone())
-                            .unwrap_or(LuaType::Unknown);
-                        db.get_type_index_mut().force_bind_type(
-                            owner_in(self.first_file, 0),
-                            LuaTypeCache::InferType(value),
-                        );
-                    }
-                    DerivationKind::LocalStat => {
-                        db.get_type_index_mut().force_bind_type(
-                            owner_in(self.second_file, 0),
-                            LuaTypeCache::InferType(text("settled")),
-                        );
-                    }
-                    DerivationKind::ChunkReturn => {
-                        let value = db
-                            .get_type_index()
-                            .get_type_cache(&owner_in(self.first_file, 0))
-                            .map(|cache| cache.as_type().clone())
-                            .unwrap_or(LuaType::Unknown);
-                        db.get_type_index_mut().force_bind_type(
-                            owner_in(id.file_id, 1),
-                            LuaTypeCache::InferType(value),
-                        );
-                    }
-                    other => unreachable!("unexpected kind {other:?}"),
-                }
-            }
-
-            fn splits(&self, _: DerivationKind) -> bool {
-                false
-            }
-
-            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
-                unreachable!()
-            }
-
-            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
-                unreachable!()
-            }
-        }
-
-        let run_case = |settle_rank: bool, schedule: Schedule| {
-            let _flag = {
-                TEST_SETTLE_RANK.with(|flag| flag.set(Some(settle_rank)));
-                OnDrop(|| TEST_SETTLE_RANK.with(|flag| flag.set(None)))
-            };
-            let mut ws = VirtualWorkspace::new();
-            let first = ws.def_file("lua/autorun/a.lua", "local x = 1\n");
-            let second = ws.def_file("lua/autorun/b.lua", "local y = 1\n");
-            let recipe = DownstreamRank {
-                first_file: first,
-                second_file: second,
-            };
-            let db = ws.get_db_mut();
-            let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
-            engine.changed(statement_in(first, 0));
-            engine.changed(statement_in(second, 0));
-            engine.changed(DerivationId::new(
-                DerivationKind::ChunkReturn,
-                first,
-                LuaSyntaxId::new(
-                    LuaSyntaxKind::Chunk.into(),
-                    TextRange::new(TextSize::new(0), TextSize::new(1)),
-                ),
-            ));
-            engine.changed(DerivationId::new(
-                DerivationKind::ChunkReturn,
-                second,
-                LuaSyntaxId::new(
-                    LuaSyntaxKind::Chunk.into(),
-                    TextRange::new(TextSize::new(0), TextSize::new(1)),
-                ),
-            ));
-            engine.open(db);
-            assert!(engine.run(db, &recipe, Slice::Whole));
-            let settled = db
-                .get_type_index()
-                .get_type_cache(&owner_in(first, 1))
-                .map(|cache| cache.as_type().clone());
-            (
-                engine.stats.evaluations(DerivationKind::ChunkReturn),
-                settled,
-            )
-        };
-
-        for schedule in [
-            Schedule::Canonical,
-            Schedule::Reversed,
-            Schedule::Shuffled(7),
-        ] {
-            let (base_evals, base_ty) = run_case(false, schedule);
-            let (opt_evals, opt_ty) = run_case(true, schedule);
-            assert_eq!(opt_ty, base_ty, "{schedule:?}");
-            assert_eq!(opt_ty, Some(text("settled")), "{schedule:?}");
-            assert_eq!(
-                opt_evals, 2,
-                "{schedule:?} should run ChunkReturn once per file"
-            );
-            assert!(
-                base_evals >= opt_evals,
-                "{schedule:?} baseline={base_evals} opt={opt_evals}"
-            );
-        }
-    }
-
-    #[test]
-    fn skip_cold_widened_avoids_rerunning_same_task_canonical_co_producers() {
+    fn co_producers_run_in_one_task_settle_on_what_all_of_them_write() {
         struct SameFileCoProducers {
             file_a: FileId,
             file_b: FileId,
@@ -9537,11 +9227,7 @@ function holder.receiver:Use() end
             }
         }
 
-        let run_case = |skip_cold: bool, second_widens: bool, schedule: Schedule| {
-            let _flag = {
-                TEST_SKIP_COLD_WIDENED.with(|flag| flag.set(Some(skip_cold)));
-                OnDrop(|| TEST_SKIP_COLD_WIDENED.with(|flag| flag.set(None)))
-            };
+        let run_case = |second_widens: bool, schedule: Schedule| {
             let mut ws = VirtualWorkspace::new();
             let file_a = ws.def_file("lua/autorun/a.lua", "local x = 1\nx = 2\n");
             let file_b = ws.def_file("lua/autorun/b.lua", "local y = 1\n");
@@ -9566,34 +9252,22 @@ function holder.receiver:Use() end
             engine.changed(statement_in(file_b, 0));
             engine.open(db);
             assert!(engine.run(db, &recipe, Slice::Whole));
-            let settled = db
-                .get_type_index()
+            db.get_type_index()
                 .get_type_cache(&owner_in(file_a, 0))
-                .map(|cache| cache.as_type().clone());
-            (
-                engine.stats.evaluations(DerivationKind::LocalStat)
-                    + engine.stats.evaluations(DerivationKind::AssignStat),
-                settled,
-            )
+                .map(|cache| cache.as_type().clone())
         };
 
         for schedule in [Schedule::Canonical, Schedule::Reversed] {
-            let (base_same, base_ty) = run_case(false, false, schedule);
-            let (opt_same, opt_ty) = run_case(true, false, schedule);
-            assert_eq!(opt_ty, base_ty, "{schedule:?}");
-            assert_eq!(opt_ty, Some(LuaType::Number), "{schedule:?}");
             assert_eq!(
-                opt_same, 3,
-                "{schedule:?} should evaluate each statement once"
+                run_case(false, schedule),
+                Some(LuaType::Number),
+                "{schedule:?}"
             );
-            assert!(
-                base_same > opt_same,
-                "{schedule:?} base={base_same} opt={opt_same}"
+            assert_eq!(
+                run_case(true, schedule),
+                Some(LuaType::from_vec(vec![LuaType::Number, LuaType::String])),
+                "{schedule:?} widening"
             );
-
-            let (_, base_wide_ty) = run_case(false, true, schedule);
-            let (_, opt_wide_ty) = run_case(true, true, schedule);
-            assert_eq!(opt_wide_ty, base_wide_ty, "{schedule:?} widening");
         }
     }
 
@@ -9646,11 +9320,7 @@ function holder.receiver:Use() end
             }
         }
 
-        let run_case = |settle_task: bool, schedule: Schedule| {
-            let _flag = {
-                TEST_SETTLE_FILE_TASK.with(|flag| flag.set(Some(settle_task)));
-                OnDrop(|| TEST_SETTLE_FILE_TASK.with(|flag| flag.set(None)))
-            };
+        let run_case = |schedule: Schedule| {
             let mut ws = VirtualWorkspace::new();
             let file_a = ws.def_file("lua/autorun/a.lua", "local x = 1\nlocal y = 2\n");
             let file_b = ws.def_file("lua/autorun/b.lua", "local z = 1\n");
@@ -9670,16 +9340,10 @@ function holder.receiver:Use() end
         };
 
         for schedule in [Schedule::Canonical, Schedule::Reversed] {
-            let (base_steps, base_rounds, base_ty) = run_case(false, schedule);
-            let (opt_steps, opt_rounds, opt_ty) = run_case(true, schedule);
-            assert_eq!(opt_ty, base_ty, "{schedule:?}");
-            assert_eq!(opt_ty, Some(text("settled")), "{schedule:?}");
-            assert_eq!(opt_steps, 1, "{schedule:?} should settle in one superstep");
-            assert_eq!(opt_rounds, 0, "{schedule:?} should need zero extra rounds");
-            assert!(
-                base_rounds > opt_rounds || base_steps > opt_steps,
-                "{schedule:?} base=({base_steps},{base_rounds}) opt=({opt_steps},{opt_rounds})"
-            );
+            let (steps, rounds, settled) = run_case(schedule);
+            assert_eq!(settled, Some(text("settled")), "{schedule:?}");
+            assert_eq!(steps, 1, "{schedule:?} should settle in one superstep");
+            assert_eq!(rounds, 0, "{schedule:?} should need zero extra rounds");
         }
     }
 
@@ -9738,11 +9402,7 @@ function holder.receiver:Use() end
         }
 
         let hops = (INTRA_TASK_MAX_PASSES + 2) as u32;
-        let run_case = |settle_task: bool, schedule: Schedule| {
-            let _flag = {
-                TEST_SETTLE_FILE_TASK.with(|flag| flag.set(Some(settle_task)));
-                OnDrop(|| TEST_SETTLE_FILE_TASK.with(|flag| flag.set(None)))
-            };
+        let run_case = |schedule: Schedule| {
             let mut ws = VirtualWorkspace::new();
             let file_a = ws.def_file("lua/autorun/a.lua", "local a = 1\n");
             let file_b = ws.def_file("lua/autorun/b.lua", "local b = 1\n");
@@ -9767,17 +9427,11 @@ function holder.receiver:Use() end
         };
 
         for schedule in [Schedule::Canonical, Schedule::Reversed] {
-            let (base_steps, base_rounds, base_ty) = run_case(false, schedule);
-            let (opt_steps, opt_rounds, opt_ty) = run_case(true, schedule);
-            assert_eq!(opt_ty, base_ty, "{schedule:?}");
-            assert_eq!(opt_ty, Some(text("settled")), "{schedule:?}");
+            let (_, rounds, settled) = run_case(schedule);
+            assert_eq!(settled, Some(text("settled")), "{schedule:?}");
             assert!(
-                opt_rounds > 0,
+                rounds > 0,
                 "{schedule:?} chain longer than INTRA_TASK_MAX_PASSES should finish via barrier"
-            );
-            assert!(
-                opt_rounds < base_rounds,
-                "{schedule:?} base=({base_steps},{base_rounds}) opt=({opt_steps},{opt_rounds})"
             );
         }
     }

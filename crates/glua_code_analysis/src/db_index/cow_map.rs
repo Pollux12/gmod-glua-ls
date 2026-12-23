@@ -36,11 +36,6 @@ pub struct Split<K, V> {
     len: usize,
 }
 
-fn splits() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| cfg!(test) || std::env::var_os("EXP_SPLIT_MAPS").is_some())
-}
-
 /// The page of `pages` that holds `key`, from hash bits a page's own table
 /// uses for neither its buckets nor its control bytes.
 fn page_of<Q: Hash + ?Sized>(key: &Q, pages: usize) -> usize {
@@ -250,7 +245,7 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
     fn make_room(&mut self, key: &K) {
         match self {
             Self::Whole(map) => {
-                if map.len() < WHOLE_ENTRIES || !splits() || map.contains_key(key) {
+                if map.len() < WHOLE_ENTRIES || map.contains_key(key) {
                     return;
                 }
                 let len = map.len();

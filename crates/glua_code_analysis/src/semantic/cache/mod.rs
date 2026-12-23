@@ -1067,7 +1067,7 @@ impl LuaInferCache {
         frame: Option<OpenFrame>,
     ) {
         let provenance = self.close_frame(frame);
-        if var_ref_id.is_some() || (provenance.is_some() && crate::experiments::absent_var_refs()) {
+        if var_ref_id.is_some() || provenance.is_some() {
             self.expr_var_ref_id_cache
                 .insert(syntax_id, var_ref_id, provenance);
         }
@@ -1443,16 +1443,12 @@ impl LuaInferCache {
     ) {
         use std::hash::BuildHasher;
         let key_hash = rustc_hash::FxBuildHasher.hash_one(&key);
-        let outermost = crate::experiments::shared_flow_visits()
-            .then(|| {
-                self.normal_flow_in_progress.iter().position(|walk| {
-                    walk.key_hash == key_hash
-                        && walk.realm == realm
-                        && walk.origin == origin
-                        && walk.key == key
-                })
-            })
-            .flatten();
+        let outermost = self.normal_flow_in_progress.iter().position(|walk| {
+            walk.key_hash == key_hash
+                && walk.realm == realm
+                && walk.origin == origin
+                && walk.key == key
+        });
         let nodes = match outermost {
             Some(_) => FxHashSet::default(),
             None => self.normal_flow_set_pool.pop().unwrap_or_default(),
@@ -1472,29 +1468,10 @@ impl LuaInferCache {
     pub(crate) fn mark_normal_flow_visited(&mut self, flow_id: FlowId) -> bool {
         let len = self.normal_flow_in_progress.len();
         debug_assert!(len > 0);
-        if crate::experiments::shared_flow_visits() {
-            let holder = self.normal_flow_in_progress[len - 1]
-                .outermost
-                .unwrap_or(len - 1);
-            return self.normal_flow_in_progress[holder].nodes.insert(flow_id);
-        }
-        let (earlier, current) = self.normal_flow_in_progress.split_at_mut(len - 1);
-        let current = &mut current[0];
-        if current.nodes.contains(&flow_id) {
-            return false;
-        }
-        for walk in earlier.iter() {
-            if walk.key_hash == current.key_hash
-                && walk.realm == current.realm
-                && walk.origin == current.origin
-                && walk.key == current.key
-                && walk.nodes.contains(&flow_id)
-            {
-                return false;
-            }
-        }
-        current.nodes.insert(flow_id);
-        true
+        let holder = self.normal_flow_in_progress[len - 1]
+            .outermost
+            .unwrap_or(len - 1);
+        self.normal_flow_in_progress[holder].nodes.insert(flow_id)
     }
 
     /// Ends the innermost walk, which marked `visited`.

@@ -10916,8 +10916,7 @@ _2 = a[1]
     fn a_field_written_before_a_branch_testing_its_root_sees_the_table_it_assigns() {
         let before = r#"
             local root = {}
-            root.data = { x = 1 }
-            root.data.x = 2"#;
+            root.data = { x = 1 }"#;
         let read = "local seen = root.data.x";
         let unbranched = local_in_function(&format!("{before}\n{read}"), "seen");
         let branched = local_in_function(

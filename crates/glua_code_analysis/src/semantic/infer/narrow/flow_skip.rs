@@ -60,9 +60,6 @@ impl<'a> FlowSkip<'a> {
     /// The first node back from `flow_id`, itself included, a walk stops at.
     /// Calls stop it too.
     pub(super) fn next_stop(&self, mut flow_id: FlowId) -> FlowId {
-        if !crate::experiments::flow_skip() {
-            return flow_id;
-        }
         while let Some(antecedent) = self.passed_by(flow_id) {
             flow_id = antecedent;
         }
@@ -75,13 +72,10 @@ impl<'a> FlowSkip<'a> {
         cache: &mut LuaInferCache,
         mut flow_id: FlowId,
     ) -> FlowId {
-        if !crate::experiments::flow_skip() {
-            return flow_id;
-        }
         let mut calls_pass = false;
         loop {
             flow_id = self.next_stop(flow_id);
-            if !crate::experiments::flow_calls() || flow_id.0.is_multiple_of(STOP_EVERY) {
+            if flow_id.0.is_multiple_of(STOP_EVERY) {
                 return flow_id;
             }
             let Some((FlowLink::Call, antecedent)) = self.tree.single_link(flow_id) else {
@@ -296,7 +290,7 @@ pub(super) fn condition_reaches_var_ref<'a>(
             if capability.index_path_can_be_narrowed(path) {
                 return true;
             }
-            if !info.tests_equality && crate::experiments::condition_paths() {
+            if !info.tests_equality {
                 return false;
             }
             match root {

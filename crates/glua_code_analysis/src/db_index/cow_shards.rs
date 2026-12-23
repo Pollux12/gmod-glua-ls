@@ -612,13 +612,6 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> ShardMut<'a, K, V> {
     }
 }
 
-/// Whether a fork writes only the entries it changes over a shard it shares,
-/// rather than copying the shard on its first write.
-fn writes_deltas() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| cfg!(test) || std::env::var_os("EXP_SHARD_DELTA").is_some())
-}
-
 /// A map split into copy-on-write shards.
 ///
 /// Iteration visits shards in slot order (hash pages, then files by id) and
@@ -1054,9 +1047,6 @@ impl<K: Eq + Hash + Clone, V: Clone> CowShards<K, V> {
         }
         let base = self.slots.get(at).and_then(Option::as_deref);
         let delta = Arc::make_mut(self.dirty.entry(at as u32).or_default());
-        if !writes_deltas() {
-            delta.write_whole(base);
-        }
         ShardMut::Over(base, delta)
     }
 

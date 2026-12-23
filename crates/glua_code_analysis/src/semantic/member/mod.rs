@@ -262,7 +262,7 @@ pub(crate) fn resolve_member_item_type(
     cache: &mut LuaInferCache,
     item: &crate::LuaMemberIndexItem,
 ) -> Result<LuaType, InferFailReason> {
-    if item.is_one() || !crate::experiments::merged_members() {
+    if item.is_one() {
         return item.resolve_type(db);
     }
     if let Some(typ) = cache.tracked_get(|cache| &mut cache.merged_member_type_cache, item) {
@@ -1248,26 +1248,24 @@ fn resolve_dynamic_field_member_mode(
     );
     let mut shared_sites = None;
     if let Some(position) = access_position {
-        if crate::experiments::dynamic_field_sites() {
-            let states = effective_dynamic_field_state_mask(db, caller_file_id, access_position);
-            let function = db
-                .get_member_index()
-                .enclosing_function_scope_range(caller_file_id, position);
-            let sites = [
-                DynamicFieldSite::States(states),
-                DynamicFieldSite::Function(states, function),
-            ];
-            for site in sites {
-                cache_key.2 = site;
-                if let Some(cached) = cache.tracked_get(
-                    |cache| &mut cache.dynamic_field_resolution_cache,
-                    &cache_key,
-                ) {
-                    return Ok(cached_dynamic_field_resolution(db, cached));
-                }
+        let states = effective_dynamic_field_state_mask(db, caller_file_id, access_position);
+        let function = db
+            .get_member_index()
+            .enclosing_function_scope_range(caller_file_id, position);
+        let sites = [
+            DynamicFieldSite::States(states),
+            DynamicFieldSite::Function(states, function),
+        ];
+        for site in sites {
+            cache_key.2 = site;
+            if let Some(cached) = cache.tracked_get(
+                |cache| &mut cache.dynamic_field_resolution_cache,
+                &cache_key,
+            ) {
+                return Ok(cached_dynamic_field_resolution(db, cached));
             }
-            shared_sites = Some(sites);
         }
+        shared_sites = Some(sites);
         cache_key.2 = DynamicFieldSite::At(position);
     }
     if let Some(cached) = cache.tracked_get(

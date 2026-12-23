@@ -2219,7 +2219,6 @@ fn branch_can_narrow_var_ref(
     if let VarRefId::IndexRef(root, path) = var_ref_id
         && !info.has_casts_or_implfunc
         && !info.narrowing_capability.index_path_can_be_narrowed(path)
-        && crate::experiments::branch_paths()
     {
         return root
             .as_decl_id()
