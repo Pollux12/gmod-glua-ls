@@ -225,7 +225,7 @@ fn cached_local_class_tables(
     let revision = db.type_structure_revision();
     if let Some((cached_revision, tables)) =
         cache.tracked_get(|cache| &mut cache.local_class_tables_cache, type_id)
-        && cached_revision == revision
+        && cached_revision.is_none_or(|cached| cached == revision)
     {
         return tables;
     }
@@ -233,20 +233,22 @@ fn cached_local_class_tables(
     let frame = crate::db_index::derivation::open_frame();
     let tables = local_class_tables(db, type_id);
     let tables: Option<Arc<[LuaMemberOwner]>> = (!tables.is_empty()).then(|| tables.into());
-    cache.tracked_insert(
-        |cache| &mut cache.local_class_tables_cache,
+    let provenance = cache.close_frame(frame);
+    cache.local_class_tables_cache.insert(
         type_id.clone(),
-        (revision, tables.clone()),
-        frame,
+        (provenance.is_none().then_some(revision), tables.clone()),
+        provenance,
     );
     tables
 }
 
-/// Revision-gated memo for [`local_class_table_member_ids`].
+/// Memo for [`local_class_table_member_ids`], checked against the tables it
+/// was read from and its recorded reads, or against the revision where nothing
+/// recorded them.
 ///
 /// The answer derives from the type-bound-decl map plus the live member
-/// slots, both covered by `DbIndex::type_structure_revision`. A hit is
-/// returned only when the entry's revision still matches; any mutable
+/// slots, both covered by `DbIndex::type_structure_revision`. An entry without
+/// provenance is returned only when its revision still matches; any mutable
 /// type/member/signature/module write, remove or clear bumps the revision
 /// and forces a recompute, so mutable analysis never observes a stale hit.
 /// Within the immutable diagnostics phase the revision is fixed and repeated
@@ -262,21 +264,26 @@ pub(crate) fn cached_local_class_table_member_ids(
     };
     let revision = db.type_structure_revision();
     let cache_key = (type_id.clone(), member_key.clone());
-    if let Some((cached_revision, member_ids)) = cache.tracked_get(
+    if let Some((cached_revision, cached_tables, member_ids)) = cache.tracked_get(
         |cache| &mut cache.local_class_table_member_ids_cache,
         &cache_key,
-    ) && cached_revision == revision
+    ) && cached_revision.is_none_or(|cached| cached == revision)
+        && cached_tables == tables
     {
         return member_ids;
     }
 
     let frame = crate::db_index::derivation::open_frame();
     let member_ids = Arc::new(table_member_ids(db, &tables, member_key));
-    cache.tracked_insert(
-        |cache| &mut cache.local_class_table_member_ids_cache,
+    let provenance = cache.close_frame(frame);
+    cache.local_class_table_member_ids_cache.insert(
         cache_key,
-        (revision, Arc::clone(&member_ids)),
-        frame,
+        (
+            provenance.is_none().then_some(revision),
+            tables,
+            Arc::clone(&member_ids),
+        ),
+        provenance,
     );
     member_ids
 }

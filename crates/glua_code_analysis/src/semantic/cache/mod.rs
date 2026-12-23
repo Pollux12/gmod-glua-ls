@@ -499,21 +499,24 @@ pub struct LuaInferCache {
     /// The supertypes of each class a read of the file in each realm sees.
     pub(crate) visible_super_types_cache:
         TrackedMap<(LuaTypeDeclId, GmodRealm), Option<Arc<[LuaType]>>>,
-    /// The table literals backing each class, with the
-    /// `DbIndex::type_structure_revision` they were found under.
+    /// The table literals backing each class. An entry without provenance
+    /// carries the `DbIndex::type_structure_revision` it was found under and
+    /// holds only while that revision does.
+    #[allow(clippy::type_complexity)]
     pub(crate) local_class_tables_cache:
-        TrackedMap<LuaTypeDeclId, (u64, Option<Arc<[crate::LuaMemberOwner]>>)>,
-    /// Memo for `local_class_table_member_ids`, keyed by class and member key.
-    /// Each entry carries the `DbIndex::type_structure_revision` it was built
-    /// against; a hit is valid only when the revision still matches. The
-    /// revision bumps on every mutable type/member/signature/module access
-    /// and on remove/clear, which covers the type-bound-decl and member-slot
-    /// writes this query reads, so mutable analysis never sees a stale hit.
-    /// Decl initializers and VFS syntax are fixed within a batch, and a
-    /// synthetic decl only becomes relevant after a type-index bind that
-    /// bumps the revision.
-    pub local_class_table_member_ids_cache:
-        TrackedMap<(LuaTypeDeclId, LuaMemberKey), (u64, Arc<Vec<LuaMemberId>>)>,
+        TrackedMap<LuaTypeDeclId, (Option<u64>, Option<Arc<[crate::LuaMemberOwner]>>)>,
+    /// Memo for `local_class_table_member_ids`, keyed by class and member key,
+    /// with the revision of [`Self::local_class_tables_cache`] and the tables
+    /// it was read from.
+    #[allow(clippy::type_complexity)]
+    pub local_class_table_member_ids_cache: TrackedMap<
+        (LuaTypeDeclId, LuaMemberKey),
+        (
+            Option<u64>,
+            Arc<[crate::LuaMemberOwner]>,
+            Arc<Vec<LuaMemberId>>,
+        ),
+    >,
     pub dynamic_field_type_cache: TrackedMap<LuaMemberId, Option<LuaType>>,
     pub installed_binding_type_cache: TrackedMap<InstalledBindingCacheKey, Option<LuaType>>,
     pub installed_definition_rhs_cache:
