@@ -203,10 +203,6 @@ impl Parked {
         self.entries.get(id)
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&DerivationId, &Reason)> {
-        self.entries.iter()
-    }
-
     /// Takes out every entry `take` accepts, in id order.
     fn extract_if(
         &mut self,
@@ -1164,8 +1160,7 @@ impl Engine {
         keys: impl IntoIterator<Item = &'a HashedKey>,
         edits: Option<&derivation::EditMaps>,
     ) {
-        let mut changed = BTreeSet::new();
-        let inverse = edits.map(derivation::EditMaps::inverse);
+        let mut written: BTreeMap<crate::FileId, Vec<&HashedKey>> = BTreeMap::new();
         for key in keys {
             let Some(owner) = key.owning_file() else {
                 continue;
@@ -1176,32 +1171,42 @@ impl Engine {
             if key.is_query_output() {
                 // Query filing already compared the old and new memo.
                 self.check_diagnostics(owner);
-            } else if !changed.contains(&owner) {
-                let old = before.fact_fingerprint(key);
-                let new = db.fact_fingerprint(key);
-                if old == new {
-                    continue;
-                }
-                if let (Some(edits), Some(inverse)) = (edits, &inverse) {
-                    let mapped = |key: &FactKey| {
-                        derivation::fingerprint_before_edits(edits, || db.fact_fingerprint(key))
-                    };
-                    let old_holds = old == derivation::ABSENT
-                        || edits.map_key(key).is_some_and(|key| old == mapped(&key));
-                    let new_holds = new == derivation::ABSENT
-                        || inverse
-                            .map_key(key)
-                            .is_some_and(|old| before.fact_fingerprint(&old) == mapped(key));
-                    if old_holds && new_holds {
-                        continue;
-                    }
-                }
-                if crate::profile::tracing_evaluations() {
-                    eprintln!("[trace] diagnostics revision of {owner:?} moved by {key:?}");
-                }
-                changed.insert(owner);
+            } else {
+                written.entry(owner).or_default().push(key);
             }
         }
+        let inverse = edits.map(derivation::EditMaps::inverse);
+        let moved = |key: &HashedKey| {
+            let old = before.fact_fingerprint(key);
+            let new = db.fact_fingerprint(key);
+            if old == new {
+                return false;
+            }
+            if let (Some(edits), Some(inverse)) = (edits, &inverse) {
+                let mapped = |key: &FactKey| {
+                    derivation::fingerprint_before_edits(edits, || db.fact_fingerprint(key))
+                };
+                let old_holds = old == derivation::ABSENT
+                    || edits.map_key(key).is_some_and(|key| old == mapped(&key));
+                let new_holds = new == derivation::ABSENT
+                    || inverse
+                        .map_key(key)
+                        .is_some_and(|old| before.fact_fingerprint(&old) == mapped(key));
+                if old_holds && new_holds {
+                    return false;
+                }
+            }
+            if crate::profile::tracing_evaluations() {
+                let owner = key.owning_file();
+                eprintln!("[trace] diagnostics revision of {owner:?} moved by {key:?}");
+            }
+            true
+        };
+        let changed = written
+            .into_par_iter()
+            .filter(|(_, keys)| keys.iter().any(|key| moved(key)))
+            .map(|(owner, _)| owner)
+            .collect::<Vec<_>>();
         for owner in changed {
             self.file_facts_changed(db, owner);
         }
@@ -3626,16 +3631,22 @@ impl Engine {
         // Only a reader that saw another value can have seen it before the
         // edits; the others read the value as it stands.
         let graph = db.reader_graph();
-        let moved = self
+        let (edits, before_edits) = (&self.edits, &self.before_edits);
+        let moved_value = |key: &&HashedKey| {
+            if !graph.read_other_than(key, || current_fingerprint(db, key)) {
+                return None;
+            }
+            let current = current_fingerprint(db, key);
+            let before = fingerprint_before_edits(db, edits, before_edits, key);
+            (before != current).then(|| ((*key).clone(), before, current))
+        };
+        // Fingerprinting a query's output may compute it.
+        let (queries, facts) = self
             .touched
             .iter()
-            .filter(|key| graph.read_other_than(key, || self.fingerprint(db, key)))
-            .filter_map(|key| {
-                let current = self.fingerprint(db, key);
-                let before = self.fingerprint_before_edits(db, key);
-                (before != current).then(|| (key.clone(), before, current))
-            })
-            .collect::<Vec<_>>();
+            .partition::<Vec<_>, _>(|key| key.is_query_output());
+        let mut moved = facts.par_iter().filter_map(moved_value).collect::<Vec<_>>();
+        moved.extend(queries.iter().filter_map(moved_value));
         for (key, before, current) in moved {
             db.reader_graph_mut().rebase_readers(&key, before, current);
         }
@@ -3768,16 +3779,7 @@ impl Engine {
             self.next_round = Queue::with_tiers(self.schedule, self.file_tiers.clone());
         }
         let mut queued = 0;
-        let _warm = crate::profile::PhaseGuard::new("release: warm");
-        db.reader_graph().warm_reads(
-            self.waiting
-                .iter()
-                .filter(|(_, reason)| **reason == Reason::Read)
-                .map(|(reader, _)| *reader),
-            |key| db.fact_fingerprint(key),
-        );
         let waiting = self.waiting.take().into_iter().collect::<Vec<_>>();
-        drop(_warm);
         let _staleness = crate::profile::PhaseGuard::new("release: staleness");
         let checked = {
             let (db, edits, before_edits) = (&*db, &self.edits, &self.before_edits);
