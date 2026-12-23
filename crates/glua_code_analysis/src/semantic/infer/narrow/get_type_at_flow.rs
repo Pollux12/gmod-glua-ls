@@ -2186,6 +2186,7 @@ fn branch_has_relevant_special_call_effects(
         indexed: db
             .get_flow_index()
             .has_special_call_effect_for(&cache.get_file_id(), var_ref_id),
+        began: crate::db_index::derivation::scope_mark(),
     };
     if !effects.asserted && !effects.indexed {
         return false;
@@ -2300,6 +2301,9 @@ fn branch_places_reach_var_ref(
 struct SpecialCallSearch {
     asserted: bool,
     indexed: bool,
+    /// Where the search began. It reads every node it cuts back to, so a cut
+    /// leaves only the frames inside the search incomplete.
+    began: crate::db_index::derivation::ScopeMark,
 }
 
 impl SpecialCallSearch {
@@ -2333,6 +2337,14 @@ fn antecedent_has_relevant_special_call_effect(
     // here: `true` short-circuits every `.any` above it, so no sibling is
     // ever explored afterwards.)
     let memo_key = (flow_id, stop_at, var_key.clone(), effects.key());
+    let memo = &cache.branch_special_call_effect_cache;
+    if visited.contains(&flow_id)
+        && memo.provenance(&memo_key).is_none()
+        && memo.peek(&memo_key) != Some(&true)
+    {
+        crate::db_index::derivation::consult_scope(effects.began);
+        return false;
+    }
     if let Some(cached) = cache.tracked_get(
         |cache| &mut cache.branch_special_call_effect_cache,
         &memo_key,
@@ -2341,7 +2353,7 @@ fn antecedent_has_relevant_special_call_effect(
     }
     if !visited.insert(flow_id) {
         // A cut: what lies past it was not read here.
-        crate::db_index::derivation::taint();
+        crate::db_index::derivation::consult_scope(effects.began);
         return false;
     }
 
@@ -2393,7 +2405,7 @@ fn branch_special_call_effect_uncached(
             break;
         }
         if !visited.insert(prev) {
-            crate::db_index::derivation::taint();
+            crate::db_index::derivation::consult_scope(effects.began);
             return false;
         }
         flow_node = next;
@@ -4046,6 +4058,7 @@ fn antecedent_has_relevant_special_call_effect_before_node(
         indexed: db
             .get_flow_index()
             .has_special_call_effect_for(&cache.get_file_id(), var_ref_id),
+        began: crate::db_index::derivation::scope_mark(),
     };
     if !effects.asserted && !effects.indexed {
         return false;

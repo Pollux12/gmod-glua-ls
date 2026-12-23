@@ -129,7 +129,7 @@ pub fn infer_expr(db: &DbIndex, cache: &mut LuaInferCache, expr: LuaExpr) -> Inf
                     return Err(InferFailReason::clone(reason));
                 }
             }
-            CacheEntry::Ready => return Err(InferFailReason::RecursiveInfer),
+            CacheEntry::Ready => return Err(cache.cut_recursion()),
         }
     }
 
