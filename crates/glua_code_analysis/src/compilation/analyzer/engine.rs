@@ -64,6 +64,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DbIndex;
+use crate::db_index::cow_shards::drop_apart;
 use crate::db_index::derivation::{
     self, AnalysisStage, DerivationId, DerivationKind, FactKey, HashedKey, OnDrop, StageRule,
 };
@@ -1152,6 +1153,7 @@ impl Engine {
         let written = std::mem::take(&mut self.diagnostic_writes);
         if let Some(before) = before {
             self.compare_diagnostic_writes(db, &before, &written, None);
+            drop_apart(before);
         }
     }
 
@@ -3848,6 +3850,10 @@ impl Engine {
     /// fact it read moved. A stage rule it saw holds: only a stage barrier
     /// moves one, and the barrier queues the rule's readers itself.
     fn needs_evaluation(&mut self, db: &mut DbIndex, id: DerivationId, reason: Reason) -> bool {
+        if id.file_id == crate::FileId::VIRTUAL && reason != Reason::Changed {
+            db.reader_graph()
+                .warm_reads(std::iter::once(id), |key| db.fact_fingerprint(key));
+        }
         let staleness = staleness(db, &self.edits, &self.before_edits, id, reason);
         self.settle_staleness(db, id, staleness)
     }

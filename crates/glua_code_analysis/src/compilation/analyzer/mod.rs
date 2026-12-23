@@ -54,7 +54,7 @@ use crate::{
     LuaFunctionType, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberKey, LuaSignatureId,
     LuaType, LuaTypeCache, WorkspaceId,
     compilation::analyzer::common::{TypeCacheWriteMode, write_type_cache},
-    db_index::{DbIndex, LuaMemberOwner},
+    db_index::{DbIndex, LuaMemberOwner, cow_shards::drop_apart},
 };
 use glua_parser::{LuaAstNode, LuaChunk, LuaClosureExpr, LuaExpr, LuaSyntaxId, LuaSyntaxNode};
 use infer_cache_manager::InferCacheManager;
@@ -1313,7 +1313,13 @@ fn replace_files(
         });
     }
     if let Some(before) = before {
-        engine.compare_diagnostic_writes(db, &before, &touched, edits.as_ref());
+        // The live files' own revisions moved as their derivations went.
+        let elsewhere = touched.iter().filter(|key| {
+            key.owning_file()
+                .is_none_or(|owner| !live_files.contains(&owner))
+        });
+        engine.compare_diagnostic_writes(db, &before, elsewhere, edits.as_ref());
+        drop_apart(before);
     }
     for kind in derive::WORKSPACE_DERIVATIONS {
         let id = derivation::DerivationId::workspace(kind);
