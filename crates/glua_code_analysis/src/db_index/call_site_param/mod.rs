@@ -517,36 +517,43 @@ impl CallSiteParamIndex {
             let mut moved_sources = Vec::new();
             for (source, contributions) in &held.sources {
                 let mut lost = false;
-                let mut moved = false;
-                let remapped = contributions
-                    .iter()
-                    .map(|contribution| {
-                        let signature_id = match remap.signature_id(contribution.signature_id) {
-                            Remap::Moved(signature_id) => {
-                                moved |= signature_id != contribution.signature_id;
-                                signature_id
-                            }
-                            Remap::Unrelated => contribution.signature_id,
-                            Remap::Lost => {
-                                lost = true;
-                                contribution.signature_id
-                            }
-                        };
-                        let param_fact = contribution.param_fact.as_ref().map(|fact| {
-                            remap_type_fact(fact, remap, &mut lost)
-                                .inspect(|_| moved = true)
-                                .unwrap_or_else(|| fact.clone())
-                        });
-                        CallSiteParamContribution {
-                            signature_id,
-                            param_fact,
-                            ..*contribution
+                let mut remapped: Option<Vec<CallSiteParamContribution>> = None;
+                for (idx, contribution) in contributions.iter().enumerate() {
+                    let mut entry_moved = false;
+                    let signature_id = match remap.signature_id(contribution.signature_id) {
+                        Remap::Moved(signature_id) => {
+                            entry_moved |= signature_id != contribution.signature_id;
+                            signature_id
                         }
-                    })
-                    .collect::<Vec<_>>();
+                        Remap::Unrelated => contribution.signature_id,
+                        Remap::Lost => {
+                            lost = true;
+                            contribution.signature_id
+                        }
+                    };
+                    let new_fact = contribution
+                        .param_fact
+                        .as_ref()
+                        .and_then(|fact| remap_type_fact(fact, remap, &mut lost));
+                    if new_fact.is_some() {
+                        entry_moved = true;
+                    }
+                    if entry_moved && remapped.is_none() {
+                        let mut cloned = Vec::with_capacity(contributions.len());
+                        cloned.extend_from_slice(&contributions[..idx]);
+                        remapped = Some(cloned);
+                    }
+                    if let Some(vec) = &mut remapped {
+                        vec.push(CallSiteParamContribution {
+                            signature_id,
+                            param_fact: new_fact.or_else(|| contribution.param_fact.clone()),
+                            ..*contribution
+                        });
+                    }
+                }
                 if lost {
                     dirty.push(crate::LostFact::new(holder, source.fact_key(holder)));
-                } else if moved {
+                } else if let Some(remapped) = remapped {
                     moved_sources.push((*source, remapped));
                 }
             }

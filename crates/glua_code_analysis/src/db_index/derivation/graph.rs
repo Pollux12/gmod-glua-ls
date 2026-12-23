@@ -1819,11 +1819,19 @@ impl Readers {
     }
 }
 
-/// The sorted `reads` with each source of `moves`, sorted by source, replaced
-/// by its target, sorted and without repeats.
-fn renamed_slots(reads: DeltaVarintIter<'_>, moves: &[(KeyIdx, KeyIdx)]) -> Box<[KeyIdx]> {
-    let mut kept = Vec::with_capacity(reads.known_len().unwrap_or(0));
-    let mut renamed = Vec::with_capacity(moves.len());
+/// Fills `merged` with the sorted `reads`, each source of `moves` (sorted by
+/// source) replaced by its target, sorted and without repeats, reusing the
+/// caller's scratch buffers.
+fn rename_slots_into(
+    reads: DeltaVarintIter<'_>,
+    moves: &[(KeyIdx, KeyIdx)],
+    kept: &mut Vec<KeyIdx>,
+    renamed: &mut Vec<KeyIdx>,
+    merged: &mut Vec<KeyIdx>,
+) {
+    kept.clear();
+    renamed.clear();
+    merged.clear();
     let mut next = 0;
     for read in reads {
         while next < moves.len() && moves[next].0 < read {
@@ -1836,7 +1844,7 @@ fn renamed_slots(reads: DeltaVarintIter<'_>, moves: &[(KeyIdx, KeyIdx)]) -> Box<
     }
     renamed.sort_unstable();
     renamed.dedup();
-    let mut merged = Vec::with_capacity(kept.len() + renamed.len());
+    merged.reserve(kept.len() + renamed.len());
     let (mut kept_at, mut renamed_at) = (0, 0);
     while kept_at < kept.len() && renamed_at < renamed.len() {
         if kept[kept_at] < renamed[renamed_at] {
@@ -1853,6 +1861,15 @@ fn renamed_slots(reads: DeltaVarintIter<'_>, moves: &[(KeyIdx, KeyIdx)]) -> Box<
     }
     merged.extend_from_slice(&kept[kept_at..]);
     merged.extend_from_slice(&renamed[renamed_at..]);
+}
+
+/// The sorted `reads` with each source of `moves`, sorted by source, replaced
+/// by its target, sorted and without repeats.
+fn renamed_slots(reads: DeltaVarintIter<'_>, moves: &[(KeyIdx, KeyIdx)]) -> Box<[KeyIdx]> {
+    let mut kept = Vec::with_capacity(reads.known_len().unwrap_or(0));
+    let mut renamed = Vec::with_capacity(moves.len());
+    let mut merged = Vec::new();
+    rename_slots_into(reads, moves, &mut kept, &mut renamed, &mut merged);
     merged.into_boxed_slice()
 }
 
@@ -3973,15 +3990,25 @@ impl ReaderGraph {
             let derivations = &self.derivations;
             let rewritten = moves
                 .par_chunk_by(|left, right| left.0 == right.0)
-                .filter_map(|group| {
-                    let deriv = group[0].0;
-                    let record = derivations[deriv as usize].record.as_ref()?;
-                    let shifts = group
-                        .iter()
-                        .map(|&(_, source, target)| (source, target))
-                        .collect::<Vec<_>>();
-                    Some((deriv, renamed_slots(record.reads(), &shifts)))
-                })
+                .map_init(
+                    || {
+                        (
+                            Vec::<(KeyIdx, KeyIdx)>::new(),
+                            Vec::<KeyIdx>::new(),
+                            Vec::<KeyIdx>::new(),
+                            Vec::<KeyIdx>::new(),
+                        )
+                    },
+                    |(shifts, kept, renamed, merged), group| {
+                        let deriv = group[0].0;
+                        let record = derivations[deriv as usize].record.as_ref()?;
+                        shifts.clear();
+                        shifts.extend(group.iter().map(|&(_, source, target)| (source, target)));
+                        rename_slots_into(record.reads(), shifts, kept, renamed, merged);
+                        Some((deriv, record.with_reads(merged), merged.len()))
+                    },
+                )
+                .flatten()
                 .collect::<Vec<_>>();
             (moves.len(), rewritten)
         });
@@ -4012,15 +4039,12 @@ impl ReaderGraph {
             }
         }
         let rewrite_stats = crate::profile::phase_enabled().then(|| {
-            let reads = rewritten
-                .iter()
-                .map(|(_, reads)| reads.len())
-                .sum::<usize>();
+            let reads = rewritten.iter().map(|(_, _, len)| *len).sum::<usize>();
             (rewritten.len(), reads)
         });
-        for (deriv, reads) in rewritten {
+        for (deriv, new_record, _) in rewritten {
             if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
-                *record = record.with_reads(&reads);
+                *record = new_record;
             }
         }
         let moved = targets.len();

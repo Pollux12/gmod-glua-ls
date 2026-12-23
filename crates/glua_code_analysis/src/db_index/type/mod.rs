@@ -340,32 +340,23 @@ pub fn remap_identities_in_type(typ: &LuaType, remap: &crate::FileRemap) -> Type
             crate::Remap::Lost => TypeRemapResult::lost(),
         },
         LuaType::Instance(inst) => {
-            let mut changed = false;
-            let mut lost = false;
-            let mut new_base = inst.get_base().clone();
             let base = remap_identities_in_type(inst.get_base(), remap);
-            if base.lost {
-                lost = true;
-            } else if let Some(nb) = base.typ {
-                new_base = nb;
-                changed = true;
-            }
-            let mut new_range = inst.get_range().clone();
+            let mut lost = base.lost;
+            let mut new_range = None;
             match remap.table_range(inst.get_range()) {
                 crate::Remap::Moved(mapped) if mapped != *inst.get_range() => {
-                    new_range = mapped;
-                    changed = true;
+                    new_range = Some(mapped);
                 }
                 crate::Remap::Moved(_) | crate::Remap::Unrelated => {}
                 crate::Remap::Lost => lost = true,
             }
             if lost {
                 TypeRemapResult::lost()
-            } else if changed {
+            } else if base.typ.is_some() || new_range.is_some() {
                 TypeRemapResult::moved(LuaType::Instance(Arc::new(
                     crate::db_index::r#type::types::LuaInstanceType::with_kind(
-                        new_base,
-                        new_range,
+                        base.typ.unwrap_or_else(|| inst.get_base().clone()),
+                        new_range.unwrap_or_else(|| inst.get_range().clone()),
                         inst.get_kind(),
                     ),
                 )))
@@ -3702,65 +3693,56 @@ impl LuaTypeIndex {
     ) -> Vec<crate::LostFact> {
         let mut lost = Vec::new();
 
-        // Only caches that actually name an identity in the edited file can
-        // contain something the edit moved or destroyed, and `cache_refs`
-        // already records which files those are. Scanning every cache in the
-        // workspace here would put a full-index walk on the per-keystroke path.
-        let candidate_owners: Vec<LuaTypeOwner> = self
-            .cache_refs
-            .owners_referencing_file(remap.file_id)
-            .flat_map(|owner_file_id| {
-                self.types
-                    .file_entries(owner_file_id)
-                    .map(|(owner, _)| owner.to_owner())
-            })
-            .collect();
-
         let mut updates = Vec::new();
         let mut statement_updates = Vec::new();
-        for owner in candidate_owners {
-            if rebuilt.contains(&owner) {
-                continue;
-            }
-            if let Some(statement) = self.statement_type(&owner)
-                && let Some(cache) = &statement.cache
-            {
-                let result = remap_identities_in_type(cache.as_type(), remap);
-                if result.lost {
-                    lost.push(statement_fact(&owner));
-                } else if let Some(new_type) = result.typ {
-                    let cache = match cache {
+        for owner_file_id in self.cache_refs.owners_referencing_file(remap.file_id) {
+            let file_fallbacks = self.fallbacks.get(&owner_file_id);
+            let check_rebuilt = owner_file_id == remap.file_id && !rebuilt.is_empty();
+            for (key, cache) in self.types.file_entries(owner_file_id) {
+                let statement = file_fallbacks.and_then(|fb| fb.get(key));
+                let stmt_res = statement
+                    .and_then(|s| s.cache.as_ref())
+                    .map(|c| remap_identities_in_type(c.as_type(), remap));
+                let main_res = remap_identities_in_type(cache.as_type(), remap);
+                let stmt_touched = stmt_res.as_ref().is_some_and(|r| r.lost || r.typ.is_some());
+                let main_touched = main_res.lost || main_res.typ.is_some();
+                if !stmt_touched && !main_touched {
+                    continue;
+                }
+                let owner = key.to_owner();
+                if check_rebuilt && rebuilt.contains(&owner) {
+                    continue;
+                }
+                if let (Some(statement), Some(result)) = (statement, stmt_res) {
+                    if result.lost {
+                        lost.push(statement_fact(&owner));
+                    } else if let Some(new_type) = result.typ {
+                        let new_cache = match statement.cache.as_ref().expect("checked above") {
+                            LuaTypeCache::DocType(_) => LuaTypeCache::DocType(new_type),
+                            LuaTypeCache::InferType(_) => LuaTypeCache::InferType(new_type),
+                        };
+                        statement_updates.push((
+                            owner.clone(),
+                            StatementType {
+                                cache: Some(new_cache),
+                                metadata: statement.metadata.clone(),
+                            },
+                        ));
+                    }
+                }
+                if main_res.lost {
+                    lost.push(self.visible_type_fact(&owner));
+                } else if let Some(new_type) = main_res.typ {
+                    let new_cache = match &cache.cache {
                         LuaTypeCache::DocType(_) => LuaTypeCache::DocType(new_type),
                         LuaTypeCache::InferType(_) => LuaTypeCache::InferType(new_type),
                     };
-                    statement_updates.push((
-                        owner.clone(),
-                        StatementType {
-                            cache: Some(cache),
-                            metadata: statement.metadata.clone(),
-                        },
-                    ));
+                    updates.push((owner, new_cache));
                 }
             }
-            let key = CompactTypeOwner::from_owner(&owner);
-            let Some(cache) = self.types.get(&key) else {
-                continue;
-            };
-            let result = remap_identities_in_type(cache.as_type(), remap);
-            if result.lost {
-                // A lost nested identity is left in place; the owner's type is
-                // computed again instead of being rewritten to a guessed value.
-                lost.push(self.visible_type_fact(&owner));
-            } else if let Some(new_type) = result.typ {
-                let new_cache = match &cache.cache {
-                    LuaTypeCache::DocType(_) => LuaTypeCache::DocType(new_type),
-                    LuaTypeCache::InferType(_) => LuaTypeCache::InferType(new_type),
-                };
-                updates.push((owner, new_cache));
-            }
         }
-        // `candidate_owners` comes out of a hash set, so the writes are ordered
-        // by a real key before they are applied.
+        // `owners_referencing_file` comes out of a hash set, so the writes are
+        // ordered by a real key before they are applied.
         statement_updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (owner, statement) in statement_updates {
             self.set_statement_type(&owner, statement);
@@ -3774,31 +3756,25 @@ impl LuaTypeIndex {
         if !changed_files.is_empty() {
             self.mark_inference_derived_state_dirty();
         }
-        let collection_candidates: Vec<LuaMemberId> = self
-            .cache_refs
-            .owners_referencing_file(remap.file_id)
-            .flat_map(|owner_file_id| {
-                self.member_collection_bases
-                    .file_entries(owner_file_id)
-                    .map(|(member_id, _)| *member_id)
-            })
-            .collect();
         let mut collection_updates = Vec::new();
-        for member_id in collection_candidates {
-            if rebuilt.contains(&member_id.into()) {
-                continue;
-            }
-            let Some(base) = self.member_collection_bases.get(&member_id) else {
-                continue;
-            };
-            let result = remap_identities_in_type(base, remap);
-            if result.lost {
-                lost.push(crate::LostFact::new(
-                    member_id.file_id,
-                    FactKey::member_collection(member_id),
-                ));
-            } else if let Some(new_base) = result.typ {
-                collection_updates.push((member_id, new_base));
+        for owner_file_id in self.cache_refs.owners_referencing_file(remap.file_id) {
+            let check_rebuilt = owner_file_id == remap.file_id && !rebuilt.is_empty();
+            for (&member_id, base) in self.member_collection_bases.file_entries(owner_file_id) {
+                let result = remap_identities_in_type(base, remap);
+                if !result.lost && result.typ.is_none() {
+                    continue;
+                }
+                if check_rebuilt && rebuilt.contains(&member_id.into()) {
+                    continue;
+                }
+                if result.lost {
+                    lost.push(crate::LostFact::new(
+                        member_id.file_id,
+                        FactKey::member_collection(member_id),
+                    ));
+                } else if let Some(new_base) = result.typ {
+                    collection_updates.push((member_id, new_base));
+                }
             }
         }
         collection_updates.sort_by(|left, right| {
