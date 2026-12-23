@@ -2263,6 +2263,39 @@ impl<K: Eq + Hash + Clone, V: Clone + PartialEq, S: BuildHasher + Default + Clon
     }
 }
 
+impl<K: Eq + Hash + Clone, V: Clone + PartialEq> MapOf for DenseMap<K, V> {
+    type Key = K;
+    type Value = V;
+
+    fn iter_of(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.iter()
+    }
+
+    fn len_of(&self) -> usize {
+        self.len()
+    }
+
+    fn entry_of(&self, key: &K) -> Option<&V> {
+        self.get(key)
+    }
+
+    fn put_entry(&mut self, key: K, value: V) {
+        self.insert(key, value);
+    }
+
+    fn take_entry(&mut self, key: &K) -> Option<V> {
+        self.remove(key)
+    }
+
+    fn drop_entry(&mut self, key: &K) {
+        self.remove(key);
+    }
+
+    fn is_empty(&self) -> bool {
+        DenseMap::is_empty(self)
+    }
+}
+
 impl<K: Ord + Clone, V: Clone + PartialEq> MapOf for std::collections::BTreeMap<K, V> {
     type Key = K;
     type Value = V;

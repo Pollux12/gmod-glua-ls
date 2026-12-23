@@ -4,11 +4,15 @@ use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 
 use super::cow_shards::{MapOf, Merged, changed_entries};
+use super::dense_map::{self, DenseMap};
 
-type Page<K, V> = FxHashMap<K, V>;
+type Page<K, V> = DenseMap<K, V>;
+
+/// The most entries a map finds by looking at each.
+const FEW_ENTRIES: usize = 8;
 
 /// The most entries a page holds on average before the pages double.
 const PAGE_ENTRIES: usize = 48;
@@ -23,11 +27,35 @@ const WHOLE_ENTRIES: usize = 2 * PAGE_ENTRIES;
 /// Iteration order is unspecified; callers that need a stable order sort.
 #[derive(Clone)]
 pub enum CowMap<K, V> {
-    Whole(Page<K, V>),
+    /// Sorted by the keys' hashes.
+    Few(Vec<(K, V)>),
+    Whole(Box<Page<K, V>>),
     Split(Box<Split<K, V>>),
 }
 
-const _: () = assert!(std::mem::size_of::<CowMap<u64, u64>>() == 32);
+const _: () = assert!(std::mem::size_of::<CowMap<u64, u64>>() == 24);
+
+fn few_at<K, V, Q>(few: &[(K, V)], key: &Q) -> Option<usize>
+where
+    K: Borrow<Q>,
+    Q: Eq + ?Sized,
+{
+    few.iter().position(|(held, _)| {
+        let held: &Q = held.borrow();
+        held == key
+    })
+}
+
+/// Files a key `few` does not hold, returning where.
+fn few_insert<K: Hash, V>(few: &mut Vec<(K, V)>, key: K, value: V) -> usize {
+    let hash = FxBuildHasher.hash_one(&key);
+    let at = few.partition_point(|(held, _)| FxBuildHasher.hash_one(held) < hash);
+    if few.len() == few.capacity() {
+        few.reserve_exact(few.len() / 4 + 1);
+    }
+    few.insert(at, (key, value));
+    at
+}
 
 /// A power of two of pages, and how many entries they hold together.
 #[derive(Clone)]
@@ -84,13 +112,14 @@ impl<K: Eq + Hash + Clone, V: Clone> Split<K, V> {
 
 impl<K, V> Default for CowMap<K, V> {
     fn default() -> Self {
-        Self::Whole(Page::default())
+        Self::Few(Vec::new())
     }
 }
 
 impl<K, V> CowMap<K, V> {
     pub(crate) fn len(&self) -> usize {
         match self {
+            Self::Few(few) => few.len(),
             Self::Whole(map) => map.len(),
             Self::Split(split) => split.len,
         }
@@ -103,12 +132,20 @@ impl<K, V> CowMap<K, V> {
     pub(crate) fn iter(&self) -> Iter<'_, K, V> {
         let left = self.len();
         match self {
+            Self::Few(few) => Iter {
+                few: few.iter(),
+                page: Default::default(),
+                pages: Default::default(),
+                left,
+            },
             Self::Whole(map) => Iter {
+                few: Default::default(),
                 page: map.iter(),
                 pages: Default::default(),
                 left,
             },
             Self::Split(split) => Iter {
+                few: Default::default(),
                 page: Default::default(),
                 pages: split.pages.iter(),
                 left,
@@ -132,6 +169,7 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
         Q: Eq + Hash + ?Sized,
     {
         match self {
+            Self::Few(few) => few_at(few, key).map(|at| &few[at].1),
             Self::Whole(map) => map.get(key),
             Self::Split(split) => split.page(key).get(key),
         }
@@ -151,6 +189,7 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
         Q: Eq + Hash + ?Sized,
     {
         match self {
+            Self::Few(few) => few_at(few, key).map(|at| &mut few[at].1),
             Self::Whole(map) => map.get_mut(key),
             Self::Split(split) => {
                 if !split.page(key).contains_key(key) {
@@ -168,6 +207,10 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
     {
         self.make_room(&key);
         match self {
+            Self::Few(few) => {
+                let at = few_at(few, &key).unwrap_or_else(|| few_insert(few, key, V::default()));
+                &mut few[at].1
+            }
             Self::Whole(map) => map.entry(key).or_default(),
             Self::Split(split) => {
                 let Split { pages, len } = &mut **split;
@@ -183,6 +226,13 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.make_room(&key);
         match self {
+            Self::Few(few) => match few_at(few, &key) {
+                Some(at) => Some(std::mem::replace(&mut few[at].1, value)),
+                None => {
+                    few_insert(few, key, value);
+                    None
+                }
+            },
             Self::Whole(map) => map.insert(key, value),
             Self::Split(split) => {
                 let was = split.page_mut(&key).insert(key, value);
@@ -198,6 +248,7 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
         Q: Eq + Hash + ?Sized,
     {
         match self {
+            Self::Few(few) => few_at(few, key).map(|at| few.remove(at).1),
             Self::Whole(map) => map.remove(key),
             Self::Split(split) => {
                 if !split.page(key).contains_key(key) {
@@ -211,42 +262,49 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
     }
 
     pub(crate) fn into_entries(self) -> impl Iterator<Item = (K, V)> {
-        let (map, pages) = match self {
-            Self::Whole(map) => (map, Vec::new()),
-            Self::Split(split) => (Page::default(), split.pages),
+        let (few, map, pages) = match self {
+            Self::Few(few) => (few, None, Vec::new()),
+            Self::Whole(map) => (Vec::new(), Some(*map), Vec::new()),
+            Self::Split(split) => (Vec::new(), None, split.pages),
         };
-        map.into_iter()
+        few.into_iter()
+            .chain(map.into_iter().flatten())
             .chain(pages.into_iter().flat_map(Arc::unwrap_or_clone))
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut len = 0;
-        for page in self.pages_mut() {
-            page.retain(|key, value| keep(key, value));
-            len += page.len();
-        }
-        if let Self::Split(split) = self {
-            split.len = len;
-        }
-    }
-
-    fn pages_mut(&mut self) -> Vec<&mut Page<K, V>> {
         match self {
-            Self::Whole(map) => vec![map],
-            Self::Split(split) => split.pages.iter_mut().map(Arc::make_mut).collect(),
+            Self::Few(few) => few.retain_mut(|(key, value)| keep(key, value)),
+            Self::Whole(map) => map.retain(keep),
+            Self::Split(split) => {
+                split.len = 0;
+                for page in &mut split.pages {
+                    let page = Arc::make_mut(page);
+                    page.retain(&mut keep);
+                    split.len += page.len();
+                }
+            }
         }
     }
 
     /// Splits the map further if `key` is new and leaves its pages too full.
     fn make_room(&mut self, key: &K) {
         match self {
+            Self::Few(few) => {
+                if few.len() < FEW_ENTRIES || few_at(few, key).is_some() {
+                    return;
+                }
+                let mut map = Box::new(Page::default());
+                map.extend(std::mem::take(few));
+                *self = Self::Whole(map);
+            }
             Self::Whole(map) => {
                 if map.len() < WHOLE_ENTRIES || map.contains_key(key) {
                     return;
                 }
                 let len = map.len();
                 let pages = (2 * len / PAGE_ENTRIES).next_power_of_two();
-                let split = Split::new(std::mem::take(map), len, pages);
+                let split = Split::new(std::mem::take(&mut **map), len, pages);
                 *self = Self::Split(Box::new(split));
             }
             Self::Split(split) => {
@@ -261,7 +319,8 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
 }
 
 pub struct Iter<'a, K, V> {
-    page: std::collections::hash_map::Iter<'a, K, V>,
+    few: std::slice::Iter<'a, (K, V)>,
+    page: dense_map::Iter<'a, K, V>,
     pages: std::slice::Iter<'a, Arc<Page<K, V>>>,
     left: usize,
 }
@@ -270,6 +329,10 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some((key, value)) = self.few.next() {
+            self.left -= 1;
+            return Some((key, value));
+        }
         loop {
             if let Some(entry) = self.page.next() {
                 self.left -= 1;

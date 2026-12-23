@@ -206,7 +206,7 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         value
     }
 
-    fn reserve(&mut self, additional: usize) {
+    pub(crate) fn reserve(&mut self, additional: usize) {
         self.entries.reserve_exact(additional);
         let entries = &self.entries;
         self.index
