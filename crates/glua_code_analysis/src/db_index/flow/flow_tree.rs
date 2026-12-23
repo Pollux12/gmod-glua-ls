@@ -2,8 +2,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 
-use glua_parser::{LuaAstPtr, LuaExpr, LuaSyntaxId};
+use glua_parser::{LuaAstPtr, LuaExpr, LuaKind, LuaSyntaxId};
 use internment::ArcIntern;
+use rowan::TextRange;
 use smol_str::SmolStr;
 
 use super::flow_node::FlowLink;
@@ -558,12 +559,45 @@ impl AssignmentFlowInfo {
     }
 }
 
+/// The flow nodes the nodes of one syntax kind are bound to, sorted by range.
+#[derive(Debug, Clone)]
+struct KindBindings {
+    kind: LuaKind,
+    nodes: Box<[(TextRange, FlowId)]>,
+}
+
+impl KindBindings {
+    /// `bindings` split by kind.
+    fn split(bindings: HashMap<LuaSyntaxId, FlowId>) -> Box<[Self]> {
+        let mut by_kind = Vec::<(LuaKind, Vec<(TextRange, FlowId)>)>::new();
+        for (syntax_id, flow_id) in bindings {
+            let kind = syntax_id.raw_kind();
+            let bound = (syntax_id.get_range(), flow_id);
+            match by_kind.iter_mut().find(|(held, _)| *held == kind) {
+                Some((_, nodes)) => nodes.push(bound),
+                None => by_kind.push((kind, vec![bound])),
+            }
+        }
+        by_kind.sort_unstable_by_key(|(kind, _)| *kind);
+        by_kind
+            .into_iter()
+            .map(|(kind, mut nodes)| {
+                nodes.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
+                Self {
+                    kind,
+                    nodes: nodes.into_boxed_slice(),
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FlowTree {
     decl_bind_expr_ref: Box<[(LuaDeclId, LuaAstPtr<LuaExpr>)]>,
     flow_nodes: Box<[super::flow_node::PackedFlowNode]>,
     multiple_antecedents: Box<[Box<[FlowId]>]>,
-    bindings: Box<[(LuaSyntaxId, FlowId)]>,
+    bindings: Box<[KindBindings]>,
     /// Per-BranchLabel metadata used to skip redundant merges.
     branch_label_info: Box<[(FlowId, BranchLabelInfo)]>,
     /// Branch labels reached only by one condition's outcomes, mapped to the
@@ -619,8 +653,6 @@ impl FlowTree {
     ) -> Self {
         let mut decl_bind_expr_ref = decl_bind_expr_ref.into_iter().collect::<Vec<_>>();
         decl_bind_expr_ref.sort_unstable_by_key(|(id, _)| (id.file_id, id.position));
-        let mut bindings = bindings.into_iter().collect::<Vec<_>>();
-        bindings.sort_unstable_by_key(|(sid, _)| *sid);
         let mut branch_label_info = branch_label_info.into_iter().collect::<Vec<_>>();
         branch_label_info.sort_unstable_by_key(|(id, _)| id.0);
         let mut condition_label_entries = condition_label_entries.into_iter().collect::<Vec<_>>();
@@ -645,7 +677,7 @@ impl FlowTree {
             decl_bind_expr_ref: decl_bind_expr_ref.into_boxed_slice(),
             flow_nodes,
             multiple_antecedents,
-            bindings: bindings.into_boxed_slice(),
+            bindings: KindBindings::split(bindings),
             branch_label_info: branch_label_info.into_boxed_slice(),
             condition_label_entries: condition_label_entries.into_boxed_slice(),
             assignment_flow_info,
@@ -680,7 +712,13 @@ impl FlowTree {
             unordered_fingerprint(
                 self.bindings
                     .iter()
-                    .map(|(syntax_id, flow_id)| (Local(syntax_id), flow_id)),
+                    .flat_map(|bound| bound.nodes.iter().map(move |node| (bound.kind, node)))
+                    .map(|(kind, (range, flow_id))| {
+                        derivation::fingerprint_of(&(
+                            Local(&LuaSyntaxId::new(kind, *range)),
+                            flow_id,
+                        ))
+                    }),
             ),
             unordered_fingerprint(self.branch_label_info.iter().map(|(k, v)| (k, v))),
             unordered_fingerprint(self.condition_label_entries.iter().map(|(k, v)| (k, v))),
@@ -693,7 +731,7 @@ impl FlowTree {
 
     /// How many name and index expressions the file's flow analysis bound.
     pub fn binding_count(&self) -> usize {
-        self.bindings.len()
+        self.bindings.iter().map(|bound| bound.nodes.len()).sum()
     }
 
     pub fn get_narrowing_capability(&self) -> &FileNarrowingCapability {
@@ -701,11 +739,16 @@ impl FlowTree {
     }
 
     pub fn get_flow_id(&self, syntax_id: LuaSyntaxId) -> Option<FlowId> {
-        let idx = self
-            .bindings
-            .binary_search_by_key(&syntax_id, |(sid, _)| *sid)
+        let kind = syntax_id.raw_kind();
+        let bound = self.bindings.iter().find(|bound| bound.kind == kind)?;
+        let range = syntax_id.get_range();
+        let idx = bound
+            .nodes
+            .binary_search_by_key(&(range.start(), range.end()), |(range, _)| {
+                (range.start(), range.end())
+            })
             .ok()?;
-        Some(self.bindings[idx].1)
+        Some(bound.nodes[idx].1)
     }
 
     pub fn get_flow_node(&self, flow_id: FlowId) -> Option<FlowNode> {
