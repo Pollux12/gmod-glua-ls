@@ -145,18 +145,22 @@ impl Slice {
 
 /// How many entries of a collection of derivations each file has.
 #[derive(Default)]
-struct FileCounts(FxHashMap<crate::FileId, u32>);
+struct FileCounts(FxHashMap<crate::FileId, usize>);
 
 impl FileCounts {
     fn add(&mut self, file_id: crate::FileId) {
-        *self.0.entry(file_id).or_default() += 1;
+        self.add_n(file_id, 1);
+    }
+
+    fn add_n(&mut self, file_id: crate::FileId, n: usize) {
+        *self.0.entry(file_id).or_default() += n;
     }
 
     fn sub(&mut self, file_id: crate::FileId) {
         self.sub_n(file_id, 1);
     }
 
-    fn sub_n(&mut self, file_id: crate::FileId, n: u32) {
+    fn sub_n(&mut self, file_id: crate::FileId, n: usize) {
         if let std::collections::hash_map::Entry::Occupied(mut count) = self.0.entry(file_id) {
             *count.get_mut() -= n;
             if *count.get() == 0 {
@@ -229,13 +233,17 @@ impl Parked {
     }
 }
 
+/// The entries of one file queued at one rank for one reason, by the place a
+/// round takes them at.
+type RunKey = (u8, Reason, u64, crate::FileId);
+
 /// Queued derivations in the order a round takes them.
 #[derive(Default)]
 struct Queue {
     schedule: Schedule,
     file_tiers: Option<std::sync::Arc<[u8]>>,
-    order: BTreeSet<(u8, Reason, u64, DerivationId)>,
-    reasons: FxHashMap<DerivationId, Reason>,
+    /// No run is empty, and a derivation is in one run at most.
+    runs: BTreeMap<RunKey, BTreeSet<DerivationId>>,
     files: FileCounts,
 }
 
@@ -270,120 +278,151 @@ impl Queue {
         (id.kind.rank(), reason, self.file_key(id.file_id), id)
     }
 
-    /// Queues `id`; a changed entry stays changed.
-    fn insert(&mut self, id: DerivationId, reason: Reason) {
-        if let Some(queued) = self.reasons.get(&id) {
-            if *queued <= reason {
-                return;
-            }
-            let entry = self.entry(id, *queued);
-            self.order.remove(&entry);
-        }
-        if self.reasons.insert(id, reason).is_none() {
-            self.files.add(id.file_id);
-        }
-        self.order.insert(self.entry(id, reason));
+    fn run_key(&self, id: DerivationId, reason: Reason) -> RunKey {
+        (
+            id.kind.rank(),
+            reason,
+            self.file_key(id.file_id),
+            id.file_id,
+        )
     }
 
-    /// [`Self::insert`] for each of `ids`, those not yet queued added to the
-    /// order at once.
-    fn insert_all(&mut self, ids: Vec<DerivationId>, reason: Reason) {
-        let mut added = Vec::with_capacity(ids.len());
-        for id in ids {
-            if self.reasons.contains_key(&id) {
-                self.insert(id, reason);
-                continue;
+    /// Queues `id`; a changed entry stays changed.
+    fn insert(&mut self, id: DerivationId, reason: Reason) {
+        let changed = self.run_key(id, Reason::Changed);
+        let read = self.run_key(id, Reason::Read);
+        let queued = match reason {
+            Reason::Changed => {
+                self.runs.entry(changed).or_default().insert(id) && !self.take_from(read, id)
             }
-            self.reasons.insert(id, reason);
+            Reason::Read => {
+                !self.runs.get(&changed).is_some_and(|run| run.contains(&id))
+                    && self.runs.entry(read).or_default().insert(id)
+            }
+        };
+        if queued {
             self.files.add(id.file_id);
-            added.push(self.entry(id, reason));
         }
-        self.order.append(&mut added.into_iter().collect());
+    }
+
+    /// Takes `id` out of the run at `key`. Returns whether it held it.
+    fn take_from(&mut self, key: RunKey, id: DerivationId) -> bool {
+        let std::collections::btree_map::Entry::Occupied(mut run) = self.runs.entry(key) else {
+            return false;
+        };
+        let held = run.get_mut().remove(&id);
+        if run.get().is_empty() {
+            run.remove();
+        }
+        held
+    }
+
+    /// [`Self::insert`] for each of `entries`, neighbours of one run added to
+    /// it at once.
+    fn insert_all(&mut self, entries: impl IntoIterator<Item = (DerivationId, Reason)>) {
+        let mut gathering = None;
+        let mut ids = Vec::new();
+        for (id, reason) in entries {
+            let key = self.run_key(id, reason);
+            if let Some(gathered) = gathering.replace(key)
+                && gathered != key
+            {
+                self.insert_run(gathered, &mut ids);
+            }
+            ids.push(id);
+        }
+        if let Some(gathered) = gathering {
+            self.insert_run(gathered, &mut ids);
+        }
+    }
+
+    /// Queues `ids`, which belong in the run at `key`, emptying it.
+    fn insert_run(&mut self, key: RunKey, ids: &mut Vec<DerivationId>) {
+        let (rank, reason, _, file_id) = key;
+        if self.has_file_at(rank, file_id) {
+            for id in ids.drain(..) {
+                self.insert(id, reason);
+            }
+            return;
+        }
+        let run = ids.drain(..).collect::<BTreeSet<_>>();
+        self.files.add_n(file_id, run.len());
+        self.runs.insert(key, run);
     }
 
     fn remove(&mut self, id: DerivationId) {
-        if let Some(reason) = self.reasons.remove(&id) {
+        if [Reason::Changed, Reason::Read]
+            .into_iter()
+            .any(|reason| self.take_from(self.run_key(id, reason), id))
+        {
             self.files.sub(id.file_id);
-            let entry = self.entry(id, reason);
-            self.order.remove(&entry);
         }
     }
 
     fn pop_first(&mut self) -> Option<(DerivationId, Reason)> {
-        let (_, reason, _, id) = self.order.pop_first()?;
-        self.reasons.remove(&id);
+        let mut run = self.runs.first_entry()?;
+        let (_, reason, ..) = *run.key();
+        let id = run.get_mut().pop_first()?;
+        if run.get().is_empty() {
+            run.remove();
+        }
         self.files.sub(id.file_id);
         Some((id, reason))
     }
 
     /// Pops the first entry if it is of `kind`.
     fn pop_first_of(&mut self, kind: DerivationKind) -> Option<(DerivationId, Reason)> {
-        let (_, _, _, id) = self.order.first()?;
-        if id.kind != kind {
+        let (_, run) = self.runs.first_key_value()?;
+        if run.first()?.kind != kind {
             return None;
         }
         self.pop_first()
     }
 
     fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.runs.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.runs.values().map(BTreeSet::len).sum()
     }
 
     /// The rank of the first queued entry.
     fn first_rank(&self) -> Option<u8> {
-        self.order.first().map(|(rank, ..)| *rank)
+        self.runs.first_key_value().map(|((rank, ..), _)| *rank)
     }
 
     /// Whether `file_id` has any queued entry at `rank`.
     fn has_file_at(&self, rank: u8, file_id: crate::FileId) -> bool {
         let file_key = self.file_key(file_id);
-        [Reason::Changed, Reason::Read].into_iter().any(|reason| {
-            self.order
-                .range((rank, reason, file_key, DerivationId::floor())..)
-                .take_while(|&&(r, rs, fk, _)| r == rank && rs == reason && fk == file_key)
-                .any(|&(.., id)| id.file_id == file_id)
-        })
+        [Reason::Changed, Reason::Read]
+            .into_iter()
+            .any(|reason| self.runs.contains_key(&(rank, reason, file_key, file_id)))
     }
 
     /// Whether the entries at `rank` belong to more than one file besides
     /// the workspace's.
     fn spans_files(&self, rank: u8) -> bool {
-        let mut first = None;
-        for reason in [Reason::Changed, Reason::Read] {
-            let mut from = 0;
-            while let Some(&(entry_rank, entry_reason, file_key, id)) = self
-                .order
-                .range((rank, reason, from, DerivationId::floor())..)
-                .next()
-            {
-                if entry_rank != rank || entry_reason != reason {
-                    break;
-                }
-                if id.file_id != crate::FileId::VIRTUAL
-                    && *first.get_or_insert(id.file_id) != id.file_id
-                {
-                    return true;
-                }
-                let Some(next) = file_key.checked_add(1) else {
-                    break;
-                };
-                from = next;
-            }
-        }
-        false
+        let mut files = [Reason::Changed, Reason::Read]
+            .into_iter()
+            .flat_map(|reason| self.runs_at(rank, reason))
+            .map(|((.., file_id), _)| *file_id)
+            .filter(|file_id| *file_id != crate::FileId::VIRTUAL);
+        files
+            .next()
+            .is_some_and(|first| files.any(|file_id| file_id != first))
     }
 
-    /// The entries queued at `rank` with reason `reason`, in order.
-    fn at(
+    /// The runs queued at `rank` for `reason`, in order.
+    fn runs_at(
         &self,
         rank: u8,
         reason: Reason,
-        file_key: u64,
-    ) -> impl Iterator<Item = &(u8, Reason, u64, DerivationId)> {
-        self.order
-            .range((rank, reason, file_key, DerivationId::floor())..)
-            .take_while(move |(entry_rank, entry_reason, ..)| {
-                *entry_rank == rank && *entry_reason == reason
+    ) -> impl Iterator<Item = (&RunKey, &BTreeSet<DerivationId>)> {
+        self.runs
+            .range((rank, reason, 0, crate::FileId::new(0))..)
+            .take_while(move |((run_rank, run_reason, ..), _)| {
+                *run_rank == rank && *run_reason == reason
             })
     }
 
@@ -391,11 +430,12 @@ impl Queue {
     /// takes the files, each file's as [`Self::take_file_at`] takes them.
     fn take_rank(&mut self, rank: u8) -> Vec<(crate::FileId, Vec<(DerivationId, Reason)>)> {
         use std::ops::Bound;
-        let from = Bound::Included((rank, Reason::Changed, 0, DerivationId::floor()));
+        let first = crate::FileId::new(0);
+        let from = Bound::Included((rank, Reason::Changed, 0, first));
         let to = rank.checked_add(1).map_or(Bound::Unbounded, |next| {
-            Bound::Excluded((next, Reason::Changed, 0, DerivationId::floor()))
+            Bound::Excluded((next, Reason::Changed, 0, first))
         });
-        let taken = self.order.extract_if((from, to), |_| true).collect();
+        let taken = self.runs.extract_if((from, to), |_, _| true).collect();
         self.by_file(taken)
     }
 
@@ -416,70 +456,56 @@ impl Queue {
         let Some(cut) = self.rank_cut(rank, entries, max_files) else {
             return (self.take_rank(rank), None);
         };
+        let first = crate::FileId::new(0);
         let mut taken = Vec::new();
         for reason in [Reason::Changed, Reason::Read] {
-            let range = (rank, reason, 0, DerivationId::floor())
-                ..(rank, reason, cut, DerivationId::floor());
+            let range = (rank, reason, 0, first)..(rank, reason, cut, first);
             taken.extend(
-                self.order
-                    .extract_if(range, |(.., id)| id.file_id != crate::FileId::VIRTUAL),
+                self.runs
+                    .extract_if(range, |(.., file_id), _| *file_id != crate::FileId::VIRTUAL),
             );
         }
         (self.by_file(taken), Some(cut))
     }
 
-    /// The entries `taken` out of the order, file by file in the order a
-    /// round takes the files.
+    /// The entries of the runs `taken` out, file by file in the order a round
+    /// takes the files.
     fn by_file(
         &mut self,
-        mut taken: Vec<(u8, Reason, u64, DerivationId)>,
+        mut taken: Vec<(RunKey, BTreeSet<DerivationId>)>,
     ) -> Vec<(crate::FileId, Vec<(DerivationId, Reason)>)> {
-        // Each reason's entries come out in file order: a stable sort merges
-        // the runs and keeps each file's in the order they were taken.
-        taken.sort_by_key(|(_, _, file_key, id)| (*file_key, id.file_id));
-        taken
-            .chunk_by(|(_, _, left_key, left), (_, _, right_key, right)| {
-                (left_key, left.file_id) == (right_key, right.file_id)
-            })
-            .map(|file| {
-                let file_id = file[0].3.file_id;
-                let entries = file
-                    .iter()
-                    .map(|(_, reason, _, id)| {
-                        self.reasons.remove(id);
-                        (*id, *reason)
-                    })
-                    .collect::<Vec<_>>();
-                self.files.sub_n(
-                    file_id,
-                    u32::try_from(entries.len()).expect("fewer than 2^32 entries of a file"),
-                );
-                (file_id, entries)
-            })
-            .collect()
+        taken.sort_unstable_by_key(|((_, reason, file_key, file_id), _)| {
+            (*file_key, *file_id, *reason)
+        });
+        let mut files = Vec::<(crate::FileId, Vec<(DerivationId, Reason)>)>::new();
+        for ((_, reason, _, file_id), run) in taken {
+            self.files.sub_n(file_id, run.len());
+            let entries = run.into_iter().map(|id| (id, reason));
+            match files.last_mut() {
+                Some((last, taken)) if *last == file_id => taken.extend(entries),
+                _ => files.push((file_id, entries.collect())),
+            }
+        }
+        files
     }
 
     /// The file key [`Self::take_rank_bounded`] stops before: that of the
     /// first file after those, in order, whose entries come to `entries`.
     /// `None` when the rank's files come to no more.
     fn rank_cut(&self, rank: u8, entries: usize, max_files: usize) -> Option<u64> {
-        let range = |reason| {
-            self.order
-                .range((rank, reason, 0, DerivationId::floor())..)
-                .take_while(move |(entry_rank, entry_reason, ..)| {
-                    *entry_rank == rank && *entry_reason == reason
-                })
-                .filter(|(.., id)| id.file_id != crate::FileId::VIRTUAL)
-                .map(|(_, _, file_key, _)| *file_key)
+        let runs = |reason| {
+            self.runs_at(rank, reason)
+                .filter(|((.., file_id), _)| *file_id != crate::FileId::VIRTUAL)
+                .map(|((_, _, file_key, _), run)| (*file_key, run.len()))
                 .peekable()
         };
-        let (mut changed, mut read) = (range(Reason::Changed), range(Reason::Read));
+        let (mut changed, mut read) = (runs(Reason::Changed), runs(Reason::Read));
         let mut count = 0;
         let mut files = 0;
         let mut current = None;
         loop {
-            let file_key = match (changed.peek(), read.peek()) {
-                (Some(a), Some(b)) if a <= b => changed.next(),
+            let (file_key, len) = match (changed.peek(), read.peek()) {
+                (Some((a, _)), Some((b, _))) if a <= b => changed.next(),
                 (Some(_), Some(_)) | (None, Some(_)) => read.next(),
                 (Some(_), None) => changed.next(),
                 (None, None) => return None,
@@ -491,7 +517,7 @@ impl Queue {
                 current = Some(file_key);
                 files += 1;
             }
-            count += 1;
+            count += len;
         }
     }
 
@@ -500,40 +526,32 @@ impl Queue {
         let file_key = self.file_key(file_id);
         let mut taken = Vec::new();
         for reason in [Reason::Changed, Reason::Read] {
-            let ids = self
-                .at(rank, reason, file_key)
-                .take_while(|(_, _, key, _)| *key == file_key)
-                .filter(|(.., id)| id.file_id == file_id)
-                .map(|(.., id)| *id)
-                .collect::<Vec<_>>();
-            for id in ids {
-                self.remove(id);
-                taken.push((id, reason));
+            if let Some(run) = self.runs.remove(&(rank, reason, file_key, file_id)) {
+                self.files.sub_n(file_id, run.len());
+                taken.extend(run.into_iter().map(|id| (id, reason)));
             }
         }
         taken
     }
 
-    /// Takes out every entry `take` accepts.
-    fn take_where(
+    /// Takes out every entry of the files `take` accepts.
+    fn take_files(
         &mut self,
-        mut take: impl FnMut(DerivationId) -> bool,
+        mut take: impl FnMut(crate::FileId) -> bool,
     ) -> Vec<(DerivationId, Reason)> {
-        let taken = self
-            .reasons
-            .iter()
-            .filter(|(id, _)| take(**id))
-            .map(|(id, reason)| (*id, *reason))
-            .collect::<Vec<_>>();
-        for (id, _) in &taken {
-            self.remove(*id);
+        let mut taken = Vec::new();
+        for ((_, reason, _, file_id), run) in
+            self.runs.extract_if(.., |(.., file_id), _| take(*file_id))
+        {
+            self.files.sub_n(file_id, run.len());
+            taken.extend(run.into_iter().map(|id| (id, reason)));
         }
         taken
     }
 
     #[cfg(test)]
     fn files(&self) -> impl Iterator<Item = crate::FileId> + '_ {
-        self.reasons.keys().map(|id| id.file_id)
+        self.runs.values().flatten().map(|id| id.file_id)
     }
 
     fn holds_file(&self, file_id: crate::FileId) -> bool {
@@ -1076,7 +1094,8 @@ impl Engine {
                 queued.push(id);
             }
         }
-        self.worklist.insert_all(queued, Reason::Changed);
+        self.worklist
+            .insert_all(queued.into_iter().map(|id| (id, Reason::Changed)));
     }
 
     /// Queues `id` in this round unless it comes before the derivation being
@@ -1580,8 +1599,8 @@ impl Engine {
         let focus = &self.focus;
         let mut parked = Vec::new();
         for queue in [&mut self.worklist, &mut self.next_round] {
-            parked.extend(queue.take_where(|id| {
-                id.file_id != crate::FileId::VIRTUAL && !focus.contains(&id.file_id)
+            parked.extend(queue.take_files(|file_id| {
+                file_id != crate::FileId::VIRTUAL && !focus.contains(&file_id)
             }));
         }
         for (id, reason) in parked {
@@ -1603,8 +1622,9 @@ impl Engine {
         self.requeue_carried();
         let files = file_ids.iter().copied().collect::<FxHashSet<_>>();
         let replaced = |id: DerivationId| files.contains(&id.file_id);
-        self.worklist.take_where(replaced);
-        self.next_round.take_where(replaced);
+        self.worklist.take_files(|file_id| files.contains(&file_id));
+        self.next_round
+            .take_files(|file_id| files.contains(&file_id));
         self.waiting.extract_if(|id| replaced(*id));
         self.held.extract_if(|id| replaced(*id));
         self.stale_sources
@@ -1866,7 +1886,7 @@ impl Engine {
                 self.cursor = None;
                 self.superstep_sweep = None;
                 self.stats.rounds += 1;
-                self.stats.round_started(self.worklist.order.len());
+                self.stats.round_started(self.worklist.len());
                 continue;
             };
             let name = if !self.loop_focus.is_empty() {
@@ -3765,18 +3785,18 @@ impl Engine {
                 let current = db.fact_fingerprint(key);
                 waited.extend(db.reader_graph().stale_readers(key, |seen| seen == current));
             }
-            let mut queued = 0;
-            let reached = self.held.extract_if(|id| id.kind.first_stage() <= stage);
+            let mut reached = self.held.extract_if(|id| id.kind.first_stage() <= stage);
             // Work outside a settling focus waits for it, as it would queued
             // any other way.
-            for (id, reason) in reached {
-                if self.waits(id) {
+            reached.retain(|&(id, reason)| {
+                let waits = self.waits(id);
+                if waits {
                     self.wait(id, reason);
-                } else {
-                    self.worklist.insert(id, reason);
-                    queued += 1;
                 }
-            }
+                !waits
+            });
+            let mut queued = reached.len();
+            self.worklist.insert_all(reached);
             for reader in waited {
                 self.stats.stage_requeued(reader);
                 if crate::profile::tracing_evaluations() {
@@ -3827,7 +3847,6 @@ impl Engine {
             self.worklist = Queue::with_tiers(self.schedule, self.file_tiers.clone());
             self.next_round = Queue::with_tiers(self.schedule, self.file_tiers.clone());
         }
-        let mut queued = 0;
         let waiting = self.waiting.take().into_iter().collect::<Vec<_>>();
         let _staleness = crate::profile::PhaseGuard::new("release: staleness");
         let checked = {
@@ -3877,13 +3896,15 @@ impl Engine {
             }
             return true;
         }
-        for (reader, _) in released {
-            // Found to need evaluating, it is queued as changed rather than
-            // checked again.
-            self.stats.requeue_cause(reader, "released after the focus");
-            self.worklist.insert(reader, Reason::Changed);
-            queued += 1;
+        for reader in &readers {
+            self.stats
+                .requeue_cause(*reader, "released after the focus");
         }
+        let queued = readers.len();
+        // Found to need evaluating, they are queued as changed rather than
+        // checked again.
+        self.worklist
+            .insert_all(readers.into_iter().map(|reader| (reader, Reason::Changed)));
         self.stats.focus_settled(queued);
         self.cursor = None;
         self.superstep_sweep = None;
@@ -7581,9 +7602,34 @@ print(tuned{index})"
         }
         let mut together = Queue::new(Schedule::Canonical);
         queued_before(&mut together);
-        together.insert_all(ids.clone(), Reason::Changed);
+        together.insert_all(ids.iter().map(|id| (*id, Reason::Changed)));
 
         assert_eq!(together.take_rank(rank), one_by_one.take_rank(rank));
+    }
+
+    #[test]
+    fn changed_entries_of_every_file_pop_before_read_ones_and_an_upgraded_one_pops_once() {
+        let (first, second) = (FileId::new(FILE), FileId::new(FILE + 1));
+        let mut queue = Queue::new(Schedule::Canonical);
+        queue.insert(statement_in(first, 4), Reason::Read);
+        queue.insert(statement_in(first, 0), Reason::Read);
+        queue.insert(statement_in(second, 0), Reason::Read);
+        queue.insert(statement_in(second, 0), Reason::Changed);
+        queue.insert(statement_in(second, 0), Reason::Read);
+        queue.insert(statement_in(second, 4), Reason::Read);
+        queue.remove(statement_in(second, 4));
+
+        let popped = std::iter::from_fn(|| queue.pop_first()).collect::<Vec<_>>();
+
+        assert_eq!(
+            popped,
+            [
+                (statement_in(second, 0), Reason::Changed),
+                (statement_in(first, 0), Reason::Read),
+                (statement_in(first, 4), Reason::Read),
+            ]
+        );
+        assert!(![first, second].iter().any(|file| queue.holds_file(*file)));
     }
 
     /// A split kind whose reader in `FILE` computes from `WRITTEN`, which its
@@ -8126,9 +8172,9 @@ function holder.receiver:Use() end
     fn queued_reasons(engine: &Engine) -> Vec<(DerivationId, Reason)> {
         let mut queued = engine
             .worklist
-            .reasons
+            .runs
             .iter()
-            .map(|(id, reason)| (*id, *reason))
+            .flat_map(|((_, reason, ..), run)| run.iter().map(move |id| (*id, *reason)))
             .collect::<Vec<_>>();
         queued.sort();
         queued
