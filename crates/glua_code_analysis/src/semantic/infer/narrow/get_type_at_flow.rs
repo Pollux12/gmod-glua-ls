@@ -259,7 +259,7 @@ pub fn get_type_at_flow_with_origin(
         true,
     );
     if policy.is_normal() {
-        cache.end_normal_flow_walk();
+        cache.end_normal_flow_walk(&visited_flow_ids);
     }
     let provenance = cache.close_frame(frame);
     // RecursiveInfer errors are transient (cycle detection) and must NOT be

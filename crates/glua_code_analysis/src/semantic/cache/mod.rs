@@ -236,6 +236,8 @@ pub(crate) struct ActiveFlowWalk {
     realm: GmodRealm,
     origin: FlowOrigin,
     nodes: FxHashSet<FlowId>,
+    /// The outermost walk of the same variable, whose `nodes` hold this walk's.
+    outermost: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1327,19 +1329,41 @@ impl LuaInferCache {
     ) {
         use std::hash::BuildHasher;
         let key_hash = rustc_hash::FxBuildHasher.hash_one(&key);
-        let nodes = self.normal_flow_set_pool.pop().unwrap_or_default();
+        let outermost = crate::experiments::shared_flow_visits()
+            .then(|| {
+                self.normal_flow_in_progress.iter().position(|walk| {
+                    walk.key_hash == key_hash
+                        && walk.realm == realm
+                        && walk.origin == origin
+                        && walk.key == key
+                })
+            })
+            .flatten();
+        let nodes = match outermost {
+            Some(_) => FxHashSet::default(),
+            None => self.normal_flow_set_pool.pop().unwrap_or_default(),
+        };
         self.normal_flow_in_progress.push(ActiveFlowWalk {
             key,
             key_hash,
             realm,
             origin,
             nodes,
+            outermost,
         });
     }
 
+    /// Marks `flow_id` as reached by the innermost walk, or answers `false`
+    /// when a walk of the same variable in progress already reached it.
     pub(crate) fn mark_normal_flow_visited(&mut self, flow_id: FlowId) -> bool {
         let len = self.normal_flow_in_progress.len();
         debug_assert!(len > 0);
+        if crate::experiments::shared_flow_visits() {
+            let holder = self.normal_flow_in_progress[len - 1]
+                .outermost
+                .unwrap_or(len - 1);
+            return self.normal_flow_in_progress[holder].nodes.insert(flow_id);
+        }
         let (earlier, current) = self.normal_flow_in_progress.split_at_mut(len - 1);
         let current = &mut current[0];
         if current.nodes.contains(&flow_id) {
@@ -1359,12 +1383,21 @@ impl LuaInferCache {
         true
     }
 
-    pub(crate) fn end_normal_flow_walk(&mut self) {
-        if let Some(mut walk) = self.normal_flow_in_progress.pop() {
-            walk.nodes.clear();
-            if walk.nodes.capacity() <= 256 && self.normal_flow_set_pool.len() < 8 {
-                self.normal_flow_set_pool.push(walk.nodes);
+    /// Ends the innermost walk, which marked `visited`.
+    pub(crate) fn end_normal_flow_walk(&mut self, visited: &[FlowId]) {
+        let Some(mut walk) = self.normal_flow_in_progress.pop() else {
+            return;
+        };
+        if let Some(outermost) = walk.outermost {
+            let nodes = &mut self.normal_flow_in_progress[outermost].nodes;
+            for flow_id in visited {
+                nodes.remove(flow_id);
             }
+            return;
+        }
+        walk.nodes.clear();
+        if walk.nodes.capacity() <= 256 && self.normal_flow_set_pool.len() < 8 {
+            self.normal_flow_set_pool.push(walk.nodes);
         }
     }
 

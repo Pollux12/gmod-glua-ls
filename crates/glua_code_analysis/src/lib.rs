@@ -13,6 +13,7 @@ pub(crate) mod compilation;
 mod config;
 mod db_index;
 mod diagnostic;
+mod experiments;
 mod gamemode_base;
 mod gmod_workspace;
 mod library_collision;
