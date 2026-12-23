@@ -163,11 +163,7 @@ fn infer_expr_miss(
 ) -> (InferResult, Option<Option<CacheEntry<LuaType>>>) {
     // for @as
     let file_id = cache.get_file_id();
-    let in_filed_syntax_id = InFiled::new(file_id, key);
-    if let Some(bind_type_cache) = db
-        .get_type_index()
-        .get_type_cache(&in_filed_syntax_id.into())
-    {
+    if let Some(bind_type_cache) = db.get_type_index().get_expr_type_cache(file_id, key) {
         let ty = bind_type_cache.as_type().clone();
         return (Ok(ty.clone()), Some(Some(CacheEntry::Cache(ty))));
     }
