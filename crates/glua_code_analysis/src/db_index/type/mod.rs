@@ -3049,6 +3049,11 @@ impl LuaTypeIndex {
                 | glua_parser::LuaSyntaxKind::TableObjectExpr
                 | glua_parser::LuaSyntaxKind::TableEmptyExpr
                 | glua_parser::LuaSyntaxKind::CallExpr
+                | glua_parser::LuaSyntaxKind::RequireCallExpr
+                | glua_parser::LuaSyntaxKind::ErrorCallExpr
+                | glua_parser::LuaSyntaxKind::AssertCallExpr
+                | glua_parser::LuaSyntaxKind::TypeCallExpr
+                | glua_parser::LuaSyntaxKind::SetmetatableCallExpr
         ) && derivation::current().is_some_and(|id| id.file_id == file_id)
         {
             let key = CompactTypeOwner::from_owner(&owner);

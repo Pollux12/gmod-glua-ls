@@ -491,15 +491,6 @@ impl Queue {
                 if count >= entries || files >= max_files {
                     return Some(file_key);
                 }
-                if self.file_tiers.is_some()
-                    && let Some(prev) = current
-                {
-                    let prev_tier = prev >> 56;
-                    let next_tier = file_key >> 56;
-                    if prev_tier <= 3 && next_tier > prev_tier {
-                        return Some(file_key);
-                    }
-                }
                 current = Some(file_key);
                 files += 1;
             }
@@ -5913,12 +5904,10 @@ const MAX_INDEX_RUNS: u16 = 16;
 /// The queued entries one worker superstep takes at most, short of a file's:
 /// its tasks' forks and recordings live until it installs them, so this
 /// bounds what it holds.
-const SUPERSTEP_ENTRIES: usize = 16_384;
+const SUPERSTEP_ENTRIES: usize = 65_536;
 
-/// The distinct files one worker superstep takes at most: keeps per-file
-/// ranks (which have 1 entry per file) from holding thousands of forked
-/// indexes and recordings in memory simultaneously.
-const SUPERSTEP_MAX_FILES: usize = 256;
+/// The distinct files one worker superstep takes at most.
+const SUPERSTEP_MAX_FILES: usize = 4096;
 
 /// How often a worker superstep runs one derivation within a stage before the
 /// stage settles on the serial loop.
