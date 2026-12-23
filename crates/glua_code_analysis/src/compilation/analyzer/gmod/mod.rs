@@ -785,10 +785,10 @@ impl FileScopedClassLoaderSpec {
 /// One file's contribution to the gmod call roles and net-helper registry.
 pub(crate) struct FileHelperScan {
     role_map: AnnotatedGmodGlobalCallRoleMap,
-    definitions: Vec<IndexedHelperDefinition>,
-    forwarded_calls: Vec<ForwardedCall>,
-    class_loader_specs: Vec<FileScopedClassLoaderSpec>,
-    slot_getters: Vec<(String, SmolStr)>,
+    definitions: Box<[IndexedHelperDefinition]>,
+    forwarded_calls: Box<[ForwardedCall]>,
+    class_loader_specs: Box<[FileScopedClassLoaderSpec]>,
+    slot_getters: Box<[(String, SmolStr)]>,
 }
 
 impl crate::db_index::derivation::DerivedFact for FileHelperScan {
@@ -9838,10 +9838,10 @@ impl AnnotatedGmodGlobalCallRoleMap {
 
         FileHelperScan {
             role_map,
-            definitions: builder.definitions,
-            forwarded_calls: builder.forwarded_calls,
-            class_loader_specs: builder.class_loader_specs,
-            slot_getters: builder.slot_getters,
+            definitions: builder.definitions.into(),
+            forwarded_calls: builder.forwarded_calls.into(),
+            class_loader_specs: builder.class_loader_specs.into(),
+            slot_getters: builder.slot_getters.into(),
         }
     }
 

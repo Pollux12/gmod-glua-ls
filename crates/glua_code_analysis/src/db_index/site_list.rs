@@ -46,6 +46,15 @@ impl<T> SiteList<T> {
         self.insert(self.len(), site);
     }
 
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        let mut sites = match std::mem::take(self) {
+            Self::One(site) => vec![site],
+            Self::Many(sites) => sites.into_vec(),
+        };
+        sites.retain(keep);
+        *self = sites.into();
+    }
+
     pub(crate) fn insert(&mut self, index: usize, site: T) {
         *self = match std::mem::take(self) {
             Self::One(old) if index == 0 => Self::Many(Box::new([site, old])),
