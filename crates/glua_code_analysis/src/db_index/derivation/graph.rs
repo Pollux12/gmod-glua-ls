@@ -6065,7 +6065,7 @@ const READER_CHUNK: usize = 1 << 13;
 
 /// How many reads the records filed together come to before the changes they
 /// make to those reads' readers are applied.
-const FILED_READS: usize = 1 << 20;
+const FILED_READS: usize = 1 << 17;
 
 const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
 
