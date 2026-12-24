@@ -857,7 +857,7 @@ fn infer_implicit_method_self_type(
         return None;
     }
 
-    let func_stat = name_expr.ancestors::<LuaFuncStat>().next()?;
+    let func_stat = enclosing_func_stats(name_expr).next()?;
     let func_syntax_id = func_stat.get_syntax_id();
 
     // Cache the unified result (including a negative result) for subsequent
@@ -3498,8 +3498,30 @@ pub(crate) fn infer_enclosing_self_type(
     infer_method_prefix_type(db, cache, &func_stat)
 }
 
+/// The function statements whose `self` the name `name_expr` may be, innermost
+/// first. The `self` in the name of `function self.button:DoClick()` is the
+/// outer method's; the one of `function self:DoClick()` is the same in both.
+pub(crate) fn enclosing_func_stats(
+    name_expr: &LuaNameExpr,
+) -> impl Iterator<Item = LuaFuncStat> + '_ {
+    let range = name_expr.get_range();
+    name_expr
+        .ancestors::<LuaFuncStat>()
+        .filter(move |func_stat| {
+            !func_stat
+                .get_func_name()
+                .and_then(|name| match name {
+                    LuaVarExpr::IndexExpr(name) => name.get_prefix_expr(),
+                    LuaVarExpr::NameExpr(_) => None,
+                })
+                .is_some_and(|receiver| {
+                    receiver.get_range() != range && receiver.get_range().contains_range(range)
+                })
+        })
+}
+
 fn enclosing_colon_func_stat(name_expr: &LuaNameExpr) -> Option<LuaFuncStat> {
-    name_expr.ancestors::<LuaFuncStat>().find(|func_stat| {
+    enclosing_func_stats(name_expr).find(|func_stat| {
         matches!(
             func_stat.get_func_name(),
             Some(LuaVarExpr::IndexExpr(index_expr))
@@ -3537,7 +3559,7 @@ mod test {
         Emmyrc, FileId, LuaInferCache, LuaMemberId, LuaSignatureId, LuaType, VirtualWorkspace,
     };
     use glua_parser::{
-        LuaAstNode, LuaAstToken, LuaClosureExpr, LuaIndexKey, LuaLocalName, LuaNameExpr,
+        LuaAstNode, LuaAstToken, LuaClosureExpr, LuaExpr, LuaIndexKey, LuaLocalName, LuaNameExpr,
         LuaParamName, LuaTableExpr, LuaTableField,
     };
     use googletest::prelude::*;
@@ -4195,5 +4217,65 @@ end
         assert!(ws.check_type(&param_types[1], &LuaType::Number));
 
         Ok(())
+    }
+    /// The `self` naming the receiver of a nested method is the outer
+    /// method's, the one in its body the receiver, whichever is asked first.
+    #[test]
+    fn self_in_the_name_of_a_nested_method_is_the_outer_methods() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        let file_id = ws.def(
+            r#"
+            ---@class Inner
+            local Inner = {}
+            ---@class Outer
+            ---@field button Inner
+            local Outer = {}
+            function Outer:Init()
+                function self.button:DoClick()
+                    return self
+                end
+            end
+            "#,
+        );
+        let outer = ws.ty("Outer");
+        let inner = ws.ty("Inner");
+        let self_types = |body_first: bool| {
+            let semantic_model = ws
+                .analysis
+                .compilation
+                .get_semantic_model(file_id)
+                .expect("semantic model must exist");
+            let mut names = semantic_model
+                .get_root()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_name_text().as_deref() == Some("self"))
+                .collect::<Vec<_>>();
+            if body_first {
+                names.reverse();
+            }
+            let mut types = names
+                .into_iter()
+                .map(|name| {
+                    semantic_model
+                        .infer_expr(LuaExpr::NameExpr(name))
+                        .expect("a type")
+                })
+                .collect::<Vec<_>>();
+            if body_first {
+                types.reverse();
+            }
+            types
+        };
+
+        for body_first in [false, true] {
+            let types = self_types(body_first);
+            assert_eq!(types.len(), 2);
+            assert!(ws.check_type(&types[0], &outer), "{:?}", types[0]);
+            assert!(ws.check_type(&types[1], &inner), "{:?}", types[1]);
+            assert!(!ws.check_type(&types[0], &inner), "{:?}", types[0]);
+        }
     }
 }

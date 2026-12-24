@@ -9,7 +9,7 @@ use glua_parser::{
 };
 use rowan::{TextRange, TextSize};
 
-use super::LuaInferCache;
+use super::{LuaInferCache, infer::enclosing_func_stats};
 
 pub(crate) struct RegisteredVguiMethodContext {
     pub panel_name: String,
@@ -22,7 +22,7 @@ pub(crate) fn resolve_registered_vgui_method_context(
     cache: &mut LuaInferCache,
     name_expr: &LuaNameExpr,
 ) -> Option<RegisteredVguiMethodContext> {
-    let func_stat = name_expr.ancestors::<LuaFuncStat>().find(|func_stat| {
+    let func_stat = enclosing_func_stats(name_expr).find(|func_stat| {
         matches!(
             func_stat.get_func_name(),
             Some(LuaVarExpr::IndexExpr(index_expr))

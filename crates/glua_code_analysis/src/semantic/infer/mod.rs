@@ -44,6 +44,7 @@ pub(crate) use infer_index::{
     take_access_path_snapshot, with_access_paths,
 };
 pub(crate) use infer_index::{code_index_function, index_function_is_open};
+pub(crate) use infer_name::enclosing_func_stats;
 pub(crate) use infer_name::find_self_ref_id;
 pub(crate) use infer_name::infer_authoritative_method_self_type;
 pub(crate) use infer_name::infer_enclosing_self_type;
