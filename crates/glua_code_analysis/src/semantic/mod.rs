@@ -149,6 +149,7 @@ pub(crate) use infer::is_authoritative_self_receiver_type;
 pub(crate) use infer::is_concrete_self_receiver_type;
 pub(crate) use infer::remove_false_or_nil;
 pub(crate) use infer::type_decl_is_vgui_panel;
+pub(crate) use infer::{CalledFunction, infer_called_function};
 pub(crate) use infer::{ParamInferenceSource, infer_param_is_weak, infer_param_source};
 pub use infer::{SelfRefId, VarRefId, VarRefRootId};
 pub(crate) use infer::{
@@ -668,6 +669,17 @@ impl<'a> SemanticModel<'a> {
             arg_count,
         )
         .ok()
+    }
+
+    /// [`Self::infer_call_expr_func`] for a reader that knows the type
+    /// `callee` of what is called and may not need every param.
+    pub(crate) fn infer_called_function(
+        &self,
+        call_expr: LuaCallExpr,
+        callee: LuaType,
+    ) -> Option<CalledFunction> {
+        let mut cache = self.infer_cache.borrow_mut();
+        infer_called_function(self.db, &mut cache, call_expr, callee).ok()
     }
 
     /// Infers the types of an expression list; the last expression triggers multi-value inference

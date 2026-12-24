@@ -8,7 +8,7 @@ use rowan::TextRange;
 
 use super::signature::{
     LuaClassNameReturnAlias, LuaDocReturnInfo, LuaFalsyParamNilFreeReturnSlot,
-    LuaFalsyParamReturnAlias, LuaInstanceReturnAlias, LuaSignature, LuaSignatureId,
+    LuaFalsyParamReturnAlias, LuaInstanceReturnAlias, LuaNoDiscard, LuaSignature, LuaSignatureId,
     SignatureReturnStatus,
 };
 use super::{AsyncState, LuaSignatureCast};
@@ -59,6 +59,65 @@ impl Hash for SignatureTraits<'_> {
         self.is_member_define().hash(state);
         self.is_generic_callable().hash(state);
     }
+}
+
+/// What a call passes: how many arguments, and whether it is a `:` call, which
+/// passes its receiver before them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PassedArgs(u32);
+
+impl PassedArgs {
+    pub(crate) fn new(count: usize, by_colon: bool) -> Self {
+        Self((count as u32) << 1 | u32::from(by_colon))
+    }
+
+    fn values(self) -> usize {
+        (self.0 >> 1) as usize + usize::from(self.0 & 1 == 1)
+    }
+}
+
+/// The params of a signature whose type tells values apart.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypedParams<'a>(&'a LuaSignature);
+
+impl<'a> TypedParams<'a> {
+    /// Whether every call of the signature takes these, as they are declared.
+    pub(crate) fn is_fixed(self) -> bool {
+        self.0.has_fixed_params()
+    }
+
+    pub(crate) fn is_colon_define(self) -> bool {
+        self.0.is_colon_define
+    }
+
+    /// The params and their places.
+    pub(crate) fn iter(self) -> impl Iterator<Item = (usize, &'a str, &'a LuaType)> {
+        let signature = self.0;
+        signature
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(move |(idx, name)| {
+                let typ = &signature.param_docs.get(&idx)?.type_ref;
+                is_typed_param(name, typ).then_some((idx, name.as_str(), typ))
+            })
+    }
+}
+
+impl Hash for TypedParams<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.is_fixed().hash(state);
+        self.is_colon_define().hash(state);
+        for param in self.iter() {
+            param.hash(state);
+        }
+    }
+}
+
+/// Whether the type `typ` of a param called `name` tells values apart. A
+/// vararg's always counts: it is what every further argument is for.
+pub(crate) fn is_typed_param(name: &str, typ: &LuaType) -> bool {
+    name == "..." || !matches!(typ, LuaType::Any | LuaType::Unknown | LuaType::Never)
 }
 
 /// A signature for a reader that calls it: everything but its parameter list,
@@ -124,6 +183,10 @@ impl<'a> CalledSignature<'a> {
         self.signature.is_colon_define
     }
 
+    pub fn nodiscard(self) -> Option<&'a LuaNoDiscard> {
+        self.signature.nodiscard()
+    }
+
     pub fn async_state(self) -> AsyncState {
         self.signature.async_state
     }
@@ -187,6 +250,45 @@ impl<'a> CalledSignature<'a> {
 }
 
 impl LuaSignature {
+    pub(super) fn typed_params(&self) -> TypedParams<'_> {
+        TypedParams(self)
+    }
+
+    /// Whether every call of it takes its params as they are declared: it has
+    /// no overload and nothing generic.
+    fn has_fixed_params(&self) -> bool {
+        self.overloads().is_empty() && !self.traits().is_generic_callable()
+    }
+
+    /// Whether a call that passes `passed` surely leaves out no param that has
+    /// to be given and passes no value that no param takes.
+    pub(super) fn accepts(&self, passed: PassedArgs) -> bool {
+        if !self.has_fixed_params() {
+            return false;
+        }
+        let Some(passed) = passed
+            .values()
+            .checked_sub(usize::from(self.is_colon_define))
+        else {
+            return false;
+        };
+        let type_of = |idx: usize| self.param_docs.get(&idx).map(|info| &info.type_ref);
+        if passed > self.params.len() {
+            return self.params.last().is_some_and(|name| name == "...")
+                || type_of(self.params.len().wrapping_sub(1)).is_some_and(LuaType::is_variadic);
+        }
+        self.params
+            .iter()
+            .enumerate()
+            .skip(passed)
+            .take_while(|(_, name)| *name != "...")
+            .all(|(idx, _)| {
+                type_of(idx).is_none_or(|typ| {
+                    matches!(typ, LuaType::Any | LuaType::Unknown) || typ.is_nullable()
+                })
+            })
+    }
+
     pub(super) fn traits(&self) -> SignatureTraits<'_> {
         SignatureTraits(self)
     }

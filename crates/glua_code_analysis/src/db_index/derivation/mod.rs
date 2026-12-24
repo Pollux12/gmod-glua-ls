@@ -94,7 +94,7 @@ use smol_str::SmolStr;
 use crate::{
     DynamicFieldOwner, FileId, GlobalId, InFiled, LuaDeclId, LuaDefinitionId, LuaMemberId,
     LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaTypeDeclId, LuaTypeOwner,
+    LuaTypeDeclId, LuaTypeOwner, PassedArgs,
 };
 
 /// How far an engine run has settled. A read whose answer only holds once no
@@ -695,6 +695,14 @@ pub enum FactKey {
     /// What calling a signature yields: all of it but its parameter list (see
     /// [`crate::CalledSignature`]). Read out of its [`FactKey::Signature`].
     SignatureCall(LuaSignatureId),
+    /// The params of a signature whose type tells values apart (see
+    /// [`crate::LuaSignatureIndex::typed_params`]). Read out of its
+    /// [`FactKey::Signature`].
+    SignatureTypedParams(LuaSignatureId),
+    /// Whether a call may pass a signature these arguments (see
+    /// [`crate::LuaSignatureIndex::accepts`]). Read out of its
+    /// [`FactKey::Signature`].
+    SignatureAccepts(LuaSignatureId, PassedArgs),
     /// The `---@realm` annotation covering one offset of a file, read out of
     /// its [`FactKey::GmodInferFile`].
     GmodMemberRealmAt(FileId, TextSize),
@@ -1326,6 +1334,8 @@ impl FactKey {
                 | K::SignatureReturnsNever(_)
                 | K::SignatureTraits(_)
                 | K::SignatureCall(_)
+                | K::SignatureTypedParams(_)
+                | K::SignatureAccepts(..)
                 | K::DynamicField(..)
                 | K::DynamicFieldWildcards(_)
                 | K::DynamicFieldFinite(_)
@@ -1492,6 +1502,8 @@ impl FactKey {
                 | FactKey::GmodHookEmits(_)
                 | FactKey::SignatureTraits(_)
                 | FactKey::SignatureCall(_)
+                | FactKey::SignatureTypedParams(_)
+                | FactKey::SignatureAccepts(..)
                 | FactKey::MemberObject(_)
                 | FactKey::MemberMarks(_)
                 | FactKey::IndexReferenceFiles(_)
@@ -1519,9 +1531,10 @@ impl FactKey {
             FactKey::GmodRealmInputs(file_id) | FactKey::GmodHookEmits(file_id) => {
                 Some(FactKey::GmodInferFile(*file_id))
             }
-            FactKey::SignatureTraits(signature_id) | FactKey::SignatureCall(signature_id) => {
-                Some(FactKey::Signature(*signature_id))
-            }
+            FactKey::SignatureTraits(signature_id)
+            | FactKey::SignatureCall(signature_id)
+            | FactKey::SignatureTypedParams(signature_id)
+            | FactKey::SignatureAccepts(signature_id, _) => Some(FactKey::Signature(*signature_id)),
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
             }
@@ -1607,6 +1620,8 @@ impl FactKey {
             | K::SignatureReturnsNever(signature_id)
             | K::SignatureTraits(signature_id)
             | K::SignatureCall(signature_id)
+            | K::SignatureTypedParams(signature_id)
+            | K::SignatureAccepts(signature_id, _)
             | K::ValidGuard(signature_id)
             | K::InferredGuard(signature_id)
             | K::Contrib(signature_id, _)

@@ -13,6 +13,7 @@ use crate::AsyncState;
 use crate::LuaMemberOwner;
 use crate::compilation::analyzer::unresolve::get_wrapped_callable_target_expr;
 use crate::db_index::callee_signature_ids;
+use crate::db_index::derivation::{FactKey, note_read};
 use crate::semantic::{local_name_closure_signature_id, semantic_decl_signature_id};
 use crate::{
     CacheEntry, CalledSignature, DbIndex, InFiled, LuaArrayType, LuaDocReturnInfo, LuaFunctionType,
@@ -234,6 +235,53 @@ pub fn infer_call_expr_func(
         infer_guard,
         args_count,
     )
+}
+
+/// The function a call calls, for a reader that asks only for the params whose
+/// type tells values apart.
+#[derive(Debug, Clone)]
+pub(crate) struct CalledFunction {
+    function: Arc<LuaFunctionType>,
+    /// The signature the params are those of, if no read of them is recorded.
+    signature_id: Option<LuaSignatureId>,
+}
+
+impl CalledFunction {
+    pub(crate) fn is_colon_define(&self) -> bool {
+        self.function.is_colon_define()
+    }
+
+    /// The params whose type tells values apart, with their places.
+    pub(crate) fn typed_params(&self) -> impl Iterator<Item = (usize, &str, &LuaType)> {
+        if let Some(signature_id) = self.signature_id {
+            note_read(|| FactKey::SignatureTypedParams(signature_id));
+        }
+        self.function
+            .get_params()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (name, typ))| Some((idx, name.as_str(), typ.as_ref()?)))
+            .filter(|(_, name, typ)| crate::db_index::is_typed_param(name, typ))
+    }
+}
+
+/// [`infer_call_expr_func`] for a reader that may not need every param.
+pub(crate) fn infer_called_function(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: LuaCallExpr,
+    call_expr_type: LuaType,
+) -> Result<CalledFunction, InferFailReason> {
+    let signature_id = match &call_expr_type {
+        LuaType::Signature(signature_id) => Some(*signature_id),
+        _ => None,
+    };
+    let guard = InferGuard::new();
+    let function = infer_called_func(db, cache, call_expr, call_expr_type, &guard, None)?;
+    Ok(CalledFunction {
+        function,
+        signature_id,
+    })
 }
 
 /// What `call_expr` returns when its callee is a `call_expr_type`, whatever

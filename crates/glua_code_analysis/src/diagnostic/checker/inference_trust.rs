@@ -169,12 +169,14 @@ fn receiver_has_broad_panel_contract(
                     crate::semantic::is_broad_panel_type(func.get_ret())
                 }
                 Ok(LuaType::Signature(id)) => {
-                    db.get_signature_index().get(&id).is_some_and(|signature| {
-                        signature.resolve_return == crate::SignatureReturnStatus::DocResolve
-                            && signature.return_docs.first().is_some_and(|ret| {
-                                crate::semantic::is_broad_panel_type(&ret.type_ref)
-                            })
-                    })
+                    db.get_signature_index()
+                        .get_called(&id)
+                        .is_some_and(|signature| {
+                            signature.has_documented_return()
+                                && signature.return_docs().first().is_some_and(|ret| {
+                                    crate::semantic::is_broad_panel_type(&ret.type_ref)
+                                })
+                        })
                 }
                 _ => false,
             }

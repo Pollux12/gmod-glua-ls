@@ -85,11 +85,7 @@ impl ParamTypeCheckProfile {
     }
 }
 
-fn param_type_is_actionable(name: &str, typ: Option<&LuaType>) -> bool {
-    let Some(typ) = typ else {
-        return false;
-    };
-
+fn param_type_is_actionable(name: &str, typ: &LuaType) -> bool {
     !matches!(
         typ,
         LuaType::Any | LuaType::Unknown | LuaType::Never | LuaType::SelfInfer
@@ -122,7 +118,18 @@ fn check_call_expr(
         profile.calls_checked += 1;
     }
     let infer_func_start = profile.is_some().then(std::time::Instant::now);
-    let Some(func) = semantic_model.infer_call_expr_func(call_expr.clone(), None) else {
+    let callee = semantic_model
+        .infer_expr(call_expr.get_prefix_expr()?)
+        .ok()?;
+    if let LuaType::Signature(signature_id) = &callee
+        && let Some(params) = context.db.get_signature_index().typed_params(signature_id)
+        && params.is_fixed()
+        && (call_expr.is_colon_call() || !params.is_colon_define())
+        && params.iter().next().is_none()
+    {
+        return Some(());
+    }
+    let Some(func) = semantic_model.infer_called_function(call_expr.clone(), callee) else {
         if let Some(profile) = profile.as_mut() {
             profile.calls_without_signature += 1;
             if let Some(infer_func_start) = infer_func_start {
@@ -134,12 +141,18 @@ fn check_call_expr(
     if let (Some(profile), Some(infer_func_start)) = (profile.as_mut(), infer_func_start) {
         profile.infer_func_time += infer_func_start.elapsed();
     }
-    let mut params = func.get_params().to_vec();
     let colon_call = call_expr.is_colon_call();
     let colon_define = func.is_colon_define();
-    if matches!((colon_call, colon_define), (false, true)) {
-        params.insert(0, ("self".into(), Some(LuaType::SelfInfer)));
-    }
+    let self_type = LuaType::SelfInfer;
+    let self_param = (!colon_call && colon_define).then_some((0, "self", &self_type));
+    let self_slots = usize::from(self_param.is_some());
+    let params = self_param
+        .into_iter()
+        .chain(
+            func.typed_params()
+                .map(|(idx, name, typ)| (idx + self_slots, name, typ)),
+        )
+        .collect::<Vec<_>>();
 
     let Some(arg_type_count) = required_arg_type_count(&params, colon_call, colon_define) else {
         return Some(());
@@ -165,173 +178,164 @@ fn check_call_expr(
         }
     }
 
-    for (idx, param) in params.iter().enumerate() {
+    for (idx, param_name, param_type) in params {
         if context.is_cancelled() {
             return Some(());
         }
-        if param.0 == "..." {
+        if param_name == "..." {
             if arg_types.len() < idx {
                 break;
             }
 
-            if let Some(variadic_type) = param.1.clone() {
-                let receiver_slots =
-                    usize::from(matches!((colon_call, colon_define), (true, false)));
-                let variadic_exprs = (idx..arg_types.len())
-                    .map(|arg_idx| {
-                        arg_idx
-                            .checked_sub(receiver_slots)
-                            .and_then(|expr_idx| arg_exprs.get(expr_idx))
-                    })
-                    .collect::<Vec<_>>();
-                check_variadic_param_match_args(
-                    context,
-                    semantic_model,
-                    &variadic_type,
-                    &arg_types[idx..],
-                    &arg_ranges[idx..],
-                    &variadic_exprs,
-                );
-            }
+            let receiver_slots = usize::from(matches!((colon_call, colon_define), (true, false)));
+            let variadic_exprs = (idx..arg_types.len())
+                .map(|arg_idx| {
+                    arg_idx
+                        .checked_sub(receiver_slots)
+                        .and_then(|expr_idx| arg_exprs.get(expr_idx))
+                })
+                .collect::<Vec<_>>();
+            check_variadic_param_match_args(
+                context,
+                semantic_model,
+                param_type,
+                &arg_types[idx..],
+                &arg_ranges[idx..],
+                &variadic_exprs,
+            );
 
             break;
         }
 
-        if let Some(param_type) = param.1.clone() {
-            if !param_type_needs_arg_inference(&param.0, &param_type, idx) {
-                continue;
-            }
-            let arg_type = arg_types.get(idx).unwrap_or(&LuaType::Any);
-            let mut check_type = param_type.clone();
-            let was_self_infer = param_type.is_self_infer();
-            // SelfInfer parameters represent `self` — they accept any class type.
-            // At idx==0, try to resolve the actual self type from the call context.
-            // At any other index, just skip the check since SelfInfer is always compatible.
-            if was_self_infer {
-                if idx == 0 {
-                    let result = get_call_source_type(semantic_model, &call_expr);
-                    if let Some(result) = result {
-                        check_type = result;
-                    } else {
-                        continue;
-                    }
+        if !param_type_needs_arg_inference(param_name, param_type, idx) {
+            continue;
+        }
+        let arg_type = arg_types.get(idx).unwrap_or(&LuaType::Any);
+        let mut check_type = param_type.clone();
+        let was_self_infer = param_type.is_self_infer();
+        // SelfInfer parameters represent `self` — they accept any class type.
+        // At idx==0, try to resolve the actual self type from the call context.
+        // At any other index, just skip the check since SelfInfer is always compatible.
+        if was_self_infer {
+            if idx == 0 {
+                let result = get_call_source_type(semantic_model, &call_expr);
+                if let Some(result) = result {
+                    check_type = result;
                 } else {
                     continue;
                 }
+            } else {
+                continue;
             }
-            let has_authoritative_direct_self_contract = was_self_infer
-                && idx == 0
-                && matches!(call_expr.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)))
-                && is_authoritative_self_receiver_type(&check_type);
-            let arg_expr = match (colon_call, colon_define) {
-                (true, false) if idx == 0 => None,
-                (true, false) => arg_exprs.get(idx - 1),
-                _ => arg_exprs.get(idx),
-            };
-            let result = arg_expr
-                .map(|arg_expr| {
-                    semantic_model.type_check_expr_detail_with_type(&check_type, arg_type, arg_expr)
-                })
-                .unwrap_or_else(|| semantic_model.type_check_detail(&check_type, arg_type));
-            if result.is_err() {
-                // `never` and `SelfInfer` indicate type inference limitations, skip the diagnostic.
-                // When the original param was SelfInfer and the arg is a class/ref/def type,
-                // skip the diagnostic — get_call_source_type may resolve to the storage owner
-                // instead of the method's original class when a method is captured and stored
-                // on a different object. We only skip for class types, not primitives like string,
-                // to preserve genuine error detection (e.g., passing a string where entity is expected).
-                if matches!(check_type, LuaType::Never | LuaType::SelfInfer)
-                    || matches!(arg_type, LuaType::Never | LuaType::SelfInfer)
-                    || (was_self_infer
-                        && !has_authoritative_direct_self_contract
-                        && matches!(
-                            arg_type,
-                            LuaType::Ref(_) | LuaType::Def(_) | LuaType::SelfInfer
-                        ))
-                {
-                    continue;
-                }
-                if colon_call
-                    && !colon_define
-                    && idx == 0
-                    && colon_receiver_accepted_by_any_callee_arm(
-                        semantic_model,
-                        &call_expr,
+        }
+        let has_authoritative_direct_self_contract = was_self_infer
+            && idx == 0
+            && matches!(call_expr.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)))
+            && is_authoritative_self_receiver_type(&check_type);
+        let arg_expr = match (colon_call, colon_define) {
+            (true, false) if idx == 0 => None,
+            (true, false) => arg_exprs.get(idx - 1),
+            _ => arg_exprs.get(idx),
+        };
+        let result = arg_expr
+            .map(|arg_expr| {
+                semantic_model.type_check_expr_detail_with_type(&check_type, arg_type, arg_expr)
+            })
+            .unwrap_or_else(|| semantic_model.type_check_detail(&check_type, arg_type));
+        if result.is_err() {
+            // `never` and `SelfInfer` indicate type inference limitations, skip the diagnostic.
+            // When the original param was SelfInfer and the arg is a class/ref/def type,
+            // skip the diagnostic — get_call_source_type may resolve to the storage owner
+            // instead of the method's original class when a method is captured and stored
+            // on a different object. We only skip for class types, not primitives like string,
+            // to preserve genuine error detection (e.g., passing a string where entity is expected).
+            if matches!(check_type, LuaType::Never | LuaType::SelfInfer)
+                || matches!(arg_type, LuaType::Never | LuaType::SelfInfer)
+                || (was_self_infer
+                    && !has_authoritative_direct_self_contract
+                    && matches!(
                         arg_type,
-                    )
-                {
-                    continue;
-                }
-                // The `AssignTypeMismatch` check is performed here
-                if arg_type.is_table() {
-                    // The table field already reports an error, so do not add a parameter mismatch diagnostic to avoid noise
-                    if let Some(arg_expr) = arg_expr
-                        && let Some(add_diagnostic) = check_table_expr(
-                            context,
-                            semantic_model,
-                            rowan::NodeOrToken::Node(arg_expr.syntax().clone()),
-                            arg_expr,
-                            Some(&param_type),
-                        )
-                        && add_diagnostic
-                    {
-                        continue;
-                    }
-                }
-
-                if let Some(LuaExpr::IndexExpr(index_expr)) = arg_expr
-                    && let Ok(flow_arg_type) = infer_index_expr(
-                        semantic_model.get_db(),
-                        &mut semantic_model.get_cache().borrow_mut(),
-                        index_expr.clone(),
-                        true,
-                    )
-                    && semantic_model
-                        .type_check_detail(&check_type, &flow_arg_type)
-                        .is_ok()
-                {
-                    continue;
-                }
-
-                if let Some(LuaExpr::IndexExpr(index_expr)) = arg_expr
-                    && rewritten_collection_element_matches_param(
-                        semantic_model,
-                        index_expr,
-                        &check_type,
-                        assign_stats,
-                    )
-                {
-                    continue;
-                }
-
-                if let Some(arg_expr) = arg_expr
-                    && let Some(refined_arg_type) =
-                        correlated_overload_param_type_at_call(semantic_model, &call_expr, arg_expr)
-                {
-                    let selected_accepts = semantic_model
-                        .type_check_detail(&check_type, &refined_arg_type)
-                        .is_ok();
-                    let candidate_accepts = call_param_has_candidate_accepting_refined_arg(
-                        semantic_model,
-                        &call_expr,
-                        idx,
-                        &refined_arg_type,
-                    );
-                    if selected_accepts || candidate_accepts {
-                        continue;
-                    }
-                }
-
-                try_add_diagnostic(
-                    context,
-                    semantic_model,
-                    *arg_ranges.get(idx)?,
-                    &check_type,
-                    arg_type,
-                    arg_expr,
-                    result,
-                );
+                        LuaType::Ref(_) | LuaType::Def(_) | LuaType::SelfInfer
+                    ))
+            {
+                continue;
             }
+            if colon_call
+                && !colon_define
+                && idx == 0
+                && colon_receiver_accepted_by_any_callee_arm(semantic_model, &call_expr, arg_type)
+            {
+                continue;
+            }
+            // The `AssignTypeMismatch` check is performed here
+            if arg_type.is_table() {
+                // The table field already reports an error, so do not add a parameter mismatch diagnostic to avoid noise
+                if let Some(arg_expr) = arg_expr
+                    && let Some(add_diagnostic) = check_table_expr(
+                        context,
+                        semantic_model,
+                        rowan::NodeOrToken::Node(arg_expr.syntax().clone()),
+                        arg_expr,
+                        Some(param_type),
+                    )
+                    && add_diagnostic
+                {
+                    continue;
+                }
+            }
+
+            if let Some(LuaExpr::IndexExpr(index_expr)) = arg_expr
+                && let Ok(flow_arg_type) = infer_index_expr(
+                    semantic_model.get_db(),
+                    &mut semantic_model.get_cache().borrow_mut(),
+                    index_expr.clone(),
+                    true,
+                )
+                && semantic_model
+                    .type_check_detail(&check_type, &flow_arg_type)
+                    .is_ok()
+            {
+                continue;
+            }
+
+            if let Some(LuaExpr::IndexExpr(index_expr)) = arg_expr
+                && rewritten_collection_element_matches_param(
+                    semantic_model,
+                    index_expr,
+                    &check_type,
+                    assign_stats,
+                )
+            {
+                continue;
+            }
+
+            if let Some(arg_expr) = arg_expr
+                && let Some(refined_arg_type) =
+                    correlated_overload_param_type_at_call(semantic_model, &call_expr, arg_expr)
+            {
+                let selected_accepts = semantic_model
+                    .type_check_detail(&check_type, &refined_arg_type)
+                    .is_ok();
+                let candidate_accepts = call_param_has_candidate_accepting_refined_arg(
+                    semantic_model,
+                    &call_expr,
+                    idx,
+                    &refined_arg_type,
+                );
+                if selected_accepts || candidate_accepts {
+                    continue;
+                }
+            }
+
+            try_add_diagnostic(
+                context,
+                semantic_model,
+                *arg_ranges.get(idx)?,
+                &check_type,
+                arg_type,
+                arg_expr,
+                result,
+            );
         }
     }
 
@@ -339,21 +343,17 @@ fn check_call_expr(
 }
 
 fn required_arg_type_count(
-    params: &[(String, Option<LuaType>)],
+    params: &[(usize, &str, &LuaType)],
     colon_call: bool,
     colon_define: bool,
 ) -> Option<Option<usize>> {
     let mut max_required_arg_index: Option<usize> = None;
-    for (idx, param) in params.iter().enumerate() {
-        let Some(param_type) = &param.1 else {
-            continue;
-        };
-
-        if param.0 == "..." {
-            return param_type_is_actionable(&param.0, Some(param_type)).then_some(None);
+    for &(idx, name, param_type) in params {
+        if name == "..." {
+            return param_type_is_actionable(name, param_type).then_some(None);
         }
 
-        if !param_type_needs_arg_inference(&param.0, param_type, idx) {
+        if !param_type_needs_arg_inference(name, param_type, idx) {
             continue;
         }
 
@@ -374,10 +374,10 @@ fn required_arg_type_count(
     max_required_arg_index
         .map(|idx| Some(Some(idx + 1)))
         .unwrap_or_else(|| {
-            if params.iter().enumerate().any(|(idx, (name, typ))| {
-                typ.as_ref()
-                    .is_some_and(|typ| param_type_needs_arg_inference(name, typ, idx))
-            }) {
+            if params
+                .iter()
+                .any(|&(idx, name, typ)| param_type_needs_arg_inference(name, typ, idx))
+            {
                 Some(Some(0))
             } else {
                 None
@@ -390,7 +390,7 @@ fn param_type_needs_arg_inference(name: &str, typ: &LuaType, idx: usize) -> bool
         return idx == 0;
     }
 
-    param_type_is_actionable(name, Some(typ))
+    param_type_is_actionable(name, typ)
 }
 
 fn check_variadic_param_match_args(

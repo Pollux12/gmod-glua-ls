@@ -871,13 +871,12 @@ fn type_has_self_guard_metadata(semantic_model: &SemanticModel, typ: &LuaType) -
             if find_signature_attribute_use(db, *signature_id, GMOD_ATTR_SELF_GUARD).is_some() {
                 return true;
             }
-            if let Some(signature) = db.get_signature_index().get(signature_id) {
+            if let Some(signature) = db.get_signature_index().get_called(signature_id) {
                 if matches!(signature.get_return_type(), LuaType::TypeGuard(_)) {
                     return true;
                 }
                 if signature
-                    .return_cast
-                    .as_ref()
+                    .return_cast()
                     .is_some_and(|cast| cast.name == "self")
                 {
                     return true;

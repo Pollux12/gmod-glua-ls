@@ -117,11 +117,26 @@ fn check_call_as_arg(
     semantic_model: &SemanticModel,
     call_expr: LuaCallExpr,
 ) -> Option<()> {
-    let func = semantic_model.infer_call_expr_func(call_expr.clone(), None)?;
+    let callee = semantic_model
+        .infer_expr(call_expr.get_prefix_expr()?)
+        .ok()?;
+    if let LuaType::Signature(signature_id) = &callee
+        && let Some(params) = semantic_model
+            .get_db()
+            .get_signature_index()
+            .typed_params(signature_id)
+        && params.is_fixed()
+        && !params
+            .iter()
+            .any(|(_, _, typ)| matches!(typ, LuaType::DocFunction(_)))
+    {
+        return None;
+    }
+    let func = semantic_model.infer_called_function(call_expr.clone(), callee)?;
     let colon_define = func.is_colon_define();
     let colon_call = call_expr.is_colon_call();
-    for (i, arg_type) in func.get_params().iter().enumerate() {
-        if let Some(LuaType::DocFunction(f)) = &arg_type.1 {
+    for (i, _, param_type) in func.typed_params() {
+        if let LuaType::DocFunction(f) = param_type {
             let async_state = f.get_async_state();
             if async_state == AsyncState::Sync {
                 let arg_list = call_expr.get_args_list()?;

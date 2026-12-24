@@ -1877,7 +1877,7 @@ fn is_expr_proven_by_falsy_param_nil_free_return_slot(
     let Some(signature) = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)
+        .get_called(&signature_id)
     else {
         return false;
     };
@@ -1895,13 +1895,18 @@ fn is_expr_proven_by_falsy_param_nil_free_return_slot(
         .unwrap_or_default();
 
     facts.into_iter().any(|fact| {
-        mapped_call_arg_for_param(&call_expr, signature.is_colon_define, &args, fact.param_idx)
-            .map(|arg| {
-                semantic_model
-                    .infer_expr(arg)
-                    .is_ok_and(|typ| typ.is_always_falsy())
-            })
-            .unwrap_or(true)
+        mapped_call_arg_for_param(
+            &call_expr,
+            signature.is_colon_define(),
+            &args,
+            fact.param_idx,
+        )
+        .map(|arg| {
+            semantic_model
+                .infer_expr(arg)
+                .is_ok_and(|typ| typ.is_always_falsy())
+        })
+        .unwrap_or(true)
     })
 }
 
@@ -3346,9 +3351,8 @@ fn call_signature_cast<'a>(
     let signature_cast = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)?
-        .return_cast
-        .as_ref()?;
+        .get_called(&signature_id)?
+        .return_cast()?;
     Some((signature_id, signature_cast))
 }
 
@@ -3528,7 +3532,7 @@ fn type_returns_non_nullable_type_guard(semantic_model: &SemanticModel, typ: &Lu
             // Check TypeGuard<T> return type first.
             if db
                 .get_signature_index()
-                .get(signature_id)
+                .get_called(signature_id)
                 .is_some_and(|sig| return_type_is_non_nullable_type_guard(&sig.get_return_type()))
             {
                 return true;
@@ -3541,8 +3545,8 @@ fn type_returns_non_nullable_type_guard(semantic_model: &SemanticModel, typ: &Lu
             // A `return_cast self` annotation explicitly casts the receiver after the call.
             if db
                 .get_signature_index()
-                .get(signature_id)
-                .and_then(|signature| signature.return_cast.as_ref())
+                .get_called(signature_id)
+                .and_then(|signature| signature.return_cast())
                 .is_some_and(|cast| cast.name == "self")
             {
                 return true;

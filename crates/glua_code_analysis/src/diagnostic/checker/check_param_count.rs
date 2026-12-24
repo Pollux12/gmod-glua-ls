@@ -8,7 +8,7 @@ use glua_parser::{
 use crate::semantic::{local_name_closure_signature_id, semantic_decl_closure_signature_id};
 use crate::{
     DbIndex, DiagnosticCode, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaType, LuaTypeDeclId, SemanticDeclLevel, SemanticModel,
+    LuaType, LuaTypeDeclId, PassedArgs, SemanticDeclLevel, SemanticModel,
 };
 
 use super::{Checker, DiagnosticContext};
@@ -114,10 +114,25 @@ fn check_call_expr(
     semantic_model: &SemanticModel,
     call_expr: LuaCallExpr,
 ) -> Option<()> {
-    let func = semantic_model.infer_call_expr_func(call_expr.clone(), None)?;
     let call_args = call_expr.get_args_list()?.get_args().collect::<Vec<_>>();
     let mut call_args_count = call_args.len();
     let last_arg_is_dots = call_args.last().is_some_and(is_dots_expr);
+    let callee = semantic_model
+        .infer_expr(call_expr.get_prefix_expr()?)
+        .ok()?;
+    let certain_args = PassedArgs::new(
+        call_args_count - usize::from(last_arg_is_dots),
+        call_expr.is_colon_call(),
+    );
+    if let LuaType::Signature(signature_id) = &callee
+        && context
+            .db
+            .get_signature_index()
+            .accepts(signature_id, certain_args)
+    {
+        return Some(());
+    }
+    let func = semantic_model.infer_call_expr_func(call_expr.clone(), None)?;
     let colon_call = call_expr.is_colon_call();
     let colon_define = func.is_colon_define();
     let implicit_self = !colon_call && colon_define;

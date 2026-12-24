@@ -2070,7 +2070,14 @@ fn callee_type_has_member_guard_param(
     let db = semantic_model.get_db();
     match typ {
         LuaType::Signature(signature_id) => {
-            let Some(signature) = db.get_signature_index().get(signature_id) else {
+            let signatures = db.get_signature_index();
+            if !signatures
+                .get_traits(signature_id)
+                .is_some_and(|traits| traits.has_call_arg_roles())
+            {
+                return false;
+            }
+            let Some(signature) = signatures.get(signature_id) else {
                 return false;
             };
             find_best_direct_call_arg_role_for_param(

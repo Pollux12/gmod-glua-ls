@@ -11,7 +11,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
 
 pub use async_state::AsyncState;
-pub use called::{CalledSignature, SignatureTraits};
+pub use called::{CalledSignature, PassedArgs, SignatureTraits};
+pub(crate) use called::{TypedParams, is_typed_param};
 pub use gmod_domains::{
     GMOD_ATTR_EXHAUSTIVE_TYPE_GUARD, signature_is_exhaustive_type_guard,
     signature_is_type_classifier,
@@ -404,6 +405,25 @@ impl LuaSignatureIndex {
     pub fn get_traits(&self, signature_id: &LuaSignatureId) -> Option<SignatureTraits<'_>> {
         derivation::note_signature_traits_read(*signature_id);
         self.signatures.get(signature_id).map(LuaSignature::traits)
+    }
+
+    /// The params of `signature_id` whose type tells values apart. Records a
+    /// read of those alone.
+    pub(crate) fn typed_params(&self, signature_id: &LuaSignatureId) -> Option<TypedParams<'_>> {
+        derivation::note_read(|| FactKey::SignatureTypedParams(*signature_id));
+        self.signatures
+            .get(signature_id)
+            .map(LuaSignature::typed_params)
+    }
+
+    /// Whether a call of `signature_id` that passes `passed` surely leaves out
+    /// no param that has to be given and passes no value that no param takes.
+    /// Records a read of this answer alone.
+    pub(crate) fn accepts(&self, signature_id: &LuaSignatureId, passed: PassedArgs) -> bool {
+        derivation::note_read(|| FactKey::SignatureAccepts(*signature_id, passed));
+        self.signatures
+            .get(signature_id)
+            .is_some_and(|signature| signature.accepts(passed))
     }
 
     /// `signature_id`'s signature for a reader of what calling it yields.
@@ -970,6 +990,18 @@ impl LuaSignatureIndex {
                 .get(signature_id)
                 .map_or(derivation::ABSENT, |signature| {
                     derivation::fingerprint_of(&signature.outcome(*signature_id))
+                }),
+            FactKey::SignatureTypedParams(signature_id) => self
+                .signatures
+                .get(signature_id)
+                .map_or(derivation::ABSENT, |signature| {
+                    derivation::fingerprint_of(&signature.typed_params())
+                }),
+            FactKey::SignatureAccepts(signature_id, passed) => self
+                .signatures
+                .get(signature_id)
+                .map_or(derivation::ABSENT, |signature| {
+                    derivation::fingerprint_of(&signature.accepts(*passed))
                 }),
             FactKey::SignatureReturnsNever(signature_id) => self
                 .signatures

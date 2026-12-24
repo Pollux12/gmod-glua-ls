@@ -73,7 +73,7 @@ fn check_call_expr(
     let signature = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)?;
+        .get_called(&signature_id)?;
     if let Some(nodiscard) = signature.nodiscard() {
         let nodiscard_message = match nodiscard {
             LuaNoDiscard::NoDiscard => "no discard".to_string(),

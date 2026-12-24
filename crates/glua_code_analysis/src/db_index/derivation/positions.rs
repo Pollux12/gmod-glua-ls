@@ -266,6 +266,10 @@ impl EditMaps {
             K::SignatureReturnsNever(id) => K::SignatureReturnsNever(self.signature_id(*id)?),
             K::SignatureTraits(id) => K::SignatureTraits(self.signature_id(*id)?),
             K::SignatureCall(id) => K::SignatureCall(self.signature_id(*id)?),
+            K::SignatureTypedParams(id) => K::SignatureTypedParams(self.signature_id(*id)?),
+            K::SignatureAccepts(id, passed) => {
+                K::SignatureAccepts(self.signature_id(*id)?, *passed)
+            }
             K::ValidGuard(id) => K::ValidGuard(self.signature_id(*id)?),
             K::InferredGuard(id) => K::InferredGuard(self.signature_id(*id)?),
             K::OrdinaryParam(id, idx) => K::OrdinaryParam(self.signature_id(*id)?, *idx),

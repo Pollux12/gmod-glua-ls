@@ -373,6 +373,56 @@ end
         assert!(stale.contains(&caller));
     }
 
+    /// A call is checked again when the function it calls comes to need more
+    /// than it passes, or takes less.
+    #[test]
+    fn a_call_is_checked_again_when_its_arguments_stop_fitting() {
+        let mut workspace = cityrp_workspace();
+        let caller = workspace.ws.def_file(
+            "gamemodes/cityrp/gamemode/core/sv_speed.lua",
+            "local speed = cityrp.GetConfig(\"Walk Speed\")\n",
+        );
+        workspace.ws.enable_full_diagnostic();
+        let mut codes_after = |declaration: &str| {
+            let edited =
+                CONFIGURATION_TEXT.replacen("function cityrp.GetConfig(key)", declaration, 1);
+            let uri = workspace.ws.virtual_url_generator.new_uri(CONFIGURATION);
+            workspace
+                .ws
+                .analysis
+                .update_file_by_uri(&uri, Some(edited))
+                .expect("the file is known");
+            workspace
+                .ws
+                .analysis
+                .diagnose_file(caller, tokio_util::sync::CancellationToken::new())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|diagnostic| match diagnostic.code {
+                    Some(lsp_types::NumberOrString::String(code)) if code != "unused" => Some(code),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(codes_after("function cityrp.GetConfig(key)").is_empty());
+        assert_eq!(
+            codes_after(
+                "---@param key string\n---@param scale number\nfunction cityrp.GetConfig(key, scale)"
+            ),
+            ["missing-parameter"]
+        );
+        assert_eq!(
+            codes_after("---@param key number\nfunction cityrp.GetConfig(key)"),
+            ["param-type-mismatch"]
+        );
+        assert_eq!(
+            codes_after("function cityrp.GetConfig()"),
+            ["redundant-parameter"]
+        );
+        assert!(codes_after("function cityrp.GetConfig(...)").is_empty());
+    }
+
     /// A returned call is a new value each time, which its callers read; where
     /// it stands in the function is not.
     #[test]
