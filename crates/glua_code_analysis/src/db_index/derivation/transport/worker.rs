@@ -144,12 +144,7 @@ impl WorkerContext {
             Freshness::Written => return Some(TaskLogReuse::Stale),
         }
         let frame = evaluation.frame_stamp();
-        let replayed = self
-            .replayed
-            .entry(provenance.identity())
-            .or_insert_with(|| (provenance.clone(), 0));
-        let performs = replayed.1 != frame;
-        replayed.1 = frame;
+        let performs = provenance.replays_into(frame);
         if cfg!(test) || crate::profile::profiling() {
             self.replay_counts.checks += 1;
             if performs {
@@ -177,6 +172,28 @@ impl WorkerContext {
             }
         }
         Some(TaskLogReuse::Held(performs))
+    }
+
+    /// Task-local provenance replay check (thread-private; no cross-thread
+    /// sharing so `provenance.replays_into` needs no `self.replayed` map).
+    pub(in super::super) fn replays_task_local(
+        &mut self,
+        provenance: &Provenance,
+        frame: u64,
+        reads: usize,
+    ) -> bool {
+        let performs = provenance.replays_into(frame);
+        if cfg!(test) || crate::profile::profiling() {
+            self.replay_counts.checks += 1;
+            if performs {
+                self.replay_counts.performed += 1;
+                self.replay_counts.performed_reads += reads as u64;
+            } else {
+                self.replay_counts.already += 1;
+                self.replay_counts.avoided_reads += reads as u64;
+            }
+        }
+        performs
     }
 
     pub(in super::super) fn replays_into(
@@ -303,16 +320,22 @@ impl WorkerContext {
     }
 
     pub(in super::super) fn note_written(&mut self, keys: impl IntoIterator<Item = HashedKey>) {
-        let now = derivation::next_stamp();
-        for key in keys {
-            self.keys.mark_written(&key, now, &self.snapshot.graph);
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_some() {
+            let now = derivation::next_stamp();
+            for key in keys {
+                self.keys.mark_written(&key, now, &self.snapshot.graph);
+            }
         }
     }
 
     pub(in super::super) fn open_windows(&mut self, keys: impl IntoIterator<Item = HashedKey>) {
-        let now = derivation::next_stamp();
-        for key in keys {
-            self.keys.open_window(&key, now, &self.snapshot.graph);
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_some() {
+            let now = derivation::next_stamp();
+            for key in keys {
+                self.keys.open_window(&key, now, &self.snapshot.graph);
+            }
         }
     }
 
@@ -375,6 +398,11 @@ impl WorkerContext {
     ) {
         let frame_stamp = evaluation.frame_stamp();
         let eval_stamp = evaluation.stamp;
+        if !has_query {
+            self.keys
+                .replay_own_log_range_no_query(evaluation, range, frame_stamp);
+            return;
+        }
         let mut read_query = false;
         let mut tainted = false;
         for at in range {
@@ -384,9 +412,7 @@ impl WorkerContext {
                     .log_replayed(evaluation, local, frame_stamp, eval_stamp);
             read_query |= is_query;
             tainted |= taints;
-            if has_query {
-                self.observe_ready(local);
-            }
+            self.observe_ready(local);
         }
         finish_replay(evaluation, read_query, tainted);
     }
@@ -409,39 +435,36 @@ const SLOT_CACHE_MASK: usize = SLOT_CACHE_SETS - 1;
 /// A key the snapshot has a slot for, told by its hash and that slot.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CachedSlot {
-    /// The task that looked the key up.
-    task: u64,
     hash: u64,
     pub(super) slot: KeyIdx,
     /// The key's entry in the [`WorkerKeys`] of `task`.
     local: u32,
+    /// The task that looked the key up (0 = empty).
+    task: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<CachedSlot>() == 24);
 
 /// The snapshot slots of the keys the tasks of a thread looked up last, in
-/// sets of two, the latest first.
+/// sets of two, the latest first. Entries stay live across supersteps because
+/// [`Self::find`] verifies `snapshot.live_key(held.slot) == Some(key.key())`.
 #[derive(Debug, Default)]
 pub(super) struct SlotCache {
     sets: Vec<[CachedSlot; 2]>,
-    /// The release epoch of the snapshot the slots are of.
-    epoch: u64,
-    /// Newer than any task of another epoch that kept a slot here.
-    since: u64,
-    task: u64,
+    task: u32,
 }
 
 impl SlotCache {
-    /// Has the cache answer for a new task of `epoch`.
-    pub(super) fn start_task(&mut self, epoch: u64) {
+    /// Has the cache answer for a new task.
+    pub(super) fn start_task(&mut self) {
         if self.sets.is_empty() {
             self.sets = vec![Default::default(); SLOT_CACHE_SETS];
         }
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            self.since = derivation::new_stamp();
+        if self.task == u32::MAX {
+            self.sets.fill(Default::default());
+            self.task = 0;
         }
-        self.task = derivation::new_stamp();
+        self.task += 1;
     }
 
     #[inline]
@@ -456,8 +479,8 @@ impl SlotCache {
             .get(Self::set_index(key.hash))?
             .iter()
             .find(|held| {
-                held.hash == key.hash
-                    && held.task > self.since
+                held.task != 0
+                    && held.hash == key.hash
                     && snapshot.live_key(held.slot) == Some(key.key())
             })
             .copied()
@@ -479,16 +502,207 @@ impl SlotCache {
             set[1] = set[0];
         }
         set[0] = CachedSlot {
-            task: self.task,
             hash,
             slot,
             local,
+            task: self.task,
+        };
+    }
+}
+
+const IDENTITY_CACHE_SETS: usize = 2048;
+const IDENTITY_CACHE_MASK: usize = IDENTITY_CACHE_SETS - 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedIdentity {
+    identity: [u64; 2],
+    task: u32,
+    slot: KeyIdx,
+    local: u32,
+    tag: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<CachedIdentity>() == 32);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum IdentityHit {
+    Local(u32),
+    Slot(KeyIdx),
+    Miss,
+}
+
+/// Persistent 2-way cache of `(tag, identity) -> (slot, local)` across tasks
+/// and supersteps. Cross-task `Slot` hits are verified by the caller against
+/// `snapshot.live_key(slot)`. Each 2-way set is 64 bytes (one cache line).
+#[derive(Debug, Default)]
+pub(super) struct IdentityCache {
+    sets: Vec<[CachedIdentity; 2]>,
+    task: u32,
+}
+
+impl IdentityCache {
+    pub(super) fn start_task(&mut self) {
+        if self.sets.is_empty() {
+            self.sets = vec![Default::default(); IDENTITY_CACHE_SETS];
+        }
+        if self.task == u32::MAX {
+            self.sets.fill(Default::default());
+            self.task = 0;
+        }
+        self.task += 1;
+    }
+
+    #[inline]
+    fn set_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & IDENTITY_CACHE_MASK
+    }
+
+    #[inline]
+    pub(super) fn probe(&mut self, hash: u64, tag: u8, identity: [u64; 2]) -> IdentityHit {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return IdentityHit::Miss;
+        };
+        let e0 = set[0];
+        if e0.task != 0 && e0.tag == tag && e0.identity == identity {
+            return if e0.task == self.task {
+                IdentityHit::Local(e0.local)
+            } else {
+                IdentityHit::Slot(e0.slot)
+            };
+        }
+        let e1 = set[1];
+        if e1.task != 0 && e1.tag == tag && e1.identity == identity {
+            if e1.task == self.task {
+                set.swap(0, 1);
+                return IdentityHit::Local(e1.local);
+            }
+            return IdentityHit::Slot(e1.slot);
+        }
+        IdentityHit::Miss
+    }
+
+    #[inline]
+    pub(super) fn keep(
+        &mut self,
+        hash: u64,
+        tag: u8,
+        identity: [u64; 2],
+        slot: KeyIdx,
+        local: u32,
+    ) {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return;
+        };
+        if set[0].tag != tag || set[0].identity != identity {
+            set[1] = set[0];
+        }
+        set[0] = CachedIdentity {
+            identity,
+            task: self.task,
+            slot,
+            local,
+            tag,
+        };
+    }
+}
+
+const NAMED_CACHE_SETS: usize = 2048;
+const NAMED_CACHE_MASK: usize = NAMED_CACHE_SETS - 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedNamed {
+    hash: u64,
+    slot: KeyIdx,
+    local: u32,
+    task: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CachedNamed>() == 24);
+
+/// Persistent 2-way cache of `(tag, owner, name) -> (slot, local)` across tasks
+/// and supersteps, always verified against `snapshot.live_key(slot)`.
+#[derive(Debug, Default)]
+pub(super) struct NamedCache {
+    sets: Vec<[CachedNamed; 2]>,
+    task: u32,
+}
+
+impl NamedCache {
+    pub(super) fn start_task(&mut self) {
+        if self.sets.is_empty() {
+            self.sets = vec![Default::default(); NAMED_CACHE_SETS];
+        }
+        if self.task == u32::MAX {
+            self.sets.fill(Default::default());
+            self.task = 0;
+        }
+        self.task += 1;
+    }
+
+    #[inline]
+    fn set_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & NAMED_CACHE_MASK
+    }
+
+    #[inline]
+    pub(super) fn probe(
+        &mut self,
+        snapshot: &ReaderGraph,
+        hash: u64,
+        tag: u8,
+        owner: u128,
+        name: Option<&str>,
+    ) -> IdentityHit {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return IdentityHit::Miss;
+        };
+        let e0 = set[0];
+        if e0.task != 0
+            && e0.hash == hash
+            && snapshot
+                .live_key(e0.slot)
+                .is_some_and(|k| k.matches_named(tag, owner, name))
+        {
+            return if e0.task == self.task {
+                IdentityHit::Local(e0.local)
+            } else {
+                IdentityHit::Slot(e0.slot)
+            };
+        }
+        let e1 = set[1];
+        if e1.task != 0
+            && e1.hash == hash
+            && snapshot
+                .live_key(e1.slot)
+                .is_some_and(|k| k.matches_named(tag, owner, name))
+        {
+            if e1.task == self.task {
+                set.swap(0, 1);
+                return IdentityHit::Local(e1.local);
+            }
+            return IdentityHit::Slot(e1.slot);
+        }
+        IdentityHit::Miss
+    }
+
+    #[inline]
+    pub(super) fn keep(&mut self, hash: u64, slot: KeyIdx, local: u32) {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return;
+        };
+        if set[0].hash != hash || set[0].slot != slot {
+            set[1] = set[0];
+        }
+        set[0] = CachedNamed {
+            hash,
+            slot,
+            local,
+            task: self.task,
         };
     }
 }
 
 thread_local! {
-    static WORKER: RefCell<Option<WorkerContext>> = const { RefCell::new(None) };
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
     /// The emptied keys of a task that ended, for the next to record in.
     static KEPT_KEYS: RefCell<Option<WorkerKeys>> = const { RefCell::new(None) };
@@ -555,29 +769,38 @@ pub(crate) fn query_requires_canonical() -> bool {
 }
 
 pub(in super::super) fn with_keys<T>(f: impl FnOnce(&mut WorkerContext) -> T) -> Option<T> {
-    WORKER.with(|worker| worker.borrow_mut().as_mut().map(f))
+    derivation::RECORDER.with(|r| {
+        if (r.flags.get() & derivation::FLAG_WORKER) == 0 {
+            return None;
+        }
+        r.worker.borrow_mut().as_mut().map(f)
+    })
 }
 
+#[cfg(test)]
 pub(in super::super) fn active() -> bool {
-    WORKER.with(|worker| worker.borrow().is_some())
+    derivation::RECORDER.with(|r| (r.flags.get() & derivation::FLAG_WORKER) != 0)
 }
 
 pub(crate) fn note_observed_query_read(key: FactKey, seen: Fingerprint) {
     if worker_query_readiness(&key).is_some_and(|ready| ready != Some(seen)) {
         require_canonical_query();
     }
-    if derivation::UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    derivation::CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
+    derivation::RECORDER.with(|r| {
+        if r.untracked.get() > 0
+            || (r.flags.get() & (derivation::FLAG_CURRENT | derivation::FLAG_WORKER))
+                != (derivation::FLAG_CURRENT | derivation::FLAG_WORKER)
+        {
+            return;
+        }
+        let mut current = r.current.borrow_mut();
         let Some(evaluation) = current.as_mut() else {
             return;
         };
-        with_keys(|worker| {
+        if let Some(worker) = r.worker.borrow_mut().as_mut() {
             let local = worker.record(evaluation, HashedKey::new(key));
             worker.observe(local, seen);
-        });
+        }
     });
 }
 
@@ -757,28 +980,30 @@ pub(in super::super) struct SavedRecording {
 
 impl SavedRecording {
     pub(in super::super) fn take() -> Self {
-        Self {
-            current: derivation::CURRENT.with(|current| current.borrow_mut().take()),
-            keys: derivation::KEYS.with(|keys| keys.borrow_mut().take()),
-            view: derivation::VIEW.with(|view| view.borrow_mut().take()),
-            worker: WORKER.with(|worker| worker.borrow_mut().take()),
+        derivation::RECORDER.with(|r| Self {
+            current: r.set_current(None),
+            keys: r.set_keys(None),
+            view: r.set_view(None),
+            worker: r.set_worker(None),
             suspended: derivation::SUSPENDED.with(|suspended| suspended.borrow().len()),
-            untracked: derivation::UNTRACKED.with(|depth| depth.replace(0)),
-            rehoming: derivation::REHOMING.with(|depth| depth.replace(0)),
+            untracked: r.untracked.replace(0),
+            rehoming: r.rehoming.replace(0),
             thread: PhantomData,
-        }
+        })
     }
 }
 
 impl Drop for SavedRecording {
     fn drop(&mut self) {
-        derivation::CURRENT.with(|current| *current.borrow_mut() = self.current.take());
-        derivation::SUSPENDED.with(|suspended| suspended.borrow_mut().truncate(self.suspended));
-        derivation::KEYS.with(|keys| *keys.borrow_mut() = self.keys.take());
-        derivation::VIEW.with(|view| *view.borrow_mut() = self.view.take());
-        WORKER.with(|worker| *worker.borrow_mut() = self.worker.take());
-        derivation::UNTRACKED.with(|depth| depth.set(self.untracked));
-        derivation::REHOMING.with(|depth| depth.set(self.rehoming));
+        derivation::RECORDER.with(|r| {
+            r.set_current(self.current.take());
+            derivation::SUSPENDED.with(|suspended| suspended.borrow_mut().truncate(self.suspended));
+            r.set_keys(self.keys.take());
+            r.set_view(self.view.take());
+            r.set_worker(self.worker.take());
+            r.untracked.set(self.untracked);
+            r.rehoming.set(self.rehoming);
+        });
     }
 }
 
@@ -796,17 +1021,17 @@ pub(crate) fn compute_recorded<T>(
             requires_canonical: Arc::clone(&requires_canonical),
         }))
     }));
-    WORKER.with(|worker| {
-        *worker.borrow_mut() = Some(WorkerContext {
+    derivation::RECORDER.with(|r| {
+        r.set_worker(Some(WorkerContext {
             snapshot: Arc::clone(&snapshot.0),
-            keys: WorkerKeys::for_snapshot(snapshot.0.started),
+            keys: WorkerKeys::for_snapshot(),
             queries: FxHashMap::default(),
             ready_queries: FxHashMap::default(),
             replayed: FxHashMap::default(),
             replay_counts: ReplayCounts::default(),
             requires_canonical,
             task: None,
-        })
+        }));
     });
     let _recording = derivation::begin(id);
     let value = compute();
@@ -820,8 +1045,8 @@ pub(crate) fn compute_recorded<T>(
         "worker computation wrote domain facts"
     );
     assert!(evaluation.stamp > snapshot.0.started);
-    let mut worker = WORKER
-        .with(|worker| worker.borrow_mut().take())
+    let mut worker = derivation::RECORDER
+        .with(|r| r.set_worker(None))
         .expect("compute_recorded installed the worker context");
     if crate::profile::profiling() {
         worker.replay_counts.publish();
@@ -886,17 +1111,17 @@ impl TaskRecorder {
         } else {
             TaskLogs::default()
         };
-        WORKER.with(|worker| {
-            *worker.borrow_mut() = Some(WorkerContext {
+        derivation::RECORDER.with(|r| {
+            r.set_worker(Some(WorkerContext {
                 snapshot: Arc::clone(&snapshot.0),
-                keys: WorkerKeys::for_snapshot(snapshot.0.started),
+                keys: WorkerKeys::for_snapshot(),
                 queries: FxHashMap::default(),
                 ready_queries: FxHashMap::default(),
                 replayed: FxHashMap::default(),
                 replay_counts: ReplayCounts::default(),
                 requires_canonical,
                 task: Some(task),
-            })
+            }));
         });
         Self {
             query_scope: Some(query_scope),
@@ -1075,8 +1300,8 @@ impl TaskRecorder {
 
     /// Stops recording and hands back what the task recorded.
     pub(crate) fn finish(mut self) -> TaskRecording {
-        let mut worker = WORKER
-            .with(|worker| worker.borrow_mut().take())
+        let mut worker = derivation::RECORDER
+            .with(|r| r.set_worker(None))
             .expect("the task recorder is installed");
         if crate::profile::profiling() {
             worker.replay_counts.publish();
@@ -1106,8 +1331,8 @@ impl TaskRecorder {
 impl Drop for TaskRecorder {
     fn drop(&mut self) {
         if self.saved.is_some() {
-            WORKER.with(|worker| {
-                if let Some(worker) = worker.borrow_mut().take() {
+            derivation::RECORDER.with(|r| {
+                if let Some(worker) = r.set_worker(None) {
                     worker.keys.recycle();
                 }
             });

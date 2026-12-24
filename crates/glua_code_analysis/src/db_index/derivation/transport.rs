@@ -13,9 +13,7 @@ pub(crate) use worker::{
     compute_recorded, note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
-pub(super) use worker::{
-    SavedRecording, TaskLogReuse, WorkerContext, active, report_worker_replays, with_keys,
-};
+pub(super) use worker::{SavedRecording, TaskLogReuse, WorkerContext, report_worker_replays};
 
 #[must_use]
 pub(crate) struct ReleaseQuarantine {
@@ -58,13 +56,12 @@ const FLAG_SEEN: u8 = 1 << 4;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WorkerEntry {
     hash: u64,
-    visitation: u64,
     written: u64,
     index: u32,
     flags: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<WorkerEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<WorkerEntry>() == 24);
 
 impl WorkerEntry {
     #[inline]
@@ -116,6 +113,9 @@ impl WorkerEntry {
 #[derive(Debug, Default)]
 pub(crate) struct WorkerKeys {
     entries: Vec<WorkerEntry>,
+    /// Per-entry visitation stamp kept in a dense array (8 per cache line) so
+    /// hot read/replay loops avoid pulling 24-byte `WorkerEntry` records.
+    visitation: Vec<u64>,
     /// The fingerprint of each entry marked as having one, taken since the
     /// latest write of it here.
     seen: Vec<Fingerprint>,
@@ -125,11 +125,21 @@ pub(crate) struct WorkerKeys {
     lookup: HashTable<u32>,
     /// The slots and entries of the keys looked up last.
     slot_cache: worker::SlotCache,
+    /// Persistent 2-way cache of `(tag, identity) -> (slot, local)` across
+    /// tasks and supersteps.
+    identity_cache: worker::IdentityCache,
+    /// Persistent 2-way cache of `(tag, owner, name) -> (slot, local)` across
+    /// tasks and supersteps.
+    named_cache: worker::NamedCache,
     /// The entries an evaluation here computes again, each with the stamp it
     /// was written at before; see [`KeyTable::open_window`].
     windows: FxHashMap<u32, u64>,
     /// Whether a window is open on a key others are read out of.
     base_windowed: bool,
+    /// Whether any entry pushed into this task has `FLAG_TAINTS` set.
+    any_tainted: bool,
+    /// Whether any entry pushed into this task has `FLAG_QUERY` set.
+    any_query: bool,
     /// The new entries of keys read out of another ([`FactKey::base`]), each
     /// of the first [`Self::derived`] of them filed there under its base's
     /// hash: a write of a base files the rest.
@@ -250,18 +260,21 @@ impl SealedKeys {
 }
 
 impl WorkerKeys {
-    /// The keys of a new task of the release epoch `epoch`, in what this
-    /// thread kept of an earlier one's.
-    pub(super) fn for_snapshot(epoch: u64) -> Self {
+    /// The keys of a new task, in what this thread kept of an earlier one's.
+    pub(super) fn for_snapshot() -> Self {
         let mut keys = worker::take_kept_keys();
-        keys.slot_cache.start_task(epoch);
+        keys.slot_cache.start_task();
+        keys.identity_cache.start_task();
+        keys.named_cache.start_task();
         keys
     }
 
-    /// Leaves the slot cache to the next task of this thread.
+    /// Leaves the slot caches to the next task of this thread.
     pub(super) fn release_slot_cache(&mut self) {
         worker::keep_keys(Self {
             slot_cache: std::mem::take(&mut self.slot_cache),
+            identity_cache: std::mem::take(&mut self.identity_cache),
+            named_cache: std::mem::take(&mut self.named_cache),
             ..Self::default()
         });
     }
@@ -279,6 +292,7 @@ impl WorkerKeys {
         }
         empty!(
             entries,
+            visitation,
             seen,
             new_keys,
             known,
@@ -291,6 +305,8 @@ impl WorkerKeys {
             named_reads
         );
         self.base_windowed = false;
+        self.any_tainted = false;
+        self.any_query = false;
         self.last_written = 0;
         worker::keep_keys(self);
     }
@@ -317,17 +333,19 @@ impl WorkerKeys {
                 .base()
                 .and_then(|base| self.find(&HashedKey::new(base), snapshot))
                 .is_some_and(|base| self.entries[base as usize].is_windowed());
+        self.any_tainted |= taints;
+        self.any_query |= query;
         let flags = (u8::from(taints) * FLAG_TAINTS)
             | (u8::from(query) * FLAG_QUERY)
             | (u8::from(windowed) * FLAG_WINDOWED)
             | (u8::from(is_new) * FLAG_NEW);
         self.entries.push(WorkerEntry {
             hash,
-            visitation: 0,
             written: 0,
             index,
             flags,
         });
+        self.visitation.push(0);
         if is_new {
             let entries = &self.entries;
             self.lookup
@@ -348,8 +366,7 @@ impl WorkerKeys {
         if let Some(local) = self.known.get(&slot) {
             return *local;
         }
-        let hash = hash.unwrap_or_else(|| HashedKey::hash_fact(snapshot.key(slot)));
-        let local = self.push(WorkerKey::Known(slot), hash, snapshot);
+        let local = self.push(WorkerKey::Known(slot), hash.unwrap_or(0), snapshot);
         self.known.insert(slot, local);
         local
     }
@@ -492,7 +509,7 @@ impl WorkerKeys {
         snapshot: &ReaderGraph,
     ) -> bool {
         self.stamp(key, now, snapshot)
-            .is_some_and(|local| self.entries[local as usize].visitation >= since)
+            .is_some_and(|local| self.visitation[local as usize] >= since)
     }
 
     /// Marks `key` written at stamp `now`, as [`KeyTable::mark_written`].
@@ -688,9 +705,15 @@ impl WorkerKeys {
     }
 
     fn hashed_key(&self, local: u32, snapshot: &ReaderGraph) -> HashedKey {
+        let key = self.key(local, snapshot);
+        let stored = self.entries[local as usize].hash;
         HashedKey {
-            hash: self.entries[local as usize].hash,
-            key: self.key(local, snapshot).clone(),
+            hash: if stored != 0 {
+                stored
+            } else {
+                HashedKey::hash_fact(key)
+            },
+            key: key.clone(),
         }
     }
 
@@ -723,22 +746,27 @@ impl WorkerKeys {
     }
 
     fn log(&mut self, evaluation: &mut Evaluation, local: u32, _snapshot: &ReaderGraph) {
-        let entry = &mut self.entries[local as usize];
-        if entry.is_query()
-            && let Some(frame) = evaluation.frames.last_mut()
-        {
-            frame.has_query = true;
-        }
-        if entry.visitation < evaluation.frame_stamp() {
-            let first = entry.visitation < evaluation.stamp;
-            entry.visitation = evaluation.frame_stamp();
+        let idx = local as usize;
+        let frame_stamp = evaluation.frame_stamp();
+        let vis = &mut self.visitation[idx];
+        if *vis < frame_stamp {
+            let first = *vis < evaluation.stamp;
+            *vis = frame_stamp;
             evaluation.log.push(local);
             if first {
                 evaluation.read.push(local);
             }
         }
-        if entry.is_tainted() || entry.is_windowed() {
-            frames::taint_evaluation(evaluation);
+        if self.any_query || self.any_tainted || !self.windows.is_empty() {
+            let entry = self.entries[idx];
+            if entry.is_query()
+                && let Some(frame) = evaluation.frames.last_mut()
+            {
+                frame.has_query = true;
+            }
+            if entry.is_tainted() || entry.is_windowed() {
+                frames::taint_evaluation(evaluation);
+            }
         }
     }
 
@@ -751,17 +779,66 @@ impl WorkerKeys {
         frame_stamp: u64,
         eval_stamp: u64,
     ) -> (bool, bool) {
-        let entry = &mut self.entries[local as usize];
-        let is_query = entry.is_query();
-        if entry.visitation < frame_stamp {
-            let first = entry.visitation < eval_stamp;
-            entry.visitation = frame_stamp;
+        let idx = local as usize;
+        let vis = &mut self.visitation[idx];
+        if *vis < frame_stamp {
+            let first = *vis < eval_stamp;
+            *vis = frame_stamp;
             evaluation.log.push(local);
             if first {
                 evaluation.read.push(local);
             }
         }
-        (is_query, entry.is_tainted() || entry.is_windowed())
+        let entry = self.entries[idx];
+        (entry.is_query(), entry.is_tainted() || entry.is_windowed())
+    }
+
+    /// Replays a non-query slice of `evaluation`'s own log into it. Every
+    /// local in `range` was already logged by this evaluation, so
+    /// `visitation >= evaluation.stamp` and `evaluation.read` already
+    /// contains it.
+    pub(super) fn replay_own_log_range_no_query(
+        &mut self,
+        evaluation: &mut Evaluation,
+        range: std::ops::Range<usize>,
+        frame_stamp: u64,
+    ) {
+        let visitation = self.visitation.as_mut_slice();
+        if !self.any_tainted && self.windows.is_empty() {
+            for at in range {
+                let local = evaluation.log[at];
+                let vis = &mut visitation[local as usize];
+                debug_assert!(!self.entries[local as usize].is_query());
+                debug_assert!(*vis >= evaluation.stamp);
+                if *vis < frame_stamp {
+                    *vis = frame_stamp;
+                    evaluation.log.push(local);
+                }
+            }
+            return;
+        }
+        let entries = self.entries.as_slice();
+        let mut tainted = false;
+        for at in range {
+            let local = evaluation.log[at];
+            let idx = local as usize;
+            let vis = &mut visitation[idx];
+            debug_assert!(!entries[idx].is_query());
+            debug_assert!(*vis >= evaluation.stamp);
+            if *vis < frame_stamp {
+                *vis = frame_stamp;
+                evaluation.log.push(local);
+            }
+            if !tainted {
+                let entry = entries[idx];
+                if entry.is_tainted() || entry.is_windowed() {
+                    tainted = true;
+                }
+            }
+        }
+        if tainted {
+            frames::taint_evaluation(evaluation);
+        }
     }
 
     /// Replays a slice of non-query reads into `evaluation`, hoisting stamps
@@ -769,21 +846,41 @@ impl WorkerKeys {
     fn replay_reads_no_query(&mut self, evaluation: &mut Evaluation, reads: &[u32]) {
         let frame_stamp = evaluation.frame_stamp();
         let eval_stamp = evaluation.stamp;
-        let entries = self.entries.as_mut_slice();
+        let visitation = self.visitation.as_mut_slice();
+        if !self.any_tainted && self.windows.is_empty() {
+            for &local in reads {
+                let vis = &mut visitation[local as usize];
+                debug_assert!(!self.entries[local as usize].is_query());
+                if *vis < frame_stamp {
+                    let first = *vis < eval_stamp;
+                    *vis = frame_stamp;
+                    evaluation.log.push(local);
+                    if first {
+                        evaluation.read.push(local);
+                    }
+                }
+            }
+            return;
+        }
+        let entries = self.entries.as_slice();
         let mut tainted = false;
         for &local in reads {
-            let entry = &mut entries[local as usize];
-            debug_assert!(!entry.is_query());
-            if entry.visitation < frame_stamp {
-                let first = entry.visitation < eval_stamp;
-                entry.visitation = frame_stamp;
+            let idx = local as usize;
+            let vis = &mut visitation[idx];
+            debug_assert!(!entries[idx].is_query());
+            if *vis < frame_stamp {
+                let first = *vis < eval_stamp;
+                *vis = frame_stamp;
                 evaluation.log.push(local);
                 if first {
                     evaluation.read.push(local);
                 }
             }
-            if !tainted && (entry.is_tainted() || entry.is_windowed()) {
-                tainted = true;
+            if !tainted {
+                let entry = entries[idx];
+                if entry.is_tainted() || entry.is_windowed() {
+                    tainted = true;
+                }
             }
         }
         if tainted {
@@ -815,6 +912,25 @@ impl WorkerKeys {
     ) {
         let read = IdentifiedRead::new(identity, 0);
         let hash = read.hash();
+        match self.identity_cache.probe(hash, read.tag, read.identity) {
+            worker::IdentityHit::Local(local) => {
+                self.log(evaluation, local, snapshot);
+                return;
+            }
+            worker::IdentityHit::Slot(slot) => {
+                if snapshot
+                    .live_key(slot)
+                    .is_some_and(|k| k.matches_identity(identity.0, identity.1))
+                {
+                    let local = self.known(slot, None, snapshot);
+                    self.identity_cache
+                        .keep(hash, read.tag, read.identity, slot, local);
+                    self.log(evaluation, local, snapshot);
+                    return;
+                }
+            }
+            worker::IdentityHit::Miss => {}
+        }
         let found = self
             .identified_reads
             .find(hash, |known| known.names_same(&read))
@@ -824,6 +940,10 @@ impl WorkerKeys {
             let read = IdentifiedRead { local, ..read };
             self.identified_reads
                 .insert_unique(hash, read, IdentifiedRead::hash);
+            if let Some(slot) = self.snapshot_slot(local) {
+                self.identity_cache
+                    .keep(hash, read.tag, read.identity, slot, local);
+            }
             local
         });
         self.log(evaluation, local, snapshot);
@@ -837,6 +957,19 @@ impl WorkerKeys {
         snapshot: &ReaderGraph,
     ) {
         let hash = super::named_read_hash(tag, owner, name);
+        match self.named_cache.probe(snapshot, hash, tag, owner, name) {
+            worker::IdentityHit::Local(local) => {
+                self.log(evaluation, local, snapshot);
+                return;
+            }
+            worker::IdentityHit::Slot(slot) => {
+                let local = self.known(slot, None, snapshot);
+                self.named_cache.keep(hash, slot, local);
+                self.log(evaluation, local, snapshot);
+                return;
+            }
+            worker::IdentityHit::Miss => {}
+        }
         let found = self
             .named_reads
             .find(hash, |read| read.names(tag, owner, name))
@@ -845,6 +978,9 @@ impl WorkerKeys {
             let local = self.intern(HashedKey::new(key()), snapshot);
             let read = NamedRead::new(tag, owner, name, local);
             self.named_reads.insert_unique(hash, read, NamedRead::hash);
+            if let Some(slot) = self.snapshot_slot(local) {
+                self.named_cache.keep(hash, slot, local);
+            }
             local
         });
         self.log(evaluation, local, snapshot);
@@ -994,8 +1130,8 @@ mod tests {
         derivation::lend_keys(KeyTable::default());
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
         let mut read = |file| {
-            derivation::CURRENT.with(|current| {
-                let mut current = current.borrow_mut();
+            derivation::RECORDER.with(|r| {
+                let mut current = r.current.borrow_mut();
                 let evaluation = current.as_mut().unwrap();
                 let local = keys.record(evaluation, key(file), &graph);
                 let slot = reference.find(&key(file)).unwrap();
@@ -1161,9 +1297,9 @@ mod tests {
                         derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
                     let mut keys = WorkerKeys::default();
                     let frame = derivation::open_frame().unwrap();
-                    let local = derivation::CURRENT.with(|current| {
+                    let local = derivation::RECORDER.with(|r| {
                         keys.record(
-                            current.borrow_mut().as_mut().unwrap(),
+                            r.current.borrow_mut().as_mut().unwrap(),
                             child.clone(),
                             &graph,
                         )
@@ -1171,8 +1307,8 @@ mod tests {
                     assert!(keys.entries[local as usize].is_tainted());
                     assert!(derivation::close_frame(frame, 0).is_none());
                     let frame = derivation::open_frame().unwrap();
-                    derivation::CURRENT.with(|current| {
-                        let mut current = current.borrow_mut();
+                    derivation::RECORDER.with(|r| {
+                        let mut current = r.current.borrow_mut();
                         let evaluation = current.as_mut().unwrap();
                         keys.log(evaluation, local, &graph);
                         assert_eq!(keys.record(evaluation, child.clone(), &graph), local);
@@ -1208,11 +1344,11 @@ mod tests {
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
         let outer = derivation::open_frame().unwrap();
         let mut keys = WorkerKeys::default();
-        let known = derivation::CURRENT
-            .with(|current| keys.record(current.borrow_mut().as_mut().unwrap(), key(1), &graph));
+        let known = derivation::RECORDER
+            .with(|r| keys.record(r.current.borrow_mut().as_mut().unwrap(), key(1), &graph));
         let inner = derivation::open_frame().unwrap();
-        let new = derivation::CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
+        let new = derivation::RECORDER.with(|r| {
+            let mut current = r.current.borrow_mut();
             let evaluation = current.as_mut().unwrap();
             keys.record_known(evaluation, global, &graph).unwrap();
             keys.record(evaluation, key(2), &graph)

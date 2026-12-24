@@ -1838,12 +1838,22 @@ impl Readers {
             match self {
                 Self::None => {
                     *self = with_reader_scratch(|buf| {
-                        buf.extend(ops.iter().map(|(_, op)| match *op {
-                            ReaderOp::Insert(deriv, _) => deriv,
-                            _ => unreachable!(),
-                        }));
-                        buf.sort_unstable();
-                        buf.dedup();
+                        let mut sorted = true;
+                        let mut prev = 0;
+                        for (i, &(_, op)) in ops.iter().enumerate() {
+                            let ReaderOp::Insert(deriv, _) = op else {
+                                unreachable!();
+                            };
+                            if i > 0 && deriv <= prev {
+                                sorted = false;
+                            }
+                            prev = deriv;
+                            buf.push(deriv);
+                        }
+                        if !sorted {
+                            buf.sort_unstable();
+                            buf.dedup();
+                        }
                         Self::of_one_group(target_seen, buf)
                     });
                     return;
@@ -1865,11 +1875,17 @@ impl Readers {
                 Self::Group(group) if group.seen() == target_seen => {
                     let last = group.last();
                     let mut non_append = 0usize;
-                    for &(_, op) in ops {
-                        if let ReaderOp::Insert(deriv, _) = op
-                            && deriv <= last
-                        {
-                            non_append += 1;
+                    let mut sorted = true;
+                    let mut prev = 0;
+                    for (i, &(_, op)) in ops.iter().enumerate() {
+                        if let ReaderOp::Insert(deriv, _) = op {
+                            if deriv <= last {
+                                non_append += 1;
+                            }
+                            if i > 0 && deriv <= prev {
+                                sorted = false;
+                            }
+                            prev = deriv;
                         }
                     }
                     if non_append == 0 {
@@ -1878,8 +1894,10 @@ impl Readers {
                                 ReaderOp::Insert(deriv, _) => deriv,
                                 _ => unreachable!(),
                             }));
-                            buf.sort_unstable();
-                            buf.dedup();
+                            if !sorted {
+                                buf.sort_unstable();
+                                buf.dedup();
+                            }
                             group.extend_sorted_after_last(buf);
                         });
                     } else if non_append <= 2 && ops.len() <= 8 {
@@ -1894,8 +1912,10 @@ impl Readers {
                                 ReaderOp::Insert(deriv, _) => deriv,
                                 _ => unreachable!(),
                             }));
-                            buf.sort_unstable();
-                            buf.dedup();
+                            if !sorted {
+                                buf.sort_unstable();
+                                buf.dedup();
+                            }
                             group.merge_sorted(target_seen, buf)
                         });
                     }
@@ -1904,12 +1924,22 @@ impl Readers {
                 }
                 Self::Long(group) if group.seen == target_seen => {
                     with_reader_scratch(|buf| {
-                        buf.extend(ops.iter().map(|(_, op)| match *op {
-                            ReaderOp::Insert(deriv, _) => deriv,
-                            _ => unreachable!(),
-                        }));
-                        buf.sort_unstable();
-                        buf.dedup();
+                        let mut sorted = true;
+                        let mut prev = 0;
+                        for (i, &(_, op)) in ops.iter().enumerate() {
+                            let ReaderOp::Insert(deriv, _) = op else {
+                                unreachable!();
+                            };
+                            if i > 0 && deriv <= prev {
+                                sorted = false;
+                            }
+                            prev = deriv;
+                            buf.push(deriv);
+                        }
+                        if !sorted {
+                            buf.sort_unstable();
+                            buf.dedup();
+                        }
                         group.update(&[], buf);
                     });
                     return;
@@ -4005,7 +4035,7 @@ impl ReaderGraph {
                 );
             }
             crate::profile::phase("records: apply reader ops", || {
-                apply_reader_ops(&mut self.table.keys, ops)
+                apply_reader_ops(&mut self.table.keys, ops, false)
             });
         }
         for file in unsorted_files {
@@ -4260,7 +4290,7 @@ impl ReaderGraph {
             .into_par_iter()
             .map(|(slot, deriv)| (slot, ReaderOp::Remove(deriv)))
             .collect();
-        apply_reader_ops(&mut self.table.keys, vec![ops]);
+        apply_reader_ops(&mut self.table.keys, vec![ops], true);
         let mut freed_from = FxHashMap::default();
         let mut dirty_positional = FxHashSet::default();
         let mut removed: Vec<_> = derivs
@@ -5048,12 +5078,25 @@ impl ReaderGraph {
         let claims = (0..self.derivations.len().div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>();
+        let shared_claims = (0..self.table.keys.len().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>();
         let claimed = |deriv: DerivIdx| {
             claims[deriv as usize >> 6].load(Ordering::Relaxed) & (1u64 << (deriv & 63)) != 0
         };
         let claim = |deriv: DerivIdx| {
             let mask = 1u64 << (deriv & 63);
             claims[deriv as usize >> 6].fetch_or(mask, Ordering::Relaxed) & mask == 0
+        };
+        let claim_shared = |slot: KeyIdx| {
+            let mask = 1u64 << (slot & 63);
+            shared_claims[slot as usize >> 6].fetch_or(mask, Ordering::Relaxed) & mask == 0
+        };
+        let has_outputs = |deriv: DerivIdx| {
+            self.derivations[deriv as usize]
+                .record
+                .as_ref()
+                .is_some_and(|record| record.outputs().next().is_some())
         };
         let expand = |nodes: &[u32]| {
             let mut step = WalkStep::default();
@@ -5062,7 +5105,9 @@ impl ReaderGraph {
                     match next {
                         Reached::Reader(reader) => {
                             if !claimed(reader) {
-                                if !follows(self.derivations[reader as usize].id.kind) {
+                                if !follows(self.derivations[reader as usize].id.kind)
+                                    || !has_outputs(reader)
+                                {
                                     continue;
                                 }
                                 if claim(reader) {
@@ -5070,7 +5115,11 @@ impl ReaderGraph {
                                 }
                             }
                         }
-                        Reached::Shared(slot) => step.shared.push(slot),
+                        Reached::Shared(slot) => {
+                            if claim_shared(slot) {
+                                step.shared.push(slot);
+                            }
+                        }
                     }
                     step.reached.push(next.code());
                 }
@@ -5084,7 +5133,7 @@ impl ReaderGraph {
         let row_of_next =
             |nodes: &Vec<u32>| u32::try_from(nodes.len()).expect("fewer than 2^32 nodes");
         for root in roots {
-            if claim(*root) {
+            if has_outputs(*root) && claim(*root) {
                 deriv_rows[*root as usize] = row_of_next(&nodes);
                 nodes.push(Reached::Reader(*root).code());
             }
@@ -6085,6 +6134,13 @@ enum ReaderOp {
 }
 
 impl ReaderOp {
+    #[inline]
+    fn deriv(self) -> DerivIdx {
+        match self {
+            Self::Seen(deriv, _) | Self::Insert(deriv, _) | Self::Remove(deriv) => deriv,
+        }
+    }
+
     fn apply(self, readers: &mut Readers) {
         match self {
             Self::Seen(deriv, seen) => {
@@ -6112,7 +6168,7 @@ impl KeyTable {
             || apply_first_producer_ops(marks, producers),
             || {
                 crate::profile::phase("records: apply reader ops", || {
-                    apply_reader_ops(keys, readers)
+                    apply_reader_ops(keys, readers, true)
                 })
             },
         );
@@ -6178,7 +6234,11 @@ const _: () = assert!(PAGE.is_multiple_of(READER_CHUNK));
 /// its ops from the runs in order, sorts them by slot, a slot's keeping
 /// record order, and applies them in parallel, the pages its ops
 /// concentrate on with their slots split into disjoint chunks.
-fn apply_reader_ops(keys: &mut Paged<KeySlot>, mut ops: Vec<Vec<(KeyIdx, ReaderOp)>>) {
+fn apply_reader_ops(
+    keys: &mut Paged<KeySlot>,
+    mut ops: Vec<Vec<(KeyIdx, ReaderOp)>>,
+    distinct: bool,
+) {
     use rayon::prelude::*;
     let total_ops: usize = ops.iter().map(Vec::len).sum();
     if total_ops == 0 {
@@ -6189,7 +6249,11 @@ fn apply_reader_ops(keys: &mut Paged<KeySlot>, mut ops: Vec<Vec<(KeyIdx, ReaderO
         for record_ops in ops {
             flat.extend_from_slice(&record_ops);
         }
-        flat.sort_by_key(|(slot, _)| *slot);
+        if distinct {
+            flat.sort_unstable_by_key(|(slot, op)| (*slot, op.deriv()));
+        } else {
+            flat.sort_by_key(|(slot, _)| *slot);
+        }
         for same_slot in flat.chunk_by(|(left, _), (right, _)| left == right) {
             keys[same_slot[0].0 as usize].readers.apply_all(same_slot);
         }
@@ -6276,7 +6340,11 @@ fn apply_reader_ops(keys: &mut Paged<KeySlot>, mut ops: Vec<Vec<(KeyIdx, ReaderO
                 for run in &runs {
                     small_ops.extend_from_slice(run.chunk(chunk));
                 }
-                small_ops.sort_by_key(|(slot, _)| *slot);
+                if distinct {
+                    small_ops.sort_unstable_by_key(|(slot, op)| (*slot, op.deriv()));
+                } else {
+                    small_ops.sort_by_key(|(slot, _)| *slot);
+                }
                 apply_page_ops(small_ops, chunk_at, chunk_slots);
                 return;
             }

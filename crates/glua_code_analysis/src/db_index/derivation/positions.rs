@@ -347,6 +347,10 @@ fn any_thread_mapping_back() -> bool {
 /// ([`hash_apart_from_positions`]): the same guard for that lookup.
 static SETTING_ASIDE: AtomicUsize = AtomicUsize::new(0);
 
+/// Combined active count of [`MAPPING_BACK`] and [`SETTING_ASIDE`] so the hot
+/// positional hash fast path performs a single relaxed atomic load.
+static ACTIVE_POSITION_MODES: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static BACK_MAPS: RefCell<Option<EditMaps>> = const { RefCell::new(None) };
     static NAMED_EDITED: Cell<bool> = const { Cell::new(false) };
@@ -366,7 +370,12 @@ pub fn in_file<T>(file_id: Option<FileId>, f: impl FnOnce() -> T) -> T {
 
 /// Hashes a position that does not carry its file: one of the file whose
 /// fact is being fingerprinted ([`in_file`]).
+#[inline(always)]
 pub fn hash_local<P: FilePosition + ?Sized, H: Hasher>(position: &P, state: &mut H) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        position.hash_in_file(FileId::VIRTUAL, state);
+        return;
+    }
     let file_id = FACT_FILE.with(Cell::get).unwrap_or(FileId::VIRTUAL);
     position.hash_in_file(file_id, state);
 }
@@ -431,7 +440,9 @@ pub fn fingerprint_naming_edited(
     NAMED_EDITED.set(false);
     BACK_MAPS.with(|maps| *maps.borrow_mut() = Some(edits.inverse()));
     MAPPING_BACK.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_POSITION_MODES.fetch_add(1, Ordering::Relaxed);
     let _restore = super::OnDrop(|| {
+        ACTIVE_POSITION_MODES.fetch_sub(1, Ordering::Relaxed);
         MAPPING_BACK.fetch_sub(1, Ordering::Relaxed);
         BACK_MAPS.with(|maps| *maps.borrow_mut() = None);
     });
@@ -468,10 +479,12 @@ pub fn hash_apart_from_positions<T: Hash + ?Sized>(value: &T) -> (u64, Vec<u64>)
     let mut outer = SET_ASIDE.with(|positions| positions.replace(Some(Vec::new())));
     let fingerprinting = FINGERPRINTING.with(|flag| flag.replace(true));
     SETTING_ASIDE.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_POSITION_MODES.fetch_add(1, Ordering::Relaxed);
     let mut state = std::collections::hash_map::DefaultHasher::new();
     let mut positions = Vec::new();
     {
         let _restore = super::OnDrop(|| {
+            ACTIVE_POSITION_MODES.fetch_sub(1, Ordering::Relaxed);
             SETTING_ASIDE.fetch_sub(1, Ordering::Relaxed);
             FINGERPRINTING.with(|flag| flag.set(fingerprinting));
             positions = SET_ASIDE
@@ -540,7 +553,23 @@ fn mapped<T>(file_id: FileId, map: impl FnOnce(&EditMaps) -> Option<T>) -> Optio
 
 /// Hashes a position of `file_id`, or a lost marker when it has no pre-edit
 /// image.
+#[inline(always)]
 fn hash_mapped<T: Hash + Offset, H: Hasher>(
+    file_id: FileId,
+    value: &T,
+    map: impl FnOnce(&EditMaps) -> Option<T>,
+    state: &mut H,
+) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        value.hash(state);
+        return;
+    }
+    hash_mapped_slow(file_id, value, map, state);
+}
+
+#[cold]
+#[inline(never)]
+fn hash_mapped_slow<T: Hash + Offset, H: Hasher>(
     file_id: FileId,
     value: &T,
     map: impl FnOnce(&EditMaps) -> Option<T>,

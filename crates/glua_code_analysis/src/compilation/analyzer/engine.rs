@@ -5965,16 +5965,6 @@ fn run_task_on_worker(
     let recorder = derivation::TaskRecorder::start_with_capacity(snapshot, plan.groups.len());
     let mut touched = FxHashSet::default();
     let mut written = FxHashSet::default();
-    let touch = |group: FxHashSet<HashedKey>,
-                 touched: &mut FxHashSet<HashedKey>,
-                 written: &mut FxHashSet<derivation::KeyIdx>| {
-        for key in group {
-            if !touched.contains(&key) {
-                frozen.reader_graph().add_written_slots(&key, written);
-                touched.insert(key);
-            }
-        }
-    };
     let settle_task = plan.groups.len() > 1;
     let mut groups = Vec::with_capacity(plan.groups.len());
     let mut committed = CommittedRuns::default();
@@ -6004,9 +5994,15 @@ fn run_task_on_worker(
                                 .extend(moved.into_iter().map(|(key, seen)| (place, key, seen)));
                         }
                     }
-                    let (records, group_touched) =
-                        evaluate_on_worker(&mut db, &recorder, &group.members, &[], recipe);
-                    touch(group_touched, &mut touched, &mut written);
+                    let (records, _) = evaluate_on_worker(
+                        &mut db,
+                        &recorder,
+                        &group.members,
+                        &[],
+                        recipe,
+                        &mut touched,
+                        &mut written,
+                    );
                     groups.push(GroupRun {
                         members: group.members.clone(),
                         records,
@@ -6053,8 +6049,15 @@ fn run_task_on_worker(
                         }
                     }
                 }
-                let (records, group_touched) =
-                    evaluate_on_worker(&mut db, &recorder, &group.members, &[], recipe);
+                let (records, any_touched) = evaluate_on_worker(
+                    &mut db,
+                    &recorder,
+                    &group.members,
+                    &[],
+                    recipe,
+                    &mut touched,
+                    &mut written,
+                );
                 let mut primary = Vec::new();
                 let mut canonical = false;
                 for (at, _) in &records {
@@ -6081,10 +6084,9 @@ fn run_task_on_worker(
                 requires_canonical[idx] = canonical;
                 let stamp = derivation::new_stamp();
                 finished_stamp[idx] = stamp;
-                if !group_touched.is_empty() {
+                if any_touched {
                     last_write_stamp = stamp;
                 }
-                touch(group_touched, &mut touched, &mut written);
                 results[idx] = Some(GroupRun {
                     members: group.members.clone(),
                     records,
@@ -6151,12 +6153,14 @@ fn run_task_on_worker(
                                 }
                             }
                         }
-                        let (records, group_touched) = evaluate_on_worker(
+                        let (records, any_touched) = evaluate_on_worker(
                             &mut db,
                             &recorder,
                             &group.members,
                             &own_primary_outputs[idx],
                             recipe,
+                            &mut touched,
+                            &mut written,
                         );
                         let mut primary = Vec::new();
                         let mut canonical = false;
@@ -6184,10 +6188,9 @@ fn run_task_on_worker(
                         requires_canonical[idx] = canonical;
                         let stamp = derivation::new_stamp();
                         finished_stamp[idx] = stamp;
-                        if !group_touched.is_empty() {
+                        if any_touched {
                             last_write_stamp = stamp;
                         }
-                        touch(group_touched, &mut touched, &mut written);
                         let run = results[idx].as_mut().expect("ran in pass 1");
                         run.records = records;
                         run.reran_in_task = true;
@@ -6246,10 +6249,30 @@ fn evaluate_on_worker(
     group: &[DerivationId],
     prior_outputs: &[HashedKey],
     recipe: &dyn Recipe,
-) -> (
-    Vec<(usize, Vec<derivation::Fingerprint>)>,
-    FxHashSet<HashedKey>,
-) {
+    task_touched: &mut FxHashSet<HashedKey>,
+    task_written: &mut FxHashSet<derivation::KeyIdx>,
+) -> (Vec<(usize, Vec<derivation::Fingerprint>)>, bool) {
+    if let [member] = group
+        && prior_outputs.is_empty()
+        && db.reader_graph().output_slots_of(*member).next().is_none()
+    {
+        recorder.begin(*member);
+        recipe.evaluate(db, *member);
+        let at = recorder.end();
+        let mut any_touched = false;
+        recorder.with_ended(at, |evaluation, _| {
+            for key in evaluation.outputs().chain(evaluation.moved()) {
+                any_touched = true;
+                if !task_touched.contains(key) {
+                    db.reader_graph().add_written_slots(key, task_written);
+                    task_touched.insert(key.clone());
+                }
+            }
+        });
+        let seen =
+            recorder.fingerprint_reads(at, None, |_| false, |state| fingerprint_in_task(db, state));
+        return (vec![(at, seen)], any_touched);
+    }
     let mut touched = FxHashSet::default();
     let mut shared = FxHashSet::default();
     let mut discarded: FxHashSet<HashedKey> = prior_outputs.iter().cloned().collect();
@@ -6306,7 +6329,11 @@ fn evaluate_on_worker(
             },
             |at| recorder.with_ended(*at, |evaluation, _| evaluation.outputs().cloned().collect()),
         );
-        derivation::note_recomputed(|key| recomputing.get(key) == Some(&db.fact_fingerprint(key)));
+        if !recomputing.is_empty() {
+            derivation::note_recomputed(|key| {
+                recomputing.get(key) == Some(&db.fact_fingerprint(key))
+            });
+        }
         touched.extend(recomputing.into_keys());
         touched.extend(cleared);
         for (at, _) in &evaluations {
@@ -6328,7 +6355,14 @@ fn evaluate_on_worker(
                     (at, seen)
                 })
                 .collect();
-            return (records, touched);
+            let any_touched = !touched.is_empty();
+            for key in touched {
+                if !task_touched.contains(&key) {
+                    db.reader_graph().add_written_slots(&key, task_written);
+                    task_touched.insert(key);
+                }
+            }
+            return (records, any_touched);
         }
         for (at, _) in &evaluations {
             recorder.with_ended(*at, |evaluation, _| {
