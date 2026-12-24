@@ -81,7 +81,7 @@ impl std::fmt::Debug for dyn DerivedFact {
     }
 }
 pub(crate) use graph::SourceRecord;
-pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph};
+pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph, Stop};
 pub(crate) use parts::{KeptReads, ReadParts};
 pub use parts::{Parts, charge_parts};
 pub use positions::{

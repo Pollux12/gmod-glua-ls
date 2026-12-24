@@ -277,8 +277,9 @@ impl LuaCompilation {
     }
 
     /// Has a re-analysis slice that ends with a worker superstep due leave its
-    /// tasks to [`Self::run_detached_tasks`], which runs them while readers
-    /// share the compilation. The next `&mut` access installs them first.
+    /// tasks, or the search for loops to clear once the rest settled, to
+    /// [`Self::run_detached_tasks`], which runs them while readers share the
+    /// compilation. The next `&mut` access installs them first.
     pub fn set_detached_tasks(&mut self, detach: bool) {
         self.detach_tasks = detach;
     }
@@ -292,8 +293,9 @@ impl LuaCompilation {
 
     /// Runs what the last slice left to run outside it while readers share
     /// the compilation: a superstep's tasks, each on its own fork of the
-    /// index, or the check of which diagnostics a settled run left stale.
-    /// The next slice installs the tasks or reports the check.
+    /// index, the search for loops to clear, or the check of which diagnostics
+    /// a settled run left stale. The next slice installs the tasks, clears the
+    /// loops or reports the check.
     pub fn run_detached_tasks(&self) {
         let detached = {
             let mut session = self.session();
@@ -321,12 +323,12 @@ impl LuaCompilation {
             }
             reanalysis.take_detached()
         };
-        let Some((mut superstep, recipes)) = detached else {
+        let Some((mut detached, recipes)) = detached else {
             return;
         };
-        superstep.run_tasks(&self.db, &*recipes);
+        detached.run(&self.db, &*recipes);
         if let Some(reanalysis) = self.session().as_mut() {
-            reanalysis.restore_detached(superstep);
+            reanalysis.restore_detached(detached);
         }
     }
 
@@ -618,7 +620,7 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|reanalysis| reanalysis.has_detached());
+            .is_some_and(|reanalysis| reanalysis.has_detached_superstep());
         self.install_detached();
         let prev_revision = self.index_revision;
         self.index_revision = next_index_revision();
@@ -656,7 +658,7 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|reanalysis| reanalysis.has_detached());
+            .is_some_and(|reanalysis| reanalysis.has_detached_superstep());
         if detached {
             self.get_vfs_mut()
         } else {

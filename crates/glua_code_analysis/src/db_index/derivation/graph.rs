@@ -12,6 +12,37 @@ use super::parts::{KeptReads, Parts, ReadParts};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
+/// Asks a search of the reader graph to end early.
+pub struct Stop<'a> {
+    flag: Option<&'a AtomicBool>,
+    seen: AtomicBool,
+}
+
+impl<'a> Stop<'a> {
+    pub fn never() -> Self {
+        Self::on(None)
+    }
+
+    /// Requested from when `flag` is found set.
+    pub fn on(flag: Option<&'a AtomicBool>) -> Self {
+        Self {
+            flag,
+            seen: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the search is to end: once so, always.
+    pub fn requested(&self) -> bool {
+        let Some(flag) = self.flag else {
+            return false;
+        };
+        if flag.load(Ordering::Relaxed) {
+            self.seen.store(true, Ordering::Relaxed);
+        }
+        self.seen.load(Ordering::Relaxed)
+    }
+}
+
 /// A fact key's slot in a [`KeyTable`].
 pub type KeyIdx = u32;
 /// A derivation's slot in [`ReaderGraph::derivations`].
@@ -4990,16 +5021,24 @@ impl ReaderGraph {
     }
 
     /// The derivations of the kinds `follows` accepts that read one of `keys`,
-    /// or read, through what such derivations write, what one of them writes.
+    /// or read, through what such derivations write, what one of them writes,
+    /// as far as it got when `stop` was requested.
     pub fn readers_downstream<'a>(
         &self,
         keys: impl IntoIterator<Item = &'a HashedKey>,
         follows: impl Fn(DerivationKind) -> bool,
+        stop: &Stop,
     ) -> Downstream<'_> {
         let mut marked = vec![false; self.derivations.len()];
         let mut seen_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         let mut pending = Vec::new();
-        let mut on_mark = |_| ControlFlow::Continue(());
+        let mut on_mark = |_| {
+            if stop.requested() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
         for slot in keys.into_iter().filter_map(|key| self.table.find(key)) {
             let _ = self.mark_readers(
                 slot,
@@ -5087,14 +5126,16 @@ impl ReaderGraph {
     /// The loops through `roots` among the derivations of the kinds `follows`
     /// accepts that `selects`, and that read, through what they read, from no
     /// other loop it selects: each set of two or more of them that read,
-    /// through one another, what each writes, members sorted.
+    /// through one another, what each writes, members sorted. None once `stop`
+    /// is requested.
     pub fn read_loops(
         &self,
         roots: impl IntoIterator<Item = DerivationId>,
         follows: impl Fn(DerivationKind) -> bool + Sync,
         selects: impl FnMut(&[DerivationId]) -> bool,
+        stop: &Stop,
     ) -> Vec<Vec<DerivationId>> {
-        self.read_loops_along_writes(roots, follows, selects, NODES_PER_JOB)
+        self.read_loops_along_writes(roots, follows, selects, NODES_PER_JOB, stop)
     }
 
     /// [`Self::read_loops`] along what each derivation writes: worker threads
@@ -5106,6 +5147,7 @@ impl ReaderGraph {
         follows: impl Fn(DerivationKind) -> bool + Sync,
         mut selects: impl FnMut(&[DerivationId]) -> bool,
         per_job: usize,
+        stop: &Stop,
     ) -> Vec<Vec<DerivationId>> {
         const UNVISITED: u32 = 0;
         const FINISHED: u32 = u32::MAX;
@@ -5116,7 +5158,7 @@ impl ReaderGraph {
         if roots.is_empty() {
             return Vec::new();
         }
-        let walk = self.walk_along_writes(&roots, follows, per_job);
+        let walk = self.walk_along_writes(&roots, follows, per_job, stop);
         // Tarjan's algorithm: a row is numbered as it is visited, from one,
         // until its component is known, and `low` holds the lowest number it
         // reaches.
@@ -5134,6 +5176,9 @@ impl ReaderGraph {
             let mut next = Some(root);
             loop {
                 if let Some(row) = next.take() {
+                    if stop.requested() {
+                        return Vec::new();
+                    }
                     last_number += 1;
                     numbers[row] = last_number;
                     low[row] = last_number;
@@ -5205,6 +5250,7 @@ impl ReaderGraph {
         roots: &[DerivIdx],
         follows: impl Fn(DerivationKind) -> bool + Sync,
         per_job: usize,
+        stop: &Stop,
     ) -> WrittenWalk {
         use rayon::prelude::*;
         use std::collections::hash_map::Entry;
@@ -5238,6 +5284,10 @@ impl ReaderGraph {
         let expand = |nodes: &[u32]| {
             let mut step = WalkStep::default();
             for node in nodes {
+                if stop.requested() {
+                    step.ends.push(step.reached.len());
+                    continue;
+                }
                 for next in self.reached_from(Reached::from_code(*node)) {
                     match next {
                         Reached::Reader(reader) => {
@@ -5361,12 +5411,14 @@ impl ReaderGraph {
     /// Of `loops`, each with a stamp, the latest stamp of the others each
     /// reads from, through keys among `moved` and derivations of the kinds
     /// `follows` accepts, that do not read from it in turn. The search keeps
-    /// to what the loops' moved outputs reach.
+    /// to what the loops' moved outputs reach, and answers nothing once `stop`
+    /// is requested.
     pub fn latest_upstream_loops(
         &self,
         loops: &[(&[DerivationId], usize)],
         moved: &FxHashSet<HashedKey>,
         follows: impl Fn(DerivationKind) -> bool,
+        stop: &Stop,
     ) -> Vec<Option<usize>> {
         if loops.len() < 2 {
             return vec![None; loops.len()];
@@ -5409,6 +5461,9 @@ impl ReaderGraph {
         }
         let mut seen_bfs_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         while let Some(deriv) = pending.pop() {
+            if stop.requested() {
+                return vec![None; loops.len()];
+            }
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
             };
@@ -5540,6 +5595,9 @@ impl ReaderGraph {
             }
             calls.push(visit_node!(root));
             while let Some(top) = calls.last_mut() {
+                if stop.requested() {
+                    return vec![None; loops.len()];
+                }
                 if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
                     let reader = top.node as usize;
@@ -7700,15 +7758,20 @@ mod tests {
             .collect::<FxHashSet<_>>();
 
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &all, |_| true),
+            graph.latest_upstream_loops(&loops, &all, |_| true, &Stop::never()),
             [None, Some(2)]
         );
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &pass_held, |_| true),
+            graph.latest_upstream_loops(&loops, &pass_held, |_| true, &Stop::never()),
             [None, None]
         );
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &all, |kind| kind != DerivationKind::LocalStat),
+            graph.latest_upstream_loops(
+                &loops,
+                &all,
+                |kind| kind != DerivationKind::LocalStat,
+                &Stop::never()
+            ),
             [None, None]
         );
     }
@@ -7725,7 +7788,7 @@ mod tests {
             .collect::<FxHashSet<_>>();
 
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &all, |_| true),
+            graph.latest_upstream_loops(&loops, &all, |_| true, &Stop::never()),
             [None, None]
         );
     }
@@ -8333,7 +8396,8 @@ mod tests {
                         roots.iter().map(|root| ids[*root]),
                         follows,
                         selects,
-                        per_job
+                        per_job,
+                        &Stop::never(),
                     ),
                     expected
                 );

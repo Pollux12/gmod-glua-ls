@@ -611,12 +611,12 @@ impl Reanalysis {
         self.engine.detach_supersteps();
     }
 
-    /// The superstep whose tasks the last slice left to run outside it, with
-    /// the recipes they evaluate by: run them while readers share the index
-    /// and hand the superstep back with [`Self::restore_detached`].
+    /// The work the last slice left to run outside it, with the recipes a
+    /// superstep's tasks evaluate by: run it while readers share the index and
+    /// hand it back with [`Self::restore_detached`].
     pub(crate) fn take_detached(
         &mut self,
-    ) -> Option<(engine::Superstep, std::sync::Arc<derive::Recipes>)> {
+    ) -> Option<(engine::Detached, std::sync::Arc<derive::Recipes>)> {
         let Some(Pass::Open(recipes)) = &self.pass else {
             return None;
         };
@@ -624,16 +624,21 @@ impl Reanalysis {
         Some((self.engine.take_detached()?, recipes))
     }
 
-    pub(crate) fn restore_detached(&mut self, superstep: engine::Superstep) {
-        self.engine.restore_detached(superstep);
+    pub(crate) fn restore_detached(&mut self, detached: engine::Detached) {
+        self.engine.restore_detached(detached);
     }
 
     pub(crate) fn has_detached(&self) -> bool {
         self.engine.has_detached()
     }
 
-    /// Installs the tasks of a superstep left to run outside the slices, so
-    /// the index can be written.
+    /// Whether installing the detached work writes the index.
+    pub(crate) fn has_detached_superstep(&self) -> bool {
+        self.engine.has_detached_superstep()
+    }
+
+    /// Installs the work left to run outside the slices, so the index can be
+    /// written.
     pub(crate) fn install_detached(&mut self, db: &mut DbIndex) {
         if self.has_detached() {
             self.run(db, engine::Slice::Evaluations(0));
