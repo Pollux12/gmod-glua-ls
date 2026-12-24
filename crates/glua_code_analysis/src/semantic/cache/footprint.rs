@@ -5,10 +5,7 @@ use std::sync::Arc;
 use glua_parser::LuaSyntaxId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{
-    CacheEntry, FlowEntries, LuaInferCache, MemberQueryMemo, SmallBucket, TrackedMap,
-    VarRefCacheKey,
-};
+use super::{CacheEntry, FlowEntries, LuaInferCache, TrackedMap, VarRefCacheKey};
 use crate::db_index::derivation::Provenance;
 use crate::{LuaFunctionType, LuaType};
 
@@ -77,6 +74,7 @@ impl MemoFootprint {
         }
         tracked!(
             expr_cache,
+            member_query_cache,
             call_arg_types_cache,
             condition_flow_cache,
             numeric_table_index_query_cache,
@@ -104,23 +102,6 @@ impl MemoFootprint {
             gamemode_class_cache,
             file_writes_cache,
         );
-        let member_query_cache = &cache.member_query_cache;
-        self.table(
-            "member_query_cache",
-            member_query_cache.values().map(SmallBucket::len).sum(),
-            table_bytes::<(LuaSyntaxId, SmallBucket<MemberQueryMemo>)>(
-                member_query_cache.capacity(),
-            ) + member_query_cache
-                .values()
-                .map(SmallBucket::heap_bytes)
-                .sum::<usize>(),
-        );
-        for (_, _, provenance) in member_query_cache
-            .values()
-            .flat_map(|bucket| bucket.as_slice().iter())
-        {
-            self.provenance(provenance);
-        }
         let call_cache = &cache.call_cache;
         self.table(
             "call_cache",

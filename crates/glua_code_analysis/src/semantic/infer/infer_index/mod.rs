@@ -1308,24 +1308,25 @@ pub fn infer_member_by_member_key(
     prefix_type: &LuaType,
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
-    let syntax_id = index_expr.get_syntax_id();
+    let query = (index_expr.get_syntax_id(), prefix_type.clone());
     let local_context = cache.member_query_local_context();
-    if let Some((realm, gates)) = local_context
-        && let Some(value) = cache.get_member_query_local(syntax_id, prefix_type, realm, gates)
-    {
-        crate::db_index::derivation::taint();
-        return value;
-    }
-    if cache
-        .member_query_in_progress
-        .iter()
-        .any(|(id, ty)| *id == syntax_id && ty == prefix_type)
-    {
+    let query = match local_context {
+        Some((realm, gates)) => {
+            let local_query = (query, realm, gates);
+            if let Some(value) = cache.member_query_local_cache.get(&local_query) {
+                crate::db_index::derivation::taint();
+                return value.clone();
+            }
+            local_query.0
+        }
+        None => query,
+    };
+    if cache.member_query_in_progress.contains(&query) {
         return infer_member_query_uncached(db, cache, prefix_type, index_expr);
     }
     cache.watch_reuse();
-    if let Some(value) = cache.get_member_query_cache(syntax_id, prefix_type) {
-        cache.check_reuse((syntax_id, prefix_type), &value, |fresh| {
+    if let Some(value) = cache.tracked_get(|cache| &mut cache.member_query_cache, &query) {
+        cache.check_reuse(&query, &value, |fresh| {
             Some(infer_member_query_uncached(
                 db,
                 fresh,
@@ -1340,55 +1341,29 @@ pub fn infer_member_by_member_key(
     } else {
         None
     };
-    cache
-        .member_query_in_progress
-        .push((syntax_id, prefix_type.clone()));
+    cache.member_query_in_progress.push(query);
     let recursion_cuts = cache.recursion_cuts();
     let frame = crate::db_index::derivation::open_frame();
     let result = infer_member_query_uncached(db, cache, prefix_type, index_expr);
-    let (_, prefix_owned) = cache
+    let query = cache
         .member_query_in_progress
         .pop()
         .expect("member query in progress");
     let provenance = cache.close_frame(frame);
-    if !matches!(result, Err(InferFailReason::RecursiveInfer)) {
-        let local_context = local_context
-            .or_else(|| nested_context.filter(|_| cache.recursion_cuts() == recursion_cuts));
-        match (local_context, provenance) {
-            (Some((realm, gates)), Some(provenance)) => {
-                cache.insert_member_query_local(
-                    syntax_id,
-                    prefix_owned.clone(),
-                    realm,
-                    gates,
-                    result.clone(),
-                );
-                cache.insert_member_query_cache(
-                    syntax_id,
-                    prefix_owned,
-                    result.clone(),
-                    provenance,
-                );
-            }
-            (Some((realm, gates)), None) => {
-                cache.insert_member_query_local(
-                    syntax_id,
-                    prefix_owned,
-                    realm,
-                    gates,
-                    result.clone(),
-                );
-            }
-            (None, Some(provenance)) => {
-                cache.insert_member_query_cache(
-                    syntax_id,
-                    prefix_owned,
-                    result.clone(),
-                    provenance,
-                );
-            }
-            (None, None) => {}
-        }
+    if matches!(result, Err(InferFailReason::RecursiveInfer)) {
+        return result;
+    }
+    let local_context = local_context
+        .or_else(|| nested_context.filter(|_| cache.recursion_cuts() == recursion_cuts));
+    if let Some((realm, gates)) = local_context {
+        cache
+            .member_query_local_cache
+            .insert((query.clone(), realm, gates), result.clone());
+    }
+    if provenance.is_some() {
+        cache
+            .member_query_cache
+            .insert(query, result.clone(), provenance);
     }
     result
 }
@@ -6738,7 +6713,8 @@ mod member_query_memo_tests {
         );
         assert!(
             cache
-                .member_query_cache_provenance(expr.get_syntax_id(), &prefix)
+                .member_query_cache
+                .provenance(&(expr.get_syntax_id(), prefix.clone()))
                 .is_some()
         );
         derivation::end();
@@ -6830,7 +6806,8 @@ mod member_query_memo_tests {
         );
         assert!(
             cache
-                .member_query_cache_peek(expr.get_syntax_id(), &LuaType::ModuleRef(module))
+                .member_query_cache
+                .peek(&(expr.get_syntax_id(), LuaType::ModuleRef(module)))
                 .is_none()
         );
         assert!(cache.member_query_in_progress.is_empty());
@@ -6921,11 +6898,11 @@ mod member_query_memo_tests {
         cache.expr_in_progress.clear();
         let previous = cache.set_query_realm(Some(crate::GmodRealm::Server));
         let (realm, gates) = cache.member_query_local_context().unwrap();
-        assert!(
-            cache
-                .get_member_query_local(syntax, &prefix, realm, gates)
-                .is_none()
-        );
+        assert!(!cache.member_query_local_cache.contains_key(&(
+            (syntax, prefix.clone()),
+            realm,
+            gates
+        )));
         cache.restore_query_realm(previous);
         drop(view);
         let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
@@ -6965,8 +6942,10 @@ mod member_query_memo_tests {
         cache.expr_in_progress.clear();
         let (realm, gates) = cache.member_query_local_context().unwrap();
         assert_eq!(
-            cache.get_member_query_local(syntax, &prefix, realm, gates),
-            Some(nested)
+            cache
+                .member_query_local_cache
+                .get(&((syntax, prefix.clone()), realm, gates)),
+            Some(&nested)
         );
         drop(view);
         derivation::end();
@@ -6999,7 +6978,8 @@ mod member_query_memo_tests {
             );
             assert!(
                 cache
-                    .member_query_cache_provenance(syntax, &prefix)
+                    .member_query_cache
+                    .provenance(&(syntax, prefix.clone()))
                     .is_some()
             );
             assert_eq!(

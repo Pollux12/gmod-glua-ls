@@ -31,70 +31,11 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
-pub enum SmallBucket<T> {
-    One(T),
-    Many(Vec<T>),
-}
+/// A member query: the expression reading the member, and the type it reads it
+/// from.
+pub type MemberQueryKey = (LuaSyntaxId, LuaType);
 
-impl<T> SmallBucket<T> {
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        match self {
-            Self::One(item) => std::slice::from_ref(item),
-            Self::Many(items) => items.as_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        match self {
-            Self::One(item) => std::slice::from_mut(item),
-            Self::Many(items) => items.as_mut_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::One(_) => 1,
-            Self::Many(items) => items.len(),
-        }
-    }
-
-    #[inline]
-    pub fn heap_bytes(&self) -> usize {
-        match self {
-            Self::One(_) => 0,
-            Self::Many(items) => items.capacity() * std::mem::size_of::<T>(),
-        }
-    }
-
-    #[inline]
-    pub fn push(&mut self, value: T) {
-        match self {
-            Self::One(_) => {
-                let mut vec = Vec::with_capacity(2);
-                let prev = std::mem::replace(self, Self::Many(Vec::new()));
-                if let Self::One(first) = prev {
-                    vec.push(first);
-                }
-                vec.push(value);
-                *self = Self::Many(vec);
-            }
-            Self::Many(items) => items.push(value),
-        }
-    }
-}
-
-pub type MemberQueryMemo = (LuaType, Result<LuaType, InferFailReason>, Provenance);
-
-pub type MemberQueryLocalEntry = (
-    LuaType,
-    Option<GmodRealm>,
-    Gates,
-    Result<LuaType, InferFailReason>,
-);
+pub type MemberQueryLocalKey = (MemberQueryKey, Option<GmodRealm>, Gates);
 
 pub type FlowCacheInnerKey = (FlowId, GmodRealm, FlowOrigin);
 
@@ -314,9 +255,9 @@ pub struct LuaInferCache {
     config: CacheOptions,
     transaction: Option<Box<transaction::CacheUndo>>,
     pub expr_cache: TrackedMap<LuaSyntaxId, CacheEntry<LuaType>>,
-    pub member_query_cache: FxHashMap<LuaSyntaxId, SmallBucket<MemberQueryMemo>>,
-    pub member_query_in_progress: Vec<(LuaSyntaxId, LuaType)>,
-    pub member_query_local_cache: FxHashMap<LuaSyntaxId, SmallBucket<MemberQueryLocalEntry>>,
+    pub member_query_cache: TrackedMap<MemberQueryKey, Result<LuaType, InferFailReason>>,
+    pub member_query_in_progress: Vec<MemberQueryKey>,
+    pub member_query_local_cache: FxHashMap<MemberQueryLocalKey, Result<LuaType, InferFailReason>>,
     member_query_local_scope: derivation::ScopeMark,
     /// Expressions being inferred, and where each began: reaching one again
     /// is a recursion cut.
@@ -721,142 +662,6 @@ impl LuaInferCache {
             self.flow_query_realm.map(|(realm, _)| realm),
             self.view_gates(),
         ))
-    }
-
-    pub fn get_member_query_local(
-        &self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-        realm: Option<GmodRealm>,
-        gates: Gates,
-    ) -> Option<Result<LuaType, InferFailReason>> {
-        self.member_query_local_cache
-            .get(&syntax_id)
-            .and_then(|bucket| {
-                bucket
-                    .as_slice()
-                    .iter()
-                    .find(|(ty, r, g, _)| *r == realm && *g == gates && ty == prefix_type)
-            })
-            .map(|(_, _, _, value)| value.clone())
-    }
-
-    pub fn insert_member_query_local(
-        &mut self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: LuaType,
-        realm: Option<GmodRealm>,
-        gates: Gates,
-        value: Result<LuaType, InferFailReason>,
-    ) {
-        match self.member_query_local_cache.get_mut(&syntax_id) {
-            Some(bucket) => {
-                match bucket
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|(ty, r, g, _)| *r == realm && *g == gates && *ty == prefix_type)
-                {
-                    Some(slot) => slot.3 = value,
-                    None => bucket.push((prefix_type, realm, gates, value)),
-                }
-            }
-            None => {
-                self.member_query_local_cache.insert(
-                    syntax_id,
-                    SmallBucket::One((prefix_type, realm, gates, value)),
-                );
-            }
-        }
-    }
-
-    #[track_caller]
-    pub fn get_member_query_cache(
-        &mut self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-    ) -> Option<Result<LuaType, InferFailReason>> {
-        let lookup = self.lookup();
-        let bucket = self.member_query_cache.get(&syntax_id)?;
-        let at = bucket
-            .as_slice()
-            .iter()
-            .position(|(ty, _, _)| ty == prefix_type)?;
-        let entry = &bucket.as_slice()[at];
-        match derivation::reuse(&entry.2, lookup.gates, &self.keyed, lookup.realm) {
-            Reuse::Held => Some(entry.1.clone()),
-            Reuse::Stale => {
-                self.capture_member_query(&syntax_id);
-                let remove_key = match self.member_query_cache.get_mut(&syntax_id) {
-                    Some(SmallBucket::One(_)) => true,
-                    Some(SmallBucket::Many(items)) => {
-                        let _ = items.swap_remove(at);
-                        items.is_empty()
-                    }
-                    None => false,
-                };
-                if remove_key {
-                    self.member_query_cache.remove(&syntax_id);
-                }
-                None
-            }
-            Reuse::Elsewhere => None,
-        }
-    }
-
-    pub fn insert_member_query_cache(
-        &mut self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: LuaType,
-        value: Result<LuaType, InferFailReason>,
-        provenance: Provenance,
-    ) {
-        self.capture_member_query(&syntax_id);
-        match self.member_query_cache.get_mut(&syntax_id) {
-            Some(bucket) => {
-                match bucket
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|(ty, _, _)| *ty == prefix_type)
-                {
-                    Some(slot) => *slot = (prefix_type, value, provenance),
-                    None => bucket.push((prefix_type, value, provenance)),
-                }
-            }
-            None => {
-                self.member_query_cache.insert(
-                    syntax_id,
-                    SmallBucket::One((prefix_type, value, provenance)),
-                );
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn member_query_cache_provenance(
-        &self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-    ) -> Option<&Provenance> {
-        self.member_query_cache
-            .get(&syntax_id)?
-            .as_slice()
-            .iter()
-            .find(|(ty, _, _)| ty == prefix_type)
-            .map(|(_, _, provenance)| provenance)
-    }
-
-    #[cfg(test)]
-    pub fn member_query_cache_peek(
-        &self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-    ) -> Option<&Result<LuaType, InferFailReason>> {
-        self.member_query_cache
-            .get(&syntax_id)?
-            .as_slice()
-            .iter()
-            .find(|(ty, _, _)| ty == prefix_type)
-            .map(|(_, value, _)| value)
     }
 
     pub fn get_config(&self) -> &CacheOptions {
