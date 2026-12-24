@@ -75,10 +75,6 @@ struct GmodKeywords {
     has_hook: bool,
     /// timer/concommand/ConVar/AddNetworkString — system call metadata
     has_system_call: bool,
-    /// Annotated scripted-class wrappers (VGUI, Derma, NetworkVar, inheritance)
-    has_scripted_class_call: bool,
-    /// Annotated load wrappers (`include`, `AddCSLuaFile`, `IncludeCS`, `require`)
-    has_load_call: bool,
     /// "GM:" or "GAMEMODE:" — GM/GAMEMODE method sites
     has_gm_func: bool,
     /// "CLIENT", "SERVER", or "MENU_DLL" — branch realm ranges.
@@ -129,12 +125,6 @@ fn scan_gmod_keywords(
     let has_system_annotation = content.contains("gmod.concommand")
         || content.contains("gmod.convar")
         || content.contains("gmod.timer");
-    let has_scripted_class_annotation = content.contains("gmod.vgui_panel")
-        || content.contains("gmod.derma_skin")
-        || content.contains("gmod.network_var")
-        || content.contains("gmod.class_base")
-        || content.contains("gmod.gamemode");
-    let has_load_annotation = content.contains("gmod.load");
     let annotated_candidates = annotated_global_call_roles.candidate_presence(db, file_id);
     let calls_configured_emitter = db
         .get_file_emmyrc(file_id)
@@ -154,15 +144,29 @@ fn scan_gmod_keywords(
             || content.contains("AddNetworkString")
             || has_system_annotation
             || annotated_candidates.has_system,
-        has_scripted_class_call: has_scripted_class_annotation
-            || annotated_candidates.has_scripted_class,
-        has_load_call: has_load_annotation || annotated_candidates.has_load,
         has_gm_func,
         has_realm_branch: content.contains("CLIENT")
             || content.contains("SERVER")
             || content.contains("MENU_DLL"),
         has_realm_anno: content.contains("@realm"),
     }
+}
+
+fn has_load_call(content: &str, annotated: AnnotatedGmodCandidatePresence) -> bool {
+    annotated.has_load || content.contains("gmod.load")
+}
+
+fn has_scripted_class_call(content: &str, annotated: AnnotatedGmodCandidatePresence) -> bool {
+    annotated.has_scripted_class
+        || [
+            "gmod.vgui_panel",
+            "gmod.derma_skin",
+            "gmod.network_var",
+            "gmod.class_base",
+            "gmod.gamemode",
+        ]
+        .iter()
+        .any(|annotation| content.contains(annotation))
 }
 
 fn collect_numeric_range_table_populations(db: &mut DbIndex, context: &AnalyzeContext) {
@@ -292,7 +296,6 @@ fn file_annotated_call_sites(
     include_class_calls: bool,
 ) -> PendingAnnotatedCallSites {
     let annotated_global_call_roles = &roles.roles;
-    let formatted_hook_prefixes = &formatted_hook_prefixes(db, file_id);
     let mut pending = PendingAnnotatedCallSites::new(include_load);
     if include_load {
         pending
@@ -310,21 +313,13 @@ fn file_annotated_call_sites(
                 ),
             }));
     }
-    let keywords = db
-        .get_vfs()
-        .get_file_content(&file_id)
-        .map(|content| {
-            scan_gmod_keywords(
-                db,
-                file_id,
-                content,
-                formatted_hook_prefixes,
-                annotated_global_call_roles,
-            )
-        })
-        .unwrap_or_default();
-    let scan_load = include_load && keywords.has_load_call;
-    let scan_class_calls = include_class_calls && keywords.has_scripted_class_call;
+    let Some(content) = db.get_vfs().get_file_content(&file_id) else {
+        return pending;
+    };
+    let annotated_candidates = annotated_global_call_roles.candidate_presence(db, file_id);
+    let scan_load = include_load && has_load_call(content, annotated_candidates);
+    let scan_class_calls =
+        include_class_calls && has_scripted_class_call(content, annotated_candidates);
     if !scan_class_calls && !scan_load {
         return pending;
     }
@@ -347,12 +342,20 @@ fn file_annotated_call_sites(
         realms: std::cell::OnceCell::new(),
     };
     for call_expr in root.descendants::<LuaCallExpr>() {
+        let Some(call_path) = call_expr.get_access_path() else {
+            continue;
+        };
+        let Some(call_roles) =
+            annotated_call_roles.roles_for_call(db, file_id, &call_expr, &call_path)
+        else {
+            continue;
+        };
         if scan_class_calls {
             collect_annotated_scripted_class_call_metadata(
                 db,
                 file_id,
-                &annotated_call_roles,
-                call_expr.clone(),
+                &call_roles,
+                &call_expr,
                 &mut pending.sites,
             );
         }
@@ -360,12 +363,12 @@ fn file_annotated_call_sites(
             collect_annotated_load_dependency_site(
                 db,
                 file_id,
-                &annotated_call_roles,
-                call_expr,
+                &call_roles,
+                &call_expr,
                 &mut pending.sites,
-                |call, path, load, target| {
+                |load, target| {
                     if let Some(contribution) =
-                        class_load_source.contribution(call, path, load, target)
+                        class_load_source.contribution(&call_expr, &call_path, load, target)
                     {
                         classes.push(contribution);
                     }
@@ -411,18 +414,12 @@ pub(crate) fn apply_annotated_call_sites(
 fn collect_annotated_load_dependency_site(
     db: &DbIndex,
     file_id: FileId,
-    annotated_roles: &AnnotatedGmodCallRoleMap,
-    call_expr: LuaCallExpr,
+    call_roles: &AnnotatedGmodCallRoles,
+    call_expr: &LuaCallExpr,
     pending: &mut Vec<PendingCallSite>,
-    mut record_load: impl FnMut(&LuaCallExpr, &str, LoadCall, FileId),
-) -> Option<()> {
-    let call_path = call_expr.get_access_path()?;
-    let loads = annotated_roles.load_calls(db, file_id, &call_expr, &call_path);
-    if loads.is_empty() {
-        return None;
-    }
-    let mut emitted = false;
-    for load in loads {
+    mut record_load: impl FnMut(LoadCall, FileId),
+) {
+    for load in call_roles.load_calls(call_expr.is_colon_call()) {
         let Some(arg_expr) = call_expr
             .get_args_list()
             .and_then(|args| args.get_args().nth(load.path_arg_idx))
@@ -440,7 +437,7 @@ fn collect_annotated_load_dependency_site(
             .unwrap_or_default();
 
         if let Some(target) = target_file_id {
-            record_load(&call_expr, &call_path, load, target);
+            record_load(load, target);
         }
 
         pending.push(PendingCallSite::Dependency(LuaDependencySite {
@@ -456,9 +453,7 @@ fn collect_annotated_load_dependency_site(
             call_range: call_expr.get_range(),
             range: arg_expr.get_range(),
         }));
-        emitted = true;
     }
-    emitted.then_some(())
 }
 
 struct ClassLoadSourceRealm {
@@ -10119,18 +10114,6 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
             })
     }
 
-    fn load_calls(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Vec<LoadCall> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .map(|roles| roles.load_calls(call_expr.is_colon_call()))
-            .unwrap_or_default()
-    }
-
     fn compilefile_call(
         &self,
         db: &DbIndex,
@@ -10210,72 +10193,6 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
     ) -> Option<(usize, usize)> {
         self.roles_for_call(db, file_id, call_expr, call_path)
             .and_then(|roles| roles.file_find_call(call_expr.is_colon_call()))
-    }
-
-    fn vgui_panel_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodVguiPanelCallRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.vgui_panel_call(call_expr.is_colon_call()))
-    }
-
-    fn vgui_parent_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<AnnotatedVguiParentCallRoles> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.vgui_parent_call(call_expr.is_colon_call()))
-    }
-
-    fn inheritance_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodNamedStringCallRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.inheritance_call(call_expr.is_colon_call()))
-    }
-
-    fn network_var_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodNetworkVarCallRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.network_var_call(call_expr.is_colon_call()))
-    }
-
-    fn scripted_class_register_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodScriptedClassRegisterRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.scripted_class_register_call(call_expr.is_colon_call()))
-    }
-
-    fn derma_skin_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<GmodDermaSkinCallRoles> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.derma_skin_call_roles(call_expr.is_colon_call()))
     }
 
     fn roles_for_call(
@@ -10761,29 +10678,24 @@ fn collect_system_call_metadata_into(
 fn collect_annotated_scripted_class_call_metadata(
     db: &DbIndex,
     file_id: FileId,
-    annotated_roles: &AnnotatedGmodCallRoleMap,
-    call_expr: LuaCallExpr,
+    call_roles: &AnnotatedGmodCallRoles,
+    call_expr: &LuaCallExpr,
     pending: &mut Vec<PendingCallSite>,
-) -> Option<()> {
-    let call_path = call_expr.get_access_path()?;
-
-    if let Some(roles) = annotated_roles.vgui_parent_call(db, file_id, &call_expr, &call_path) {
+) {
+    let is_colon_call = call_expr.is_colon_call();
+    if let Some(roles) = call_roles.vgui_parent_call(is_colon_call) {
         let field_sources = vgui_parent_field_sources(&roles);
         let (_, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &field_sources);
-        let child =
-            vgui_parent_call_source(&roles.child, call_expr.is_colon_call(), &args, &field_args);
-        let parent =
-            vgui_parent_call_source(&roles.parent, call_expr.is_colon_call(), &args, &field_args)
-                .or_else(|| {
-                    matches!(
-                        child,
-                        Some(
-                            GmodVguiParentSource::Receiver | GmodVguiParentSource::ReceiverField(_)
-                        )
-                    )
-                    .then_some(GmodVguiParentSource::Unknown)
-                });
+            extract_gmod_class_call_args(db, file_id, call_expr, &field_sources);
+        let child = vgui_parent_call_source(&roles.child, is_colon_call, &args, &field_args);
+        let parent = vgui_parent_call_source(&roles.parent, is_colon_call, &args, &field_args)
+            .or_else(|| {
+                matches!(
+                    child,
+                    Some(GmodVguiParentSource::Receiver | GmodVguiParentSource::ReceiverField(_))
+                )
+                .then_some(GmodVguiParentSource::Unknown)
+            });
         if let (Some(child), Some(parent)) = (child, parent) {
             pending.push(PendingCallSite::VguiParent(GmodVguiParentCallMetadata {
                 syntax_id: call_expr.get_syntax_id(),
@@ -10793,11 +10705,9 @@ fn collect_annotated_scripted_class_call_metadata(
         }
     }
 
-    if let Some((kind, inheritance_roles)) =
-        annotated_roles.inheritance_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, inheritance_roles)) = call_roles.inheritance_call(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10812,14 +10722,12 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some((kind, network_var_roles)) =
-        annotated_roles.network_var_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, network_var_roles)) = call_roles.network_var_call(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10834,15 +10742,13 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some((kind, vgui_panel_roles)) =
-        annotated_roles.vgui_panel_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, vgui_panel_roles)) = call_roles.vgui_panel_call(is_colon_call) {
         let field_sources = vgui_panel_field_sources(&vgui_panel_roles);
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &field_sources);
+            extract_gmod_class_call_args(db, file_id, call_expr, &field_sources);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10857,14 +10763,12 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some((kind, register_roles)) =
-        annotated_roles.scripted_class_register_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, register_roles)) = call_roles.scripted_class_register_call(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10879,14 +10783,12 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: Some(register_roles),
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some(derma_skin_roles) =
-        annotated_roles.derma_skin_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some(derma_skin_roles) = call_roles.derma_skin_call_roles(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             GmodScriptedClassCallKind::DermaDefineSkin,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10901,10 +10803,7 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
     }
-
-    None
 }
 
 fn vgui_parent_field_sources(roles: &AnnotatedVguiParentCallRoles) -> Vec<GmodClassCallArgSource> {
