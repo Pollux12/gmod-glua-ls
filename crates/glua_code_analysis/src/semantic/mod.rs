@@ -154,7 +154,7 @@ pub(crate) use infer::{ParamInferenceSource, infer_param_is_weak, infer_param_so
 pub use infer::{SelfRefId, VarRefId, VarRefRootId};
 pub(crate) use infer::{
     condition_has_concrete_type_evidence, condition_nominal_type, contains_gmod_null_type,
-    get_var_expr_var_ref_id, getter_access_path, is_gmod_null_entity_candidate,
+    get_var_expr_var_ref_id, getter_access_path, gmod_null_type, is_gmod_null_entity_candidate,
     narrowing_root_decl, raw_get_access_path, respell_path_root,
 };
 pub(crate) use infer::{infer_expr, infer_literal_expr};

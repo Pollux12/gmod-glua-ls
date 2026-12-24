@@ -3536,6 +3536,25 @@ _2 = a[1]
     }
 
     #[gtest]
+    fn a_value_known_to_be_null_is_never_valid() {
+        let mut ws = VirtualWorkspace::new();
+        set_gmod_enabled(&mut ws);
+        def_isvalid_guard(&mut ws);
+
+        ws.def(
+            r#"
+            ---@type NULL
+            local ent
+            if IsValid(ent) then
+                accepted = ent
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("accepted"), LuaType::Never);
+    }
+
+    #[gtest]
     fn test_isvalid_guard_reassignment_join_does_not_need_check_nil() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);

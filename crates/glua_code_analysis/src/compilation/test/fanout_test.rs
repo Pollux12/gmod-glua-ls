@@ -1999,6 +1999,91 @@ return M
         assert_eq!(stats.evaluations(DerivationKind::LocalStat), 0);
     }
 
+    const GUARD_LIBRARY: &str = r#"---@meta
+---@class Entity
+---@class NULL : Entity
+NULL = nil
+
+---@realm shared
+---@param object any
+---@return TypeGuard<any>
+---@return_cast object -NULL
+---@[valid_guard]
+function _G.IsValid(object) end
+
+---@return Entity?
+function FindEntity() end
+"#;
+    const GUARD_OVERRIDE: &str = "lua/autorun/sh_guard.lua";
+    const GUARD_OVERRIDE_TEXT: &str =
+        "function IsValid(object)\n    return object ~= nil and object:IsValid()\nend\n";
+
+    fn workspace_overriding_a_library_guard() -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        let library_root = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library_root);
+        ws.def_file("library/globals.lua", GUARD_LIBRARY);
+        ws.def_file(GUARD_OVERRIDE, GUARD_OVERRIDE_TEXT);
+        ws
+    }
+
+    /// Which definition of a valid guard a condition calls says nothing about
+    /// the value it accepts, so a statement reading that value does not run
+    /// again when another definition takes over.
+    #[test]
+    fn removing_a_definition_of_a_valid_guard_re_runs_no_statement_it_guards() {
+        let mut ws = workspace_overriding_a_library_guard();
+        ws.def_file(
+            "lua/autorun/sh_use.lua",
+            r#"
+                local ent = FindEntity()
+                if IsValid(ent) then
+                    local accepted = ent
+                end
+            "#,
+        );
+
+        ws.def_file(
+            GUARD_OVERRIDE,
+            &GUARD_OVERRIDE_TEXT.replace("IsValid(object)\n", "IsUsable(object)\n"),
+        );
+
+        let stats = ws.analysis.compilation.last_stats();
+        assert_eq!(stats.evaluations(DerivationKind::LocalStat), 0);
+    }
+
+    /// The library's guard declares that it rejects `NULL` and the override
+    /// does not, so what a rejected value may be follows the definition the
+    /// condition calls.
+    #[test]
+    fn a_rejected_value_follows_the_definition_of_the_valid_guard() {
+        let mut ws = workspace_overriding_a_library_guard();
+        ws.def_file(
+            "lua/autorun/sh_use.lua",
+            r#"
+                local ent = FindEntity()
+                if not IsValid(ent) then
+                    rejected = ent
+                end
+            "#,
+        );
+        let mut rejected_with = |guard: &str| {
+            ws.def_file(GUARD_OVERRIDE, guard);
+            let rejected = ws.expr_ty("rejected");
+            ws.humanize_type(rejected)
+        };
+
+        let overridden = rejected_with(GUARD_OVERRIDE_TEXT);
+        let documented = rejected_with("");
+
+        assert!(!overridden.contains("NULL"), "{overridden}");
+        assert!(documented.contains("NULL"), "{documented}");
+        assert_eq!(rejected_with(GUARD_OVERRIDE_TEXT), overridden);
+    }
+
     /// A gamemode file's whole-file class declaration is the support of the
     /// facts inferred from it, so a shift of a file that starts with a blank
     /// CRLF line, which a diff can align as an edit of that line, leaves the

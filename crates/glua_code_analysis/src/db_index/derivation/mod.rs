@@ -96,7 +96,7 @@ use smol_str::SmolStr;
 use crate::{
     DynamicFieldOwner, FileId, GlobalId, InFiled, LuaDeclId, LuaDefinitionId, LuaMemberId,
     LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaTypeDeclId, LuaTypeOwner, PassedArgs,
+    LuaTypeDeclId, LuaTypeOwner, PassedArgs, WorkspaceId,
 };
 
 /// How far an engine run has settled. A read whose answer only holds once no
@@ -592,6 +592,11 @@ pub enum FactKey {
     ValidGuardFiles,
     /// Whether a definition of this name is marked `valid_guard`.
     ValidGuardName(FactName),
+    /// What a call of the global of this name proves for a reader in this
+    /// workspace, when it is a valid guard.
+    GlobalValidGuard(FactName, WorkspaceId),
+    /// Whether that guard's falsy answer says its argument may be NULL.
+    GlobalValidGuardNull(FactName, WorkspaceId),
     /// Whether a definition of this name has a body that asserts some of its
     /// arguments, so a call through the name narrows them.
     AssertingCalleeName(FactName),
@@ -1759,6 +1764,8 @@ impl FactKey {
             | K::StageRule(_)
             | K::ValidGuardFiles
             | K::ValidGuardName(_)
+            | K::GlobalValidGuard(..)
+            | K::GlobalValidGuardNull(..)
             | K::AssertingCalleeName(_)
             | K::NetHelperName(_)
             | K::NetOperationNames

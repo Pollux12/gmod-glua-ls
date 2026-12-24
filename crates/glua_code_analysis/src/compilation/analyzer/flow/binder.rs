@@ -631,7 +631,9 @@ impl<'a> FlowBinder<'a> {
         for node in expr.syntax().descendants() {
             if let Some(name_expr) = LuaNameExpr::cast(node.clone()) {
                 if let Some(name) = name_expr.get_name_text() {
-                    self.record_name(&name, from_condition);
+                    if !(from_condition && is_callee(&name_expr)) {
+                        self.record_name(&name, from_condition);
+                    }
                 } else {
                     self.record_opaque_name(from_condition);
                 }
@@ -954,6 +956,15 @@ fn call_argument_names_with_aliases(
             std::iter::once(name).chain(aliases)
         })
         .collect()
+}
+
+/// Whether `name_expr` names the function a call reaches, which no outcome of
+/// the call narrows.
+fn is_callee(name_expr: &glua_parser::LuaNameExpr) -> bool {
+    name_expr
+        .get_parent::<glua_parser::LuaCallExpr>()
+        .and_then(|call| call.get_prefix_expr())
+        .is_some_and(|prefix| prefix.syntax() == name_expr.syntax())
 }
 
 fn expr_tests_equality(expr: &LuaExpr) -> bool {

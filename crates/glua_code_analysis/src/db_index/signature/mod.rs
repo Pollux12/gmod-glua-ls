@@ -1,5 +1,6 @@
 mod async_state;
 mod called;
+mod global_guard;
 mod gmod_domains;
 #[allow(clippy::module_inception)]
 mod signature;
@@ -13,6 +14,7 @@ use smol_str::SmolStr;
 pub use async_state::AsyncState;
 pub use called::{CalledSignature, PassedArgs, SignatureTraits};
 pub(crate) use called::{SignatureNarrowing, TypedParams, is_typed_param};
+pub(crate) use global_guard::GlobalValidGuard;
 pub use gmod_domains::{
     GMOD_ATTR_EXHAUSTIVE_TYPE_GUARD, signature_is_exhaustive_type_guard,
     signature_is_type_classifier,
@@ -53,8 +55,8 @@ pub use signature::{
 };
 pub use signature_cast::{LuaCastAction, LuaCastOp, LuaCastTarget, LuaSignatureCast};
 
-use crate::db_index::derivation::{self, FactKey, Fingerprint};
-use crate::{FileId, GmodStateMask, LuaType, db_index::LuaDeclId};
+use crate::db_index::derivation::{self, FactKey, FactName, Fingerprint};
+use crate::{FileId, GmodStateMask, LuaType, WorkspaceId, db_index::LuaDeclId};
 
 use super::traits::LuaIndex;
 
@@ -67,6 +69,9 @@ pub struct LuaSignatureIndex {
     source_signatures: CowShards<LuaSignatureId, Option<LuaSignature>>,
     local_func_decls: CowCell<HashMap<LuaSignatureId, LuaDeclId>>,
     effective_valid_guard_signatures: CowCell<HashMap<LuaSignatureId, GmodStateMask>>,
+    /// What a call of each global valid guard proves, by the workspace of its
+    /// caller.
+    global_valid_guards: CowCell<HashMap<(FactName, WorkspaceId), GlobalValidGuard>>,
     /// Per-file valid-guard contributions feeding the effective set: file →
     /// the `(signature, mask)` pairs derived from that file's members. A file
     /// can contribute to another file's signature (a source function shadowing
@@ -283,6 +288,7 @@ impl LuaSignatureIndex {
             source_signatures: Default::default(),
             local_func_decls: Default::default(),
             effective_valid_guard_signatures: Default::default(),
+            global_valid_guards: Default::default(),
             valid_guard_file_contributions: Default::default(),
             valid_guard_files: derivation::SetFingerprint::default(),
             valid_guard_names: Default::default(),
@@ -496,6 +502,49 @@ impl LuaSignatureIndex {
             derivation::note_write(|| FactKey::ValidGuard(*signature_id));
         }
         self.effective_valid_guard_signatures.clear();
+        self.set_global_valid_guards(HashMap::default());
+    }
+
+    /// What a call of the global `name` proves for a caller in `workspace_id`,
+    /// when the global is a valid guard.
+    pub(crate) fn global_valid_guard(
+        &self,
+        name: &str,
+        workspace_id: WorkspaceId,
+    ) -> Option<&GlobalValidGuard> {
+        let key = (FactName::new(name), workspace_id);
+        derivation::note_read(|| FactKey::GlobalValidGuard(key.0.clone(), workspace_id));
+        self.global_valid_guards.get(&key)
+    }
+
+    /// Whether a falsy answer of the global valid guard `name` says its
+    /// argument may be NULL, for a caller in `workspace_id`.
+    pub(crate) fn global_valid_guard_fails_on_null(
+        &self,
+        name: &str,
+        workspace_id: WorkspaceId,
+    ) -> bool {
+        let key = (FactName::new(name), workspace_id);
+        derivation::note_read(|| FactKey::GlobalValidGuardNull(key.0.clone(), workspace_id));
+        self.global_valid_guards
+            .get(&key)
+            .is_some_and(|guard| guard.fails_on_null)
+    }
+
+    fn set_global_valid_guards(
+        &mut self,
+        guards: HashMap<(FactName, WorkspaceId), GlobalValidGuard>,
+    ) {
+        for key in self.global_valid_guards.keys().chain(guards.keys()) {
+            let (old, new) = (self.global_valid_guards.get(key), guards.get(key));
+            if old.map(GlobalValidGuard::reach) != new.map(GlobalValidGuard::reach) {
+                derivation::note_write(|| FactKey::GlobalValidGuard(key.0.clone(), key.1));
+            }
+            if old.map(|guard| guard.fails_on_null) != new.map(|guard| guard.fails_on_null) {
+                derivation::note_write(|| FactKey::GlobalValidGuardNull(key.0.clone(), key.1));
+            }
+        }
+        self.global_valid_guards = guards.into();
     }
 
     pub fn mark_effective_valid_guard_signature(
@@ -1056,6 +1105,18 @@ impl LuaSignatureIndex {
                     derivation::ABSENT
                 }
             }
+            FactKey::GlobalValidGuard(name, workspace_id) => derivation::fingerprint_opt(
+                self.global_valid_guards
+                    .get(&(name.clone(), *workspace_id))
+                    .map(GlobalValidGuard::reach)
+                    .as_ref(),
+            ),
+            FactKey::GlobalValidGuardNull(name, workspace_id) => derivation::fingerprint_opt(
+                self.global_valid_guards
+                    .get(&(name.clone(), *workspace_id))
+                    .map(|guard| guard.fails_on_null)
+                    .as_ref(),
+            ),
             FactKey::ValidGuard(signature_id) => {
                 derivation::fingerprint_opt(self.effective_valid_guard_signatures.get(signature_id))
             }
@@ -1197,6 +1258,12 @@ impl LuaIndex for LuaSignatureIndex {
             for signature_id in self.effective_valid_guard_signatures.keys() {
                 derivation::note_write(|| FactKey::ValidGuard(*signature_id));
             }
+            for (name, workspace_id) in self.global_valid_guards.keys() {
+                derivation::note_write(|| FactKey::GlobalValidGuard(name.clone(), *workspace_id));
+                derivation::note_write(|| {
+                    FactKey::GlobalValidGuardNull(name.clone(), *workspace_id)
+                });
+            }
             for signature_id in self
                 .inferred_positive_guards
                 .keys()
@@ -1215,6 +1282,7 @@ impl LuaIndex for LuaSignatureIndex {
         self.source_signatures.clear();
         self.local_func_decls.clear();
         self.effective_valid_guard_signatures.clear();
+        self.global_valid_guards.clear();
         self.clear_valid_guard_contributions();
         self.asserting_callee_names.clear();
         self.asserting_callee_files.clear();
@@ -1596,6 +1664,7 @@ crate::db_index::cow_shards::task_fork_fields!(LuaSignatureIndex {
     source_signatures,
     local_func_decls,
     effective_valid_guard_signatures,
+    global_valid_guards,
     valid_guard_file_contributions,
     valid_guard_files,
     valid_guard_names,

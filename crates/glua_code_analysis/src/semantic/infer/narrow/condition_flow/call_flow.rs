@@ -5,12 +5,16 @@ use glua_parser::{
     LuaIndexMemberExpr, LuaLiteralToken, LuaTableExpr, LuaTableField,
 };
 
+use smol_str::SmolStr;
+
 use crate::{
     DbIndex, FileId, FlowNode, FlowTree, GMOD_ATTR_SELF_GUARD, GMOD_DOMAIN_SCRIPTED_CLASS,
     GMOD_ROLE_SCRIPTED_BASED_ON, GMOD_ROLE_SCRIPTED_CLASS_NAME, InFiled, InferFailReason,
-    InferGuard, LuaAliasCallKind, LuaAliasCallType, LuaFunctionType, LuaGuardedParam,
-    LuaInferCache, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureCast,
-    LuaSignatureId, LuaType, SignatureNarrowing, TypeOps, check_type_compact,
+    InferGuard, LuaAliasCallKind, LuaAliasCallType, LuaCastAction, LuaCastOp, LuaCastTarget,
+    LuaFunctionType, LuaGuardedParam, LuaInferCache, LuaMemberKey, LuaMemberOwner,
+    LuaSemanticDeclId, LuaSignatureCast, LuaSignatureId, LuaType, SignatureNarrowing, TypeOps,
+    WorkspaceId, check_type_compact,
+    compilation::analyzer::gmod::resolve_scoped_authoring_type,
     find_best_direct_call_arg_role_for_param, find_signature_attribute_use, infer_expr,
     semantic::{
         SemanticDeclGuard, SemanticDeclLevel,
@@ -33,6 +37,7 @@ use crate::{
                 gmod_null_type, narrow_down_type, narrow_false_or_nil, remove_false_or_nil,
                 var_ref_id::get_var_expr_var_ref_id,
             },
+            resolve_global_singleton_scripted_type_decl_id,
         },
         infer_expr_semantic_decl, known_signature_id, local_name_value, semantic_decl_value,
     },
@@ -57,6 +62,21 @@ pub fn get_type_at_call_expr(
     };
     if !call_names_var(db, cache, root, &call_expr, &prefix_expr, var_ref_id) {
         return Ok(ResultTypeOrContinue::Continue);
+    }
+
+    if let Some(guard) = called_global_guard(db, cache, &call_expr) {
+        return get_type_at_global_guard_call(
+            db,
+            tree,
+            cache,
+            root,
+            var_ref_id,
+            flow_node,
+            &call_expr,
+            &guard,
+            condition_flow,
+            policy,
+        );
     }
 
     // Keep references for predicate fallbacks that need the original call shape.
@@ -1152,24 +1172,7 @@ fn get_type_at_call_expr_by_type_guard(
     condition_flow: InferConditionFlow,
     policy: FlowWalkPolicy,
 ) -> Result<ResultTypeOrContinue, InferFailReason> {
-    let Some(target_expr) = type_guard_target_expr(&call_expr) else {
-        return Ok(ResultTypeOrContinue::Continue);
-    };
-
-    let Some(maybe_ref_id) = get_var_expr_var_ref_id(db, cache, target_expr.clone()) else {
-        return Ok(ResultTypeOrContinue::Continue);
-    };
-
-    if maybe_ref_id != *var_ref_id
-        && !can_narrow_type_guard_through_decl_alias(
-            db,
-            cache,
-            root,
-            var_ref_id,
-            &maybe_ref_id,
-            &target_expr,
-        )
-    {
+    if !type_guard_targets_var(db, cache, root, var_ref_id, &call_expr) {
         return Ok(ResultTypeOrContinue::Continue);
     }
 
@@ -1217,6 +1220,146 @@ fn get_type_at_call_expr_by_type_guard(
     };
 
     Ok(ResultTypeOrContinue::Result(result_type))
+}
+
+/// Whether the value a type guard called by `call_expr` tests is `var_ref_id`.
+fn type_guard_targets_var(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    root: &LuaChunk,
+    var_ref_id: &VarRefId,
+    call_expr: &LuaCallExpr,
+) -> bool {
+    let Some(target_expr) = type_guard_target_expr(call_expr) else {
+        return false;
+    };
+    get_var_expr_var_ref_id(db, cache, target_expr.clone()).is_some_and(|target_ref_id| {
+        target_ref_id == *var_ref_id
+            || can_narrow_type_guard_through_decl_alias(
+                db,
+                cache,
+                root,
+                var_ref_id,
+                &target_ref_id,
+                &target_expr,
+            )
+    })
+}
+
+/// A global valid guard a call reaches by its name.
+struct CalledGlobalGuard {
+    name: SmolStr,
+    workspace_id: WorkspaceId,
+}
+
+/// The global valid guard `call_expr` calls by its name, where nothing in the
+/// file gives that name another meaning.
+fn called_global_guard(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+) -> Option<CalledGlobalGuard> {
+    let LuaExpr::NameExpr(name_expr) = call_expr.get_prefix_expr()? else {
+        return None;
+    };
+    let name_token = name_expr.get_name_token()?;
+    let name = name_token.get_name_text();
+    let file_id = cache.get_file_id();
+    if db
+        .get_reference_index()
+        .get_var_reference_decl(&file_id, name_expr.get_range())
+        .is_some()
+    {
+        return None;
+    }
+    let module_index = db.get_module_index();
+    let workspace_id = module_index.get_workspace_id(file_id)?;
+    let guard = db
+        .get_signature_index()
+        .global_valid_guard(name, workspace_id)?;
+    let capability = db
+        .get_flow_index()
+        .get_flow_tree(&file_id)?
+        .get_narrowing_capability();
+    if capability.places.name_str_can_be_narrowed(name)
+        || capability.name_is_passed_to_call(name)
+        || module_index
+            .get_legacy_module_env_at(file_id, name_expr.get_position())
+            .is_some()
+        || resolve_global_singleton_scripted_type_decl_id(db, cache, name).is_some()
+        || resolve_scoped_authoring_type(db, file_id, name).is_some()
+    {
+        return None;
+    }
+    let infer_index = db.get_gmod_infer_index();
+    if infer_index.loader_binding_for_slot(file_id, name).is_some() {
+        return None;
+    }
+    guard
+        .holds_for(
+            infer_index.get_realm_at_offset(&file_id, call_expr.get_position()),
+            infer_index.get_state_mask_at_offset(&file_id, name_expr.get_position()),
+        )
+        .then(|| CalledGlobalGuard {
+            name: name.into(),
+            workspace_id,
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_type_at_global_guard_call(
+    db: &DbIndex,
+    tree: &FlowTree,
+    cache: &mut LuaInferCache,
+    root: &LuaChunk,
+    var_ref_id: &VarRefId,
+    flow_node: &FlowNode,
+    call_expr: &LuaCallExpr,
+    guard: &CalledGlobalGuard,
+    condition_flow: InferConditionFlow,
+    policy: FlowWalkPolicy,
+) -> Result<ResultTypeOrContinue, InferFailReason> {
+    if !type_guard_targets_var(db, cache, root, var_ref_id, call_expr) {
+        return Ok(ResultTypeOrContinue::Continue);
+    }
+    let antecedent_type =
+        get_condition_antecedent_type(db, tree, cache, root, var_ref_id, flow_node, policy)?;
+    let narrowed_type = match condition_flow {
+        InferConditionFlow::TrueCondition => {
+            narrow_valid_guard_true_branch(db, antecedent_type, LuaType::Any)
+        }
+        InferConditionFlow::FalseCondition => {
+            TypeOps::Remove.apply(db, &antecedent_type, &LuaType::Any)
+        }
+    };
+    let null_type = gmod_null_type();
+    let is_argument = |cache: &mut LuaInferCache| {
+        call_expr
+            .get_args_list()
+            .and_then(|args| args.get_args().next())
+            .and_then(|arg| get_var_expr_var_ref_id(db, cache, arg))
+            .as_ref()
+            == Some(var_ref_id)
+    };
+    // A truthy answer already ruled NULL out of every type but NULL itself.
+    let casts_null = (condition_flow.is_false() || narrowed_type == null_type)
+        && is_argument(cache)
+        && db
+            .get_signature_index()
+            .global_valid_guard_fails_on_null(&guard.name, guard.workspace_id);
+    if !casts_null {
+        return Ok(ResultTypeOrContinue::Result(narrowed_type));
+    }
+    let not_null = LuaCastOp {
+        action: LuaCastAction::Remove,
+        target: Some(LuaCastTarget::Type(null_type)),
+    };
+    Ok(ResultTypeOrContinue::Result(apply_cast(
+        db,
+        &not_null,
+        narrowed_type,
+        condition_flow,
+    )))
 }
 
 fn remove_exhaustively_guarded_classes(
@@ -1304,6 +1447,9 @@ pub(super) fn call_condition_asserted_type(
     call_expr: &LuaCallExpr,
     var_ref_id: &VarRefId,
 ) -> Option<LuaType> {
+    if called_global_guard(db, cache, call_expr).is_some() {
+        return None;
+    }
     let prefix = call_expr.get_prefix_expr()?;
     let function_type = infer_expr(db, cache, prefix).ok()?;
     asserted_type_by_function_type(db, cache, call_expr, var_ref_id, function_type)
@@ -1314,8 +1460,9 @@ pub(super) fn call_condition_is_valid_guard(
     cache: &mut LuaInferCache,
     call_expr: &LuaCallExpr,
 ) -> bool {
-    get_call_prefix_signature_id(db, cache, call_expr)
-        .is_some_and(|id| call_prefix_signature_is_valid_guard(db, cache, call_expr, id))
+    called_global_guard(db, cache, call_expr).is_some()
+        || get_call_prefix_signature_id(db, cache, call_expr)
+            .is_some_and(|id| call_prefix_signature_is_valid_guard(db, cache, call_expr, id))
 }
 
 fn asserted_type_by_function_type(
@@ -1609,6 +1756,9 @@ pub(crate) fn presence_guard_target(
     cache: &mut LuaInferCache,
     call_expr: &LuaCallExpr,
 ) -> Option<LuaExpr> {
+    if called_global_guard(db, cache, call_expr).is_some() {
+        return type_guard_target_expr(call_expr);
+    }
     let signature_id = get_call_prefix_signature_id(db, cache, call_expr)?;
     if let Some(guard) = db
         .get_signature_index()

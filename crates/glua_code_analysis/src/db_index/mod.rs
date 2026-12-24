@@ -773,6 +773,8 @@ impl DbIndex {
             | K::ValidGuardFile(_)
             | K::ValidGuardFiles
             | K::ValidGuardName(_)
+            | K::GlobalValidGuard(..)
+            | K::GlobalValidGuardNull(..)
             | K::AssertingCalleeName(_)
             | K::InferredGuard(_)
             | K::SignatureFile(_)

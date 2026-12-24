@@ -27,6 +27,7 @@ use crate::{
     db_index::declaration::LuaDeclExtra,
 };
 
+use super::global_guard::global_valid_guards;
 use super::signature::{LuaCallArgRole, LuaSignature, visit_call_arg_roles_from_type};
 
 // ---------------------------------------------------------------------------
@@ -421,15 +422,20 @@ pub fn signature_is_valid_guard_in_realm(
     signature_id: LuaSignatureId,
     call_realm: GmodRealm,
 ) -> bool {
-    if signature_has_valid_guard_attribute(db, signature_id)
-        && signature_realm_mask(db, signature_id).is_compatible_with(call_realm.state_mask())
-    {
-        return true;
-    }
+    signature_is_annotated_valid_guard_in_realm(db, signature_id, call_realm)
+        || db
+            .get_signature_index()
+            .effective_valid_guard_signature_mask(&signature_id)
+            .is_some_and(|guard_mask| guard_mask.is_compatible_with(call_realm.state_mask()))
+}
 
-    db.get_signature_index()
-        .effective_valid_guard_signature_mask(&signature_id)
-        .is_some_and(|guard_mask| guard_mask.is_compatible_with(call_realm.state_mask()))
+fn signature_is_annotated_valid_guard_in_realm(
+    db: &DbIndex,
+    signature_id: LuaSignatureId,
+    call_realm: GmodRealm,
+) -> bool {
+    signature_has_valid_guard_attribute(db, signature_id)
+        && signature_realm_mask(db, signature_id).is_compatible_with(call_realm.state_mask())
 }
 
 /// Reads the `net_send` standalone attribute off a signature, if present.
@@ -609,15 +615,21 @@ fn signature_has_valid_guard_attribute(db: &DbIndex, signature_id: LuaSignatureI
 }
 
 /// Rebuilds the effective valid-guard signature set consumed by hot flow
-/// paths: the union of every file's contributions.
+/// paths, the union of every file's contributions, and what each global among
+/// them proves for the workspaces that call it.
 pub fn rebuild_effective_valid_guard_signatures(db: &mut DbIndex) {
-    let enabled = db.get_emmyrc().gmod.enabled;
-    let signature_index = db.get_signature_index_mut();
-    if !enabled {
-        signature_index.clear_effective_valid_guard_signatures();
+    if !db.get_emmyrc().gmod.enabled {
+        db.get_signature_index_mut()
+            .clear_effective_valid_guard_signatures();
         return;
     }
-    signature_index.rederive_effective_valid_guard_signatures();
+    db.get_signature_index_mut()
+        .rederive_effective_valid_guard_signatures();
+    let guards = global_valid_guards(
+        db,
+        &db.get_signature_index().effective_valid_guard_signatures,
+    );
+    db.get_signature_index_mut().set_global_valid_guards(guards);
 }
 
 /// One file's valid-guard signatures: its global declarations' and members'
@@ -737,15 +749,27 @@ pub fn signature_is_valid_guard_or_base_runtime_isvalid_in_realm(
     signature_id: LuaSignatureId,
     call_realm: GmodRealm,
 ) -> bool {
-    if signature_is_valid_guard_in_realm(db, signature_id, call_realm) {
-        return true;
-    }
+    signature_is_valid_guard_in_realm(db, signature_id, call_realm)
+        || is_base_runtime_valid_guard(db, signature_id)
+}
 
-    if !db.get_emmyrc().gmod.enabled {
-        return false;
-    }
+/// [`signature_is_valid_guard_or_base_runtime_isvalid_in_realm`], given the
+/// effective mask of `signature_id`.
+pub(super) fn signature_is_valid_guard_with_mask(
+    db: &DbIndex,
+    signature_id: LuaSignatureId,
+    effective_mask: Option<GmodStateMask>,
+    call_realm: GmodRealm,
+) -> bool {
+    signature_is_annotated_valid_guard_in_realm(db, signature_id, call_realm)
+        || effective_mask
+            .is_some_and(|guard_mask| guard_mask.is_compatible_with(call_realm.state_mask()))
+        || is_base_runtime_valid_guard(db, signature_id)
+}
 
-    is_base_runtime_util_file(db, signature_id.get_file_id())
+fn is_base_runtime_valid_guard(db: &DbIndex, signature_id: LuaSignatureId) -> bool {
+    db.get_emmyrc().gmod.enabled
+        && is_base_runtime_util_file(db, signature_id.get_file_id())
         && global_function_name(db, signature_id)
             .is_some_and(|name| db.get_signature_index().is_valid_guard_name(&name))
 }
@@ -788,9 +812,10 @@ fn is_base_runtime_util_file(db: &DbIndex, file_id: FileId) -> bool {
         .is_some_and(|path| path.ends_with("/lua/includes/util.lua"))
 }
 
-/// The global name `function name(...)` gives the closure `signature_id` describes.
-fn global_function_name(db: &DbIndex, signature_id: LuaSignatureId) -> Option<SmolStr> {
-    use glua_parser::{LuaAstNode, LuaClosureExpr, LuaFuncStat, LuaVarExpr};
+/// The global name `function name(...)` or `function _G.name(...)` gives the
+/// closure `signature_id` describes.
+pub(super) fn global_function_name(db: &DbIndex, signature_id: LuaSignatureId) -> Option<SmolStr> {
+    use glua_parser::{LuaAstNode, LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexKey, LuaVarExpr};
     let file_id = signature_id.get_file_id();
     let position = signature_id.get_position();
     let closure = db
@@ -804,7 +829,14 @@ fn global_function_name(db: &DbIndex, signature_id: LuaSignatureId) -> Option<Sm
         .filter(|closure| LuaSignatureId::from_closure(file_id, closure) == signature_id)?;
     match closure.get_parent::<LuaFuncStat>()?.get_func_name()? {
         LuaVarExpr::NameExpr(name) => Some(name.get_name_token()?.get_name_text().into()),
-        LuaVarExpr::IndexExpr(_) => None,
+        LuaVarExpr::IndexExpr(field) => match (field.get_prefix_expr()?, field.get_index_key()?) {
+            (LuaExpr::NameExpr(table), LuaIndexKey::Name(name))
+                if matches!(table.get_name_text()?.as_str(), "_G" | "_ENV") =>
+            {
+                Some(name.get_name_text().into())
+            }
+            _ => None,
+        },
     }
 }
 
@@ -927,7 +959,7 @@ fn union_valid_guard_masks(
     }
 }
 
-fn signature_id_for_semantic_decl(
+pub(super) fn signature_id_for_semantic_decl(
     db: &DbIndex,
     semantic_decl: &LuaSemanticDeclId,
 ) -> Option<LuaSignatureId> {
