@@ -326,7 +326,7 @@ pub(crate) struct Recipes {
     /// Each file's inference memo, reused across its evaluations: an entry
     /// holds for as long as the reads it was computed from do. Sharded by
     /// file, so concurrent tasks on different files rarely share a lock.
-    caches: Box<[std::sync::Mutex<FxHashMap<FileId, crate::LuaInferCache>>]>,
+    caches: Box<[std::sync::Mutex<FxHashMap<FileId, Box<crate::LuaInferCache>>>]>,
     /// Memos of applied results, committed and stored by [`Self::settle_caches`].
     unsettled: std::sync::Mutex<Vec<(FileId, Box<crate::LuaInferCache>)>>,
     /// Each file's dynamic-field write targets, read off its syntax when its
@@ -345,7 +345,7 @@ pub(crate) struct Recipes {
 
 struct ComputedDynamicFields {
     fields: dynamic_field::SiteDynamicFields,
-    cache: crate::LuaInferCache,
+    cache: Box<crate::LuaInferCache>,
 }
 
 impl Recipes {
@@ -371,7 +371,7 @@ const CACHE_SHARDS: usize = 64;
 
 struct ActiveFileTask {
     file_id: FileId,
-    cache: Option<crate::LuaInferCache>,
+    cache: Option<Box<crate::LuaInferCache>>,
     context: Option<AnalyzeContext>,
     write_sites: Option<std::sync::Arc<dynamic_field::FileWriteSites>>,
     net_syntax: Option<std::sync::Arc<gmod::FileNetSyntax>>,
@@ -383,15 +383,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn make_file_cache(file_id: FileId) -> crate::LuaInferCache {
-    crate::LuaInferCache::new(
+fn make_file_cache(file_id: FileId) -> Box<crate::LuaInferCache> {
+    Box::new(crate::LuaInferCache::new(
         file_id,
         crate::CacheOptions {
             analysis_phase: crate::LuaAnalysisPhase::Force,
             dynamic_fields_visible: true,
             call_site_params_visible: true,
         },
-    )
+    ))
 }
 
 impl Recipes {
@@ -399,7 +399,7 @@ impl Recipes {
     fn cache_shard(
         &self,
         file_id: FileId,
-    ) -> std::sync::MutexGuard<'_, FxHashMap<FileId, crate::LuaInferCache>> {
+    ) -> std::sync::MutexGuard<'_, FxHashMap<FileId, Box<crate::LuaInferCache>>> {
         self.caches[file_id.id as usize % CACHE_SHARDS]
             .lock()
             .expect("cache store")
@@ -407,13 +407,13 @@ impl Recipes {
 
     /// The file's inference memo, taken out of the store for one computation,
     /// or a new one under the view a file derivation infers with.
-    fn take_cache(&self, _db: &DbIndex, file_id: FileId) -> crate::LuaInferCache {
+    fn take_cache(&self, _db: &DbIndex, file_id: FileId) -> Box<crate::LuaInferCache> {
         self.cache_shard(file_id)
             .remove(&file_id)
             .unwrap_or_else(|| make_file_cache(file_id))
     }
 
-    fn take_active_cache(&self, file_id: FileId) -> (crate::LuaInferCache, bool) {
+    fn take_active_cache(&self, file_id: FileId) -> (Box<crate::LuaInferCache>, bool) {
         let from_task = ACTIVE_FILE_TASK.with(|slot| {
             let mut slot = slot.borrow_mut();
             let task = slot.as_mut().filter(|task| task.file_id == file_id)?;
@@ -441,7 +441,7 @@ impl Recipes {
     fn return_active_cache(
         &self,
         file_id: FileId,
-        mut cache: crate::LuaInferCache,
+        mut cache: Box<crate::LuaInferCache>,
         from_task: bool,
     ) {
         if from_task {
@@ -620,16 +620,16 @@ impl Recipes {
     }
 
     /// Returns the file's inference memo to the store.
-    fn store_cache(&self, file_id: FileId, cache: crate::LuaInferCache) {
+    fn store_cache(&self, file_id: FileId, cache: Box<crate::LuaInferCache>) {
         self.cache_shard(file_id).insert(file_id, cache);
     }
 
     /// Holds the memo of a result just applied until [`Self::settle_caches`].
-    fn settle_later(&self, file_id: FileId, cache: crate::LuaInferCache) {
+    fn settle_later(&self, file_id: FileId, cache: Box<crate::LuaInferCache>) {
         self.unsettled
             .lock()
             .expect("unsettled memos")
-            .push((file_id, Box::new(cache)));
+            .push((file_id, cache));
     }
 
     /// Commits the transaction and parks every memo held
@@ -640,7 +640,7 @@ impl Recipes {
         let settle = |(file_id, mut cache): (FileId, Box<crate::LuaInferCache>)| {
             cache.commit_transaction();
             cache.park();
-            self.store_cache(file_id, *cache);
+            self.store_cache(file_id, cache);
         };
         let mut held = self.unsettled.lock().expect("unsettled memos");
         if held.is_empty() {
@@ -666,7 +666,7 @@ impl Recipes {
     }
 
     /// Each file's inference memo.
-    pub(super) fn into_memos(self) -> FxHashMap<FileId, crate::LuaInferCache> {
+    pub(super) fn into_memos(self) -> FxHashMap<FileId, Box<crate::LuaInferCache>> {
         let memos = self
             .caches
             .into_vec()
@@ -1196,7 +1196,7 @@ mod tests {
         for file_id in [own, peer] {
             recipes.settle_later(
                 file_id,
-                LuaInferCache::new(file_id, CacheOptions::default()),
+                Box::new(LuaInferCache::new(file_id, CacheOptions::default())),
             );
         }
 

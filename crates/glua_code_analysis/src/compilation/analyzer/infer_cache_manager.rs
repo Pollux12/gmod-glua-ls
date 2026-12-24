@@ -6,8 +6,8 @@ use crate::{FileId, LuaAnalysisPhase, semantic::LuaInferCache};
 pub struct InferCacheManager {
     /// Inline fast slot for the common single-file evaluation path, avoiding a
     /// `FxHashMap` heap allocation per statement derivation.
-    primary: Option<(FileId, LuaInferCache)>,
-    infer_map: FxHashMap<FileId, LuaInferCache>,
+    primary: Option<(FileId, Box<LuaInferCache>)>,
+    infer_map: FxHashMap<FileId, Box<LuaInferCache>>,
     /// The write generation the cached inference was computed against.
     write_generation: u64,
     current_phase: LuaAnalysisPhase,
@@ -40,14 +40,14 @@ impl InferCacheManager {
         let dynamic_fields_visible = self.dynamic_fields_visible;
         let call_site_params_visible = self.call_site_params_visible;
         let make = || {
-            LuaInferCache::new(
+            Box::new(LuaInferCache::new(
                 file_id,
                 crate::CacheOptions {
                     analysis_phase: phase,
                     dynamic_fields_visible,
                     call_site_params_visible,
                 },
-            )
+            ))
         };
         if self.primary.is_none() && !self.infer_map.contains_key(&file_id) {
             return &mut self.primary.insert((file_id, make())).1;
@@ -80,14 +80,14 @@ impl InferCacheManager {
         }
     }
 
-    pub fn take_file(&mut self, file_id: FileId) -> Option<LuaInferCache> {
+    pub fn take_file(&mut self, file_id: FileId) -> Option<Box<LuaInferCache>> {
         if self.primary.as_ref().is_some_and(|(id, _)| *id == file_id) {
             return self.primary.take().map(|(_, cache)| cache);
         }
         self.infer_map.remove(&file_id)
     }
 
-    pub fn restore_file(&mut self, file_id: FileId, infer_cache: LuaInferCache) {
+    pub fn restore_file(&mut self, file_id: FileId, infer_cache: Box<LuaInferCache>) {
         debug_assert_eq!(infer_cache.get_file_id(), file_id);
         if self.primary.is_none() && !self.infer_map.contains_key(&file_id) {
             self.primary = Some((file_id, infer_cache));
@@ -132,14 +132,14 @@ mod tests {
         let file_id = FileId::new(7);
         let decl_id = crate::LuaDeclId::new(file_id, 4.into());
         let mut manager = InferCacheManager::new();
-        let mut cache = LuaInferCache::new(
+        let mut cache = Box::new(LuaInferCache::new(
             file_id,
             crate::CacheOptions {
                 analysis_phase: crate::LuaAnalysisPhase::Force,
                 dynamic_fields_visible: false,
                 call_site_params_visible: false,
             },
-        );
+        ));
         cache
             .for_range_iter_var_type_cache
             .insert(decl_id, crate::CacheEntry::Cache(crate::LuaType::String));
@@ -170,7 +170,7 @@ mod tests {
         let f1 = FileId::new(1);
         let f2 = FileId::new(2);
         let mut manager = InferCacheManager::new();
-        let cache = LuaInferCache::new(f1, crate::CacheOptions::default());
+        let cache = Box::new(LuaInferCache::new(f1, crate::CacheOptions::default()));
 
         manager.restore_file(f1, cache);
         assert_eq!(manager.infer_map.capacity(), 0);
