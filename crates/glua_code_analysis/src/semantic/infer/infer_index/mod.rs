@@ -1344,7 +1344,7 @@ pub fn infer_member_by_member_key(
         .member_query_in_progress
         .push((syntax_id, prefix_type.clone()));
     let recursion_cuts = cache.recursion_cuts();
-    let frame = crate::db_index::derivation::open_frame_viewed();
+    let frame = crate::db_index::derivation::open_frame();
     let result = infer_member_query_uncached(db, cache, prefix_type, index_expr);
     let (_, prefix_owned) = cache
         .member_query_in_progress
@@ -6928,7 +6928,7 @@ mod member_query_memo_tests {
         );
         cache.restore_query_realm(previous);
         drop(view);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
         let _recording = derivation::begin(DerivationId::diagnostics(file));
         let view = derivation::view_graph(graph.clone());
@@ -6939,7 +6939,7 @@ mod member_query_memo_tests {
             expected
         );
         drop(view);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
     }
 
@@ -7008,7 +7008,7 @@ mod member_query_memo_tests {
             );
             cache.expr_in_progress.clear();
             drop(view);
-            let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+            let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
             assert_eq!(reads.keys(&graph).count(), 1);
         }
     }

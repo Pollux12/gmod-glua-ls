@@ -1678,6 +1678,21 @@ fn note_type_written(owner: &LuaTypeOwner) {
     }
 }
 
+/// Notes that the inference events reported in each file a stored fact named
+/// `before` or names `now` may have moved. No writer of the fact produces them:
+/// they are read off every fact that carries them.
+fn note_events_written(before: Option<&FileIdSet>, now: &HashSet<FileId>) {
+    if !derivation::recording() {
+        return;
+    }
+    let before = before.map(FileIdSet::as_slice).unwrap_or_default();
+    derivation::rehoming(|| {
+        for file_id in before.iter().chain(now.iter()) {
+            derivation::note_write(|| FactKey::InferenceEvents(*file_id));
+        }
+    });
+}
+
 /// Whether a derivation, not only a doc tag, can type the expression `id`: a
 /// call returning a class it registered, a table literal it registered, or an
 /// index expression other index expressions read through.
@@ -2950,6 +2965,11 @@ impl LuaTypeIndex {
         &self,
         file_id: FileId,
     ) -> Vec<LuaInferenceDiagnosticEvent> {
+        derivation::note_read(|| FactKey::InferenceEvents(file_id));
+        self.inference_events(file_id)
+    }
+
+    fn inference_events(&self, file_id: FileId) -> Vec<LuaInferenceDiagnosticEvent> {
         let owners = self
             .fact_refs_by_file
             .get(&file_id)
@@ -3536,6 +3556,7 @@ impl LuaTypeIndex {
         {
             files.extend(Self::metadata_referenced_files(metadata));
         }
+        note_events_written(self.fact_ref_files.get(&key), &files);
         replace_reverse_edges(
             &mut self.fact_refs_by_file,
             &mut self.fact_ref_files,
@@ -3550,6 +3571,7 @@ impl LuaTypeIndex {
             return;
         }
         let key = CompactTypeOwner::from_owner(owner);
+        note_events_written(self.fact_ref_files.get(&key), &HashSet::default());
         remove_reverse_edges(&mut self.fact_refs_by_file, &mut self.fact_ref_files, &key);
     }
 
@@ -3559,6 +3581,7 @@ impl LuaTypeIndex {
             .get(definition)
             .map(type_fact_referenced_files)
             .unwrap_or_default();
+        note_events_written(self.definition_fact_ref_files.get(definition), &files);
         replace_reverse_edges(
             &mut self.definition_fact_refs_by_file,
             &mut self.definition_fact_ref_files,
@@ -3568,6 +3591,10 @@ impl LuaTypeIndex {
     }
 
     fn drop_definition_fact_refs(&mut self, definition: &LuaDefinitionId) {
+        note_events_written(
+            self.definition_fact_ref_files.get(definition),
+            &HashSet::default(),
+        );
         remove_reverse_edges(
             &mut self.definition_fact_refs_by_file,
             &mut self.definition_fact_ref_files,
@@ -4043,6 +4070,10 @@ impl LuaTypeIndex {
                     return derivation::ABSENT;
                 }
                 calls.fold(0, Fingerprint::wrapping_add).max(1)
+            }
+            FactKey::InferenceEvents(file_id) => {
+                let events = self.inference_events(*file_id);
+                derivation::fingerprint_opt((!events.is_empty()).then_some(&events))
             }
             FactKey::TypeFallbacks(file_id) => {
                 self.fallbacks
@@ -4726,6 +4757,13 @@ impl LuaTypeIndex {
         }
         for file_id in self.fallbacks.keys() {
             derivation::note_write(|| FactKey::TypeFallbacks(*file_id));
+        }
+        for file_id in self
+            .fact_refs_by_file
+            .keys()
+            .chain(self.definition_fact_refs_by_file.keys())
+        {
+            derivation::note_write(|| FactKey::InferenceEvents(*file_id));
         }
         for key in self.derived_call_types.keys() {
             let file_id = key.to_owner().get_file_id();

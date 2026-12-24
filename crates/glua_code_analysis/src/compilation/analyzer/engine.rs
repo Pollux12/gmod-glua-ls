@@ -1293,17 +1293,28 @@ impl Engine {
             true
         };
         let written = written.into_iter().collect();
+        let graph = db.reader_graph();
         let changed = par::map(written, |(owner, keys): (_, Vec<&HashedKey>)| {
-            keys.iter().any(|key| moved(key)).then_some(owner)
+            let mut stale = derivation::Parts::NONE;
+            for key in keys {
+                let readers = graph.parts_reading_own(owner, key);
+                if !readers.without(stale).is_empty() && moved(key) {
+                    stale |= readers;
+                }
+            }
+            (owner, stale)
         });
-        for owner in changed.into_iter().flatten() {
-            self.file_facts_changed(db, owner);
+        for (owner, stale) in changed {
+            if !stale.is_empty() {
+                db.reader_graph_mut().own_facts_moved(owner, stale);
+                self.check_diagnostics(owner);
+            }
         }
     }
 
     pub(super) fn file_facts_changed(&mut self, db: &mut DbIndex, file_id: crate::FileId) {
         let graph = db.reader_graph_mut();
-        graph.bump_file_fact_revision(file_id);
+        graph.own_facts_moved(file_id, derivation::Parts::ALL);
         if graph.has_file_diagnostics(file_id) {
             self.check_diagnostics(file_id);
         }
@@ -1747,12 +1758,13 @@ impl Engine {
     }
 
     /// The files whose diagnostics read a fact that moved and holds neither
-    /// as it is nor with the edits mapped back, sorted.
+    /// as it is nor with the edits mapped back, sorted, with the parts that
+    /// did.
     pub(crate) fn stale_diagnostics(
         &self,
         db: &DbIndex,
         reported: &FxHashSet<crate::FileId>,
-    ) -> Vec<crate::FileId> {
+    ) -> Vec<(crate::FileId, derivation::Parts)> {
         let stale = self.stale_check().run(db, reported);
         self.note_stale_diagnostics(db, &stale);
         stale
@@ -1769,9 +1781,14 @@ impl Engine {
     }
 
     /// Under `GLUALS_TRACE_EVALUATIONS`, reports what made `stale` stale.
-    pub(crate) fn note_stale_diagnostics(&self, db: &DbIndex, stale: &[crate::FileId]) {
+    pub(crate) fn note_stale_diagnostics(
+        &self,
+        db: &DbIndex,
+        stale: &[(crate::FileId, derivation::Parts)],
+    ) {
         if crate::profile::tracing_evaluations() && !stale.is_empty() {
-            self.report_stale_diagnostics(db, stale);
+            let files = stale.iter().map(|(file_id, _)| *file_id);
+            self.report_stale_diagnostics(db, &files.collect::<Vec<_>>());
         }
     }
 
@@ -6615,10 +6632,11 @@ fn file_queries_into(db: &mut DbIndex, released: &mut Vec<derivation::KeyIdx>) -
     let mut records = Vec::with_capacity(filings.len());
     for filing in filings {
         if let Some(key) = filing.moved {
-            if let Some(owner) = key.owning_file()
-                && graph.has_file_diagnostics(owner)
-            {
-                graph.bump_file_fact_revision(owner);
+            if let Some(owner) = key.owning_file() {
+                let readers = graph.parts_reading_own(owner, &key);
+                if !readers.is_empty() {
+                    graph.own_facts_moved(owner, readers);
+                }
             }
             graph.forget_fingerprint(&key);
             moved.push(key);
@@ -6903,14 +6921,15 @@ pub(crate) struct StaleCheck {
 }
 
 impl StaleCheck {
-    /// The files whose diagnostics read a fact that holds another value now.
-    /// `reported` are those an earlier run left stale and nothing diagnosed
-    /// since: what made them so, this run need not have touched.
+    /// The files whose diagnostics read a fact that holds another value now,
+    /// with the parts that did. `reported` are those an earlier run left stale
+    /// and nothing diagnosed since: what made them so, this run need not have
+    /// touched.
     pub(crate) fn run(
         self,
         db: &DbIndex,
         reported: &FxHashSet<crate::FileId>,
-    ) -> Vec<crate::FileId> {
+    ) -> Vec<(crate::FileId, derivation::Parts)> {
         let graph = db.reader_graph();
         let any_read_moved = |file_id: crate::FileId| {
             let id = DerivationId::diagnostics(file_id);
@@ -6918,7 +6937,7 @@ impl StaleCheck {
         };
         let Some(touched) = self.touched else {
             let stale = par::map(self.files, |file_id| {
-                any_read_moved(file_id).then_some(file_id)
+                any_read_moved(file_id).then_some((file_id, derivation::Parts::ALL))
             });
             return stale.into_iter().flatten().collect();
         };
@@ -6927,15 +6946,21 @@ impl StaleCheck {
             reader.kind == DerivationKind::Diagnostics && files.contains(&reader.file_id)
         });
         let stale = par::map(self.files, |file_id| {
+            let reads = moved.get(&DerivationId::diagnostics(file_id));
             let stale = !graph.holds_diagnostics(file_id)
-                || moved.contains_key(&DerivationId::diagnostics(file_id))
+                || reads.is_some()
                 || (reported.contains(&file_id) && any_read_moved(file_id));
             debug_assert_eq!(
                 stale,
                 any_read_moved(file_id),
                 "what made {file_id:?}'s diagnostics stale was not touched"
             );
-            stale.then_some(file_id)
+            stale.then(|| {
+                let parts = reads.map_or(derivation::Parts::NONE, |reads| {
+                    graph.parts_reading(file_id, reads.iter().map(|(slot, _)| *slot))
+                });
+                (file_id, parts)
+            })
         });
         stale.into_iter().flatten().collect()
     }
@@ -8219,9 +8244,9 @@ print(tuned{index})"
         };
         write(ws.get_db_mut(), 1);
         let compilation = &mut ws.analysis.compilation;
-        compilation.record_diagnostic_reads(diagnosed, || {
+        compilation.diagnose(diagnosed, &Default::default(), None, |_| {
             derivation::note_read(|| fact.key().clone());
-            Some(())
+            Some(Default::default())
         });
         compilation.file_some_diagnostic_reads(1);
         let db = compilation.get_db_mut();
@@ -8252,10 +8277,8 @@ print(tuned{index})"
         );
         engine.readers_of(db, touched.iter());
         engine.finish_diagnostic_writes(db, before);
-        (
-            diagnosed,
-            engine.stale_diagnostics(db, &FxHashSet::default()),
-        )
+        let stale = engine.stale_diagnostics(db, &FxHashSet::default());
+        (diagnosed, stale.into_iter().map(|(file, _)| file).collect())
     }
 
     #[test]

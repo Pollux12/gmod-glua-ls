@@ -109,8 +109,7 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
                     let Some(&file_id) = files.get(idx) else {
                         break;
                     };
-                    let diagnostics = analysis.diagnostic.diagnose_file_with_shared(
-                        &analysis.compilation,
+                    let diagnostics = analysis.diagnose_file_once(
                         file_id,
                         CancellationToken::new(),
                         shared_data.clone(),

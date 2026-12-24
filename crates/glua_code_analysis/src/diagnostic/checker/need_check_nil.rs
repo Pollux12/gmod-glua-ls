@@ -35,6 +35,7 @@ impl Checker for NeedCheckNilChecker {
         DiagnosticCode::UncheckedNilAccess,
         DiagnosticCode::GmodNullCheck,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let root = semantic_model.get_root().clone();
@@ -42,7 +43,7 @@ impl Checker for NeedCheckNilChecker {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for expr in buckets.exprs.iter().cloned() {
+        for expr in context.by_part(semantic_model, &buckets.exprs) {
             match expr {
                 LuaExpr::CallExpr(call_expr) => {
                     check_call_expr(context, semantic_model, call_expr);
@@ -57,7 +58,7 @@ impl Checker for NeedCheckNilChecker {
             }
         }
 
-        for node in buckets.all_nodes.iter().cloned() {
+        for node in context.by_part(semantic_model, &buckets.all_nodes) {
             match node {
                 LuaAst::LuaIfStat(if_stat) => {
                     if let Some(condition) = if_stat.get_condition_expr() {

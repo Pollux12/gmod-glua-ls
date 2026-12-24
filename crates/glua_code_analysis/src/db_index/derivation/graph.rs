@@ -8,6 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::key_index::{Claimed, KeyIndex};
 use super::paged::{FingerprintPages, PAGE, Paged, SparsePaged};
+use super::parts::{KeptReads, Parts, ReadParts};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
 
@@ -349,7 +350,7 @@ impl Record {
 /// The files whose positions `key` names, or whose slot `key` owns:
 /// edits of those files rename its positions or need its live read keys
 /// snapshotted before removal.
-fn positional_files(key: &FactKey) -> impl Iterator<Item = FileId> {
+pub(super) fn positional_files(key: &FactKey) -> impl Iterator<Item = FileId> {
     let pos = key.positional_file();
     let owned = key.owning_file().filter(|file_id| Some(*file_id) != pos);
     let referenced = key
@@ -3279,7 +3280,15 @@ pub struct ReaderGraph {
     held_releases: Vec<KeyIdx>,
     file_fact_revisions: FxHashMap<FileId, u64>,
     next_file_fact_revision: u64,
-    diagnosed_file_revisions: FxHashMap<FileId, u64>,
+    /// For each file with filed diagnostics, the parts that made each read
+    /// their record holds, if they were told apart.
+    diagnosed_parts: FxHashMap<FileId, Option<Arc<ReadParts>>>,
+    /// The parts of filed diagnostics that read a fact of their own file that
+    /// moved since.
+    moved_own: FxHashMap<FileId, Parts>,
+    /// The parts of filed diagnostics that read a fact of another file that a
+    /// re-analysis since left holding another value.
+    moved_foreign: FxHashMap<FileId, Parts>,
     /// How many keys there were when [`Self::pack`] last ran.
     packed_keys: usize,
 }
@@ -3296,24 +3305,138 @@ impl ReaderGraph {
     }
 
     pub(crate) fn has_diagnostics(&self) -> bool {
-        !self.diagnosed_file_revisions.is_empty()
+        !self.diagnosed_parts.is_empty()
     }
 
     pub(crate) fn has_file_diagnostics(&self, file_id: FileId) -> bool {
-        self.diagnosed_file_revisions.contains_key(&file_id)
+        self.diagnosed_parts.contains_key(&file_id)
     }
 
     /// The files whose diagnostics were filed.
     pub(crate) fn diagnosed_files(&self) -> impl Iterator<Item = FileId> + '_ {
-        self.diagnosed_file_revisions.keys().copied()
+        self.diagnosed_parts.keys().copied()
     }
 
     /// Whether `file_id`'s diagnostics are filed and its own facts stand as
     /// they read them.
     pub(crate) fn holds_diagnostics(&self, file_id: FileId) -> bool {
         self.contains(DerivationId::diagnostics(file_id))
-            && self.diagnosed_file_revisions.get(&file_id)
-                == Some(&self.file_fact_revision(file_id))
+            && self.moved_own_parts(file_id).is_empty()
+    }
+
+    fn moved_own_parts(&self, file_id: FileId) -> Parts {
+        self.moved_own.get(&file_id).copied().unwrap_or_default()
+    }
+
+    /// The parts of `file_id`'s filed diagnostics that read `key`, a fact of
+    /// the file.
+    pub(crate) fn parts_reading_own(&self, file_id: FileId, key: &HashedKey) -> Parts {
+        match self.diagnosed_parts.get(&file_id) {
+            Some(Some(parts)) if super::is_own_fact(file_id, key) => parts.of_own(key),
+            Some(_) => Parts::ALL,
+            None => Parts::NONE,
+        }
+    }
+
+    /// Notes that facts of `file_id` that `parts` of its filed diagnostics
+    /// read moved.
+    pub(crate) fn own_facts_moved(&mut self, file_id: FileId, parts: Parts) {
+        self.bump_file_fact_revision(file_id);
+        if self.has_file_diagnostics(file_id) {
+            *self.moved_own.entry(file_id).or_default() |= parts;
+        }
+    }
+
+    /// Notes that a settled re-analysis left `parts` of `file_id`'s filed
+    /// diagnostics stale.
+    pub(crate) fn foreign_facts_moved(&mut self, file_id: FileId, parts: Parts) {
+        if self.has_file_diagnostics(file_id) {
+            *self.moved_foreign.entry(file_id).or_default() |= parts;
+        }
+    }
+
+    /// The parts of `file_id`'s filed diagnostics that read a fact that moved
+    /// since, or `None` if they were not told apart.
+    pub(crate) fn moved_parts(
+        &self,
+        file_id: FileId,
+        fingerprint: impl Fn(&FactKey) -> Fingerprint,
+    ) -> Option<Parts> {
+        self.diagnosed_parts.get(&file_id)?.as_ref()?;
+        let foreign = self.moved_foreign.get(&file_id).copied();
+        let moved = self.moved_own_parts(file_id) | foreign.unwrap_or_default();
+        debug_assert!(
+            self.stale_parts(file_id, fingerprint)
+                .is_some_and(|stale| stale.without(moved).is_empty()),
+            "what made {file_id:?}'s diagnostics stale was not noted"
+        );
+        Some(moved)
+    }
+
+    /// The parts of `file_id`'s filed diagnostics that read `slots`.
+    pub(crate) fn parts_reading(
+        &self,
+        file_id: FileId,
+        slots: impl Iterator<Item = KeyIdx>,
+    ) -> Parts {
+        let slots = slots.collect::<FxHashSet<_>>();
+        self.part_reads(file_id).map_or(Parts::ALL, |reads| {
+            reads
+                .filter(|(slot, ..)| slots.contains(slot))
+                .fold(Parts::NONE, |held, (.., parts)| held | parts)
+        })
+    }
+
+    /// The parts of `file_id`'s filed diagnostics that read a fact that holds
+    /// another value now, or `None` if they were not told apart.
+    pub(crate) fn stale_parts(
+        &self,
+        file_id: FileId,
+        fingerprint: impl Fn(&FactKey) -> Fingerprint,
+    ) -> Option<Parts> {
+        let mut moved = self.moved_own_parts(file_id);
+        for (slot, seen, parts) in self.part_reads(file_id)? {
+            if !parts.without(moved).is_empty() && self.slot_fingerprint(slot, &fingerprint) != seen
+            {
+                moved |= parts;
+            }
+        }
+        Some(moved)
+    }
+
+    /// What the parts of `file_id`'s filed diagnostics other than `checked`
+    /// read.
+    pub(crate) fn kept_reads(&self, file_id: FileId, checked: Parts) -> KeptReads {
+        let mut kept = KeptReads::default();
+        let Some(reads) = self.part_reads(file_id) else {
+            return kept;
+        };
+        kept.slots.extend(
+            reads
+                .map(|(slot, seen, parts)| (slot, seen, parts.without(checked)))
+                .filter(|(.., parts)| !parts.is_empty()),
+        );
+        let parts = self
+            .diagnosed_parts
+            .get(&file_id)
+            .and_then(Option::as_deref);
+        kept.keep_own(parts, checked);
+        kept
+    }
+
+    fn part_reads(
+        &self,
+        file_id: FileId,
+    ) -> Option<impl Iterator<Item = (KeyIdx, Fingerprint, Parts)> + '_> {
+        let parts = self.diagnosed_parts.get(&file_id)?.as_deref()?;
+        let (deriv, record) = self.record(DerivationId::diagnostics(file_id))?;
+        debug_assert_eq!(record.reads_len(), parts.reads().len());
+        Some(
+            record
+                .reads()
+                .zip(parts.reads())
+                .map(move |(slot, parts)| (slot, self.seen(slot, deriv), parts)),
+        )
     }
 
     pub(crate) fn quarantine_releases(&mut self) -> super::ReleaseQuarantine {
@@ -3794,17 +3917,24 @@ impl ReaderGraph {
         let records = records
             .into_iter()
             .map(|(id, reads)| {
-                if id.kind == DerivationKind::Diagnostics {
-                    let revision = reads
-                        .file_revision
-                        .unwrap_or_else(|| self.file_fact_revision(id.file_id));
-                    self.diagnosed_file_revisions.insert(id.file_id, revision);
-                }
-                let (mut slots, keys) = reads.into_parts();
+                let revision = reads.file_revision;
+                let (mut slots, keys, parts) = reads.into_parts();
                 slots.extend(
                     keys.into_iter()
                         .map(|(key, seen)| (self.intern_key(key, now), seen)),
                 );
+                if id.kind == DerivationKind::Diagnostics {
+                    let parts = parts
+                        .map(|parts| parts.reordered(slots.iter().map(|(slot, _)| *slot)))
+                        .map(Arc::new);
+                    self.diagnosed_parts.insert(id.file_id, parts);
+                    if revision.is_none_or(|seen| seen == self.file_fact_revision(id.file_id)) {
+                        self.moved_own.remove(&id.file_id);
+                    } else {
+                        self.moved_own.insert(id.file_id, Parts::ALL);
+                    }
+                    self.moved_foreign.remove(&id.file_id);
+                }
                 (id, slots)
             })
             .collect::<Vec<_>>();
@@ -4259,7 +4389,9 @@ impl ReaderGraph {
             .iter()
             .filter_map(|file_id| {
                 self.file_fact_revisions.remove(file_id);
-                self.diagnosed_file_revisions.remove(file_id);
+                self.diagnosed_parts.remove(file_id);
+                self.moved_own.remove(file_id);
+                self.moved_foreign.remove(file_id);
                 self.own_source_outputs.remove(file_id);
                 self.by_file.remove(file_id)
             })
@@ -4611,7 +4743,7 @@ impl ReaderGraph {
                 })
                 .collect::<Vec<_>>();
             moves.par_sort_unstable();
-            let derivations = &self.derivations;
+            let (derivations, diagnosed_parts) = (&self.derivations, &self.diagnosed_parts);
             let rewritten = moves
                 .par_chunk_by(|left, right| left.0 == right.0)
                 .map_init(
@@ -4625,11 +4757,23 @@ impl ReaderGraph {
                     },
                     |(shifts, kept, renamed, merged), group| {
                         let deriv = group[0].0;
-                        let record = derivations[deriv as usize].record.as_ref()?;
+                        let DerivSlot { id, record } = &derivations[deriv as usize];
+                        let record = record.as_ref()?;
                         shifts.clear();
                         shifts.extend(group.iter().map(|&(_, source, target)| (source, target)));
                         rename_slots_into(record.reads(), shifts, kept, renamed, merged);
-                        Some((deriv, record.with_reads(merged), merged.len()))
+                        let parts = (id.kind == DerivationKind::Diagnostics)
+                            .then(|| diagnosed_parts.get(&id.file_id)?.as_deref())
+                            .flatten()
+                            .map(|parts| {
+                                let renamed = record.reads().map(|slot| {
+                                    shifts
+                                        .binary_search_by_key(&slot, |(source, _)| *source)
+                                        .map_or(slot, |at| shifts[at].1)
+                                });
+                                (id.file_id, Arc::new(parts.reordered(renamed)))
+                            });
+                        Some((deriv, record.with_reads(merged), merged.len(), parts))
                     },
                 )
                 .flatten()
@@ -4637,10 +4781,13 @@ impl ReaderGraph {
             (moves.len(), rewritten)
         });
         let rewrite_stats = crate::profile::phase_enabled().then(|| {
-            let reads = rewritten.iter().map(|(_, _, len)| *len).sum::<usize>();
+            let reads = rewritten.iter().map(|(_, _, len, _)| *len).sum::<usize>();
             (rewritten.len(), reads)
         });
-        for (deriv, new_record, _) in rewritten {
+        for (deriv, new_record, _, parts) in rewritten {
+            if let Some((file_id, parts)) = parts {
+                self.diagnosed_parts.insert(file_id, Some(parts));
+            }
             if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
                 *record = new_record;
             }

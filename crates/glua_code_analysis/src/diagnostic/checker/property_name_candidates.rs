@@ -5,14 +5,14 @@ use rustc_hash::FxHashSet;
 
 use crate::{DbIndex, LuaSemanticDeclId, db_index::derivation};
 
-use super::DiagnosticContext;
 use super::access_invisible::property_can_report_access_invisible;
 use super::deprecated::property_can_report_deprecated;
 use super::readonly_check::property_can_report_readonly;
+use super::{DiagnosticContext, SharedRead};
 
 /// The names a property-driven checker could possibly report on. Derived from
 /// the property index, so it is the same for every file in a run.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct PrecomputedPropertyNameCandidates {
     pub deprecated: HashSet<String>,
     pub readonly: HashSet<String>,
@@ -30,7 +30,7 @@ pub(super) fn property_name_candidates(
         note_global_docs_reads(context);
     }
     context
-        .get_shared_data_arc()
+        .shared_data(SharedRead::PropertyNames)
         .map(|shared_data| shared_data.property_name_candidates.clone())
         .unwrap_or_else(|| Arc::new(precompute_property_name_candidates(context.db)))
 }

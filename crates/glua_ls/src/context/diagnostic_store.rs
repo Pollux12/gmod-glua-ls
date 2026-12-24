@@ -767,9 +767,8 @@ impl DiagnosticStore {
                 .file_some_diagnostic_reads(FILED_PER_LOCK)
             {
                 let open = self.state().open.clone();
-                let db = analysis.compilation.get_db_mut();
-                let evicted = db.get_vfs_mut().evict_cold_trees(|id| open.contains(id));
-                let released_fp = db.release_fingerprint_cache();
+                let (evicted, released_fp) =
+                    analysis.compilation.release_idle(|id| open.contains(id));
                 drop(analysis);
                 if !evicted.is_empty() || released_fp {
                     drop(evicted);

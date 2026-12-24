@@ -22,12 +22,13 @@ impl Checker for CheckParamCountChecker {
         DiagnosticCode::MissingParameter,
         DiagnosticCode::RedundantParameter,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for node in buckets.all_nodes.iter().cloned() {
+        for node in context.by_part(semantic_model, &buckets.all_nodes) {
             match node {
                 LuaAst::LuaCallExpr(call_expr) => {
                     check_call_expr(context, semantic_model, call_expr);

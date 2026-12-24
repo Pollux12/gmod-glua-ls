@@ -15,14 +15,15 @@ impl Checker for CheckReturnCount {
         DiagnosticCode::MissingReturnValue,
         DiagnosticCode::MissingReturn,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
 
-        for closure_expr in buckets.closure_exprs.iter() {
-            check_missing_return(context, semantic_model, closure_expr);
+        for closure_expr in context.by_part(semantic_model, &buckets.closure_exprs) {
+            check_missing_return(context, semantic_model, &closure_expr);
         }
     }
 }

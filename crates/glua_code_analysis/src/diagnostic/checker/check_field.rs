@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use glua_parser::{
     LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr,
-    LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaForStat, LuaIfStat, LuaIndexExpr,
-    LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaRepeatStat, LuaStat, LuaSyntaxKind,
-    LuaSyntaxNode, LuaTokenKind, LuaUnaryExpr, LuaVarExpr, LuaWhileStat, NumberResult, PathTrait,
-    UnaryOperator,
+    LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat,
+    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaRepeatStat, LuaStat,
+    LuaSyntaxKind, LuaSyntaxNode, LuaTokenKind, LuaUnaryExpr, LuaVarExpr, LuaWhileStat,
+    NumberResult, PathTrait, UnaryOperator,
 };
 use smol_str::SmolStr;
 
@@ -36,10 +36,10 @@ impl Checker for CheckFieldChecker {
         DiagnosticCode::InferUnguardedChild,
         DiagnosticCode::InferUnknown,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let root = semantic_model.get_root().clone();
-        let mut checked_index_expr = HashSet::default();
         let assignment_prefixes = context.get_assignment_prefix_events(&root);
         let Some(buckets) = context.file_buckets() else {
             return;
@@ -53,9 +53,13 @@ impl Checker for CheckFieldChecker {
         let mut state = CheckFieldState::default();
         let profile_enabled = log::log_enabled!(log::Level::Info);
         let mut profile = profile_enabled.then(CheckFieldProfile::default);
-        for node in buckets.all_nodes.iter().cloned() {
+        let mut nodes = context.by_part(semantic_model, &buckets.all_nodes);
+        while let Some(node) = nodes.next() {
             if context.is_cancelled() {
                 return;
+            }
+            if nodes.entered_part() {
+                state = CheckFieldState::default();
             }
             if let Some(profile) = profile.as_mut() {
                 profile.nodes_scanned += 1;
@@ -68,7 +72,6 @@ impl Checker for CheckFieldChecker {
                     let (vars, _) = assign.get_var_and_expr_list();
                     for var in vars.iter() {
                         if let LuaVarExpr::IndexExpr(index_expr) = var {
-                            checked_index_expr.insert(index_expr.syntax().clone());
                             if is_initialized_assignment_prefix(
                                 index_expr,
                                 &assign,
@@ -92,7 +95,6 @@ impl Checker for CheckFieldChecker {
                         profile.func_name_nodes += 1;
                     }
                     if let Some(LuaVarExpr::IndexExpr(index_expr)) = func_stat.get_func_name() {
-                        checked_index_expr.insert(index_expr.syntax().clone());
                         check_index_expr(
                             context,
                             semantic_model,
@@ -107,7 +109,7 @@ impl Checker for CheckFieldChecker {
                     if let Some(profile) = profile.as_mut() {
                         profile.index_expr_nodes += 1;
                     }
-                    if checked_index_expr.contains(index_expr.syntax()) {
+                    if is_written(&index_expr) {
                         if let Some(profile) = profile.as_mut() {
                             profile.prechecked_index_skips += 1;
                         }
@@ -135,6 +137,21 @@ impl Checker for CheckFieldChecker {
             profile.log(semantic_model.get_file_id(), state.member_infer_cache.len());
         }
     }
+}
+
+/// Whether an assignment or a function statement writes `index_expr`, which is
+/// checked with the statement.
+fn is_written(index_expr: &LuaIndexExpr) -> bool {
+    let Some(parent) = index_expr.syntax().parent() else {
+        return false;
+    };
+    if let Some(assign) = LuaAssignStat::cast(parent.clone()) {
+        let (vars, _) = assign.get_var_and_expr_list();
+        return vars.iter().any(|var| var.syntax() == index_expr.syntax());
+    }
+    LuaFuncStat::cast(parent)
+        .and_then(|func_stat| func_stat.get_func_name())
+        .is_some_and(|name| name.syntax() == index_expr.syntax())
 }
 
 fn receiver_is_weak(semantic_model: &SemanticModel, index_expr: &LuaIndexExpr) -> bool {

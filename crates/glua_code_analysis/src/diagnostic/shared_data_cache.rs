@@ -9,9 +9,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::checker::{
     FileCalleeRealms, FileRealmAccessPaths, GmMethodRealmMap, OwnFieldRequirements,
     PrecomputedCalleeRealmMap, PrecomputedMissingRequiredFields, PrecomputedRealmCallCandidates,
-    SharedDiagnosticData, SortedSendFlowCache, fold_gm_method_realms, fold_required_fields,
-    gm_method_access_paths, gm_method_realm_annotations, own_field_requirements, own_fields_owner,
-    precompute_property_name_candidates, precompute_sorted_send_flows, resolve_file_callee_realms,
+    SharedDiagnosticData, SharedVersion, SortedSendFlowCache, WholeVersions, fold_gm_method_realms,
+    fold_required_fields, gm_method_access_paths, gm_method_realm_annotations,
+    own_field_requirements, own_fields_owner, precompute_property_name_candidates,
+    precompute_sorted_send_flows, resolve_file_callee_realms,
 };
 use crate::compilation::IndexDeltaSlice;
 use crate::db_index::derivation::{
@@ -546,6 +547,7 @@ fn refresh(
     main_workspace_ids.sort_by_key(|workspace_id| workspace_id.id);
 
     crate::compilation::analyzer::parallel::init_pool();
+    let version = SharedVersion::next();
     let CacheState {
         realms,
         required_fields,
@@ -566,6 +568,7 @@ fn refresh(
                     realms,
                     delta,
                     keep,
+                    version,
                 )
             });
         });
@@ -591,7 +594,7 @@ fn refresh(
         s.spawn(|_| {
             property_name_candidates = Some(crate::profile::phase(
                 "shared diagnostics: property names",
-                || Arc::new(precompute_property_name_candidates(db)),
+                || precompute_property_name_candidates(db),
             ));
         });
     });
@@ -617,6 +620,11 @@ fn refresh(
         },
     );
 
+    let held = state.shared.as_deref();
+    let property_name_candidates = keep_equal(
+        held.map(|held| &held.property_name_candidates),
+        property_name_candidates,
+    );
     let mut gm_method_realms = HashMap::default();
     let mut callee_realms_by_workspace = HashMap::default();
     let mut realm_call_candidates_by_workspace = HashMap::default();
@@ -626,7 +634,7 @@ fn refresh(
         realm_call_candidates_by_workspace
             .insert(*workspace_id, workspace.realm_call_candidates.clone());
     }
-    Arc::new(SharedDiagnosticData {
+    let mut shared = SharedDiagnosticData {
         gm_method_realms,
         callee_realms_by_workspace,
         realm_call_candidates_by_workspace,
@@ -637,7 +645,13 @@ fn refresh(
             .get(&Whole)
             .expect("send flow refresh ran")
             .clone(),
-    })
+        version,
+        whole_versions: WholeVersions::all(version),
+    };
+    if let Some(held) = held {
+        shared.keep_versions(held);
+    }
+    Arc::new(shared)
 }
 
 /// Brings the realm unit of every local file a main workspace resolves
@@ -650,6 +664,7 @@ fn refresh_realms(
     state: &mut RealmState,
     delta: Option<IndexDeltaSlice<'_>>,
     keep: KeepReads,
+    version: SharedVersion,
 ) -> Vec<FileId> {
     let module_index = db.get_module_index();
     let includes = |workspace_id: WorkspaceId, file_id: FileId| {
@@ -707,6 +722,8 @@ fn refresh_realms(
                 files
                     .iter()
                     .map(|(file_id, realms)| (*file_id, realms.callees.clone())),
+                held_workspace.as_ref().map(|held| &*held.callee_realms),
+                version,
             )),
         };
         let realm_call_candidates = match &held_workspace {
@@ -717,7 +734,7 @@ fn refresh_realms(
                 } else {
                     let mut candidates = (*held.realm_call_candidates).clone();
                     for (old, new) in changes {
-                        candidates.replace(old, new);
+                        candidates.replace(old, new, version);
                     }
                     Arc::new(candidates)
                 }
@@ -728,7 +745,9 @@ fn refresh_realms(
                     .map(|(_, realms)| realms.access_paths.as_ref())
                     .chain([gm_method_paths.as_ref()])
                     .collect::<Vec<_>>();
-                Arc::new(PrecomputedRealmCallCandidates::from_access_paths(&parts))
+                Arc::new(PrecomputedRealmCallCandidates::from_access_paths(
+                    &parts, version,
+                ))
             }
         };
         workspaces.insert(

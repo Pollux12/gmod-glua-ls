@@ -386,6 +386,12 @@ impl<'a> SemanticModel<'a> {
         }
     }
 
+    /// Forgets every inferred value whose reads do not vouch for it: it may
+    /// depend on what was asked before it.
+    pub(crate) fn forget_local_memos(&self) {
+        self.infer_cache.borrow_mut().clear();
+    }
+
     pub fn set_analysis_phase(&self, phase: LuaAnalysisPhase) {
         self.infer_cache.borrow_mut().set_phase(phase);
     }

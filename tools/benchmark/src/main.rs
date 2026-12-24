@@ -930,9 +930,7 @@ async fn run() {
         alloc_sample::reset();
     }
     {
-        let db = analysis.compilation.get_db_mut();
-        let evicted = db.get_vfs_mut().evict_cold_trees(|_| false);
-        db.release_fingerprint_cache();
+        let (evicted, _) = analysis.compilation.release_idle(|_| false);
         if !evicted.is_empty() {
             drop(evicted);
             glua_code_analysis::release_analysis_caches_with(|| collect_thread_heap(true));

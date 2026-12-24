@@ -18,13 +18,14 @@ type GotoScopes = RefCell<HashMap<Option<TextRange>, bool>>;
 
 impl Checker for UnbalancedAssignmentsChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::UnbalancedAssignments];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
         let goto_scopes = GotoScopes::default();
-        for stat in buckets.statements.iter().cloned() {
+        for stat in context.by_part(semantic_model, &buckets.statements) {
             match stat {
                 LuaStat::LocalStat(local) => {
                     check_local_stat(context, semantic_model, &local, &goto_scopes);

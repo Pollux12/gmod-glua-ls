@@ -35,7 +35,7 @@ pub const DIAGNOSTICS_PHASE_GATE: Gates = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Frame {
-    start: u32,
+    pub(super) start: u32,
     pub(super) stamp: u64,
     /// The outermost frame index a taint reaches, if any.
     taint: Option<u32>,
@@ -200,9 +200,9 @@ struct Computed {
     has_query: bool,
     /// Whether the value read a contextual local fallback.
     fallback_read: bool,
-    /// Computed without a lent table or a recording worker, by an evaluation
-    /// viewing the reader graph: it holds only within that evaluation, whose
-    /// reads hold its own.
+    /// Computed by an evaluation viewing the reader graph: it holds only
+    /// within that evaluation, and `start` names it in the evaluation's
+    /// [`super::parts::PartLog`].
     viewed: bool,
 }
 
@@ -397,8 +397,7 @@ mod query_presence_tests {
         let graph = Arc::new(ReaderGraph::default());
         let _recording = derivation::begin(DerivationId::diagnostics(FileId::new(1)));
         let view = derivation::view_graph(Arc::clone(&graph));
-        assert!(open_frame().is_none());
-        let frame = open_frame_viewed().unwrap();
+        let frame = open_frame().unwrap();
         let proof = close_frame(frame, 0).unwrap();
         assert!(proof.0.viewed);
         assert_eq!(reuse(&proof, 0, &[], None), Reuse::Held);
@@ -419,7 +418,7 @@ mod query_presence_tests {
             &snapshot,
             id(),
             || {
-                let frame = open_frame_viewed().unwrap();
+                let frame = open_frame().unwrap();
                 derivation::note_read(|| FactKey::FileText(FileId::new(1)));
                 let proof = close_frame(frame, 0).unwrap();
                 assert!(!proof.0.viewed);
@@ -519,7 +518,9 @@ fn with_innermost(f: impl FnOnce(u32, &mut Frame)) {
     });
 }
 
-/// Opens a frame, or `None` when no evaluation records into a lent table.
+/// Opens a frame, or `None` when no evaluation records into a lent table or
+/// views the reader graph (see [`super::view_graph`]). A value a frame of the
+/// latter vouches for holds only within that evaluation.
 #[inline]
 pub fn open_frame() -> Option<OpenFrame> {
     open_frame_absorbing(0)
@@ -531,7 +532,7 @@ pub fn open_frame() -> Option<OpenFrame> {
 pub fn open_frame_absorbing(absorbs: u64) -> Option<OpenFrame> {
     RECORDER.with(|r| {
         let flags = r.flags.get();
-        if (flags & FLAG_CURRENT) == 0 || (flags & (FLAG_WORKER | FLAG_KEYS)) == 0 {
+        if (flags & FLAG_CURRENT) == 0 || (flags & (FLAG_WORKER | FLAG_KEYS | FLAG_VIEW)) == 0 {
             return None;
         }
         let mut current = r.current.borrow_mut();
@@ -539,26 +540,15 @@ pub fn open_frame_absorbing(absorbs: u64) -> Option<OpenFrame> {
     })
 }
 
-/// Opens a frame as [`open_frame`] does, and also in an evaluation viewing the
-/// reader graph without a lent table (see [`super::view_graph`]). A value such
-/// a frame vouches for holds only within that evaluation.
-#[inline]
-pub fn open_frame_viewed() -> Option<OpenFrame> {
-    RECORDER.with(|r| {
-        let flags = r.flags.get();
-        if (flags & FLAG_CURRENT) == 0 || (flags & (FLAG_WORKER | FLAG_KEYS | FLAG_VIEW)) == 0 {
-            return None;
-        }
-        let mut current = r.current.borrow_mut();
-        Some(push_frame(current.as_mut()?, 0))
-    })
-}
-
 fn push_frame(evaluation: &mut Evaluation, absorbs: u64) -> OpenFrame {
     let stamp = next_stamp();
     let depth = evaluation.frames.len() as u32;
+    let start = match &evaluation.viewed {
+        Some(viewed) => viewed.len(),
+        None => u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads"),
+    };
     evaluation.frames.push(Frame {
-        start: u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads"),
+        start,
         stamp,
         taint: None,
         gates: 0,
@@ -624,11 +614,21 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             stats.shared += 1;
             stats.sites.entry(caller).or_default()[1] += 1;
         });
-        let end = u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads");
-        evaluation.log_handle.cover(closed.start, end);
+        let (start, end) = match &mut evaluation.viewed {
+            Some(viewed) => {
+                let value = viewed.finish_value(closed.start);
+                (value, value)
+            }
+            None => {
+                let end = u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads");
+                evaluation.log_handle.cover(closed.start, end);
+                (closed.start, end)
+            }
+        };
+        let viewed = evaluation.viewed.is_some();
         Some(Provenance(Arc::new(Computed {
             log: Arc::clone(&evaluation.log_handle),
-            start: closed.start,
+            start,
             end,
             since: closed.stamp,
             gates: closed.gates,
@@ -639,7 +639,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             unkeyed,
             has_query: closed.has_query,
             fallback_read: closed.fallback_read,
-            viewed: (r.flags.get() & (FLAG_WORKER | FLAG_KEYS)) == 0,
+            viewed,
         })))
     })
 }
@@ -993,8 +993,7 @@ fn record_context(
 }
 
 /// [`reuse`] of a value computed by an evaluation viewing the reader graph:
-/// it holds within that evaluation, whose reads already hold its own, and
-/// nowhere else.
+/// it holds within that evaluation and nowhere else.
 fn reuse_in_evaluation(provenance: &Provenance, realm: Option<(GmodRealm, u32)>) -> Reuse {
     RECORDER.with(|r| {
         if (r.flags.get() & FLAG_CURRENT) == 0 {
@@ -1003,6 +1002,10 @@ fn reuse_in_evaluation(provenance: &Provenance, realm: Option<(GmodRealm, u32)>)
         let mut current = r.current.borrow_mut();
         match current.as_mut() {
             Some(evaluation) if Arc::ptr_eq(&provenance.0.log, &evaluation.log_handle) => {
+                let start = evaluation.frame_start();
+                if let Some(viewed) = &mut evaluation.viewed {
+                    viewed.log_value(provenance.0.start, start);
+                }
                 replay_unkeyed(evaluation, provenance);
                 record_context(evaluation, provenance, realm);
                 count(|stats| stats.reused_here += 1);
@@ -1203,8 +1206,10 @@ fn reuse_viewed_in(
     {
         REUSED_ACROSS.with(|flag| flag.set(true));
     }
-    if provenance.replays_into(evaluation.stamp) {
-        evaluation.viewed.extend(reads.iter().copied());
+    if provenance.replays_into(evaluation.frame_stamp()) {
+        for slot in reads {
+            evaluation.log_viewed(*slot);
+        }
     }
     replay_unkeyed(evaluation, provenance);
     record_context(evaluation, provenance, realm);
@@ -1481,14 +1486,14 @@ mod tests {
         let mut graph = super::super::ReaderGraph::default();
         graph.restore_keys(table);
         let graph = Arc::new(graph);
-        let _recording = derivation::begin(DerivationId::diagnostics(FileId::new(1)));
+        let _recording = derivation::begin(DerivationId::diagnostics(FileId::new(2)));
         let viewed = derivation::view_graph(Arc::clone(&graph));
         assert!(handle.note(
             || panic!("viewed reads must use the cached handle"),
             |fact| matches!(fact, FactKey::GmodRealm(file) if *file == FileId::new(1))
         ));
         drop(viewed);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
     }
 
@@ -1510,7 +1515,7 @@ mod tests {
         let viewed = derivation::view_graph(Arc::clone(&graph));
         derivation::note_read(read);
         drop(viewed);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
 
         assert_eq!(reads.keys(&graph).count(), 1);
     }

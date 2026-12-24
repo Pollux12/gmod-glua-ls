@@ -265,7 +265,7 @@ impl LuaTypeFactMetadata {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LuaInferenceDiagnosticEvent {
     pub event: LuaInferenceEventId,
     pub fact: LuaTypeFact,

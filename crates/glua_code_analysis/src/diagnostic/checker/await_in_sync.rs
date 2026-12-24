@@ -8,12 +8,13 @@ pub struct AwaitInSyncChecker;
 
 impl Checker for AwaitInSyncChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::AwaitInSync];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for call_expr in buckets.call_exprs.iter().cloned() {
+        for call_expr in context.by_part(semantic_model, &buckets.call_exprs) {
             check_call_in_async(context, semantic_model, call_expr.clone());
             check_call_as_arg(context, semantic_model, call_expr);
         }

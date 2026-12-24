@@ -694,6 +694,7 @@ impl DbIndex {
             | K::TypeCacheSyntax(_)
             | K::CallTypes(_)
             | K::TypeFallbacks(_)
+            | K::InferenceEvents(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)
             | K::TypeDeclNonAuto(_)

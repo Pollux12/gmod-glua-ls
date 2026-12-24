@@ -23,6 +23,7 @@ impl Checker for ParamTypeCheckChecker {
         DiagnosticCode::ParamTypeMismatch,
         DiagnosticCode::AssignTypeMismatch,
     ];
+    const BY_PART: bool = true;
 
     /// a simple implementation of param type check, later we will do better
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
@@ -32,7 +33,7 @@ impl Checker for ParamTypeCheckChecker {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for call_expr in buckets.call_exprs.iter().cloned() {
+        for call_expr in context.by_part(semantic_model, &buckets.call_exprs) {
             if context.is_cancelled() {
                 return;
             }

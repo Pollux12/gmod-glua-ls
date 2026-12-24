@@ -9,6 +9,7 @@
 mod frames;
 mod graph;
 mod key_index;
+mod parts;
 mod positions;
 mod transport;
 
@@ -30,8 +31,7 @@ pub use frames::{
     ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, ScopeMark, check_cache, close_frame,
     consult_absorbed, consult_cycle, consult_gates, consult_realm, consult_scope, consult_unkeyed,
     frame_depth, new_stamp, note_recomputed, note_recomputing, note_written, open_frame,
-    open_frame_absorbing, open_frame_viewed, report_frames, reuse, scope_mark, taint,
-    take_reused_across,
+    open_frame_absorbing, report_frames, reuse, scope_mark, taint, take_reused_across,
 };
 
 /// A value an analyzer derivation stores on the index without the index
@@ -82,6 +82,8 @@ impl std::fmt::Debug for dyn DerivedFact {
 }
 pub(crate) use graph::SourceRecord;
 pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph};
+pub(crate) use parts::{KeptReads, ReadParts};
+pub use parts::{Parts, charge_parts};
 pub use positions::{
     EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprint_naming_edited,
     fingerprinting, hash_apart_from_positions, hash_local, in_file, mapping_back, maps_back,
@@ -465,6 +467,9 @@ pub enum FactKey {
     /// The types a file's local fallbacks published over what its statements
     /// left (see [`writes_fallback_of`]).
     TypeFallbacks(FileId),
+    /// The inference events reported in a file, whichever file holds the type
+    /// that carries each.
+    InferenceEvents(FileId),
     /// A definition-anchored inferred fact.
     DefinitionFact(Box<LuaDefinitionId>),
     /// A `---` type declaration: its object, alias origin included, and the
@@ -1328,6 +1333,7 @@ impl FactKey {
                 | K::TypeCacheMember(_)
                 | K::TypeCacheSyntax(_)
                 | K::TypeFallbacks(_)
+                | K::InferenceEvents(_)
                 | K::DefinitionFact(_)
                 | K::Signature(_)
                 | K::SignatureDecl(_)
@@ -1676,6 +1682,7 @@ impl FactKey {
             | K::CallSiteFile(file_id)
             | K::CallSiteCallbacks(file_id)
             | K::TypeFallbacks(file_id)
+            | K::InferenceEvents(file_id)
             | K::CallTypes(file_id)
             | K::DerivedReferences(file_id)
             | K::FileText(file_id)
@@ -2057,8 +2064,8 @@ pub struct Evaluation {
     /// Reads made while no key table is lent, of keys the viewed graph (see
     /// [`view_graph`]) has no slot for.
     reads: FxHashSet<HashedKey>,
-    /// Reads made while viewing a graph, of keys it has a slot for.
-    viewed: FxHashSet<KeyIdx>,
+    /// The reads made while viewing a graph, if one was viewed.
+    viewed: Option<Box<parts::PartLog>>,
     /// Keys already read that an owner identity and a name name, see
     /// [`note_named_read`].
     named_reads: hashbrown::HashTable<NamedRead>,
@@ -2119,7 +2126,6 @@ struct RareResults {
     #[cfg(test)]
     checks: FxHashSet<u64>,
     reads: FxHashSet<HashedKey>,
-    viewed: FxHashSet<KeyIdx>,
     moved: FxHashSet<HashedKey>,
     #[cfg(test)]
     staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
@@ -2178,7 +2184,7 @@ impl EndedEvaluation {
                 .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
             stamp: self.stamp,
             reads: rare.reads,
-            viewed: rare.viewed,
+            viewed: None,
             named_reads: hashbrown::HashTable::new(),
             read_identities: rustc_hash::FxHashMap::default(),
             seen_slots: hashbrown::HashTable::new(),
@@ -2212,7 +2218,6 @@ impl Evaluation {
             (Vec::new(), None)
         };
         let has_rare = !self.reads.is_empty()
-            || !self.viewed.is_empty()
             || !self.moved.is_empty()
             || cfg!(test) && (!self.checks.is_empty() || !self.staged.is_empty());
         let rare = has_rare.then(|| {
@@ -2220,7 +2225,6 @@ impl Evaluation {
                 #[cfg(test)]
                 checks: std::mem::take(&mut self.checks),
                 reads: std::mem::take(&mut self.reads),
-                viewed: std::mem::take(&mut self.viewed),
                 moved: std::mem::take(&mut self.moved),
                 #[cfg(test)]
                 staged: std::mem::take(&mut self.staged),
@@ -2368,53 +2372,97 @@ impl Evaluation {
         (id, slots, reads, outputs)
     }
 
-    pub(crate) fn elide_diagnostic_reads(&mut self, graph: &ReaderGraph) {
-        let file_id = self.id.file_id;
-        let retain = |key: &FactKey| {
-            key.owning_file() != Some(file_id) || matches!(key, FactKey::FilePath(_))
-        };
-        self.reads.retain(|key| retain(key));
-        self.viewed.retain(|slot| retain(graph.key(*slot)));
-    }
-
-    /// The reads of an evaluation that viewed `graph` (see [`view_graph`]),
-    /// each fingerprinted as it stands.
-    pub fn into_viewed_reads(
-        mut self,
+    /// The reads of the evaluation of a file's diagnostics, which viewed
+    /// `graph` (see [`view_graph`]), each fingerprinted as it stands, with the
+    /// parts that made it, added to what the parts left unchecked read when
+    /// they last were. The reads of the file's own facts are only named: what
+    /// moves one tells the parts that read it (see
+    /// [`ReaderGraph::own_facts_moved`]).
+    pub(crate) fn into_diagnostic_reads(
+        self,
         graph: &ReaderGraph,
+        kept: KeptReads,
         fingerprint: impl Fn(&FactKey) -> Fingerprint,
     ) -> ViewedReads {
-        let id = self.id;
-        // A key read before the graph was viewed is a slot read if it has one.
-        let mut keys = Vec::new();
-        for key in self.reads.drain() {
-            match graph.find_slot(&key) {
-                Some(slot) => {
-                    self.viewed.insert(slot);
+        let (id, viewed) = self.into_part_log(graph);
+        let KeptReads {
+            mut slots,
+            mut keys,
+            mut own,
+        } = kept;
+        let merges = !slots.is_empty() || !keys.is_empty();
+        let mut own_read = |key: &FactKey, hash: u64, parts| {
+            if !is_own_fact(id.file_id, key) {
+                return false;
+            }
+            own.push((parts::own_hash(hash), parts));
+            // A write of the base moves what is read out of it.
+            if let Some(base) = key.base() {
+                own.push((parts::own_hash(HashedKey::hash_fact(&base)), parts));
+            }
+            true
+        };
+        for (read, parts) in viewed.into_readers() {
+            match read {
+                parts::Read::Slot(slot) => {
+                    let key = graph.key(slot);
+                    if !own_read(key, HashedKey::hash_fact(key), parts)
+                        && records_read(id, key, |_| false)
+                    {
+                        slots.push((slot, graph.slot_fingerprint(slot, &fingerprint), parts));
+                    }
                 }
-                None if records_read(id, &key, |_| false) => {
-                    let seen = fingerprint(&key);
-                    keys.push((key, seen));
+                parts::Read::Absent(key) => {
+                    if !own_read(&key, key.hash, parts) && records_read(id, &key, |_| false) {
+                        let seen = fingerprint(&key);
+                        keys.push((key, seen, parts));
+                    }
                 }
-                None => {}
             }
         }
-        let mut slots = Vec::with_capacity(self.viewed.len());
-        for slot in self.viewed.drain() {
-            if records_read(id, graph.key(slot), |_| false) {
-                slots.push((slot, graph.slot_fingerprint(slot, &fingerprint)));
-            }
+        slots.sort_unstable_by_key(|(slot, ..)| *slot);
+        if merges {
+            slots.dedup_by(|next, kept| {
+                let same = next.0 == kept.0;
+                if same {
+                    kept.2 |= next.2;
+                }
+                same
+            });
+            keys.sort_unstable_by_key(|(key, ..)| key.hash);
+            keys.dedup_by(|next, kept| {
+                let same = next.0 == kept.0;
+                if same {
+                    kept.2 |= next.2;
+                }
+                same
+            });
         }
-        slots.sort_unstable_by_key(|(slot, _)| *slot);
-        let seen = slots.iter().map(|(_, seen)| *seen).collect();
-        let slots = slots.iter().map(|(slot, _)| *slot).collect();
-        Box::new(self).park();
+        let mut names = parts::PartSets::default();
+        let reads = slots
+            .iter()
+            .map(|(.., parts)| *parts)
+            .chain(keys.iter().map(|(.., parts)| *parts))
+            .map(|parts| names.name(parts))
+            .collect();
         ViewedReads {
-            slots,
-            seen,
-            keys: keys.into_boxed_slice(),
+            seen: slots.iter().map(|(_, seen, _)| *seen).collect(),
+            slots: slots.iter().map(|(slot, ..)| *slot).collect(),
+            keys: keys.into_iter().map(|(key, seen, _)| (key, seen)).collect(),
+            parts: Some(ReadParts::new(names, reads, own)),
             file_revision: None,
         }
+    }
+
+    fn into_part_log(mut self, graph: &ReaderGraph) -> (DerivationId, Box<parts::PartLog>) {
+        let id = self.id;
+        let mut viewed = self.viewed.take().unwrap_or_default();
+        viewed.charge(Parts::ALL);
+        for key in self.reads.drain() {
+            viewed.log_key(graph.find_slot(&key), key, 0);
+        }
+        Box::new(self).park();
+        (id, viewed)
     }
 
     /// [`Self::into_parts`] with each read's fingerprint left to the caller,
@@ -2481,6 +2529,9 @@ pub struct ViewedReads {
     slots: Box<[KeyIdx]>,
     seen: Box<[Fingerprint]>,
     keys: Box<[(HashedKey, Fingerprint)]>,
+    /// For a file's diagnostics, the parts that made each read of `slots` and
+    /// then of `keys`.
+    parts: Option<ReadParts>,
     pub(crate) file_revision: Option<u64>,
 }
 
@@ -2491,20 +2542,82 @@ impl ViewedReads {
             slots: Box::default(),
             seen: Box::default(),
             keys: keys.into_boxed_slice(),
+            parts: None,
             file_revision: None,
         }
     }
 
-    /// The slot reads, each with the fingerprint it saw, and the key reads.
+    fn part_reads(&self) -> Option<impl Iterator<Item = (Read<'_>, Fingerprint, Parts)>> {
+        let parts = self.parts.as_ref()?;
+        let slots = self.slots.iter().map(|slot| Read::Slot(*slot));
+        let slots = slots.zip(self.seen.iter().copied());
+        let keys = self.keys.iter().map(|(key, seen)| (Read::Key(key), *seen));
+        Some(
+            slots
+                .chain(keys)
+                .zip(parts.reads())
+                .map(|((read, seen), parts)| (read, seen, parts)),
+        )
+    }
+
+    /// The parts that read a fact of another file that holds another value
+    /// now, or `None` if the reads were not told apart by part.
+    pub(crate) fn moved_parts(
+        &self,
+        graph: &ReaderGraph,
+        fingerprint: impl Fn(&FactKey) -> Fingerprint,
+    ) -> Option<Parts> {
+        let mut moved = Parts::NONE;
+        for (read, seen, parts) in self.part_reads()? {
+            if parts.without(moved).is_empty() {
+                continue;
+            }
+            let now = match read {
+                Read::Slot(slot) => graph.slot_fingerprint(slot, &fingerprint),
+                Read::Key(key) => fingerprint(key),
+            };
+            if now != seen {
+                moved |= parts;
+            }
+        }
+        Some(moved)
+    }
+
+    /// What the parts other than `checked` read.
+    pub(crate) fn kept(&self, checked: Parts) -> KeptReads {
+        let mut kept = KeptReads::default();
+        let Some(reads) = self.part_reads() else {
+            return kept;
+        };
+        for (read, seen, parts) in reads {
+            let parts = parts.without(checked);
+            match read {
+                _ if parts.is_empty() => {}
+                Read::Slot(slot) => kept.slots.push((slot, seen, parts)),
+                Read::Key(key) => kept.keys.push((key.clone(), seen, parts)),
+            }
+        }
+        kept.keep_own(self.parts.as_ref(), checked);
+        kept
+    }
+
+    /// The slot reads, each with the fingerprint it saw, the key reads, and
+    /// the parts that made both.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn into_parts(self) -> (Vec<(KeyIdx, Fingerprint)>, Vec<(HashedKey, Fingerprint)>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<(KeyIdx, Fingerprint)>,
+        Vec<(HashedKey, Fingerprint)>,
+        Option<ReadParts>,
+    ) {
         let slots = self
             .slots
             .iter()
             .copied()
             .zip(self.seen.iter().copied())
             .collect();
-        (slots, self.keys.into_vec())
+        (slots, self.keys.into_vec(), self.parts)
     }
 
     /// The heap bytes the reads hold, their keys' own heap aside.
@@ -2513,6 +2626,7 @@ impl ViewedReads {
         self.slots.len() * size_of::<KeyIdx>()
             + self.seen.len() * size_of::<Fingerprint>()
             + self.keys.len() * size_of::<(HashedKey, Fingerprint)>()
+            + self.parts.as_ref().map_or(0, ReadParts::heap_bytes)
     }
 
     /// Every key read, for tests.
@@ -2523,6 +2637,24 @@ impl ViewedReads {
             .map(|slot| graph.key(*slot))
             .chain(self.keys.iter().map(|(key, _)| key.key()))
     }
+}
+
+/// What a read of [`ViewedReads`] names.
+enum Read<'a> {
+    Slot(KeyIdx),
+    Key(&'a HashedKey),
+}
+
+/// Whether `key` names a fact only `file_id`'s own text and derivations place:
+/// no edit of another file renames it, and what it is read out of is the
+/// file's too.
+fn is_own_fact(file_id: FileId, key: &FactKey) -> bool {
+    key.owning_file() == Some(file_id)
+        && !matches!(key, FactKey::FilePath(_))
+        && key
+            .base()
+            .is_none_or(|base| base.owning_file() == Some(file_id))
+        && graph::positional_files(key).all(|named| named == file_id)
 }
 
 /// Whether evaluation `id` records its read of `key`. A primary fact it
@@ -2702,6 +2834,9 @@ impl Drop for RhsReadFallbackGuard {
 pub fn view_graph(graph: std::sync::Arc<ReaderGraph>) -> ViewedGraph {
     RECORDER.with(|r| {
         r.set_view(Some(graph));
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
+            evaluation.viewed = Some(Box::default());
+        }
     });
     ViewedGraph
 }
@@ -2898,7 +3033,7 @@ impl Default for Evaluation {
             log_handle: std::sync::Arc::default(),
             stamp: 0,
             reads: FxHashSet::default(),
-            viewed: FxHashSet::default(),
+            viewed: None,
             named_reads: hashbrown::HashTable::new(),
             read_identities: rustc_hash::FxHashMap::default(),
             seen_slots: hashbrown::HashTable::new(),
@@ -2924,7 +3059,7 @@ impl Evaluation {
             log_handle: std::mem::take(&mut self.log_handle),
             stamp: self.stamp,
             reads: std::mem::take(&mut self.reads),
-            viewed: std::mem::take(&mut self.viewed),
+            viewed: self.viewed.take(),
             named_reads: hashbrown::HashTable::new(),
             read_identities: rustc_hash::FxHashMap::default(),
             seen_slots: hashbrown::HashTable::new(),
@@ -2968,7 +3103,6 @@ impl Evaluation {
             log,
             read,
             reads,
-            viewed,
             outputs,
             moved,
             staged
@@ -2977,6 +3111,7 @@ impl Evaluation {
             self.log_handle = Default::default();
         }
         self.shared = None;
+        self.viewed = None;
     }
 
     /// Takes each buffer of `other` that is the roomier.
@@ -2998,7 +3133,6 @@ impl Evaluation {
             log,
             read,
             reads,
-            viewed,
             outputs,
             moved,
             staged
@@ -3167,6 +3301,20 @@ impl Evaluation {
         self.frames.last().map_or(self.stamp, |frame| frame.stamp)
     }
 
+    /// Where the reads of the innermost open frame begin in the log.
+    fn frame_start(&self) -> u32 {
+        self.frames.last().map_or(0, |frame| frame.start)
+    }
+
+    /// Logs a read made while viewing a graph: a slot of it, or what
+    /// [`parts::PartLog::log_key`] gave for a key without one.
+    fn log_viewed(&mut self, read: KeyIdx) {
+        let start = self.frame_start();
+        if let Some(viewed) = &mut self.viewed {
+            viewed.log(read, start);
+        }
+    }
+
     fn log_slot(&mut self, table: &mut KeyTable, slot: KeyIdx) {
         let overwritten = self.shared.as_ref().map(|_| table.log_stamp(slot));
         let (first, is_query) = table.log(slot, self.frame_stamp(), self.stamp);
@@ -3220,22 +3368,15 @@ fn record_read_in(r: &RecordingTls, evaluation: &mut Evaluation, key: HashedKey)
         }
         return Some(slot);
     }
-    let viewed = if (flags & FLAG_VIEW) != 0 {
-        r.view
-            .borrow()
-            .as_deref()
-            .and_then(|graph| graph.find_slot(&key))
-    } else {
-        None
-    };
-    match viewed {
-        Some(slot) => {
-            evaluation.viewed.insert(slot);
-        }
-        None => {
-            evaluation.reads.insert(key);
+    if (flags & FLAG_VIEW) != 0 {
+        let start = evaluation.frame_start();
+        if let Some(viewed) = &mut evaluation.viewed {
+            let view = r.view.borrow();
+            let slot = view.as_deref().and_then(|graph| graph.find_slot(&key));
+            return Some(viewed.log_key(slot, key, start));
         }
     }
+    evaluation.reads.insert(key);
     None
 }
 
@@ -3257,6 +3398,10 @@ fn log_recorded_in(r: &RecordingTls, evaluation: &mut Evaluation, slot: KeyIdx) 
         if table.taints(slot) {
             frames::taint_evaluation(evaluation);
         }
+        return;
+    }
+    if (flags & FLAG_VIEW) != 0 {
+        evaluation.log_viewed(slot);
     }
 }
 
@@ -4017,22 +4162,17 @@ impl FactRead {
                 }
                 return true;
             }
-            let view = r.view.borrow();
-            let found = view
+            let known = r
+                .view
+                .borrow()
                 .as_ref()
                 .and_then(|graph| graph.keys().matching_slot(slot, &matches));
-            if let Some(slot) = found {
-                evaluation.viewed.insert(slot);
-            } else {
-                let key = HashedKey::new(key());
-                if let Some(graph) = view.as_ref()
-                    && let Some(slot) = graph.find_slot(&key)
-                {
-                    self.0.store(slot, Ordering::Relaxed);
-                    evaluation.viewed.insert(slot);
-                } else {
-                    evaluation.reads.insert(key);
-                }
+            if let Some(slot) = known {
+                evaluation.log_viewed(slot);
+            } else if let Some(slot) = record_read_in(r, evaluation, HashedKey::new(key()))
+                && !parts::is_absent(slot)
+            {
+                self.0.store(slot, Ordering::Relaxed);
             }
             true
         })

@@ -11,12 +11,13 @@ pub struct DiscardReturnsChecker;
 
 impl Checker for DiscardReturnsChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::DiscardReturns];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for call_expr_stat in buckets.call_expr_stats.iter().cloned() {
+        for call_expr_stat in context.by_part(semantic_model, &buckets.call_expr_stats) {
             check_call_expr(context, semantic_model, call_expr_stat);
         }
     }

@@ -1056,10 +1056,7 @@ impl WorkerKeys {
 /// to.
 fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
     debug_assert!(
-        ended
-            .rare
-            .as_ref()
-            .is_none_or(|rare| rare.reads.is_empty() && rare.viewed.is_empty()),
+        ended.rare.as_ref().is_none_or(|rare| rare.reads.is_empty()),
         "worker reads bypassed its registry"
     );
     if let Some(log_handle) = &ended.log_handle
@@ -1080,7 +1077,7 @@ fn remap(evaluation: &mut Evaluation, slots: &[KeyIdx]) {
         "worker publication with open frames"
     );
     assert!(
-        evaluation.reads.is_empty() && evaluation.viewed.is_empty(),
+        evaluation.reads.is_empty() && evaluation.viewed.is_none(),
         "worker reads bypassed its registry"
     );
     for slot in &mut evaluation.log {

@@ -425,7 +425,7 @@ pub(crate) struct Reanalysis {
     /// which diagnostics went stale; see [`Self::wrap_up`].
     wrapped: bool,
     /// The files whose diagnostics went stale, once checked.
-    stale: Option<Vec<FileId>>,
+    stale: Option<Vec<(FileId, derivation::Parts)>>,
 }
 
 fn file_schedule_tiers(db: &DbIndex) -> std::sync::Arc<[u8]> {
@@ -699,7 +699,7 @@ impl Reanalysis {
 
     /// Keeps `stale`, checked on the wrapped-up index, unless a check landed
     /// meanwhile.
-    pub(crate) fn keep_stale(&mut self, db: &DbIndex, stale: Vec<FileId>) {
+    pub(crate) fn keep_stale(&mut self, db: &DbIndex, stale: Vec<(FileId, derivation::Parts)>) {
         if self.needs_stale_check() {
             self.engine.note_stale_diagnostics(db, &stale);
             self.stale = Some(stale);
@@ -712,7 +712,7 @@ impl Reanalysis {
         graph: &derivation::ReaderGraph,
     ) {
         if let Some(stale) = &mut self.stale {
-            stale.retain(|file| {
+            stale.retain(|(file, _)| {
                 part.binary_search_by_key(file, |(id, _)| id.file_id)
                     .ok()
                     .is_none_or(|index| {
@@ -737,6 +737,10 @@ impl Reanalysis {
     pub(crate) fn finish(mut self, db: &mut DbIndex, reported: &HashSet<FileId>) -> Reanalysed {
         self.wrap_up(db);
         self.check_stale(db, reported);
+        let stale = self.stale.take().unwrap_or_default();
+        for (file_id, parts) in &stale {
+            db.reader_graph_mut().foreign_facts_moved(*file_id, *parts);
+        }
         let evaluated_files = self.engine.evaluated_files();
         if evaluated_files.len() >= 64 {
             db.reader_graph_mut().shrink_reader_sets();
@@ -754,7 +758,7 @@ impl Reanalysis {
         }
         let touched_keys = self.engine.take_touched_keys();
         Reanalysed {
-            stale_diagnostics: self.stale.take().unwrap_or_default(),
+            stale_diagnostics: stale.into_iter().map(|(file_id, _)| file_id).collect(),
             evaluated_files,
             stats: self.engine.stats().clone(),
             scopes: self.scopes,
