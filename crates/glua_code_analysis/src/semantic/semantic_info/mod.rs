@@ -11,15 +11,15 @@ use crate::{
     LuaSemanticDeclId, LuaType, LuaTypeCache, LuaTypeFact, LuaTypeOwner,
 };
 use glua_parser::{
-    LuaAstNode, LuaAstToken, LuaDocNameType, LuaDocTag, LuaExpr, LuaLocalName, LuaParamName,
-    LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode, LuaSyntaxToken, LuaTableField,
+    LuaAstNode, LuaAstToken, LuaCallExpr, LuaDocNameType, LuaDocTag, LuaExpr, LuaLocalName,
+    LuaParamName, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode, LuaSyntaxToken, LuaTableField,
 };
 pub use infer_expr_semantic_decl::{infer_expr_semantic_decl, try_infer_expr_semantic_decl};
 pub use resolve_global_decl::resolve_global_decl_id;
 pub use semantic_decl_level::SemanticDeclLevel;
 pub use semantic_guard::SemanticDeclGuard;
 
-use super::infer::try_local_decl_initializer_fallback_type;
+use super::infer::{is_get_parent_call, try_local_decl_initializer_fallback_type};
 use super::{
     InferFailReason, LuaInferCache, infer_bind_value_type, infer_expr, infer_param_with_cache,
 };
@@ -275,7 +275,7 @@ pub(crate) fn infer_expr_semantic_info(
 
 fn actual_expr_semantic_info(
     db: &DbIndex,
-    cache: &LuaInferCache,
+    cache: &mut LuaInferCache,
     expr: &LuaExpr,
     typ: LuaType,
     semantic_decl: Option<LuaSemanticDeclId>,
@@ -286,11 +286,7 @@ fn actual_expr_semantic_info(
         || matches!(
             &semantic_decl,
             Some(LuaSemanticDeclId::LuaDecl(decl_id))
-                if db
-                    .get_decl_index()
-                    .get_decl(decl_id)
-                    .and_then(|decl| decl.get_initializer())
-                    .is_some_and(|init| cache.vgui_parent_fallback_calls.contains(&init.get_expr_syntax_id()))
+                if initializer_is_vgui_parent_fallback(db, cache, expr, decl_id)
         );
 
     let fact = if has_vgui_parent_fallback {
@@ -327,6 +323,38 @@ fn actual_expr_semantic_info(
     .with_runtime_type(typ);
 
     SemanticInfo::from_fact(fact, semantic_decl, SemanticInfoOrigin::Actual)
+}
+
+/// Whether the vgui parent fallback answers the `GetParent` read the local
+/// `decl_id`, which `expr` names, starts out as.
+fn initializer_is_vgui_parent_fallback(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    expr: &LuaExpr,
+    decl_id: &LuaDeclId,
+) -> bool {
+    if decl_id.file_id != cache.get_file_id() {
+        return false;
+    }
+    let Some(initializer) = db
+        .get_decl_index()
+        .get_decl(decl_id)
+        .and_then(|decl| decl.get_initializer())
+    else {
+        return false;
+    };
+    let Some(call) = initializer
+        .get_expr_syntax_id()
+        .to_node_from_root(&expr.get_root())
+        .and_then(LuaCallExpr::cast)
+        .filter(is_get_parent_call)
+    else {
+        return false;
+    };
+    let syntax_id = call.get_syntax_id();
+    // Inferring the read is what marks it.
+    let _ = infer_expr(db, cache, LuaExpr::CallExpr(call));
+    cache.vgui_parent_fallback_calls.contains(&syntax_id)
 }
 
 fn semantic_decl_inference_node(semantic_decl: &LuaSemanticDeclId) -> Option<LuaInferenceNodeId> {

@@ -547,24 +547,31 @@ fn refine_known_vgui_panel_return(
     remove_nested_nil(return_type)
 }
 
+/// Whether `call_expr` calls a method named `GetParent`.
+pub(crate) fn is_get_parent_call(call_expr: &LuaCallExpr) -> bool {
+    call_expr.is_colon_call()
+        && matches!(
+            call_expr.get_prefix_expr(),
+            Some(LuaExpr::IndexExpr(index_expr))
+                if index_expr
+                    .get_index_key()
+                    .and_then(|key| key.get_name().map(|name| name.get_name_text() == "GetParent"))
+                    .unwrap_or_default()
+        )
+}
+
 fn refine_known_vgui_parent_return(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     return_type: LuaType,
     call_expr: &LuaCallExpr,
 ) -> LuaType {
-    if !db.get_emmyrc().gmod.enabled || !call_expr.is_colon_call() {
+    if !db.get_emmyrc().gmod.enabled || !is_get_parent_call(call_expr) {
         return return_type;
     }
     let Some(LuaExpr::IndexExpr(index_expr)) = call_expr.get_prefix_expr() else {
         return return_type;
     };
-    if !index_expr.get_index_key().is_some_and(|key| {
-        key.get_name()
-            .is_some_and(|name| name.get_name_text() == "GetParent")
-    }) {
-        return return_type;
-    }
     let Some(receiver) = index_expr.get_prefix_expr() else {
         return return_type;
     };
@@ -574,11 +581,7 @@ fn refine_known_vgui_parent_return(
         let Some(LuaExpr::IndexExpr(parent_index)) = parent_call.get_prefix_expr() else {
             break;
         };
-        if !parent_call.is_colon_call()
-            || !parent_index.get_index_key().is_some_and(|key| {
-                key.get_name()
-                    .is_some_and(|name| name.get_name_text() == "GetParent")
-            })
+        if !is_get_parent_call(&parent_call)
             || parent_call
                 .get_args_list()
                 .is_some_and(|args| args.get_args().next().is_some())

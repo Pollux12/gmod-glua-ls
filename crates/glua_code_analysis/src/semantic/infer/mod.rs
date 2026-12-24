@@ -22,6 +22,7 @@ pub(crate) use infer_binary::infer_binary_expr_and;
 pub(crate) use infer_call::get_prefix_expr_signature_id;
 use infer_call::infer_call_expr;
 pub use infer_call::infer_call_expr_func;
+pub(crate) use infer_call::is_get_parent_call;
 pub(crate) use infer_call::signature_call_selects_declared_overload;
 pub(crate) use infer_call::{
     MetatableIndexCandidate, classify_metatable_index_candidate, table_backing_range_from_expr,
