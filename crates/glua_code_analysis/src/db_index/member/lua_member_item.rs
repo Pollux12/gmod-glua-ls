@@ -723,7 +723,8 @@ fn member_is_placeholder_decl(db: &DbIndex, member: &crate::LuaMember) -> bool {
 
 /// `members` with their type caches. A writer the analysis has not typed
 /// yet holds the read until the run skips untyped writers; from then on it
-/// is left out while another writer has a type.
+/// is left out while another writer has a type. The writers after one that
+/// holds the read do not affect it, so they are not consulted.
 fn typed_members<'a>(
     db: &'a DbIndex,
     members: impl IntoIterator<Item = &'a crate::LuaMember>,
@@ -733,9 +734,9 @@ fn typed_members<'a>(
     for member in members {
         match db.get_type_index().get_type_cache(&member.get_id().into()) {
             Some(cache) => typed.push((member, cache)),
-            None => {
-                untyped.get_or_insert(member.get_id());
-            }
+            None if untyped.is_some() => {}
+            None if untyped_writers_are_skipped(db, false) => untyped = Some(member.get_id()),
+            None => return Err(InferFailReason::UnResolveMemberType(member.get_id())),
         }
     }
     match untyped {
@@ -787,19 +788,6 @@ fn resolve_member_type(
             let all_file_defines = members
                 .iter()
                 .all(|member| member.get_feature().is_file_define());
-            let should_prefer_doc_file_defines = all_file_defines
-                && members.iter().any(|member| {
-                    db.get_type_index()
-                        .get_type_cache(&member.get_id().into())
-                        .is_some_and(|cache| cache.is_doc())
-                });
-            let should_widen_file_defines =
-                !should_prefer_doc_file_defines && members.len() > 1 && all_file_defines;
-            let all_non_overwriting_assignment_file_defines = all_file_defines
-                && members.iter().all(|member| {
-                    db.get_member_index()
-                        .is_non_overwriting_assignment_member(member.get_id())
-                });
             for member in &members {
                 if !db
                     .get_file_emmyrc(member.get_id().file_id)
@@ -819,6 +807,11 @@ fn resolve_member_type(
 
             match resolve_state {
                 MemberTypeResolveState::All => {
+                    let typed_members = typed_members(db, members.iter().copied())?;
+                    let should_prefer_doc_file_defines =
+                        all_file_defines && typed_members.iter().any(|(_, cache)| cache.is_doc());
+                    let should_widen_file_defines =
+                        !should_prefer_doc_file_defines && members.len() > 1 && all_file_defines;
                     let mut collected_types = Vec::new();
                     // Decl members whose cache is an uninformative inference
                     // are existence markers, not type evidence: an unforced
@@ -828,7 +821,7 @@ fn resolve_member_type(
                     // merge; they only answer when nothing else does.
                     let mut deferred_placeholder_types = Vec::new();
                     let mut all_are_table_merges = true;
-                    for (member, member_type_cache) in typed_members(db, members.iter().copied())? {
+                    for (member, member_type_cache) in typed_members {
                         if should_prefer_doc_file_defines && !member_type_cache.is_doc() {
                             continue;
                         }
@@ -872,8 +865,12 @@ fn resolve_member_type(
                         let base_typ = prune_non_generic_callables_for_adapter_merge(db, &typ);
                         typ = TypeOps::Union.apply(db, &base_typ, &adapters);
                     }
-                    if all_non_overwriting_assignment_file_defines
+                    if all_file_defines
                         && !should_prefer_doc_file_defines
+                        && members.iter().all(|member| {
+                            db.get_member_index()
+                                .is_non_overwriting_assignment_member(member.get_id())
+                        })
                     {
                         typ = crate::prune_redundant_guarded_table_bootstrap_type(db, typ);
                     }
@@ -1205,17 +1202,15 @@ fn has_typed_members<'a>(
             .is_some()
         {
             any_typed = true;
-        } else {
-            untyped.get_or_insert(member.get_id());
+        } else if untyped.is_none() {
+            untyped = Some(member.get_id());
+            if !untyped_writers_are_skipped(db, false) {
+                break;
+            }
         }
     }
     match untyped {
-        Some(member_id)
-            if !any_typed
-                || !db.stage_rule_holds(
-                    crate::db_index::derivation::StageRule::SkipUntypedWriters,
-                ) =>
-        {
+        Some(member_id) if !any_typed || !untyped_writers_are_skipped(db, false) => {
             Err(InferFailReason::UnResolveMemberType(member_id))
         }
         _ => Ok(()),

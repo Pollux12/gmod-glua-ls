@@ -3137,64 +3137,6 @@ fn infer_global_type_from_decl_ids(db: &DbIndex, decl_ids: Vec<LuaDeclId>) -> In
     let mut sorted_decl_ids = decl_ids;
     sorted_decl_ids.sort_by_key(|decl_id| !db.get_module_index().is_std(&decl_id.file_id));
 
-    let mut callable_type: Option<LuaType> = None;
-    let mut def_or_ref_type: Option<LuaType> = None;
-    let mut table_types = Vec::new();
-    let mut last_resolve_reason = InferFailReason::None;
-    let mut saw_resolved_decl_type = false;
-    let mut saw_nil = false;
-    let mut saw_unhandled_non_nil = false;
-    for decl_id in sorted_decl_ids {
-        let decl_type_cache = db.get_type_index().get_type_cache(&decl_id.into());
-        match decl_type_cache {
-            Some(type_cache) => {
-                saw_resolved_decl_type = true;
-                let typ = type_cache.as_type();
-
-                if typ.contain_tpl() {
-                    // This decl is located in a generic function,
-                    // and is type contains references to generic variables
-                    // of this function.
-                    continue;
-                }
-
-                if typ.is_nil() {
-                    saw_nil = true;
-                    continue;
-                }
-
-                if matches!(typ, LuaType::Signature(_) | LuaType::DocFunction(_))
-                    || typ.is_function()
-                {
-                    callable_type = Some(match callable_type {
-                        Some(existing) => TypeOps::Union.apply(db, &existing, typ),
-                        None => typ.clone(),
-                    });
-                    continue;
-                }
-
-                if (typ.is_def() || typ.is_ref() || matches!(typ, LuaType::Instance(_)))
-                    && def_or_ref_type.is_none()
-                {
-                    def_or_ref_type = Some(typ.clone());
-                    continue;
-                }
-
-                if collect_global_table_merge_candidates(typ, &mut table_types) {
-                    continue;
-                }
-
-                // The type was resolved but did not match any collection
-                // branch (e.g. Integer, String, Boolean). Mark it so the
-                // all-nil fallback below does not fire incorrectly.
-                saw_unhandled_non_nil = true;
-            }
-            None => {
-                last_resolve_reason = InferFailReason::UnResolveDeclType(decl_id);
-            }
-        }
-    }
-
     // A global's type is the merge of every declaration of it, so a declaration
     // whose type cache is missing is a writer this merge cannot see. Answering
     // anyway makes the result depend on how far the batch has run rather than on
@@ -3207,13 +3149,67 @@ fn infer_global_type_from_decl_ids(db: &DbIndex, decl_ids: Vec<LuaDeclId>) -> In
     // Defer instead, until the run skips untyped writers: from then on the
     // merge is of the declarations that carry a type, and with none it reads as
     // a global nothing declares yet. Each declaration landing only adds to it.
-    if !matches!(last_resolve_reason, InferFailReason::None) {
-        if !db.stage_rule_holds(crate::db_index::derivation::StageRule::SkipUntypedWriters) {
-            return Err(last_resolve_reason);
+    // The last missing one names the failure, and those before it do not affect
+    // it, so they are not consulted.
+    let mut decl_type_caches = Vec::with_capacity(sorted_decl_ids.len());
+    let mut misses_decl_type = false;
+    for decl_id in sorted_decl_ids.into_iter().rev() {
+        let type_cache = db.get_type_index().get_type_cache(&decl_id.into());
+        if type_cache.is_none() && !misses_decl_type {
+            misses_decl_type = true;
+            if !db.stage_rule_holds(crate::db_index::derivation::StageRule::SkipUntypedWriters) {
+                return Err(InferFailReason::UnResolveDeclType(decl_id));
+            }
         }
-        if !saw_resolved_decl_type {
-            return Err(InferFailReason::None);
+        decl_type_caches.extend(type_cache);
+    }
+    if decl_type_caches.is_empty() {
+        return Err(InferFailReason::None);
+    }
+
+    let mut callable_type: Option<LuaType> = None;
+    let mut def_or_ref_type: Option<LuaType> = None;
+    let mut table_types = Vec::new();
+    let mut saw_nil = false;
+    let mut saw_unhandled_non_nil = false;
+    for type_cache in decl_type_caches.into_iter().rev() {
+        let typ = type_cache.as_type();
+
+        if typ.contain_tpl() {
+            // This decl is located in a generic function,
+            // and is type contains references to generic variables
+            // of this function.
+            continue;
         }
+
+        if typ.is_nil() {
+            saw_nil = true;
+            continue;
+        }
+
+        if matches!(typ, LuaType::Signature(_) | LuaType::DocFunction(_)) || typ.is_function() {
+            callable_type = Some(match callable_type {
+                Some(existing) => TypeOps::Union.apply(db, &existing, typ),
+                None => typ.clone(),
+            });
+            continue;
+        }
+
+        if (typ.is_def() || typ.is_ref() || matches!(typ, LuaType::Instance(_)))
+            && def_or_ref_type.is_none()
+        {
+            def_or_ref_type = Some(typ.clone());
+            continue;
+        }
+
+        if collect_global_table_merge_candidates(typ, &mut table_types) {
+            continue;
+        }
+
+        // The type was resolved but did not match any collection
+        // branch (e.g. Integer, String, Boolean). Mark it so the
+        // all-nil fallback below does not fire incorrectly.
+        saw_unhandled_non_nil = true;
     }
 
     if let Some(callable_type) = callable_type {
@@ -3235,11 +3231,7 @@ fn infer_global_type_from_decl_ids(db: &DbIndex, decl_ids: Vec<LuaDeclId>) -> In
         return Ok(LuaType::Nil);
     }
 
-    if saw_resolved_decl_type {
-        Err(InferFailReason::None)
-    } else {
-        Err(last_resolve_reason)
-    }
+    Err(InferFailReason::None)
 }
 
 fn collect_global_table_merge_candidates(typ: &LuaType, table_types: &mut Vec<LuaType>) -> bool {
