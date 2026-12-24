@@ -66,8 +66,12 @@ pub struct Split<K, V> {
 
 /// The page of `pages` that holds `key`, from hash bits a page's own table
 /// uses for neither its buckets nor its control bytes.
+fn page_of_hash(hash: u64, pages: usize) -> usize {
+    (hash >> 40) as usize & (pages - 1)
+}
+
 fn page_of<Q: Hash + ?Sized>(key: &Q, pages: usize) -> usize {
-    (FxBuildHasher.hash_one(key) >> 40) as usize & (pages - 1)
+    page_of_hash(FxBuildHasher.hash_one(key), pages)
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Split<K, V> {
@@ -171,7 +175,10 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
         match self {
             Self::Few(few) => few_at(few, key).map(|at| &few[at].1),
             Self::Whole(map) => map.get(key),
-            Self::Split(split) => split.page(key).get(key),
+            Self::Split(split) => {
+                let hash = FxBuildHasher.hash_one(key);
+                split.pages[page_of_hash(hash, split.pages.len())].get_with_hash(hash, key)
+            }
         }
     }
 
@@ -192,10 +199,12 @@ impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
             Self::Few(few) => few_at(few, key).map(|at| &mut few[at].1),
             Self::Whole(map) => map.get_mut(key),
             Self::Split(split) => {
-                if !split.page(key).contains_key(key) {
+                let hash = FxBuildHasher.hash_one(key);
+                let at = page_of_hash(hash, split.pages.len());
+                if !split.pages[at].contains_key_with_hash(hash, key) {
                     return None;
                 }
-                split.page_mut(key).get_mut(key)
+                Arc::make_mut(&mut split.pages[at]).get_mut_with_hash(hash, key)
             }
         }
     }

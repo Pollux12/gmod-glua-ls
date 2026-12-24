@@ -209,12 +209,238 @@ fn file_slot<K: ShardKey + ?Sized>(file_id: FileId) -> usize {
     pages + file_id.id as usize
 }
 
-fn slot_of<K: ShardKey + ?Sized>(key: &K) -> usize {
+#[inline]
+fn slot_and_hash<K: ShardKey + ?Sized>(key: &K) -> (usize, Option<u64>) {
     match key.shard_owner() {
-        ShardOwner::File(file_id) => file_slot::<K>(file_id),
+        ShardOwner::File(file_id) => (file_slot::<K>(file_id), None),
         // The low bits pick the bucket inside a shard's table and the top
         // seven its control byte, so the page comes from bits in between.
-        ShardOwner::Workspace => (FxBuildHasher.hash_one(key) >> 40) as usize % PAGES,
+        ShardOwner::Workspace => {
+            let hash = FxBuildHasher.hash_one(key);
+            ((hash >> 40) as usize % PAGES, Some(hash))
+        }
+    }
+}
+
+#[inline]
+fn slot_of<K: ShardKey + ?Sized>(key: &K) -> usize {
+    slot_and_hash(key).0
+}
+
+/// Sparse per-slot override map optimized for 0 or 1 dirty slots (the common
+/// case on worker task forks for file-owned maps).
+#[derive(Clone, Default)]
+enum DirtyMap<V> {
+    #[default]
+    Empty,
+    One(u32, V),
+    Many(Box<FxHashMap<u32, V>>),
+}
+
+impl<V> DirtyMap<V> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &u32) -> Option<&V> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => (*k == *key).then_some(v),
+            Self::Many(map) => map.get(key),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &u32) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    fn insert(&mut self, key: u32, value: V) -> Option<V> {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key, value);
+                None
+            }
+            Self::One(k, v) => {
+                if *k == key {
+                    Some(std::mem::replace(v, value))
+                } else {
+                    let Self::One(old_k, old_v) = std::mem::replace(self, Self::Empty) else {
+                        unreachable!()
+                    };
+                    let mut map = FxHashMap::with_capacity_and_hasher(4, Default::default());
+                    map.insert(old_k, old_v);
+                    map.insert(key, value);
+                    *self = Self::Many(Box::new(map));
+                    None
+                }
+            }
+            Self::Many(map) => map.insert(key, value),
+        }
+    }
+
+    fn remove(&mut self, key: &u32) -> Option<V> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, _) if *k == *key => match std::mem::replace(self, Self::Empty) {
+                Self::One(_, v) => Some(v),
+                _ => unreachable!(),
+            },
+            Self::One(..) => None,
+            Self::Many(map) => {
+                let removed = map.remove(key);
+                if map.is_empty() {
+                    *self = Self::Empty;
+                }
+                removed
+            }
+        }
+    }
+
+    fn get_or_insert_with(&mut self, key: u32, f: impl FnOnce() -> V) -> &mut V {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key, f());
+                let Self::One(_, v) = self else {
+                    unreachable!()
+                };
+                v
+            }
+            Self::One(k, _) if *k == key => {
+                let Self::One(_, v) = self else {
+                    unreachable!()
+                };
+                v
+            }
+            Self::One(..) => {
+                let Self::One(old_k, old_v) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let mut map = FxHashMap::with_capacity_and_hasher(4, Default::default());
+                map.insert(old_k, old_v);
+                *self = Self::Many(Box::new(map));
+                let Self::Many(map) = self else {
+                    unreachable!()
+                };
+                map.entry(key).or_insert_with(f)
+            }
+            Self::Many(map) => map.entry(key).or_insert_with(f),
+        }
+    }
+
+    fn get_or_insert_default(&mut self, key: u32) -> &mut V
+    where
+        V: Default,
+    {
+        self.get_or_insert_with(key, V::default)
+    }
+
+    fn iter(&self) -> DirtyIter<'_, V> {
+        match self {
+            Self::Empty => DirtyIter::One(None),
+            Self::One(k, v) => DirtyIter::One(Some((k, v))),
+            Self::Many(map) => DirtyIter::Many(map.iter()),
+        }
+    }
+
+    fn iter_mut(&mut self) -> DirtyIterMut<'_, V> {
+        match self {
+            Self::Empty => DirtyIterMut::One(None),
+            Self::One(k, v) => DirtyIterMut::One(Some((k, v))),
+            Self::Many(map) => DirtyIterMut::Many(map.iter_mut()),
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, v)| v)
+    }
+}
+
+enum DirtyIter<'a, V> {
+    One(Option<(&'a u32, &'a V)>),
+    Many(hash_map::Iter<'a, u32, V>),
+}
+
+impl<'a, V> Iterator for DirtyIter<'a, V> {
+    type Item = (&'a u32, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+enum DirtyIterMut<'a, V> {
+    One(Option<(&'a u32, &'a mut V)>),
+    Many(hash_map::IterMut<'a, u32, V>),
+}
+
+impl<'a, V> Iterator for DirtyIterMut<'a, V> {
+    type Item = (&'a u32, &'a mut V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+enum DirtyIntoIter<V> {
+    One(Option<(u32, V)>),
+    Many(hash_map::IntoIter<u32, V>),
+}
+
+impl<V> Iterator for DirtyIntoIter<V> {
+    type Item = (u32, V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl<V> IntoIterator for DirtyMap<V> {
+    type Item = (u32, V);
+    type IntoIter = DirtyIntoIter<V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => DirtyIntoIter::One(None),
+            Self::One(k, v) => DirtyIntoIter::One(Some((k, v))),
+            Self::Many(map) => DirtyIntoIter::Many(map.into_iter()),
+        }
+    }
+}
+
+impl<V> Extend<(u32, V)> for DirtyMap<V> {
+    fn extend<I: IntoIterator<Item = (u32, V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
     }
 }
 
@@ -364,30 +590,45 @@ impl<'a, K, V> ShardView<'a, K, V> {
 }
 
 impl<'a, K: Eq + Hash + Clone, V> ShardView<'a, K, V> {
-    fn get<Q>(&self, key: &Q) -> Option<&'a V>
+    #[inline]
+    fn get_with_hash<Q>(&self, key: &Q, hash: Option<u64>) -> Option<&'a V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let Some(delta) = self.delta else {
-            return self.base?.get(key);
+        let lookup = |shard: &'a Shard<K, V>| match hash {
+            Some(hash) => shard.get_with_hash(hash, key),
+            None => shard.get(key),
         };
-        if let Some(value) = delta.written.get(key) {
+        let Some(delta) = self.delta else {
+            return lookup(self.base?);
+        };
+        if let Some(value) = lookup(&delta.written) {
             return Some(value);
         }
         if matches!(delta.hidden, Hidden::All) {
             return None;
         }
-        let value = self.base?.get(key)?;
+        let value = lookup(self.base?)?;
         (!delta.hidden.contains(key)).then_some(value)
     }
 
-    fn contains_key<Q>(&self, key: &Q) -> bool
+    #[inline]
+    fn get<Q>(&self, key: &Q) -> Option<&'a V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.get(key).is_some()
+        self.get_with_hash(key, None)
+    }
+
+    #[inline]
+    fn contains_key_with_hash<Q>(&self, key: &Q, hash: Option<u64>) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.get_with_hash(key, hash).is_some()
     }
 
     /// The keys `self` holds that `now`, whose delta was forked from `self`,
@@ -624,7 +865,7 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> ShardMut<'a, K, V> {
 /// too, until [`TaskFork::flatten`] folds it into the slot table's shards.
 pub(crate) struct CowShards<K, V> {
     slots: Arc<[Option<Arc<Shard<K, V>>>]>,
-    dirty: FxHashMap<u32, Arc<Delta<K, V>>>,
+    dirty: DirtyMap<Arc<Delta<K, V>>>,
     forked: bool,
 }
 
@@ -632,7 +873,7 @@ impl<K, V> Default for CowShards<K, V> {
     fn default() -> Self {
         Self {
             slots: Arc::from(Vec::new()),
-            dirty: FxHashMap::default(),
+            dirty: DirtyMap::Empty,
             forked: false,
         }
     }
@@ -1047,7 +1288,7 @@ impl<K: Eq + Hash + Clone, V: Clone> CowShards<K, V> {
             return ShardMut::Held(Arc::make_mut(shard));
         }
         let base = self.slots.get(at).and_then(Option::as_deref);
-        let delta = Arc::make_mut(self.dirty.entry(at as u32).or_default());
+        let delta = Arc::make_mut(self.dirty.get_or_insert_default(at as u32));
         ShardMut::Over(base, delta)
     }
 
@@ -1114,20 +1355,24 @@ impl<K: Eq + Hash + Clone, V: Clone> CowShards<K, V> {
 /// A borrowed form of a key must land in the key's own shard, which holds for
 /// the identity borrow and for workspace keys hashed by value.
 impl<K: ShardKey + Clone, V: Clone> CowShards<K, V> {
+    #[inline]
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        self.shard(slot_of(key)).get(key)
+        let (at, hash) = slot_and_hash(key);
+        self.shard(at).get_with_hash(key, hash)
     }
 
+    #[inline]
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        self.shard(slot_of(key)).contains_key(key)
+        let (at, hash) = slot_and_hash(key);
+        self.shard(at).contains_key_with_hash(key, hash)
     }
 
     /// The shard holding `key` for writing, or `None` when it is not there: a
@@ -1137,8 +1382,10 @@ impl<K: ShardKey + Clone, V: Clone> CowShards<K, V> {
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        let at = slot_of(key);
-        self.shard(at).contains_key(key).then(|| self.shard_mut(at))
+        let (at, hash) = slot_and_hash(key);
+        self.shard(at)
+            .contains_key_with_hash(key, hash)
+            .then(|| self.shard_mut(at))
     }
 
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -1340,7 +1587,7 @@ impl<'a, K: Eq + Hash> IntoIterator for &'a CowShardSet<K> {
 /// file's slot in `dirty` without copying any other file's value.
 pub(crate) struct CowFileMap<V> {
     slots: Arc<Vec<Option<Arc<V>>>>,
-    dirty: FxHashMap<u32, Option<Arc<V>>>,
+    dirty: DirtyMap<Option<Arc<V>>>,
     forked: bool,
 }
 
@@ -1348,7 +1595,7 @@ impl<V> Default for CowFileMap<V> {
     fn default() -> Self {
         Self {
             slots: Arc::new(Vec::new()),
-            dirty: FxHashMap::default(),
+            dirty: DirtyMap::Empty,
             forked: false,
         }
     }
@@ -1462,13 +1709,14 @@ impl<V> CowFileMap<V> {
             let slots = Arc::get_mut(&mut self.slots)?;
             return slots.get_mut(id as usize)?.as_mut().map(Arc::make_mut);
         }
-        match self.dirty.entry(id) {
-            hash_map::Entry::Occupied(entry) => entry.into_mut().as_mut().map(Arc::make_mut),
-            hash_map::Entry::Vacant(entry) => {
-                let current = self.slots.get(id as usize)?.as_ref()?.clone();
-                entry.insert(Some(current)).as_mut().map(Arc::make_mut)
-            }
+        if !self.dirty.contains_key(&id) {
+            let current = self.slots.get(id as usize)?.as_ref()?.clone();
+            self.dirty.insert(id, Some(current));
         }
+        self.dirty
+            .get_or_insert_with(id, || None)
+            .as_mut()
+            .map(Arc::make_mut)
     }
 
     pub(crate) fn get_or_insert_with(&mut self, file_id: FileId, f: impl FnOnce() -> V) -> &mut V
@@ -1485,17 +1733,10 @@ impl<V> CowFileMap<V> {
             let slot = slots[idx].get_or_insert_with(|| Arc::new(f()));
             return Arc::make_mut(slot);
         }
-        let slot = match self.dirty.entry(id) {
-            hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            hash_map::Entry::Vacant(entry) => {
-                let current = self
-                    .slots
-                    .get(id as usize)
-                    .and_then(|s| s.as_ref())
-                    .cloned();
-                entry.insert(current)
-            }
-        };
+        let slots = &self.slots;
+        let slot = self.dirty.get_or_insert_with(id, || {
+            slots.get(id as usize).and_then(|s| s.as_ref()).cloned()
+        });
         Arc::make_mut(slot.get_or_insert_with(|| Arc::new(f())))
     }
 
@@ -2076,11 +2317,22 @@ pub(crate) fn merge_list<T: Clone + Eq + Hash>(
     frozen: Option<&Vec<T>>,
     fork: Option<&Vec<T>>,
 ) -> Merged {
-    let frozen = frozen
-        .into_iter()
-        .flatten()
-        .collect::<rustc_hash::FxHashSet<_>>();
+    let frozen_slice = frozen.map_or(&[][..], Vec::as_slice);
     let fork = fork.map_or(&[][..], Vec::as_slice);
+    if frozen_slice.len() <= 8 && fork.len() <= 8 && current.as_ref().map_or(0, Vec::len) <= 32 {
+        let merged = current.get_or_insert_with(Vec::new);
+        if !frozen_slice.is_empty() {
+            merged.retain(|element| !frozen_slice.contains(element) || fork.contains(element));
+        }
+        for element in fork {
+            if !frozen_slice.contains(element) && !merged.contains(element) {
+                merged.push(element.clone());
+            }
+        }
+        prune(current, Vec::is_empty);
+        return Ok(());
+    }
+    let frozen = frozen_slice.iter().collect::<rustc_hash::FxHashSet<_>>();
     let kept = fork.iter().collect::<rustc_hash::FxHashSet<_>>();
     let merged = current.get_or_insert_with(Vec::new);
     merged.retain(|element| !frozen.contains(element) || kept.contains(element));

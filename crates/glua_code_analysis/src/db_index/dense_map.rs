@@ -3,25 +3,27 @@
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 
-use hashbrown::{HashTable, hash_table};
+use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
 use super::reserve_tight;
 
+/// Up to this many entries, look up by linear scan and allocate no hash index.
+const LINEAR_LIMIT: usize = 8;
+
+#[inline]
 fn hash_of<Q: Hash + ?Sized>(key: &Q) -> u64 {
     FxBuildHasher.hash_one(key)
 }
 
 /// A hash map for entries much larger than four bytes: only `index` pays for
-/// the room a hash table leaves empty.
+/// the room a hash table leaves empty, and small maps skip `index` altogether.
 ///
-/// Iteration follows `index`, whose order depends on the keys' hashes the way
-/// a plain hash map's does and not on the order entries were inserted in.
-/// Callers that need a stable order sort.
+/// Iteration order is unspecified; callers that need a stable order sort.
 #[derive(Clone)]
 pub struct DenseMap<K, V> {
     entries: Vec<(K, V)>,
-    /// Where each key's entry is in `entries`.
+    /// Where each key's entry is in `entries`. Empty while in linear mode.
     index: HashTable<u32>,
 }
 
@@ -44,58 +46,71 @@ impl<K, V> DenseMap<K, V> {
     }
 
     pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter {
-            index: self.index.iter(),
-            entries: &self.entries,
-        }
+        Iter(self.entries.iter())
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.iter().map(|(key, _)| key)
+        self.entries.iter().map(|(key, _)| key)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, value)| value)
+        self.entries.iter().map(|(_, value)| value)
     }
 
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
-        let mut entries = self
-            .entries
-            .iter_mut()
-            .map(|(key, value)| Some((&*key, value)))
-            .collect::<Vec<_>>();
-        self.index
-            .iter()
-            .filter_map(move |at| entries[*at as usize].take())
+        self.entries.iter_mut().map(|(key, value)| (&*key, value))
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let order = self.index.iter().copied().collect::<Vec<_>>();
-        let mut moved = vec![None; self.entries.len()];
-        for at in order {
-            let (key, value) = &mut self.entries[at as usize];
-            moved[at as usize] = keep(key, value).then_some(0);
+        if self.index.is_empty() {
+            self.entries.retain_mut(|(key, value)| keep(key, value));
+            return;
         }
-        let mut kept = 0;
-        let mut places = moved.iter_mut();
-        self.entries.retain(|_| {
-            let place = places.next().and_then(Option::as_mut);
-            place.is_some_and(|place| {
-                *place = kept;
+        let mut moved = vec![u32::MAX; self.entries.len()];
+        let mut kept = 0u32;
+        let mut old_idx = 0usize;
+        self.entries.retain_mut(|(key, value)| {
+            let idx = old_idx;
+            old_idx += 1;
+            if keep(key, value) {
+                moved[idx] = kept;
                 kept += 1;
                 true
-            })
+            } else {
+                false
+            }
         });
+        if self.entries.len() <= LINEAR_LIMIT {
+            self.index = HashTable::new();
+            return;
+        }
         self.index.retain(|at| {
             let place = moved[*at as usize];
-            *at = place.unwrap_or(*at);
-            place.is_some()
+            if place != u32::MAX {
+                *at = place;
+                true
+            } else {
+                false
+            }
         });
     }
 }
 
 impl<K: Eq + Hash, V> DenseMap<K, V> {
-    fn find<Q>(&self, hash: u64, key: &Q) -> Option<usize>
+    #[inline]
+    fn find_linear<Q>(&self, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.entries.iter().position(|(held, _)| {
+            let held: &Q = held.borrow();
+            held == key
+        })
+    }
+
+    #[inline]
+    fn find_indexed<Q>(&self, hash: u64, key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
@@ -108,6 +123,44 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
             .map(|at| *at as usize)
     }
 
+    #[inline]
+    pub(crate) fn get_key_value_with_hash<Q>(&self, hash: u64, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let at = if self.index.is_empty() {
+            self.find_linear(key)?
+        } else {
+            self.find_indexed(hash, key)?
+        };
+        let (key, value) = &self.entries[at];
+        Some((key, value))
+    }
+
+    #[inline]
+    pub(crate) fn get_with_hash<Q>(&self, hash: u64, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.get_key_value_with_hash(hash, key)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key_with_hash<Q>(&self, hash: u64, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.get_key_value_with_hash(hash, key).is_some()
+    }
+
+    #[inline]
     pub(crate) fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
     where
         K: Borrow<Q>,
@@ -116,10 +169,16 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         if self.entries.is_empty() {
             return None;
         }
-        let (key, value) = &self.entries[self.find(hash_of(key), key)?];
+        let at = if self.index.is_empty() {
+            self.find_linear(key)?
+        } else {
+            self.find_indexed(hash_of(key), key)?
+        };
+        let (key, value) = &self.entries[at];
         Some((key, value))
     }
 
+    #[inline]
     pub fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -128,6 +187,7 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         self.get_key_value(key).map(|(_, value)| value)
     }
 
+    #[inline]
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -141,17 +201,50 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let at = self.find(hash_of(key), key)?;
+        if self.entries.is_empty() {
+            return None;
+        }
+        let at = if self.index.is_empty() {
+            self.find_linear(key)?
+        } else {
+            self.find_indexed(hash_of(key), key)?
+        };
+        Some(&mut self.entries[at].1)
+    }
+
+    pub(crate) fn get_mut_with_hash<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let at = if self.index.is_empty() {
+            self.find_linear(key)?
+        } else {
+            self.find_indexed(hash, key)?
+        };
         Some(&mut self.entries[at].1)
     }
 
     pub(crate) fn entry(&mut self, key: K) -> Entry<'_, K, V> {
+        if self.index.is_empty() {
+            return match self.find_linear(&key) {
+                Some(at) => Entry::Occupied(OccupiedEntry { map: self, at }),
+                None => Entry::Vacant(VacantEntry {
+                    map: self,
+                    hash: None,
+                    key,
+                }),
+            };
+        }
         let hash = hash_of(&key);
-        match self.find(hash, &key) {
+        match self.find_indexed(hash, &key) {
             Some(at) => Entry::Occupied(OccupiedEntry { map: self, at }),
             None => Entry::Vacant(VacantEntry {
                 map: self,
-                hash,
+                hash: Some(hash),
                 key,
             }),
         }
@@ -168,15 +261,32 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
     }
 
     /// Adds an entry the map does not hold, returning where.
-    fn push(&mut self, hash: u64, key: K, value: V) -> usize {
+    fn push(&mut self, hash: Option<u64>, key: K, value: V) -> usize {
         let at = self.entries.len();
         reserve_tight(&mut self.entries);
         let place = u32::try_from(at).expect("a map's entries are counted in 32 bits");
         self.entries.push((key, value));
-        let entries = &self.entries;
-        self.index
-            .insert_unique(hash, place, |at| hash_of(&entries[*at as usize].0));
+        if self.index.is_empty() {
+            if self.entries.len() > LINEAR_LIMIT {
+                self.build_index();
+            }
+        } else {
+            let entries = &self.entries;
+            let hash = hash.unwrap_or_else(|| hash_of(&entries[at].0));
+            self.index
+                .insert_unique(hash, place, |at| hash_of(&entries[*at as usize].0));
+        }
         at
+    }
+
+    fn build_index(&mut self) {
+        let entries = &self.entries;
+        self.index = HashTable::with_capacity(entries.len());
+        for (idx, (key, _)) in entries.iter().enumerate() {
+            let hash = hash_of(key);
+            self.index
+                .insert_unique(hash, idx as u32, |at| hash_of(&entries[*at as usize].0));
+        }
     }
 
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -184,16 +294,30 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let at = self.find(hash_of(key), key)?;
+        if self.entries.is_empty() {
+            return None;
+        }
+        let at = if self.index.is_empty() {
+            self.find_linear(key)?
+        } else {
+            self.find_indexed(hash_of(key), key)?
+        };
         Some(self.remove_at(at))
     }
 
     fn remove_at(&mut self, at: usize) -> V {
+        if self.index.is_empty() {
+            return self.entries.swap_remove(at).1;
+        }
         let hash = hash_of(&self.entries[at].0);
         if let Ok(place) = self.index.find_entry(hash, |place| *place as usize == at) {
             place.remove();
         }
         let (_, value) = self.entries.swap_remove(at);
+        if self.entries.is_empty() {
+            self.index.clear();
+            return value;
+        }
         if let Some((moved, _)) = self.entries.get(at) {
             let was = self.entries.len();
             if let Some(place) = self
@@ -208,16 +332,22 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
 
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.entries.reserve_exact(additional);
-        let entries = &self.entries;
-        self.index
-            .reserve(additional, |at| hash_of(&entries[*at as usize].0));
+        if !self.index.is_empty() {
+            let entries = &self.entries;
+            self.index
+                .reserve(additional, |at| hash_of(&entries[*at as usize].0));
+        }
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
         self.entries.shrink_to_fit();
-        let entries = &self.entries;
-        self.index
-            .shrink_to_fit(|at| hash_of(&entries[*at as usize].0));
+        if self.entries.len() <= LINEAR_LIMIT {
+            self.index = HashTable::new();
+        } else if !self.index.is_empty() {
+            let entries = &self.entries;
+            self.index
+                .shrink_to_fit(|at| hash_of(&entries[*at as usize].0));
+        }
     }
 }
 
@@ -233,7 +363,7 @@ pub(crate) struct OccupiedEntry<'a, K, V> {
 
 pub(crate) struct VacantEntry<'a, K, V> {
     map: &'a mut DenseMap<K, V>,
-    hash: u64,
+    hash: Option<u64>,
     key: K,
 }
 
@@ -291,61 +421,54 @@ impl<'a, K: Eq + Hash, V> VacantEntry<'a, K, V> {
     }
 }
 
-pub struct Iter<'a, K, V> {
-    index: hash_table::Iter<'a, u32>,
-    entries: &'a [(K, V)],
-}
+pub struct Iter<'a, K, V>(std::slice::Iter<'a, (K, V)>);
 
 impl<K, V> Default for Iter<'_, K, V> {
     fn default() -> Self {
-        Self {
-            index: Default::default(),
-            entries: &[],
-        }
+        Self([].iter())
     }
 }
 
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, value) = &self.entries[*self.index.next()? as usize];
-        Some((key, value))
+        self.0.next().map(|(key, value)| (key, value))
     }
 
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.index.size_hint()
+        self.0.size_hint()
     }
 }
 
 impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
 
-pub struct IntoIter<K, V> {
-    index: hash_table::IntoIter<u32>,
-    entries: Vec<Option<(K, V)>>,
-}
+pub struct IntoIter<K, V>(std::vec::IntoIter<(K, V)>);
 
 impl<K, V> Iterator for IntoIter<K, V> {
     type Item = (K, V);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.entries[self.index.next()? as usize].take()
+        self.0.next()
     }
 
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.index.size_hint()
+        self.0.size_hint()
     }
 }
+
+impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
 
 impl<K, V> IntoIterator for DenseMap<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
 
     fn into_iter(self) -> Self::IntoIter {
-        IntoIter {
-            index: self.index.into_iter(),
-            entries: self.entries.into_iter().map(Some).collect(),
-        }
+        IntoIter(self.entries.into_iter())
     }
 }
 
