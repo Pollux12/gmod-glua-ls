@@ -2126,7 +2126,11 @@ impl Engine {
                     if crate::profile::phase("engine: release", || self.release_waiting(db)) {
                         // What the settled focus released runs in slices sized
                         // for it; loops cleared ahead of it settle first.
-                        if slice.yields() && !self.released_unrun && self.loop_focus.is_empty() {
+                        if slice.yields()
+                            && !self.released_unrun
+                            && self.loop_focus.is_empty()
+                            && self.focus.is_empty()
+                        {
                             self.released_unrun = true;
                             self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
                             self.cursor = None;
@@ -3976,8 +3980,10 @@ impl Engine {
     /// Once the focus settled, queues the waiting readers whose reads still
     /// moved at the stage the run reached, and marks the source layers that
     /// still read a moved fact; or, when it can clear loops among them first
-    /// ([`Self::clear_parked_loops`]), leaves the rest waiting for those.
-    /// Returns whether it queued any.
+    /// ([`Self::clear_parked_loops`]), leaves the rest waiting for those. Files
+    /// prioritised while loops settled become the focus first, and the rest
+    /// waits for them unchecked. Returns whether it queued any or left some
+    /// waiting for these.
     fn release_waiting(&mut self, db: &mut DbIndex) -> bool {
         self.focus.clear();
         self.handed_back = false;
@@ -3994,6 +4000,12 @@ impl Engine {
             debug_assert!(self.worklist.is_empty() && self.next_round.is_empty());
             self.worklist = Queue::with_tiers(self.schedule, self.file_tiers.clone());
             self.next_round = Queue::with_tiers(self.schedule, self.file_tiers.clone());
+        }
+        let after_loops = std::mem::take(&mut self.after_loops);
+        if !after_loops.is_empty() {
+            self.cursor = None;
+            self.prioritise(&after_loops);
+            return true;
         }
         let waiting = self.waiting.take().into_iter().collect::<Vec<_>>();
         let _staleness = crate::profile::PhaseGuard::new("release: staleness");
@@ -4050,13 +4062,6 @@ impl Engine {
         self.stats.focus_settled(queued);
         self.cursor = None;
         self.superstep_sweep = None;
-        // Files prioritised while the loops settled become the focus now,
-        // whether or not the release queued anything.
-        let after_loops = std::mem::take(&mut self.after_loops);
-        if !after_loops.is_empty() {
-            self.prioritise(&after_loops);
-            return true;
-        }
         queued > 0
     }
 
@@ -7953,6 +7958,23 @@ print(tuned{index})"
             let reason = engine.waiting.get(&in_file(parked));
             assert_eq!(reason, Some(&Reason::Changed));
         }
+    }
+
+    #[test]
+    fn a_file_prioritised_while_loops_settle_runs_before_other_waiting_work() {
+        let mut ws = VirtualWorkspace::new();
+        let db = ws.get_db_mut();
+        let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
+        engine.loop_focus.insert(in_file(FILE + 2));
+        engine.changed(in_file(FILE));
+        engine.changed(in_file(FILE + 1));
+        engine.prioritise(&[FileId::new(FILE)]);
+
+        assert!(engine.release_waiting(db));
+
+        let queued = engine.worklist.files().collect::<Vec<_>>();
+        assert_eq!(queued, [FileId::new(FILE)]);
+        assert!(engine.waiting.get(&in_file(FILE + 1)).is_some());
     }
 
     /// A file has work while it has an entry queued or waiting, and none once
