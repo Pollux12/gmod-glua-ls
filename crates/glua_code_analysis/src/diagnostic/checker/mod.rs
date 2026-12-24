@@ -375,51 +375,76 @@ fn run_check<T: Checker>(
     semantic_model: &SemanticModel,
     cancel_token: &CancellationToken,
 ) {
-    if cancel_token.is_cancelled() {
-        return;
-    }
+    let checker = RunnableChecker {
+        name: std::any::type_name::<T>(),
+        codes: T::CODES,
+        check: T::check,
+    };
+    checker.run(context, semantic_model, cancel_token);
+}
 
-    if T::CODES
-        .iter()
-        .any(|code| context.is_checker_enable_by_code(code))
-    {
-        // Named on entry: `checker slow` only reports on completion.
-        if log::log_enabled!(log::Level::Trace) {
-            log::trace!(
-                "checker start: {} for {}",
-                std::any::type_name::<T>(),
-                checker_file_label(context, semantic_model)
-            );
-        }
+/// A [`Checker`] as a value.
+struct RunnableChecker {
+    name: &'static str,
+    codes: &'static [DiagnosticCode],
+    check: fn(&mut DiagnosticContext, &SemanticModel),
+}
 
-        let profiling = crate::profile::phase_enabled();
-        if !profiling && !log::log_enabled!(log::Level::Info) {
-            T::check(context, semantic_model);
+impl RunnableChecker {
+    fn run(
+        &self,
+        context: &mut DiagnosticContext,
+        semantic_model: &SemanticModel,
+        cancel_token: &CancellationToken,
+    ) {
+        if cancel_token.is_cancelled() {
             return;
         }
 
-        let start = std::time::Instant::now();
-        T::check(context, semantic_model);
-        let elapsed = start.elapsed();
-        if profiling {
-            FILE_CHECKER_TIMES.with_borrow_mut(|times| {
-                times.push((std::any::type_name::<T>(), elapsed));
-            });
-        }
-        if log::log_enabled!(log::Level::Info) && elapsed.as_millis() > 5 {
-            let name = T::CODES
-                .iter()
-                .map(|c| c.get_name())
-                .collect::<Vec<_>>()
-                .join(",");
-            let path = checker_file_label(context, semantic_model);
-            log::info!(
-                "checker slow: {}({}) cost {:?} for {}",
-                std::any::type_name::<T>(),
-                name,
-                elapsed,
-                path
-            );
+        if self
+            .codes
+            .iter()
+            .any(|code| context.is_checker_enable_by_code(code))
+        {
+            // Named on entry: `checker slow` only reports on completion.
+            if log::log_enabled!(log::Level::Trace) {
+                log::trace!(
+                    "checker start: {} for {}",
+                    self.name,
+                    checker_file_label(context, semantic_model)
+                );
+            }
+
+            let profiling = crate::profile::phase_enabled();
+            if !profiling && !log::log_enabled!(log::Level::Info) {
+                (self.check)(context, semantic_model);
+                return;
+            }
+
+            let start = std::time::Instant::now();
+            (self.check)(context, semantic_model);
+            let elapsed = start.elapsed();
+            if profiling {
+                FILE_CHECKER_TIMES.with_borrow_mut(|times| {
+                    times.push((self.name, elapsed));
+                });
+            }
+            if log::log_enabled!(log::Level::Info) && elapsed.as_millis() > 5 {
+                let name = self
+                    .codes
+                    .iter()
+                    .map(|c| c.get_name())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let path = checker_file_label(context, semantic_model);
+                log::info!(
+                    "checker slow: {}({}) cost {:?} for {}",
+                    self.name,
+                    name,
+                    elapsed,
+                    path
+                );
+            }
         }
     }
 }
