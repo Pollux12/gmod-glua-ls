@@ -407,14 +407,14 @@ fn get_call_expr_var_ref_id(
     }
 
     let ret = match maybe_func {
-        LuaType::DocFunction(f) => f.get_ret().clone(),
+        LuaType::DocFunction(f) => Some(f.get_ret().clone()),
         LuaType::Signature(signature_id) => db
             .get_signature_index()
-            .get_called(&signature_id)?
-            .get_return_type(),
+            .narrowing(&signature_id)?
+            .guard_return(),
         _ => return None,
     };
-    let LuaType::Call(alias_call_type) = ret else {
+    let Some(LuaType::Call(alias_call_type)) = ret else {
         return None;
     };
 

@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 
 pub use async_state::AsyncState;
 pub use called::{CalledSignature, PassedArgs, SignatureTraits};
-pub(crate) use called::{TypedParams, is_typed_param};
+pub(crate) use called::{SignatureNarrowing, TypedParams, is_typed_param};
 pub use gmod_domains::{
     GMOD_ATTR_EXHAUSTIVE_TYPE_GUARD, signature_is_exhaustive_type_guard,
     signature_is_type_classifier,
@@ -414,6 +414,18 @@ impl LuaSignatureIndex {
         self.signatures
             .get(signature_id)
             .map(LuaSignature::typed_params)
+    }
+
+    /// What a condition that calls `signature_id` can prove by its return.
+    /// Records a read of that alone.
+    pub(crate) fn narrowing(
+        &self,
+        signature_id: &LuaSignatureId,
+    ) -> Option<SignatureNarrowing<'_>> {
+        derivation::note_read(|| FactKey::SignatureNarrowing(*signature_id));
+        self.signatures
+            .get(signature_id)
+            .map(LuaSignature::narrowing)
     }
 
     /// Whether a call of `signature_id` that passes `passed` surely leaves out
@@ -996,6 +1008,12 @@ impl LuaSignatureIndex {
                 .get(signature_id)
                 .map_or(derivation::ABSENT, |signature| {
                     derivation::fingerprint_of(&signature.typed_params())
+                }),
+            FactKey::SignatureNarrowing(signature_id) => self
+                .signatures
+                .get(signature_id)
+                .map_or(derivation::ABSENT, |signature| {
+                    derivation::fingerprint_of(&signature.narrowing())
                 }),
             FactKey::SignatureAccepts(signature_id, passed) => self
                 .signatures

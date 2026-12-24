@@ -120,6 +120,32 @@ pub(crate) fn is_typed_param(name: &str, typ: &LuaType) -> bool {
     name == "..." || !matches!(typ, LuaType::Any | LuaType::Unknown | LuaType::Never)
 }
 
+/// What a signature lets a condition that calls it prove, by its return type or
+/// its `---@return_cast`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SignatureNarrowing<'a>(&'a LuaSignature);
+
+impl<'a> SignatureNarrowing<'a> {
+    /// The return type, when it is a guard or is resolved per call.
+    pub(crate) fn guard_return(self) -> Option<LuaType> {
+        let return_type = self.0.get_return_type();
+        (matches!(return_type, LuaType::TypeGuard(_) | LuaType::Call(_))
+            || return_type.contain_tpl())
+        .then_some(return_type)
+    }
+
+    pub(crate) fn return_cast(self) -> Option<&'a LuaSignatureCast> {
+        self.0.return_cast.as_deref()
+    }
+}
+
+impl Hash for SignatureNarrowing<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.guard_return().hash(state);
+        self.return_cast().hash(state);
+    }
+}
+
 /// A signature for a reader that calls it: everything but its parameter list,
 /// which [`Self::with_params`] records a read of.
 #[derive(Debug, Clone, Copy)]
@@ -252,6 +278,10 @@ impl<'a> CalledSignature<'a> {
 impl LuaSignature {
     pub(super) fn typed_params(&self) -> TypedParams<'_> {
         TypedParams(self)
+    }
+
+    pub(super) fn narrowing(&self) -> SignatureNarrowing<'_> {
+        SignatureNarrowing(self)
     }
 
     /// Whether every call of it takes its params as they are declared: it has

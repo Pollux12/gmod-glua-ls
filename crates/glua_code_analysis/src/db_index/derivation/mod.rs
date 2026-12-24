@@ -704,6 +704,10 @@ pub enum FactKey {
     /// [`crate::LuaSignatureIndex::typed_params`]). Read out of its
     /// [`FactKey::Signature`].
     SignatureTypedParams(LuaSignatureId),
+    /// What a signature lets a condition that calls it prove by its return
+    /// (see [`crate::LuaSignatureIndex::narrowing`]). Read out of its
+    /// [`FactKey::Signature`].
+    SignatureNarrowing(LuaSignatureId),
     /// Whether a call may pass a signature these arguments (see
     /// [`crate::LuaSignatureIndex::accepts`]). Read out of its
     /// [`FactKey::Signature`].
@@ -1341,6 +1345,7 @@ impl FactKey {
                 | K::SignatureTraits(_)
                 | K::SignatureCall(_)
                 | K::SignatureTypedParams(_)
+                | K::SignatureNarrowing(_)
                 | K::SignatureAccepts(..)
                 | K::DynamicField(..)
                 | K::DynamicFieldWildcards(_)
@@ -1509,6 +1514,7 @@ impl FactKey {
                 | FactKey::SignatureTraits(_)
                 | FactKey::SignatureCall(_)
                 | FactKey::SignatureTypedParams(_)
+                | FactKey::SignatureNarrowing(_)
                 | FactKey::SignatureAccepts(..)
                 | FactKey::MemberObject(_)
                 | FactKey::MemberMarks(_)
@@ -1540,6 +1546,7 @@ impl FactKey {
             FactKey::SignatureTraits(signature_id)
             | FactKey::SignatureCall(signature_id)
             | FactKey::SignatureTypedParams(signature_id)
+            | FactKey::SignatureNarrowing(signature_id)
             | FactKey::SignatureAccepts(signature_id, _) => Some(FactKey::Signature(*signature_id)),
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
@@ -1627,6 +1634,7 @@ impl FactKey {
             | K::SignatureTraits(signature_id)
             | K::SignatureCall(signature_id)
             | K::SignatureTypedParams(signature_id)
+            | K::SignatureNarrowing(signature_id)
             | K::SignatureAccepts(signature_id, _)
             | K::ValidGuard(signature_id)
             | K::InferredGuard(signature_id)

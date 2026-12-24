@@ -267,6 +267,7 @@ impl EditMaps {
             K::SignatureTraits(id) => K::SignatureTraits(self.signature_id(*id)?),
             K::SignatureCall(id) => K::SignatureCall(self.signature_id(*id)?),
             K::SignatureTypedParams(id) => K::SignatureTypedParams(self.signature_id(*id)?),
+            K::SignatureNarrowing(id) => K::SignatureNarrowing(self.signature_id(*id)?),
             K::SignatureAccepts(id, passed) => {
                 K::SignatureAccepts(self.signature_id(*id)?, *passed)
             }

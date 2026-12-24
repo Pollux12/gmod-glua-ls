@@ -6,11 +6,11 @@ use glua_parser::{
 };
 
 use crate::{
-    CalledSignature, DbIndex, FileId, FlowNode, FlowTree, GMOD_ATTR_SELF_GUARD,
-    GMOD_DOMAIN_SCRIPTED_CLASS, GMOD_ROLE_SCRIPTED_BASED_ON, GMOD_ROLE_SCRIPTED_CLASS_NAME,
-    InFiled, InferFailReason, InferGuard, LuaAliasCallKind, LuaAliasCallType, LuaFunctionType,
-    LuaGuardedParam, LuaInferCache, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId,
-    LuaSignatureCast, LuaSignatureId, LuaType, TypeOps, check_type_compact,
+    DbIndex, FileId, FlowNode, FlowTree, GMOD_ATTR_SELF_GUARD, GMOD_DOMAIN_SCRIPTED_CLASS,
+    GMOD_ROLE_SCRIPTED_BASED_ON, GMOD_ROLE_SCRIPTED_CLASS_NAME, InFiled, InferFailReason,
+    InferGuard, LuaAliasCallKind, LuaAliasCallType, LuaFunctionType, LuaGuardedParam,
+    LuaInferCache, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureCast,
+    LuaSignatureId, LuaType, SignatureNarrowing, TypeOps, check_type_compact,
     find_best_direct_call_arg_role_for_param, find_signature_attribute_use, infer_expr,
     semantic::{
         SemanticDeclGuard, SemanticDeclLevel,
@@ -187,8 +187,8 @@ fn get_type_at_call_expr_by_function_type(
             });
             let signature_cast = prefix_signature_id.and_then(|signature_id| {
                 db.get_signature_index()
-                    .get_called(&signature_id)
-                    .and_then(|signature| signature.return_cast())
+                    .narrowing(&signature_id)
+                    .and_then(|narrowing| narrowing.return_cast())
                     .map(|cast| (cast, signature_id))
             });
             let return_type = f.get_ret();
@@ -233,17 +233,17 @@ fn get_type_at_call_expr_by_function_type(
             type_guard_result
         }
         LuaType::Signature(signature_id) => {
-            let Some(signature) = db.get_signature_index().get_called(&signature_id) else {
+            let Some(narrowing) = db.get_signature_index().narrowing(&signature_id) else {
                 return Ok(ResultTypeOrContinue::Continue);
             };
 
-            let ret = signature.get_return_type();
-            let signature_cast = signature.return_cast();
+            let ret = narrowing.guard_return();
+            let signature_cast = narrowing.return_cast();
             let is_valid_guard =
                 call_prefix_signature_is_valid_guard(db, cache, &call_expr_ref, signature_id);
             let mut type_guard_did_not_apply = false;
             match ret {
-                _ if is_valid_guard || matches!(ret, LuaType::TypeGuard(_)) => {
+                _ if is_valid_guard || matches!(ret, Some(LuaType::TypeGuard(_))) => {
                     // Try TypeGuard narrowing. If it doesn't apply (e.g., when the
                     // target is a member access, not a simple variable), fall through
                     // to the member guard fallback below.
@@ -255,7 +255,7 @@ fn get_type_at_call_expr_by_function_type(
                         var_ref_id,
                         flow_node,
                         call_expr.clone(),
-                        GuardFunction::Signature(signature),
+                        GuardFunction::Signature(signature_id, narrowing),
                         signature_cast.map(|cast| (cast, signature_id)),
                         signature_is_exhaustive_type_guard(db, signature_id),
                         is_valid_guard,
@@ -267,7 +267,7 @@ fn get_type_at_call_expr_by_function_type(
                     }
                     type_guard_did_not_apply = true;
                 }
-                LuaType::Call(call) => {
+                Some(LuaType::Call(call)) => {
                     return get_type_at_call_expr_by_call(
                         db,
                         tree,
@@ -1113,22 +1113,26 @@ fn contains_callable_member_type(member_type: &LuaType) -> bool {
 #[derive(Clone, Copy)]
 enum GuardFunction<'a> {
     Function(&'a Arc<LuaFunctionType>),
-    Signature(CalledSignature<'a>),
+    Signature(LuaSignatureId, SignatureNarrowing<'a>),
 }
 
 impl GuardFunction<'_> {
-    fn get_return_type(self) -> LuaType {
+    /// Its return type, when it is a guard or is resolved per call.
+    fn guard_return(self) -> Option<LuaType> {
         match self {
-            Self::Function(function) => function.get_ret().clone(),
-            Self::Signature(signature) => signature.get_return_type(),
+            Self::Function(function) => Some(function.get_ret().clone()),
+            Self::Signature(_, narrowing) => narrowing.guard_return(),
         }
     }
 
-    fn to_type(self) -> LuaType {
-        LuaType::DocFunction(match self {
+    fn to_type(self, db: &DbIndex) -> Option<LuaType> {
+        Some(LuaType::DocFunction(match self {
             Self::Function(function) => Arc::clone(function),
-            Self::Signature(signature) => signature.with_params().to_doc_func_type(),
-        })
+            Self::Signature(signature_id, _) => db
+                .get_signature_index()
+                .get(&signature_id)?
+                .to_doc_func_type(),
+        }))
     }
 }
 
@@ -1270,19 +1274,21 @@ fn call_type_guard_type(
     function: GuardFunction<'_>,
     is_valid_guard: bool,
 ) -> Result<Option<LuaType>, InferFailReason> {
-    let mut return_type = function.get_return_type();
-    if return_type.contain_tpl() {
-        return_type = infer_call_return(
+    let mut return_type = function.guard_return();
+    if return_type.as_ref().is_some_and(LuaType::contain_tpl)
+        && let Some(function) = function.to_type(db)
+    {
+        return_type = Some(infer_call_return(
             db,
             cache,
             call_expr.clone(),
-            function.to_type(),
+            function,
             &InferGuard::new(),
-        )?;
+        )?);
     }
 
     let guard_type = match return_type {
-        LuaType::TypeGuard(guard) => guard.deref().clone(),
+        Some(LuaType::TypeGuard(guard)) => guard.deref().clone(),
         // A valid guard answers true only for a valid object, whatever its
         // declared return, as the runtime `IsValid` in `includes/util.lua` does.
         _ if is_valid_guard => LuaType::Any,
@@ -1335,7 +1341,7 @@ fn asserted_type_by_function_type(
     }
     let (function, signature_id) = match &function_type {
         LuaType::Signature(id) => (
-            GuardFunction::Signature(db.get_signature_index().get_called(id)?),
+            GuardFunction::Signature(*id, db.get_signature_index().narrowing(id)?),
             Some(*id),
         ),
         LuaType::DocFunction(function) => (
@@ -1364,12 +1370,12 @@ fn asserted_type_by_function_type(
         return Some(typ);
     }
     let id = signature_id?;
-    let signature = db.get_signature_index().get_called(&id)?;
+    let is_colon_define = db.get_signature_index().get_traits(&id)?.is_colon_define();
     if let Some(guard) = db.get_signature_index().inferred_positive_guard(&id)
         && let Some(param) = guard.narrowed.iter().find(|param| {
             targets_var(
                 cache,
-                call_arg_expr_for_param(call_expr, signature.is_colon_define(), param.param_idx),
+                call_arg_expr_for_param(call_expr, is_colon_define, param.param_idx),
             )
         })
         && !param.narrowed_type.is_any()
@@ -1377,7 +1383,7 @@ fn asserted_type_by_function_type(
     {
         return Some(param.narrowed_type.clone());
     }
-    let cast = signature.return_cast()?;
+    let cast = db.get_signature_index().narrowing(&id)?.return_cast()?;
     let target = if cast.name == "self" {
         signature_self_target_expr(db, call_expr, id)
     } else {
@@ -1622,9 +1628,9 @@ pub(crate) fn presence_guard_target(
     let guards_presence = call_prefix_signature_is_valid_guard(db, cache, call_expr, signature_id)
         || db
             .get_signature_index()
-            .get_called(&signature_id)
-            .is_some_and(|signature| {
-                matches!(signature.get_return_type(), LuaType::TypeGuard(guard)
+            .narrowing(&signature_id)
+            .is_some_and(|narrowing| {
+                matches!(narrowing.guard_return(), Some(LuaType::TypeGuard(guard))
                     if !guard.contain_tpl()
                         && !may_be_nil(db, &guard, &mut rustc_hash::FxHashSet::default()))
             });
