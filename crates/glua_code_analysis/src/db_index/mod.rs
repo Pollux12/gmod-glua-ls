@@ -2017,25 +2017,24 @@ impl DbIndex {
                         if any_touched & $bit != 0 {
                             let target = &mut self.$domain;
                             let base = &frozen.$domain;
-                            let installed = $forks
-                                .iter_mut()
-                                .enumerate()
-                                .filter_map(|(at, fork)| {
-                                    (fork.task_fork_pending & $bit == 0).then(|| {
-                                        (at, std::mem::replace(&mut fork.$domain, Arc::clone(base)))
-                                    })
-                                })
-                                .collect::<Vec<_>>();
-                            scope.spawn(move |_| {
-                                let wrote = installed
-                                    .into_iter()
-                                    .filter(|(_, fork)| cow_shards::TaskFork::wrote(&**fork, base))
-                                    .map(|(at, fork)| (at, Arc::unwrap_or_clone(fork)))
-                                    .collect::<Vec<_>>();
+                            let mut installed = Vec::new();
+                            for (at, fork) in $forks.iter_mut().enumerate() {
+                                if fork.task_fork_pending & $bit == 0 {
+                                    let fork = std::mem::replace(&mut fork.$domain, Arc::clone(base));
+                                    installed.push((at, fork));
+                                }
+                            }
+                            crate::par::spawn(scope, Box::new(move || {
+                                let mut wrote = Vec::new();
+                                for (at, fork) in installed {
+                                    if cow_shards::TaskFork::wrote(&*fork, base) {
+                                        wrote.push((at, Arc::unwrap_or_clone(fork)));
+                                    }
+                                }
                                 if !wrote.is_empty() {
                                     Arc::make_mut(target).install_tasks_reporting(base, wrote, out);
                                 }
-                            });
+                            }));
                         }
                     })*
                 });
@@ -2061,7 +2060,7 @@ impl DbIndex {
             ($($domain:ident),*; $($field:ident),*) => {
                 rayon::scope(|scope| {
                     $(if let Some(domain) = Arc::get_mut(&mut self.$domain) {
-                        scope.spawn(move |_| cow_shards::TaskFork::flatten(domain));
+                        crate::par::spawn(scope, Box::new(|| cow_shards::TaskFork::flatten(domain)));
                     })*
                 });
                 $(cow_shards::TaskFork::flatten(&mut self.$field);)*

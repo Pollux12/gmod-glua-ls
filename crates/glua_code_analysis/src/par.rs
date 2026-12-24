@@ -14,6 +14,12 @@ fn for_each_index(len: usize, min_len: usize, f: &(dyn Fn(usize) + Sync)) {
     (0..len).into_par_iter().with_min_len(min_len).for_each(f);
 }
 
+/// Runs `job` on `scope`'s pool. Boxed, so each caller compiles its own job
+/// and none of the scheduling.
+pub(crate) fn spawn<'scope>(scope: &rayon::Scope<'scope>, job: Box<dyn FnOnce() + Send + 'scope>) {
+    scope.spawn(move |_| job());
+}
+
 /// A buffer whose elements each belong to one index of a loop.
 struct Elements<T>(*mut T);
 
