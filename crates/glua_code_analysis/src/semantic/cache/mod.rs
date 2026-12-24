@@ -137,12 +137,37 @@ pub enum VarRefCacheRootKey {
     SelfRef(LuaDeclId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VarRefCacheKey {
     VarRef(LuaDeclId),
     SelfRef(LuaDeclId),
     IndexRef(VarRefCacheRootKey, ArcIntern<SmolStr>),
     GlobalName(ArcIntern<SmolStr>),
+}
+
+impl std::hash::Hash for VarRefCacheKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::VarRef(id) => {
+                0u8.hash(state);
+                id.hash(state);
+            }
+            Self::SelfRef(id) => {
+                1u8.hash(state);
+                id.hash(state);
+            }
+            Self::IndexRef(root, path) => {
+                2u8.hash(state);
+                root.hash(state);
+                (std::ptr::from_ref(path.as_ref()) as usize).hash(state);
+            }
+            Self::GlobalName(name) => {
+                3u8.hash(state);
+                (std::ptr::from_ref(name.as_ref()) as usize).hash(state);
+            }
+        }
+    }
 }
 
 impl From<&VarRefRootId> for VarRefCacheRootKey {

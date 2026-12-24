@@ -61,11 +61,8 @@ pub fn infer_name_expr(
         .get_local_reference(&file_id)
         .and_then(|file_ref| file_ref.get_decl_id(&range));
 
-    let reads_local = decl_id.is_some_and(|id| {
-        db.get_decl_index()
-            .get_decl(&id)
-            .is_some_and(|decl| decl.is_local())
-    });
+    let decl = decl_id.and_then(|id| db.get_decl_index().get_decl(&id));
+    let reads_local = decl.is_some_and(LuaDecl::is_local);
     // A loader-created scratch slot is local to the loaded file's
     // execution context. A same-spelled lexical local still takes precedence.
     if !reads_local
@@ -89,10 +86,7 @@ pub fn infer_name_expr(
     });
 
     let result = if let Some(decl_id) = decl_id {
-        if db
-            .get_decl_index()
-            .get_decl(&decl_id)
-            .is_some_and(LuaDecl::is_global)
+        if decl.is_some_and(LuaDecl::is_global)
             && let Some(class_decl_id) =
                 resolve_global_singleton_scripted_type_decl_id(db, cache, name)
         {
