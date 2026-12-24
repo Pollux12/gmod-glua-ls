@@ -47,6 +47,7 @@ pub(crate) enum FlowLink {
     Assignment(AssignVarHint),
     Condition,
     Call,
+    Function,
     Other,
 }
 
@@ -66,6 +67,7 @@ impl PackedFlowNode {
             Self::TAG_ASSIGN_MIXED => FlowLink::Assignment(AssignVarHint::Mixed),
             Self::TAG_TRUE_CONDITION | Self::TAG_FALSE_CONDITION => FlowLink::Condition,
             Self::TAG_CALL => FlowLink::Call,
+            Self::TAG_IMPL_FUNC => FlowLink::Function,
             _ => FlowLink::Other,
         };
         Some((link, FlowId(self.antecedent)))

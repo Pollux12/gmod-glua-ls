@@ -699,8 +699,10 @@ pub fn bind_func_stat(binder: &mut FlowBinder, func_stat: LuaFuncStat, current: 
 
     bind_each_child(binder, LuaAst::LuaFuncStat(func_stat.clone()), current);
 
+    let assignment_flow_info = collect_assignment_flow_info(binder, &[func_name]);
     let func_kind = FlowNodeKind::ImplFunc(func_stat.to_ptr());
     let flow_id = binder.create_node_with_slot(func_kind, func_stat.syntax().raw_slot());
+    binder.set_assignment_flow_info(flow_id, assignment_flow_info);
     binder.add_antecedent(flow_id, current);
 
     flow_id

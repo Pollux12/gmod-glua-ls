@@ -108,6 +108,7 @@ impl<'a> FlowSkip<'a> {
                         && !info.may_narrow_realm
                         && !condition_reaches_var_ref(info, self.var_ref_id, || self.decl_name())
                 }),
+            FlowLink::Function => self.function_passes(flow_id),
             FlowLink::Call | FlowLink::Other => false,
         };
         passes.then_some(antecedent)
@@ -134,6 +135,29 @@ impl<'a> FlowSkip<'a> {
             }
         };
         leaves_var && !self.names_computed_entry()
+    }
+
+    /// Whether the function statement `flow_id` declares another variable. It
+    /// lists no target when it declares a global under a bare name.
+    fn function_passes(&self, flow_id: FlowId) -> bool {
+        let info = self
+            .tree
+            .assignment_flow_info_near(flow_id, &self.assignment_cursor);
+        match self.var_ref_id {
+            VarRefId::IndexRef(_, path) => info.is_none_or(|info| {
+                !info.has_unknown_index_target && !info.index_paths.contains(path)
+            }),
+            _ => {
+                let decl_id = self.var_ref_id.get_decl_id_ref();
+                info.is_some_and(|info| {
+                    !info.has_other_name_target
+                        && info
+                            .name_targets
+                            .iter()
+                            .all(|target| Some(target.decl_id) != decl_id)
+                })
+            }
+        }
     }
 
     fn decl_name(&self) -> Option<&'a str> {

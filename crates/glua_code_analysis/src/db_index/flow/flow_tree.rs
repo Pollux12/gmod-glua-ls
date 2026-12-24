@@ -947,7 +947,10 @@ impl FlowTree {
                     // Branches fork at conditions, so what precedes one is
                     // followed once.
                     FlowLink::Condition if !visited.insert(current) => continue 'paths,
-                    FlowLink::Declaration(_) | FlowLink::Condition | FlowLink::Call => true,
+                    FlowLink::Declaration(_)
+                    | FlowLink::Condition
+                    | FlowLink::Call
+                    | FlowLink::Function => true,
                     FlowLink::Assignment(_) => self
                         .assignment_flow_info_near(current, &cursor)
                         .is_some_and(|info| !may_settle(info)),
@@ -1012,7 +1015,7 @@ impl FlowTree {
                     // Branches fork at conditions, so what precedes one is
                     // followed once.
                     FlowLink::Condition if !visited.insert(current) => continue 'paths,
-                    FlowLink::Condition | FlowLink::Call => true,
+                    FlowLink::Condition | FlowLink::Call | FlowLink::Function => true,
                     FlowLink::Declaration(position) => position != decl_id.position,
                     FlowLink::Assignment(_) => target_in(current).is_none(),
                     FlowLink::Pass | FlowLink::Other => false,
