@@ -410,7 +410,7 @@ fn get_call_expr_var_ref_id(
         LuaType::DocFunction(f) => f.get_ret().clone(),
         LuaType::Signature(signature_id) => db
             .get_signature_index()
-            .get(&signature_id)?
+            .get_called(&signature_id)?
             .get_return_type(),
         _ => return None,
     };

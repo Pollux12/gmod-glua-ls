@@ -628,7 +628,7 @@ fn guarded_call_require_target_name(
     let signature = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)?;
+        .get_called(&signature_id)?;
 
     let guard_arg_idx = signature.require_guard_param()?;
 
@@ -802,7 +802,7 @@ fn call_prefix_returns_type_guard(semantic_model: &SemanticModel, prefix: &LuaEx
         Ok(LuaType::Signature(signature_id)) => semantic_model
             .get_db()
             .get_signature_index()
-            .get(&signature_id)
+            .get_called(&signature_id)
             .is_some_and(|signature| matches!(signature.get_return_type(), LuaType::TypeGuard(_))),
         _ => false,
     }

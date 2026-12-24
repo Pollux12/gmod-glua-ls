@@ -1375,12 +1375,13 @@ fn net_call_role(
     call_expr: &LuaCallExpr,
     signature_id: LuaSignatureId,
 ) -> Option<NetCallRole> {
-    let signature = db.get_signature_index().get(&signature_id)?;
+    let index = db.get_signature_index();
+    let traits = index.get_traits(&signature_id)?;
     let call_arg_idx = |param_idx| {
         param_idx_to_call_arg_idx(
             param_idx,
             call_expr.is_colon_call(),
-            signature.is_colon_define,
+            traits.is_colon_define(),
         )
     };
 
@@ -1391,7 +1392,11 @@ fn net_call_role(
     if let Some(descriptor) = crate::db_index::signature_net_payload(db, signature_id) {
         return Some(NetCallRole::Payload(descriptor));
     }
+    if !traits.has_call_arg_roles() {
+        return None;
+    }
 
+    let signature = index.get_declared(&signature_id)?;
     for param_idx in 0..signature.params.len() {
         let Some(role) = crate::db_index::find_best_call_arg_role_for_param(
             signature,
@@ -1422,12 +1427,15 @@ fn bits_param_idx(
     call_expr: &LuaCallExpr,
     signature_id: LuaSignatureId,
 ) -> Option<usize> {
-    let signature = db.get_signature_index().get(&signature_id)?;
+    let traits = db.get_signature_index().get_traits(&signature_id)?;
+    if !traits.has_call_arg_roles() {
+        return None;
+    }
     let param_idx = crate::db_index::signature_net_bits_param_idx(db, signature_id)?;
     param_idx_to_call_arg_idx(
         param_idx,
         call_expr.is_colon_call(),
-        signature.is_colon_define,
+        traits.is_colon_define(),
     )
 }
 

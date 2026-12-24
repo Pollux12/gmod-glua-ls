@@ -1,4 +1,5 @@
 mod async_state;
+mod called;
 mod gmod_domains;
 #[allow(clippy::module_inception)]
 mod signature;
@@ -10,6 +11,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
 
 pub use async_state::AsyncState;
+pub use called::{CalledSignature, SignatureTraits};
 pub use gmod_domains::{
     GMOD_ATTR_EXHAUSTIVE_TYPE_GUARD, signature_is_exhaustive_type_guard,
     signature_is_type_classifier,
@@ -396,14 +398,32 @@ impl LuaSignatureIndex {
             .is_some_and(LuaSignature::returns_never)
     }
 
-    /// Whether `signature_id` takes special-call params. Records a read of
-    /// that alone, so what inference later resolves for the signature leaves
+    /// The traits of `signature_id`. Records a read of those alone, so what
+    /// inference later resolves for the signature, and a parameter that
+    /// changes none of them, leave the reader standing.
+    pub fn get_traits(&self, signature_id: &LuaSignatureId) -> Option<SignatureTraits<'_>> {
+        derivation::note_signature_traits_read(*signature_id);
+        self.signatures.get(signature_id).map(LuaSignature::traits)
+    }
+
+    /// `signature_id`'s signature for a reader of what calling it yields.
+    /// Unless its parameters can decide that, records a read of the signature
+    /// without its parameter list, so a parameter that comes or goes leaves
     /// the reader standing.
+    pub fn get_called(&self, signature_id: &LuaSignatureId) -> Option<CalledSignature<'_>> {
+        let signature = self.signatures.get(signature_id);
+        if signature.is_some_and(LuaSignature::params_decide_result) {
+            derivation::note_signature_read(*signature_id);
+        } else {
+            derivation::note_signature_call_read(*signature_id);
+        }
+        signature.map(|signature| CalledSignature::new(*signature_id, signature))
+    }
+
+    /// Whether `signature_id` takes special-call params.
     pub fn has_special_call_params(&self, signature_id: &LuaSignatureId) -> bool {
-        derivation::note_special_call_signature_read(*signature_id);
-        self.signatures
-            .get(signature_id)
-            .is_some_and(LuaSignature::has_special_call_params)
+        self.get_traits(signature_id)
+            .is_some_and(|traits| traits.has_special_call_params())
     }
 
     pub fn get_mut(&mut self, signature_id: &LuaSignatureId) -> Option<&mut LuaSignature> {
@@ -939,11 +959,17 @@ impl LuaSignatureIndex {
                 }
                 derivation::fingerprint_of(&(signature, local_func_decl))
             }
-            FactKey::SpecialCallSignature(signature_id) => self
+            FactKey::SignatureTraits(signature_id) => self
                 .signatures
                 .get(signature_id)
                 .map_or(derivation::ABSENT, |signature| {
-                    derivation::fingerprint_of(&signature.has_special_call_params())
+                    derivation::fingerprint_of(&signature.traits())
+                }),
+            FactKey::SignatureCall(signature_id) => self
+                .signatures
+                .get(signature_id)
+                .map_or(derivation::ABSENT, |signature| {
+                    derivation::fingerprint_of(&signature.outcome(*signature_id))
                 }),
             FactKey::SignatureReturnsNever(signature_id) => self
                 .signatures

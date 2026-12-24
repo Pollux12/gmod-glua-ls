@@ -181,12 +181,14 @@ fn callee_constrains_params(semantic_model: &SemanticModel, call_expr: &LuaCallE
         Ok(LuaType::Signature(signature_id)) => semantic_model
             .get_db()
             .get_signature_index()
-            .get(&signature_id)
+            .get_called(&signature_id)
             .is_some_and(|signature| {
-                signature
-                    .param_docs
-                    .values()
-                    .any(|param_info| is_constrained_param(&param_info.type_ref))
+                signature.params_decide_result()
+                    && signature
+                        .with_params()
+                        .param_docs
+                        .values()
+                        .any(|param_info| is_constrained_param(&param_info.type_ref))
                     || signature
                         .overloads()
                         .iter()

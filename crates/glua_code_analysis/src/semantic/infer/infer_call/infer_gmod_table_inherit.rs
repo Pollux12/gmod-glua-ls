@@ -6,9 +6,9 @@ use glua_parser::{
 };
 
 use crate::{
-    DbIndex, InFiled, LuaFunctionType, LuaInferCache, LuaInstanceKind, LuaInstanceType,
-    LuaMemberKey, LuaObjectType, LuaSignatureId, LuaType, find_signature_attribute_use, infer_expr,
-    semantic::decl::value::local_initializer_expr,
+    CalledSignature, DbIndex, InFiled, LuaFunctionType, LuaInferCache, LuaInstanceKind,
+    LuaInstanceType, LuaMemberKey, LuaObjectType, LuaSignatureId, LuaType,
+    find_signature_attribute_use, infer_expr, semantic::decl::value::local_initializer_expr,
 };
 
 type Fields = BTreeMap<LuaMemberKey, LuaType>;
@@ -19,22 +19,19 @@ type Fields = BTreeMap<LuaMemberKey, LuaType>;
 pub(super) fn infer_inherit_result(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature: LuaSignatureId,
+    signature: CalledSignature<'_>,
     func: &LuaFunctionType,
     call: &LuaCallExpr,
 ) -> Option<LuaType> {
-    if func.get_ret() != &LuaType::Table
-        || func.get_params().len() != 2
-        || call.is_colon_call()
-        || !db.get_emmyrc().gmod.enabled
-    {
+    if func.get_ret() != &LuaType::Table || call.is_colon_call() || !db.get_emmyrc().gmod.enabled {
         return None;
     }
-    let attribute = find_signature_attribute_use(db, signature, "builtin_alias")?;
+    let attribute = find_signature_attribute_use(db, signature.id(), "builtin_alias")?;
     let alias = attribute
         .get_param_by_name("name")
         .or_else(|| attribute.args.first().and_then(|(_, ty)| ty.as_ref()))?;
     if !matches!(alias, LuaType::StringConst(name) | LuaType::DocStringConst(name) if name.as_str() == "table.Inherit")
+        || signature.with_params().params.len() != 2
     {
         return None;
     }

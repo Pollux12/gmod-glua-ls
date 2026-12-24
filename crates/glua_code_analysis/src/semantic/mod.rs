@@ -249,10 +249,9 @@ fn declared_call_contract_authority(
         LuaType::DocFunction(_) => true,
         LuaType::Signature(signature_id) => {
             db.get_signature_index()
-                .get(signature_id)
+                .get_called(signature_id)
                 .is_some_and(|signature| {
-                    signature.resolve_return == crate::SignatureReturnStatus::DocResolve
-                        && !signature.return_docs.is_empty()
+                    signature.has_documented_return() && !signature.return_docs().is_empty()
                 })
                 || infer::signature_call_selects_declared_overload(
                     db,

@@ -6,16 +6,17 @@ use glua_parser::{
 };
 
 use crate::{
-    DbIndex, FileId, FlowNode, FlowTree, GMOD_ATTR_SELF_GUARD, GMOD_DOMAIN_SCRIPTED_CLASS,
-    GMOD_ROLE_SCRIPTED_BASED_ON, GMOD_ROLE_SCRIPTED_CLASS_NAME, InFiled, InferFailReason,
-    InferGuard, LuaAliasCallKind, LuaAliasCallType, LuaFunctionType, LuaGuardedParam,
-    LuaInferCache, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureCast,
-    LuaSignatureId, LuaType, TypeOps, check_type_compact, find_best_direct_call_arg_role_for_param,
-    find_signature_attribute_use, infer_call_expr_func, infer_expr,
+    CalledSignature, DbIndex, FileId, FlowNode, FlowTree, GMOD_ATTR_SELF_GUARD,
+    GMOD_DOMAIN_SCRIPTED_CLASS, GMOD_ROLE_SCRIPTED_BASED_ON, GMOD_ROLE_SCRIPTED_CLASS_NAME,
+    InFiled, InferFailReason, InferGuard, LuaAliasCallKind, LuaAliasCallType, LuaFunctionType,
+    LuaGuardedParam, LuaInferCache, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId,
+    LuaSignatureCast, LuaSignatureId, LuaType, TypeOps, check_type_compact,
+    find_best_direct_call_arg_role_for_param, find_signature_attribute_use, infer_expr,
     semantic::{
         SemanticDeclGuard, SemanticDeclLevel,
         infer::{
             VarRefId,
+            infer_call::infer_call_return,
             infer_index::infer_member_by_member_key,
             narrow::{
                 ResultTypeOrContinue, call_var_ref_root,
@@ -186,8 +187,8 @@ fn get_type_at_call_expr_by_function_type(
             });
             let signature_cast = prefix_signature_id.and_then(|signature_id| {
                 db.get_signature_index()
-                    .get(&signature_id)
-                    .and_then(|signature| signature.return_cast.as_deref())
+                    .get_called(&signature_id)
+                    .and_then(|signature| signature.return_cast())
                     .map(|cast| (cast, signature_id))
             });
             let return_type = f.get_ret();
@@ -201,7 +202,7 @@ fn get_type_at_call_expr_by_function_type(
                         var_ref_id,
                         flow_node,
                         call_expr.clone(),
-                        f,
+                        GuardFunction::Function(&f),
                         signature_cast,
                         prefix_signature_id
                             .is_some_and(|id| signature_is_exhaustive_type_guard(db, id)),
@@ -232,12 +233,12 @@ fn get_type_at_call_expr_by_function_type(
             type_guard_result
         }
         LuaType::Signature(signature_id) => {
-            let Some(signature) = db.get_signature_index().get(&signature_id) else {
+            let Some(signature) = db.get_signature_index().get_called(&signature_id) else {
                 return Ok(ResultTypeOrContinue::Continue);
             };
 
             let ret = signature.get_return_type();
-            let signature_cast = signature.return_cast.as_deref();
+            let signature_cast = signature.return_cast();
             let is_valid_guard =
                 call_prefix_signature_is_valid_guard(db, cache, &call_expr_ref, signature_id);
             let mut type_guard_did_not_apply = false;
@@ -254,7 +255,7 @@ fn get_type_at_call_expr_by_function_type(
                         var_ref_id,
                         flow_node,
                         call_expr.clone(),
-                        signature.to_doc_func_type(),
+                        GuardFunction::Signature(signature),
                         signature_cast.map(|cast| (cast, signature_id)),
                         signature_is_exhaustive_type_guard(db, signature_id),
                         is_valid_guard,
@@ -438,11 +439,12 @@ fn try_inferred_positive_guard(
     {
         return Ok(None);
     }
-    let Some(signature) = db.get_signature_index().get(&signature_id) else {
+    let Some(signature) = db.get_signature_index().get_traits(&signature_id) else {
         return Ok(None);
     };
     let Some(narrowed_type) = guard.narrowed.iter().find_map(|param| {
-        let argument = call_arg_expr_for_param(call_expr, signature, param.param_idx)?;
+        let argument =
+            call_arg_expr_for_param(call_expr, signature.is_colon_define(), param.param_idx)?;
         let argument_ref_id = get_var_expr_var_ref_id(db, cache, argument.clone())?;
         (argument_ref_id == *var_ref_id
             || can_narrow_type_guard_through_decl_alias(
@@ -490,9 +492,10 @@ fn guarded_param_type(
     signature_id: LuaSignatureId,
     params: &[LuaGuardedParam],
 ) -> Option<LuaType> {
-    let signature = db.get_signature_index().get(&signature_id)?;
+    let signature = db.get_signature_index().get_traits(&signature_id)?;
     params.iter().find_map(|param| {
-        let argument = call_arg_expr_for_param(call_expr, signature, param.param_idx)?;
+        let argument =
+            call_arg_expr_for_param(call_expr, signature.is_colon_define(), param.param_idx)?;
         let argument_ref_id = get_var_expr_var_ref_id(db, cache, argument.clone())?;
         (argument_ref_id == *var_ref_id
             || can_narrow_type_guard_through_decl_alias(
@@ -778,7 +781,11 @@ fn scripted_base_test_args(
     call_expr: &LuaCallExpr,
 ) -> Option<(LuaExpr, LuaExpr)> {
     let signature_id = get_call_prefix_signature_id(db, cache, call_expr)?;
-    let signature = db.get_signature_index().get(&signature_id)?;
+    let index = db.get_signature_index();
+    if !index.get_traits(&signature_id)?.has_call_arg_roles() {
+        return None;
+    }
+    let signature = index.get_declared(&signature_id)?;
     let arg_with_role = |role: &str| {
         let param_idx = (0..signature.params.len()).find(|&param_idx| {
             find_best_direct_call_arg_role_for_param(
@@ -789,7 +796,7 @@ fn scripted_base_test_args(
             )
             .is_some()
         })?;
-        call_arg_expr_for_param(call_expr, signature, param_idx)
+        call_arg_expr_for_param(call_expr, signature.is_colon_define, param_idx)
     };
     Some((
         arg_with_role(GMOD_ROLE_SCRIPTED_CLASS_NAME)?,
@@ -845,10 +852,10 @@ fn any_member_returns_self_class_name(db: &DbIndex, index_expr: &LuaIndexExpr) -
 /// The argument `call_expr` passes for parameter `param_idx`.
 fn call_arg_expr_for_param(
     call_expr: &LuaCallExpr,
-    signature: &crate::LuaSignature,
+    is_colon_define: bool,
     param_idx: usize,
 ) -> Option<LuaExpr> {
-    let argument_idx = match (call_expr.is_colon_call(), signature.is_colon_define) {
+    let argument_idx = match (call_expr.is_colon_call(), is_colon_define) {
         (false, true) => Some(param_idx + 1),
         (true, false) => param_idx.checked_sub(1),
         _ => Some(param_idx),
@@ -966,7 +973,14 @@ fn is_member_guard_callee(
         _ => return false,
     };
 
-    let Some(signature) = db.get_signature_index().get_declared(&signature_id) else {
+    let index = db.get_signature_index();
+    if !index
+        .get_traits(&signature_id)
+        .is_some_and(|traits| traits.has_call_arg_roles())
+    {
+        return false;
+    }
+    let Some(signature) = index.get_declared(&signature_id) else {
         return false;
     };
 
@@ -1095,6 +1109,29 @@ fn contains_callable_member_type(member_type: &LuaType) -> bool {
     }
 }
 
+/// The function a type guard call calls.
+#[derive(Clone, Copy)]
+enum GuardFunction<'a> {
+    Function(&'a Arc<LuaFunctionType>),
+    Signature(CalledSignature<'a>),
+}
+
+impl GuardFunction<'_> {
+    fn get_return_type(self) -> LuaType {
+        match self {
+            Self::Function(function) => function.get_ret().clone(),
+            Self::Signature(signature) => signature.get_return_type(),
+        }
+    }
+
+    fn to_type(self) -> LuaType {
+        LuaType::DocFunction(match self {
+            Self::Function(function) => Arc::clone(function),
+            Self::Signature(signature) => signature.with_params().to_doc_func_type(),
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_type_at_call_expr_by_type_guard(
     db: &DbIndex,
@@ -1104,7 +1141,7 @@ fn get_type_at_call_expr_by_type_guard(
     var_ref_id: &VarRefId,
     flow_node: &FlowNode,
     call_expr: LuaCallExpr,
-    func_type: Arc<LuaFunctionType>,
+    function: GuardFunction<'_>,
     signature_cast: Option<(&LuaSignatureCast, LuaSignatureId)>,
     is_exhaustive_type_guard: bool,
     is_valid_guard: bool,
@@ -1132,7 +1169,7 @@ fn get_type_at_call_expr_by_type_guard(
         return Ok(ResultTypeOrContinue::Continue);
     }
 
-    let Some(guard_type) = call_type_guard_type(db, cache, &call_expr, func_type, is_valid_guard)?
+    let Some(guard_type) = call_type_guard_type(db, cache, &call_expr, function, is_valid_guard)?
     else {
         return Ok(ResultTypeOrContinue::Continue);
     };
@@ -1230,22 +1267,18 @@ fn call_type_guard_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     call_expr: &LuaCallExpr,
-    func_type: Arc<LuaFunctionType>,
+    function: GuardFunction<'_>,
     is_valid_guard: bool,
 ) -> Result<Option<LuaType>, InferFailReason> {
-    let mut return_type = func_type.get_ret().clone();
+    let mut return_type = function.get_return_type();
     if return_type.contain_tpl() {
-        let call_expr_type = LuaType::DocFunction(func_type);
-        let inst_func = infer_call_expr_func(
+        return_type = infer_call_return(
             db,
             cache,
             call_expr.clone(),
-            call_expr_type,
+            function.to_type(),
             &InferGuard::new(),
-            None,
         )?;
-
-        return_type = inst_func.get_ret().clone();
     }
 
     let guard_type = match return_type {
@@ -1300,14 +1333,15 @@ fn asserted_type_by_function_type(
         }
         return Some(asserted);
     }
-    let (function, signature_id) = match function_type {
+    let (function, signature_id) = match &function_type {
         LuaType::Signature(id) => (
-            db.get_signature_index().get(&id)?.to_doc_func_type(),
-            Some(id),
+            GuardFunction::Signature(db.get_signature_index().get_called(id)?),
+            Some(*id),
         ),
-        LuaType::DocFunction(function) => {
-            (function, get_call_prefix_signature_id(db, cache, call_expr))
-        }
+        LuaType::DocFunction(function) => (
+            GuardFunction::Function(function),
+            get_call_prefix_signature_id(db, cache, call_expr),
+        ),
         _ => return None,
     };
     if signature_id.is_some_and(|id| call_prefix_signature_is_valid_guard(db, cache, call_expr, id))
@@ -1330,12 +1364,12 @@ fn asserted_type_by_function_type(
         return Some(typ);
     }
     let id = signature_id?;
-    let signature = db.get_signature_index().get(&id)?;
+    let signature = db.get_signature_index().get_called(&id)?;
     if let Some(guard) = db.get_signature_index().inferred_positive_guard(&id)
         && let Some(param) = guard.narrowed.iter().find(|param| {
             targets_var(
                 cache,
-                call_arg_expr_for_param(call_expr, signature, param.param_idx),
+                call_arg_expr_for_param(call_expr, signature.is_colon_define(), param.param_idx),
             )
         })
         && !param.narrowed_type.is_any()
@@ -1343,7 +1377,7 @@ fn asserted_type_by_function_type(
     {
         return Some(param.narrowed_type.clone());
     }
-    let cast = signature.return_cast.as_deref()?;
+    let cast = signature.return_cast()?;
     let target = if cast.name == "self" {
         signature_self_target_expr(db, call_expr, id)
     } else {
@@ -1581,14 +1615,14 @@ pub(crate) fn presence_guard_target(
                     &mut rustc_hash::FxHashSet::default(),
                 )
         })
-        && let Some(signature) = db.get_signature_index().get(&signature_id)
+        && let Some(signature) = db.get_signature_index().get_traits(&signature_id)
     {
-        return call_arg_expr_for_param(call_expr, signature, param.param_idx);
+        return call_arg_expr_for_param(call_expr, signature.is_colon_define(), param.param_idx);
     }
     let guards_presence = call_prefix_signature_is_valid_guard(db, cache, call_expr, signature_id)
         || db
             .get_signature_index()
-            .get(&signature_id)
+            .get_called(&signature_id)
             .is_some_and(|signature| {
                 matches!(signature.get_return_type(), LuaType::TypeGuard(guard)
                     if !guard.contain_tpl()
@@ -1988,7 +2022,11 @@ fn signature_self_target_expr(
             return None;
         };
         prefix.get_prefix_expr()
-    } else if db.get_signature_index().get(&signature_id)?.is_colon_define {
+    } else if db
+        .get_signature_index()
+        .get_traits(&signature_id)?
+        .is_colon_define()
+    {
         call_expr.get_args_list()?.get_args().next()
     } else {
         None

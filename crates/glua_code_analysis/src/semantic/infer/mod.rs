@@ -380,7 +380,7 @@ fn infer_metamethod_result(
     };
     match metamethod {
         LuaType::Signature(signature_id) => {
-            let signature = db.get_signature_index().get(&signature_id)?;
+            let signature = db.get_signature_index().get_called(&signature_id)?;
             Some(if signature.is_resolve_return() {
                 Ok(first_value(db, signature.get_return_type()))
             } else {

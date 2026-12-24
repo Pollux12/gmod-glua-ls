@@ -341,6 +341,61 @@ end
         }
     }
 
+    /// The parameter list says nothing about what a call yields, so only the
+    /// call's own evidence for the parameters is read again, and the checks of
+    /// its arguments.
+    #[test]
+    fn adding_a_parameter_re_runs_no_statement_that_uses_the_result() {
+        let mut workspace = cityrp_workspace();
+        let caller = workspace.ws.def_file(
+            "gamemodes/cityrp/gamemode/core/sv_speed.lua",
+            "local speed = cityrp.GetConfig(\"Walk Speed\")\nif cityrp.GetConfig(\"Sprint\") then\n    local sprint = speed\nend\n",
+        );
+        workspace.ws.enable_full_diagnostic();
+        let _ = workspace
+            .ws
+            .analysis
+            .diagnose_file(caller, tokio_util::sync::CancellationToken::new());
+
+        let edited = CONFIGURATION_TEXT.replacen(
+            "function cityrp.GetConfig(key)",
+            "function cityrp.GetConfig(key, fallback)",
+            1,
+        );
+        let uri = workspace.ws.virtual_url_generator.new_uri(CONFIGURATION);
+        let (_, stale) = workspace
+            .ws
+            .analysis
+            .update_file_by_uri(&uri, Some(edited))
+            .expect("the file is known");
+
+        assert_eq!(workspace.evaluations(DerivationKind::LocalStat), 0);
+        assert!(stale.contains(&caller));
+    }
+
+    /// A returned call is a new value each time, which its callers read; where
+    /// it stands in the function is not.
+    #[test]
+    fn a_statement_added_above_a_returned_call_re_runs_nothing_in_its_caller() {
+        const LABEL: &str = "gamemodes/cityrp/gamemode/core/sh_label.lua";
+        let mut workspace = cityrp_workspace();
+        let label = workspace.ws.def_file(
+            LABEL,
+            "function cityrp.Label()\n    return cityrp.GetConfig(\"Label\")\nend\n",
+        );
+        workspace.ws.def_file(
+            "gamemodes/cityrp/gamemode/core/sv_label.lua",
+            "local label = cityrp.Label()\n",
+        );
+
+        workspace.ws.def_file(
+            LABEL,
+            "function cityrp.Label()\n    local unused = 1\n    return cityrp.GetConfig(\"Label\")\nend\n",
+        );
+
+        assert_eq!(workspace.evaluated_files(), vec![label]);
+    }
+
     /// A caller's network flows read the summaries of the helpers they
     /// expand, so a change to another function beside the helper leaves the
     /// caller standing.

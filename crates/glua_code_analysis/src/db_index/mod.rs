@@ -762,7 +762,8 @@ impl DbIndex {
             K::Signature(_)
             | K::SignatureDecl(_)
             | K::SignatureReturnsNever(_)
-            | K::SpecialCallSignature(_)
+            | K::SignatureTraits(_)
+            | K::SignatureCall(_)
             | K::ValidGuard(_)
             | K::ValidGuardFile(_)
             | K::ValidGuardFiles

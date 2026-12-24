@@ -925,8 +925,6 @@ fn resolve_member_type(
 struct OverrideCallableShape {
     max_required_params: usize,
     has_variadic: bool,
-    callable_member_count: usize,
-    has_non_generic_callable: bool,
 }
 
 fn build_generic_arity_adapters_for_overrides(
@@ -934,16 +932,27 @@ fn build_generic_arity_adapters_for_overrides(
     typ: &LuaType,
     members: &[&crate::LuaMember],
 ) -> Option<LuaType> {
-    let override_shape = collect_override_callable_shape(db, members);
-    if override_shape.callable_member_count < 2 || !override_shape.has_non_generic_callable {
+    let member_types = overriding_member_types(db, members);
+    let callable_members = member_types
+        .iter()
+        .filter(|typ| type_has_callable(typ))
+        .count();
+    if callable_members < 2
+        || !member_types
+            .iter()
+            .any(|typ| type_has_non_generic_callable(db, typ))
+    {
         return None;
     }
-    if override_shape.max_required_params == 0 && !override_shape.has_variadic {
-        return None;
-    }
-
     let generic_callables = extract_generic_callables(db, typ);
     if generic_callables.is_empty() {
+        return None;
+    }
+    let mut override_shape = OverrideCallableShape::default();
+    for typ in member_types {
+        override_shape.add(db, typ);
+    }
+    if override_shape.max_required_params == 0 && !override_shape.has_variadic {
         return None;
     }
 
@@ -978,86 +987,79 @@ fn build_generic_arity_adapters_for_overrides(
     }
 }
 
-fn collect_override_callable_shape(
-    db: &DbIndex,
-    members: &[&crate::LuaMember],
-) -> OverrideCallableShape {
-    fn type_has_callable(typ: &LuaType) -> bool {
-        match typ {
-            LuaType::DocFunction(_) | LuaType::Signature(_) => true,
-            LuaType::Union(union_type) => union_type.types().any(type_has_callable),
-            _ => false,
-        }
-    }
+/// The settled types of those of `members` a source file defines.
+fn overriding_member_types<'a>(
+    db: &'a DbIndex,
+    members: &'a [&crate::LuaMember],
+) -> Vec<&'a LuaType> {
+    members
+        .iter()
+        .filter(|member| {
+            let feature = member.get_feature();
+            feature.is_file_decl() || feature.is_file_define()
+        })
+        .filter_map(|member| {
+            Some(
+                db.get_type_index()
+                    .get_type_cache(&member.get_id().into())?
+                    .as_type(),
+            )
+        })
+        .collect()
+}
 
-    fn type_has_non_generic_callable(db: &DbIndex, typ: &LuaType) -> bool {
-        match typ {
-            LuaType::DocFunction(function_type) => !function_type.contain_tpl(),
-            LuaType::Signature(signature_id) => db
-                .get_signature_index()
-                .get(signature_id)
-                .is_some_and(|signature| {
-                    !signature.is_generic()
-                        && !signature.has_special_call_params()
-                        && !signature.to_doc_func_type().contain_tpl()
-                }),
-            LuaType::Union(union_type) => union_type
-                .types()
-                .any(|union_member| type_has_non_generic_callable(db, union_member)),
-            _ => false,
-        }
+fn type_has_callable(typ: &LuaType) -> bool {
+    match typ {
+        LuaType::DocFunction(_) | LuaType::Signature(_) => true,
+        LuaType::Union(union_type) => union_type.types().any(type_has_callable),
+        _ => false,
     }
+}
 
-    fn collect_from_type(db: &DbIndex, typ: &LuaType, shape: &mut OverrideCallableShape) {
+fn type_has_non_generic_callable(db: &DbIndex, typ: &LuaType) -> bool {
+    match typ {
+        LuaType::DocFunction(function_type) => !function_type.contain_tpl(),
+        LuaType::Signature(signature_id) => db
+            .get_signature_index()
+            .get_traits(signature_id)
+            .is_some_and(|traits| !traits.is_generic_callable()),
+        LuaType::Union(union_type) => union_type
+            .types()
+            .any(|union_member| type_has_non_generic_callable(db, union_member)),
+        _ => false,
+    }
+}
+
+impl OverrideCallableShape {
+    fn add(&mut self, db: &DbIndex, typ: &LuaType) {
         match typ {
             LuaType::DocFunction(function_type) => {
-                if function_type.is_variadic() {
-                    shape.has_variadic = true;
-                } else {
-                    shape.max_required_params = shape
-                        .max_required_params
-                        .max(function_type.get_params().len());
-                }
+                self.add_params(
+                    function_type.is_variadic(),
+                    function_type.get_params().len(),
+                );
             }
             LuaType::Signature(signature_id) => {
                 if let Some(signature) = db.get_signature_index().get_declared(signature_id) {
-                    if signature.is_vararg {
-                        shape.has_variadic = true;
-                    } else {
-                        shape.max_required_params = shape
-                            .max_required_params
-                            .max(signature.get_type_params().len());
-                    }
+                    self.add_params(signature.is_vararg, signature.params.len());
                 }
             }
             LuaType::Union(union_type) => {
                 for union_member in union_type.types() {
-                    collect_from_type(db, union_member, shape);
+                    self.add(db, union_member);
                 }
             }
             _ => {}
         }
     }
 
-    let mut shape = OverrideCallableShape::default();
-    for member in members {
-        let feature = member.get_feature();
-        if !feature.is_file_decl() && !feature.is_file_define() {
-            continue;
+    fn add_params(&mut self, is_variadic: bool, count: usize) {
+        if is_variadic {
+            self.has_variadic = true;
+        } else {
+            self.max_required_params = self.max_required_params.max(count);
         }
-        let Some(cache) = db.get_type_index().get_type_cache(&member.get_id().into()) else {
-            continue;
-        };
-        let member_type = cache.as_type();
-        if type_has_callable(member_type) {
-            shape.callable_member_count += 1;
-        }
-        if type_has_non_generic_callable(db, member_type) {
-            shape.has_non_generic_callable = true;
-        }
-        collect_from_type(db, member_type, &mut shape);
     }
-    shape
 }
 
 fn extract_generic_callables(db: &DbIndex, typ: &LuaType) -> Vec<Arc<LuaFunctionType>> {
@@ -1069,23 +1071,13 @@ fn extract_generic_callables(db: &DbIndex, typ: &LuaType) -> Vec<Arc<LuaFunction
                 }
             }
             LuaType::Signature(signature_id) => {
-                if let Some(signature) = db.get_signature_index().get(signature_id) {
-                    let function_type = Arc::new(
-                        LuaFunctionType::new(
-                            signature.async_state,
-                            signature.is_colon_define,
-                            signature.is_vararg,
-                            signature.get_type_params(),
-                            signature.get_return_type(),
-                        )
-                        .with_optional_params(signature.get_param_optional_flags()),
-                    );
-                    if signature.is_generic()
-                        || signature.has_special_call_params()
-                        || function_type.contain_tpl()
-                    {
-                        out.push(function_type);
-                    }
+                let index = db.get_signature_index();
+                if index
+                    .get_traits(signature_id)
+                    .is_some_and(|traits| traits.is_generic_callable())
+                    && let Some(signature) = index.get(signature_id)
+                {
+                    out.push(signature.to_doc_func_type());
                 }
             }
             LuaType::Union(union_type) => {
@@ -1108,12 +1100,8 @@ fn prune_non_generic_callables_for_adapter_merge(db: &DbIndex, typ: &LuaType) ->
             LuaType::DocFunction(function_type) => function_type.contain_tpl(),
             LuaType::Signature(signature_id) => db
                 .get_signature_index()
-                .get(signature_id)
-                .is_some_and(|signature| {
-                    signature.is_generic()
-                        || signature.has_special_call_params()
-                        || signature.to_doc_func_type().contain_tpl()
-                }),
+                .get_traits(signature_id)
+                .is_some_and(|traits| traits.is_generic_callable()),
             _ => false,
         }
     }

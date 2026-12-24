@@ -11,7 +11,7 @@ use smol_str::SmolStr;
 use crate::db_index::signature::async_state::AsyncState;
 use crate::{DbIndex, LuaAttributeUse, SemanticModel, VariadicType, first_param_may_not_self};
 use crate::{
-    FileId,
+    FileId, InFiled,
     db_index::{LuaFunctionType, LuaMemberKey, LuaType},
 };
 
@@ -142,7 +142,7 @@ impl fmt::Debug for ParamDocs {
 }
 
 /// Parameter/return relations inferred from a function body.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct SignatureFacts {
     require_guard_param: Option<usize>,
     nil_return_guard_params: Vec<usize>,
@@ -159,6 +159,36 @@ struct SignatureFacts {
     /// which each call of it evaluates anew, relative to the function's start
     /// so a shift of its file leaves the fact unchanged.
     fresh_returned_values: Vec<TextRange>,
+}
+
+impl SignatureFacts {
+    /// The facts a call of the signature `id` observes. The table its instance
+    /// is made of is a value the call yields, so it is named by where it
+    /// stands, as the types of the return name theirs. The values the return
+    /// names are left to [`LuaSignature::returned_freshness`].
+    fn of_result(&self, id: LuaSignatureId) -> impl Hash + '_ {
+        (
+            (
+                self.require_guard_param,
+                &self.nil_return_guard_params,
+                self.direct_param_return_alias,
+                &self.class_name_param_return_alias,
+                self.returns_receiver,
+            ),
+            self.instance_return_alias.as_ref().map(|alias| {
+                (
+                    &alias.metatable,
+                    alias.index_is_metatable_field,
+                    alias
+                        .table
+                        .map(|table| InFiled::new(id.get_file_id(), table + id.get_position())),
+                    &alias.field_params,
+                )
+            }),
+            &self.falsy_param_nil_free_return_slots,
+            &self.falsy_param_return_aliases,
+        )
+    }
 }
 
 /// A function whose every return is a table given the metatable `metatable`
@@ -303,6 +333,31 @@ impl LuaSignature {
             self.params_filled_from_slot,
             self.receiver_filled_from_slot,
             self.calls_param,
+        )
+    }
+
+    /// What a read of what calling the signature yields observes; see
+    /// [`crate::db_index::derivation::FactKey::SignatureCall`].
+    pub(crate) fn outcome(&self, id: LuaSignatureId) -> impl Hash + '_ {
+        (
+            self.doc_extras.is_some().then(|| {
+                (
+                    self.generic_params(),
+                    self.overloads(),
+                    self.out_params(),
+                    self.nodiscard(),
+                )
+            }),
+            &self.return_docs,
+            &self.resolve_return,
+            self.is_colon_define,
+            self.is_member_define,
+            self.async_state,
+            self.return_filled_from_slot,
+            self.facts.as_deref().map(|facts| facts.of_result(id)),
+            self.returned_freshness(id),
+            &self.return_cast,
+            self.params_decide_result(),
         )
     }
 }

@@ -5481,10 +5481,21 @@ impl ReaderGraph {
     pub(crate) fn producers_of_fact(
         &self,
         key: &FactKey,
-    ) -> impl Iterator<Item = DerivationId> + '_ {
+    ) -> impl Iterator<Item = DerivationId> + use<'_> {
         let hash = HashedKey::hash_fact(key) as u32;
         self.producers_at(self.table.find_hashed(key, hash))
             .chain(self.own_source_of(key, hash))
+    }
+
+    /// The derivations a reader of `key` rests on: those that write it, and
+    /// those that write the key it is read out of (see [`FactKey::base`]).
+    pub(crate) fn suppliers_of_fact(
+        &self,
+        key: &FactKey,
+    ) -> impl Iterator<Item = DerivationId> + '_ {
+        let base = key.base().map(|base| self.producers_of_fact(&base));
+        self.producers_of_fact(key)
+            .chain(base.into_iter().flatten())
     }
 
     /// The derivations other than a source layer that write `key`.

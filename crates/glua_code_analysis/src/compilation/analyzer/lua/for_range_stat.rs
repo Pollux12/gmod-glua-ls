@@ -452,7 +452,7 @@ fn find_tpl_id_in_type(typ: &LuaType) -> Option<GenericTplId> {
 fn callable_returns_variadic(db: &DbIndex, typ: &LuaType) -> bool {
     match typ {
         LuaType::Signature(sig_id) => {
-            let Some(sig) = db.get_signature_index().get(sig_id) else {
+            let Some(sig) = db.get_signature_index().get_called(sig_id) else {
                 return false;
             };
             sig.is_resolve_return()

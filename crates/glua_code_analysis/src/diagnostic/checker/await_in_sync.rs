@@ -74,8 +74,8 @@ fn get_type_async_state(semantic_model: &SemanticModel, typ: &LuaType) -> Direct
         LuaType::Signature(signature_id) => {
             let async_state = db
                 .get_signature_index()
-                .get(signature_id)
-                .map(|signature| signature.async_state)
+                .get_called(signature_id)
+                .map(|signature| signature.async_state())
                 .unwrap_or(AsyncState::None);
             DirectCallAsyncState::Known(async_state)
         }

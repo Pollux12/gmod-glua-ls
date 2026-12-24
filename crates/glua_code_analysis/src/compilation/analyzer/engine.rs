@@ -2998,13 +2998,13 @@ impl Engine {
         let graph = db.reader_graph();
         let mut reaches = FxHashMap::<DerivationId, Vec<DerivationId>>::default();
         for (reader, key) in queued {
-            let before = graph
-                .find_slot(&key)
-                .and_then(|slot| produced_before.get(&slot))
-                .into_iter()
+            let before = std::iter::once(key.clone())
+                .chain(key.base().map(HashedKey::new))
+                .filter_map(|key| graph.find_slot(&key))
+                .filter_map(|slot| produced_before.get(&slot))
                 .flatten()
                 .copied();
-            for producer in graph.producers(&key).chain(before) {
+            for producer in graph.suppliers_of_fact(&key).chain(before) {
                 if producer != reader && ran.contains(&producer) {
                     reaches.entry(reader).or_default().push(producer);
                 }
@@ -3306,8 +3306,7 @@ impl Engine {
                 // supplies any more.
                 self.net_moved(db, member, moved)
                     && (self.removed_outputs.contains_key(&moved.key) || {
-                        let key = HashedKey::new(moved.key.clone());
-                        let mut producers = graph.producers(&key).peekable();
+                        let mut producers = graph.suppliers_of_fact(&moved.key).peekable();
                         producers.peek().is_none()
                             || producers.any(|producer| lp.binary_search(&producer).is_err())
                     })
@@ -3736,10 +3735,8 @@ impl Engine {
             let mut edges = FxHashMap::<String, usize>::default();
             for member in lp {
                 for key in graph.reads_of(*member) {
-                    let base = key.base().map(HashedKey::new);
                     let closes = graph
-                        .producers_of_fact(key)
-                        .chain(base.iter().flat_map(|base| graph.producers(base)))
+                        .suppliers_of_fact(key)
                         .any(|producer| producer != *member && members.contains(&producer));
                     if closes {
                         *edges.entry(variant_name(key)).or_default() += 1;

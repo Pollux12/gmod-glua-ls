@@ -15,10 +15,10 @@ use crate::compilation::analyzer::unresolve::get_wrapped_callable_target_expr;
 use crate::db_index::callee_signature_ids;
 use crate::semantic::{local_name_closure_signature_id, semantic_decl_signature_id};
 use crate::{
-    CacheEntry, DbIndex, InFiled, LuaArrayType, LuaFunctionType, LuaGenericType, LuaInstanceKind,
-    LuaInstanceType, LuaIntersectionType, LuaOperatorMetaMethod, LuaOperatorOwner, LuaSignature,
-    LuaSignatureId, LuaTupleType, LuaType, LuaTypeDeclId, LuaTypeFlag, LuaUnionType,
-    ReturnTypeKind, TypeVisitTrait, VariadicType,
+    CacheEntry, CalledSignature, DbIndex, InFiled, LuaArrayType, LuaDocReturnInfo, LuaFunctionType,
+    LuaGenericType, LuaInstanceKind, LuaInstanceType, LuaIntersectionType, LuaOperatorMetaMethod,
+    LuaOperatorOwner, LuaSignatureId, LuaTupleType, LuaType, LuaTypeDeclId, LuaTypeFlag,
+    LuaUnionType, ReturnTypeKind, TypeVisitTrait, VariadicType,
 };
 use crate::{GMOD_DOMAIN_CONVAR, GMOD_ROLE_REFERENCE, signature_copies_result};
 use crate::{GmodConVarKind, GmodLoadEdgeKind, GmodStateMask};
@@ -213,7 +213,45 @@ fn infer_call_alias_origin(
     }
 }
 
+/// The function `call_expr` calls when its callee is a `call_expr_type`, with
+/// what this call of it returns.
 pub fn infer_call_expr_func(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: LuaCallExpr,
+    call_expr_type: LuaType,
+    infer_guard: &InferGuardRef,
+    args_count: Option<usize>,
+) -> InferCallFuncResult {
+    if let LuaType::Signature(signature_id) = &call_expr_type {
+        crate::db_index::derivation::note_signature_read(*signature_id);
+    }
+    infer_called_func(
+        db,
+        cache,
+        call_expr,
+        call_expr_type,
+        infer_guard,
+        args_count,
+    )
+}
+
+/// What `call_expr` returns when its callee is a `call_expr_type`, whatever
+/// params the callee declares where they do not decide it.
+pub(crate) fn infer_call_return(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: LuaCallExpr,
+    call_expr_type: LuaType,
+    infer_guard: &InferGuardRef,
+) -> InferResult {
+    infer_called_func(db, cache, call_expr, call_expr_type, infer_guard, None)
+        .map(|func| func.get_ret().clone())
+}
+
+/// [`infer_call_expr_func`], but the params of a callee that is a signature
+/// may go unrecorded.
+fn infer_called_func(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     call_expr: LuaCallExpr,
@@ -408,7 +446,7 @@ fn infer_call_expr_func_miss(
             LuaType::TypeGuard(_) => Ok(func_ty),
             _ if matches!(&call_expr_type, LuaType::Signature(signature_id) if db
                 .get_signature_index()
-                .get(signature_id)
+                .get_called(signature_id)
                 .is_some_and(|signature| signature.direct_param_return_alias().is_some())) =>
             {
                 Ok(func_ty)
@@ -844,20 +882,14 @@ fn infer_doc_function(
     }
 
     if let Some(signature_id) = prefix_signature_id
-        && let Some(signature) = db.get_signature_index().get(&signature_id)
+        && let Some(signature) = db.get_signature_index().get_called(&signature_id)
         && ((signature.direct_param_return_alias().is_some()
             || signature.class_name_param_return_alias().is_some())
             || !signature.falsy_param_nil_free_return_slots().is_empty()
             || !signature.falsy_param_return_aliases().is_empty())
     {
-        let specialized = specialize_return_aliases_for_call(
-            db,
-            cache,
-            signature_id,
-            signature,
-            func,
-            &call_expr,
-        );
+        let specialized =
+            specialize_return_aliases_for_call(db, cache, signature, func, &call_expr);
         return Ok(specialize_falsy_param_returns_for_call(
             db,
             cache,
@@ -901,12 +933,11 @@ fn get_registered_convar_type_at_call(
 fn get_registered_convar_type_at_signature_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     call_expr: &LuaCallExpr,
     func: &LuaFunctionType,
 ) -> Option<LuaType> {
-    if !is_getconvar_reference_signature_call(db, signature_id, signature, call_expr) {
+    if !is_getconvar_reference_signature_call(db, signature, call_expr) {
         return None;
     }
     get_registered_convar_type_for_verified_call(db, cache, call_expr, func)
@@ -952,8 +983,7 @@ fn get_registered_convar_type_for_verified_call(
 
 fn is_getconvar_reference_signature_call(
     db: &DbIndex,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     call_expr: &LuaCallExpr,
 ) -> bool {
     let Some(prefix_expr) = call_expr.get_prefix_expr() else {
@@ -962,15 +992,20 @@ fn is_getconvar_reference_signature_call(
     if prefix_expr.syntax().text() != "GetConVar" {
         return false;
     }
-    if signature.call_arg_roles_for_param(0).iter().any(|role| {
-        role.is_direct_arg()
-            && role.domain == GMOD_DOMAIN_CONVAR
-            && role.role == GMOD_ROLE_REFERENCE
-    }) {
+    if signature
+        .with_params()
+        .call_arg_roles_for_param(0)
+        .iter()
+        .any(|role| {
+            role.is_direct_arg()
+                && role.domain == GMOD_DOMAIN_CONVAR
+                && role.role == GMOD_ROLE_REFERENCE
+        })
+    {
         return true;
     }
     db.get_vfs()
-        .get_file_path(&signature_id.get_file_id())
+        .get_file_path(&signature.id().get_file_id())
         .and_then(|path| path.to_str())
         .map(|path| path.replace('\\', "/"))
         .is_some_and(|path| path.ends_with("/lua/includes/util.lua"))
@@ -984,10 +1019,10 @@ fn is_getconvar_reference_call(
     let Some(signature_id) = signature_id else {
         return false;
     };
-    let Some(signature) = db.get_signature_index().get(&signature_id) else {
+    let Some(signature) = db.get_signature_index().get_called(&signature_id) else {
         return false;
     };
-    is_getconvar_reference_signature_call(db, signature_id, signature, call_expr)
+    is_getconvar_reference_signature_call(db, signature, call_expr)
 }
 
 fn convar_registration_is_load_available(
@@ -1094,23 +1129,17 @@ fn infer_signature_doc_function(
 ) -> InferCallFuncResult {
     let signature = db
         .get_signature_index()
-        .get(&signature_id)
+        .get_called(&signature_id)
         .ok_or(InferFailReason::None)?;
     if !signature.is_resolve_return() {
         return Err(InferFailReason::UnResolveSignatureReturn(signature_id));
     }
-    let is_generic = signature_is_generic(db, cache, &signature, &call_expr).unwrap_or(false);
+    let is_generic = signature_is_generic(db, cache, signature, &call_expr).unwrap_or(false);
     let overloads = signature.overloads();
     if overloads.is_empty() {
-        let mut fake_doc_function = LuaFunctionType::new(
-            signature.async_state,
-            signature.is_colon_define,
-            signature.is_vararg,
-            signature.get_type_params(),
-            signature.get_return_type(),
-        )
-        .with_optional_params(signature.get_param_optional_flags());
+        let mut fake_doc_function = signature.function();
         if is_generic {
+            signature.with_params();
             let instantiation = instantiate_func_generic_with_bindings(
                 db,
                 cache,
@@ -1122,7 +1151,7 @@ fn infer_signature_doc_function(
         }
 
         let fake_doc_function =
-            apply_signature_return_kinds_to_function(signature, fake_doc_function);
+            apply_signature_return_kinds_to_function(signature.return_docs(), fake_doc_function);
         let fake_doc_function =
             declared_definition_return(db, Some(signature_id), fake_doc_function);
         let fake_doc_function = specialize_nil_guarded_return_for_call(
@@ -1142,7 +1171,6 @@ fn infer_signature_doc_function(
         let fake_doc_function = specialize_return_aliases_for_call(
             db,
             cache,
-            signature_id,
             signature,
             fake_doc_function.as_ref(),
             &call_expr,
@@ -1151,7 +1179,7 @@ fn infer_signature_doc_function(
         if let Some(ret) = infer_gmod_table_inherit::infer_inherit_result(
             db,
             cache,
-            signature_id,
+            signature,
             fake_doc_function.as_ref(),
             &call_expr,
         ) {
@@ -1160,24 +1188,16 @@ fn infer_signature_doc_function(
         Ok(specialize_registered_convar_return_for_call(
             db,
             cache,
-            signature_id,
             signature,
             fake_doc_function,
             &call_expr,
         ))
     } else {
-        let mut new_overloads = signature.overloads().to_vec();
-        let fake_doc_function = LuaFunctionType::new(
-            signature.async_state,
-            signature.is_colon_define,
-            signature.is_vararg,
-            signature.get_type_params(),
-            signature.get_return_type(),
-        )
-        .with_optional_params(signature.get_param_optional_flags());
+        signature.with_params();
+        let mut new_overloads = overloads.to_vec();
         new_overloads.push(apply_signature_return_kinds_to_function(
-            signature,
-            fake_doc_function,
+            signature.return_docs(),
+            signature.function(),
         ));
 
         let main_idx = new_overloads.len() - 1;
@@ -1194,22 +1214,11 @@ fn infer_signature_doc_function(
             specialize_nil_guarded_return_for_call(db, cache, signature, &resolved, &call_expr);
         let resolved =
             specialize_falsy_param_returns_for_call(db, cache, signature, &resolved, &call_expr);
-        let resolved = specialize_return_aliases_for_call(
-            db,
-            cache,
-            signature_id,
-            signature,
-            resolved.as_ref(),
-            &call_expr,
-        )
-        .unwrap_or(resolved);
+        let resolved =
+            specialize_return_aliases_for_call(db, cache, signature, resolved.as_ref(), &call_expr)
+                .unwrap_or(resolved);
         Ok(specialize_registered_convar_return_for_call(
-            db,
-            cache,
-            signature_id,
-            signature,
-            resolved,
-            &call_expr,
+            db, cache, signature, resolved, &call_expr,
         ))
     }
 }
@@ -1220,7 +1229,7 @@ pub(crate) fn signature_call_selects_declared_overload(
     signature_id: LuaSignatureId,
     call_expr: LuaCallExpr,
 ) -> bool {
-    let Some(signature) = db.get_signature_index().get(&signature_id) else {
+    let Some(signature) = db.get_signature_index().get_called(&signature_id) else {
         return false;
     };
     if signature.overloads().is_empty() || !signature.is_resolve_return() {
@@ -1229,16 +1238,8 @@ pub(crate) fn signature_call_selects_declared_overload(
     let is_generic = signature_is_generic(db, cache, signature, &call_expr).unwrap_or(false);
     let declared_overload_count = signature.overloads().len();
     let mut candidates = signature.overloads().to_vec();
-    candidates.push(Arc::new(
-        LuaFunctionType::new(
-            signature.async_state,
-            signature.is_colon_define,
-            signature.is_vararg,
-            signature.get_type_params(),
-            signature.get_return_type(),
-        )
-        .with_optional_params(signature.get_param_optional_flags()),
-    ));
+    signature.with_params();
+    candidates.push(Arc::new(signature.function()));
     crate::semantic::overload_resolve::resolve_signature_with_index(
         db,
         cache,
@@ -1258,8 +1259,7 @@ pub(crate) fn signature_call_selects_declared_overload(
 fn specialize_class_name_param_return_alias_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func_ty: &LuaFunctionType,
     call_expr: &LuaCallExpr,
 ) -> Option<Arc<LuaFunctionType>> {
@@ -1280,8 +1280,8 @@ fn specialize_class_name_param_return_alias_for_call(
     if class_names.is_empty() {
         return None;
     }
-    let wrapper_file = signature_id.get_file_id();
-    let wrapper_start = signature_id.get_position();
+    let wrapper_file = signature.id().get_file_id();
+    let wrapper_start = signature.id().get_position();
     let root = db.get_vfs().get_syntax_tree(&wrapper_file)?.get_red_root();
     let call_at = |range: TextRange| {
         let range = range + wrapper_start;
@@ -1305,7 +1305,11 @@ fn specialize_class_name_param_return_alias_for_call(
             foreign_cache.as_mut().unwrap_or(&mut *cache),
             &receiver_call,
         )?;
-        if !db.get_signature_index().get(&method_id)?.returns_receiver() {
+        if !db
+            .get_signature_index()
+            .get_called(&method_id)?
+            .returns_receiver()
+        {
             return None;
         }
     }
@@ -1344,7 +1348,7 @@ fn specialize_class_name_param_return_alias_for_call(
     if return_type.contain_tpl() {
         return None;
     }
-    let return_type = apply_signature_return_kinds(callee, return_type);
+    let return_type = apply_signature_return_kinds(&callee.return_docs, return_type);
     let return_type = refine_known_vgui_panel_return(
         db,
         foreign_cache.as_mut().unwrap_or(&mut *cache),
@@ -1387,31 +1391,18 @@ fn resolve_class_name_string_from_arg(
 fn specialize_return_aliases_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func_ty: &LuaFunctionType,
     call_expr: &LuaCallExpr,
 ) -> Option<Arc<LuaFunctionType>> {
     specialize_direct_param_return_alias_for_call(db, cache, signature, func_ty, call_expr)
         .or_else(|| {
             specialize_class_name_param_return_alias_for_call(
-                db,
-                cache,
-                signature_id,
-                signature,
-                func_ty,
-                call_expr,
+                db, cache, signature, func_ty, call_expr,
             )
         })
         .or_else(|| {
-            specialize_instance_return_alias_for_call(
-                db,
-                cache,
-                signature_id,
-                signature,
-                func_ty,
-                call_expr,
-            )
+            specialize_instance_return_alias_for_call(db, cache, signature, func_ty, call_expr)
         })
         .or_else(|| restore_definition_through_return_alias(db, cache, func_ty, call_expr))
 }
@@ -1419,8 +1410,7 @@ fn specialize_return_aliases_for_call(
 fn specialize_instance_return_alias_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func_ty: &LuaFunctionType,
     call_expr: &LuaCallExpr,
 ) -> Option<Arc<LuaFunctionType>> {
@@ -1428,10 +1418,9 @@ fn specialize_instance_return_alias_for_call(
         .get_args_list()
         .map(|args| args.get_args().collect::<Vec<_>>())
         .unwrap_or_default();
-    let instance =
-        infer_instance_made_by(db, cache, signature_id, signature, call_expr, |param| {
-            call_arg_for_dot_param(call_expr, &args, param)
-        })?;
+    let instance = infer_instance_made_by(db, cache, signature, call_expr, |param| {
+        call_arg_for_dot_param(call_expr, &args, param)
+    })?;
     Some(Arc::new(
         LuaFunctionType::new(
             func_ty.get_async_state(),
@@ -1464,13 +1453,13 @@ fn call_arg_for_dot_param(
 fn infer_instance_made_by(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     call_expr: &LuaCallExpr,
     arg: impl Fn(usize) -> Option<LuaExpr>,
 ) -> Option<LuaType> {
     use crate::db_index::LuaInstanceMetatable;
 
+    let signature_id = signature.id();
     let alias = signature.instance_return_alias()?;
     let (named, alias, signature_id, positional_params) = match &alias.metatable {
         LuaInstanceMetatable::Param(param) => (arg(*param)?, alias, signature_id, usize::MAX),
@@ -1501,7 +1490,7 @@ fn infer_instance_made_by(
             })?;
             let callee_alias = db
                 .get_signature_index()
-                .get(&callee_id)?
+                .get_called(&callee_id)?
                 .instance_return_alias()?;
             let makes_receiver = match &callee_alias.metatable {
                 LuaInstanceMetatable::Upvalue {
@@ -1660,7 +1649,7 @@ fn restore_definition_through_return_alias(
 fn specialize_direct_param_return_alias_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func_ty: &LuaFunctionType,
     call_expr: &LuaCallExpr,
 ) -> Option<Arc<LuaFunctionType>> {
@@ -1725,19 +1714,13 @@ fn direct_param_alias_type_is_uninformative(typ: &LuaType) -> bool {
 fn specialize_registered_convar_return_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature_id: LuaSignatureId,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func: Arc<LuaFunctionType>,
     call_expr: &LuaCallExpr,
 ) -> Arc<LuaFunctionType> {
-    if let Some(registered_convar_type) = get_registered_convar_type_at_signature_call(
-        db,
-        cache,
-        signature_id,
-        signature,
-        call_expr,
-        &func,
-    ) {
+    if let Some(registered_convar_type) =
+        get_registered_convar_type_at_signature_call(db, cache, signature, call_expr, &func)
+    {
         return Arc::new(
             LuaFunctionType::new(
                 func.get_async_state(),
@@ -1811,7 +1794,7 @@ fn nil_guard_arg_is_truthy(
 fn specialize_nil_guarded_return_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func_ty: &Arc<LuaFunctionType>,
     call_expr: &LuaCallExpr,
 ) -> Arc<LuaFunctionType> {
@@ -1851,7 +1834,7 @@ fn specialize_nil_guarded_return_for_call(
 fn specialize_falsy_param_returns_for_call(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     func_ty: &Arc<LuaFunctionType>,
     call_expr: &LuaCallExpr,
 ) -> Arc<LuaFunctionType> {
@@ -2097,7 +2080,7 @@ fn infer_type_doc_function(
                 }
 
                 overloads.push(apply_signature_return_kinds_to_function(
-                    signature,
+                    &signature.return_docs,
                     Arc::unwrap_or_clone(signature.to_call_operator_func_type()),
                 ));
             }
@@ -2162,7 +2145,7 @@ fn infer_generic_type_doc_function(
                 let new_f = instantiate_type_generic(db, &typ, &substitutor);
                 if let LuaType::DocFunction(f) = new_f {
                     overloads.push(apply_signature_return_kinds_to_function(
-                        signature,
+                        &signature.return_docs,
                         Arc::unwrap_or_clone(f),
                     ));
                 }
@@ -2310,14 +2293,14 @@ fn call_metamethod_type_to_func(
             return Some(Ok(normalize_call_operator_doc_function(func.as_ref())));
         }
         LuaType::Signature(signature_id) => {
-            let signature = db.get_signature_index().get(&signature_id)?;
+            let signature = db.get_signature_index().get_called(&signature_id)?;
             if !signature.is_resolve_return() {
                 return Some(Err(InferFailReason::UnResolveSignatureReturn(signature_id)));
             }
 
             let base = apply_signature_return_kinds_to_function(
-                signature,
-                Arc::unwrap_or_clone(signature.to_call_operator_func_type()),
+                signature.return_docs(),
+                Arc::unwrap_or_clone(signature.with_params().to_call_operator_func_type()),
             );
             if let Some((cache, call_expr)) = call_ctx {
                 let args = call_expr
@@ -2325,7 +2308,7 @@ fn call_metamethod_type_to_func(
                     .map(|args| args.get_args().collect::<Vec<_>>())
                     .unwrap_or_default();
                 if let Some(instance) =
-                    infer_instance_made_by(db, cache, signature_id, signature, call_expr, |param| {
+                    infer_instance_made_by(db, cache, signature, call_expr, |param| {
                         match param.checked_sub(1) {
                             Some(idx) => args.get(idx).cloned(),
                             None => call_expr.get_prefix_expr(),
@@ -2505,7 +2488,7 @@ fn infer_union(
                         )?;
                     }
                     base_signatures.push(apply_signature_return_kinds_to_function(
-                        signature,
+                        &signature.return_docs,
                         fake_doc_function,
                     ));
                 }
@@ -2654,19 +2637,9 @@ fn returned_value_is_fresh(
     callee: Option<LuaSignatureId>,
     range: &InFiled<TextRange>,
 ) -> bool {
-    let Some(callee) = callee else {
-        return false;
-    };
-    if callee.get_file_id() != range.file_id || range.value.start() < callee.get_position() {
-        return false;
-    }
-    db.get_signature_index()
-        .get(&callee)
-        .is_some_and(|signature| {
-            signature
-                .fresh_returned_values()
-                .contains(&(range.value - callee.get_position()))
-        })
+    callee
+        .and_then(|callee| db.get_signature_index().get_called(&callee))
+        .is_some_and(|signature| signature.returns_fresh(range))
 }
 
 fn per_call_instance(
@@ -2801,16 +2774,13 @@ pub fn infer_call_expr(
 
     let prefix_expr = call_expr.get_prefix_expr().ok_or(InferFailReason::None)?;
     let prefix_type = infer_expr(db, cache, prefix_expr)?;
-    let ret_type = infer_call_expr_func(
+    let ret_type = infer_call_return(
         db,
         cache,
         call_expr.clone(),
         prefix_type.clone(),
         &InferGuard::new(),
-        None,
-    )?
-    .get_ret()
-    .clone();
+    )?;
     let ret_type = infer_net_read::infer_net_read_call(
         db,
         cache.get_file_id(),
@@ -2880,7 +2850,7 @@ fn check_can_infer(
             let sig_id = LuaSignatureId::from_closure(cache.get_file_id(), &closure);
             let signature = db
                 .get_signature_index()
-                .get(&sig_id)
+                .get_called(&sig_id)
                 .ok_or(InferFailReason::None)?;
             if !signature.is_resolve_return() {
                 return Err(InferFailReason::UnResolveSignatureReturn(sig_id));
@@ -2894,7 +2864,7 @@ fn check_can_infer(
 fn signature_is_generic(
     db: &DbIndex,
     cache: &mut LuaInferCache,
-    signature: &LuaSignature,
+    signature: CalledSignature<'_>,
     call_expr: &LuaCallExpr,
 ) -> Option<bool> {
     if signature.is_generic() {
@@ -2921,10 +2891,10 @@ fn signature_is_generic(
 }
 
 fn apply_signature_return_kinds_to_function(
-    signature: &LuaSignature,
+    return_docs: &[LuaDocReturnInfo],
     function: LuaFunctionType,
 ) -> Arc<LuaFunctionType> {
-    let return_type = apply_signature_return_kinds(signature, function.get_ret().clone());
+    let return_type = apply_signature_return_kinds(return_docs, function.get_ret().clone());
 
     Arc::new(
         function
@@ -2933,18 +2903,15 @@ fn apply_signature_return_kinds_to_function(
     )
 }
 
-fn apply_signature_return_kinds(signature: &LuaSignature, return_type: LuaType) -> LuaType {
-    match signature.return_docs.len() {
+fn apply_signature_return_kinds(return_docs: &[LuaDocReturnInfo], return_type: LuaType) -> LuaType {
+    match return_docs.len() {
         0 => return_type,
-        1 => apply_return_kind(signature.return_docs[0].return_kind, return_type),
+        1 => apply_return_kind(return_docs[0].return_kind, return_type),
         _ => match return_type {
             LuaType::Variadic(variadic) => match variadic.as_ref() {
                 VariadicType::Base(base) => LuaType::Variadic(
-                    VariadicType::Base(apply_return_kind(
-                        signature.return_docs[0].return_kind,
-                        base.clone(),
-                    ))
-                    .into(),
+                    VariadicType::Base(apply_return_kind(return_docs[0].return_kind, base.clone()))
+                        .into(),
                 ),
                 VariadicType::Multi(types) => LuaType::Variadic(
                     VariadicType::Multi(
@@ -2952,8 +2919,7 @@ fn apply_signature_return_kinds(signature: &LuaSignature, return_type: LuaType) 
                             .iter()
                             .enumerate()
                             .map(|(idx, typ)| {
-                                let kind = signature
-                                    .return_docs
+                                let kind = return_docs
                                     .get(idx)
                                     .map(|info| info.return_kind)
                                     .unwrap_or(ReturnTypeKind::Reference);
@@ -2964,7 +2930,7 @@ fn apply_signature_return_kinds(signature: &LuaSignature, return_type: LuaType) 
                     .into(),
                 ),
             },
-            _ => apply_return_kind(signature.return_docs[0].return_kind, return_type),
+            _ => apply_return_kind(return_docs[0].return_kind, return_type),
         },
     }
 }
@@ -2978,10 +2944,9 @@ fn declared_definition_return(
     function: Arc<LuaFunctionType>,
 ) -> Arc<LuaFunctionType> {
     let is_definition_return = signature_id
-        .and_then(|signature_id| db.get_signature_index().get(&signature_id))
+        .and_then(|signature_id| db.get_signature_index().get_called(&signature_id))
         .is_some_and(|signature| {
-            signature.return_docs.len() == 1
-                && signature.return_docs[0].return_kind == ReturnTypeKind::Definition
+            matches!(signature.return_docs(), [docs] if docs.return_kind == ReturnTypeKind::Definition)
         });
     let LuaType::Union(union) = function.get_ret() else {
         return function;

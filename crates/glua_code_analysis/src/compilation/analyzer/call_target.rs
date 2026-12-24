@@ -44,8 +44,8 @@ pub(super) fn derive_call_target(
     let target = resolve_call_target(db, cache, &call_expr);
     let role_signature = target.unique_then_declared().find(|signature_id| {
         db.get_signature_index()
-            .get_declared(signature_id)
-            .is_some_and(|signature| signature.has_call_arg_roles())
+            .get_traits(signature_id)
+            .is_some_and(|traits| traits.has_call_arg_roles())
     });
     db.get_call_target_index_mut().set_target(
         file_id,
@@ -123,8 +123,8 @@ pub(super) fn ambiguous_declared_member_signature_ids(
 fn declared_member_id(db: &DbIndex, signature_id: LuaSignatureId) -> Option<LuaMemberId> {
     if !db
         .get_signature_index()
-        .get_declared(&signature_id)?
-        .is_member_define
+        .get_traits(&signature_id)?
+        .is_member_define()
     {
         return None;
     }

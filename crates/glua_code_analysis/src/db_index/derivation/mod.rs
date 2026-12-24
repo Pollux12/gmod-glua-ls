@@ -689,10 +689,12 @@ pub enum FactKey {
     SignatureDecl(LuaSignatureId),
     /// Whether a signature returns `never`.
     SignatureReturnsNever(LuaSignatureId),
-    /// Whether a signature takes special-call params (string-template or
-    /// constructor params, out-params, return aliases). Read out of its
-    /// [`FactKey::Signature`].
-    SpecialCallSignature(LuaSignatureId),
+    /// What a signature's declaration says short of naming a parameter (see
+    /// [`crate::SignatureTraits`]). Read out of its [`FactKey::Signature`].
+    SignatureTraits(LuaSignatureId),
+    /// What calling a signature yields: all of it but its parameter list (see
+    /// [`crate::CalledSignature`]). Read out of its [`FactKey::Signature`].
+    SignatureCall(LuaSignatureId),
     /// The `---@realm` annotation covering one offset of a file, read out of
     /// its [`FactKey::GmodInferFile`].
     GmodMemberRealmAt(FileId, TextSize),
@@ -1317,7 +1319,8 @@ impl FactKey {
                 | K::Signature(_)
                 | K::SignatureDecl(_)
                 | K::SignatureReturnsNever(_)
-                | K::SpecialCallSignature(_)
+                | K::SignatureTraits(_)
+                | K::SignatureCall(_)
                 | K::DynamicField(..)
                 | K::DynamicFieldWildcards(_)
                 | K::DynamicFieldFinite(_)
@@ -1481,7 +1484,8 @@ impl FactKey {
                 | FactKey::GmodMemberRealmAt(_, _)
                 | FactKey::GmodRealmInputs(_)
                 | FactKey::GmodHookEmits(_)
-                | FactKey::SpecialCallSignature(_)
+                | FactKey::SignatureTraits(_)
+                | FactKey::SignatureCall(_)
                 | FactKey::MemberObject(_)
                 | FactKey::MemberMarks(_)
                 | FactKey::IndexReferenceFiles(_)
@@ -1509,7 +1513,9 @@ impl FactKey {
             FactKey::GmodRealmInputs(file_id) | FactKey::GmodHookEmits(file_id) => {
                 Some(FactKey::GmodInferFile(*file_id))
             }
-            FactKey::SpecialCallSignature(signature_id) => Some(FactKey::Signature(*signature_id)),
+            FactKey::SignatureTraits(signature_id) | FactKey::SignatureCall(signature_id) => {
+                Some(FactKey::Signature(*signature_id))
+            }
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
             }
@@ -1593,7 +1599,8 @@ impl FactKey {
             K::Signature(signature_id)
             | K::SignatureDecl(signature_id)
             | K::SignatureReturnsNever(signature_id)
-            | K::SpecialCallSignature(signature_id)
+            | K::SignatureTraits(signature_id)
+            | K::SignatureCall(signature_id)
             | K::ValidGuard(signature_id)
             | K::InferredGuard(signature_id)
             | K::Contrib(signature_id, _)
@@ -3425,13 +3432,14 @@ impl FactKey {
         const T_GLOBAL_PATH: u8 = u8::MAX - 14;
         const T_DEFINITION_SITE: u8 = u8::MAX - 15;
         const T_TYPE_CACHE_SYNTAX: u8 = u8::MAX - 16;
-        const T_SPECIAL_CALL_SIG: u8 = u8::MAX - 19;
+        const T_SIGNATURE_TRAITS: u8 = u8::MAX - 19;
         const T_MEMBER_OBJECT: u8 = u8::MAX - 20;
         const T_SIG_RETURNS_NEVER: u8 = u8::MAX - 21;
         const T_MEMBER_MARKS: u8 = u8::MAX - 22;
         const T_TYPE_DECL_FILES: u8 = u8::MAX - 23;
         const T_TYPE_SUPER_TYPES: u8 = u8::MAX - 24;
         const T_TYPE_SUPER_REALMS: u8 = u8::MAX - 25;
+        const T_SIGNATURE_CALL: u8 = u8::MAX - 27;
 
         match (tag, self) {
             (FILE_GMOD_REALM, Self::GmodRealm(f))
@@ -3479,7 +3487,8 @@ impl FactKey {
             (T_SIGNATURE, Self::Signature(id))
             | (T_SIGNATURE_DECL, Self::SignatureDecl(id))
             | (T_SIG_RETURNS_NEVER, Self::SignatureReturnsNever(id))
-            | (T_SPECIAL_CALL_SIG, Self::SpecialCallSignature(id)) => {
+            | (T_SIGNATURE_TRAITS, Self::SignatureTraits(id))
+            | (T_SIGNATURE_CALL, Self::SignatureCall(id)) => {
                 file_position(id.get_file_id(), id.get_position()) == identity
             }
             (T_TYPE_CACHE_SYNTAX, Self::TypeCacheSyntax(s)) => {
@@ -3859,14 +3868,25 @@ pub fn note_signature_returns_never_read(id: LuaSignatureId) {
     );
 }
 
-/// Records a read of whether the signature `id` takes special-call params.
-pub fn note_special_call_signature_read(id: LuaSignatureId) {
+/// Records a read of the traits of the signature `id`.
+pub fn note_signature_traits_read(id: LuaSignatureId) {
     note_read_by(
         (
             u8::MAX - 19,
             file_position(id.get_file_id(), id.get_position()),
         ),
-        || FactKey::SpecialCallSignature(id),
+        || FactKey::SignatureTraits(id),
+    );
+}
+
+/// Records a read of what calling the signature `id` yields.
+pub fn note_signature_call_read(id: LuaSignatureId) {
+    note_read_by(
+        (
+            u8::MAX - 27,
+            file_position(id.get_file_id(), id.get_position()),
+        ),
+        || FactKey::SignatureCall(id),
     );
 }
 
