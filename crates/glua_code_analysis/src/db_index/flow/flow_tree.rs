@@ -2,7 +2,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 
-use glua_parser::{LuaAstPtr, LuaExpr, LuaKind, LuaSyntaxId};
+use glua_parser::{LuaAstNode, LuaAstPtr, LuaExpr, LuaKind, LuaSyntaxId};
 use internment::ArcIntern;
 use rowan::TextRange;
 use smol_str::SmolStr;
@@ -620,10 +620,52 @@ impl KindBindings {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+enum SyntaxSlots {
+    #[default]
+    Empty,
+    U16(Box<[u16]>),
+    U32(Box<[u32]>),
+}
+
+impl SyntaxSlots {
+    fn from_vec(mut slots: Vec<u32>) -> Self {
+        while slots.last() == Some(&u32::MAX) {
+            slots.pop();
+        }
+        if slots.is_empty() {
+            return Self::Empty;
+        }
+        let fits_u16 = slots.iter().all(|&s| s == u32::MAX || s < u16::MAX as u32);
+        if fits_u16 {
+            let compact: Box<[u16]> = slots
+                .into_iter()
+                .map(|s| if s == u32::MAX { u16::MAX } else { s as u16 })
+                .collect();
+            Self::U16(compact)
+        } else {
+            Self::U32(slots.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: FlowId) -> u32 {
+        match self {
+            Self::Empty => u32::MAX,
+            Self::U16(slots) => match slots.get(id.0 as usize).copied() {
+                Some(s) if s != u16::MAX => s as u32,
+                _ => u32::MAX,
+            },
+            Self::U32(slots) => slots.get(id.0 as usize).copied().unwrap_or(u32::MAX),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FlowTree {
     decl_bind_expr_ref: Box<[(LuaDeclId, LuaAstPtr<LuaExpr>)]>,
     flow_nodes: Box<[super::flow_node::PackedFlowNode]>,
+    syntax_slots: SyntaxSlots,
     multiple_antecedents: Box<[Box<[FlowId]>]>,
     bindings: Box<[KindBindings]>,
     /// Per-BranchLabel metadata used to skip redundant merges.
@@ -704,6 +746,7 @@ impl FlowTree {
         Self {
             decl_bind_expr_ref: decl_bind_expr_ref.into_boxed_slice(),
             flow_nodes,
+            syntax_slots: SyntaxSlots::Empty,
             multiple_antecedents,
             bindings: KindBindings::split(bindings),
             branch_label_info: branch_label_info.into_boxed_slice(),
@@ -713,6 +756,30 @@ impl FlowTree {
             condition_info_index: Box::new([]),
             narrowing_capability,
         }
+    }
+
+    pub fn with_syntax_slots(mut self, syntax_slots: Vec<u32>) -> Self {
+        self.syntax_slots = SyntaxSlots::from_vec(syntax_slots);
+        self
+    }
+
+    /// Resolves a flow node's [`LuaAstPtr`] against `root` in O(1) using its
+    /// cached syntax slot, falling back to `node_at_range` if absent.
+    #[inline]
+    pub fn node_for_ptr<N: glua_parser::LuaAstNode>(
+        &self,
+        flow_id: FlowId,
+        ptr: &LuaAstPtr<N>,
+        root: &glua_parser::LuaChunk,
+    ) -> Option<N> {
+        let slot = self.syntax_slots.get(flow_id);
+        let syntax_id = ptr.get_syntax_id();
+        let node = root
+            .syntax()
+            .node_at_slot_hint(slot, syntax_id.get_range(), |kind| {
+                kind == syntax_id.raw_kind()
+            })?;
+        N::cast(node)
     }
 
     pub fn with_condition_info(

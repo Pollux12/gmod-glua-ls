@@ -811,7 +811,9 @@ fn get_type_at_flow_walk(
                     continue;
                 }
 
-                let assign_stat = assign_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let assign_stat = tree
+                    .node_for_ptr(antecedent_flow_id, assign_ptr, root)
+                    .ok_or(InferFailReason::None)?;
                 let result_or_continue = get_type_at_assign_stat(
                     db,
                     tree,
@@ -858,10 +860,12 @@ fn get_type_at_flow_walk(
                         continue;
                     }
                 }
-                if call_returns_never(db, cache, root, call_ptr) {
+                if call_returns_never(db, tree, cache, root, antecedent_flow_id, call_ptr) {
                     return Ok(LuaType::Never);
                 }
-                let call_expr = call_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let call_expr = tree
+                    .node_for_ptr(antecedent_flow_id, call_ptr, root)
+                    .ok_or(InferFailReason::None)?;
 
                 // Statement form only: a `setmetatable` in value position
                 // (`return setmetatable(t, mt), t.field`) binds through the
@@ -997,7 +1001,9 @@ fn get_type_at_flow_walk(
                 antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
             }
             FlowNodeKind::ImplFunc(func_ptr) => {
-                let func_stat = func_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let func_stat = tree
+                    .node_for_ptr(antecedent_flow_id, func_ptr, root)
+                    .ok_or(InferFailReason::None)?;
                 let Some(func_name) = func_stat.get_func_name() else {
                     if let Some(merged_type) = try_get_multi_antecedent_type(
                         db,
@@ -1102,7 +1108,7 @@ fn get_type_at_flow_walk(
                     antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
                     continue;
                 }
-                let condition = condition_ptr.to_node(root);
+                let condition = tree.node_for_ptr(antecedent_flow_id, condition_ptr, root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
                     tree,
@@ -1225,7 +1231,7 @@ fn get_type_at_flow_walk(
                     antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
                     continue;
                 }
-                let condition = condition_ptr.to_node(root);
+                let condition = tree.node_for_ptr(antecedent_flow_id, condition_ptr, root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
                     tree,
@@ -1341,7 +1347,9 @@ fn get_type_at_flow_walk(
                 antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
             }
             FlowNodeKind::TagCast(cast_ast_ptr) => {
-                let tag_cast = cast_ast_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let tag_cast = tree
+                    .node_for_ptr(antecedent_flow_id, cast_ast_ptr, root)
+                    .ok_or(InferFailReason::None)?;
                 let cast_or_continue = get_type_at_cast_flow(
                     db, tree, cache, root, var_ref_id, flow_node, tag_cast, policy,
                 )?;
@@ -1621,7 +1629,7 @@ fn merge_antecedent_types(
         if matches!(
             antecedent_node.kind,
             FlowNodeKind::Unreachable | FlowNodeKind::Return | FlowNodeKind::Break
-        ) || call_flow_node_returns_never(db, cache, root, antecedent_node)
+        ) || call_flow_node_returns_never(db, tree, cache, root, flow_id, antecedent_node)
         {
             continue;
         }
@@ -1651,7 +1659,7 @@ fn merge_antecedent_types(
             if matches!(
                 antecedent_node.kind,
                 FlowNodeKind::Unreachable | FlowNodeKind::Return | FlowNodeKind::Break
-            ) || call_flow_node_returns_never(db, cache, root, antecedent_node)
+            ) || call_flow_node_returns_never(db, tree, cache, root, flow_id, antecedent_node)
             {
                 continue;
             }
@@ -1704,14 +1712,16 @@ fn split_entry(
 
 fn call_flow_node_returns_never(
     db: &DbIndex,
+    tree: &FlowTree,
     cache: &mut LuaInferCache,
     root: &LuaChunk,
+    flow_id: FlowId,
     flow_node: &FlowNode,
 ) -> bool {
     let FlowNodeKind::Call(call_ptr) = &flow_node.kind else {
         return false;
     };
-    call_returns_never(db, cache, root, call_ptr)
+    call_returns_never(db, tree, cache, root, flow_id, call_ptr)
 }
 
 /// The flow walk asks this of every call node it reaches, and the same call is
@@ -1719,8 +1729,10 @@ fn call_flow_node_returns_never(
 /// memoised for as long as the types it reads hold still.
 pub(super) fn call_returns_never(
     db: &DbIndex,
+    tree: &FlowTree,
     cache: &mut LuaInferCache,
     root: &LuaChunk,
+    flow_id: FlowId,
     call_ptr: &LuaAstPtr<LuaCallExpr>,
 ) -> bool {
     let syntax_id = call_ptr.get_syntax_id();
@@ -1729,7 +1741,7 @@ pub(super) fn call_returns_never(
     {
         return returns_never;
     }
-    let Some(call_expr) = call_ptr.to_node(root) else {
+    let Some(call_expr) = tree.node_for_ptr(flow_id, call_ptr, root) else {
         return false;
     };
 
@@ -2376,7 +2388,7 @@ fn branch_special_call_effect_uncached(
     }
 
     if let FlowNodeKind::Call(call_ptr) = &flow_node.kind
-        && let Some(call_expr) = call_ptr.to_node(root)
+        && let Some(call_expr) = tree.node_for_ptr(flow_id, call_ptr, root)
         && ((effects.indexed
             && db
                 .get_flow_index()

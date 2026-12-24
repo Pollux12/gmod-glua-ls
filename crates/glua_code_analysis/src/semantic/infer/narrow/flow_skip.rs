@@ -173,6 +173,9 @@ impl<'a> FlowSkip<'a> {
             else {
                 return false;
             };
+            if let Some(computed) = initializer.is_computed_index_key() {
+                return computed;
+            }
             let expr_id = initializer.get_expr_syntax_id();
             if initializer.get_ret_idx() != 0 || !LuaIndexExpr::can_cast(expr_id.get_kind()) {
                 return false;
@@ -250,7 +253,7 @@ fn call_passes(
     else {
         return false;
     };
-    let Some(call_expr) = call_ptr.to_node(root) else {
+    let Some(call_expr) = tree.node_for_ptr(flow_id, &call_ptr, root) else {
         return false;
     };
     if let Some(LuaExpr::IndexExpr(callee)) = call_expr.get_prefix_expr()
@@ -268,7 +271,7 @@ fn call_passes(
             cache.get_file_id(),
             &call_expr,
         );
-    !binds_metatable && !call_returns_never(db, cache, root, &call_ptr)
+    !binds_metatable && !call_returns_never(db, tree, cache, root, flow_id, &call_ptr)
 }
 
 /// Whether the names and paths `info` lists reach `var_ref_id`, whose

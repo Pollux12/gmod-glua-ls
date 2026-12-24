@@ -47,13 +47,18 @@ pub fn bind_condition_expr(
     }
 
     if !is_binary_logical(&condition_expr) {
-        let true_condition =
-            binder.create_node(FlowNodeKind::TrueCondition(condition_expr.to_ptr()));
+        let cond_slot = condition_expr.syntax().raw_slot();
+        let true_condition = binder.create_node_with_slot(
+            FlowNodeKind::TrueCondition(condition_expr.to_ptr()),
+            cond_slot,
+        );
         binder.add_antecedent(true_condition, current);
         binder.add_antecedent(true_target, true_condition);
 
-        let false_condition =
-            binder.create_node(FlowNodeKind::FalseCondition(condition_expr.to_ptr()));
+        let false_condition = binder.create_node_with_slot(
+            FlowNodeKind::FalseCondition(condition_expr.to_ptr()),
+            cond_slot,
+        );
         binder.add_antecedent(false_condition, current);
         binder.add_antecedent(false_target, false_condition);
 

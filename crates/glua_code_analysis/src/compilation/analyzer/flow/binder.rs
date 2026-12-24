@@ -75,6 +75,7 @@ pub struct FlowBinder<'a> {
     /// which cover every operand an `and`/`or` binds as a condition of its own.
     pub condition_refs_recorded: bool,
     flow_nodes: Vec<FlowNode>,
+    syntax_slots: Vec<u32>,
     multiple_antecedents: Vec<Vec<FlowId>>,
     /// Each block's labels by name, with where each is written.
     labels: FxHashMap<LuaSyntaxId, FxHashMap<SmolStr, (FlowId, TextSize)>>,
@@ -109,6 +110,7 @@ impl<'a> FlowBinder<'a> {
             file_id,
             errors: Vec::new(),
             flow_nodes: Vec::new(),
+            syntax_slots: Vec::new(),
             multiple_antecedents: Vec::new(),
             decl_bind_expr_ref: FxHashMap::default(),
             decl_bind_expr_nodes: FxHashMap::default(),
@@ -158,6 +160,10 @@ impl<'a> FlowBinder<'a> {
     }
 
     pub fn create_node(&mut self, kind: FlowNodeKind) -> FlowId {
+        self.create_node_with_slot(kind, u32::MAX)
+    }
+
+    pub fn create_node_with_slot(&mut self, kind: FlowNodeKind, syntax_slot: u32) -> FlowId {
         // Track modifications for the BranchLabel merge-skip optimisation.
         match &kind {
             FlowNodeKind::Assignment(_, hint) => match hint {
@@ -183,6 +189,7 @@ impl<'a> FlowBinder<'a> {
             antecedent: None,
         };
         self.flow_nodes.push(flow_node);
+        self.syntax_slots.push(syntax_slot);
         self.assignment_flow_info
             .push(AssignmentFlowInfo::default());
         id
@@ -924,6 +931,7 @@ impl<'a> FlowBinder<'a> {
             self.assignment_flow_info,
             narrowing_capability,
         )
+        .with_syntax_slots(self.syntax_slots)
         .with_condition_info(self.condition_infos, self.condition_info_index);
         (flow_tree, self.errors)
     }

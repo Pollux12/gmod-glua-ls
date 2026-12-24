@@ -134,7 +134,7 @@ pub fn bind_assign_stat(
     };
     let assignment_flow_info = collect_assignment_flow_info(binder, &vars);
     let assignment_kind = FlowNodeKind::Assignment(assign_stat.to_ptr(), hint);
-    let flow_id = binder.create_node(assignment_kind);
+    let flow_id = binder.create_node_with_slot(assignment_kind, assign_stat.syntax().raw_slot());
     binder.set_assignment_flow_info(flow_id, assignment_flow_info);
     binder.add_antecedent(flow_id, current);
 
@@ -300,7 +300,10 @@ pub fn bind_call_expr_stat(
             bind_each_child(binder, ast, current);
         }
         binder.record_call_argument_refs(&call_expr);
-        let flow_id = binder.create_node(FlowNodeKind::Call(call_expr.to_ptr()));
+        let flow_id = binder.create_node_with_slot(
+            FlowNodeKind::Call(call_expr.to_ptr()),
+            call_expr.syntax().raw_slot(),
+        );
         binder.add_antecedent(flow_id, current);
         flow_id
     }
@@ -413,7 +416,10 @@ fn bind_top_level_expr(binder: &mut FlowBinder, expr: LuaExpr, current: FlowId) 
         return current;
     };
 
-    let flow_id = binder.create_node(FlowNodeKind::Call(call_expr.to_ptr()));
+    let flow_id = binder.create_node_with_slot(
+        FlowNodeKind::Call(call_expr.to_ptr()),
+        call_expr.syntax().raw_slot(),
+    );
     binder.add_antecedent(flow_id, current);
     flow_id
 }
@@ -694,7 +700,7 @@ pub fn bind_func_stat(binder: &mut FlowBinder, func_stat: LuaFuncStat, current: 
     bind_each_child(binder, LuaAst::LuaFuncStat(func_stat.clone()), current);
 
     let func_kind = FlowNodeKind::ImplFunc(func_stat.to_ptr());
-    let flow_id = binder.create_node(func_kind);
+    let flow_id = binder.create_node_with_slot(func_kind, func_stat.syntax().raw_slot());
     binder.add_antecedent(flow_id, current);
 
     flow_id
@@ -749,7 +755,10 @@ pub fn bind_for_stat(binder: &mut FlowBinder, for_stat: LuaForStat, current: Flo
         bind_expr(binder, var_expr.clone(), current);
     }
 
-    let for_node = binder.create_node(FlowNodeKind::ForIStat(for_stat.to_ptr()));
+    let for_node = binder.create_node_with_slot(
+        FlowNodeKind::ForIStat(for_stat.to_ptr()),
+        for_stat.syntax().raw_slot(),
+    );
     binder.add_antecedent(for_node, pre_for_label);
 
     let no_continue_target = binder.unreachable;
