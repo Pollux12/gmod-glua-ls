@@ -2,7 +2,7 @@ use std::{fmt, iter, marker::PhantomData};
 
 use crate::{
     cursor::Cursor,
-    tree::{At, SyntaxTree, TreeData},
+    tree::{At, SyntaxTree, TreeData, ROOT},
     Direction, NodeOrToken, SyntaxKind, TextRange, TextSize, TokenAtOffset, WalkEvent,
 };
 
@@ -144,6 +144,11 @@ impl<L: Language> SyntaxNode<L> {
     }
 
     #[inline]
+    pub fn raw_slot(&self) -> u32 {
+        self.at()
+    }
+
+    #[inline]
     pub fn kind(&self) -> L::Kind {
         L::kind_from_raw(self.tree().kind(self.at()))
     }
@@ -161,6 +166,83 @@ impl<L: Language> SyntaxNode<L> {
     #[inline]
     pub fn parent(&self) -> Option<Self> {
         self.tree().parent(self.at()).map(|at| self.node(at))
+    }
+
+    #[inline]
+    pub fn root(&self) -> Self {
+        self.node(ROOT)
+    }
+
+    #[inline]
+    pub fn find_child_matching(&self, mut matcher: impl FnMut(L::Kind) -> bool) -> Option<Self> {
+        let tree = self.tree();
+        let mut next = self.at() + 1;
+        let end = tree.after(self.at());
+        while next < end {
+            let at = next;
+            next = tree.after(at);
+            if tree.is_node(at) && matcher(L::kind_from_raw(tree.kind(at))) {
+                return Some(self.node(at));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_token_matching(
+        &self,
+        mut matcher: impl FnMut(L::Kind) -> bool,
+    ) -> Option<SyntaxToken<L>> {
+        let tree = self.tree();
+        let mut next = self.at() + 1;
+        let end = tree.after(self.at());
+        while next < end {
+            let at = next;
+            next = tree.after(at);
+            if !tree.is_node(at) && matcher(L::kind_from_raw(tree.kind(at))) {
+                return Some(self.token(at));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_child_element_matching(
+        &self,
+        mut matcher: impl FnMut(bool, L::Kind) -> std::ops::ControlFlow<bool>,
+    ) -> Option<NodeOrToken<Self, SyntaxToken<L>>> {
+        let tree = self.tree();
+        let mut next = self.at() + 1;
+        let end = tree.after(self.at());
+        while next < end {
+            let at = next;
+            next = tree.after(at);
+            let is_node = tree.is_node(at);
+            match matcher(is_node, L::kind_from_raw(tree.kind(at))) {
+                std::ops::ControlFlow::Continue(()) => {}
+                std::ops::ControlFlow::Break(true) => {
+                    return Some(if is_node {
+                        NodeOrToken::Node(self.node(at))
+                    } else {
+                        NodeOrToken::Token(self.token(at))
+                    });
+                }
+                std::ops::ControlFlow::Break(false) => return None,
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_ancestor_matching(&self, mut matcher: impl FnMut(L::Kind) -> bool) -> Option<Self> {
+        let tree = self.tree();
+        let mut at = self.at();
+        loop {
+            if matcher(L::kind_from_raw(tree.kind(at))) {
+                return Some(self.node(at));
+            }
+            at = tree.parent(at)?;
+        }
     }
 
     /// This node, its parent, and so on up to the root.
@@ -307,8 +389,27 @@ impl<L: Language> SyntaxNode<L> {
         self.tree().child_at_range(self.at(), range).map(|at| self.element(at))
     }
 
+    /// O(1) lookup when `slot` names the matching node in this tree, falling
+    /// back to [`Self::node_at_range`] otherwise.
+    #[inline]
+    pub fn node_at_slot_hint(
+        &self,
+        slot: u32,
+        range: TextRange,
+        matcher: impl Fn(L::Kind) -> bool,
+    ) -> Option<Self> {
+        if self
+            .tree()
+            .matches_node_slot(slot, range, |kind| matcher(L::kind_from_raw(kind)))
+        {
+            return Some(self.node(slot));
+        }
+        self.node_at_range(range, matcher)
+    }
+
     /// The outermost node of this subtree, this node included, that covers
     /// exactly `range` and whose kind `matcher` accepts.
+    #[inline]
     pub fn node_at_range(
         &self,
         range: TextRange,
@@ -334,6 +435,11 @@ impl<L: Language> SyntaxToken<L> {
     #[inline]
     fn at(&self) -> At {
         self.cursor.at()
+    }
+
+    #[inline]
+    pub fn raw_slot(&self) -> u32 {
+        self.at()
     }
 
     #[inline]

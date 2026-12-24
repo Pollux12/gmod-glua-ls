@@ -1,19 +1,18 @@
 use crate::{LuaAstNode, LuaSyntaxNode};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, SmolStrBuilder};
 
 use super::{LuaExpr, LuaIndexKey};
 
-/// Join path segments with `.` into a single `SmolStr`, sizing the buffer once.
-fn join_path(paths: &[SmolStr]) -> SmolStr {
-    let width = paths.iter().map(|part| part.len() + 1).sum::<usize>();
-    let mut joined = String::with_capacity(width);
-    for (index, part) in paths.iter().enumerate() {
-        if index > 0 {
-            joined.push('.');
-        }
-        joined.push_str(part);
+/// Join path segments (stored in reverse order: leaf first, root last) with `.`
+/// into a single `SmolStr`, avoiding any heap `String` for inline paths.
+fn join_path_rev(root: &str, parts: &[SmolStr]) -> SmolStr {
+    let mut builder = SmolStrBuilder::new();
+    builder.push_str(root);
+    for part in parts.iter().rev() {
+        builder.push('.');
+        builder.push_str(part);
     }
-    SmolStr::new(joined)
+    builder.finish()
 }
 
 /// The access-path segment of the string key `key`: bare where it reads as a
@@ -109,37 +108,65 @@ enum ComputedKey {
 
 /// Walk an expression's prefix chain into a dotted path, innermost name first.
 fn access_path(node: &LuaSyntaxNode, computed: ComputedKey) -> Option<SmolStr> {
-    let mut paths: Vec<SmolStr> = Vec::new();
+    let mut stack: [Option<SmolStr>; 4] = [None, None, None, None];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<SmolStr> = Vec::new();
     let mut current_node = node.clone();
     loop {
         match LuaExpr::cast(current_node)? {
             LuaExpr::NameExpr(name_expr) => {
-                let name = name_expr.get_name_text()?;
-                if paths.is_empty() {
-                    return Some(name);
+                let token = name_expr.get_name_token()?;
+                let name = token.get_name_text();
+                if stack_len == 0 {
+                    return Some(SmolStr::new(name));
                 }
-                paths.push(name);
-                paths.reverse();
-                return Some(join_path(&paths));
+                if overflow.is_empty() {
+                    let mut builder = SmolStrBuilder::new();
+                    builder.push_str(name);
+                    for seg in stack[..stack_len].iter().rev() {
+                        builder.push('.');
+                        builder.push_str(seg.as_deref().unwrap());
+                    }
+                    return Some(builder.finish());
+                }
+                return Some(join_path_rev(name, &overflow));
             }
             LuaExpr::CallExpr(call_expr) => {
                 current_node = call_expr.get_prefix_expr()?.syntax().clone();
             }
             LuaExpr::IndexExpr(index_expr) => {
-                match index_expr.get_index_key()? {
-                    LuaIndexKey::String(s) => paths.push(path_segment(&s.get_value())),
-                    LuaIndexKey::Name(name) => paths.push(SmolStr::new(name.get_name_text())),
-                    LuaIndexKey::Integer(i) => {
-                        paths.push(SmolStr::new(i.get_number_value().to_string()))
-                    }
-                    LuaIndexKey::Expr(expr) => paths.push(match computed {
-                        ComputedKey::Spelled => SmolStr::new(format!("[{}]", expr.syntax().text())),
+                let seg = match index_expr.get_index_key()? {
+                    LuaIndexKey::String(s) => path_segment(&s.get_value()),
+                    LuaIndexKey::Name(name) => SmolStr::new(name.get_name_text()),
+                    LuaIndexKey::Integer(i) => SmolStr::new(i.get_number_value().to_string()),
+                    LuaIndexKey::Expr(expr) => match computed {
+                        ComputedKey::Spelled => {
+                            let mut b = SmolStrBuilder::new();
+                            b.push('[');
+                            b.push_str(expr.syntax().text());
+                            b.push(']');
+                            b.finish()
+                        }
                         ComputedKey::Collapsed => SmolStr::new_static("[]"),
-                    }),
-                    LuaIndexKey::Idx(idx) => paths.push(match computed {
+                    },
+                    LuaIndexKey::Idx(idx) => match computed {
                         ComputedKey::Spelled => SmolStr::new(format!("[{idx}]")),
                         ComputedKey::Collapsed => SmolStr::new_static("[]"),
-                    }),
+                    },
+                };
+                if overflow.is_empty() && stack_len < stack.len() {
+                    stack[stack_len] = Some(seg);
+                    stack_len += 1;
+                } else {
+                    if overflow.is_empty() {
+                        overflow.reserve(stack.len() + 2);
+                        for slot in &mut stack {
+                            if let Some(s) = slot.take() {
+                                overflow.push(s);
+                            }
+                        }
+                    }
+                    overflow.push(seg);
                 }
                 current_node = index_expr.get_prefix_expr()?.syntax().clone();
             }

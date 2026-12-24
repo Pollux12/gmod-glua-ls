@@ -179,17 +179,21 @@ impl TreeData {
 
     /// The first element of `node`'s subtree that starts at or after `offset`,
     /// or the end of the subtree.
+    #[inline]
     fn first_starting_at(&self, node: At, offset: u32) -> At {
-        let (mut low, mut high) = (node, self.after(node));
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if self.start(middle) < offset {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
+        let mut base = node;
+        let mut size = self.after(node) - node;
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+            let cmp = self.start(mid) < offset;
+            base = if cmp { mid } else { base };
+            size -= half;
         }
-        low
+        if size == 1 && self.start(base) < offset {
+            base += 1;
+        }
+        base
     }
 
     /// The token of `node`'s subtree that holds the character at `offset`,
@@ -246,6 +250,22 @@ impl TreeData {
 
     /// The outermost node of `node`'s subtree, `node` included, that covers
     /// exactly `range` and whose kind `matches` accepts.
+    #[inline]
+    pub(crate) fn matches_node_slot(
+        &self,
+        at: At,
+        range: TextRange,
+        matches: impl FnOnce(SyntaxKind) -> bool,
+    ) -> bool {
+        let Some(&slot) = self.slots.get(at as usize) else {
+            return false;
+        };
+        if slot.meta & NODE_BIT == 0 {
+            return false;
+        }
+        self.range(at) == range && matches(self.kind(at))
+    }
+
     pub(crate) fn node_at_range(
         &self,
         node: At,

@@ -84,10 +84,12 @@ impl PartialOrd for LuaSyntaxId {
 }
 
 impl LuaSyntaxId {
+    #[inline]
     pub fn new(kind: LuaKind, range: TextRange) -> Self {
         LuaSyntaxId { kind, range }
     }
 
+    #[inline]
     pub fn from_node(node: &LuaSyntaxNode) -> Self {
         LuaSyntaxId {
             kind: node.kind(),
@@ -95,6 +97,7 @@ impl LuaSyntaxId {
         }
     }
 
+    #[inline]
     pub fn from_token(token: &LuaSyntaxToken) -> Self {
         LuaSyntaxId {
             kind: token.kind(),
@@ -102,26 +105,32 @@ impl LuaSyntaxId {
         }
     }
 
+    #[inline]
     pub fn get_kind(&self) -> LuaSyntaxKind {
         self.kind.into()
     }
 
+    #[inline]
     pub fn raw_kind(&self) -> LuaKind {
         self.kind
     }
 
+    #[inline]
     pub fn get_token_kind(&self) -> LuaTokenKind {
         self.kind.into()
     }
 
+    #[inline]
     pub fn is_token(&self) -> bool {
         self.kind.is_token()
     }
 
+    #[inline]
     pub fn is_node(&self) -> bool {
         self.kind.is_syntax()
     }
 
+    #[inline]
     pub fn get_range(&self) -> TextRange {
         self.range
     }
@@ -139,6 +148,7 @@ impl LuaSyntaxId {
     }
 
     /// The node this id names, found by one search of the tree's positions.
+    #[inline]
     pub fn to_node_from_root(&self, root: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
         root.node_at_range(self.range, |kind| kind == self.kind)
     }

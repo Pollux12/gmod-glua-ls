@@ -41,23 +41,24 @@ pub trait LuaAstNode {
     where
         Self: Sized;
 
+    #[inline]
     fn child<N: LuaAstNode>(&self) -> Option<N> {
-        self.syntax().children().find_map(N::cast)
+        self.syntax()
+            .find_child_matching(|kind| N::can_cast(kind.into()))
+            .and_then(N::cast)
     }
 
+    #[inline]
     fn token<N: LuaAstToken>(&self) -> Option<N> {
         self.syntax()
-            .children_with_tokens()
-            .find_map(|it| it.into_token().and_then(N::cast))
+            .find_token_matching(|kind| N::can_cast(kind.into()))
+            .and_then(N::cast)
     }
 
+    #[inline]
     fn token_by_kind(&self, kind: LuaTokenKind) -> Option<LuaGeneralToken> {
-        let token = self
-            .syntax()
-            .children_with_tokens()
-            .filter_map(|it| it.into_token())
-            .find(|it| it.kind() == kind.into())?;
-
+        let target: crate::LuaKind = kind.into();
+        let token = self.syntax().find_token_matching(|k| k == target)?;
         LuaGeneralToken::cast(token)
     }
 
@@ -84,28 +85,28 @@ pub trait LuaAstNode {
         self.syntax().ancestors().filter_map(N::cast)
     }
 
+    #[inline]
     fn get_root(&self) -> LuaSyntaxNode {
-        let syntax = self.syntax();
-        if syntax.kind() == LuaSyntaxKind::Chunk.into() {
-            syntax.clone()
-        } else {
-            syntax.ancestors().last().unwrap()
-        }
+        self.syntax().root()
     }
 
+    #[inline]
     fn get_parent<N: LuaAstNode>(&self) -> Option<N> {
         self.syntax().parent().and_then(N::cast)
     }
 
+    #[inline]
     fn get_position(&self) -> TextSize {
         let range = self.syntax().text_range();
         range.start()
     }
 
+    #[inline]
     fn get_range(&self) -> TextRange {
         self.syntax().text_range()
     }
 
+    #[inline]
     fn get_syntax_id(&self) -> LuaSyntaxId {
         LuaSyntaxId::from_node(self.syntax())
     }
