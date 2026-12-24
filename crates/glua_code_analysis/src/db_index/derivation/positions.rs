@@ -251,6 +251,8 @@ impl EditMaps {
             K::TableClass(site) => K::TableClass(self.site(site)?),
             K::DynamicFieldSite(site) => K::DynamicFieldSite(self.site(site)?),
             K::InstalledSite(site) => K::InstalledSite(self.site(site)?),
+            K::NetCall(site) if site.value == crate::db_index::TOP_LEVEL_BODY => key.clone(),
+            K::NetCall(site) => K::NetCall(self.site(site)?),
             K::NetHelper(site) => K::NetHelper(self.site(site)?),
             K::NetReadSite(site) => K::NetReadSite(self.site(site)?),
             K::NetDefinitionUses(site) => K::NetDefinitionUses(self.site(site)?),

@@ -686,7 +686,7 @@ function Notify() Relay() end
         expect_that!(
             reads
                 .iter()
-                .any(|key| matches!(key, FactKey::NetCall(file_id) if *file_id == helpers)),
+                .any(|key| matches!(key, FactKey::NetCall(body) if body.file_id == helpers)),
             eq(false)
         );
         expect_that!(reads.contains(&FactKey::FileText(helpers)), eq(false));

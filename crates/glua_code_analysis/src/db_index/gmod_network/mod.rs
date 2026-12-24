@@ -1,7 +1,7 @@
 use crate::db_index::cow_shards::{CowCell, CowShards};
 use crate::db_index::derivation::{FilePosition, hash_local};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -485,7 +485,8 @@ pub struct GmodNetworkIndex {
     send_flows_by_message: CowShards<String, Vec<(FileId, usize)>>,
     receive_flows_by_message: CowShards<String, Vec<(FileId, usize)>>,
     receive_flows_by_read: CowShards<InFiled<TextRange>, Vec<(FileId, usize, usize)>>,
-    dynamic_client_send_files: u32,
+    /// The files with a client-reaching send under an unknown message name.
+    dynamic_client_send_files: CowCell<BTreeSet<FileId>>,
     /// Each message's sum of its send flows' fingerprints, without edits
     /// mapped back: what [`messages_fingerprint`] adds up.
     send_fingerprints: CowShards<String, Fingerprint>,
@@ -702,7 +703,7 @@ impl GmodNetworkIndex {
             send_flows_by_message: Default::default(),
             receive_flows_by_message: Default::default(),
             receive_flows_by_read: Default::default(),
-            dynamic_client_send_files: 0,
+            dynamic_client_send_files: Default::default(),
             send_fingerprints: Default::default(),
             receive_fingerprints: Default::default(),
             materialized_definition_counts: Default::default(),
@@ -801,7 +802,12 @@ impl GmodNetworkIndex {
                         place,
                     )))
                 }),
-            FactKey::NetDynamicClientSend => self.has_dynamic_client_send() as Fingerprint,
+            FactKey::NetDynamicClientSend => {
+                !self.dynamic_client_send_files.is_empty() as Fingerprint
+            }
+            FactKey::NetDynamicClientSendIn(file_id) => {
+                self.dynamic_client_send_files.contains(file_id) as Fingerprint
+            }
             FactKey::NetPrimitiveRead(wire) => {
                 self.has_primitive_read(wire.as_str()) as Fingerprint
             }
@@ -1044,9 +1050,25 @@ impl GmodNetworkIndex {
             .is_some_and(|op| op.primitive_return)
     }
 
+    /// Whether a client-reaching transaction has an unknown message name. One
+    /// file with such a transaction answers for all of them, so only that file
+    /// is read; without any, the whole workspace is.
     pub(crate) fn has_dynamic_client_send(&self) -> bool {
-        derivation::note_read(|| FactKey::NetDynamicClientSend);
-        self.dynamic_client_send_files != 0
+        match self.dynamic_client_send_files.first() {
+            Some(&file_id) => {
+                derivation::note_read(|| FactKey::NetDynamicClientSendIn(file_id));
+                true
+            }
+            None => {
+                derivation::note_read(|| FactKey::NetDynamicClientSend);
+                false
+            }
+        }
+    }
+
+    fn note_dynamic_client_send_write(file_id: FileId) {
+        derivation::note_write(|| FactKey::NetDynamicClientSend);
+        derivation::note_write(|| FactKey::NetDynamicClientSendIn(file_id));
     }
 
     pub(crate) fn write_value_type(&self, write: &NetOpEntry) -> Option<&LuaType> {
@@ -1261,8 +1283,8 @@ impl GmodNetworkIndex {
             for site in self.receive_flows_by_read.keys() {
                 derivation::note_write(|| FactKey::NetReadSite(site.clone()));
             }
-            if self.dynamic_client_send_files != 0 {
-                derivation::note_write(|| FactKey::NetDynamicClientSend);
+            for file_id in &self.dynamic_client_send_files {
+                Self::note_dynamic_client_send_write(*file_id);
             }
             for (key, op) in self.canonical_ops.iter() {
                 if op.primitive_return {
@@ -1281,7 +1303,7 @@ impl GmodNetworkIndex {
         self.send_flows_by_message.clear();
         self.receive_flows_by_message.clear();
         self.receive_flows_by_read.clear();
-        self.dynamic_client_send_files = 0;
+        self.dynamic_client_send_files.clear();
         self.send_fingerprints.clear();
         self.receive_fingerprints.clear();
         self.materialized_definition_counts.clear();
@@ -1335,8 +1357,8 @@ impl GmodNetworkIndex {
         }
 
         if data.has_dynamic_client_send {
-            derivation::note_write(|| FactKey::NetDynamicClientSend);
-            self.dynamic_client_send_files += 1;
+            Self::note_dynamic_client_send_write(file_id);
+            self.dynamic_client_send_files.insert(file_id);
         }
         for (flow_idx, receive_flow) in data.receive_flows.iter().enumerate() {
             for (place, read) in receive_flow.reads.iter().enumerate() {
@@ -1404,8 +1426,8 @@ impl GmodNetworkIndex {
         }
 
         if data.has_dynamic_client_send {
-            derivation::note_write(|| FactKey::NetDynamicClientSend);
-            self.dynamic_client_send_files -= 1;
+            Self::note_dynamic_client_send_write(file_id);
+            self.dynamic_client_send_files.remove(&file_id);
         }
         for receive_flow in &data.receive_flows {
             for read in &receive_flow.reads {
@@ -1796,7 +1818,7 @@ crate::db_index::cow_shards::task_fork_fields!(GmodNetworkIndex {
     send_flows_by_message => crate::db_index::cow_shards::merge_list,
     receive_flows_by_message => crate::db_index::cow_shards::merge_list,
     receive_flows_by_read => crate::db_index::cow_shards::merge_list,
-    dynamic_client_send_files => crate::db_index::cow_shards::merge_sum,
+    dynamic_client_send_files => crate::db_index::cow_shards::merge_set,
     send_fingerprints => crate::db_index::cow_shards::merge_sum,
     receive_fingerprints => crate::db_index::cow_shards::merge_sum,
     materialized_definition_counts => crate::db_index::cow_shards::merge_sum,

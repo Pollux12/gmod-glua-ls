@@ -19,10 +19,11 @@
 //! composes in the caller's evaluation, over the helpers that reach the role
 //! it asks about.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{cell::Cell, num::NonZeroU32, sync::Arc};
 
 use super::*;
 use crate::db_index::{
+    TOP_LEVEL_BODY,
     derivation::{self, Provenance, Reuse},
     gmod_network::NetReadOwner,
     intern_smol_str,
@@ -651,7 +652,35 @@ impl FileNetSyntax {
     }
 }
 
-/// Every call's net fact in `id.file_id`.
+/// The body a call lies directly in: the block of the innermost function around
+/// it, or [`TOP_LEVEL_BODY`].
+fn call_body(call_expr: &LuaCallExpr) -> TextRange {
+    call_expr
+        .syntax()
+        .ancestors()
+        .find_map(|node| LuaClosureExpr::cast(node)?.get_block())
+        .map_or(TOP_LEVEL_BODY, |block| block.syntax().text_range())
+}
+
+/// The calls directly in `body`, outside the functions in it.
+fn direct_calls(body: &LuaSyntaxNode) -> impl Iterator<Item = LuaCallExpr> {
+    let mut walk = body.preorder();
+    std::iter::from_fn(move || {
+        loop {
+            let rowan::WalkEvent::Enter(node) = walk.next()? else {
+                continue;
+            };
+            if LuaClosureExpr::can_cast(node.kind().into()) {
+                walk.skip_subtree();
+            } else if let Some(call_expr) = LuaCallExpr::cast(node) {
+                return Some(call_expr);
+            }
+        }
+    })
+}
+
+/// The net facts of the calls directly in the function `id` names, or in none
+/// when it names the chunk.
 pub(crate) fn evaluate_net_call(
     db: &mut DbIndex,
     id: crate::db_index::derivation::DerivationId,
@@ -668,14 +697,21 @@ pub(crate) fn evaluate_net_call(
     else {
         return;
     };
-    let mut call_iter = root.descendants::<LuaCallExpr>().peekable();
-    if call_iter.peek().is_none() {
-        db.set_file_net_calls::<NetCallFact>(file_id, Vec::new());
+    let Some(owner) = id.syntax_id().to_node_from_root(root.syntax()) else {
         return;
-    }
+    };
+    let (body, body_range) = match LuaClosureExpr::cast(owner.clone()) {
+        Some(closure) => {
+            let Some(block) = closure.get_block() else {
+                return;
+            };
+            (block.syntax().clone(), block.syntax().text_range())
+        }
+        None => (owner, TOP_LEVEL_BODY),
+    };
     let roles = derive::call_role_entries(db);
     let mut entries = Vec::new();
-    for call_expr in call_iter {
+    for call_expr in direct_calls(&body) {
         let Some(fact) = net_call_fact(db, file_id, &call_expr, &roles.registry, syntax) else {
             continue;
         };
@@ -690,7 +726,7 @@ pub(crate) fn evaluate_net_call(
         };
         entries.push((call_expr.get_range(), entry));
     }
-    db.set_file_net_calls(file_id, entries);
+    db.set_net_calls(&InFiled::new(file_id, body_range), entries);
 }
 
 /// What `call_expr` is in the net subsystem, `None` for a call that is none.
@@ -843,6 +879,8 @@ struct NetFileSite<'a> {
     file_id: FileId,
     root: LuaSyntaxNode,
     syntax: &'a FileNetSyntax,
+    /// The last call looked up, with the body it lies directly in.
+    last_body: Cell<Option<(TextRange, TextRange)>>,
 }
 
 impl<'a> NetFileSite<'a> {
@@ -852,12 +890,22 @@ impl<'a> NetFileSite<'a> {
             file_id,
             root: root.syntax().clone(),
             syntax,
+            last_body: Cell::new(None),
         }
     }
 
     fn call(&self, call_expr: &LuaCallExpr) -> Option<crate::db_index::NetCallLookup<NetCallFact>> {
+        let range = call_expr.get_range();
+        let body = match self.last_body.get() {
+            Some((call, body)) if call == range => body,
+            _ => {
+                let body = call_body(call_expr);
+                self.last_body.set(Some((range, body)));
+                body
+            }
+        };
         self.db
-            .get_net_call::<NetCallFact>(self.file_id, call_expr.get_range())
+            .get_net_call::<NetCallFact>(&InFiled::new(self.file_id, body), range)
     }
 
     fn role(&self, call_expr: &LuaCallExpr) -> Option<NetCallRole> {

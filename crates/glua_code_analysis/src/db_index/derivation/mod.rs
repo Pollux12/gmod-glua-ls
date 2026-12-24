@@ -727,8 +727,11 @@ pub enum FactKey {
     NetReceives(FactName),
     /// The receive flows that consume the call at this read site.
     NetReadSite(InFiled<TextRange>),
-    /// Whether a client-reaching transaction has an unknown message name.
+    /// Whether a client-reaching transaction in some file has an unknown
+    /// message name.
     NetDynamicClientSend,
+    /// [`FactKey::NetDynamicClientSend`] of one file.
+    NetDynamicClientSendIn(FileId),
     /// Whether a wire format's canonical reader returns a primitive.
     NetPrimitiveRead(FactName),
     /// Whether a member name belongs to an annotated net operation.
@@ -750,9 +753,11 @@ pub enum FactKey {
     NetHelperName(FactName),
     /// The names the net operations are declared under.
     NetOperationNames,
-    /// A file's net call facts: each call's role, the function body it expands
-    /// into, and whether it can expand into a helper.
-    NetCall(FileId),
+    /// The net facts of the calls directly in one function body, by the body's
+    /// block, or in none, by [`crate::db_index::TOP_LEVEL_BODY`]: each call's
+    /// role, the function body it expands into, and whether it can expand into
+    /// a helper.
+    NetCall(InFiled<TextRange>),
     /// One function body's net summary, by the body's block.
     NetHelper(InFiled<TextRange>),
     /// The net flows a file's calls start, receive or materialize.
@@ -1354,6 +1359,7 @@ impl FactKey {
                 | K::NetReceives(_)
                 | K::NetReadSite(_)
                 | K::NetDynamicClientSend
+                | K::NetDynamicClientSendIn(_)
                 | K::NetPrimitiveRead(_)
                 | K::NetOperationName(_)
                 | K::NetDefinitionUses(_)
@@ -1569,8 +1575,8 @@ impl FactKey {
             | K::MemberHome(member_id)
             | K::MemberTransfer(member_id)
             | K::MemberMarks(member_id) => Some(member_id.file_id()),
-            K::NetHelper(site) => Some(site.file_id),
-            K::NetCall(file_id) | K::NetFlows(file_id) => Some(*file_id),
+            K::NetCall(site) | K::NetHelper(site) => Some(site.file_id),
+            K::NetFlows(file_id) => Some(*file_id),
             K::GmodRealmAt(file_id, _)
             | K::GmodMemberRealmAt(file_id, _)
             | K::GmodRealmInputs(file_id)
@@ -1641,6 +1647,7 @@ impl FactKey {
             | K::GmodLoadFile(file_id)
             | K::LoadScan(file_id)
             | K::NetworkFile(file_id)
+            | K::NetDynamicClientSendIn(file_id)
             | K::HelperScan(file_id)
             | K::RoleMentions(file_id)
             | K::FunctionSummaries(file_id)
@@ -1816,7 +1823,8 @@ pub enum DerivationKind {
     /// A file's callback receiver contributions: what its named vgui
     /// callbacks receive.
     CallSiteParams,
-    /// What one call is in the net subsystem.
+    /// What the calls directly in one function body, or in none, are in the
+    /// net subsystem.
     NetCall,
     /// One function body's net summary.
     NetHelper,

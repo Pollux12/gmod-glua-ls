@@ -144,21 +144,41 @@ pub(super) fn syntax_derivations(
     let mut ids = Vec::new();
     let mut static_fields = Vec::new();
     let mut shaped_tables = FxHashMap::default();
-    // Active closure blocks `(block_end, net_helper_idx, saw_call)`. A closure
-    // whose block contains no `LuaCallExpr` descendant can never produce a net
-    // operation or call a net helper, so its `NetHelper` derivation is omitted.
-    let mut closure_stack: Vec<(rowan::TextSize, usize, bool)> = Vec::new();
+    // A closure whose block contains no `LuaCallExpr` descendant can never
+    // produce a net operation or call a net helper, so its `NetHelper`
+    // derivation is omitted.
+    struct OpenClosure {
+        block_end: rowan::TextSize,
+        net_helper_idx: usize,
+        syntax_id: LuaSyntaxId,
+        has_calls: bool,
+        has_direct_calls: bool,
+    }
+    let chunk = LuaSyntaxId::from_node(root.syntax());
+    let mut closure_stack = Vec::<OpenClosure>::new();
     let mut drop_net_helpers: Vec<usize> = Vec::new();
     let mut has_calls = false;
+    let mut has_direct_calls = false;
+    // The body a call lies directly in gets the one `NetCall` derivation of
+    // the calls there.
+    let mut note_call = |closure_stack: &mut Vec<OpenClosure>, ids: &mut Vec<DerivationId>| {
+        has_calls = true;
+        for closure in closure_stack.iter_mut() {
+            closure.has_calls = true;
+        }
+        let (noted, owner) = match closure_stack.last_mut() {
+            Some(closure) => (&mut closure.has_direct_calls, closure.syntax_id),
+            None => (&mut has_direct_calls, chunk),
+        };
+        if !std::mem::replace(noted, true) {
+            ids.push(DerivationId::new(DerivationKind::NetCall, file_id, owner));
+        }
+    };
     for node in root.descendants::<LuaAst>() {
         let node_start = node.syntax().text_range().start();
-        while let Some(&(block_end, idx, saw_call)) = closure_stack.last() {
-            if node_start < block_end {
-                break;
-            }
-            closure_stack.pop();
-            if !saw_call {
-                drop_net_helpers.push(idx);
+        while let Some(closure) = closure_stack.pop_if(|closure| node_start >= closure.block_end) {
+            if !closure.has_calls {
+                drop_net_helpers.push(closure.net_helper_idx);
             }
         }
         let kind = match &node {
@@ -184,10 +204,7 @@ pub(super) fn syntax_derivations(
             }
             LuaAst::LuaCallExpr(call) => {
                 let syntax_id = LuaSyntaxId::from_node(node.syntax());
-                has_calls = true;
-                for entry in &mut closure_stack {
-                    entry.2 = true;
-                }
+                note_call(&mut closure_stack, &mut ids);
                 if call.is_colon_call()
                     || call
                         .get_args_list()
@@ -212,10 +229,7 @@ pub(super) fn syntax_derivations(
         let syntax_id = LuaSyntaxId::from_node(node.syntax());
         ids.push(DerivationId::new(kind, file_id, syntax_id));
         if matches!(node, LuaAst::LuaCallExpr(_)) {
-            has_calls = true;
-            for entry in &mut closure_stack {
-                entry.2 = true;
-            }
+            note_call(&mut closure_stack, &mut ids);
             for kind in [DerivationKind::CallTarget, DerivationKind::CallSiteParam] {
                 ids.push(DerivationId::new(kind, file_id, syntax_id));
             }
@@ -230,7 +244,13 @@ pub(super) fn syntax_derivations(
                 file_id,
                 syntax_id,
             ));
-            closure_stack.push((block.syntax().text_range().end(), idx, false));
+            closure_stack.push(OpenClosure {
+                block_end: block.syntax().text_range().end(),
+                net_helper_idx: idx,
+                syntax_id,
+                has_calls: false,
+                has_direct_calls: false,
+            });
         }
         if matches!(
             kind,
@@ -247,14 +267,12 @@ pub(super) fn syntax_derivations(
             ));
         }
     }
-    for (_, idx, saw_call) in closure_stack {
-        if !saw_call {
-            drop_net_helpers.push(idx);
+    for closure in closure_stack {
+        if !closure.has_calls {
+            drop_net_helpers.push(closure.net_helper_idx);
         }
     }
     if has_calls {
-        let chunk = LuaSyntaxId::from_node(root.syntax());
-        ids.push(DerivationId::new(DerivationKind::NetCall, file_id, chunk));
         ids.push(DerivationId::new(DerivationKind::NetFlows, file_id, chunk));
     }
     if !drop_net_helpers.is_empty() {

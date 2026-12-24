@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use glua_parser::{LuaKind, LuaSyntaxId, LuaSyntaxKind};
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
 use super::derivation::{self, DerivedFact, FactKey, Fingerprint};
@@ -26,6 +26,12 @@ pub(super) enum StoredNetCall {
 const _: () = assert!(std::mem::size_of::<StoredNetCall>() == 16);
 
 impl StoredNetCall {
+    /// `fact`, of a call in `own`.
+    pub(super) fn full(own: FileId, fact: Arc<dyn DerivedFact>) -> Self {
+        let fingerprint = derivation::in_file(Some(own), || fact.fingerprint()).max(1);
+        Self::Full(Box::new((fact, fingerprint)))
+    }
+
     pub(super) fn fingerprint(&self, own: FileId) -> Fingerprint {
         match self {
             Self::TargetOnly(target) => target_only_fingerprint(own, target),
@@ -60,66 +66,116 @@ impl StoredNetCall {
     }
 }
 
+/// `calls` with the positions of `remap`'s file they name moved to their new
+/// place, if any moved, and whether one named a position that is gone.
+pub(super) fn remap_calls(
+    calls: &[(TextRange, StoredNetCall)],
+    remap: &crate::FileRemap,
+) -> (Option<Vec<(TextRange, StoredNetCall)>>, bool) {
+    let mut moved = None;
+    let mut lost = false;
+    for (at, (_, call)) in calls.iter().enumerate() {
+        match call.remap(remap) {
+            crate::Remap::Moved(call) => {
+                moved.get_or_insert_with(|| calls.to_vec())[at].1 = call;
+            }
+            crate::Remap::Lost => lost = true,
+            crate::Remap::Unrelated => {}
+        }
+    }
+    (moved, lost)
+}
+
 fn target_only_fingerprint(own: FileId, target: &InFiled<TextRange>) -> Fingerprint {
     derivation::in_file(Some(own), || derivation::fingerprint_of(&(0u8, target))).max(1)
 }
 
+/// Stands for the body of the calls outside every function. A chunk's own range
+/// moves with every edit of its file; no function body with a call in it is
+/// empty.
+pub(crate) const TOP_LEVEL_BODY: TextRange = TextRange::empty(TextSize::new(0));
+
 /// What a net site describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum NetSiteKind {
-    /// A call: its net role and the function body it expands into.
-    Call,
+    /// The calls directly in a function body, by the body's block, or in none,
+    /// by [`TOP_LEVEL_BODY`]: the net role of each and the function body it
+    /// expands into.
+    Calls,
     /// A function body: its net summary, by the body's block.
     Helper,
 }
 
 impl NetSiteKind {
     pub(super) fn key(self, file_id: FileId, range: TextRange) -> FactKey {
+        let site = InFiled::new(file_id, range);
         match self {
-            Self::Call => FactKey::NetCall(file_id),
-            Self::Helper => FactKey::NetHelper(InFiled::new(file_id, range)),
+            Self::Calls => FactKey::NetCall(site),
+            Self::Helper => FactKey::NetHelper(site),
         }
     }
+}
+
+/// The net facts of the calls directly in one body, in range order.
+#[derive(Debug, Clone, PartialEq)]
+struct BodyCalls {
+    calls: Box<[(TextRange, StoredNetCall)]>,
+    fingerprint: Fingerprint,
+}
+
+impl BodyCalls {
+    fn new(own: FileId, mut calls: Vec<(TextRange, StoredNetCall)>) -> Self {
+        calls.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
+        Self {
+            fingerprint: calls_fingerprint(own, &calls),
+            calls: calls.into_boxed_slice(),
+        }
+    }
+
+    fn fingerprint(&self, own: FileId) -> Fingerprint {
+        if derivation::mapping_back() {
+            calls_fingerprint(own, &self.calls)
+        } else {
+            self.fingerprint
+        }
+    }
+
+    fn get(&self, range: TextRange) -> Option<&StoredNetCall> {
+        let at = self
+            .calls
+            .binary_search_by_key(&(range.start(), range.end()), |(range, _)| {
+                (range.start(), range.end())
+            })
+            .ok()?;
+        Some(&self.calls[at].1)
+    }
+}
+
+fn calls_fingerprint(own: FileId, calls: &[(TextRange, StoredNetCall)]) -> Fingerprint {
+    derivation::in_file(Some(own), || {
+        calls
+            .iter()
+            .map(|(range, call)| {
+                derivation::fingerprint_of(&(InFiled::new(own, *range), call.fingerprint(own)))
+            })
+            .fold(0, Fingerprint::wrapping_add)
+            .max(1)
+    })
 }
 
 /// One file's net sites, and how many of them name a position in each other
 /// file. Two are the same when they file the same stored facts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct FileNetSites {
-    calls: FxHashMap<TextRange, StoredNetCall>,
-    calls_fingerprint: Fingerprint,
+    calls: FxHashMap<TextRange, BodyCalls>,
     helpers: FxHashMap<TextRange, NetSite>,
     named: FxHashMap<FileId, usize>,
 }
 
-fn call_entry_fingerprint(own: FileId, range: TextRange, call: &StoredNetCall) -> Fingerprint {
-    derivation::in_file(Some(own), || {
-        derivation::fingerprint_of(&(InFiled::new(own, range), call.fingerprint(own)))
-    })
-}
-
 impl FileNetSites {
-    pub(super) fn get_call(&self, range: TextRange) -> Option<&StoredNetCall> {
-        self.calls.get(&range)
-    }
-
-    pub(super) fn has_calls(&self) -> bool {
-        !self.calls.is_empty()
-    }
-
-    pub(super) fn calls_fingerprint(&self, own: FileId) -> Fingerprint {
-        if self.calls.is_empty() {
-            return derivation::ABSENT;
-        }
-        if derivation::mapping_back() {
-            self.calls
-                .iter()
-                .map(|(range, call)| call_entry_fingerprint(own, *range, call))
-                .fold(0u64, Fingerprint::wrapping_add)
-                .max(1)
-        } else {
-            self.calls_fingerprint.max(1)
-        }
+    /// The fact of the call at `range`, directly in the body at `body`.
+    pub(super) fn get_call(&self, body: TextRange, range: TextRange) -> Option<&StoredNetCall> {
+        self.calls.get(&body)?.get(range)
     }
 
     pub(super) fn get_helper(&self, range: TextRange) -> Option<&NetSite> {
@@ -128,7 +184,7 @@ impl FileNetSites {
 
     pub(super) fn contains(&self, kind: NetSiteKind, range: TextRange) -> bool {
         match kind {
-            NetSiteKind::Call => self.calls.contains_key(&range),
+            NetSiteKind::Calls => self.calls.contains_key(&range),
             NetSiteKind::Helper => self.helpers.contains_key(&range),
         }
     }
@@ -140,7 +196,7 @@ impl FileNetSites {
         range: TextRange,
     ) -> Option<Fingerprint> {
         match kind {
-            NetSiteKind::Call => self.calls.get(&range).map(|call| call.fingerprint(own)),
+            NetSiteKind::Calls => self.calls.get(&range).map(|calls| calls.fingerprint(own)),
             NetSiteKind::Helper => self.helpers.get(&range).map(stored_fact_fingerprint),
         }
     }
@@ -149,15 +205,15 @@ impl FileNetSites {
         self.calls.is_empty() && self.helpers.is_empty()
     }
 
-    /// Every call site, in range order.
-    pub(super) fn sorted_calls(&self) -> Vec<(TextRange, &StoredNetCall)> {
-        let mut sites = self
+    /// Every body with call facts, in range order, with those facts.
+    pub(super) fn sorted_calls(&self) -> Vec<(TextRange, &[(TextRange, StoredNetCall)])> {
+        let mut bodies = self
             .calls
             .iter()
-            .map(|(range, call)| (*range, call))
+            .map(|(body, calls)| (*body, &*calls.calls))
             .collect::<Vec<_>>();
-        sites.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
-        sites
+        bodies.sort_unstable_by_key(|(body, _)| (body.start(), body.end()));
+        bodies
     }
 
     /// Every helper site, in range order.
@@ -176,65 +232,25 @@ impl FileNetSites {
         self.named.keys().copied()
     }
 
-    /// Files a call `site` under `range`, updating `linked` and `unlinked`.
-    pub(super) fn insert_call(
+    /// Files `calls`, those directly in the body at `body`, adding to `linked`
+    /// each file that came to be named and to `unlinked` each that no site
+    /// names any more.
+    pub(super) fn insert_calls(
         &mut self,
         own: FileId,
-        range: TextRange,
-        call: StoredNetCall,
+        body: TextRange,
+        calls: Vec<(TextRange, StoredNetCall)>,
         linked: &mut Vec<FileId>,
         unlinked: &mut Vec<FileId>,
     ) {
-        self.name_call(own, &call, linked);
-        let added_fp = call_entry_fingerprint(own, range, &call);
-        self.calls_fingerprint = self.calls_fingerprint.wrapping_add(added_fp);
-        if let Some(previous) = self.calls.insert(range, call) {
-            let removed_fp = call_entry_fingerprint(own, range, &previous);
-            self.calls_fingerprint = self.calls_fingerprint.wrapping_sub(removed_fp);
-            self.unname_call(own, &previous, unlinked);
+        for (_, call) in &calls {
+            self.name_call(own, call, linked);
         }
-    }
-
-    /// Replaces every call site of `own` in one pass, updating `linked` and
-    /// `unlinked`.
-    pub(super) fn replace_calls(
-        &mut self,
-        own: FileId,
-        new_calls: Vec<(TextRange, StoredNetCall)>,
-        linked: &mut Vec<FileId>,
-        unlinked: &mut Vec<FileId>,
-    ) {
-        let old = std::mem::take(&mut self.calls);
-        for (_, prev) in old {
-            self.unname_call(own, &prev, unlinked);
-        }
-        self.calls_fingerprint = 0;
-        if !new_calls.is_empty() {
-            self.calls.reserve(new_calls.len());
-            for (range, call) in new_calls {
-                self.name_call(own, &call, linked);
-                let fp = call_entry_fingerprint(own, range, &call);
-                self.calls_fingerprint = self.calls_fingerprint.wrapping_add(fp);
-                if let Some(prev) = self.calls.insert(range, call) {
-                    let prev_fp = call_entry_fingerprint(own, range, &prev);
-                    self.calls_fingerprint = self.calls_fingerprint.wrapping_sub(prev_fp);
-                    self.unname_call(own, &prev, unlinked);
-                }
+        if let Some(previous) = self.calls.insert(body, BodyCalls::new(own, calls)) {
+            for (_, call) in &previous.calls {
+                self.unname_call(own, call, unlinked);
             }
         }
-    }
-
-    /// Clears every call site of `own`, adding unlinked files to `unlinked`.
-    pub(super) fn clear_calls(&mut self, own: FileId, unlinked: &mut Vec<FileId>) -> bool {
-        if self.calls.is_empty() {
-            return false;
-        }
-        let old = std::mem::take(&mut self.calls);
-        self.calls_fingerprint = 0;
-        for (_, prev) in old {
-            self.unname_call(own, &prev, unlinked);
-        }
-        true
     }
 
     /// Files a helper `site` under `range`, adding to `linked` each file that
@@ -263,13 +279,13 @@ impl FileNetSites {
         unlinked: &mut Vec<FileId>,
     ) -> bool {
         match kind {
-            NetSiteKind::Call => {
+            NetSiteKind::Calls => {
                 let Some(previous) = self.calls.remove(&range) else {
                     return false;
                 };
-                let removed_fp = call_entry_fingerprint(own, range, &previous);
-                self.calls_fingerprint = self.calls_fingerprint.wrapping_sub(removed_fp);
-                self.unname_call(own, &previous, unlinked);
+                for (_, call) in &previous.calls {
+                    self.unname_call(own, call, unlinked);
+                }
                 true
             }
             NetSiteKind::Helper => {
@@ -341,7 +357,8 @@ impl FileNetSites {
             let calls = self
                 .sorted_calls()
                 .into_iter()
-                .map(|(range, call)| (NetSiteKind::Call, range, call.fingerprint(file_id)));
+                .flat_map(|(_, calls)| calls)
+                .map(|(range, call)| (NetSiteKind::Calls, *range, call.fingerprint(file_id)));
             let helpers = self
                 .sorted_helpers()
                 .into_iter()
@@ -375,10 +392,11 @@ mod tests {
 
     fn sites_with(fact: Arc<dyn DerivedFact>) -> FileNetSites {
         let mut sites = FileNetSites::default();
-        sites.insert_call(
+        let call = TextRange::new(0.into(), 4.into());
+        sites.insert_calls(
             FileId::new(1),
-            TextRange::new(0.into(), 4.into()),
-            StoredNetCall::Full(Box::new((fact, 1))),
+            call,
+            vec![(call, StoredNetCall::Full(Box::new((fact, 1))))],
             &mut Vec::new(),
             &mut Vec::new(),
         );
