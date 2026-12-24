@@ -3392,7 +3392,7 @@ impl Engine {
             db,
             self.settled_on
                 .iter()
-                .filter(|(member, _)| since.as_ref().is_none_or(|since| since.contains(*member))),
+                .filter(|(member, _)| since.as_ref().is_none_or(|since| since.contains(member))),
         );
         if crate::profile::tracing_evaluations() {
             for root in &roots {

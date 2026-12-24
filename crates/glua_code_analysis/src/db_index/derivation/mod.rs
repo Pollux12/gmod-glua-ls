@@ -2535,6 +2535,7 @@ thread_local! {
     static KEYS: RefCell<Option<KeyTable>> = const { RefCell::new(None) };
     static CURRENT: RefCell<Option<Box<Evaluation>>> = const { RefCell::new(None) };
     /// Evaluations suspended on this thread by one begun inside them.
+    #[expect(clippy::vec_box, reason = "a box moves in from `CURRENT` and back uncopied")]
     static SUSPENDED: RefCell<Vec<Box<Evaluation>>> = const { RefCell::new(Vec::new()) };
     static UNTRACKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static REHOMING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

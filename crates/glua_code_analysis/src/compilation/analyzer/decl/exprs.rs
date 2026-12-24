@@ -59,7 +59,7 @@ pub fn analyze_index_expr(analyzer: &mut DeclAnalyzer, index_expr: LuaIndexExpr)
     }
     let index_key = index_expr.get_index_key()?;
     let key = match index_key {
-        LuaIndexKey::Name(name) => LuaMemberKey::name(name.get_name_text().to_string()),
+        LuaIndexKey::Name(name) => LuaMemberKey::name(name.get_name_text()),
         LuaIndexKey::Integer(int) => {
             if let NumberResult::Int(i) = int.get_number_value() {
                 LuaMemberKey::Integer(i)
