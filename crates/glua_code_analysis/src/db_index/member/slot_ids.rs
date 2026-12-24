@@ -30,14 +30,6 @@ impl Deref for SlotIds {
 }
 
 impl SlotIds {
-    pub(super) fn from_vec(ids: Vec<LuaMemberId>) -> Self {
-        match ids.len() {
-            0 => Self::Empty,
-            1 => Self::One(ids[0]),
-            _ => Self::Many(Box::new(ids)),
-        }
-    }
-
     pub(super) fn as_slice(&self) -> &[LuaMemberId] {
         self
     }

@@ -58,15 +58,75 @@ fn merge_member_ids(
     frozen: Option<&SlotIds>,
     fork: Option<&SlotIds>,
 ) -> crate::db_index::cow_shards::Merged {
-    let to_vec = |ids: Option<&SlotIds>| ids.map(|ids| ids.to_vec());
-    let mut merged = to_vec(current.as_ref());
-    crate::db_index::cow_shards::merge_sorted_by(
-        &mut merged,
-        to_vec(frozen).as_ref(),
-        to_vec(fork).as_ref(),
-        |id| member_id_sort_key(*id),
-    )?;
-    *current = merged.map(SlotIds::from_vec);
+    let cur = current.as_ref().map_or(&[][..], SlotIds::as_slice);
+    let froz = frozen.map_or(&[][..], SlotIds::as_slice);
+    let frk = fork.map_or(&[][..], SlotIds::as_slice);
+
+    if froz.is_empty() && frk.is_empty() {
+        if cur.is_empty() {
+            *current = None;
+        }
+        return Ok(());
+    }
+    if cur.is_empty() && froz.is_empty() {
+        *current = if frk.is_empty() { None } else { fork.cloned() };
+        return Ok(());
+    }
+
+    let mut out = SlotIds::Empty;
+    let mut push_out = |id: LuaMemberId| match &mut out {
+        SlotIds::Empty => out = SlotIds::One(id),
+        SlotIds::One(first) => {
+            let mut vec = Vec::with_capacity(cur.len().max(frk.len()).max(2));
+            vec.push(*first);
+            vec.push(id);
+            out = SlotIds::Many(Box::new(vec));
+        }
+        SlotIds::Many(vec) => vec.push(id),
+    };
+
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < cur.len() || j < froz.len() || k < frk.len() {
+        let kc = cur.get(i).map(|id| member_id_sort_key(*id));
+        let kz = froz.get(j).map(|id| member_id_sort_key(*id));
+        let kf = frk.get(k).map(|id| member_id_sort_key(*id));
+        let Some(min_key) = [kc, kz, kf].into_iter().flatten().min() else {
+            break;
+        };
+        let mut id = None;
+        let in_cur = if kc == Some(min_key) {
+            id = Some(cur[i]);
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let in_froz = if kz == Some(min_key) {
+            j += 1;
+            true
+        } else {
+            false
+        };
+        let in_frk = if kf == Some(min_key) {
+            if id.is_none() {
+                id = Some(frk[k]);
+            }
+            k += 1;
+            true
+        } else {
+            false
+        };
+        let keep = if in_froz {
+            in_cur && in_frk
+        } else {
+            in_cur || in_frk
+        };
+        if keep && let Some(id) = id {
+            push_out(id);
+        }
+    }
+
+    *current = if out.is_empty() { None } else { Some(out) };
     Ok(())
 }
 

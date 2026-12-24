@@ -548,6 +548,7 @@ fn dedups_by_equality(ty: &LuaType) -> bool {
             | LuaType::Ref(_)
             | LuaType::Def(_)
             | LuaType::Signature(_)
+            | LuaType::Instance(_)
     )
 }
 
@@ -707,9 +708,25 @@ fn union_type_impl(match_source: &LuaType, source: &LuaType, target: &LuaType) -
         // two union
         (LuaType::Union(left), LuaType::Union(right)) => {
             let mut members = left.into_vec();
+            let right_members = right.into_vec();
             let mut present = ordinal_mask(&members);
-            for member in right.into_vec() {
-                absorb(&mut members, &mut present, member);
+            if members.len().saturating_mul(right_members.len()) >= 64 {
+                let mut hashed: FxHashSet<LuaType> = FxHashSet::with_capacity_and_hasher(
+                    members.len() + right_members.len(),
+                    Default::default(),
+                );
+                for member in &members {
+                    if dedups_by_equality(member) {
+                        hashed.insert(member.clone());
+                    }
+                }
+                for member in right_members {
+                    add_member(&mut members, &mut present, &mut hashed, member);
+                }
+            } else {
+                for member in right_members {
+                    absorb(&mut members, &mut present, member);
+                }
             }
             LuaType::from_vec_structural(members)
         }
