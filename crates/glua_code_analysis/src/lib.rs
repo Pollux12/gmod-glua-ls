@@ -16,6 +16,7 @@ mod diagnostic;
 mod gamemode_base;
 mod gmod_workspace;
 mod library_collision;
+mod par;
 pub mod profile;
 pub mod progress;
 mod resources;

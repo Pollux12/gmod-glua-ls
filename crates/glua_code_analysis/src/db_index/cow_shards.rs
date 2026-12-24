@@ -1098,7 +1098,6 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
         merge: Option<Merge<V>>,
         list_both: bool,
     ) -> (Vec<usize>, Vec<K>) {
-        use rayon::prelude::*;
         let mut entries = Vec::new();
         for (place, fork) in forks {
             entries.extend(
@@ -1126,22 +1125,19 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             return (Vec::new(), Vec::new());
         }
         let slots = &self.slots;
-        let installed = meeting
-            .into_par_iter()
-            .map(|(at, held, deltas)| {
-                let base = slots.get(at).and_then(Option::as_ref);
-                let mut both = Vec::new();
-                let (delta, conflicted) = Self::install_deltas(
-                    frozen.shard(at),
-                    base,
-                    held,
-                    deltas,
-                    merge,
-                    list_both.then_some(&mut both),
-                );
-                (at as u32, delta, conflicted, both)
-            })
-            .collect::<Vec<_>>();
+        let installed = crate::par::map(meeting, |(at, held, deltas)| {
+            let base = slots.get(at).and_then(Option::as_ref);
+            let mut both = Vec::new();
+            let (delta, conflicted) = Self::install_deltas(
+                frozen.shard(at),
+                base,
+                held,
+                deltas,
+                merge,
+                list_both.then_some(&mut both),
+            );
+            (at as u32, delta, conflicted, both)
+        });
         let mut conflicted = Vec::new();
         let mut changed_by_both = Vec::new();
         for (at, delta, conflicts, both) in installed {
@@ -1216,7 +1212,6 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
 
     /// [`Self::fold_dirty`] with the shards folded on worker threads.
     fn fold_dirty_apart(&mut self) -> Vec<Arc<Shard<K, V>>> {
-        use rayon::prelude::*;
         let writes: usize = self.dirty.values().map(|delta| delta.written.len()).sum();
         if self.forked || writes < FOLDED_APART {
             return self.fold_dirty();
@@ -1228,10 +1223,7 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
             .into_iter()
             .map(|(at, delta)| (at as usize, slots[at as usize].take(), delta))
             .collect::<Vec<_>>();
-        let folded = folding
-            .into_par_iter()
-            .map(|(at, base, delta)| (at, fold(base, delta)))
-            .collect::<Vec<_>>();
+        let folded = crate::par::map(folding, |(at, base, delta)| (at, fold(base, delta)));
         let mut replaced = Vec::new();
         for (at, (shard, was)) in folded {
             slots[at] = shard;
