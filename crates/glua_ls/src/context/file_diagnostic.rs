@@ -254,10 +254,7 @@ pub(crate) fn workspace_diagnostic_parallelism() -> usize {
         return parsed;
     }
 
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .clamp(1, 16)
+    glua_code_analysis::default_analysis_threads()
 }
 
 #[cfg(test)]

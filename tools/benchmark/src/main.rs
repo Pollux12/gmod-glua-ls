@@ -649,10 +649,7 @@ async fn run() {
                 std::process::exit(1);
             }
         },
-        Err(_) => std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(16),
+        Err(_) => glua_code_analysis::default_analysis_threads(),
     };
     glua_code_analysis::set_analysis_threads(parallelism);
     eprintln!("Threads: {parallelism}");

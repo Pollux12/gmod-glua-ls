@@ -9,7 +9,7 @@
 //!
 //! Safety model:
 //! - `&DbIndex` is shared immutably across worker threads. The diagnostics phase
-//!   already shares `&analysis` (hence `&DbIndex`) across 16 threads, so the
+//!   already shares `&analysis` (hence `&DbIndex`) across threads, so the
 //!   read paths used here are concurrency-safe.
 //! - rowan red trees are `!Send`; workers therefore never receive a red tree.
 //!   The per-file closure takes the root locally from the (Send) syntax
@@ -42,13 +42,26 @@ pub fn set_analysis_threads(threads: usize) {
     REQUESTED_THREADS.store(threads, Ordering::Relaxed);
 }
 
-/// The requested thread count, else the machine's parallelism capped at 16.
+/// The most threads used unless [`set_analysis_threads`] asks for more.
+/// Analysis waits on memory and on the work between supersteps, so further
+/// threads cost CPU time without finishing sooner.
+const MAX_DEFAULT_THREADS: usize = 8;
+
+/// The threads analysis and workspace diagnostics use by default: the
+/// machine's parallelism, up to [`MAX_DEFAULT_THREADS`].
+pub fn default_analysis_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_DEFAULT_THREADS)
+    })
+}
+
+/// The requested thread count, else the default.
 pub(crate) fn analysis_threads() -> usize {
     match REQUESTED_THREADS.load(Ordering::Relaxed) {
-        0 => std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 16),
+        0 => default_analysis_threads(),
         threads => threads,
     }
 }

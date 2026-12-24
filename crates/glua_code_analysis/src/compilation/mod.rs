@@ -6,7 +6,7 @@ pub(crate) use analyzer::gmod::get_scripted_class_type_decl_id;
 pub use analyzer::is_member_assignment_in_conditional_branch;
 pub use analyzer::parallel::on_analysis_workers;
 pub(crate) use analyzer::parallel::on_barrier_threads;
-pub use analyzer::parallel::set_analysis_threads;
+pub use analyzer::parallel::{default_analysis_threads, set_analysis_threads};
 pub use analyzer::unresolve::extract_hook_name;
 pub use analyzer::unresolve::resolve_gmod_hook_add_callback_doc_function;
 pub use analyzer::unresolve::resolve_gmod_hook_callback_doc_function;
