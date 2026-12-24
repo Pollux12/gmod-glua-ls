@@ -29,9 +29,9 @@ pub(crate) use dynamic_field::{
     writes_own_pairs_key,
 };
 pub(crate) use engine::EngineStats;
+pub(crate) use engine::StaleCheck;
 #[cfg(test)]
 pub(crate) use engine::serial_engine;
-pub(crate) use engine::stale_among;
 pub use engine::{Schedule, Slice};
 pub(crate) use local_inference::{
     SubtypesWithMember, class_union_arms, class_union_arms_with_member, class_union_partial_arms,
@@ -490,6 +490,9 @@ impl Reanalysis {
             .then(|| file_schedule_tiers(db));
         let mut engine = engine::Engine::with_file_tiers(edits, schedule, tiers);
         engine.interrupt_with(interrupt);
+        if db.reader_graph().has_diagnostics() {
+            engine.note_touched();
+        }
         let pass = start_pass(db, &mut engine, file_ids, &mut scopes, HashSet::default());
         let mut reanalysis = Self {
             engine,
@@ -688,11 +691,10 @@ impl Reanalysis {
         self.wrapped && self.stale.is_none()
     }
 
-    /// The files to check for stale diagnostics off the session's lock, when
-    /// the check is due; [`Self::keep_stale`] takes the result.
-    pub(crate) fn stale_check_files(&self) -> Option<Vec<FileId>> {
-        self.needs_stale_check()
-            .then(|| self.engine.diagnosed_files())
+    /// The check for stale diagnostics to run off the session's lock, when it
+    /// is due; [`Self::keep_stale`] takes the result.
+    pub(crate) fn stale_check(&self) -> Option<StaleCheck> {
+        self.needs_stale_check().then(|| self.engine.stale_check())
     }
 
     /// Keeps `stale`, checked on the wrapped-up index, unless a check landed
@@ -720,20 +722,21 @@ impl Reanalysis {
         }
     }
 
-    /// Checks which files' diagnostics went stale, on the wrapped-up index.
-    pub(crate) fn check_stale(&mut self, db: &DbIndex) {
+    /// Checks which files' diagnostics went stale, on the wrapped-up index;
+    /// `reported` as [`StaleCheck::run`] takes it.
+    pub(crate) fn check_stale(&mut self, db: &DbIndex, reported: &HashSet<FileId>) {
         if self.stale.is_none() {
             self.stale = Some(crate::profile::phase(
                 "reanalyze: stale diagnostics",
-                || self.engine.stale_diagnostics(db),
+                || self.engine.stale_diagnostics(db, reported),
             ));
         }
     }
 
     /// Wraps up a settled re-analysis.
-    pub(crate) fn finish(mut self, db: &mut DbIndex) -> Reanalysed {
+    pub(crate) fn finish(mut self, db: &mut DbIndex, reported: &HashSet<FileId>) -> Reanalysed {
         self.wrap_up(db);
-        self.check_stale(db);
+        self.check_stale(db, reported);
         let evaluated_files = self.engine.evaluated_files();
         if evaluated_files.len() >= 64 {
             db.reader_graph_mut().shrink_reader_sets();

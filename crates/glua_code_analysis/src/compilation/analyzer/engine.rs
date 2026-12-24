@@ -612,9 +612,13 @@ pub(crate) struct Engine {
     /// Files whose diagnostics read a fact that moved: checked once the run
     /// settles, since the fact can move back before then.
     diagnostics: BTreeSet<crate::FileId>,
-    /// Every key whose value may have changed while the runs had edits: a
-    /// read of one may hold only with the edits mapped back.
-    touched: FxHashSet<HashedKey>,
+    /// Every key whose value may have changed while the runs had edits, or
+    /// since the first when it [`Self::notes_touched`]: a read of one may hold
+    /// only with the edits mapped back.
+    touched: std::sync::Arc<FxHashSet<HashedKey>>,
+    /// Whether `touched` has been kept since the first run, so that every
+    /// recorded read whose value moved is a read of one of its keys.
+    notes_touched: bool,
     /// The files whose signatures or inferred guards may have changed.
     payload_holders: BTreeSet<crate::FileId>,
     /// The files that settle first, until they do: the files being
@@ -947,11 +951,17 @@ impl Engine {
             next_round: Queue::with_tiers(schedule, file_tiers.clone()),
             file_tiers,
             to_follow: edits.clone(),
+            notes_touched: !edits.is_empty(),
             edits: UnsettledEdits::new(edits),
             touched_keys: Some(FxHashSet::default()),
             unsettled_panics: cfg!(debug_assertions) || check_convergence(),
             ..Self::default()
         }
+    }
+
+    /// Notes every key the runs touch, from the first, edits or not.
+    pub(crate) fn note_touched(&mut self) {
+        self.notes_touched = true;
     }
 
     pub(crate) fn take_touched_keys(&mut self) -> Option<FxHashSet<HashedKey>> {
@@ -1029,7 +1039,9 @@ impl Engine {
                 })
                 .collect::<FxHashSet<_>>()
         };
-        self.touched = followed(std::mem::take(&mut self.touched));
+        self.touched = std::sync::Arc::new(followed(std::sync::Arc::unwrap_or_clone(
+            std::mem::take(&mut self.touched),
+        )));
         self.pending_slot_notifications =
             followed(std::mem::take(&mut self.pending_slot_notifications));
         self.pending_moved = followed(std::mem::take(&mut self.pending_moved));
@@ -1466,10 +1478,6 @@ impl Engine {
             )
         {
             self.note_checked(key);
-            if !self.edits.is_empty() {
-                self.edits.before_mut().remove(key);
-                self.touched.insert(key.clone());
-            }
             let readers = readers.unwrap_or_else(|| self.stale_readers(db, key));
             for (reader, seen) in readers {
                 self.remember_moved_read(db, key, reader, seen);
@@ -1484,8 +1492,14 @@ impl Engine {
         self.queue_readers_now(db, key, readers);
     }
 
-    /// Notes that the readers of `key` are checked, for the next loop check.
+    /// Notes that `key` may have moved and its readers are checked.
     fn note_checked(&mut self, key: &HashedKey) {
+        if !self.edits.is_empty() {
+            self.edits.before_mut().remove(key);
+        }
+        if (self.notes_touched || !self.edits.is_empty()) && !self.touched.contains(key) {
+            std::sync::Arc::make_mut(&mut self.touched).insert(key.clone());
+        }
         if let Some(keys) = &mut self.since_search {
             keys.insert(key.clone());
         }
@@ -1559,10 +1573,6 @@ impl Engine {
         readers: Option<Vec<(DerivationId, derivation::Fingerprint)>>,
     ) {
         self.note_checked(key);
-        if !self.edits.is_empty() {
-            self.edits.before_mut().remove(key);
-            self.touched.insert(key.clone());
-        }
         if let FactKey::Signature(signature_id) | FactKey::InferredGuard(signature_id) = key.key() {
             self.payload_holders.insert(signature_id.get_file_id());
         }
@@ -1738,15 +1748,24 @@ impl Engine {
 
     /// The files whose diagnostics read a fact that moved and holds neither
     /// as it is nor with the edits mapped back, sorted.
-    pub(crate) fn stale_diagnostics(&self, db: &DbIndex) -> Vec<crate::FileId> {
-        let stale = stale_among(db, self.diagnosed_files());
+    pub(crate) fn stale_diagnostics(
+        &self,
+        db: &DbIndex,
+        reported: &FxHashSet<crate::FileId>,
+    ) -> Vec<crate::FileId> {
+        let stale = self.stale_check().run(db, reported);
         self.note_stale_diagnostics(db, &stale);
         stale
     }
 
-    /// The files whose diagnostics were filed, for [`stale_among`].
-    pub(crate) fn diagnosed_files(&self) -> Vec<crate::FileId> {
-        self.diagnostics.iter().copied().collect()
+    /// The check of which diagnostics the settled run left stale.
+    pub(crate) fn stale_check(&self) -> StaleCheck {
+        StaleCheck {
+            files: self.diagnostics.iter().copied().collect(),
+            touched: self
+                .notes_touched
+                .then(|| std::sync::Arc::clone(&self.touched)),
+        }
     }
 
     /// Under `GLUALS_TRACE_EVALUATIONS`, reports what made `stale` stale.
@@ -3911,12 +3930,7 @@ impl Engine {
         }
         let waiting = self.waiting.take().into_iter().collect::<Vec<_>>();
         let _staleness = crate::profile::PhaseGuard::new("release: staleness");
-        let checked = {
-            let (db, edits) = (&*db, &self.edits);
-            par::map_ref(&waiting, 1, |(reader, reason)| {
-                staleness(db, edits, *reader, *reason)
-            })
-        };
+        let checked = self.staleness_of_waiting(db, &waiting);
         drop(_staleness);
         let _settle = crate::profile::PhaseGuard::new("release: settle");
         let mut released = Vec::new();
@@ -3977,6 +3991,46 @@ impl Engine {
             return true;
         }
         queued > 0
+    }
+
+    /// [`staleness`] of each of `waiting`. Only a key the runs touched can
+    /// have moved under a reader, so the readers are looked up from those that
+    /// did rather than every read of every reader checked.
+    fn staleness_of_waiting(
+        &self,
+        db: &DbIndex,
+        waiting: &[(DerivationId, Reason)],
+    ) -> Vec<Staleness> {
+        let edits = &self.edits;
+        if !self.notes_touched {
+            return par::map_ref(waiting, 1, |(reader, reason)| {
+                staleness(db, edits, *reader, *reason)
+            });
+        }
+        let readers = waiting
+            .iter()
+            .filter(|(_, reason)| *reason != Reason::Changed)
+            .map(|(reader, _)| *reader)
+            .collect::<FxHashSet<_>>();
+        let moved = moved_reads_of(db, &self.touched, |reader| readers.contains(&reader));
+        let checked = par::map_ref(waiting, 1, |(reader, reason)| {
+            if *reason == Reason::Changed || !db.reader_graph().contains(*reader) {
+                return Staleness::Stale;
+            }
+            moved.get(reader).map_or(Staleness::Holds, |moved| {
+                staleness_of_moved(db, edits, *reader, moved)
+            })
+        });
+        debug_assert!(
+            waiting
+                .iter()
+                .zip(&checked)
+                .all(|((reader, reason), checked)| {
+                    staleness(db, edits, *reader, *reason) == *checked
+                }),
+            "a reader's read moved without its key being touched"
+        );
+        checked
     }
 
     /// Whether `id`, queued for `reason`, has to run: a reader runs only if a
@@ -5566,6 +5620,7 @@ enum Checked {
 }
 
 /// Whether a queued derivation has to run.
+#[derive(PartialEq)]
 enum Staleness {
     Stale,
     Holds,
@@ -5754,18 +5809,36 @@ fn staleness(db: &DbIndex, edits: &UnsettledEdits, id: DerivationId, reason: Rea
     if edits.is_empty() {
         return Staleness::Holds;
     }
+    let mut moved = graph.recorded_slots(id);
+    moved.retain(|&(slot, seen)| {
+        seen != graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key))
+    });
+    staleness_of_moved(db, edits, id, &moved)
+}
+
+/// [`staleness`] of a reader queued for its reads, of which only those of
+/// `moved` saw another value than their key's current one.
+fn staleness_of_moved(
+    db: &DbIndex,
+    edits: &UnsettledEdits,
+    id: DerivationId,
+    reads: &[(derivation::KeyIdx, derivation::Fingerprint)],
+) -> Staleness {
+    let graph = db.reader_graph();
     let mut moved = Vec::new();
     let mut since = BTreeSet::new();
-    for (slot, seen) in graph.recorded_slots(id) {
-        let current = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
-        let Some(key) = graph.live_key(slot) else {
+    for &(slot, seen) in reads {
+        let Some(key) = graph.live_key(slot).filter(|key| !key.is_stage_rule()) else {
             continue;
         };
-        if seen != current && !key.is_stage_rule() {
-            let key = HashedKey::new(key.clone());
-            since.extend(edits.undone_to(db, &key, seen));
-            moved.push((slot, current));
+        let key = HashedKey::new(key.clone());
+        let mut holding = edits.undone_to(db, &key, seen).peekable();
+        if holding.peek().is_none() {
+            return Staleness::Stale;
         }
+        since.extend(holding);
+        let current = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
+        moved.push((slot, current));
     }
     if moved.is_empty() {
         return Staleness::Holds;
@@ -6786,16 +6859,89 @@ fn resolve_slots<'k>(
     held.filter_map(|(key, slot)| Some((*key, slot?))).collect()
 }
 
-/// Which of `files`' diagnostics read a fact that has moved since.
-pub(crate) fn stale_among(db: &DbIndex, files: Vec<crate::FileId>) -> Vec<crate::FileId> {
+/// The recorded reads of each reader `wanted` that saw another value than
+/// the current one of a key of `keys`, by slot, with what the reader saw.
+fn moved_reads_of(
+    db: &DbIndex,
+    keys: &FxHashSet<HashedKey>,
+    wanted: impl Fn(DerivationId) -> bool + Sync,
+) -> FxHashMap<DerivationId, Vec<(derivation::KeyIdx, derivation::Fingerprint)>> {
     let graph = db.reader_graph();
-    let stale = par::map(files, |file_id| {
-        let id = DerivationId::diagnostics(file_id);
-        graph
-            .is_stale(id, |key| db.fact_fingerprint(key), |_, _| false)
-            .then_some(file_id)
+    let keys = keys.iter().collect::<Vec<_>>();
+    let found = par::map_ref(&keys, KEYS_PER_JOB, |key| {
+        let slot = graph.find_slot(key)?;
+        // Fingerprinting a query's output may compute it.
+        if key.is_query_output()
+            && !graph
+                .stale_readers_seen_slot(slot, |_| false)
+                .any(|(reader, _)| wanted(reader))
+        {
+            return None;
+        }
+        let current = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
+        let readers = graph
+            .stale_readers_seen_slot(slot, |seen| seen == current)
+            .filter(|(reader, _)| wanted(*reader))
+            .collect::<Vec<_>>();
+        (!readers.is_empty()).then_some((slot, readers))
     });
-    stale.into_iter().flatten().collect()
+    let mut moved = FxHashMap::<_, Vec<_>>::default();
+    for (slot, readers) in found.into_iter().flatten() {
+        for (reader, seen) in readers {
+            moved.entry(reader).or_default().push((slot, seen));
+        }
+    }
+    for reads in moved.values_mut() {
+        reads.sort_unstable();
+    }
+    moved
+}
+
+/// Which diagnostics a settled run may have left stale.
+pub(crate) struct StaleCheck {
+    /// The files whose diagnostics read a fact that moved in the run.
+    files: Vec<crate::FileId>,
+    /// Every key the run touched, unless it did not note them from the start.
+    touched: Option<std::sync::Arc<FxHashSet<HashedKey>>>,
+}
+
+impl StaleCheck {
+    /// The files whose diagnostics read a fact that holds another value now.
+    /// `reported` are those an earlier run left stale and nothing diagnosed
+    /// since: what made them so, this run need not have touched.
+    pub(crate) fn run(
+        self,
+        db: &DbIndex,
+        reported: &FxHashSet<crate::FileId>,
+    ) -> Vec<crate::FileId> {
+        let graph = db.reader_graph();
+        let any_read_moved = |file_id: crate::FileId| {
+            let id = DerivationId::diagnostics(file_id);
+            graph.is_stale(id, |key| db.fact_fingerprint(key), |_, _| false)
+        };
+        let Some(touched) = self.touched else {
+            let stale = par::map(self.files, |file_id| {
+                any_read_moved(file_id).then_some(file_id)
+            });
+            return stale.into_iter().flatten().collect();
+        };
+        let files = self.files.iter().copied().collect::<FxHashSet<_>>();
+        let moved = moved_reads_of(db, &touched, |reader| {
+            reader.kind == DerivationKind::Diagnostics && files.contains(&reader.file_id)
+        });
+        let stale = par::map(self.files, |file_id| {
+            let stale = !graph.holds_diagnostics(file_id)
+                || moved.contains_key(&DerivationId::diagnostics(file_id))
+                || (reported.contains(&file_id) && any_read_moved(file_id));
+            debug_assert_eq!(
+                stale,
+                any_read_moved(file_id),
+                "what made {file_id:?}'s diagnostics stale was not touched"
+            );
+            stale.then_some(file_id)
+        });
+        stale.into_iter().flatten().collect()
+    }
 }
 
 /// `GLUALS_SUPERSTEP`: `off` runs the serial engine; unset or any other value
@@ -8109,7 +8255,10 @@ print(tuned{index})"
         );
         engine.readers_of(db, touched.iter());
         engine.finish_diagnostic_writes(db, before);
-        (diagnosed, engine.stale_diagnostics(db))
+        (
+            diagnosed,
+            engine.stale_diagnostics(db, &FxHashSet::default()),
+        )
     }
 
     #[test]

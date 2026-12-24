@@ -36,6 +36,10 @@ pub struct LuaCompilation {
     /// to file as their `Diagnostics` records before it next does.
     /// Diagnostics run behind a shared borrow, possibly on several threads.
     diagnosed: Mutex<rustc_hash::FxHashMap<FileId, derivation::ViewedReads>>,
+    /// The files whose filed diagnostics may read a fact that moved outside
+    /// the re-analysis in progress: an earlier one reported them stale, or the
+    /// index was written outside any.
+    stale_diagnostics: rustc_hash::FxHashSet<FileId>,
     /// The files the last `update_index` re-analysed, for locality checks.
     last_evaluated_files: Vec<FileId>,
     last_stats: analyzer::EngineStats,
@@ -113,6 +117,7 @@ impl LuaCompilation {
             emmyrc: emmyrc.clone(),
             batch_log: None,
             diagnosed: Mutex::default(),
+            stale_diagnostics: Default::default(),
             last_evaluated_files: Vec::new(),
             last_stats: analyzer::EngineStats::default(),
             schedule: Schedule::default(),
@@ -226,7 +231,9 @@ impl LuaCompilation {
             }
         }
         let reanalysis = session.take().expect("a re-analysis in progress");
-        let reanalysed = reanalysis.finish(&mut self.db);
+        let reanalysed = reanalysis.finish(&mut self.db, &self.stale_diagnostics);
+        self.stale_diagnostics
+            .extend(reanalysed.stale_diagnostics.iter().copied());
         self.scopes = reanalysed.scopes;
         let mut edited_files = std::mem::take(&mut self.update_files);
         edited_files.extend(reanalysed.evaluated_files.iter().copied());
@@ -294,11 +301,11 @@ impl LuaCompilation {
             let Some(reanalysis) = session.as_mut() else {
                 return;
             };
-            if let Some(files) = reanalysis.stale_check_files() {
+            if let Some(check) = reanalysis.stale_check() {
                 // Checked off the lock, which every freshness question takes.
                 drop(session);
                 let mut stale = crate::profile::phase("reanalyze: stale diagnostics", || {
-                    analyzer::stale_among(&self.db, files)
+                    check.run(&self.db, &self.stale_diagnostics)
                 });
                 let diagnosed = self
                     .diagnosed
@@ -508,6 +515,9 @@ impl LuaCompilation {
         if part.is_empty() {
             return false;
         }
+        for (id, _) in &part {
+            self.stale_diagnostics.remove(&id.file_id);
+        }
         let _filing = crate::profile::PhaseGuard::new("diagnostic reads part");
         let more = !diagnosed.is_empty();
         let graph = self.db.reader_graph_mut();
@@ -539,6 +549,7 @@ impl LuaCompilation {
             emmyrc: self.emmyrc.clone(),
             batch_log: None,
             diagnosed: Mutex::new(diagnosed),
+            stale_diagnostics: self.stale_diagnostics.clone(),
             last_evaluated_files: Vec::new(),
             last_stats: analyzer::EngineStats::default(),
             schedule: self.schedule,
@@ -573,6 +584,8 @@ impl LuaCompilation {
         // claim to cover the transition.
         self.deltas.clear();
         self.update_start_revision = None;
+        self.stale_diagnostics
+            .extend(self.db.reader_graph().diagnosed_files());
         self.db.remove_index(file_ids);
     }
 
@@ -583,6 +596,7 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.db.clear();
+        self.stale_diagnostics.clear();
         self.diagnosed
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -762,6 +776,8 @@ impl LuaCompilation {
             // tracks, so the delta it would file at its end may not claim to
             // cover the transition either.
             self.update_start_revision = None;
+            self.stale_diagnostics
+                .extend(self.db.reader_graph().diagnosed_files());
             self.scopes = analyzer::ScopesCache::default();
         }
         self.emmyrc = config.clone();

@@ -3303,6 +3303,19 @@ impl ReaderGraph {
         self.diagnosed_file_revisions.contains_key(&file_id)
     }
 
+    /// The files whose diagnostics were filed.
+    pub(crate) fn diagnosed_files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.diagnosed_file_revisions.keys().copied()
+    }
+
+    /// Whether `file_id`'s diagnostics are filed and its own facts stand as
+    /// they read them.
+    pub(crate) fn holds_diagnostics(&self, file_id: FileId) -> bool {
+        self.contains(DerivationId::diagnostics(file_id))
+            && self.diagnosed_file_revisions.get(&file_id)
+                == Some(&self.file_fact_revision(file_id))
+    }
+
     pub(crate) fn quarantine_releases(&mut self) -> super::ReleaseQuarantine {
         self.table.quarantine_releases()
     }
@@ -4399,10 +4412,7 @@ impl ReaderGraph {
         let Some((deriv, record)) = self.record(id) else {
             return true;
         };
-        if id.kind == DerivationKind::Diagnostics
-            && self.diagnosed_file_revisions.get(&id.file_id)
-                != Some(&self.file_fact_revision(id.file_id))
-        {
+        if id.kind == DerivationKind::Diagnostics && !self.holds_diagnostics(id.file_id) {
             return true;
         }
         record.reads().any(|slot| {
