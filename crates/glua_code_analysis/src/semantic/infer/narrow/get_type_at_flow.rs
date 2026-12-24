@@ -1785,16 +1785,6 @@ fn index_call_prefix_returns_never(
     cache: &mut LuaInferCache,
     index_expr: LuaIndexExpr,
 ) -> bool {
-    if semantic_decl_returns_never(
-        db,
-        LuaSemanticDeclId::Member(LuaMemberId::new(
-            index_expr.get_syntax_id(),
-            cache.get_file_id(),
-        )),
-    ) {
-        return true;
-    }
-
     let Some(LuaExpr::NameExpr(prefix_name)) = index_expr.get_prefix_expr() else {
         return false;
     };
