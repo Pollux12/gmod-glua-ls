@@ -461,14 +461,31 @@ pub fn unmapped<T>(f: impl FnOnce() -> T) -> T {
 /// identities hash as their pre-edit form. Map lookups made while computing
 /// the fingerprint happen outside this and hash normally.
 pub(super) fn hash_value<T: Hash + ?Sized, H: Hasher>(value: &T, state: &mut H) {
-    let outer = FINGERPRINTING.with(|flag| flag.replace(true));
-    let mapping = mapping_back();
-    let outer_hashing = HASHING.with(|hashing| hashing.replace(mapping || hashing.get()));
-    let _restore = super::OnDrop(|| {
-        HASHING.with(|hashing| hashing.set(outer_hashing));
-        FINGERPRINTING.with(|flag| flag.set(outer));
-    });
+    let _hashing = HashingValue::begin();
     value.hash(state);
+}
+
+/// Marks this thread as hashing a fact value, until it is dropped.
+struct HashingValue {
+    fingerprinting: bool,
+    hashing: bool,
+}
+
+impl HashingValue {
+    fn begin() -> Self {
+        let mapping = mapping_back();
+        Self {
+            fingerprinting: FINGERPRINTING.replace(true),
+            hashing: HASHING.replace(mapping || HASHING.get()),
+        }
+    }
+}
+
+impl Drop for HashingValue {
+    fn drop(&mut self) {
+        HASHING.set(self.hashing);
+        FINGERPRINTING.set(self.fingerprinting);
+    }
 }
 
 /// Hashes `value` as a fingerprint does but with every position it names left
