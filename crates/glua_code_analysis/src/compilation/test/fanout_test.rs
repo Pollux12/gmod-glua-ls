@@ -2084,6 +2084,101 @@ function FindEntity() end
         assert_eq!(rejected_with(GUARD_OVERRIDE_TEXT), overridden);
     }
 
+    const GUARD_CALLERS: [(&str, &str); 2] = [
+        (
+            "lua/autorun/sh_alias.lua",
+            r#"
+                ValidAlias = IsValid
+                checks = {}
+                checks.Valid = IsValid
+
+                ---@param value nil
+                function TakeNil(value) end
+            "#,
+        ),
+        (
+            "lua/autorun/sh_use.lua",
+            r#"
+                local valid = IsValid
+                local ent = FindEntity()
+                if not IsValid(ent) then rejected = ent TakeNil(ent) end
+                if not valid(ent) then rejected_by_local = ent TakeNil(ent) end
+                if not ValidAlias(ent) then rejected_by_global = ent TakeNil(ent) end
+                if not checks.Valid(ent) then rejected_by_field = ent TakeNil(ent) end
+            "#,
+        ),
+    ];
+
+    /// Whatever name a caller reaches a valid guard by, an edit of the guard's
+    /// definition leaves the caller and its diagnostics as a cold build does,
+    /// diagnosing again only the files the edit reports.
+    #[test]
+    fn callers_of_an_alias_of_a_valid_guard_follow_the_guards_definition() {
+        let workspace_with = |guard: &str| {
+            let mut ws = workspace_overriding_a_library_guard();
+            ws.def_file(GUARD_OVERRIDE, guard);
+            ws.def_files(GUARD_CALLERS.to_vec());
+            ws
+        };
+        let diagnose = |ws: &VirtualWorkspace, file_id: FileId| {
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(file_id, tokio_util::sync::CancellationToken::new());
+            format!("{diagnostics:?}")
+        };
+        let mut warm = workspace_with(GUARD_OVERRIDE_TEXT);
+        let files = [GUARD_OVERRIDE, GUARD_CALLERS[0].0, GUARD_CALLERS[1].0].map(|path| {
+            let uri = warm.virtual_url_generator.new_uri(path);
+            warm.analysis.get_file_id(&uri).expect("a workspace file")
+        });
+        let mut shown = files.map(|file_id| diagnose(&warm, file_id));
+        let mut rejected = std::collections::BTreeSet::new();
+        let mut reported = std::collections::BTreeSet::new();
+
+        for guard in [
+            "",
+            "function IsValid(object)\n    return 5\nend\n",
+            GUARD_OVERRIDE_TEXT,
+            "IsValid = function(object)\n    return object ~= nil\nend\n",
+            "function IsUsable(object)\n    return object ~= nil\nend\n",
+            "function IsUsable(object)\n    return 5\nend\nIsValid = IsUsable\n",
+            GUARD_OVERRIDE_TEXT,
+        ] {
+            let uri = warm.virtual_url_generator.new_uri(GUARD_OVERRIDE);
+            let affected = warm
+                .analysis
+                .update_files_by_uri(vec![(uri, Some(guard.to_string()))]);
+            for (file_id, shown) in files.iter().zip(&mut shown) {
+                if affected.contains(file_id) || *file_id == files[0] {
+                    *shown = diagnose(&warm, *file_id);
+                }
+            }
+            let mut cold = workspace_with(guard);
+
+            assert_eq!(warm.settled_digest(), cold.settled_digest(), "{guard}");
+            assert_eq!(
+                shown,
+                files.map(|file_id| diagnose(&cold, file_id)),
+                "{guard}"
+            );
+            for name in [
+                "rejected_by_local",
+                "rejected_by_global",
+                "rejected_by_field",
+            ] {
+                let value = cold.expr_ty(name);
+                rejected.insert((name, cold.humanize_type(value)));
+            }
+            reported.insert(shown[2].clone());
+        }
+
+        assert_eq!(rejected.len(), 6, "an alias kept one answer: {rejected:?}");
+        assert!(
+            reported.len() > 1,
+            "no diagnostic followed the guard: {reported:?}"
+        );
+    }
+
     /// A gamemode file's whole-file class declaration is the support of the
     /// facts inferred from it, so a shift of a file that starts with a blank
     /// CRLF line, which a diff can align as an edit of that line, leaves the
