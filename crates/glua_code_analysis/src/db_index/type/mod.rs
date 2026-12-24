@@ -1223,18 +1223,11 @@ impl TypeCacheRefIndex {
         frozen: &Self,
         forks: &mut [(usize, Self)],
     ) -> Vec<(FileId, TypeCacheRef)> {
-        use rayon::prelude::*;
-        if forks.len() > 8 {
-            forks
-                .par_iter()
-                .flat_map(|(_, fork)| self.refs_to_rebuild(frozen, fork))
-                .collect()
-        } else {
-            forks
-                .iter()
-                .flat_map(|(_, fork)| self.refs_to_rebuild(frozen, fork))
-                .collect()
-        }
+        let min_len = if forks.len() > 8 { 1 } else { forks.len() };
+        crate::par::map_ref(forks, min_len, |(_, fork)| {
+            self.refs_to_rebuild(frozen, fork)
+        })
+        .concat()
     }
 
     fn rebuild_refs(&mut self, refs: Vec<(FileId, TypeCacheRef)>) {

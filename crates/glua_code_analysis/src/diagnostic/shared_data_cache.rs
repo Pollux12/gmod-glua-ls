@@ -17,6 +17,7 @@ use crate::compilation::IndexDeltaSlice;
 use crate::db_index::derivation::{
     self, DerivationId, DerivationKind, FactKey, Fingerprint, HashedKey,
 };
+use crate::par;
 use crate::{DbIndex, FileId, LuaCompilation, LuaType, LuaTypeDeclId, WorkspaceId};
 
 /// A value derived from the index with the fingerprint of every fact it read:
@@ -142,14 +143,18 @@ struct ReadIndex {
 
 impl ReadIndex {
     fn build<K: UnitKey, T: Sync>(units: &[Option<(K, Recorded<T>)>]) -> Self {
-        let mut built = units
-            .par_iter()
-            .enumerate()
-            .filter_map(|(slot, unit)| Some((slot as u32, unit.as_ref()?)))
-            .flat_map_iter(|(slot, (key, unit))| {
-                read_tags(key, unit).into_iter().map(move |tag| (tag, slot))
-            })
-            .collect::<Vec<_>>();
+        let tags = par::map_indices(units.len(), 1, |slot| {
+            let mut tags = Vec::new();
+            if let Some((key, unit)) = &units[slot] {
+                tags.extend(
+                    read_tags(key, unit)
+                        .into_iter()
+                        .map(|tag| (tag, slot as u32)),
+                );
+            }
+            tags
+        });
+        let mut built = tags.concat();
         built.par_sort_unstable();
         Self {
             built,
@@ -265,30 +270,24 @@ impl<K: UnitKey, T: Send + Sync> Units<K, T> {
             });
         }
         let units = &self.units;
-        let recompute = |slot: &u32| {
-            let (key, unit) = units[*slot as usize].as_ref()?;
-            (!unit.holds(db)).then(|| (*slot, compute(key, Some(&unit.value))))
+        let recompute = |slot: u32| {
+            let (key, unit) = units[slot as usize].as_ref()?;
+            (!unit.holds(db)).then(|| (slot, compute(key, Some(&unit.value))))
         };
         let recomputed = match delta {
             Some(delta) => {
                 let index = self.index.get_or_insert_with(|| ReadIndex::build(units));
-                candidates(&self.slots, index, delta)
-                    .par_iter()
-                    .filter_map(recompute)
-                    .collect::<Vec<_>>()
+                par::map_ref(&candidates(&self.slots, index, delta), 1, |slot| {
+                    recompute(*slot)
+                })
             }
-            None => (0..units.len() as u32)
-                .into_par_iter()
-                .filter_map(|slot| recompute(&slot))
-                .collect(),
+            None => par::map_indices(units.len(), 1, |slot| recompute(slot as u32)),
         };
-        let computed = missing
-            .into_par_iter()
-            .map(|key| {
-                let unit = compute(&key, None);
-                (key, unit)
-            })
-            .collect::<Vec<_>>();
+        let recomputed = recomputed.into_iter().flatten().collect::<Vec<_>>();
+        let computed = par::map(missing, |key| {
+            let unit = compute(&key, None);
+            (key, unit)
+        });
         let mut keys = Vec::with_capacity(recomputed.len() + computed.len());
         for (slot, unit) in recomputed {
             let Some((key, held)) = &mut self.units[slot as usize] else {
@@ -871,36 +870,32 @@ fn refresh_required_fields(
         let folded = chains
             .iter()
             .map(|(type_id, chain)| (type_id, chain, types.remove(type_id)))
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|(type_id, chain, held)| {
-                let owns = chain
-                    .iter()
-                    .map(|typ| own_fields_owner(typ).and_then(own))
-                    .collect::<Vec<_>>();
-                match held {
-                    Some(held)
-                        if Arc::ptr_eq(&held.chain, chain) && same_owns(&held.owns, &owns) =>
-                    {
-                        (type_id.clone(), held, false)
-                    }
-                    held => {
-                        let fields =
-                            fold_required_fields(chain, &mut || false, |owner_id, _| own(owner_id));
-                        let fields = keep_equal(held.as_ref().map(|held| &held.fields), fields);
-                        let changed = !held
-                            .as_ref()
-                            .is_some_and(|held| Arc::ptr_eq(&held.fields, &fields));
-                        let entry = RequiredFields {
-                            chain: chain.clone(),
-                            owns,
-                            fields,
-                        };
-                        (type_id.clone(), entry, changed)
-                    }
-                }
-            })
             .collect::<Vec<_>>();
+        let folded = par::map(folded, |(type_id, chain, held)| {
+            let owns = chain
+                .iter()
+                .map(|typ| own_fields_owner(typ).and_then(own))
+                .collect::<Vec<_>>();
+            match held {
+                Some(held) if Arc::ptr_eq(&held.chain, chain) && same_owns(&held.owns, &owns) => {
+                    (type_id.clone(), held, false)
+                }
+                held => {
+                    let fields =
+                        fold_required_fields(chain, &mut || false, |owner_id, _| own(owner_id));
+                    let fields = keep_equal(held.as_ref().map(|held| &held.fields), fields);
+                    let changed = !held
+                        .as_ref()
+                        .is_some_and(|held| Arc::ptr_eq(&held.fields, &fields));
+                    let entry = RequiredFields {
+                        chain: chain.clone(),
+                        owns,
+                        fields,
+                    };
+                    (type_id.clone(), entry, changed)
+                }
+            }
+        });
         if folded.len() != held_types || folded.iter().any(|(_, _, changed)| *changed) {
             *map = Arc::new(
                 folded

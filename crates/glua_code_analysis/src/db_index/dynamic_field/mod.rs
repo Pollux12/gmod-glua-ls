@@ -2792,12 +2792,10 @@ impl DynamicFieldIndex {
         frozen: &Self,
         forks: &mut [(usize, Self)],
     ) -> Vec<OwnerSlotsToRebuild> {
-        use rayon::prelude::*;
         let base = &frozen.owner_named_fingerprints;
-        let changed = forks
-            .par_iter()
-            .map(|(_, fork)| CowShards::changed_keys(base, &fork.owner_named_fingerprints))
-            .collect::<Vec<_>>();
+        let changed = crate::par::map_ref(forks, 1, |(_, fork)| {
+            CowShards::changed_keys(base, &fork.owner_named_fingerprints)
+        });
         let named = forks
             .iter_mut()
             .map(|(_, fork)| std::mem::replace(&mut fork.owner_named_fingerprints, base.clone()))

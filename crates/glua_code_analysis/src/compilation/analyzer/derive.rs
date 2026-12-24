@@ -5,7 +5,6 @@ use glua_parser::{
     LuaSyntaxId, LuaTableExpr, LuaTableField, NumberResult, UnaryOperator,
 };
 
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
@@ -649,7 +648,7 @@ impl Recipes {
         if !super::parallel::task_running() {
             let unsettled = std::mem::take(&mut *held);
             drop(held);
-            unsettled.into_par_iter().for_each(settle);
+            crate::par::for_each(unsettled, settle);
             return;
         }
         let mut own = Vec::new();
@@ -831,7 +830,7 @@ impl super::engine::Recipe for Recipes {
             }
         }
         if dropped.len() >= 16 {
-            dropped.into_par_iter().for_each(drop);
+            crate::par::for_each(dropped, drop);
         }
     }
 
@@ -851,7 +850,7 @@ impl super::engine::Recipe for Recipes {
             shard.lock().expect("local fallback memo store").clear();
         }
         if dropped.len() >= 16 {
-            dropped.into_par_iter().for_each(drop);
+            crate::par::for_each(dropped, drop);
         }
     }
 

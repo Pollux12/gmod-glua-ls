@@ -558,8 +558,7 @@ impl Reanalysis {
             if let Some(Pass::Open(recipes)) = self.pass.take() {
                 let recipes = std::sync::Arc::into_inner(recipes)
                     .expect("no superstep's tasks outlive their pass");
-                use rayon::prelude::*;
-                recipes.into_memos().into_par_iter().for_each(drop);
+                crate::par::for_each(recipes.into_memos().into_values().collect(), drop);
             }
             let stale = self.engine.take_stale_sources();
             crate::semantic::stop_keeping_access_paths();
@@ -944,7 +943,6 @@ fn unkept_foreign_outputs(
     replaced: &HashSet<FileId>,
     live_files: &HashSet<FileId>,
 ) -> HashMap<derivation::DerivationId, HashSet<FileId>> {
-    use rayon::prelude::*;
     let mut producers = foreign
         .iter()
         .flatten()
@@ -953,19 +951,17 @@ fn unkept_foreign_outputs(
         .collect::<Vec<_>>();
     producers.sort_unstable();
     producers.dedup();
-    producers
-        .into_par_iter()
-        .map(|producer| {
-            let unkept = db
-                .reader_graph()
-                .outputs_of(producer)
-                .filter(|key| !key.keeps_foreign_contributions())
-                .filter_map(|key| key.owning_file())
-                .filter(|file_id| live_files.contains(file_id))
-                .collect::<HashSet<_>>();
-            (producer, unkept)
-        })
-        .collect()
+    let unkept = crate::par::map(producers, |producer| {
+        let unkept = db
+            .reader_graph()
+            .outputs_of(producer)
+            .filter(|key| !key.keeps_foreign_contributions())
+            .filter_map(|key| key.owning_file())
+            .filter(|file_id| live_files.contains(file_id))
+            .collect::<HashSet<_>>();
+        (producer, unkept)
+    });
+    unkept.into_iter().collect()
 }
 
 /// Forgets `file_ids`' derivations and facts, rebuilds the live ones' source
@@ -1074,13 +1070,7 @@ fn replace_files(
         .collect::<Vec<_>>();
     outputs.extend(derived);
     let outputs = outputs.into_iter().collect::<Vec<_>>();
-    let fingerprints = {
-        use rayon::prelude::*;
-        outputs
-            .par_iter()
-            .map(|key| db.fact_fingerprint(key))
-            .collect::<Vec<_>>()
-    };
+    let fingerprints = crate::par::map_ref(&outputs, 1, |key| db.fact_fingerprint(key));
     engine.note_removed_outputs(outputs.into_iter().zip(fingerprints));
     let removed = db.reader_graph_mut().remove_files(file_ids);
     for file_id in file_ids

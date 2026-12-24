@@ -401,7 +401,7 @@ fn build_positional(keys: &Paged<KeySlot>) -> FxHashMap<FileId, Vec<KeyIdx>> {
         }
     }
     let mut entries: Vec<(FileId, Vec<KeyIdx>)> = merged.into_iter().collect();
-    entries.par_iter_mut().for_each(|(_, slots)| {
+    crate::par::for_each_mut(&mut entries, |(_, slots)| {
         slots.sort_unstable();
         slots.dedup();
         slots.shrink_to_fit();
@@ -2737,7 +2737,6 @@ impl KeyTable {
     /// [`Self::intern_new`] of each of `keys` in order, looked up on worker
     /// threads when there are many. Returns their slots.
     fn intern_all_new(&mut self, mut keys: Vec<NewKey>, now: u64) -> Vec<KeyIdx> {
-        use rayon::prelude::*;
         if keys.len() < PARALLEL_INTERN || rayon::current_num_threads() == 1 {
             return keys
                 .into_iter()
@@ -2757,11 +2756,9 @@ impl KeyTable {
             .collect::<Vec<_>>();
         let filed = &self.keys;
         let filed_halves = self.key_slots.may_grow(&halves).then(|| {
-            filed
-                .pages()
-                .par_iter()
-                .map(|page| page.iter().map(KeySlot::filed_half).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
+            crate::par::map_ref(filed.pages(), 1, |page| {
+                page.iter().map(KeySlot::filed_half).collect::<Vec<_>>()
+            })
         });
         let claims = self.key_slots.claim(
             &halves,
@@ -3313,7 +3310,6 @@ impl ReaderGraph {
     /// Trims spare capacity in reader lists and frees ephemeral per-reanalysis
     /// stamp arrays after a bulk build settles.
     pub fn shrink_reader_sets(&mut self) {
-        use rayon::prelude::*;
         self.clear_stamps_if_settled();
         for derivs in self.by_file.values_mut() {
             derivs.shrink_to_fit();
@@ -3325,7 +3321,7 @@ impl ReaderGraph {
             self.pack();
             return;
         }
-        self.table.keys.pages_mut().par_iter_mut().for_each(|page| {
+        crate::par::for_each_mut(self.table.keys.pages_mut(), |page| {
             for slot in page.iter_mut() {
                 slot.readers.shrink_to_fit();
             }
@@ -3336,8 +3332,7 @@ impl ReaderGraph {
     /// made one after another: a build grows them bit by bit, which leaves
     /// them spread over half-empty allocator pages.
     fn pack(&mut self) {
-        use rayon::prelude::*;
-        self.table.keys.pages_mut().par_iter_mut().for_each(|page| {
+        crate::par::for_each_mut(self.table.keys.pages_mut(), |page| {
             let packed = page
                 .iter()
                 .map(|slot| slot.readers.clone())
@@ -3346,18 +3341,15 @@ impl ReaderGraph {
                 slot.readers = readers;
             }
         });
-        self.derivations
-            .pages_mut()
-            .par_iter_mut()
-            .for_each(|page| {
-                let packed = page
-                    .iter()
-                    .map(|slot| slot.record.clone())
-                    .collect::<Vec<_>>();
-                for (slot, record) in page.iter_mut().zip(packed) {
-                    slot.record = record;
-                }
-            });
+        crate::par::for_each_mut(self.derivations.pages_mut(), |page| {
+            let packed = page
+                .iter()
+                .map(|slot| slot.record.clone())
+                .collect::<Vec<_>>();
+            for (slot, record) in page.iter_mut().zip(packed) {
+                slot.record = record;
+            }
+        });
         self.packed_keys = self.table.keys.len();
     }
 
@@ -3785,7 +3777,6 @@ impl ReaderGraph {
         records: Vec<(DerivationId, super::ViewedReads)>,
         released: &mut Vec<KeyIdx>,
     ) {
-        use rayon::prelude::*;
         let now = super::new_stamp();
         let records = records
             .into_iter()
@@ -3805,10 +3796,7 @@ impl ReaderGraph {
             })
             .collect::<Vec<_>>();
         let table = &self.table;
-        let records = records
-            .into_par_iter()
-            .map(|(id, slots)| table.keep_viewed(id, slots))
-            .collect();
+        let records = crate::par::map(records, |(id, slots)| table.keep_viewed(id, slots));
         self.replace_all_kept(records, released, || now);
     }
 
@@ -3986,17 +3974,13 @@ impl ReaderGraph {
         mut dropped_producers: Option<&mut FxHashMap<KeyIdx, Vec<DerivationId>>>,
         mut stamp: impl FnMut() -> u64,
     ) {
-        use rayon::prelude::*;
         let mut ids = FxHashSet::with_capacity_and_hasher(records.len(), Default::default());
         let distinct = records.iter().all(|record| ids.insert(record.id));
         drop(ids);
         let mut unsorted_files = FxHashSet::default();
         if distinct {
             let known = crate::profile::phase("records: kept known", || {
-                records
-                    .par_iter()
-                    .map(|record| self.deriv_slot(&record.id))
-                    .collect::<Vec<_>>()
+                crate::par::map_ref(&records, 1, |record| self.deriv_slot(&record.id))
             });
             let mut records = records.into_iter().zip(known).peekable();
             while records.peek().is_some() {
@@ -4286,10 +4270,7 @@ impl ReaderGraph {
             .chunk_by(|(left, _), (right, _)| left == right)
             .map(|same_key| (same_key[0].0, same_key.len()))
             .collect::<FxHashMap<_, _>>();
-        let ops = leaving
-            .into_par_iter()
-            .map(|(slot, deriv)| (slot, ReaderOp::Remove(deriv)))
-            .collect();
+        let ops = crate::par::map(leaving, |(slot, deriv)| (slot, ReaderOp::Remove(deriv)));
         apply_reader_ops(&mut self.table.keys, vec![ops], true);
         let mut freed_from = FxHashMap::default();
         let mut dirty_positional = FxHashSet::default();
@@ -4396,14 +4377,13 @@ impl ReaderGraph {
         mut slots: Vec<KeyIdx>,
         fingerprint: impl Fn(&FactKey) -> Fingerprint + Sync,
     ) {
-        use rayon::prelude::*;
         if slots.is_empty() {
             return;
         }
         slots.sort_unstable();
         slots.dedup();
-        slots.par_iter().for_each(|slot| {
-            self.slot_fingerprint(*slot, &fingerprint);
+        crate::par::for_each(slots, |slot| {
+            self.slot_fingerprint(slot, &fingerprint);
         });
     }
 
@@ -4583,7 +4563,7 @@ impl ReaderGraph {
         }
         lost.sort();
         lost.dedup();
-        let moved_to = new_keys.par_iter().cloned().collect::<Vec<_>>();
+        let moved_to = crate::par::map_ref(&new_keys, 1, HashedKey::clone);
         // Every moved key gives up its readers and producers before any takes
         // new ones: positions shift in chains, where one key's new place is
         // another's old one.

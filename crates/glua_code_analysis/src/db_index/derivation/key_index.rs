@@ -1,6 +1,5 @@
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
-use rayon::prelude::*;
 
 use super::KeyIdx;
 
@@ -126,11 +125,9 @@ impl KeyIndex {
                 .expect("a batch of fewer than 2^31 keys");
             places[shard_of(*half)].push(at);
         }
-        let claimed = self
-            .shards
-            .par_iter_mut()
-            .zip(places)
-            .map(|(shard, places)| {
+        let claimed = crate::par::map(
+            self.shards.iter_mut().zip(places).collect(),
+            |(shard, places)| {
                 let mut found = Vec::with_capacity(places.len());
                 let mut first = Vec::new();
                 for at in places {
@@ -159,8 +156,8 @@ impl KeyIndex {
                     found.push((at, slot));
                 }
                 (found, first)
-            })
-            .collect::<Vec<_>>();
+            },
+        );
         let mut found = vec![0; halves.len()];
         let mut first = Vec::with_capacity(SHARDS);
         for (shard_found, shard_first) in claimed {
@@ -175,15 +172,13 @@ impl KeyIndex {
     /// Files each key `claims` claimed at its slot of `slots`, by place in
     /// the batch.
     pub(super) fn settle(&mut self, claims: Claims, halves: &[u32], slots: &[KeyIdx]) {
-        self.shards
-            .par_iter_mut()
-            .zip(claims.first)
-            .for_each(|(shard, first)| {
-                for at in first {
-                    *shard
-                        .find_mut(spread(halves[at as usize]), |slot| *slot == PENDING | at)
-                        .expect("claimed") = slots[at as usize];
-                }
-            });
+        let filing = self.shards.iter_mut().zip(claims.first).collect();
+        crate::par::for_each(filing, |(shard, first)| {
+            for at in first {
+                *shard
+                    .find_mut(spread(halves[at as usize]), |slot| *slot == PENDING | at)
+                    .expect("claimed") = slots[at as usize];
+            }
+        });
     }
 }

@@ -1413,23 +1413,20 @@ impl TaskRecording {
         new_slots: &[KeyIdx],
         table: &KeyTable,
     ) -> Option<Vec<(Evaluation, bool)>> {
-        use rayon::prelude::*;
         if !self.keys.known_live(table) {
             return None;
         }
         let slots = self.keys.into_slots(new_slots);
         let read_pool = self.read_pool;
-        Some(
-            self.evaluations
-                .into_par_iter()
-                .map(|(ended, requires_canonical)| {
-                    let mut evaluation = ended.into_evaluation(&read_pool);
-                    super::remap(&mut evaluation, &slots);
-                    evaluation.log_handle.freeze(&evaluation.log);
-                    (evaluation, requires_canonical)
-                })
-                .collect(),
-        )
+        Some(crate::par::map(
+            self.evaluations,
+            |(ended, requires_canonical)| {
+                let mut evaluation = ended.into_evaluation(&read_pool);
+                super::remap(&mut evaluation, &slots);
+                evaluation.log_handle.freeze(&evaluation.log);
+                (evaluation, requires_canonical)
+            },
+        ))
     }
 
     pub(crate) fn canonicalise_ended(
@@ -1441,7 +1438,6 @@ impl TaskRecording {
         Vec<KeyIdx>,
         Vec<KeyIdx>,
     )> {
-        use rayon::prelude::*;
         if !self.keys.known_live(table) {
             return None;
         }
@@ -1452,13 +1448,10 @@ impl TaskRecording {
             *slot = slots[*slot as usize];
         }
         let evaluations = if self.evaluations.len() >= 128 {
-            self.evaluations
-                .into_par_iter()
-                .map(|(mut ended, requires_canonical)| {
-                    super::remap_ended(&mut ended, &slots);
-                    Some((ended, requires_canonical))
-                })
-                .collect()
+            crate::par::map(self.evaluations, |(mut ended, requires_canonical)| {
+                super::remap_ended(&mut ended, &slots);
+                Some((ended, requires_canonical))
+            })
         } else {
             let mut out = Vec::with_capacity(self.evaluations.len());
             for (mut ended, requires_canonical) in self.evaluations {

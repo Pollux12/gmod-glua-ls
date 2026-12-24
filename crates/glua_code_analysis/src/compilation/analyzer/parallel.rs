@@ -20,8 +20,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 
-use rayon::prelude::*;
-
 use crate::db_index::DbIndex;
 use crate::db_index::derivation::DerivationId;
 use crate::{FileId, profile::Profile};
@@ -354,7 +352,7 @@ where
     init_pool();
     let mut results = Vec::new();
     rayon::in_place_scope(|_| {
-        results = items.par_iter().map(&f).collect();
+        results = crate::par::map_ref(items, 1, &f);
     });
     Some(results)
 }
@@ -382,14 +380,10 @@ where
     let chunk_len = items.len().div_ceil(analysis_threads() * 4);
     let mut chunks = Vec::new();
     rayon::in_place_scope(|_| {
-        chunks = items
-            .par_chunks(chunk_len)
-            .map(|chunk| {
-                crate::db_index::derivation::detached(id, || {
-                    chunk.iter().map(&f).collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>();
+        let each_chunk = items.chunks(chunk_len).collect::<Vec<_>>();
+        chunks = crate::par::map(each_chunk, |chunk| {
+            crate::db_index::derivation::detached(id, || chunk.iter().map(&f).collect::<Vec<_>>())
+        });
     });
     let mut results = Vec::with_capacity(items.len());
     for (chunk, reads) in chunks {

@@ -971,7 +971,6 @@ impl LuaMemberIndex {
     }
 
     fn rebuild_fingerprints(&mut self, rebuild: FingerprintsToRebuild) {
-        use rayon::prelude::*;
         fn store<K: ShardKey + Clone>(
             sums: &mut CowShards<K, Fingerprint>,
             key: K,
@@ -1001,64 +1000,25 @@ impl LuaMemberIndex {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        /// Each of `keys` with its sum, on worker threads when there are many.
+        fn sums<K: Clone + Send + Sync>(
+            keys: Vec<K>,
+            sum: impl Fn(&K) -> Fingerprint + Sync,
+        ) -> Vec<(K, Fingerprint)> {
+            let min_len = if keys.len() > 16 { 1 } else { keys.len() };
+            let sums = crate::par::map_ref(&keys, min_len, sum);
+            keys.into_iter().zip(sums).collect()
+        }
         let (owner_sums, (key_sums, file_sums)) = rayon::join(
             || {
-                if owners.len() > 16 {
-                    owners
-                        .into_par_iter()
-                        .map(|owner| {
-                            let sum = self.recomputed_owner_history_fingerprint(&owner);
-                            (owner, sum)
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    owners
-                        .into_iter()
-                        .map(|owner| {
-                            let sum = self.recomputed_owner_history_fingerprint(&owner);
-                            (owner, sum)
-                        })
-                        .collect()
-                }
+                sums(owners, |owner| {
+                    self.recomputed_owner_history_fingerprint(owner)
+                })
             },
             || {
                 rayon::join(
-                    || {
-                        if keys.len() > 16 {
-                            keys.into_par_iter()
-                                .map(|key| {
-                                    let sum = self.recomputed_key_fingerprint(&key);
-                                    (key, sum)
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            keys.into_iter()
-                                .map(|key| {
-                                    let sum = self.recomputed_key_fingerprint(&key);
-                                    (key, sum)
-                                })
-                                .collect()
-                        }
-                    },
-                    || {
-                        if files.len() > 16 {
-                            files
-                                .into_par_iter()
-                                .map(|file_id| {
-                                    let sum = self.recomputed_file_fingerprint(file_id);
-                                    (file_id, sum)
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            files
-                                .into_iter()
-                                .map(|file_id| {
-                                    let sum = self.recomputed_file_fingerprint(file_id);
-                                    (file_id, sum)
-                                })
-                                .collect()
-                        }
-                    },
+                    || sums(keys, |key| self.recomputed_key_fingerprint(key)),
+                    || sums(files, |file_id| self.recomputed_file_fingerprint(*file_id)),
                 )
             },
         );

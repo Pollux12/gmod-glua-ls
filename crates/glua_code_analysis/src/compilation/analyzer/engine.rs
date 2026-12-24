@@ -68,6 +68,7 @@ use crate::db_index::cow_shards::drop_apart;
 use crate::db_index::derivation::{
     self, AnalysisStage, DerivationId, DerivationKind, FactKey, HashedKey, OnDrop, StageRule,
 };
+use crate::par;
 
 /// Why a derivation is on the worklist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1279,12 +1280,11 @@ impl Engine {
             }
             true
         };
-        let changed = written
-            .into_par_iter()
-            .filter(|(_, keys)| keys.iter().any(|key| moved(key)))
-            .map(|(owner, _)| owner)
-            .collect::<Vec<_>>();
-        for owner in changed {
+        let written = written.into_iter().collect();
+        let changed = par::map(written, |(owner, keys): (_, Vec<&HashedKey>)| {
+            keys.iter().any(|key| moved(key)).then_some(owner)
+        });
+        for owner in changed.into_iter().flatten() {
             self.file_facts_changed(db, owner);
         }
     }
@@ -1313,15 +1313,7 @@ impl Engine {
             }));
         }
         let graph = db.reader_graph();
-        let resolved: Vec<(&HashedKey, derivation::KeyIdx)> = if keys.len() >= KEYS_PER_JOB {
-            keys.par_iter()
-                .filter_map(|&key| graph.find_slot(key).map(|slot| (key, slot)))
-                .collect()
-        } else {
-            keys.iter()
-                .filter_map(|&key| graph.find_slot(key).map(|slot| (key, slot)))
-                .collect()
-        };
+        let resolved = resolve_slots(graph, &keys);
         self.readers_of_resolved(db, &keys, &resolved);
     }
 
@@ -1352,18 +1344,7 @@ impl Engine {
         }
         if !derived.is_empty() {
             let graph = db.reader_graph();
-            let derived_resolved: Vec<(&HashedKey, derivation::KeyIdx)> =
-                if derived.len() >= KEYS_PER_JOB {
-                    derived
-                        .par_iter()
-                        .filter_map(|key| graph.find_slot(key).map(|slot| (key, slot)))
-                        .collect()
-                } else {
-                    derived
-                        .iter()
-                        .filter_map(|key| graph.find_slot(key).map(|slot| (key, slot)))
-                        .collect()
-                };
+            let derived_resolved = resolve_slots(graph, &derived.iter().collect::<Vec<_>>());
             let found = self.stale_readers_of_slots(db, &derived_resolved);
             for ((key, _), readers) in derived_resolved.into_iter().zip(found) {
                 self.queue_readers(db, key, readers);
@@ -1395,11 +1376,9 @@ impl Engine {
                 .collect::<Vec<_>>()
         } else {
             super::parallel::at_barrier_if(bases.len() > KEYS_PER_JOB, || {
-                bases
-                    .par_iter()
-                    .with_min_len(KEYS_PER_JOB)
-                    .map(|(key, _)| current_fingerprint(db, key))
-                    .collect()
+                par::map_ref(&bases, KEYS_PER_JOB, |(key, _)| {
+                    current_fingerprint(db, key)
+                })
             })
         };
         bases
@@ -1429,16 +1408,13 @@ impl Engine {
         }
         let graph = db.reader_graph();
         let edits = &self.edits;
-        keys.par_iter()
-            .with_min_len(KEYS_PER_JOB)
-            .map(|key| {
-                (!key.key().is_query_output()).then(|| {
-                    graph
-                        .stale_readers_seen(key, holds(db, edits, key))
-                        .collect()
-                })
+        par::map_ref(keys, KEYS_PER_JOB, |key| {
+            (!key.key().is_query_output()).then(|| {
+                graph
+                    .stale_readers_seen(key, holds(db, edits, key))
+                    .collect()
             })
-            .collect()
+        })
     }
 
     /// Slot-indexed counterpart of [`Self::stale_readers_of`].
@@ -1460,19 +1436,14 @@ impl Engine {
         let graph = db.reader_graph();
         let edits = &self.edits;
         super::parallel::at_barrier_if(resolved.len() > KEYS_PER_JOB, || {
-            resolved
-                .par_iter()
-                .with_min_len(KEYS_PER_JOB)
-                .map(|(key, slot)| {
-                    (!key.key().is_query_output()).then(|| {
-                        let current =
-                            || graph.slot_fingerprint(*slot, |key| db.fact_fingerprint(key));
-                        graph
-                            .stale_readers_seen_slot(*slot, holds_current(db, edits, key, current))
-                            .collect()
-                    })
+            par::map_ref(resolved, KEYS_PER_JOB, |(key, slot)| {
+                (!key.key().is_query_output()).then(|| {
+                    let current = || graph.slot_fingerprint(*slot, |key| db.fact_fingerprint(key));
+                    graph
+                        .stale_readers_seen_slot(*slot, holds_current(db, edits, key, current))
+                        .collect()
                 })
-                .collect()
+            })
         })
     }
 
@@ -1547,10 +1518,9 @@ impl Engine {
             self.queue_readers_now(db, &key, readers);
         }
         let queueing = crate::profile::phase("engine: sort slot notifications", || {
-            let mut named = queueing
-                .into_par_iter()
-                .map(|(key, readers)| (format!("{:?}", key.key()), key, readers))
-                .collect::<Vec<_>>();
+            let mut named = par::map(queueing, |(key, readers)| {
+                (format!("{:?}", key.key()), key, readers)
+            });
             named.sort_by(|(left, ..), (right, ..)| left.cmp(right));
             named
         });
@@ -2546,24 +2516,17 @@ impl Engine {
         let stage = db.analysis_stage();
         let edits = &self.edits;
         super::parallel::at_barrier(|| {
-            taken
-                .par_iter()
-                .map(|(_, entries)| {
-                    entries
-                        .par_iter()
-                        .with_min_len(KEYS_PER_JOB)
-                        .map(|(id, reason)| {
-                            if stage < id.kind.first_stage() || id.kind.is_query() {
-                                return None;
-                            }
-                            Some(match staleness(db, edits, *id, *reason) {
-                                Staleness::Stale => Checked::Stale(co_producers(db, *id)),
-                                settled => Checked::Settled(settled),
-                            })
-                        })
-                        .collect()
+            par::map_ref(taken, 1, |(_, entries)| {
+                par::map_ref(entries, KEYS_PER_JOB, |(id, reason)| {
+                    if stage < id.kind.first_stage() || id.kind.is_query() {
+                        return None;
+                    }
+                    Some(match staleness(db, edits, *id, *reason) {
+                        Staleness::Stale => Checked::Stale(co_producers(db, *id)),
+                        settled => Checked::Settled(settled),
+                    })
                 })
-                .collect()
+            })
         })
     }
 
@@ -2749,16 +2712,13 @@ impl Engine {
             .collect::<Vec<_>>();
         let graph = db.reader_graph();
         let members = super::parallel::at_barrier(|| {
-            tasks
-                .par_iter()
-                .map(|(_, groups, ..)| {
-                    groups
-                        .iter()
-                        .flat_map(|group| &group.members)
-                        .map(|member| (*member, graph.deriv_slot(member)))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
+            par::map_ref(&tasks, 1, |(_, groups, ..)| {
+                groups
+                    .iter()
+                    .flat_map(|group| &group.members)
+                    .map(|member| (*member, graph.deriv_slot(member)))
+                    .collect::<Vec<_>>()
+            })
         });
         for (member, slot) in members.into_iter().flatten() {
             self.count_task_run(member, slot);
@@ -2844,27 +2804,24 @@ impl Engine {
             }
         }
         let widened = super::parallel::at_barrier(|| {
-            tasks
-                .par_iter()
-                .enumerate()
-                .map(|(task_idx, (_, groups, _, _, conflicted))| {
-                    groups
-                        .iter()
-                        .filter(|group| {
-                            widened(db, &group.members)
-                                && !(!*conflicted
-                                    && cold_group_already_canonical(
-                                        db,
-                                        task_idx,
-                                        &group.members,
-                                        &cold_pos,
-                                        &dropped_producers,
-                                    ))
-                        })
-                        .map(|group| group.members[0])
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
+            par::map_indices(tasks.len(), 1, |task_idx| {
+                let (_, groups, _, _, conflicted) = &tasks[task_idx];
+                groups
+                    .iter()
+                    .filter(|group| {
+                        widened(db, &group.members)
+                            && !(!*conflicted
+                                && cold_group_already_canonical(
+                                    db,
+                                    task_idx,
+                                    &group.members,
+                                    &cold_pos,
+                                    &dropped_producers,
+                                ))
+                    })
+                    .map(|group| group.members[0])
+                    .collect::<Vec<_>>()
+            })
         });
         for ((_, _, _, reruns, _), widened) in tasks.iter().zip(widened) {
             for id in widened {
@@ -3283,25 +3240,23 @@ impl Engine {
         let moves = self.net_moves();
         let settled = settled.collect::<Vec<_>>();
         let on_queries = |moved: &&Moved| moved.key.is_query_output();
-        let (roots, unmoved) = settled
-            .into_par_iter()
-            .with_min_len(KEYS_PER_JOB)
-            .partition::<Vec<_>, Vec<_>, _>(|(member, moved)| {
-                moved
-                    .iter()
-                    .filter(|moved| !on_queries(moved))
-                    .any(|moved| moves.moved(db, **member, moved))
-            });
-        let on_moved_queries = unmoved.into_iter().filter(|(member, moved)| {
+        let on_moved_facts = par::map_ref(&settled, KEYS_PER_JOB, |(member, moved)| {
             moved
                 .iter()
-                .filter(on_queries)
+                .filter(|moved| !on_queries(moved))
                 .any(|moved| moves.moved(db, **member, moved))
         });
-        roots
+        settled
             .into_iter()
-            .chain(on_moved_queries)
-            .map(|(member, _)| *member)
+            .zip(on_moved_facts)
+            .filter(|((member, moved), on_moved_facts)| {
+                *on_moved_facts
+                    || moved
+                        .iter()
+                        .filter(on_queries)
+                        .any(|moved| moves.moved(db, **member, moved))
+            })
+            .map(|((member, _), _)| *member)
             .collect()
     }
 
@@ -3818,9 +3773,9 @@ impl Engine {
             .touched
             .iter()
             .partition::<Vec<_>, _>(|key| key.is_query_output());
-        let mut moved = facts.par_iter().filter_map(moved_value).collect::<Vec<_>>();
-        moved.extend(queries.iter().filter_map(moved_value));
-        for (key, before, current) in moved {
+        let mut moved = par::map_ref(&facts, 1, |key| moved_value(key));
+        moved.extend(queries.iter().map(moved_value));
+        for (key, before, current) in moved.into_iter().flatten() {
             for before in before {
                 db.reader_graph_mut().rebase_readers(&key, before, current);
             }
@@ -3958,10 +3913,9 @@ impl Engine {
         let _staleness = crate::profile::PhaseGuard::new("release: staleness");
         let checked = {
             let (db, edits) = (&*db, &self.edits);
-            waiting
-                .par_iter()
-                .map(|(reader, reason)| staleness(db, edits, *reader, *reason))
-                .collect::<Vec<_>>()
+            par::map_ref(&waiting, 1, |(reader, reason)| {
+                staleness(db, edits, *reader, *reason)
+            })
         };
         drop(_staleness);
         let _settle = crate::profile::PhaseGuard::new("release: settle");
@@ -5400,10 +5354,9 @@ fn file_recorded(
     }
     let mut table = graph.lend_keys();
     let new_keys = crate::profile::phase("records: look up new keys", || {
-        recordings
-            .par_iter_mut()
-            .map(|recording| recording.take_new_keys(&table))
-            .collect::<Vec<_>>()
+        par::map(recordings.iter_mut().collect(), |recording| {
+            recording.take_new_keys(&table)
+        })
     });
     let new_slots = crate::profile::phase("records: intern", || {
         let counts = new_keys.iter().map(Vec::len).collect::<Vec<_>>();
@@ -5419,14 +5372,10 @@ fn file_recorded(
             .collect::<Vec<_>>()
     });
     let filed = crate::profile::phase("records: canonicalise", || {
-        recordings
-            .into_par_iter()
-            .zip(new_slots)
-            .zip(tasks.par_iter_mut())
-            .map(|((recording, new_slots), (groups, _))| {
-                file_task(&table, recording, &new_slots, groups)
-            })
-            .collect::<Vec<_>>()
+        let filing = recordings.into_iter().zip(new_slots).zip(&mut tasks);
+        par::map(filing.collect(), |((recording, new_slots), (groups, _))| {
+            file_task(&table, recording, &new_slots, groups)
+        })
     });
     graph.restore_keys(table);
     let mut on_root = Vec::new();
@@ -6827,19 +6776,26 @@ enum SuperstepMode {
     Workers,
 }
 
+/// Each of `keys` `graph` holds, with its slot, in order.
+fn resolve_slots<'k>(
+    graph: &derivation::ReaderGraph,
+    keys: &[&'k HashedKey],
+) -> Vec<(&'k HashedKey, derivation::KeyIdx)> {
+    let slots = par::map_ref(keys, KEYS_PER_JOB, |key| graph.find_slot(key));
+    let held = keys.iter().zip(slots);
+    held.filter_map(|(key, slot)| Some((*key, slot?))).collect()
+}
+
 /// Which of `files`' diagnostics read a fact that has moved since.
 pub(crate) fn stale_among(db: &DbIndex, files: Vec<crate::FileId>) -> Vec<crate::FileId> {
     let graph = db.reader_graph();
-    files
-        .into_par_iter()
-        .filter(|file_id| {
-            graph.is_stale(
-                DerivationId::diagnostics(*file_id),
-                |key| db.fact_fingerprint(key),
-                |_, _| false,
-            )
-        })
-        .collect()
+    let stale = par::map(files, |file_id| {
+        let id = DerivationId::diagnostics(file_id);
+        graph
+            .is_stale(id, |key| db.fact_fingerprint(key), |_, _| false)
+            .then_some(file_id)
+    });
+    stale.into_iter().flatten().collect()
 }
 
 /// `GLUALS_SUPERSTEP`: `off` runs the serial engine; unset or any other value
