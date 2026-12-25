@@ -711,6 +711,56 @@ end
     /// type through `inputSteer = inputSteer + counterSteer`; only the local's
     /// declaration, outside that loop, reads the deleted base method.
     #[test]
+    fn a_field_entities_copy_from_each_other_settles_as_cold_once_one_is_deleted() {
+        const SOUNDS_COPIED: &str = r#"
+            function ENT:SetupDataTables() self:NetworkVar("Entity", 0, "Base") end
+            function ENT:Think()
+                local vehicle = self:GetBase()
+                self.EngineSounds = vehicle.EngineSounds
+            end
+            function ENT:Tune(id) self.EngineSounds[id].SoundLevel = 85 end
+        "#;
+        const BOAT: (&str, &str) = ("lua/entities/engine_boat.lua", SOUNDS_COPIED);
+        const CAR: (&str, &str) = ("lua/entities/engine_car.lua", SOUNDS_COPIED);
+        const SWAPPED: (&str, &str) = (
+            "lua/entities/engine_swapped.lua",
+            r#"
+            if SERVER then
+                net.Receive("engine_swap", function(_, ply)
+                    local ent = net.ReadEntity()
+                    net.Start("engine_swap")
+                    net.WriteTable(ent.EngineSounds)
+                    net.Send(ply)
+                end)
+            else
+                net.Receive("engine_swap", function()
+                    local ent = net.ReadEntity()
+                    ent.EngineSounds = net.ReadTable()
+                end)
+            end
+            "#,
+        );
+        const DYNAMIC_SENDER: (&str, &str) = (
+            "lua/autorun/server/sv_relay.lua",
+            r#"
+            function Relay(name, ply)
+                net.Start(name)
+                net.Send(ply)
+            end
+            "#,
+        );
+        settles_as_cold(
+            &[BOAT, CAR, SWAPPED, DYNAMIC_SENDER],
+            &[
+                Step::Delete(BOAT.0),
+                Step::Write(BOAT.0, BOAT.1),
+                Step::Delete(CAR.0),
+                Step::Write(CAR.0, CAR.1),
+            ],
+        );
+    }
+
+    #[test]
     fn a_loop_held_up_by_a_deleted_base_method_settles_as_cold() {
         settles_as_cold(
             &[

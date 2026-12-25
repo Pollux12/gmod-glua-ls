@@ -663,8 +663,8 @@ pub(crate) struct Engine {
     /// evaluations it had made by then: the next check of an unchanged run
     /// takes them.
     found_loops: Option<(usize, FoundLoops)>,
-    /// Statements queued because facts they read moved, with what each had
-    /// seen of them before they first moved.
+    /// Derivations loops close through, queued because facts they read moved,
+    /// with what each had seen of them.
     moved_from: FxHashMap<DerivationId, Vec<Moved>>,
     /// What the statements of the files being removed wrote on facts that
     /// moved since, before a loop check counted those.
@@ -821,13 +821,14 @@ impl TaskCosts {
 /// What a run's checks at quiescence tell the loops to clear by.
 #[derive(Default)]
 struct LoopChecks {
-    /// The statements this run evaluated, and of them those that had a
-    /// record from before the run: what they hold, a run that settled before
-    /// left.
+    /// The derivations loops close through that this run evaluated, and of
+    /// them those that had a record from before the run: what they hold, a
+    /// run that settled before left.
     ran: FxHashSet<DerivationId>,
     from_before: FxHashSet<DerivationId>,
-    /// The statements evaluated since the last loop check, with the facts
-    /// that moved under them and what they had settled on of each.
+    /// The derivations loops close through evaluated since the last loop
+    /// check, with the facts that moved under them and each value they had
+    /// answered from of each.
     settled_on: FxHashMap<DerivationId, Vec<Moved>>,
     /// What the derivations of the files re-analysed wrote, as it stood
     /// before they were removed: what a reader settled on of it, whatever it
@@ -1043,7 +1044,8 @@ fn absorb(
     group.1.extend(reach);
 }
 
-/// A fact that moved under a statement, and what the statement had seen of it.
+/// A fact that moved under a derivation loops close through, and what the
+/// derivation had seen of it.
 #[derive(Debug, Clone)]
 struct Moved {
     key: FactKey,
@@ -1077,10 +1079,31 @@ impl Moved {
         }
     }
 
-    /// Whether the fact was absent when the statement read it and landed at
-    /// the last stage.
+    /// Whether the fact was absent when the reader read it and landed at the
+    /// last stage.
     fn landed_late(&self) -> bool {
         self.seen == LANDED_LATE
+    }
+
+    /// Whether the reader found the fact absent and waited for it: before the
+    /// last stage it answers nothing from a fact that has not landed.
+    fn waited(&self) -> bool {
+        self.seen == derivation::ABSENT
+    }
+
+    /// Adds this sight of the fact to `sights`, which keep one of each value a
+    /// reader saw, and one it waited on only if it saw nothing else.
+    fn note_in(self, sights: &mut Vec<Self>) {
+        let noted = sights
+            .iter()
+            .any(|sight| sight.key == self.key && (sight.seen == self.seen || self.waited()));
+        if noted {
+            return;
+        }
+        if sights.is_empty() {
+            sights.reserve_exact(1);
+        }
+        sights.push(self);
     }
 }
 
@@ -1745,15 +1768,10 @@ impl Engine {
         reader: DerivationId,
         seen: derivation::Fingerprint,
     ) {
-        if reader.kind.is_statement() {
+        if reader.kind.closes_loops() {
             let settled = db.analysis_stage() == AnalysisStage::Closed;
-            let moved = self.moved_from.entry(reader).or_default();
-            if moved.iter().all(|moved| moved.key != *key.key()) {
-                if moved.is_empty() {
-                    moved.reserve_exact(1);
-                }
-                moved.push(Moved::new(key.key().clone(), seen, settled));
-            }
+            Moved::new(key.key().clone(), seen, settled)
+                .note_in(self.moved_from.entry(reader).or_default());
         }
     }
 
@@ -2681,7 +2699,7 @@ impl Engine {
             }
             self.unqueue(*member);
             self.stats.evaluated(*member);
-            if member.kind.is_statement() && self.loops.ran.insert(*member) && recorded {
+            if member.kind.closes_loops() && self.loops.ran.insert(*member) && recorded {
                 self.loops.from_before.insert(*member);
             }
             let mut moved = if has_moved_from {
@@ -2689,13 +2707,13 @@ impl Engine {
             } else {
                 Vec::new()
             };
-            let statement = member.kind.is_statement();
+            let closes_loops = member.kind.closes_loops();
             while let Some((_, key, seen)) = task_moved.next_if(|(at, ..)| *at == place) {
-                if statement && moved.iter().all(|held| held.key != *key.key()) {
-                    moved.push(Moved::new(key.into_key(), seen, settled));
+                if closes_loops {
+                    Moved::new(key.into_key(), seen, settled).note_in(&mut moved);
                 }
             }
-            if statement {
+            if closes_loops {
                 self.settled_on(*member, moved);
             }
         }
@@ -2962,7 +2980,7 @@ impl Engine {
                 .iter()
                 .flat_map(|(_, groups, ..)| groups.iter().flat_map(|group| &group.members))
             {
-                if member.kind.is_statement() && self.rebuilt.contains(&member.file_id) {
+                if member.kind.closes_loops() && self.rebuilt.contains(&member.file_id) {
                     self.settled_on_removed(db, *member);
                 }
             }
@@ -3345,14 +3363,14 @@ impl Engine {
                 ran.insert(*member);
             }
             self.stats.evaluated(*member);
-            if member.kind.is_statement()
+            if member.kind.closes_loops()
                 && self.loops.ran.insert(*member)
                 && db.reader_graph().contains(*member)
             {
                 self.loops.from_before.insert(*member);
             }
             let moved = self.moved_from.remove(member).unwrap_or_default();
-            if member.kind.is_statement() {
+            if member.kind.closes_loops() {
                 self.settled_on(*member, moved);
             }
         }
@@ -3365,7 +3383,7 @@ impl Engine {
         let rebuilt = group
             .iter()
             .copied()
-            .filter(|member| member.kind.is_statement() && self.rebuilt.contains(&member.file_id))
+            .filter(|member| member.kind.closes_loops() && self.rebuilt.contains(&member.file_id))
             .collect::<Vec<_>>();
         let started = self.stats.profiling().then(std::time::Instant::now);
         let touched = crate::profile::phase("engine: evaluate", || {
@@ -3425,33 +3443,32 @@ impl Engine {
         self.settled_on(member, removed);
     }
 
-    /// Notes that statement `member` settled on what it saw of each fact in
-    /// `moved`, keeping the earliest sight of a fact it already settled on.
-    fn settled_on(&mut self, member: DerivationId, mut moved: Vec<Moved>) {
+    /// Notes that `member` settled on what it saw of each fact in `moved`.
+    fn settled_on(&mut self, member: DerivationId, moved: Vec<Moved>) {
         if moved.is_empty() {
             return;
         }
         let settled_on = self.loops.settled_on.entry(member).or_default();
-        moved.retain(|moved| settled_on.iter().all(|settled| settled.key != moved.key));
-        settled_on.reserve_exact(moved.len());
+        if settled_on.is_empty() {
+            *settled_on = moved;
+            return;
+        }
         for moved in moved {
-            if settled_on.iter().all(|settled| settled.key != moved.key) {
-                settled_on.push(moved);
-            }
+            moved.note_in(settled_on);
         }
     }
 
     /// At quiescence, once no source layer is left to rebuild, clears every
     /// loop of statements, closed directly or through the passes that run
     /// once statements settle (see [`DerivationKind::closes_loops`]), one of
-    /// whose statements, or a derivation sharing a key one writes, reads from
-    /// outside the loop a fact that moved since it settled on it, and that is not cleared already (see
-    /// [`LoopChecks::settled_loop_members`]): each member's primary outputs, and
-    /// those of whatever shares them, go back to the source layer, they run
-    /// again, and the run starts over from the first stage, as a cold build
-    /// settles a loop through them. Returns whether it cleared any; one that
-    /// cleared none clears for good the loops cleared at quiescence since
-    /// the last that did not.
+    /// whose members, or a derivation sharing a key one writes, reads from
+    /// outside the loop a fact that moved since it settled on it, and that is
+    /// not cleared already (see [`LoopChecks::settled_loop_members`]): each
+    /// member's primary outputs, and those of whatever shares them, go back to
+    /// the source layer, they run again, and the run starts over from the
+    /// first stage, as a cold build settles a loop through them. Returns
+    /// whether it cleared any; one that cleared none clears for good the loops
+    /// cleared at quiescence since the last that did not.
     fn clear_loops(&mut self, db: &mut DbIndex) -> bool {
         let found = self.take_found_loops().unwrap_or_else(|| {
             crate::profile::phase("engine: loops", || {
@@ -5811,25 +5828,27 @@ struct NetMoves<'a> {
 
 impl NetMoves<'_> {
     /// Whether the fact `moved` names, read by `member`, now holds another
-    /// value than the one `member` had settled on. A statement settling for
-    /// the first time counts only a fact it read while nothing held it that
-    /// lands at the last stage, where the floor answer it took from the absent
-    /// fact, or from one only a whole-file pass adds there, is replaced; while
-    /// the run settles, facts otherwise land and grow under their readers. A
-    /// removed derivation's output counts against what it held before the
-    /// removal.
+    /// value than one `member` answered from: any it saw, in whatever stage,
+    /// since what another member took from that answer can come back to it
+    /// once the fact moved on. A fact `member` waited for it answered nothing
+    /// from, unless it settled before the run without it. A removed
+    /// derivation's output also counts against what it held before the
+    /// removal, and its absence while its file is rebuilt does not.
     fn moved(&self, db: &DbIndex, member: DerivationId, moved: &Moved) -> bool {
         let removed = self.checks.removed_outputs.get(&moved.key).copied();
-        (moved.landed_late() || removed.is_some() || self.settled_before_run(member))
-            && !holds(db, self.edits, &HashedKey::new(moved.key.clone()))(
-                removed.unwrap_or(moved.seen()),
-            )
+        let answered = !moved.waited() || (removed.is_none() && self.settled_before_run(member));
+        if removed.is_none() && !answered {
+            return false;
+        }
+        let key = HashedKey::new(moved.key.clone());
+        let holds = holds(db, self.edits, &key);
+        removed.is_some_and(|removed| !holds(removed)) || (answered && !holds(moved.seen()))
     }
 
-    /// Whether statement `member` holds what a run that settled before this
-    /// one left: it ran in this run with a record from before it, or it is a
-    /// reader that has not run in it yet; or what a loop cleared with its own
-    /// held on the way.
+    /// Whether `member` holds what a run that settled before this one left: it
+    /// ran in this run with a record from before it, or it is a reader that
+    /// has not run in it yet; or what a loop cleared with its own held on the
+    /// way.
     fn settled_before_run(&self, member: DerivationId) -> bool {
         self.checks.from_before.contains(&member)
             || self.checks.settled_early.contains(&member)
@@ -6166,7 +6185,7 @@ fn run_task_on_worker(
                         let place = committed.recorded.len();
                         committed
                             .recorded
-                            .push(member.kind.is_statement() && recorded_before);
+                            .push(member.kind.closes_loops() && recorded_before);
                         if !touched.is_empty() {
                             let moved = moved_in_task(&db, frozen, &recorder, &written, *member);
                             committed
@@ -6321,14 +6340,17 @@ fn run_task_on_worker(
                         }
                         let group = &plan.groups[idx];
                         let started = profiling.then(std::time::Instant::now);
-                        if member.kind.is_statement() {
+                        if member.kind.closes_loops() {
                             let moved = &mut per_group_moved[idx];
                             for (key, seen) in
                                 moved_in_task(&db, frozen, &recorder, &written, member)
                                     .into_iter()
                                     .chain(sighted)
                             {
-                                if moved.iter().all(|(_, held, _)| *held != key) {
+                                if moved
+                                    .iter()
+                                    .all(|(_, held, sight)| *held != key || *sight != seen)
+                                {
                                     moved.push((0, key, seen));
                                 }
                             }
@@ -6392,7 +6414,7 @@ fn run_task_on_worker(
                 let base_place = committed.recorded.len();
                 for member in &run.members {
                     committed.recorded.push(
-                        member.kind.is_statement() && frozen.reader_graph().contains(*member),
+                        member.kind.closes_loops() && frozen.reader_graph().contains(*member),
                     );
                 }
                 for (member_idx, key, seen) in std::mem::take(&mut per_group_moved[idx]) {
@@ -6564,7 +6586,7 @@ fn moved_in_task(
     written: &FxHashSet<derivation::KeyIdx>,
     member: DerivationId,
 ) -> Vec<(HashedKey, derivation::Fingerprint)> {
-    if !member.kind.is_statement() || written.is_empty() {
+    if !member.kind.closes_loops() || written.is_empty() {
         return Vec::new();
     }
     frozen
@@ -7772,7 +7794,7 @@ print(tuned{index})"
     }
 
     #[test]
-    fn a_group_takes_its_moved_reads_by_member_and_keeps_the_earlier_sights() {
+    fn a_group_takes_its_moved_reads_by_member_and_keeps_each_distinct_sight() {
         let mut ws = VirtualWorkspace::new();
         let db = ws.get_db_mut();
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
@@ -7800,13 +7822,22 @@ print(tuned{index})"
             (1, moved_key(1), 2),
             (1, moved_key(2), 3),
             (1, moved_key(2), 4),
+            (1, moved_key(2), 3),
             (2, moved_key(3), 5),
             (3, moved_key(4), 6),
         ];
         let settled = db.analysis_stage() == AnalysisStage::Closed;
         let mut expected = vec![
             (first, vec![(moved_key(0), 1)]),
-            (second, vec![(moved_key(1), 7), (moved_key(2), 3)]),
+            (
+                second,
+                vec![
+                    (moved_key(1), 7),
+                    (moved_key(1), 2),
+                    (moved_key(2), 3),
+                    (moved_key(2), 4),
+                ],
+            ),
             (third, vec![(moved_key(4), 6)]),
         ];
         for idx in 4..512 {
@@ -10123,6 +10154,95 @@ function holder.receiver:Use() end
                 .get_type_cache(&owner_in(file, 0))
                 .map(|cache| cache.as_type().clone());
             assert_eq!(settled, Some(text("late")), "{schedule:?}");
+        }
+    }
+
+    #[test]
+    fn a_loop_keeps_nothing_of_a_value_an_outside_fact_held_on_the_way() {
+        /// `first` and `second` read each other, and `first` a fact another
+        /// file writes, which holds another value once `root` ran.
+        struct ReplacedFact {
+            file: FileId,
+            outside: FileId,
+        }
+
+        fn owner_in(file_id: FileId, pos: u32) -> LuaTypeOwner {
+            LuaTypeOwner::Decl(LuaDeclId::new(file_id, TextSize::new(pos)))
+        }
+
+        impl Recipe for ReplacedFact {
+            fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+                let held = |file_id: FileId, pos: u32| {
+                    db.get_type_index()
+                        .get_type_cache(&owner_in(file_id, pos))
+                        .map(|cache| cache.as_type().clone())
+                        .filter(|typ| !typ.is_unknown())
+                };
+                let at = u32::from(id.syntax_id().get_range().start());
+                let value = match at {
+                    0 => match (held(self.outside, 20), held(self.file, 10)) {
+                        (Some(outside), Some(looped)) if outside != looped => {
+                            LuaType::from_vec(vec![outside, looped])
+                        }
+                        (outside, looped) => outside.or(looped).unwrap_or(LuaType::Unknown),
+                    },
+                    10 => held(self.file, 0).unwrap_or(LuaType::Unknown),
+                    20 if held(self.outside, 30).is_some() => text("settled"),
+                    20 => text("passing"),
+                    _ => LuaType::Number,
+                };
+                db.get_type_index_mut()
+                    .force_bind_type(owner_in(id.file_id, at), LuaTypeCache::InferType(value));
+            }
+
+            fn splits(&self, _: DerivationKind) -> bool {
+                false
+            }
+
+            fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+                unreachable!()
+            }
+
+            fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+                unreachable!()
+            }
+        }
+
+        let cases = [
+            (DerivationKind::LocalStat, DerivationKind::LocalFallbacks),
+            (
+                DerivationKind::DynamicFieldWrite,
+                DerivationKind::LocalFallbacks,
+            ),
+        ];
+        for (first, root) in cases {
+            for schedule in [Schedule::Canonical, Schedule::Reversed] {
+                let mut ws = VirtualWorkspace::new();
+                let file = ws.def_file("lua/autorun/a.lua", "local a = 1\n");
+                let outside = ws.def_file("lua/autorun/b.lua", "local b = 1\n");
+                let of_kind = |kind, file_id, start| {
+                    let mut id = statement_in(file_id, start);
+                    id.kind = kind;
+                    id
+                };
+                let db = ws.get_db_mut();
+                let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
+                engine.changed(of_kind(first, file, 0));
+                engine.changed(statement_in(file, 10));
+                engine.changed(statement_in(outside, 20));
+                engine.changed(of_kind(root, outside, 30));
+                engine.open(db);
+                assert!(engine.run(db, &ReplacedFact { file, outside }, Slice::Whole));
+                let settled = db
+                    .get_type_index()
+                    .get_type_cache(&owner_in(file, 0))
+                    .map(|cache| cache.as_type().clone());
+                assert_eq!(
+                    settled,
+                    Some(text("settled")),
+                    "{first:?} {root:?} {schedule:?}"
+                );
+            }
         }
     }
 }
