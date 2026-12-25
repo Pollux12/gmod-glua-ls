@@ -93,11 +93,13 @@ strip = "none"
 
 # Release code generation with an incremental cache, for repeated optimized
 # builds while working on performance. Build with `cargo build --profile perf`,
-# and take final numbers from `release` or `dist`: incremental builds split
-# code into more units and inline a little less.
+# and compare its numbers only with each other: without LTO, which would run
+# again over most of the crate after every change, it executes about a quarter
+# more instructions than `release`.
 [profile.perf]
 inherits = "release"
 incremental = true
+lto = "off"
 debug = false
 strip = "none"
 
