@@ -1031,19 +1031,6 @@ struct ClearedLoop {
     wave: usize,
 }
 
-/// Folds the cleared loop `lp`, reaching `reach`, into `group`.
-fn absorb(
-    group: &mut (ClearedLoop, BTreeSet<DerivationId>),
-    lp: ClearedLoop,
-    reach: BTreeSet<DerivationId>,
-) {
-    group.0.members.extend(lp.members);
-    group.0.members.sort_unstable();
-    group.0.members.dedup();
-    group.0.at_quiescence |= lp.at_quiescence;
-    group.1.extend(reach);
-}
-
 /// A fact that moved under a derivation loops close through, and what the
 /// derivation had seen of it.
 #[derive(Debug, Clone)]
@@ -3670,71 +3657,63 @@ impl Engine {
         at_quiescence: bool,
         wave: usize,
     ) -> (Vec<ClearedLoop>, BTreeSet<DerivationId>) {
-        let expand = |members: &[DerivationId]| {
-            members
-                .iter()
-                .flat_map(|statement| co_producers(db, *statement))
-                .collect::<BTreeSet<_>>()
-        };
-        let mut groups = loops
+        let mut loops = loops
             .into_iter()
-            .map(|members| {
-                let reach = expand(&members);
-                (
-                    ClearedLoop {
-                        members,
-                        at_quiescence,
-                        wave,
-                    },
-                    reach,
-                )
+            .map(|members| ClearedLoop {
+                members,
+                at_quiescence,
+                wave,
             })
             .collect::<Vec<_>>();
-        let mut pending = std::mem::take(&mut self.loops.pending_loops);
-        loop {
-            let mut merged = false;
-            let mut at = 0;
-            while at < groups.len() {
-                let mut other = at + 1;
-                while other < groups.len() {
-                    if groups[at].1.is_disjoint(&groups[other].1) {
-                        other += 1;
-                        continue;
-                    }
-                    let (lp, reach) = groups.swap_remove(other);
-                    absorb(&mut groups[at], lp, reach);
-                    merged = true;
-                }
-                at += 1;
-            }
-            let mut index = 0;
-            while index < pending.len() {
-                let Some(group) = groups.iter_mut().find(|(_, reach)| {
-                    pending[index]
-                        .members
-                        .iter()
-                        .any(|member| reach.contains(member))
-                }) else {
-                    index += 1;
-                    continue;
-                };
-                let lp = pending.swap_remove(index);
-                let reach = expand(&lp.members);
-                absorb(group, lp, reach);
-                merged = true;
-            }
-            if !merged {
-                break;
+        let mut pending = std::mem::take(&mut self.loops.pending_loops)
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        let mut pending_with = FxHashMap::<DerivationId, Vec<usize>>::default();
+        for (at, lp) in pending.iter().flatten().enumerate() {
+            for member in &lp.members {
+                pending_with.entry(*member).or_default().push(at);
             }
         }
-        self.loops.pending_loops = pending;
-        let mut members = BTreeSet::new();
-        let mut cleared = Vec::new();
-        for (lp, reach) in groups {
-            members.extend(reach);
-            cleared.push(lp);
+        let mut joined = (0..loops.len()).collect::<Vec<_>>();
+        let mut reached_by = FxHashMap::<DerivationId, usize>::default();
+        let mut next = 0;
+        while next < loops.len() {
+            let reach = db
+                .reader_graph()
+                .co_producers_of(loops[next].members.iter().copied());
+            for reached in reach {
+                let first = *reached_by.entry(reached).or_insert(next);
+                join(&mut joined, first, next);
+                for at in pending_with.remove(&reached).into_iter().flatten() {
+                    if let Some(lp) = pending[at].take() {
+                        joined.push(next);
+                        loops.push(lp);
+                    }
+                }
+            }
+            next += 1;
+        }
+        self.loops.pending_loops = pending.into_iter().flatten().collect();
+        let mut merged = BTreeMap::<usize, ClearedLoop>::new();
+        for (at, lp) in loops.into_iter().enumerate() {
+            let group = merged
+                .entry(joined_with(&mut joined, at))
+                .or_insert_with(|| ClearedLoop {
+                    members: Vec::new(),
+                    at_quiescence,
+                    wave,
+                });
+            group.members.extend(lp.members);
+            group.at_quiescence |= lp.at_quiescence;
+        }
+        let mut cleared = merged.into_values().collect::<Vec<_>>();
+        for lp in &mut cleared {
+            lp.members.sort_unstable();
+            lp.members.dedup();
         }
         cleared.sort_by(|a, b| a.members.cmp(&b.members));
+        let members = reached_by.into_keys().collect();
         (cleared, members)
     }
 
@@ -6919,6 +6898,22 @@ fn latest_upstream(
         |kind| !matches!(kind, DerivationKind::Source | DerivationKind::Diagnostics),
         stop,
     )
+}
+
+/// The one of the items joined with `at` that stands for them all.
+fn joined_with(joined: &mut [usize], mut at: usize) -> usize {
+    while joined[at] != at {
+        joined[at] = joined[joined[at]];
+        at = joined[at];
+    }
+    at
+}
+
+/// Joins the items joined with `left` and those joined with `right`.
+fn join(joined: &mut [usize], left: usize, right: usize) {
+    let left = joined_with(joined, left);
+    let right = joined_with(joined, right);
+    joined[right] = left;
 }
 
 /// `ids` and the derivations that share a key one of them writes: a loop
