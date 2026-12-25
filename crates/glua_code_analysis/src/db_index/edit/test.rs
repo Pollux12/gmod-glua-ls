@@ -384,6 +384,41 @@ fn write(ws: &mut VirtualWorkspace, uri: &Uri, text: &str) -> FileId {
 }
 
 #[test]
+fn an_instance_made_by_an_annotated_return_follows_its_annotation() {
+    const MAKER: &str = "lua/autorun/sh_maker.lua";
+    const CALLER: &str = "lua/autorun/sh_caller.lua";
+    fn caller_types(ws: &VirtualWorkspace, caller: FileId) -> Vec<LuaType> {
+        let types = ws.analysis.compilation.get_db().get_type_index();
+        types
+            .file_type_owners(caller)
+            .filter_map(|owner| Some(types.get_type_cache(&owner)?.as_type().clone()))
+            .collect()
+    }
+
+    let maker = "---@class Thing\n\n---@return (instance) Thing\nfunction MakeThing() end\n";
+    let moved = format!("\n{maker}");
+    let caller = "local thing = MakeThing()\n";
+    let mut ws = workspace();
+    let maker_uri = ws.virtual_url_generator.new_uri(MAKER);
+    let maker_id = write(&mut ws, &maker_uri, maker);
+    let caller_uri = ws.virtual_url_generator.new_uri(CALLER);
+    let caller_id = write(&mut ws, &caller_uri, caller);
+
+    let reevaluated = edit_and_reevaluated(&mut ws, &maker_uri, maker_id, &moved);
+
+    assert!(!reevaluated.contains(&caller_id));
+    let mut cold = workspace();
+    let maker_uri = cold.virtual_url_generator.new_uri(MAKER);
+    write(&mut cold, &maker_uri, &moved);
+    let caller_uri = cold.virtual_url_generator.new_uri(CALLER);
+    let cold_caller_id = write(&mut cold, &caller_uri, caller);
+    assert_eq!(
+        caller_types(&ws, caller_id),
+        caller_types(&cold, cold_caller_id)
+    );
+}
+
+#[test]
 fn a_setmetatable_instance_keeps_inherited_members_after_edit_and_reopen() {
     fn inherited_member(
         ws: &VirtualWorkspace,

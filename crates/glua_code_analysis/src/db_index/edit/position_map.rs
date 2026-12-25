@@ -1,5 +1,6 @@
 use glua_parser::{
-    LuaAstNode, LuaComment, LuaDocType, LuaExpr, LuaKind, LuaSyntaxId, LuaSyntaxKind,
+    LuaAstNode, LuaComment, LuaDocTagReturn, LuaDocType, LuaExpr, LuaKind, LuaSyntaxId,
+    LuaSyntaxKind,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -624,11 +625,12 @@ pub struct FileFacts {
     member_ids: FxHashSet<LuaMemberId>,
     syntax_ids: FxHashSet<LuaSyntaxId>,
     /// The ranges an identity keyed on an expression can still name: every
-    /// expression or doc-tag `table` type in the new tree, and every range the
-    /// re-indexed file registers an `Element` owner at. Owners and instances
-    /// are keyed by whatever expression they were made on - a table literal,
-    /// but also a `vgui.Create(..)` or `ents.Create(..)` call - so the mapped
-    /// range has to land on an expression that still exists.
+    /// expression, doc-tag `table` type or `---@return` tag in the new tree,
+    /// and every range the re-indexed file registers an `Element` owner at.
+    /// Owners and instances are keyed by whatever they were made on - a table
+    /// literal, but also a `vgui.Create(..)` or `ents.Create(..)` call or an
+    /// `(instance)` return annotation - so the mapped range has to land on one
+    /// that still exists.
     owner_ranges: FxHashSet<TextRange>,
     /// Same-file type-decl locations with their kinds, backing the
     /// unique-covering-decl admission for synthesized `DocTagClass` ids in
@@ -681,6 +683,10 @@ impl FileFacts {
                     continue;
                 };
                 for node in comment.syntax().descendants() {
+                    if LuaDocTagReturn::can_cast(node.kind().into()) {
+                        owner_ranges.insert(node.text_range());
+                        continue;
+                    }
                     if let Some(LuaDocType::Name(name)) = LuaDocType::cast(node)
                         && name.get_name_text().as_deref() == Some("table")
                         && crate::semantic::is_doc_tag_table_const(&root, name.get_range())
