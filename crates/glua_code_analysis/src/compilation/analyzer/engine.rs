@@ -3567,19 +3567,25 @@ impl Engine {
             }) && moves.loop_moved_from_outside(db, lp, moved_since)
         };
         let stop = derivation::Stop::never();
-        // Fast pre-check: any qualifying loop containing a parked member is an
-        // SCC reachable from `parked_roots` itself. If searching from
-        // `parked_roots` finds no qualifying loop at all, the full workspace
-        // search from what settled on a moved fact cannot find one containing a
-        // parked member either.
-        let has_parked_loop = {
+        // The search below clears only loops with a member among
+        // `parked_roots`, so it runs only if one of theirs is to be cleared.
+        let candidates = {
             let _pre = crate::profile::PhaseGuard::new("release: loops precheck");
             db.reader_graph()
-                .read_loops(parked_roots, DerivationKind::closes_loops, clears, &stop)
+                .read_loops(
+                    with_co_producers(db, parked_roots),
+                    DerivationKind::closes_loops,
+                    clears,
+                    &stop,
+                )
                 .into_iter()
-                .any(|lp| lp.iter().any(|member| parked.contains(member)))
+                .filter(|lp| lp.iter().any(|member| parked.contains(member)))
+                .collect::<Vec<_>>()
         };
-        if !has_parked_loop {
+        if self
+            .loops_ahead_of_waiting(db, released, candidates)
+            .is_empty()
+        {
             return false;
         }
         // Statements that settled on a moved fact root loops too, so a loop
@@ -3611,30 +3617,7 @@ impl Engine {
             .into_iter()
             .filter(|lp| lp.iter().any(|member| parked.contains(member)))
             .collect::<Vec<_>>();
-        if loops.is_empty() {
-            return false;
-        }
-        // Waiting work outside the loops moves what they read when it runs,
-        // through derivations of any kind.
-        let loops = {
-            let _filter = crate::profile::PhaseGuard::new("release: loops filter");
-            let graph = db.reader_graph();
-            let members = graph
-                .co_producers_of(loops.iter().flatten().copied())
-                .into_iter()
-                .collect::<FxHashSet<_>>();
-            let sources = self.stale_sources.iter().flat_map(|file_id| {
-                graph
-                    .derivations_of_file(*file_id)
-                    .filter(|id| id.kind == DerivationKind::Source)
-            });
-            let upstream = released
-                .iter()
-                .copied()
-                .filter(|reader| !members.contains(reader))
-                .chain(sources);
-            graph.filter_loops_not_downstream_of_derivs(upstream, loops, |_| true)
-        };
+        let loops = self.loops_ahead_of_waiting(db, released, loops);
         if loops.is_empty() {
             return false;
         }
@@ -3642,6 +3625,37 @@ impl Engine {
         self.cleared_parked.extend(loops.iter().flatten().copied());
         self.clear(db, loops, false);
         true
+    }
+
+    /// Those of `loops` that neither the work `released` outside them nor a
+    /// source layer still to rebuild lies upstream of: it moves what they read
+    /// when it runs, through derivations of any kind.
+    fn loops_ahead_of_waiting(
+        &self,
+        db: &DbIndex,
+        released: &[DerivationId],
+        loops: Vec<Vec<DerivationId>>,
+    ) -> Vec<Vec<DerivationId>> {
+        if loops.is_empty() {
+            return loops;
+        }
+        let _filter = crate::profile::PhaseGuard::new("release: loops filter");
+        let graph = db.reader_graph();
+        let members = graph
+            .co_producers_of(loops.iter().flatten().copied())
+            .into_iter()
+            .collect::<FxHashSet<_>>();
+        let sources = self.stale_sources.iter().flat_map(|file_id| {
+            graph
+                .derivations_of_file(*file_id)
+                .filter(|id| id.kind == DerivationKind::Source)
+        });
+        let upstream = released
+            .iter()
+            .copied()
+            .filter(|reader| !members.contains(reader))
+            .chain(sources);
+        graph.filter_loops_not_downstream_of_derivs(upstream, loops, |_| true)
     }
 
     /// The loops `loops` clears, with the loops cleared before that it takes
