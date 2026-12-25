@@ -72,12 +72,23 @@ function exe(name) {
     return process.platform === 'win32' ? `${name}.exe` : name;
 }
 
-/** Copies `from` to `to` without `.git`. */
+/** `config`, a config file's text, with every path that leaves `root` made absolute. */
+function anchorOutsidePaths(config, root) {
+    return config.replace(/"(\.\.[\\/][^"]*)"/g, (_, outside) =>
+        JSON.stringify(path.resolve(root, JSON.parse(`"${outside}"`)).replace(/\\/g, '/')));
+}
+
+/** Copies `from` to `to` without `.git`, reading the same libraries. */
 function copyWorkspace(from, to) {
     fs.cpSync(from, to, {
         recursive: true,
         filter: (src) => path.basename(src) !== '.git',
     });
+    for (const name of ['.gluarc.json', '.luarc.json', '.emmyrc.json']) {
+        const config = path.join(to, name);
+        if (!fs.existsSync(config)) continue;
+        fs.writeFileSync(config, anchorOutsidePaths(fs.readFileSync(config, 'utf8'), from));
+    }
 }
 
 /**
@@ -388,7 +399,7 @@ async function main() {
     }
 }
 
-module.exports = { settlePush };
+module.exports = { anchorOutsidePaths, settlePush };
 
 if (require.main === module) main().then((differences) => {
     if (differences > 0) {

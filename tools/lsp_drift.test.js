@@ -2,7 +2,8 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { settlePush } = require('./lsp_drift');
+const path = require('node:path');
+const { anchorOutsidePaths, settlePush } = require('./lsp_drift');
 
 test('push diagnostics wait for a deletion to finish even when publishes are quiet', async () => {
     let shown = [];
@@ -25,4 +26,14 @@ test('push diagnostics wait for a deletion to finish even when publishes are qui
     setImmediate(finishDeletion);
     await settled;
     assert.deepEqual(shown, ['undefined-field', 'unchecked-nil-access']);
+});
+
+test('a copied workspace reads the libraries its config names outside it', () => {
+    const root = path.resolve('garrysmod', 'gamemodes', 'cityrp');
+    const outside = path.resolve('garrysmod', 'addons', 'wire').replace(/\\/g, '/');
+    const config = '{ "library": [{ "path": "../../addons/wire" }, "./own", "**/*.lua"] }';
+    assert.equal(
+        anchorOutsidePaths(config, root),
+        `{ "library": [{ "path": ${JSON.stringify(outside)} }, "./own", "**/*.lua"] }`,
+    );
 });
