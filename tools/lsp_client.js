@@ -31,7 +31,7 @@ class LspClient {
             if (!stamp) return fs.appendFileSync(stderrPath, chunk);
             const lines = (partial + chunk).split('\n');
             partial = lines.pop();
-            const at = Date.now();
+            const at = performance.now();
             if (lines.length) fs.appendFileSync(stderrPath, lines.map((line) => `${at} ${line}\n`).join(''));
         });
     }
@@ -76,7 +76,7 @@ class LspClient {
         }
         if (message.method === 'gluals/serverStatus' && message.params
             && !this.statusAt.has(message.params.state)) {
-            this.statusAt.set(message.params.state, Date.now());
+            this.statusAt.set(message.params.state, performance.now());
         }
         if (message.method === 'textDocument/publishDiagnostics' && message.params) {
             this._recordPublish(message.params);
@@ -85,7 +85,7 @@ class LspClient {
     }
 
     _recordPublish(params) {
-        const at = Date.now();
+        const at = performance.now();
         const entry = { diagnostics: params.diagnostics || [], version: params.version, at };
         this.publishes.set(params.uri, entry);
         this.lastPublishAt = at;
@@ -120,9 +120,9 @@ class LspClient {
 
     /** Resolves once the server has reported `state` in `gluals/serverStatus` (or rejects on timeout). */
     async waitForStatus(state, timeoutMs) {
-        const deadline = Date.now() + timeoutMs;
+        const deadline = performance.now() + timeoutMs;
         while (!this.statusAt.has(state)) {
-            if (Date.now() >= deadline) throw new Error(`timeout waiting for server status ${state}`);
+            if (performance.now() >= deadline) throw new Error(`timeout waiting for server status ${state}`);
             await sleep(100);
         }
         return this.statusAt.get(state);
@@ -131,7 +131,7 @@ class LspClient {
     /** Resolves once no `textDocument/publishDiagnostics` has arrived for `quietMs` since `since`. */
     async waitForPublishQuiet(quietMs, since = -Infinity) {
         for (;;) {
-            const idle = Date.now() - Math.max(this.lastPublishAt, since);
+            const idle = performance.now() - Math.max(this.lastPublishAt, since);
             if (idle >= quietMs) return;
             await sleep(quietMs - idle);
         }
@@ -143,13 +143,13 @@ class LspClient {
      * The entry's `at` is when it arrived, so polling does not skew timings.
      */
     async nextPublish(uri, accept, quietMs) {
-        const since = Date.now();
+        const since = performance.now();
         let found = null;
         const waiter = { uri, accept, resolve: (entry) => { found = entry; } };
         this.publishWaiters.add(waiter);
         try {
             while (!found) {
-                const idle = Date.now() - Math.max(this.lastPublishAt, since);
+                const idle = performance.now() - Math.max(this.lastPublishAt, since);
                 if (idle >= quietMs) break;
                 await sleep(Math.min(quietMs - idle, 25));
             }
@@ -162,10 +162,10 @@ class LspClient {
     /** Returns a promise carrying the response, the elapsed ms, and its id. */
     request(method, params) {
         const id = this.nextId++;
-        const startedAt = Date.now();
+        const startedAt = performance.now();
         const promise = new Promise((resolve) => {
             this.pending.set(id, (message) =>
-                resolve({ message, ms: Date.now() - startedAt, id }));
+                resolve({ message, ms: performance.now() - startedAt, id }));
         });
         this._write({ jsonrpc: '2.0', id, method, params });
         return Object.assign(promise, { id });
@@ -260,7 +260,7 @@ async function startServer(server, workspace, annotations) {
         ...extraArgs,
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
     const client = new LspClient(proc);
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const initialized = await client.request('initialize', {
         processId: process.pid,
         rootUri: fileUri(workspace),

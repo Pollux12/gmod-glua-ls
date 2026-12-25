@@ -120,7 +120,7 @@ async function settlePush(client, quietMs) {
     }
     const barrier = await client.request('workspace/symbol', { query: '__gluals_drift_barrier__' });
     if (barrier.message.error) throw new Error(JSON.stringify(barrier.message.error));
-    await client.waitForPublishQuiet(quietMs, Date.now());
+    await client.waitForPublishQuiet(quietMs, performance.now());
 }
 
 /** Child processes still running, stopped before the scratch folder is removed. */
@@ -211,7 +211,7 @@ async function main() {
     for (const binary of [server, glua]) {
         if (!fs.existsSync(binary)) throw new Error(`binary not found: ${binary}`);
     }
-    const started = Date.now();
+    const started = performance.now();
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'glua_drift_'));
     // Each copy keeps the codebase's folder name, which names a gamemode rooted there.
     const work = path.join(scratch, 'work', path.basename(path.resolve(codebase)));
@@ -372,7 +372,7 @@ async function main() {
         await settle();
         differences += compare('recreate', shown, await originalCold);
 
-        console.log(`[time] total ${((Date.now() - started) / 1000).toFixed(1)}s`);
+        console.log(`[time] total ${((performance.now() - started) / 1000).toFixed(1)}s`);
         return differences;
     } finally {
         // Windows keeps a folder until every process holding files in it has

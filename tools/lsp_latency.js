@@ -300,7 +300,7 @@ async function main() {
     const editDocument = () => {
         version += 1;
         editSerial += 1;
-        lastEditAt = Date.now();
+        lastEditAt = performance.now();
 
         // `--edit-find`/`--edit-replace` reproduce one specific edit, swapping
         // back and forth so every keystroke is a real change to real code. Use
@@ -420,7 +420,7 @@ async function main() {
         // waiting, so the number the user feels is the time until a real token
         // set arrives, not the latency of any single request.
         editDocument();
-        const highlightStarted = Date.now();
+        const highlightStarted = performance.now();
         let highlightRetried = 0;
         for (;;) {
             const tokens = await client.request('textDocument/semanticTokens/full', {
@@ -431,7 +431,7 @@ async function main() {
             highlightRetried++;
             await sleep(50);
         }
-        highlightAfterEdit.push(Date.now() - highlightStarted);
+        highlightAfterEdit.push(performance.now() - highlightStarted);
         highlightRetries.push(highlightRetried);
 
         // Another document while an edit settles: hover it every 25 ms from
@@ -446,8 +446,8 @@ async function main() {
             let done = false;
             settled.then(() => { done = true; });
             let worst = 0;
-            const until = Date.now() + 5000;
-            while (!done && Date.now() < until) {
+            const until = performance.now() + 5000;
+            while (!done && performance.now() < until) {
                 const hovered = await client.request('textDocument/hover', {
                     textDocument: { uri: other.uri }, position: other.position,
                 });
@@ -529,7 +529,7 @@ async function main() {
         // The run loop's last edits may have armed a refresh that fires ~3s later;
         // drain it so the refresh awaited below is unambiguously caused by this edit.
         await waitRefresh(15000);
-        const allWorkEditAt = Date.now();
+        const allWorkEditAt = performance.now();
         editDocument();
         const refreshWait = waitRefresh(15000);
         // The file going fresh is the last owed work when the edit moves nothing
@@ -538,7 +538,7 @@ async function main() {
             textDocument: { uri }, previousResultId,
         });
         await fresh;
-        const freshDoneAt = Date.now();
+        const freshDoneAt = performance.now();
         const refresh = await refreshWait;
         if (refresh) {
             const workspacePull = await client.request('workspace/diagnostic', {
@@ -547,7 +547,7 @@ async function main() {
             if (workspacePull.message.error) {
                 throw new Error(`workspace/diagnostic pull failed: ${JSON.stringify(workspacePull.message.error)}`);
             }
-            report.measurements.editToAllWorkDone = summarise([Date.now() - allWorkEditAt]);
+            report.measurements.editToAllWorkDone = summarise([performance.now() - allWorkEditAt]);
             report.measurements.workspaceSweep = summarise([workspacePull.ms]);
             const workspaceItems = (workspacePull.message.result && workspacePull.message.result.items) || [];
             report.checks.workspaceSweepItems = workspaceItems.length;
@@ -620,7 +620,7 @@ async function main() {
             continue;
         }
         if (!stats) continue;
-        const fmt = (n) => `${n}ms`.padStart(10);
+        const fmt = (n) => `${Math.round(n)}ms`.padStart(10);
         console.log(`${label.padEnd(28)}${fmt(stats.min)}${fmt(stats.median)}${fmt(stats.p95)}${fmt(stats.max)}`);
     }
     console.log(`\ncompletion items          : ${report.checks.completionItemCount}`);
