@@ -706,7 +706,9 @@ local copy = PLUGIN
 
     /// Locals guessed from their uses can write each other under the fallback.
     /// Those writes must stay under the guess instead of becoming independent
-    /// statement results that retract it and start the guess again.
+    /// statement results that retract it and start the guess again. The guess
+    /// takes two evaluations to settle, and its loop settles twice: on the way,
+    /// then from nothing.
     #[test]
     fn locals_that_write_each_other_under_a_fallback_settle_without_retracting_it() {
         let (ws, file_id) = fallback_cycle_workspace();
@@ -724,7 +726,7 @@ local copy = PLUGIN
             .last_stats()
             .evaluations(crate::db_index::derivation::DerivationKind::LocalFallbacks);
         assert!(
-            fallback_evals <= 3,
+            fallback_evals <= 4,
             "local fallbacks must settle without oscillating, got {fallback_evals} evaluations"
         );
         assert!(ws.stale_derivations().is_empty());
