@@ -608,6 +608,40 @@ end
         );
     }
 
+    /// The saved field's loop spans the item library, the item and the player
+    /// metatable; what its members read while one file is rebuilt is back to
+    /// what it was once that file settles.
+    #[test]
+    fn a_loop_whose_code_only_moves_is_not_settled_again() {
+        let files = [
+            ANNOTATIONS,
+            SHARED,
+            ITEM_META,
+            (ITEM_LIB, ITEM_REGISTER),
+            EQUIP_AND_SAVE,
+            UNRESTRICT,
+        ];
+        let mut ws = workspace();
+        ws.def_files(files.to_vec());
+        for (path, text) in files {
+            for moved in [
+                format!("\n{text}"),
+                format!("{text}\n-- plain\n"),
+                text.to_string(),
+            ] {
+                let file_id = ws.def_file(path, &moved);
+                assert_eq!(
+                    ws.analysis.compilation.last_evaluated_files(),
+                    [file_id],
+                    "{path}: {moved}"
+                );
+            }
+        }
+        let mut cold = workspace();
+        cold.def_files(files.to_vec());
+        assert_eq!(digest(&ws), digest(&cold));
+    }
+
     #[test]
     fn a_saved_and_restored_field_settles_as_cold_while_files_are_put_ahead_mid_reanalysis() {
         settles_as_cold(

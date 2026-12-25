@@ -178,7 +178,8 @@ impl LuaCompilation {
         if let Some(log) = &mut self.batch_log {
             log.push(file_ids.clone());
         }
-        let edits = derivation::EditMaps::new(self.db.get_vfs_mut().take_staged(&file_ids));
+        let taken = self.db.get_vfs_mut().take_staged(&file_ids);
+        let edits = derivation::EditMaps::new(taken.maps);
         let reanalysis = self
             .reanalysis
             .get_mut()
@@ -194,6 +195,7 @@ impl LuaCompilation {
                     self.schedule,
                     std::mem::take(&mut self.scopes),
                     self.interrupt.clone(),
+                    taken.keeps_code,
                 );
                 if self.detach_tasks {
                     begun.detach_supersteps();

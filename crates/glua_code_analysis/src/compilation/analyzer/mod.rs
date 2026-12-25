@@ -478,6 +478,7 @@ fn file_schedule_tiers(db: &DbIndex) -> std::sync::Arc<[u8]> {
 impl Reanalysis {
     /// Starts re-analysing `file_ids`: rebuilds their source layers and
     /// queues their derivations and whatever read a fact that moved.
+    /// `keeps_code`: `edits` only move the code the files held.
     pub(crate) fn begin(
         db: &mut DbIndex,
         file_ids: Vec<FileId>,
@@ -485,6 +486,7 @@ impl Reanalysis {
         schedule: engine::Schedule,
         mut scopes: ScopesCache,
         interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        keeps_code: bool,
     ) -> Self {
         let tiers = (schedule == engine::Schedule::Canonical && file_ids.len() >= 16)
             .then(|| file_schedule_tiers(db));
@@ -492,6 +494,10 @@ impl Reanalysis {
         engine.interrupt_with(interrupt);
         if db.reader_graph().has_diagnostics() {
             engine.note_touched();
+        }
+        // Scopes are dropped with the config they were resolved under.
+        if keeps_code && scopes.0.is_some() {
+            engine.compare_with_before();
         }
         let pass = start_pass(db, &mut engine, file_ids, &mut scopes, HashSet::default());
         let mut reanalysis = Self {
@@ -1084,6 +1090,23 @@ fn replace_files(
     let outputs = outputs.into_iter().collect::<Vec<_>>();
     let fingerprints = crate::par::map_ref(&outputs, 1, |key| db.fact_fingerprint(key));
     engine.note_removed_outputs(outputs.into_iter().zip(fingerprints));
+    let kept_in_place = repathed.is_empty()
+        && live_files.len() == file_ids.len()
+        && file_ids.iter().all(|file_id| {
+            db.reader_graph()
+                .derivations_of_file(*file_id)
+                .next()
+                .is_some()
+        });
+    if kept_in_place {
+        let removed = file_ids
+            .iter()
+            .flat_map(|file_id| db.reader_graph().derivations_of_file(*file_id))
+            .collect::<Vec<_>>();
+        engine.note_reads_before(db, removed);
+    } else {
+        engine.forget_before();
+    }
     let removed = db.reader_graph_mut().remove_files(file_ids);
     for file_id in file_ids
         .iter()
@@ -1121,6 +1144,9 @@ fn replace_files(
             registered.is_some() && registered != current.as_deref()
         })
         .collect::<HashSet<_>>();
+    if !moved.is_empty() {
+        engine.forget_before();
+    }
     let _recording = derivation::begin(derivation::DerivationId::workspace(
         derivation::DerivationKind::Source,
     ));

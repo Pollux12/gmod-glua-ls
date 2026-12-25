@@ -4,6 +4,7 @@ mod file_id;
 mod file_renames;
 mod file_uri_handler;
 mod loader;
+mod same_code;
 mod text_memo;
 mod virtual_url;
 
@@ -30,6 +31,17 @@ pub use virtual_url::VirtualUrlGenerator;
 use crate::compilation::analyzer::parallel::map_items;
 use crate::db_index::derivation::Fingerprint;
 use crate::{Emmyrc, PositionMap, WorkspaceKind};
+
+/// What [`Vfs::take_staged`] took.
+#[derive(Debug)]
+pub struct TakenEdits {
+    /// Where each edit moved a file's positions, for the files that had text
+    /// before and still have it.
+    pub maps: Vec<(FileId, PositionMap)>,
+    /// Whether every file asked for had text staged that holds the code and
+    /// the annotations the file held before.
+    pub keeps_code: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Vfs {
@@ -590,18 +602,28 @@ impl Vfs {
         }
     }
 
-    /// Makes the staged text of `file_ids` what readers see. Returns where
-    /// each one's edit moved its positions, for the files that had text
-    /// before and still have it.
-    pub fn take_staged(&mut self, file_ids: &[FileId]) -> Vec<(FileId, PositionMap)> {
+    /// Makes the staged text of `file_ids` what readers see.
+    pub fn take_staged(&mut self, file_ids: &[FileId]) -> TakenEdits {
+        let lexer_config = self
+            .emmyrc
+            .as_ref()
+            .map(|emmyrc| emmyrc.get_parse_config().lexer_config());
         let mut maps = Vec::new();
+        let mut keeps_code = true;
         for file_id in file_ids {
             let Some(staged) = self.staged.remove(file_id) else {
+                keeps_code = false;
                 continue;
             };
             let slot = &mut self.file_data[file_id.id as usize];
             if let (Some(old), Some(new)) = (slot.as_ref(), staged.content.as_ref()) {
                 maps.push((*file_id, PositionMap::new(&old.content, &new.content)));
+                keeps_code = keeps_code
+                    && lexer_config.is_some_and(|config| {
+                        same_code::holds_same_code(&old.content, &new.content, config)
+                    });
+            } else {
+                keeps_code = false;
             }
             *slot = staged.content;
             match staged.parsed {
@@ -619,7 +641,7 @@ impl Vfs {
                 }
             }
         }
-        maps
+        TakenEdits { maps, keeps_code }
     }
 
     /// Applies `emmyrc`, parsing every held text again when it parses
@@ -1159,7 +1181,7 @@ mod tests {
         );
         assert!(vfs.has_untaken_edit(&file_id));
 
-        let maps = vfs.take_staged(&[file_id]);
+        let maps = vfs.take_staged(&[file_id]).maps;
         assert_eq!(maps.len(), 1, "one map from the taken text to the newest");
         assert_eq!(
             read(&vfs),
@@ -1196,7 +1218,7 @@ mod tests {
         assert!(vfs.get_syntax_tree(&file_id).is_some());
         assert_eq!(vfs.latest_content(&file_id), None);
 
-        assert!(vfs.take_staged(&[file_id]).is_empty());
+        assert!(vfs.take_staged(&[file_id]).maps.is_empty());
         assert!(vfs.get_syntax_tree(&file_id).is_none());
         assert_eq!(vfs.get_file_content(&file_id), None);
     }
@@ -1645,7 +1667,7 @@ mod tests {
         assert!(vfs.tree_map[&fid].get().is_none());
 
         vfs.set_file_content(&uri, Some(new.to_string()));
-        let edits = EditMaps::new(vfs.take_staged(&[fid]));
+        let edits = EditMaps::new(vfs.take_staged(&[fid]).maps);
         assert_eq!(bound_to(&vfs, new), "Renewed");
         assert_ne!(vfs.field_definition_syntax(&field(new)), definition);
         // The old position names no statement now, and the statement that

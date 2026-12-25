@@ -857,6 +857,66 @@ struct LoopChecks {
     /// checked. A loop the next check can clear lies downstream of one; `None`
     /// has the next check search every statement that settled on a moved fact.
     since_search: Option<FxHashSet<HashedKey>>,
+    /// While the run's edits only moved code: what its derivations read before
+    /// it.
+    before_run: Option<BeforeRun>,
+}
+
+/// What the derivations a run evaluated or removed had read before it. A run
+/// that only moves code evaluates each as it was evaluated before, so once all
+/// of them would read what they had read, each holds what it held, and so does
+/// every loop, whatever its members saw on the way.
+#[derive(Default)]
+struct BeforeRun {
+    reads: FxHashMap<HashedKey, derivation::Fingerprint>,
+    noted: FxHashSet<DerivationId>,
+}
+
+impl BeforeRun {
+    /// Notes what each of `ids` loops close through last read, unless it is
+    /// noted already: before the run evaluates or removes it.
+    fn note(&mut self, db: &DbIndex, ids: impl IntoIterator<Item = DerivationId>) {
+        let graph = db.reader_graph();
+        for id in ids {
+            if !id.kind.closes_loops() || !self.noted.insert(id) {
+                continue;
+            }
+            for (slot, seen) in graph.recorded_slots(id) {
+                let Some(key) = graph.live_key(slot).filter(|key| !key.is_stage_rule()) else {
+                    continue;
+                };
+                self.reads
+                    .entry(HashedKey::new(key.clone()))
+                    .or_insert(seen);
+            }
+        }
+    }
+
+    /// Whether every fact noted still holds; those of queries, whose
+    /// fingerprint may compute the query, are not checked on worker threads.
+    fn holds(&self, db: &DbIndex, edits: &UnsettledEdits) -> bool {
+        let (queries, facts) = self
+            .reads
+            .iter()
+            .partition::<Vec<_>, _>(|(key, _)| key.key().is_query_output());
+        let read_holds =
+            |(key, seen): &(&HashedKey, &derivation::Fingerprint)| holds(db, edits, key)(**seen);
+        par::map_ref(&facts, KEYS_PER_JOB, read_holds)
+            .into_iter()
+            .all(|holds| holds)
+            && queries.iter().all(read_holds)
+    }
+
+    /// Carries the facts noted so far to where `edits` moved them.
+    fn follow(&mut self, edits: &derivation::EditMaps) {
+        self.reads = std::mem::take(&mut self.reads)
+            .into_iter()
+            .map(|(key, seen)| {
+                let moved = edits.map_key(&key).filter(|moved| moved != key.key());
+                (moved.map_or(key, HashedKey::new), seen)
+            })
+            .collect();
+    }
 }
 
 /// What [`LoopChecks::search`] finds.
@@ -886,6 +946,9 @@ impl LoopChecks {
     /// Finds, at quiescence, the loops [`Engine::clear_loops`] clears. What
     /// it finds once `stop` is requested is incomplete.
     fn search(&self, db: &DbIndex, edits: &UnsettledEdits, stop: &derivation::Stop) -> FoundLoops {
+        if self.stand_as_before(db, edits) {
+            return FoundLoops::default();
+        }
         // After a check that cleared loops, what a loop's members read and
         // write, and what their facts hold, moved only through the keys
         // checked since: a loop it left that the next one clears is
@@ -945,6 +1008,14 @@ impl LoopChecks {
             roots,
             loops,
         }
+    }
+
+    /// Whether every loop stands as it stood before the run; see
+    /// [`BeforeRun`].
+    fn stand_as_before(&self, db: &DbIndex, edits: &UnsettledEdits) -> bool {
+        self.before_run.as_ref().is_some_and(|before| {
+            crate::profile::phase("loops: as before", || before.holds(db, edits))
+        })
     }
 
     /// Of the loops cleared at quiescence since the last check that cleared
@@ -1142,6 +1213,28 @@ impl Engine {
         }
     }
 
+    /// Has the loop checks compare with what derivations read before the run:
+    /// its edits only move code, under the config the index was built under.
+    pub(crate) fn compare_with_before(&mut self) {
+        self.loops.before_run = Some(BeforeRun::default());
+    }
+
+    /// The run changes more than where code lies.
+    pub(crate) fn forget_before(&mut self) {
+        self.loops.before_run = None;
+    }
+
+    /// Notes what `ids` read before the run, before it removes them.
+    pub(crate) fn note_reads_before(
+        &mut self,
+        db: &DbIndex,
+        ids: impl IntoIterator<Item = DerivationId>,
+    ) {
+        if let Some(before) = &mut self.loops.before_run {
+            before.note(db, ids);
+        }
+    }
+
     /// Notes every key the runs touch, from the first, edits or not.
     pub(crate) fn note_touched(&mut self) {
         self.notes_touched = true;
@@ -1235,6 +1328,7 @@ impl Engine {
         self.loops.pending_moved = followed(std::mem::take(&mut self.loops.pending_moved));
         self.to_follow = later;
         self.loops.since_search = None;
+        self.forget_before();
     }
 
     /// Whether reads of `key` that saw a fingerprint still hold: the value is
@@ -1328,12 +1422,16 @@ impl Engine {
         }
     }
 
-    /// Carries the removed outputs noted so far to where `edits` moved them.
+    /// Carries the removed outputs, and the reads from before the run, noted
+    /// so far to where `edits` moved them.
     pub(crate) fn follow_removed_outputs(&mut self, edits: &derivation::EditMaps) {
         self.loops.removed_outputs = std::mem::take(&mut self.loops.removed_outputs)
             .into_iter()
             .map(|(key, fingerprint)| (edits.map_key(&key).unwrap_or(key), fingerprint))
             .collect();
+        if let Some(before) = &mut self.loops.before_run {
+            before.follow(edits);
+        }
     }
 
     /// Queues `id` as changed, or parks it while the focus settles if it
@@ -2777,6 +2875,14 @@ impl Engine {
         // Tasks lend no table, so stage rules that moved are marked here.
         let moved_rules = std::mem::take(self.moved_rules.get_mut());
         db.reader_graph_mut().mark_written(&moved_rules);
+        self.note_reads_before(
+            db,
+            superstep
+                .plans
+                .iter()
+                .flat_map(|plan| &plan.groups)
+                .flat_map(|group| group.members.iter().copied()),
+        );
         if detaching {
             superstep.stop = StopSignal::new(Slice::Whole, None);
             superstep.stop.interrupt = self.interrupt.clone();
@@ -3331,6 +3437,7 @@ impl Engine {
         }
         self.trace_evaluation(db, id, reason);
         let group = crate::profile::phase("engine: co-producers", || co_producers(db, id));
+        self.note_reads_before(db, group.iter().copied());
         if group.len() == 1 && self.task.is_none() && recipe.splits(id.kind) {
             crate::profile::phase("engine: batch", || self.run_batch(db, id, recipe));
             self.queue_reruns();
@@ -3531,7 +3638,7 @@ impl Engine {
     /// more at quiescence, so what it holds never rests on how far that work
     /// had settled. Returns whether it cleared any.
     fn clear_parked_loops(&mut self, db: &mut DbIndex, released: &[DerivationId]) -> bool {
-        if released.is_empty() {
+        if released.is_empty() || self.loops.stand_as_before(db, &self.edits) {
             return false;
         }
         let parked_roots = released
@@ -3738,6 +3845,7 @@ impl Engine {
     /// them again or leave them (see [`LoopChecks::settled_loop_members`]).
     fn clear(&mut self, db: &mut DbIndex, loops: Vec<Vec<DerivationId>>, at_quiescence: bool) {
         let _clear = crate::profile::PhaseGuard::new("loops: clear");
+        self.forget_before();
         if crate::profile::tracing_evaluations() {
             self.trace_loop_edges(db, &loops);
         }
@@ -4224,6 +4332,7 @@ impl Engine {
             .iter()
             .filter(|member| self.stats.distinct.contains(member))
             .count();
+        self.note_reads_before(db, batch.iter().copied());
         for member in &batch {
             self.unqueue(*member);
             self.stats.evaluated(*member);
