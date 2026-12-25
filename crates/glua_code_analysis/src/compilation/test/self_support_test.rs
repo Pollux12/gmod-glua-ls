@@ -707,9 +707,6 @@ end
 ",
     );
 
-    /// `inputSteer`, `absInputSteer` and `counterSteer` hold one another's
-    /// type through `inputSteer = inputSteer + counterSteer`; only the local's
-    /// declaration, outside that loop, reads the deleted base method.
     #[test]
     fn a_field_entities_copy_from_each_other_settles_as_cold_once_one_is_deleted() {
         const SOUNDS_COPIED: &str = r#"
@@ -760,6 +757,9 @@ end
         );
     }
 
+    /// `inputSteer`, `absInputSteer` and `counterSteer` hold one another's
+    /// type through `inputSteer = inputSteer + counterSteer`; only the local's
+    /// declaration, outside that loop, reads the deleted base method.
     #[test]
     fn a_loop_held_up_by_a_deleted_base_method_settles_as_cold() {
         settles_as_cold(
