@@ -1018,7 +1018,7 @@ fn type_has_non_generic_callable(db: &DbIndex, typ: &LuaType) -> bool {
         LuaType::DocFunction(function_type) => !function_type.contain_tpl(),
         LuaType::Signature(signature_id) => db
             .get_signature_index()
-            .get_traits(signature_id)
+            .get_per_call_traits(signature_id)
             .is_some_and(|traits| !traits.is_generic_callable()),
         LuaType::Union(union_type) => union_type
             .types()
@@ -1070,7 +1070,7 @@ fn extract_generic_callables(db: &DbIndex, typ: &LuaType) -> Vec<Arc<LuaFunction
             LuaType::Signature(signature_id) => {
                 let index = db.get_signature_index();
                 if index
-                    .get_traits(signature_id)
+                    .get_per_call_traits(signature_id)
                     .is_some_and(|traits| traits.is_generic_callable())
                     && let Some(signature) = index.get(signature_id)
                 {
@@ -1097,7 +1097,7 @@ fn prune_non_generic_callables_for_adapter_merge(db: &DbIndex, typ: &LuaType) ->
             LuaType::DocFunction(function_type) => function_type.contain_tpl(),
             LuaType::Signature(signature_id) => db
                 .get_signature_index()
-                .get_traits(signature_id)
+                .get_per_call_traits(signature_id)
                 .is_some_and(|traits| traits.is_generic_callable()),
             _ => false,
         }

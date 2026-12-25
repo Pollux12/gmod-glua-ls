@@ -2,6 +2,7 @@
 //! parameter list, each recorded as a fact of its own.
 
 use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use rowan::TextRange;
@@ -12,19 +13,15 @@ use super::signature::{
     SignatureReturnStatus,
 };
 use super::{AsyncState, LuaSignatureCast};
-use crate::db_index::derivation;
+use crate::db_index::derivation::{self, FactKey};
 use crate::{InFiled, LuaFunctionType, LuaType, TypeVisitTrait};
 
 /// What a signature's declaration says short of naming a parameter: whether it
-/// has params of some special sort, and how it is declared.
+/// gives its arguments roles, and how it is declared.
 #[derive(Debug, Clone, Copy)]
 pub struct SignatureTraits<'a>(&'a LuaSignature);
 
 impl SignatureTraits<'_> {
-    pub fn has_special_call_params(self) -> bool {
-        self.0.has_special_call_params()
-    }
-
     pub fn has_call_arg_roles(self) -> bool {
         self.0.has_call_arg_roles()
     }
@@ -35,6 +32,31 @@ impl SignatureTraits<'_> {
 
     pub fn is_member_define(self) -> bool {
         self.0.is_member_define
+    }
+
+    fn values(self) -> [bool; 3] {
+        [
+            self.has_call_arg_roles(),
+            self.is_colon_define(),
+            self.is_member_define(),
+        ]
+    }
+}
+
+impl Hash for SignatureTraits<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.values().hash(state);
+    }
+}
+
+/// How far each call decides what a signature takes and returns, by its
+/// declaration or by what its body was inferred to return.
+#[derive(Debug, Clone, Copy)]
+pub struct PerCallTraits<'a>(&'a LuaSignature);
+
+impl PerCallTraits<'_> {
+    pub fn has_special_call_params(self) -> bool {
+        self.0.has_special_call_params()
     }
 
     /// Whether what it takes or returns is decided per call: it declares
@@ -49,15 +71,78 @@ impl SignatureTraits<'_> {
                 .iter()
                 .any(|docs| docs.type_ref.contain_tpl())
     }
+
+    fn values(self) -> [bool; 2] {
+        [self.has_special_call_params(), self.is_generic_callable()]
+    }
 }
 
-impl Hash for SignatureTraits<'_> {
+impl Hash for PerCallTraits<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.has_special_call_params().hash(state);
-        self.has_call_arg_roles().hash(state);
-        self.is_colon_define().hash(state);
-        self.is_member_define().hash(state);
-        self.is_generic_callable().hash(state);
+        self.values().hash(state);
+    }
+}
+
+/// The answers of a signature's [`SignatureTraits`] and [`PerCallTraits`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TraitValues {
+    declared: [bool; 3],
+    per_call: [bool; 2],
+}
+
+impl TraitValues {
+    /// Records a write of each of the traits of `id` that `now` answers
+    /// otherwise.
+    pub(super) fn note_changes(self, id: LuaSignatureId, now: Self) {
+        if self.declared != now.declared {
+            derivation::note_write(|| FactKey::SignatureTraits(id));
+        }
+        if self.per_call != now.per_call {
+            derivation::note_write(|| FactKey::SignaturePerCall(id));
+        }
+    }
+}
+
+/// A signature open for writing. Letting it go records a write of those of
+/// its traits that changed meanwhile.
+#[derive(Debug)]
+pub struct SignatureMut<'a> {
+    id: LuaSignatureId,
+    signature: &'a mut LuaSignature,
+    /// Its traits as it was opened, while a derivation records its writes.
+    opened_with: Option<TraitValues>,
+}
+
+impl<'a> SignatureMut<'a> {
+    pub(super) fn open(id: LuaSignatureId, signature: &'a mut LuaSignature) -> Self {
+        let opened_with = derivation::recording().then(|| signature.trait_values());
+        Self {
+            id,
+            signature,
+            opened_with,
+        }
+    }
+}
+
+impl Deref for SignatureMut<'_> {
+    type Target = LuaSignature;
+
+    fn deref(&self) -> &LuaSignature {
+        self.signature
+    }
+}
+
+impl DerefMut for SignatureMut<'_> {
+    fn deref_mut(&mut self) -> &mut LuaSignature {
+        self.signature
+    }
+}
+
+impl Drop for SignatureMut<'_> {
+    fn drop(&mut self) {
+        if let Some(opened_with) = self.opened_with {
+            opened_with.note_changes(self.id, self.signature.trait_values());
+        }
     }
 }
 
@@ -287,7 +372,7 @@ impl LuaSignature {
     /// Whether every call of it takes its params as they are declared: it has
     /// no overload and nothing generic.
     fn has_fixed_params(&self) -> bool {
-        self.overloads().is_empty() && !self.traits().is_generic_callable()
+        self.overloads().is_empty() && !self.per_call_traits().is_generic_callable()
     }
 
     /// Whether a call that passes `passed` surely leaves out no param that has
@@ -321,6 +406,17 @@ impl LuaSignature {
 
     pub(super) fn traits(&self) -> SignatureTraits<'_> {
         SignatureTraits(self)
+    }
+
+    pub(super) fn per_call_traits(&self) -> PerCallTraits<'_> {
+        PerCallTraits(self)
+    }
+
+    pub(super) fn trait_values(&self) -> TraitValues {
+        TraitValues {
+            declared: self.traits().values(),
+            per_call: self.per_call_traits().values(),
+        }
     }
 
     /// Visits where each value its return names is made.

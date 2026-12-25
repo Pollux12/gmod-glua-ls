@@ -765,6 +765,7 @@ impl DbIndex {
             | K::SignatureDecl(_)
             | K::SignatureReturnsNever(_)
             | K::SignatureTraits(_)
+            | K::SignaturePerCall(_)
             | K::SignatureCall(_)
             | K::SignatureTypedParams(_)
             | K::SignatureNarrowing(_)

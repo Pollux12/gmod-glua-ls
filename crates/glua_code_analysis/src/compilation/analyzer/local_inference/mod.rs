@@ -2017,7 +2017,7 @@ pub(super) fn publish_inferred_positive_guards(
         };
         let mut return_changed = false;
         if let Some(returns) = returns
-            && let Some(signature) = db.get_signature_index_mut().get_mut(&signature_id)
+            && let Some(mut signature) = db.get_signature_index_mut().get_mut(&signature_id)
             && signature.resolve_return == SignatureReturnStatus::UnResolve
         {
             signature.return_docs = returns;

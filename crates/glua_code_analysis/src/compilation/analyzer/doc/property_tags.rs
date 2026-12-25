@@ -45,7 +45,7 @@ pub fn analyze_source(analyzer: &mut DocAnalyzer, source: LuaDocTagSource) -> Op
 pub fn analyze_nodiscard(analyzer: &mut DocAnalyzer, nodiscard: LuaDocTagNodiscard) -> Option<()> {
     let closure = find_owner_closure_or_report(analyzer, &nodiscard)?;
     let signature_id = LuaSignatureId::from_closure(analyzer.file_id, &closure);
-    let signature = analyzer
+    let mut signature = analyzer
         .db
         .get_signature_index_mut()
         .get_mut(&signature_id)?;
@@ -104,7 +104,7 @@ pub fn analyze_version(analyzer: &mut DocAnalyzer, version: LuaDocTagVersion) ->
 pub fn analyze_async(analyzer: &mut DocAnalyzer, tag: LuaDocTagAsync) -> Option<()> {
     let closure = find_owner_closure_or_report(analyzer, &tag)?;
     let signature_id = LuaSignatureId::from_closure(analyzer.file_id, &closure);
-    let signature = analyzer
+    let mut signature = analyzer
         .db
         .get_signature_index_mut()
         .get_mut(&signature_id)?;

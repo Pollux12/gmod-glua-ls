@@ -700,8 +700,12 @@ pub enum FactKey {
     /// Whether a signature returns `never`.
     SignatureReturnsNever(LuaSignatureId),
     /// What a signature's declaration says short of naming a parameter (see
-    /// [`crate::SignatureTraits`]). Read out of its [`FactKey::Signature`].
+    /// [`crate::SignatureTraits`]). A write of the signature that leaves them
+    /// as they are is not a write of this.
     SignatureTraits(LuaSignatureId),
+    /// How far each call decides what a signature takes and returns (see
+    /// [`crate::PerCallTraits`]), written as [`FactKey::SignatureTraits`] is.
+    SignaturePerCall(LuaSignatureId),
     /// What calling a signature yields: all of it but its parameter list (see
     /// [`crate::CalledSignature`]). Read out of its [`FactKey::Signature`].
     SignatureCall(LuaSignatureId),
@@ -1348,6 +1352,7 @@ impl FactKey {
                 | K::SignatureDecl(_)
                 | K::SignatureReturnsNever(_)
                 | K::SignatureTraits(_)
+                | K::SignaturePerCall(_)
                 | K::SignatureCall(_)
                 | K::SignatureTypedParams(_)
                 | K::SignatureNarrowing(_)
@@ -1516,7 +1521,6 @@ impl FactKey {
                 | FactKey::GmodMemberRealmAt(_, _)
                 | FactKey::GmodRealmInputs(_)
                 | FactKey::GmodHookEmits(_)
-                | FactKey::SignatureTraits(_)
                 | FactKey::SignatureCall(_)
                 | FactKey::SignatureTypedParams(_)
                 | FactKey::SignatureNarrowing(_)
@@ -1548,8 +1552,7 @@ impl FactKey {
             FactKey::GmodRealmInputs(file_id) | FactKey::GmodHookEmits(file_id) => {
                 Some(FactKey::GmodInferFile(*file_id))
             }
-            FactKey::SignatureTraits(signature_id)
-            | FactKey::SignatureCall(signature_id)
+            FactKey::SignatureCall(signature_id)
             | FactKey::SignatureTypedParams(signature_id)
             | FactKey::SignatureNarrowing(signature_id)
             | FactKey::SignatureAccepts(signature_id, _) => Some(FactKey::Signature(*signature_id)),
@@ -1637,6 +1640,7 @@ impl FactKey {
             | K::SignatureDecl(signature_id)
             | K::SignatureReturnsNever(signature_id)
             | K::SignatureTraits(signature_id)
+            | K::SignaturePerCall(signature_id)
             | K::SignatureCall(signature_id)
             | K::SignatureTypedParams(signature_id)
             | K::SignatureNarrowing(signature_id)

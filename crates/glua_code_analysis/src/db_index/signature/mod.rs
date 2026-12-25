@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
 
 pub use async_state::AsyncState;
-pub use called::{CalledSignature, PassedArgs, SignatureTraits};
+pub use called::{CalledSignature, PassedArgs, PerCallTraits, SignatureMut, SignatureTraits};
 pub(crate) use called::{SignatureNarrowing, TypedParams, is_typed_param};
 pub(crate) use global_guard::GlobalValidGuard;
 pub use gmod_domains::{
@@ -282,6 +282,11 @@ impl LuaSignatureIndex {
         self.note_return_write(signature_id);
     }
 
+    fn note_traits_write(&self, signature_id: LuaSignatureId) {
+        derivation::note_write(|| FactKey::SignatureTraits(signature_id));
+        derivation::note_write(|| FactKey::SignaturePerCall(signature_id));
+    }
+
     pub fn new() -> Self {
         Self {
             signatures: Default::default(),
@@ -348,6 +353,12 @@ impl LuaSignatureIndex {
         };
         derivation::note_write(|| FactKey::SignatureDecl(*signature_id));
         derivation::note_write(|| FactKey::SignatureReturnsNever(*signature_id));
+        match (self.signatures.get(signature_id), &source) {
+            (Some(signature), Some(source)) => signature
+                .trait_values()
+                .note_changes(*signature_id, source.trait_values()),
+            _ => self.note_traits_write(*signature_id),
+        }
         match source {
             Some(signature) => {
                 self.signatures.insert(*signature_id, signature);
@@ -361,13 +372,18 @@ impl LuaSignatureIndex {
     pub fn get_or_create(&mut self, signature_id: LuaSignatureId) -> &mut LuaSignature {
         derivation::note_write(|| FactKey::SignatureDecl(signature_id));
         derivation::note_write(|| FactKey::SignatureReturnsNever(signature_id));
-        self.get_or_create_for_body(signature_id)
+        self.note_traits_write(signature_id);
+        self.entry_for_body(signature_id)
     }
 
     pub(crate) fn get_or_create_for_body(
         &mut self,
         signature_id: LuaSignatureId,
-    ) -> &mut LuaSignature {
+    ) -> SignatureMut<'_> {
+        SignatureMut::open(signature_id, self.entry_for_body(signature_id))
+    }
+
+    fn entry_for_body(&mut self, signature_id: LuaSignatureId) -> &mut LuaSignature {
         self.snapshot_source(signature_id);
         derivation::note_write(|| FactKey::Signature(signature_id));
         match self.signatures.entry(signature_id) {
@@ -375,6 +391,8 @@ impl LuaSignatureIndex {
             Entry::Vacant(entry) => {
                 derivation::note_write(|| FactKey::SignatureDecl(signature_id));
                 derivation::note_write(|| FactKey::SignatureReturnsNever(signature_id));
+                derivation::note_write(|| FactKey::SignatureTraits(signature_id));
+                derivation::note_write(|| FactKey::SignaturePerCall(signature_id));
                 derivation::note_write(|| FactKey::SignatureFile(signature_id.get_file_id()));
                 entry.insert(LuaSignature::default())
             }
@@ -411,6 +429,15 @@ impl LuaSignatureIndex {
     pub fn get_traits(&self, signature_id: &LuaSignatureId) -> Option<SignatureTraits<'_>> {
         derivation::note_signature_traits_read(*signature_id);
         self.signatures.get(signature_id).map(LuaSignature::traits)
+    }
+
+    /// How far each call decides what `signature_id` takes and returns.
+    /// Records a read of that alone.
+    pub fn get_per_call_traits(&self, signature_id: &LuaSignatureId) -> Option<PerCallTraits<'_>> {
+        derivation::note_read(|| FactKey::SignaturePerCall(*signature_id));
+        self.signatures
+            .get(signature_id)
+            .map(LuaSignature::per_call_traits)
     }
 
     /// The params of `signature_id` whose type tells values apart. Records a
@@ -460,11 +487,11 @@ impl LuaSignatureIndex {
 
     /// Whether `signature_id` takes special-call params.
     pub fn has_special_call_params(&self, signature_id: &LuaSignatureId) -> bool {
-        self.get_traits(signature_id)
+        self.get_per_call_traits(signature_id)
             .is_some_and(|traits| traits.has_special_call_params())
     }
 
-    pub fn get_mut(&mut self, signature_id: &LuaSignatureId) -> Option<&mut LuaSignature> {
+    pub fn get_mut(&mut self, signature_id: &LuaSignatureId) -> Option<SignatureMut<'_>> {
         derivation::note_write(|| FactKey::SignatureDecl(*signature_id));
         derivation::note_write(|| FactKey::SignatureReturnsNever(*signature_id));
         self.get_mut_for_body(signature_id)
@@ -473,10 +500,12 @@ impl LuaSignatureIndex {
     pub(crate) fn get_mut_for_body(
         &mut self,
         signature_id: &LuaSignatureId,
-    ) -> Option<&mut LuaSignature> {
+    ) -> Option<SignatureMut<'_>> {
         self.snapshot_source(*signature_id);
         derivation::note_write(|| FactKey::Signature(*signature_id));
-        self.signatures.get_mut(signature_id)
+        self.signatures
+            .get_mut(signature_id)
+            .map(|signature| SignatureMut::open(*signature_id, signature))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&LuaSignatureId, &LuaSignature)> {
@@ -1046,6 +1075,12 @@ impl LuaSignatureIndex {
                 .map_or(derivation::ABSENT, |signature| {
                     derivation::fingerprint_of(&signature.traits())
                 }),
+            FactKey::SignaturePerCall(signature_id) => self
+                .signatures
+                .get(signature_id)
+                .map_or(derivation::ABSENT, |signature| {
+                    derivation::fingerprint_of(&signature.per_call_traits())
+                }),
             FactKey::SignatureCall(signature_id) => self
                 .signatures
                 .get(signature_id)
@@ -1191,6 +1226,7 @@ impl LuaIndex for LuaSignatureIndex {
             signature_ids.sort_unstable_by_key(|id| id.get_position());
             for signature_id in signature_ids {
                 self.note_param_write(signature_id);
+                self.note_traits_write(signature_id);
                 self.source_signatures.remove(&signature_id);
                 self.signatures.remove(&signature_id);
                 self.local_func_decls.remove(&signature_id);
@@ -1253,6 +1289,7 @@ impl LuaIndex for LuaSignatureIndex {
             for signature_id in self.signatures.keys().chain(self.local_func_decls.keys()) {
                 derivation::note_write(|| FactKey::SignatureDecl(*signature_id));
                 derivation::note_write(|| FactKey::SignatureReturnsNever(*signature_id));
+                self.note_traits_write(*signature_id);
                 derivation::note_write(|| FactKey::Signature(*signature_id));
             }
             for signature_id in self.effective_valid_guard_signatures.keys() {
@@ -1406,9 +1443,10 @@ mod tests {
         let (signature_seen, read_seen) =
             (fingerprint(&index, &signature), fingerprint(&index, read));
 
-        let resolved = index.get_mut(&signature_id).expect("the signature");
+        let mut resolved = index.get_mut(&signature_id).expect("the signature");
         resolved.resolve_return = SignatureReturnStatus::InferResolve;
         resolved.return_docs = returning(LuaType::Boolean);
+        drop(resolved);
         assert_ne!(fingerprint(&index, &signature), signature_seen);
         assert_eq!(fingerprint(&index, read), read_seen);
 
@@ -1418,6 +1456,48 @@ mod tests {
             .return_docs = returning(LuaType::Never);
         assert_ne!(fingerprint(&index, read), read_seen);
         assert!(index.returns_never(&signature_id));
+    }
+
+    /// A derivation writes whether calls decide what a signature takes and
+    /// returns when what it infers changes that, and when a reset takes it
+    /// back, and not otherwise: one recorded as its writer supplies it to
+    /// every call of the signature.
+    #[test]
+    fn inferred_types_write_the_per_call_traits_they_change() {
+        let signature_id = LuaSignatureId::new(FileId::new(3), 8.into());
+        let mut index = LuaSignatureIndex::new();
+        index.get_or_create(signature_id);
+        let mut writes = |write: &dyn Fn(&mut LuaSignatureIndex)| {
+            let _recording = derivation::begin(derivation::DerivationId::workspace(
+                derivation::DerivationKind::GmodLoad,
+            ));
+            write(&mut index);
+            derivation::end()
+                .into_recorded()
+                .3
+                .iter()
+                .any(|key| key.key() == &FactKey::SignaturePerCall(signature_id))
+        };
+        let returns = |typ: LuaType| {
+            move |index: &mut LuaSignatureIndex| {
+                index
+                    .get_mut(&signature_id)
+                    .expect("the signature")
+                    .return_docs = returning(typ.clone());
+            }
+        };
+        let template = LuaType::TplRef(std::sync::Arc::new(crate::GenericTpl::new(
+            crate::GenericTplId::Func(0),
+            SmolStr::new("T").into(),
+            None,
+        )));
+
+        assert!(!writes(&returns(LuaType::Boolean)));
+        assert!(writes(&returns(template.clone())));
+        assert!(!writes(&returns(template)));
+        assert!(writes(&|index| index.reset_signature(&signature_id)));
+        assert!(!writes(&returns(LuaType::Boolean)));
+        assert!(!writes(&|index| index.reset_signature(&signature_id)));
     }
 
     fn table_ref(source: FileId, start: u32, end: u32) -> LuaType {

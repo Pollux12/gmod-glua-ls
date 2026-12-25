@@ -651,7 +651,8 @@ pub fn try_resolve_return_point(
     // it lands, so the deferred closure replays the whole decision verbatim —
     // the same state the serial attempt would have mutated in place.
     writes.push(move |db, _| {
-        let Some(signature) = db.get_signature_index_mut().get_mut_for_body(&signature_id) else {
+        let Some(mut signature) = db.get_signature_index_mut().get_mut_for_body(&signature_id)
+        else {
             return;
         };
 
@@ -672,11 +673,12 @@ pub fn try_resolve_return_point(
                     return_kind: ReturnTypeKind::default(),
                 }));
             signature.set_return_correlations(return_correlations);
+            drop(signature);
             db.get_signature_index_mut().note_return_write(signature_id);
             return;
         }
 
-        if should_apply_resolved_return_docs(signature, &return_docs) {
+        if should_apply_resolved_return_docs(&signature, &return_docs) {
             let moved = signature
                 .return_docs
                 .iter()
@@ -688,6 +690,7 @@ pub fn try_resolve_return_point(
             signature.return_filled_from_slot = false;
             signature.set_body_returns(signature_id, return_docs);
             signature.set_return_correlations(return_correlations);
+            drop(signature);
             if moved || correlations_moved {
                 db.get_signature_index_mut().note_return_write(signature_id);
             }
