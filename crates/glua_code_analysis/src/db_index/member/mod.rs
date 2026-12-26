@@ -3200,6 +3200,9 @@ impl LuaMemberIndex {
     /// already-listed member. Any future history write without a paired item
     /// merge must clear that slot's entry.
     ///
+    /// The scan is not recorded as a read of the slot: a co-writer merges
+    /// itself wherever it is listed, whatever this member's writer does.
+    ///
     /// Exception: [`Self::set_member_owner_only`] calls `set_member_owner`
     /// without an item merge (see the `set_member_owner_only` body), filing a
     /// history entry the item never lists. That bare write is safe only
@@ -3233,7 +3236,10 @@ impl LuaMemberIndex {
         }
         let visible_set: HashSet<LuaMemberId> = visible.iter().copied().collect();
         let mut merged_any = false;
-        for co_writer in self.get_current_owner_member_ids_for_key_unsorted(&owner, &key) {
+        let co_writers = derivation::untracked(|| {
+            self.get_current_owner_member_ids_for_key_unsorted(&owner, &key)
+        });
+        for co_writer in co_writers {
             if co_writer != member_id
                 && !visible_set.contains(&co_writer)
                 && !self.owner_only_members.contains(&co_writer)
