@@ -1,3 +1,4 @@
+mod copied_record;
 mod generic_param;
 mod humanize_type;
 #[cfg(test)]
@@ -19,6 +20,7 @@ use crate::{
     DbIndex, FileId, InFiled, LuaDeclId, LuaDeclSourceKey, LuaMemberId, LuaMemberOwner,
     LuaSignatureId, db_index::r#type::type_decl::LuaTypeIdentifier,
 };
+pub(crate) use copied_record::copy_table_field;
 use flagset::FlagSet;
 pub use generic_param::GenericParam;
 use glua_parser::{LuaAstNode, LuaCallExpr, LuaSyntaxId, LuaSyntaxKind};
@@ -442,11 +444,23 @@ pub fn remap_identities_in_type(typ: &LuaType, remap: &crate::FileRemap) -> Type
                 }
                 new_index_access.push((nk, nv));
             }
+            let mut new_holders = Vec::with_capacity(obj.get_holders().len());
+            for table in obj.get_holders() {
+                match remap.table_range(table) {
+                    crate::Remap::Moved(moved) => {
+                        changed |= moved != *table;
+                        new_holders.push(moved);
+                    }
+                    crate::Remap::Unrelated => new_holders.push(table.clone()),
+                    crate::Remap::Lost => lost = true,
+                }
+            }
             if lost {
                 TypeRemapResult::lost()
             } else if changed {
                 TypeRemapResult::moved(LuaType::Object(Arc::new(
-                    crate::LuaObjectType::new_with_fields(new_fields, new_index_access),
+                    crate::LuaObjectType::new_with_fields(new_fields, new_index_access)
+                        .with_holders(new_holders),
                 )))
             } else {
                 TypeRemapResult::unchanged()

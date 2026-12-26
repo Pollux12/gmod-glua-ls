@@ -23,7 +23,7 @@ use glua_parser::{
 use rowan::{TextRange, TextSize};
 
 use crate::db_index::derivation::{DerivationKind, FactKey};
-use crate::db_index::{CallSiteParamRole, QueryFamily};
+use crate::db_index::{CallSiteParamRole, QueryFamily, copy_table_field};
 use glua_parser::LuaSyntaxId;
 
 use super::{
@@ -3164,22 +3164,27 @@ fn fold_callback_calls<'a>(
 }
 
 fn snapshot_callback_table_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
-    if !matches!(typ, LuaType::TableConst(_)) {
+    let LuaType::TableConst(table) = typ else {
         return None;
-    }
+    };
+    let mut holders = Vec::new();
     let fields = get_member_map(db, typ)?
         .into_iter()
         .filter_map(|(key, members)| {
             let member_type = LuaType::from_inferred_vec(
                 members
                     .into_iter()
-                    .map(|member| member.typ)
+                    .map(|member| copy_table_field(&member.typ, table, &mut holders).into_owned())
                     .collect::<Vec<_>>(),
             );
             (!member_type.is_never()).then_some((key, member_type))
         })
         .collect();
-    Some(LuaObjectType::new_with_fields(fields, Vec::new()).into())
+    Some(
+        LuaObjectType::new_with_fields(fields, Vec::new())
+            .with_holders(holders)
+            .into(),
+    )
 }
 
 fn call_arg_to_param_index(

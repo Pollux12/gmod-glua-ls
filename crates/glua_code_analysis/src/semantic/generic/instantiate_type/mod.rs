@@ -325,7 +325,11 @@ fn instantiate_object(
         new_index_access.push((key, value));
     }
 
-    LuaType::Object(LuaObjectType::new_with_fields(new_fields, new_index_access).into())
+    LuaType::Object(
+        LuaObjectType::new_with_fields(new_fields, new_index_access)
+            .with_holders(object.get_holders().to_vec())
+            .into(),
+    )
 }
 
 fn instantiate_union(db: &DbIndex, union: &LuaUnionType, substitutor: &TypeSubstitutor) -> LuaType {

@@ -245,6 +245,7 @@ impl LuaType {
                     value.hash(state);
                 }
                 object.index_access.hash(state);
+                object.holders.hash(state);
             }
             LuaType::Union(union) => match union.as_ref() {
                 LuaUnionType::Nullable(inner) => (0u8, inner).hash(state),
@@ -1055,6 +1056,7 @@ pub enum LuaIndexAccessKey {
 pub struct LuaObjectType {
     fields: BTreeMap<LuaMemberKey, LuaType>,
     index_access: Vec<(LuaType, LuaType)>,
+    holders: Vec<InFiled<TextRange>>,
 }
 
 impl TypeVisitTrait for LuaObjectType {
@@ -1090,10 +1092,7 @@ impl LuaObjectType {
             }
         }
 
-        Self {
-            fields,
-            index_access,
-        }
+        Self::new_with_fields(fields, index_access)
     }
 
     pub fn new_with_fields(
@@ -1103,7 +1102,21 @@ impl LuaObjectType {
         Self {
             fields,
             index_access,
+            holders: Vec::new(),
         }
+    }
+
+    /// The same shape, copied from `holders` among other tables.
+    pub(crate) fn with_holders(mut self, mut holders: Vec<InFiled<TextRange>>) -> Self {
+        holders.sort_by_key(|table| (table.file_id, table.value.start(), table.value.end()));
+        holders.dedup();
+        self.holders = holders;
+        self
+    }
+
+    /// The tables this record was copied from that held a record by value.
+    pub(crate) fn get_holders(&self) -> &[InFiled<TextRange>] {
+        &self.holders
     }
 
     pub fn get_fields(&self) -> &BTreeMap<LuaMemberKey, LuaType> {

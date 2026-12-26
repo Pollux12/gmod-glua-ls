@@ -511,6 +511,40 @@ mod test {
     }
 
     #[test]
+    fn records_that_nest_a_field_of_their_own_name_keep_its_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@type { child: { child: string } }
+            local a
+            ---@type { child: { child: number } }
+            local b
+
+            for _, row in pairs({ a, b }) do
+                declared_out = row.child.child
+            end
+            for _, row in pairs({ { child = a.child }, { child = b.child } }) do
+                held_out = row.child.child
+            end
+
+            local outer = { {}, {} }
+            for _, row in pairs({ { child = a.child.child }, { child = b.child.child } }) do
+                outer[1].child = row
+                outer[2].child = row
+            end
+            for _, row in pairs(outer) do
+                chained_out = row.child.child
+            end
+        "#,
+        );
+
+        for out in ["declared_out", "held_out", "chained_out"] {
+            let typ = ws.expr_ty(out);
+            assert_eq!(ws.humanize_type(typ), "(number|string)", "{out}");
+        }
+    }
+
+    #[test]
     fn test_pairs_nil_only_values_fall_back_to_unknown() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 

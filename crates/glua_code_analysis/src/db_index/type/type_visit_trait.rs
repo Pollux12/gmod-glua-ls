@@ -42,6 +42,9 @@ impl LuaType {
                             typ.visit_type_identities(f);
                         }
                     }
+                    for table in object.get_holders() {
+                        f(&LuaType::TableConst(table.clone()));
+                    }
                 }
                 LuaType::Conditional(conditional) => {
                     for param in conditional.get_infer_params() {

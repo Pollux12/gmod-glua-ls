@@ -656,6 +656,68 @@ function Panel:open() self.Outputs = Ports.adjust(self) end
         );
     }
 
+    #[test]
+    fn a_table_of_tables_listed_in_one_of_them_settles() {
+        const PATH: &str = "lua/autorun/b_kinds.lua";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Kinds = Kinds or {}\n"),
+                (
+                    PATH,
+                    "Kinds.base = { speed = 1 }\nKinds.fast = { speed = 5 }\n",
+                ),
+                (
+                    "lua/autorun/c_copy.lua",
+                    "for _, kind in pairs(Kinds) do Kinds.base.list = { kind } end\n",
+                ),
+            ],
+            &[Step::Delete(PATH)],
+        );
+    }
+
+    #[test]
+    fn a_table_its_callback_stores_in_itself_settles() {
+        const PATH: &str = "lua/autorun/b_kinds.lua";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Kinds = Kinds or {}\n"),
+                (PATH, "Kinds.base = { speed = 1 }\n"),
+                (
+                    "lua/autorun/c_copy.lua",
+                    "function Each(fn) fn(Kinds.base) end
+Each(function(kind) Kinds.base.held = kind end)
+",
+                ),
+            ],
+            &[Step::Delete(PATH)],
+        );
+    }
+
+    /// Each round would double what the tables hold of each other.
+    #[test]
+    fn tables_stored_in_each_other_by_a_loop_and_a_callback_settle() {
+        const PATH: &str = "lua/autorun/b_kinds.lua";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Kinds = Kinds or {}\n"),
+                (
+                    PATH,
+                    "Kinds.base = { speed = 1 }\nKinds.fast = { speed = 5 }\n",
+                ),
+                (
+                    "lua/autorun/c_copy.lua",
+                    "function Each(fn) fn(Kinds.base) end
+for _, kind in pairs(Kinds) do Kinds.fast.up = kind end
+Each(function(kind)
+ for _, each in pairs({ kind, Kinds.fast }) do Kinds.base.held = each end
+end)
+",
+                ),
+            ],
+            &[Step::Delete(PATH)],
+        );
+    }
+
     /// What the table holds under computed keys is no value of a named slot
     /// whose writers are still to be typed: taken for one, it would hold itself
     /// between the two methods for good.

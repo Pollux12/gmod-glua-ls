@@ -137,7 +137,13 @@ fn identities() -> Vec<LuaType> {
     vec![
         LuaType::TableConst(range.clone()),
         LuaType::Signature(LuaSignatureId::new(range.file_id, 2.into())),
-        LuaType::Instance(Arc::new(LuaInstanceType::new(LuaType::Table, range))),
+        LuaType::Instance(Arc::new(LuaInstanceType::new(
+            LuaType::Table,
+            range.clone(),
+        ))),
+        LuaType::Object(Arc::new(
+            LuaObjectType::new_with_fields(BTreeMap::new(), vec![]).with_holders(vec![range]),
+        )),
     ]
 }
 
