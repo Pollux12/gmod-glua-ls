@@ -73,18 +73,23 @@ fn merge_member_ids(
         return Ok(());
     }
 
-    let mut out = SlotIds::Empty;
-    let mut push_out = |id: LuaMemberId| match &mut out {
-        SlotIds::Empty => out = SlotIds::One(id),
-        SlotIds::One(first) => {
-            let mut vec = Vec::with_capacity(cur.len().max(frk.len()).max(2));
-            vec.push(*first);
-            vec.push(id);
-            out = SlotIds::Many(Box::new(vec));
-        }
-        SlotIds::Many(vec) => vec.push(id),
+    let in_all = |((cur, froz), frk): &((&LuaMemberId, &LuaMemberId), &LuaMemberId)| {
+        cur == froz && froz == frk
     };
+    let before = cur.iter().zip(froz).zip(frk).take_while(in_all).count();
+    let (kept, cur) = cur.split_at(before);
+    let (froz, frk) = (&froz[before..], &frk[before..]);
+    let ends = cur
+        .iter()
+        .rev()
+        .zip(froz.iter().rev())
+        .zip(frk.iter().rev());
+    let after = ends.take_while(in_all).count();
+    let (cur, kept_after) = cur.split_at(cur.len() - after);
+    let (froz, frk) = (&froz[..froz.len() - after], &frk[..frk.len() - after]);
 
+    let mut merged = Vec::with_capacity(before + cur.len().max(frk.len()) + after);
+    merged.extend_from_slice(kept);
     let (mut i, mut j, mut k) = (0, 0, 0);
     while i < cur.len() || j < froz.len() || k < frk.len() {
         let kc = cur.get(i).map(|id| member_id_sort_key(*id));
@@ -122,11 +127,12 @@ fn merge_member_ids(
             in_cur || in_frk
         };
         if keep && let Some(id) = id {
-            push_out(id);
+            merged.push(id);
         }
     }
+    merged.extend_from_slice(kept_after);
 
-    *current = if out.is_empty() { None } else { Some(out) };
+    *current = (!merged.is_empty()).then(|| SlotIds::from(merged));
     Ok(())
 }
 
@@ -541,12 +547,17 @@ impl LuaMemberIndex {
                     ABSENT
                 }
             }
-            FactKey::MemberOwnerFields(owner) => self
-                .owner_members
-                .get(owner.as_ref())
-                .map_or(ABSENT, |members| {
-                    derivation::fingerprint_iter(self.field_member_ids(members))
-                }),
+            FactKey::MemberOwnerFields(owner) => {
+                self.owner_members
+                    .get(owner.as_ref())
+                    .map_or(ABSENT, |members| {
+                        members
+                            .member_ids()
+                            .filter(|id| self.is_field(id))
+                            .map(|id| fingerprint_of(&id))
+                            .fold(fingerprint_of("owner-present"), Fingerprint::wrapping_add)
+                    })
+            }
             FactKey::MemberOwnerExprKeys(owner) => {
                 self.owner_members
                     .get(owner.as_ref())
@@ -2777,11 +2788,13 @@ impl LuaMemberIndex {
             .sorted_member_ids()
             .iter()
             .copied()
-            .filter(|member_id| {
-                self.members
-                    .get(member_id)
-                    .is_some_and(|member| !member.get_feature().is_method_decl())
-            })
+            .filter(|member_id| self.is_field(member_id))
+    }
+
+    fn is_field(&self, member_id: &LuaMemberId) -> bool {
+        self.members
+            .get(member_id)
+            .is_some_and(|member| !member.get_feature().is_method_decl())
     }
 
     /// The owner's members whose key is an expression rather than a name, in

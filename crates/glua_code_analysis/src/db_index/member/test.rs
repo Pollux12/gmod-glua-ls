@@ -49,6 +49,27 @@ mod tests {
         )
     }
 
+    #[test]
+    fn merged_slot_changes_keep_what_neither_task_removed_and_what_either_added() {
+        let slot = |held: u32| {
+            let ids = (0..5).filter(|place| held >> place & 1 == 1);
+            Some(SlotIds::from(
+                ids.map(|place| make_member_id(FileId::new(1), place * 10))
+                    .collect::<Vec<_>>(),
+            ))
+            .filter(|ids| !ids.is_empty())
+        };
+        for sides in 0..1u32 << 15 {
+            let [ours, before, theirs] = [sides, sides >> 5, sides >> 10].map(|bits| bits & 31);
+            let mut merged = slot(ours);
+            assert!(
+                merge_member_ids(&mut merged, slot(before).as_ref(), slot(theirs).as_ref()).is_ok()
+            );
+            let expected = (ours & theirs) | ((ours | theirs) & !before);
+            assert_eq!(merged, slot(expected), "{ours:b} {before:b} {theirs:b}");
+        }
+    }
+
     fn owner_member_ids(index: &LuaMemberIndex, owner: &LuaMemberOwner) -> Vec<LuaMemberId> {
         index
             .get_members(owner)

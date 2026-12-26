@@ -245,15 +245,17 @@ impl LuaOwnerMembers {
         self.members.keys()
     }
 
+    /// Every member's id, in no order.
+    pub fn member_ids(&self) -> impl Iterator<Item = LuaMemberId> + '_ {
+        self.members
+            .values()
+            .flat_map(|item| item.member_ids_slice().iter().copied())
+    }
+
     pub fn sorted_member_ids(&self) -> &[LuaMemberId] {
         self.sorted_ids_cache.get_or_init(|| {
             let mut member_ids = Vec::with_capacity(self.members.len());
-            for item in self.members.values() {
-                match item {
-                    LuaMemberIndexItem::One(id) => member_ids.push(*id),
-                    LuaMemberIndexItem::Many(ids) => member_ids.extend(ids.iter().copied()),
-                }
-            }
+            member_ids.extend(self.member_ids());
             member_ids.sort_by_key(|member_id| member_id_sort_key(*member_id));
             Arc::from(member_ids)
         })

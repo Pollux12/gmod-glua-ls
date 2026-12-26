@@ -119,6 +119,16 @@ impl SlotIds {
     }
 }
 
+impl From<Vec<LuaMemberId>> for SlotIds {
+    fn from(ids: Vec<LuaMemberId>) -> Self {
+        match ids.as_slice() {
+            [] => Self::Empty,
+            [id] => Self::One(*id),
+            _ => Self::Many(Box::new(ids)),
+        }
+    }
+}
+
 impl PartialEq for SlotIds {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
