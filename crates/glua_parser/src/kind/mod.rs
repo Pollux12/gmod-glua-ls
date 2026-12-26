@@ -26,18 +26,21 @@ pub enum LuaKind {
 }
 
 impl From<LuaSyntaxKind> for LuaKind {
+    #[inline]
     fn from(kind: LuaSyntaxKind) -> Self {
         LuaKind::Syntax(kind)
     }
 }
 
 impl From<LuaTokenKind> for LuaKind {
+    #[inline]
     fn from(kind: LuaTokenKind) -> Self {
         LuaKind::Token(kind)
     }
 }
 
 impl From<LuaKind> for LuaSyntaxKind {
+    #[inline]
     fn from(val: LuaKind) -> Self {
         match val {
             LuaKind::Syntax(kind) => kind,
@@ -47,6 +50,7 @@ impl From<LuaKind> for LuaSyntaxKind {
 }
 
 impl From<LuaKind> for LuaTokenKind {
+    #[inline]
     fn from(val: LuaKind) -> Self {
         match val {
             LuaKind::Token(kind) => kind,
@@ -56,14 +60,17 @@ impl From<LuaKind> for LuaTokenKind {
 }
 
 impl LuaKind {
+    #[inline]
     pub fn is_syntax(self) -> bool {
         matches!(self, LuaKind::Syntax(_))
     }
 
+    #[inline]
     pub fn is_token(self) -> bool {
         matches!(self, LuaKind::Token(_))
     }
 
+    #[inline]
     pub fn to_syntax(self) -> LuaSyntaxKind {
         match self {
             LuaKind::Syntax(kind) => kind,
@@ -71,6 +78,7 @@ impl LuaKind {
         }
     }
 
+    #[inline]
     pub fn to_token(self) -> LuaTokenKind {
         match self {
             LuaKind::Token(kind) => kind,
@@ -78,6 +86,7 @@ impl LuaKind {
         }
     }
 
+    #[inline]
     pub fn get_raw(self) -> u16 {
         match self {
             LuaKind::Syntax(kind) => kind as u16 | 0x8000,
@@ -85,6 +94,7 @@ impl LuaKind {
         }
     }
 
+    #[inline]
     pub fn from_raw(raw: u16) -> LuaKind {
         if raw & 0x8000 != 0 {
             LuaKind::Syntax(unsafe { std::mem::transmute::<u16, LuaSyntaxKind>(raw & 0x7FFF) })

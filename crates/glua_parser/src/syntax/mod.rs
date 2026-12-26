@@ -19,10 +19,12 @@ pub struct LuaLanguage;
 impl Language for LuaLanguage {
     type Kind = LuaKind;
 
+    #[inline]
     fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
         LuaKind::from_raw(raw.0)
     }
 
+    #[inline]
     fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
         rowan::SyntaxKind(kind.get_raw())
     }
