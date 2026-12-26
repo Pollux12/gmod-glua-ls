@@ -30,6 +30,7 @@ mod schema;
 mod semantic_decl;
 mod signature;
 mod site_list;
+mod slot_table;
 mod traits;
 mod r#type;
 pub(crate) use intern::intern_smol_str;

@@ -3,10 +3,10 @@
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 
-use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
 use super::reserve_tight;
+use super::slot_table::SlotTable;
 
 /// Up to this many entries, look up by linear scan and allocate no hash index.
 const LINEAR_LIMIT: usize = 8;
@@ -24,14 +24,14 @@ fn hash_of<Q: Hash + ?Sized>(key: &Q) -> u64 {
 pub struct DenseMap<K, V> {
     entries: Vec<(K, V)>,
     /// Where each key's entry is in `entries`. Empty while in linear mode.
-    index: HashTable<u32>,
+    index: SlotTable,
 }
 
 impl<K, V> Default for DenseMap<K, V> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            index: HashTable::new(),
+            index: SlotTable::default(),
         }
     }
 }
@@ -60,43 +60,22 @@ impl<K, V> DenseMap<K, V> {
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
         self.entries.iter_mut().map(|(key, value)| (&*key, value))
     }
-
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        if self.index.is_empty() {
-            self.entries.retain_mut(|(key, value)| keep(key, value));
-            return;
-        }
-        let mut moved = vec![u32::MAX; self.entries.len()];
-        let mut kept = 0u32;
-        let mut old_idx = 0usize;
-        self.entries.retain_mut(|(key, value)| {
-            let idx = old_idx;
-            old_idx += 1;
-            if keep(key, value) {
-                moved[idx] = kept;
-                kept += 1;
-                true
-            } else {
-                false
-            }
-        });
-        if self.entries.len() <= LINEAR_LIMIT {
-            self.index = HashTable::new();
-            return;
-        }
-        self.index.retain(|at| {
-            let place = moved[*at as usize];
-            if place != u32::MAX {
-                *at = place;
-                true
-            } else {
-                false
-            }
-        });
-    }
 }
 
 impl<K: Eq + Hash, V> DenseMap<K, V> {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        let held = self.entries.len();
+        self.entries.retain_mut(|(key, value)| keep(key, value));
+        if self.index.is_empty() || self.entries.len() == held {
+            return;
+        }
+        if self.entries.len() <= LINEAR_LIMIT {
+            self.index = SlotTable::default();
+        } else {
+            self.build_index();
+        }
+    }
+
     #[inline]
     fn find_linear<Q>(&self, key: &Q) -> Option<usize>
     where
@@ -117,10 +96,10 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
     {
         self.index
             .find(hash, |at| {
-                let held: &Q = self.entries[*at as usize].0.borrow();
+                let held: &Q = self.entries[at as usize].0.borrow();
                 held == key
             })
-            .map(|at| *at as usize)
+            .map(|at| at as usize)
     }
 
     #[inline]
@@ -274,18 +253,18 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
             let entries = &self.entries;
             let hash = hash.unwrap_or_else(|| hash_of(&entries[at].0));
             self.index
-                .insert_unique(hash, place, |at| hash_of(&entries[*at as usize].0));
+                .insert(hash, place, |at| hash_of(&entries[at as usize].0));
         }
         at
     }
 
     fn build_index(&mut self) {
         let entries = &self.entries;
-        self.index = HashTable::with_capacity(entries.len());
-        for (idx, (key, _)) in entries.iter().enumerate() {
-            let hash = hash_of(key);
-            self.index
-                .insert_unique(hash, idx as u32, |at| hash_of(&entries[*at as usize].0));
+        self.index = SlotTable::with_capacity(entries.len());
+        for (at, (key, _)) in entries.iter().enumerate() {
+            self.index.insert(hash_of(key), at as u32, |at| {
+                hash_of(&entries[at as usize].0)
+            });
         }
     }
 
@@ -309,23 +288,11 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         if self.index.is_empty() {
             return self.entries.swap_remove(at).1;
         }
-        let hash = hash_of(&self.entries[at].0);
-        if let Ok(place) = self.index.find_entry(hash, |place| *place as usize == at) {
-            place.remove();
-        }
+        self.index.remove(hash_of(&self.entries[at].0), at as u32);
         let (_, value) = self.entries.swap_remove(at);
-        if self.entries.is_empty() {
-            self.index.clear();
-            return value;
-        }
         if let Some((moved, _)) = self.entries.get(at) {
-            let was = self.entries.len();
-            if let Some(place) = self
-                .index
-                .find_mut(hash_of(moved), |place| *place as usize == was)
-            {
-                *place = at as u32;
-            }
+            let was = self.entries.len() as u32;
+            self.index.replace(hash_of(moved), was, at as u32);
         }
         value
     }
@@ -335,18 +302,18 @@ impl<K: Eq + Hash, V> DenseMap<K, V> {
         if !self.index.is_empty() {
             let entries = &self.entries;
             self.index
-                .reserve(additional, |at| hash_of(&entries[*at as usize].0));
+                .reserve(additional, |at| hash_of(&entries[at as usize].0));
         }
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
         self.entries.shrink_to_fit();
         if self.entries.len() <= LINEAR_LIMIT {
-            self.index = HashTable::new();
+            self.index = SlotTable::default();
         } else if !self.index.is_empty() {
             let entries = &self.entries;
             self.index
-                .shrink_to_fit(|at| hash_of(&entries[*at as usize].0));
+                .shrink_to_fit(|at| hash_of(&entries[at as usize].0));
         }
     }
 }

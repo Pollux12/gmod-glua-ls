@@ -3,7 +3,6 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::key_index::{Claimed, KeyIndex};
@@ -11,6 +10,7 @@ use super::paged::{FingerprintPages, PAGE, Paged, SparsePaged};
 use super::parts::{KeptReads, Parts, ReadParts};
 use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, HashedKey};
 use crate::FileId;
+use crate::db_index::slot_table::SlotTable;
 
 /// Asks a search of the reader graph to end early.
 pub struct Stop<'a> {
@@ -2708,6 +2708,9 @@ impl KeyTable {
         base: impl FnOnce(&FactKey) -> KeyBase,
     ) -> (KeyIdx, Option<Option<KeyIdx>>) {
         self.collect_retired();
+        if let Some(slot) = self.find(&key) {
+            return (slot, None);
+        }
         let Self {
             key_slots,
             keys,
@@ -2715,18 +2718,10 @@ impl KeyTable {
             free_keys,
             ..
         } = self;
-        let slot = match key_slots.entry(
-            key.hash() as u32,
-            |slot| keys[slot as usize].key.as_ref() == Some(key.key()),
-            |slot| keys[slot as usize].filed_half(),
-        ) {
-            hashbrown::hash_table::Entry::Occupied(entry) => return (*entry.get(), None),
-            hashbrown::hash_table::Entry::Vacant(vacant) => {
-                let slot = take_slot(free_keys, keys, marks);
-                vacant.insert(slot);
-                slot
-            }
-        };
+        let slot = take_slot(free_keys, keys, marks);
+        key_slots.insert(key.hash() as u32, slot, |slot| {
+            keys[slot as usize].filed_half()
+        });
         let base = base(key.key());
         self.start_slot(slot, key, now);
         let base = match base {
@@ -3293,7 +3288,7 @@ pub struct ReaderGraph {
     table: KeyTable,
     /// Each derivation's slot, found by its id's hash: the id itself is kept
     /// only in its slot.
-    deriv_slots: HashTable<DerivIdx>,
+    deriv_slots: SlotTable,
     derivations: Paged<DerivSlot>,
     free_derivations: Vec<DerivIdx>,
     by_file: FxHashMap<FileId, Vec<DerivIdx>>,
@@ -3592,13 +3587,13 @@ impl ReaderGraph {
                     bytes + record.heap_bytes(),
                 )
             });
-        let key_map = hash_table_bytes(table.key_slots.capacity(), size_of::<KeyIdx>());
+        let key_map = table.key_slots.heap_bytes();
         let key_slots = table.keys.capacity() * size_of::<KeySlot>()
             + table.marks.capacity() * size_of::<u32>()
             + table.stamps.heap_bytes()
             + table.fp_cache.heap_bytes();
-        let derivation_maps = hash_table_bytes(self.deriv_slots.capacity(), size_of::<DerivIdx>())
-            + self.derivations.capacity() * size_of::<DerivSlot>();
+        let derivation_maps =
+            self.deriv_slots.heap_bytes() + self.derivations.capacity() * size_of::<DerivSlot>();
         let total = key_map
             + key_slots
             + group_bytes
@@ -5895,11 +5890,9 @@ impl ReaderGraph {
 
     /// The slot `id` is interned to, until its file's derivations are removed.
     pub(crate) fn deriv_slot(&self, id: &DerivationId) -> Option<DerivIdx> {
-        self.deriv_slots
-            .find(deriv_hash(id), |deriv| {
-                self.derivations[*deriv as usize].id == *id
-            })
-            .copied()
+        self.deriv_slots.find(deriv_hash(id), |deriv| {
+            self.derivations[deriv as usize].id == *id
+        })
     }
 
     fn intern_derivation(&mut self, id: DerivationId) -> DerivIdx {
@@ -5923,10 +5916,9 @@ impl ReaderGraph {
                 .expect("fewer than 2^29 derivations"),
         };
         let derivations = &self.derivations;
-        self.deriv_slots
-            .insert_unique(deriv_hash(&id), slot, |deriv| {
-                deriv_hash(&derivations[*deriv as usize].id)
-            });
+        self.deriv_slots.insert(deriv_hash(&id), slot, |deriv| {
+            deriv_hash(&derivations[deriv as usize].id)
+        });
         slot
     }
 
@@ -5997,12 +5989,7 @@ impl ReaderGraph {
                 self.by_file.remove(&id.file_id);
             }
         }
-        if let Ok(entry) = self
-            .deriv_slots
-            .find_entry(deriv_hash(&id), |slot| *slot == deriv)
-        {
-            entry.remove();
-        }
+        self.deriv_slots.remove(deriv_hash(&id), deriv);
         self.free_derivations.push(deriv);
         outputs
     }

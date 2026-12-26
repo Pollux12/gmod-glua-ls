@@ -1,7 +1,5 @@
-use hashbrown::HashTable;
-use hashbrown::hash_table::Entry;
-
 use super::KeyIdx;
+use crate::db_index::slot_table::SlotTable;
 
 const SHARDS: usize = 16;
 
@@ -13,7 +11,7 @@ const PENDING: KeyIdx = 1 << 31;
 /// half of their hash, in shards a batch fills on several threads.
 #[derive(Debug, Clone, Default)]
 pub(super) struct KeyIndex {
-    shards: [HashTable<KeyIdx>; SHARDS],
+    shards: [SlotTable; SHARDS],
 }
 
 /// A hash whose low bits are `half`'s, and whose high bits mix all of it.
@@ -58,38 +56,24 @@ impl Claims {
 }
 
 impl KeyIndex {
-    pub(super) fn capacity(&self) -> usize {
-        self.shards.iter().map(HashTable::capacity).sum()
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.shards.iter().map(SlotTable::heap_bytes).sum()
     }
 
     /// The slot filed under `half` that `is` accepts.
-    pub(super) fn find(&self, half: u32, mut is: impl FnMut(KeyIdx) -> bool) -> Option<KeyIdx> {
-        self.shards[shard_of(half)]
-            .find(spread(half), |slot| is(*slot))
-            .copied()
+    #[inline]
+    pub(super) fn find(&self, half: u32, is: impl FnMut(KeyIdx) -> bool) -> Option<KeyIdx> {
+        self.shards[shard_of(half)].find(spread(half), is)
     }
 
-    /// The slot filed under `half` that `is` accepts, or room for one.
-    /// `half_of` answers what each filed slot is filed under.
-    pub(super) fn entry(
-        &mut self,
-        half: u32,
-        mut is: impl FnMut(KeyIdx) -> bool,
-        half_of: impl Fn(KeyIdx) -> u32,
-    ) -> Entry<'_, KeyIdx> {
-        self.shards[shard_of(half)].entry(
-            spread(half),
-            |slot| is(*slot),
-            |slot| spread(half_of(*slot)),
-        )
+    /// Files `slot`, which the index does not hold, under `half`. `half_of`
+    /// answers what each filed slot is filed under.
+    pub(super) fn insert(&mut self, half: u32, slot: KeyIdx, half_of: impl Fn(KeyIdx) -> u32) {
+        self.shards[shard_of(half)].insert(spread(half), slot, |slot| spread(half_of(slot)));
     }
 
     pub(super) fn remove(&mut self, half: u32, slot: KeyIdx) {
-        if let Ok(entry) =
-            self.shards[shard_of(half)].find_entry(spread(half), |filed| *filed == slot)
-        {
-            entry.remove();
-        }
+        self.shards[shard_of(half)].remove(spread(half), slot);
     }
 
     /// Whether claiming a batch filed under `halves` may file every key of a
@@ -102,7 +86,7 @@ impl KeyIndex {
         self.shards
             .iter()
             .zip(added)
-            .any(|(shard, added)| shard.len() + added > shard.capacity())
+            .any(|(shard, added)| added > shard.room())
     }
 
     /// Looks up a batch of keys filed under `halves`, a shard per thread, and
@@ -132,27 +116,20 @@ impl KeyIndex {
                 let mut first = Vec::new();
                 for at in places {
                     let half = halves[at as usize];
-                    let entry = shard.entry(
-                        spread(half),
-                        |slot| match slot & PENDING {
-                            0 => is(*slot, at as usize),
-                            _ => same((slot & !PENDING) as usize, at as usize),
-                        },
-                        |slot| {
+                    let filed = shard.find(spread(half), |slot| match slot & PENDING {
+                        0 => is(slot, at as usize),
+                        _ => same((slot & !PENDING) as usize, at as usize),
+                    });
+                    let slot = filed.unwrap_or_else(|| {
+                        shard.insert(spread(half), PENDING | at, |slot| {
                             spread(match slot & PENDING {
-                                0 => half_of(*slot),
+                                0 => half_of(slot),
                                 _ => halves[(slot & !PENDING) as usize],
                             })
-                        },
-                    );
-                    let slot = match entry {
-                        Entry::Occupied(entry) => *entry.get(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(PENDING | at);
-                            first.push(at);
-                            PENDING | at
-                        }
-                    };
+                        });
+                        first.push(at);
+                        PENDING | at
+                    });
                     found.push((at, slot));
                 }
                 (found, first)
@@ -175,9 +152,8 @@ impl KeyIndex {
         let filing = self.shards.iter_mut().zip(claims.first).collect();
         crate::par::for_each(filing, |(shard, first)| {
             for at in first {
-                *shard
-                    .find_mut(spread(halves[at as usize]), |slot| *slot == PENDING | at)
-                    .expect("claimed") = slots[at as usize];
+                let slot = slots[at as usize];
+                shard.replace(spread(halves[at as usize]), PENDING | at, slot);
             }
         });
     }
