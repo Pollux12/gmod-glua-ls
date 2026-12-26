@@ -2501,7 +2501,13 @@ fn infer_table_member_owner(
     );
     match raw_member_type {
         Ok(typ) => {
+            // A named key written with a value of its own keeps that value;
+            // only a cleared slot reads the values the table holds under
+            // computed keys.
             if !crate::db_index::is_informative_type(&typ)
+                && (!literal_key
+                    || type_is_nil_placeholder(&typ)
+                    || member_index.get_member_item(&owner, &key).is_none())
                 && let Some(dynamic_member_type) = infer_table_dynamic_key_member_type(
                     db,
                     &owner,
