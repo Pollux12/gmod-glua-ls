@@ -478,7 +478,8 @@ fn file_schedule_tiers(db: &DbIndex) -> std::sync::Arc<[u8]> {
 impl Reanalysis {
     /// Starts re-analysing `file_ids`: rebuilds their source layers and
     /// queues their derivations and whatever read a fact that moved.
-    /// `keeps_code`: `edits` only move the code the files held.
+    /// `keeps_code`: `edits` only move the code the files held. `standing`:
+    /// the statements they leave with the rules they had.
     pub(crate) fn begin(
         db: &mut DbIndex,
         file_ids: Vec<FileId>,
@@ -487,19 +488,28 @@ impl Reanalysis {
         mut scopes: ScopesCache,
         interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
         keeps_code: bool,
+        standing: Vec<(FileId, Vec<crate::vfs::StandingStatement>)>,
     ) -> Self {
         let tiers = (schedule == engine::Schedule::Canonical && file_ids.len() >= 16)
             .then(|| file_schedule_tiers(db));
         let mut engine = engine::Engine::with_file_tiers(edits, schedule, tiers);
         engine.interrupt_with(interrupt);
+        // Queries computed since the last run read the index as it stood
+        // before these edits.
+        let pending = engine::file_queries(db).into_iter().collect();
+        engine.note_edits(db);
         if db.reader_graph().has_diagnostics() {
             engine.note_touched();
         }
         // Scopes are dropped with the config they were resolved under.
-        if keeps_code && scopes.0.is_some() {
-            engine.compare_with_before();
+        if scopes.0.is_some() {
+            if keeps_code {
+                engine.compare_with_before();
+            } else {
+                engine.compare_standing(standing);
+            }
         }
-        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, HashSet::default());
+        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, pending);
         let mut reanalysis = Self {
             engine,
             pass,
@@ -524,15 +534,16 @@ impl Reanalysis {
         edits: derivation::EditMaps,
     ) {
         // What a pending pass's rebuild moved follows these edits with what
-        // this rebuild moves.
-        let pending = match &mut self.pass {
+        // this rebuild moves, as does what queries computed since moved.
+        let mut pending = match &mut self.pass {
             Some(Pass::Replaced { touched, .. }) => std::mem::take(touched),
             _ => HashSet::default(),
         };
+        pending.extend(engine::file_queries(db));
         self.wrapped = false;
         self.stale = None;
         refresh_payload_refs(db, self.engine.payload_holders());
-        self.engine.take_edits(edits);
+        self.engine.take_edits(db, edits);
         if let Some(pass) = start_pass(db, &mut self.engine, file_ids, &mut self.scopes, pending) {
             self.pass = Some(pass);
             self.access_paths = crate::semantic::AccessPaths::default();
@@ -767,6 +778,7 @@ impl Reanalysis {
         } else {
             db.reader_graph_mut().clear_stamps_if_settled();
         }
+        db.reader_graph_mut().forget_edits();
         let touched_keys = self.engine.take_touched_keys();
         Reanalysed {
             stale_diagnostics: stale.into_iter().map(|(file_id, _)| file_id).collect(),
@@ -838,17 +850,13 @@ fn start_pass(
         .copied()
         .filter(|file_id| repathed.binary_search(file_id).is_err())
         .collect::<Vec<_>>();
-    // Queries computed since the last run read the index as it stood before
-    // the rebuild moves it.
-    let mut moved = pending;
-    moved.extend(engine::file_queries(db));
     engine.note_unchecked_outputs(db, &replaced);
     engine.replacing(&replaced);
     engine.note_rebuilt(&file_ids);
     engine.prioritise(&file_ids);
     crate::profile::memory::checkpoint("before the source layer");
     let touched = crate::profile::phase("reanalyze: replace files", || {
-        replace_files(db, engine, &replaced, &repathed, &scopes, moved)
+        replace_files(db, engine, &replaced, &repathed, &scopes, pending)
     });
     crate::profile::memory::checkpoint("after the source layer");
     db.reader_graph_mut().forget_fingerprints();
@@ -1098,14 +1106,18 @@ fn replace_files(
                 .next()
                 .is_some()
         });
-    if kept_in_place {
-        let removed = file_ids
-            .iter()
-            .flat_map(|file_id| db.reader_graph().derivations_of_file(*file_id))
-            .collect::<Vec<_>>();
-        engine.note_reads_before(db, removed);
-    } else {
+    let removed = file_ids
+        .iter()
+        .flat_map(|file_id| db.reader_graph().derivations_of_file(*file_id))
+        .collect::<Vec<_>>();
+    if !kept_in_place {
         engine.forget_before();
+        engine.forget_standing();
+    }
+    engine.note_split_loops(db, removed.iter().copied());
+    if kept_in_place {
+        engine.note_reads_before(db, removed.iter().copied());
+        engine.note_standing(db, removed);
     }
     let removed = db.reader_graph_mut().remove_files(file_ids);
     for file_id in file_ids
@@ -1146,6 +1158,7 @@ fn replace_files(
         .collect::<HashSet<_>>();
     if !moved.is_empty() {
         engine.forget_before();
+        engine.forget_standing();
     }
     let _recording = derivation::begin(derivation::DerivationId::workspace(
         derivation::DerivationKind::Source,
@@ -1507,6 +1520,7 @@ fn refresh_payload_refs(db: &mut DbIndex, holders: impl Iterator<Item = FileId>)
 }
 
 fn rerun(engine: &mut engine::Engine, id: derivation::DerivationId) {
+    let id = id.evaluator();
     match id.kind {
         derivation::DerivationKind::Source => engine.source_stale(id.file_id),
         derivation::DerivationKind::Diagnostics => engine.check_diagnostics(id.file_id),

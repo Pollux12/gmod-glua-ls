@@ -59,6 +59,7 @@
 //! happened to run first.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -69,6 +70,7 @@ use crate::db_index::derivation::{
     self, AnalysisStage, DerivationId, DerivationKind, FactKey, HashedKey, OnDrop, StageRule,
 };
 use crate::par;
+use crate::vfs::StandingStatement;
 
 /// Why a derivation is on the worklist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -242,7 +244,7 @@ type RunKey = (u8, Reason, u64, crate::FileId);
 #[derive(Default)]
 struct Queue {
     schedule: Schedule,
-    file_tiers: Option<std::sync::Arc<[u8]>>,
+    file_tiers: Option<Arc<[u8]>>,
     /// No run is empty, and a derivation is in one run at most.
     runs: BTreeMap<RunKey, BTreeSet<DerivationId>>,
     files: FileCounts,
@@ -253,7 +255,7 @@ impl Queue {
         Self::with_tiers(schedule, None)
     }
 
-    fn with_tiers(schedule: Schedule, file_tiers: Option<std::sync::Arc<[u8]>>) -> Self {
+    fn with_tiers(schedule: Schedule, file_tiers: Option<Arc<[u8]>>) -> Self {
         Self {
             schedule,
             file_tiers,
@@ -352,6 +354,9 @@ impl Queue {
     }
 
     fn remove(&mut self, id: DerivationId) {
+        if !self.files.contains(id.file_id) {
+            return;
+        }
         if [Reason::Changed, Reason::Read]
             .into_iter()
             .any(|reason| self.take_from(self.run_key(id, reason), id))
@@ -615,7 +620,7 @@ pub(crate) struct Engine {
     /// Every key whose value may have changed while the runs had edits, or
     /// since the first when it [`Self::notes_touched`]: a read of one may hold
     /// only with the edits mapped back.
-    touched: std::sync::Arc<FxHashSet<HashedKey>>,
+    touched: Arc<FxHashSet<HashedKey>>,
     /// Whether `touched` has been kept since the first run, so that every
     /// recorded read whose value moved is a read of one of its keys.
     notes_touched: bool,
@@ -633,7 +638,7 @@ pub(crate) struct Engine {
     released_unrun: bool,
     /// Set from outside while an edit waits: a yielding slice stops between
     /// two evaluations.
-    interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Work in other files queued while the focus settles, with why it was
     /// queued.
     waiting: Parked,
@@ -665,7 +670,7 @@ pub(crate) struct Engine {
     found_loops: Option<(usize, FoundLoops)>,
     /// Derivations loops close through, queued because facts they read moved,
     /// with what each had seen of them.
-    moved_from: FxHashMap<DerivationId, Vec<Moved>>,
+    moved_from: MovedReads,
     /// What the statements of the files being removed wrote on facts that
     /// moved since, before a loop check counted those.
     unchecked_outputs: FxHashSet<HashedKey>,
@@ -688,6 +693,16 @@ pub(crate) struct Engine {
     loop_before: FxHashMap<HashedKey, derivation::Fingerprint>,
     /// How often each derivation ran since the run entered its stage.
     stage_runs: StageRunCounts,
+    /// What each derivation that ran often since then produced; see
+    /// [`Self::admit_run`].
+    turns: FxHashMap<DerivationId, Turns>,
+    /// Those that widen the types they store, and those left unsettled.
+    widens: FxHashSet<DerivationId>,
+    unsettled: FxHashSet<DerivationId>,
+    /// Those that widened and ran without since, and of these the ones that ran
+    /// once more as they only follow from others; see [`Self::narrow`].
+    narrowed: FxHashSet<DerivationId>,
+    followers: FxHashSet<DerivationId>,
     /// Whether a derivation that runs more often within a stage than settling
     /// can need panics rather than being left as its last run left it.
     unsettled_panics: bool,
@@ -757,7 +772,7 @@ pub(crate) struct Engine {
     superstep_sweep: Option<(u8, Option<u64>)>,
     /// The furthest stage and rank a whole run gave the heap back before.
     heap_given_back: Option<(AnalysisStage, u8)>,
-    file_tiers: Option<std::sync::Arc<[u8]>>,
+    file_tiers: Option<Arc<[u8]>>,
 }
 
 /// The seconds a group of each file's superstep task took at each rank, by
@@ -826,6 +841,8 @@ struct LoopChecks {
     /// run that settled before left.
     ran: FxHashSet<DerivationId>,
     from_before: FxHashSet<DerivationId>,
+    /// The guesses this run filed that none was filed for before.
+    new_guesses: FxHashSet<DerivationId>,
     /// The derivations loops close through evaluated since the last loop
     /// check, with the facts that moved under them and each value they had
     /// answered from of each.
@@ -844,8 +861,13 @@ struct LoopChecks {
     /// pass made of the last.
     cleared: FxHashSet<DerivationId>,
     /// The loops cleared since the last loop check at quiescence that
-    /// cleared none, each as last cleared.
+    /// cleared none, each without the members of those cleared since.
     pending_loops: Vec<ClearedLoop>,
+    /// The members of each loop cleared at quiescence since then.
+    cleared_whole: FxHashSet<Arc<[DerivationId]>>,
+    /// The members of each loop this run cleared before the waiting work it
+    /// belongs to was released.
+    cleared_ahead: FxHashSet<Arc<[DerivationId]>>,
     /// Since the first of `pending_loops` was cleared: every key whose
     /// readers were checked.
     pending_moved: FxHashSet<HashedKey>,
@@ -853,13 +875,55 @@ struct LoopChecks {
     /// reaches: they settled on what it held on the way, so, as for a
     /// statement from before the run, every fact that moved under one counts.
     settled_early: FxHashSet<DerivationId>,
-    /// Since the last loop check cleared loops: every key whose readers were
-    /// checked. A loop the next check can clear lies downstream of one; `None`
-    /// has the next check search every statement that settled on a moved fact.
-    since_search: Option<FxHashSet<HashedKey>>,
+    /// Since the last loop check cleared loops. `None` has the next check
+    /// search every statement that is new or settled on a moved fact.
+    since_search: Option<SinceSearch>,
     /// While the run's edits only moved code: what its derivations read before
     /// it.
     before_run: Option<BeforeRun>,
+    standing: StandingReads,
+    split: Vec<SplitLoop>,
+    /// [`derivation::ReaderGraph::clears`] before the run first cleared loops.
+    clears_before: Option<u32>,
+}
+
+/// A loop cleared before the run that lost members as their files were
+/// rebuilt. What the others hold rests on what these made of it.
+struct SplitLoop {
+    /// See [`derivation::ReaderGraph::loops_holding`].
+    number: u32,
+    /// Whether the run's edits removed one, or changed its rule.
+    lost: bool,
+    /// Those of statements the edits leave with their rules, by the ids the
+    /// edits gave them.
+    rebuilt: Vec<DerivationId>,
+    others: Vec<DerivationId>,
+}
+
+impl SplitLoop {
+    /// Whether every member that was removed is back as it was, given those
+    /// that are (see [`StandingReads::holding`]).
+    fn is_whole(&self, holding: &FxHashSet<DerivationId>) -> bool {
+        !self.lost && self.rebuilt.iter().all(|id| holding.contains(id))
+    }
+
+    fn members(&self) -> impl Iterator<Item = DerivationId> {
+        self.rebuilt.iter().chain(&self.others).copied()
+    }
+}
+
+/// What happened since a loop check cleared loops, which the next one searches
+/// from.
+#[derive(Default)]
+struct SinceSearch {
+    /// Every key whose readers were checked.
+    keys: FxHashSet<HashedKey>,
+    /// Every derivation that settles loops that ran: a loop that formed since
+    /// goes through one.
+    ran: FxHashSet<DerivationId>,
+    /// The members of the loops that check left to settle after the ones it
+    /// cleared.
+    left: Vec<DerivationId>,
 }
 
 /// What the derivations a run evaluated or removed had read before it. A run
@@ -873,12 +937,12 @@ struct BeforeRun {
 }
 
 impl BeforeRun {
-    /// Notes what each of `ids` loops close through last read, unless it is
+    /// Notes what each of `ids` that settles loops last read, unless it is
     /// noted already: before the run evaluates or removes it.
     fn note(&mut self, db: &DbIndex, ids: impl IntoIterator<Item = DerivationId>) {
         let graph = db.reader_graph();
         for id in ids {
-            if !id.kind.closes_loops() || !self.noted.insert(id) {
+            if !id.kind.settles_loops() || !self.noted.insert(id) {
                 continue;
             }
             for (slot, seen) in graph.recorded_slots(id) {
@@ -919,15 +983,124 @@ impl BeforeRun {
     }
 }
 
+/// What the derivations of the statements the run's edits leave with the rules
+/// they had (see [`StandingStatement`]) read before it. One that would read
+/// the same now holds what it held, whatever it saw on the way.
+#[derive(Default)]
+struct StandingReads {
+    statements: FxHashMap<crate::FileId, Vec<StandingStatement>>,
+    /// Each fact read, with what was seen of it.
+    facts: Vec<(HashedKey, derivation::Fingerprint)>,
+    /// The places in `facts` of what each read, by the id the edit gave it.
+    by_reader: FxHashMap<DerivationId, Vec<usize>>,
+}
+
+/// The id the edits that leave `statements` with their rules gave `id`, if it
+/// belongs to one of them.
+fn rebuilt_as(statements: &[StandingStatement], id: DerivationId) -> Option<DerivationId> {
+    let start = id.syntax_id().get_range().start();
+    let at = statements.partition_point(|statement| statement.old.end() <= start);
+    let statement = statements.get(at)?;
+    id.moved_with(statement.old, statement.new)
+}
+
+impl StandingReads {
+    /// Notes what those of `ids`, of files about to be rebuilt, read; the index
+    /// stands as `edits` of those taken in left it.
+    fn note(&mut self, db: &DbIndex, ids: impl IntoIterator<Item = DerivationId>, edits: u32) {
+        let graph = db.reader_graph();
+        let statements = std::mem::take(&mut self.statements);
+        // What a file's own derivations read of these without a record.
+        let own = statements
+            .keys()
+            .map(|file_id| {
+                let facts = [FactKey::TypeFile(*file_id), FactKey::ModuleMeta(*file_id)];
+                let places = facts.map(|key| {
+                    let key = HashedKey::new(key);
+                    let seen = derivation::seen_after(edits, db.fact_fingerprint(&key));
+                    self.facts.push((key, seen));
+                    self.facts.len() - 1
+                });
+                (*file_id, places)
+            })
+            .collect::<FxHashMap<_, _>>();
+        let mut places = FxHashMap::default();
+        'reader: for id in ids.into_iter().filter(|id| id.kind.closes_loops()) {
+            let Some(statements) = statements.get(&id.file_id) else {
+                continue;
+            };
+            let Some(moved) = rebuilt_as(statements, id) else {
+                continue;
+            };
+            let mut reads = own[&id.file_id].to_vec();
+            for (slot, seen) in graph.recorded_slots(id) {
+                let Some(key) = graph.live_key(slot) else {
+                    continue 'reader;
+                };
+                if key.is_stage_rule() {
+                    continue;
+                }
+                reads.push(*places.entry((slot, seen)).or_insert_with(|| {
+                    self.facts.push((HashedKey::new(key.clone()), seen));
+                    self.facts.len() - 1
+                }));
+            }
+            self.by_reader.insert(moved, reads);
+        }
+    }
+
+    /// Carries the facts noted to where `edits` moved them. What an edit
+    /// removed holds nothing seen before.
+    fn follow(&mut self, edits: &derivation::EditMaps) {
+        for (key, seen) in &mut self.facts {
+            match edits.map_key(key) {
+                Some(moved) if moved != *key.key() => *key = HashedKey::new(moved),
+                Some(_) => {}
+                None => *seen = derivation::UNSEEN,
+            }
+        }
+    }
+
+    fn reads(&self, id: &DerivationId) -> impl Iterator<Item = &HashedKey> {
+        let places = self.by_reader.get(id).into_iter().flatten();
+        places.map(|place| &self.facts[*place].0)
+    }
+
+    /// Those that would read what they read.
+    fn holding(&self, db: &DbIndex, edits: &UnsettledEdits) -> FxHashSet<DerivationId> {
+        if self.by_reader.is_empty() {
+            return FxHashSet::default();
+        }
+        let read_holds = |(key, seen): &(HashedKey, _)| holds(db, edits, key)(*seen);
+        let facts = par::map_ref(&self.facts, KEYS_PER_JOB, |fact| {
+            (!fact.0.is_query_output()).then(|| read_holds(fact))
+        });
+        let holds = facts
+            .into_iter()
+            .zip(&self.facts)
+            .map(|(holds, fact)| holds.unwrap_or_else(|| read_holds(fact)))
+            .collect::<Vec<_>>();
+        self.by_reader
+            .iter()
+            .filter(|(_, reads)| reads.iter().all(|place| holds[*place]))
+            .map(|(reader, _)| *reader)
+            .collect()
+    }
+}
+
 /// What [`LoopChecks::search`] finds.
 #[derive(Default)]
 struct FoundLoops {
     /// The members of cleared loops to add to [`LoopChecks::settled_early`].
     settled_early: FxHashSet<DerivationId>,
     /// The statements a fact net-moved under, which loops were searched from.
-    roots: BTreeSet<DerivationId>,
+    roots: Vec<DerivationId>,
     /// The loops to clear.
     loops: Vec<Vec<DerivationId>>,
+    /// The members of the loops to clear once those settled.
+    left: Vec<DerivationId>,
+    /// The members of every loop the search found.
+    looped: FxHashSet<DerivationId>,
 }
 
 impl LoopChecks {
@@ -935,10 +1108,12 @@ impl LoopChecks {
         &'a self,
         edits: &'a UnsettledEdits,
         settled_early: Option<&'a FxHashSet<DerivationId>>,
+        holding: Option<&'a FxHashSet<DerivationId>>,
     ) -> NetMoves<'a> {
         NetMoves {
             checks: self,
             settled_early,
+            holding,
             edits,
         }
     }
@@ -949,64 +1124,152 @@ impl LoopChecks {
         if self.stand_as_before(db, edits) {
             return FoundLoops::default();
         }
-        // After a check that cleared loops, what a loop's members read and
-        // write, and what their facts hold, moved only through the keys
-        // checked since: a loop it left that the next one clears is
-        // downstream of one.
-        let (upstream, since) = rayon::join(
-            || {
-                crate::profile::phase("loops: order", || {
-                    latest_upstream(db, &self.pending_loops, &self.pending_moved, stop)
-                })
-            },
-            || {
-                crate::profile::phase("loops: since", || {
-                    self.since_search.as_ref().map(|keys| {
-                        db.reader_graph().readers_downstream(
-                            keys.iter(),
-                            DerivationKind::closes_loops,
-                            stop,
-                        )
-                    })
-                })
-            },
-        );
-        let (settled, settled_early) = self.settled_loop_members(upstream);
-        let moves = self.net_moves(edits, Some(&settled_early));
-        // A loop is cleared for a member that read a fact that net-moved, so
-        // only such members can be roots of one.
-        let roots = crate::profile::phase("loops: roots", || {
-            net_moved_members(
-                db,
-                &moves,
-                self.settled_on.iter().filter(|(member, _)| {
-                    since.as_ref().is_none_or(|since| since.contains(member))
-                }),
-            )
+        let upstream = crate::profile::phase("loops: order", || {
+            let loops = self
+                .pending_loops
+                .iter()
+                .map(|lp| (lp.members.as_slice(), lp.wave))
+                .collect::<Vec<_>>();
+            latest_upstream(db, &loops, &self.pending_moved, stop)
         });
+        let (settled, settled_early) = self.settled_loop_members(upstream);
+        let cleared_in = self
+            .pending_loops
+            .iter()
+            .enumerate()
+            .filter(|(_, lp)| lp.at_quiescence)
+            .flat_map(|(at, lp)| lp.members.iter().map(move |member| (*member, at)))
+            .collect::<FxHashMap<_, _>>();
+        let holding = crate::profile::phase("loops: holding", || self.standing.holding(db, edits));
+        let split = self
+            .split
+            .iter()
+            .filter(|lp| !lp.is_whole(&holding))
+            .flat_map(SplitLoop::members)
+            .collect::<FxHashSet<_>>();
+        let moves = self.net_moves(edits, Some(&settled_early), Some(&holding));
+        // A loop is cleared for a member that is new or read a fact that
+        // net-moved, so only such members can be roots of one. What a check
+        // that cleared loops found of a member stands until it runs again, a
+        // fact it settled on moves, or it settled on what a cleared loop held
+        // on the way.
+        let unjudged = |member: &DerivationId, moved: &Moved| {
+            self.since_search.as_ref().is_none_or(|since| {
+                settled_early.contains(member)
+                    || since.ran.contains(&member.evaluator())
+                    || since.keys.contains(&HashedKey::new(moved.key.clone()))
+            })
+        };
+        let mut roots = crate::profile::phase("loops: roots", || {
+            net_moved_members(db, &moves, self.settled_on.iter(), unjudged)
+        });
+        roots.extend(split.iter().copied());
+        let formed = crate::profile::phase("loops: formed", || self.maybe_formed(db, &holding));
         // A loop downstream of another that is cleared waits for it to
         // settle: cleared together, it would settle from what the other held
         // on the way, not from what the other settles to.
-        let loops = if roots.is_empty() || stop.requested() {
+        let mut left = FxHashSet::default();
+        let mut looped = FxHashSet::default();
+        let loops = if (roots.is_empty() && formed.is_empty()) || stop.requested() {
             Vec::new()
         } else {
             crate::profile::phase("loops: search", || {
                 db.reader_graph().read_loops(
-                    with_co_producers(db, roots.iter().copied()),
+                    with_co_producers(db, roots.iter().copied())
+                        .into_iter()
+                        .chain(formed),
                     DerivationKind::closes_loops,
                     |lp| {
-                        lp.iter().any(|member| {
-                            !self.cleared.contains(member) && !settled.contains(member)
-                        }) && moves.loop_moved_from_outside(db, lp, |_| None)
+                        looped.extend(lp.iter().copied());
+                        let clears = !self.settled_alone(lp, &settled)
+                            && !self.settled_in_parts(db, lp, &cleared_in, stop)
+                            && if self.cleared_whole.contains(lp) || self.cleared_ahead.contains(lp)
+                            {
+                                moves.loop_moved_from_outside(db, lp, |_| None)
+                            } else {
+                                lp.iter().any(|member| split.contains(member))
+                                    || moves.loop_changed(db, lp)
+                            };
+                        if clears {
+                            left.extend(lp);
+                        }
+                        clears
                     },
                     stop,
                 )
             })
         };
+        for member in loops.iter().flatten() {
+            left.remove(member);
+        }
         FoundLoops {
             settled_early,
             roots,
             loops,
+            left: left.into_iter().collect(),
+            looped,
+        }
+    }
+
+    /// Derivations that every loop goes through that this run formed, or
+    /// changed the members of, and no check settled yet.
+    fn maybe_formed(&self, db: &DbIndex, holding: &FxHashSet<DerivationId>) -> Vec<DerivationId> {
+        let graph = db.reader_graph();
+        let Some(since) = &self.since_search else {
+            let new = self
+                .ran
+                .iter()
+                .filter(|member| member.kind.closes_loops())
+                .chain(&self.new_guesses)
+                .filter(|member| {
+                    self.is_new(member)
+                        && !holding.contains(member)
+                        && !self.cleared.contains(member)
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            if new.is_empty() {
+                return new;
+            }
+            // On a first load nearly all are: listing every one is cheaper than
+            // looking for what shares a key with each.
+            let recorded = || graph.recorded_of(DerivationKind::closes_loops);
+            return if new.len() * 2 > recorded().count() {
+                recorded().collect()
+            } else {
+                with_co_producers(db, new)
+            };
+        };
+        let ran = since.ran.iter().flat_map(|member| settled_by(db, *member));
+        let split = self
+            .pending_loops
+            .iter()
+            .filter(|lp| {
+                lp.members
+                    .iter()
+                    .any(|member| since.ran.contains(&member.evaluator()))
+            })
+            .flat_map(|lp| lp.members.iter().copied());
+        let left = since.left.iter().copied();
+        with_co_producers(db, ran.chain(split).chain(left))
+    }
+
+    /// Notes that `member` ran and returns whether it is its first time in
+    /// this run.
+    fn note_ran(&mut self, member: DerivationId) -> bool {
+        if let Some(since) = &mut self.since_search {
+            since.ran.insert(member);
+        }
+        self.ran.insert(member)
+    }
+
+    /// Whether `member` had no record when it first ran in this run. Of a
+    /// file's local fallbacks, its guesses tell.
+    fn is_new(&self, member: &DerivationId) -> bool {
+        match member.kind {
+            DerivationKind::LocalGuess => self.new_guesses.contains(member),
+            DerivationKind::LocalFallbacks => false,
+            _ => self.ran.contains(member) && !self.from_before.contains(member),
         }
     }
 
@@ -1019,26 +1282,109 @@ impl LoopChecks {
     }
 
     /// Of the loops cleared at quiescence since the last check that cleared
-    /// none, the members of those this check leaves: no other loop cleared
-    /// since, as late or later, reaches one through what moved since, unless
-    /// it reaches that one in turn. Each loop such a one reaches settled on
-    /// what it held on the way, so every fact that moved under one of its
-    /// members, the second answer, counts, and the check clears it again if
-    /// one from outside did. `upstream` is what [`latest_upstream`] answers.
+    /// none, the members of those no other loop cleared since, as late or
+    /// later, reaches through what moved since, unless it reaches that one in
+    /// turn, each with its loop's place in `pending_loops`. Each loop such a
+    /// one reaches settled on what it held on the way, so every fact that
+    /// moved under one of its members, the second answer, counts, and the
+    /// check clears it again if one from outside did. `upstream` is what
+    /// [`latest_upstream`] answers.
     fn settled_loop_members(
         &self,
         upstream: Vec<Option<usize>>,
-    ) -> (FxHashSet<DerivationId>, FxHashSet<DerivationId>) {
-        let mut settled = FxHashSet::default();
+    ) -> (FxHashMap<DerivationId, usize>, FxHashSet<DerivationId>) {
+        let mut settled = FxHashMap::default();
         let mut settled_early = FxHashSet::default();
-        for (lp, upstream) in self.pending_loops.iter().zip(upstream) {
+        for (at, (lp, upstream)) in self.pending_loops.iter().zip(upstream).enumerate() {
             if upstream.is_some_and(|wave| wave >= lp.wave) {
                 settled_early.extend(lp.members.iter().copied());
             } else if lp.at_quiescence {
-                settled.extend(lp.members.iter().copied());
+                settled.extend(lp.members.iter().map(|member| (*member, at)));
             }
         }
         (settled, settled_early)
+    }
+
+    /// Whether the loop `lp` settled from nothing as it stands, `settled`
+    /// being what [`Self::settled_loop_members`] answers. What its members
+    /// write decides what they read, so what was cleared as one loop can
+    /// settle into smaller ones, each on what the others held on the way, and
+    /// loops cleared apart into one. Each distinct loop counts once, and
+    /// again only after a larger one that holds it, so loops that turn into
+    /// one another are not cleared without end.
+    fn settled_alone(&self, lp: &[DerivationId], settled: &FxHashMap<DerivationId, usize>) -> bool {
+        let mut cleared_as = BTreeSet::new();
+        for member in lp {
+            match settled.get(member) {
+                Some(at) => {
+                    cleared_as.insert(*at);
+                }
+                None if self.cleared.contains(member) => {}
+                None => return false,
+            }
+        }
+        cleared_as.is_empty()
+            || (self.cleared_whole.contains(lp)
+                && cleared_as.iter().all(|at| {
+                    let whole = &self.pending_loops[*at].whole;
+                    whole.len() <= lp.len()
+                        || lp.iter().any(|member| whole.binary_search(member).is_err())
+                }))
+    }
+
+    /// Whether the loop `lp`, once cleared whole, settled from nothing in the
+    /// loops it was cleared as since, `cleared_in` holding the place in
+    /// `pending_loops` of each member's. Those reach one another, so each
+    /// settled on what the others held on the way, as they would again: only
+    /// what a loop with members outside `lp`, cleared as late or later than
+    /// one of them, reaches of it settled too early.
+    fn settled_in_parts(
+        &self,
+        db: &DbIndex,
+        lp: &[DerivationId],
+        cleared_in: &FxHashMap<DerivationId, usize>,
+        stop: &derivation::Stop,
+    ) -> bool {
+        if !self.cleared_whole.contains(lp) || !self.settled_alone(lp, cleared_in) {
+            return false;
+        }
+        let Some(wave) = lp
+            .iter()
+            .filter_map(|member| Some(self.pending_loops[*cleared_in.get(member)?].wave))
+            .min()
+        else {
+            return true;
+        };
+        let others = self
+            .pending_loops
+            .iter()
+            .filter(|other| other.wave >= wave)
+            .filter_map(|other| {
+                let outside = other
+                    .members
+                    .iter()
+                    .filter(|member| lp.binary_search(member).is_err())
+                    .copied()
+                    .collect::<Vec<_>>();
+                (!outside.is_empty()).then_some((outside, other.wave))
+            })
+            .collect::<Vec<_>>();
+        let loops = std::iter::once((lp, wave))
+            .chain(
+                others
+                    .iter()
+                    .map(|(members, wave)| (members.as_slice(), *wave)),
+            )
+            .collect::<Vec<_>>();
+        latest_upstream(db, &loops, &self.pending_moved, stop)[0].is_none()
+    }
+
+    /// Drops the members `cleared` selects from the loops cleared before.
+    fn split_pending(&mut self, cleared: impl Fn(&DerivationId) -> bool) {
+        self.pending_loops.retain_mut(|lp| {
+            lp.members.retain(|member| !cleared(member));
+            !lp.members.is_empty()
+        });
     }
 
     /// Clears for good the loops cleared at quiescence since the last check
@@ -1050,6 +1396,7 @@ impl LoopChecks {
             }
         }
         self.pending_moved.clear();
+        self.cleared_whole.clear();
     }
 }
 
@@ -1076,7 +1423,7 @@ impl Detached {
 pub(crate) struct LoopSearch {
     checks: LoopChecks,
     edits: UnsettledEdits,
-    interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What it found, unless it has not run or was stopped.
     found: Option<FoundLoops>,
 }
@@ -1094,12 +1441,25 @@ impl LoopSearch {
 /// A loop the run cleared, as it was cleared last.
 #[derive(Debug)]
 struct ClearedLoop {
+    /// Its members, sorted, without those of a loop cleared since.
     members: Vec<DerivationId>,
+    /// Every member it was cleared with, sorted.
+    whole: Arc<[DerivationId]>,
     /// Whether it was cleared at quiescence rather than before the waiting
     /// work it belongs to was released.
     at_quiescence: bool,
     /// The wave it was cleared in, counted over the engine's runs.
     wave: usize,
+}
+
+/// What a derivation that runs often within a stage produced.
+#[derive(Default)]
+struct Turns {
+    /// One entry per change.
+    produced: Vec<derivation::Fingerprint>,
+    /// The changes and the runs since a derivation last widened.
+    changes: usize,
+    runs: u16,
 }
 
 /// A fact that moved under a derivation loops close through, and what the
@@ -1165,6 +1525,78 @@ impl Moved {
     }
 }
 
+/// The facts that moved under derivations since each last ran, by
+/// derivation; a file's local fallbacks run for what moved under any of their
+/// guesses.
+#[derive(Default)]
+struct MovedReads {
+    by_reader: FxHashMap<DerivationId, Vec<Moved>>,
+    /// The guesses among them, by file.
+    guesses: FxHashMap<crate::FileId, Vec<DerivationId>>,
+}
+
+impl MovedReads {
+    fn is_empty(&self) -> bool {
+        self.by_reader.is_empty()
+    }
+
+    fn get(&self, reader: DerivationId) -> Option<&Vec<Moved>> {
+        self.by_reader.get(&reader)
+    }
+
+    /// What moved under `reader`, to add to.
+    fn of(&mut self, reader: DerivationId) -> &mut Vec<Moved> {
+        self.by_reader.entry(reader).or_insert_with(|| {
+            if reader.kind == DerivationKind::LocalGuess {
+                self.guesses.entry(reader.file_id).or_default().push(reader);
+            }
+            Vec::new()
+        })
+    }
+
+    /// Those among what running `ran` settles that something moved under.
+    fn settled_by(&self, ran: DerivationId) -> Vec<DerivationId> {
+        match ran.kind {
+            DerivationKind::LocalFallbacks => {
+                self.guesses.get(&ran.file_id).cloned().unwrap_or_default()
+            }
+            _ if self.by_reader.contains_key(&ran) => vec![ran],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes what moved under each derivation running `ran` settles.
+    fn take_settled_by(&mut self, ran: DerivationId) -> Vec<(DerivationId, Vec<Moved>)> {
+        if self.by_reader.is_empty() {
+            return Vec::new();
+        }
+        let settled = match ran.kind {
+            DerivationKind::LocalFallbacks => self.guesses.remove(&ran.file_id).unwrap_or_default(),
+            _ => {
+                let moved = self.by_reader.remove(&ran);
+                return moved.map(|moved| (ran, moved)).into_iter().collect();
+            }
+        };
+        settled
+            .into_iter()
+            .filter_map(|guess| self.by_reader.remove_entry(&guess))
+            .collect()
+    }
+
+    fn forget(&mut self, reader: DerivationId) {
+        if self.by_reader.remove(&reader).is_some()
+            && let Some(guesses) = self.guesses.get_mut(&reader.file_id)
+        {
+            guesses.retain(|guess| *guess != reader);
+        }
+    }
+
+    fn forget_files(&mut self, files: &FxHashSet<crate::FileId>) {
+        self.by_reader.retain(|id, _| !files.contains(&id.file_id));
+        self.guesses.retain(|file_id, _| !files.contains(file_id));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_SLOT_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -1188,7 +1620,7 @@ impl Engine {
     pub(crate) fn with_file_tiers(
         edits: derivation::EditMaps,
         schedule: Schedule,
-        file_tiers: Option<std::sync::Arc<[u8]>>,
+        file_tiers: Option<Arc<[u8]>>,
     ) -> Self {
         let batch_slot_notifications = true;
         #[cfg(test)]
@@ -1235,9 +1667,90 @@ impl Engine {
         }
     }
 
+    /// The run's edits leave `statements` with the rules they had.
+    pub(crate) fn compare_standing(
+        &mut self,
+        statements: Vec<(crate::FileId, Vec<StandingStatement>)>,
+    ) {
+        self.loops.standing.statements = statements.into_iter().collect();
+    }
+
+    /// Notes what those of `ids` that belong to such statements read before
+    /// the run, before it removes them.
+    pub(crate) fn note_standing(
+        &mut self,
+        db: &DbIndex,
+        ids: impl IntoIterator<Item = DerivationId>,
+    ) {
+        let edits = self.edits_followed();
+        self.loops.standing.note(db, ids, edits);
+    }
+
+    /// How many of the edits taken in the index has followed.
+    fn edits_followed(&self) -> u32 {
+        self.edits.taken - u32::from(!self.to_follow.is_empty())
+    }
+
+    /// Notes the loops that hold any of `ids`, before the run removes them.
+    pub(crate) fn note_split_loops(
+        &mut self,
+        db: &DbIndex,
+        ids: impl IntoIterator<Item = DerivationId>,
+    ) {
+        for (number, removed, others) in db.reader_graph().loops_holding(ids) {
+            let statements = &self.loops.standing.statements;
+            let rebuilt = removed
+                .iter()
+                .filter_map(|id| rebuilt_as(statements.get(&id.file_id)?, *id))
+                .collect::<Vec<_>>();
+            self.loops.split.push(SplitLoop {
+                number,
+                lost: rebuilt.len() < removed.len(),
+                rebuilt,
+                others,
+            });
+        }
+    }
+
+    /// Files the members of loops cleared before the run that it built again as
+    /// they were back into them, with what else their records had kept.
+    fn rejoin_split_loops(&mut self, db: &mut DbIndex) {
+        let split = std::mem::take(&mut self.loops.split);
+        if split.is_empty() {
+            return;
+        }
+        let holding = self.loops.standing.holding(db, &self.edits);
+        for lp in split.iter().filter(|lp| lp.is_whole(&holding)) {
+            for id in &lp.rebuilt {
+                let made = db.reader_graph().reads_of(*id).collect::<FxHashSet<_>>();
+                let kept = self
+                    .loops
+                    .standing
+                    .reads(id)
+                    .filter(|key| !made.contains(key.key()))
+                    .map(|key| (key.clone(), db.fact_fingerprint(key)))
+                    .collect();
+                db.reader_graph_mut().rejoin_loop(id, lp.number, kept);
+            }
+        }
+    }
+
+    pub(crate) fn forget_standing(&mut self) {
+        self.loops.standing = StandingReads::default();
+    }
+
     /// Notes every key the runs touch, from the first, edits or not.
     pub(crate) fn note_touched(&mut self) {
         self.notes_touched = true;
+    }
+
+    /// Has `db` tell what is read from here on from what was read before the
+    /// edits this starts from.
+    pub(crate) fn note_edits(&self, db: &mut DbIndex) {
+        db.reader_graph_mut().forget_edits();
+        for _ in 0..self.edits.taken {
+            db.reader_graph_mut().note_edit();
+        }
     }
 
     pub(crate) fn take_touched_keys(&mut self) -> Option<FxHashSet<HashedKey>> {
@@ -1253,10 +1766,7 @@ impl Engine {
     }
 
     /// Stops a yielding slice between two evaluations while `interrupt` is set.
-    pub(crate) fn interrupt_with(
-        &mut self,
-        interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
+    pub(crate) fn interrupt_with(&mut self, interrupt: Arc<std::sync::atomic::AtomicBool>) {
         self.interrupt = Some(interrupt);
     }
 
@@ -1306,8 +1816,10 @@ impl Engine {
     /// Takes in `later`, edits of the text the edits so far produced: a read
     /// holds if it saw a value from before any of them, and what other files
     /// reference follows `later` alone.
-    pub(crate) fn take_edits(&mut self, later: derivation::EditMaps) {
-        self.edits.take(&later);
+    pub(crate) fn take_edits(&mut self, db: &mut DbIndex, later: derivation::EditMaps) {
+        if self.edits.take(&later) {
+            db.reader_graph_mut().note_edit();
+        }
         // Each key, and where `later` moved it.
         let followed = |keys: FxHashSet<HashedKey>| {
             keys.into_iter()
@@ -1320,15 +1832,17 @@ impl Engine {
                 })
                 .collect::<FxHashSet<_>>()
         };
-        self.touched = std::sync::Arc::new(followed(std::sync::Arc::unwrap_or_clone(
-            std::mem::take(&mut self.touched),
-        )));
+        self.touched = Arc::new(followed(Arc::unwrap_or_clone(std::mem::take(
+            &mut self.touched,
+        ))));
         self.pending_slot_notifications =
             followed(std::mem::take(&mut self.pending_slot_notifications));
         self.loops.pending_moved = followed(std::mem::take(&mut self.loops.pending_moved));
         self.to_follow = later;
         self.loops.since_search = None;
+        self.loop_before.clear();
         self.forget_before();
+        self.forget_standing();
     }
 
     /// Whether reads of `key` that saw a fingerprint still hold: the value is
@@ -1379,10 +1893,11 @@ impl Engine {
         let files = file_ids.iter().copied().collect::<FxHashSet<_>>();
         let unchecked = net_moved_members(
             db,
-            &self.loops.net_moves(&self.edits, None),
+            &self.loops.net_moves(&self.edits, None, None),
             self.loops.settled_on.iter().filter(|(member, _)| {
                 files.contains(&member.file_id) && !self.loops.cleared.contains(*member)
             }),
+            |_, _| true,
         );
         self.unchecked_outputs = unchecked
             .iter()
@@ -1409,11 +1924,12 @@ impl Engine {
                         .base()
                         .is_some_and(|base| unchecked.contains(&HashedKey::new(base))))
         };
+        let edits = self.edits_followed();
         for (key, held) in outputs {
             let settled = if is_unchecked(&key) {
                 derivation::UNSEEN
             } else {
-                held
+                derivation::seen_after(edits, held)
             };
             self.loops
                 .removed_outputs
@@ -1432,6 +1948,7 @@ impl Engine {
         if let Some(before) = &mut self.loops.before_run {
             before.follow(edits);
         }
+        self.loops.standing.follow(edits);
     }
 
     /// Queues `id` as changed, or parks it while the focus settles if it
@@ -1557,7 +2074,7 @@ impl Engine {
         let moved = |key: &HashedKey| {
             let old = before.fact_fingerprint(key);
             let new = db.fact_fingerprint(key);
-            if old == new {
+            if old == new && edits.is_none() {
                 return false;
             }
             if let (Some(edits), Some(inverse)) = (edits, &inverse) {
@@ -1797,10 +2314,10 @@ impl Engine {
             self.edits.before_mut().remove(key);
         }
         if (self.notes_touched || !self.edits.is_empty()) && !self.touched.contains(key) {
-            std::sync::Arc::make_mut(&mut self.touched).insert(key.clone());
+            Arc::make_mut(&mut self.touched).insert(key.clone());
         }
-        if let Some(keys) = &mut self.loops.since_search {
-            keys.insert(key.clone());
+        if let Some(since) = &mut self.loops.since_search {
+            since.keys.insert(key.clone());
         }
         if !self.loops.pending_loops.is_empty() {
             self.loops.pending_moved.insert(key.clone());
@@ -1855,8 +2372,7 @@ impl Engine {
     ) {
         if reader.kind.closes_loops() {
             let settled = db.analysis_stage() == AnalysisStage::Closed;
-            Moved::new(key.key().clone(), seen, settled)
-                .note_in(self.moved_from.entry(reader).or_default());
+            Moved::new(key.key().clone(), seen, settled).note_in(self.moved_from.of(reader));
         }
     }
 
@@ -1878,9 +2394,13 @@ impl Engine {
             {
                 queued.push((reader, key.clone()));
             }
+            self.remember_moved_read(db, key, reader, seen);
+            // What evaluates a guess read what it did and is queued for that.
+            if reader.kind == DerivationKind::LocalGuess {
+                continue;
+            }
             self.stats
                 .requeued(key, cursor, reader, seen == derivation::ABSENT);
-            self.remember_moved_read(db, key, reader, seen);
             if reader.kind.is_query() {
                 db.queries().set_stale(reader, true);
                 self.pending_stale_queries.remove(&reader);
@@ -1981,13 +2501,19 @@ impl Engine {
         for derivations in [
             &mut self.loops.ran,
             &mut self.loops.from_before,
+            &mut self.loops.new_guesses,
             &mut self.loops.cleared,
             &mut self.cleared_parked,
             &mut self.loops.settled_early,
         ] {
             derivations.retain(|id| !replaced(*id));
         }
-        self.moved_from.retain(|id, _| !replaced(*id));
+        for cleared in [&mut self.loops.cleared_whole, &mut self.loops.cleared_ahead] {
+            cleared.retain(|members| !members.iter().any(|id| replaced(*id)));
+        }
+        self.loops.split_pending(|id| replaced(*id));
+        self.moved_from.forget_files(&files);
+        self.loops.standing.by_reader.retain(|id, _| !replaced(*id));
         self.loops.settled_on.retain(|id, _| !replaced(*id));
     }
 
@@ -2058,9 +2584,7 @@ impl Engine {
     pub(crate) fn stale_check(&self) -> StaleCheck {
         StaleCheck {
             files: self.diagnostics.iter().copied().collect(),
-            touched: self
-                .notes_touched
-                .then(|| std::sync::Arc::clone(&self.touched)),
+            touched: self.notes_touched.then(|| Arc::clone(&self.touched)),
         }
     }
 
@@ -2151,7 +2675,7 @@ impl Engine {
         match self.detached.take() {
             Some(Detached::Superstep(mut superstep)) => {
                 self.detached_files.clear();
-                superstep.stop = StopSignal::new(slice, self.interrupt.as_ref());
+                superstep.stop = self.stop_signal(slice);
                 self.finish_superstep(db, recipe, slice, *superstep);
             }
             Some(Detached::LoopSearch(search)) => self.restore_loop_search(*search),
@@ -2159,6 +2683,7 @@ impl Engine {
         }
         loop {
             self.file_queries(db);
+            self.rebase_kept_reads(db);
             let interrupted = slice.yields() && self.interrupted();
             let on_workers = self.superstep == SuperstepMode::Workers && !self.serial_stage;
             if !on_workers {
@@ -2166,10 +2691,9 @@ impl Engine {
             }
             let superstep_due = on_workers
                 && (!self.carried.is_empty()
-                    || self
-                        .worklist
-                        .first_rank()
-                        .is_some_and(|rank| self.worklist.spans_files(rank)));
+                    || self.worklist.first_rank().is_some_and(|rank| {
+                        !self.loop_focus.is_empty() || self.worklist.spans_files(rank)
+                    }));
             if interrupted || slice.over(self.stats.total_evaluations() - started) {
                 self.flush_slot_notifications(db);
                 self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
@@ -2195,6 +2719,9 @@ impl Engine {
                     continue;
                 }
                 if self.next_round.is_empty() {
+                    if self.narrow(db) {
+                        continue;
+                    }
                     let before = db.analysis_stage();
                     let advanced =
                         crate::profile::phase("engine: stage", || self.advance_stage(db));
@@ -2395,11 +2922,27 @@ impl Engine {
         self.detached = Some(Detached::Superstep(Box::new(superstep)));
     }
 
+    /// What stops the superstep `slice` runs: nothing while cleared loops
+    /// settle (see [`Self::plan_superstep`]).
+    fn stop_signal(&self, slice: Slice) -> StopSignal {
+        if self.loop_focus.is_empty() {
+            StopSignal::new(slice, self.interrupt.as_ref())
+        } else {
+            StopSignal::new(Slice::Whole, None)
+        }
+    }
+
     /// Plans the next worker superstep: the groups the last one carried, or
     /// what each entry queued at the first rank comes to. `None` when there
     /// is nothing to run.
+    ///
+    /// Cleared loops settle on what each file's task saw of the others, so
+    /// what one settles on must not follow from what else is queued or from
+    /// when the run is stopped: each file's entries make one task, all in one
+    /// superstep that runs whole.
     fn plan_superstep(&mut self, db: &mut DbIndex, slice: Slice) -> Option<Superstep> {
-        let stop = StopSignal::new(slice, self.interrupt.as_ref());
+        let stop = self.stop_signal(slice);
+        let settles_loops = !self.loop_focus.is_empty();
         if !self.carried.is_empty() {
             let carried = std::mem::take(&mut self.carried);
             let (plans, serial) = carried.into_iter().partition::<Vec<_>, _>(|plan| {
@@ -2444,6 +2987,9 @@ impl Engine {
         };
         let entries_limit = entries_limit.div_ceil(entry_weight(rank));
         let (taken, cut) = crate::profile::phase("dispatch: take rank", || {
+            if settles_loops {
+                return (self.worklist.take_rank(rank), None);
+            }
             self.worklist
                 .take_rank_bounded(rank, entries_limit, SUPERSTEP_MAX_FILES)
         });
@@ -2503,6 +3049,7 @@ impl Engine {
                     None
                 };
                 if let Some((threshold, min_chunk)) = shard_min
+                    && !settles_loops
                     && groups.len() > threshold
                     && groups
                         .iter()
@@ -2566,7 +3113,7 @@ impl Engine {
             touched_files.push(*file_id);
         }
         if let Some(tasks) = tasks {
-            if releases_before_install(rank) {
+            if releases_before_install(rank) && self.releases_finished_files() {
                 recipe.release_file_caches(rank, &self.finished_files(rank, &plans, &tasks));
             }
             self.install_tasks(db, recipe, slice, rank, plans, tasks);
@@ -2601,7 +3148,7 @@ impl Engine {
             self.run_root(db, recipe, &stop, vec![(id, reason)]);
         }
         self.root_list_ran = None;
-        if !touched_files.is_empty() {
+        if !touched_files.is_empty() && self.releases_finished_files() {
             touched_files.sort_unstable();
             touched_files.dedup();
             let carried_files: FxHashSet<crate::FileId> =
@@ -2615,6 +3162,12 @@ impl Engine {
                 recipe.release_file_caches(rank, &touched_files);
             }
         }
+    }
+
+    /// Whether a superstep lets go of the memos of the files it finished: not
+    /// while cleared loops settle, whose files run again until they do.
+    fn releases_finished_files(&self) -> bool {
+        self.loop_focus.is_empty()
     }
 
     /// The files every group of whose plans ran, with nothing queued at `rank`.
@@ -2716,7 +3269,7 @@ impl Engine {
                 .then(|| co_producers(db, id)),
         };
         let Some(group) = group else {
-            self.moved_from.remove(&id);
+            self.moved_from.take_settled_by(id);
             return Dispatched::Settled;
         };
         if group.iter().any(|member| {
@@ -2784,23 +3337,20 @@ impl Engine {
             }
             self.unqueue(*member);
             self.stats.evaluated(*member);
-            if member.kind.closes_loops() && self.loops.ran.insert(*member) && recorded {
+            if member.kind.settles_loops() && self.loops.note_ran(*member) && recorded {
                 self.loops.from_before.insert(*member);
             }
-            let mut moved = if has_moved_from {
-                self.moved_from.remove(member).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            if has_moved_from {
+                self.settled_on_moved(*member);
+            }
             let closes_loops = member.kind.closes_loops();
+            let mut moved = Vec::new();
             while let Some((_, key, seen)) = task_moved.next_if(|(at, ..)| *at == place) {
                 if closes_loops {
                     Moved::new(key.into_key(), seen, settled).note_in(&mut moved);
                 }
             }
-            if closes_loops {
-                self.settled_on(*member, moved);
-            }
+            self.settled_on(*member, moved);
         }
         let first_file = group[0].file_id;
         self.evaluated.insert(first_file);
@@ -2825,8 +3375,13 @@ impl Engine {
         // only what was queued before it began, settles as the serial
         // loop settles it: its file's work runs to quiescence on the
         // index, and if that does not settle it, the stage's work does.
-        if *runs > SUPERSTEP_RUN_LIMIT && self.serial_files.insert(member.file_id) {
-            self.stats.serial_files += 1;
+        // While cleared loops settle, others in the file keep to their task.
+        if *runs > SUPERSTEP_RUN_LIMIT {
+            if !self.loop_focus.is_empty() {
+                self.cycle_members.insert(member);
+            } else if self.serial_files.insert(member.file_id) {
+                self.stats.serial_files += 1;
+            }
         }
         if *runs > 4 * SUPERSTEP_RUN_LIMIT && !self.serial_stage {
             self.serial_stage = true;
@@ -2883,7 +3438,7 @@ impl Engine {
                 .flat_map(|plan| &plan.groups)
                 .flat_map(|group| group.members.iter().copied()),
         );
-        if detaching {
+        if detaching && self.loop_focus.is_empty() {
             superstep.stop = StopSignal::new(Slice::Whole, None);
             superstep.stop.interrupt = self.interrupt.clone();
         }
@@ -2907,7 +3462,7 @@ impl Engine {
     /// For each of `plans`, whether running all of it finishes its file at
     /// `rank`: no other plan touches the file, and nothing of it is queued.
     fn finishing_tasks(&self, rank: u8, plans: &[TaskPlan]) -> Vec<bool> {
-        if !releases_before_install(rank) {
+        if !releases_before_install(rank) || !self.releases_finished_files() {
             return vec![false; plans.len()];
         }
         let mut tasks_of = FxHashMap::<crate::FileId, usize>::default();
@@ -3039,7 +3594,9 @@ impl Engine {
             dropped_producers,
             ran,
             resolved,
+            new_guesses,
         } = filed.expect("the filing ran");
+        self.loops.new_guesses.extend(new_guesses);
         *db.reader_graph_mut() = graph;
         let tasks = ran_in
             .into_iter()
@@ -3073,7 +3630,7 @@ impl Engine {
                 .iter()
                 .flat_map(|(_, groups, ..)| groups.iter().flat_map(|group| &group.members))
             {
-                if member.kind.closes_loops() && self.rebuilt.contains(&member.file_id) {
+                if member.kind.settles_loops() && self.rebuilt.contains(&member.file_id) {
                     self.settled_on_removed(db, *member);
                 }
             }
@@ -3330,7 +3887,8 @@ impl Engine {
                 .filter_map(|slot| produced_before.get(&slot))
                 .flatten()
                 .copied();
-            for producer in graph.suppliers_of_fact(&key).chain(before) {
+            let suppliers = graph.suppliers_of_fact(&key).chain(before);
+            for producer in suppliers.map(DerivationId::evaluator) {
                 if producer != reader && ran.contains(&producer) {
                     reaches.entry(reader).or_default().push(producer);
                 }
@@ -3355,13 +3913,7 @@ impl Engine {
     /// outputs alternate. A cycle that only grows its facts never returns to
     /// an earlier state.
     fn outputs_alternate(&mut self, db: &DbIndex, member: DerivationId) -> bool {
-        let mut outputs = db
-            .reader_graph()
-            .outputs_of(member)
-            .map(|key| (derivation::fingerprint_of(key), db.fact_fingerprint(key)))
-            .collect::<Vec<_>>();
-        outputs.sort_unstable();
-        let now = derivation::fingerprint_of(&outputs);
+        let now = outputs_fingerprint(db, member);
         let history = self.cycle_outputs.entry(member).or_default();
         let alternates = history[0] == Some(now) && history[1] != Some(now);
         *history = [history[1], Some(now)];
@@ -3429,7 +3981,7 @@ impl Engine {
             self.needs_evaluation(db, id, reason)
         });
         if !stale || !self.admit_run(db, id) {
-            self.moved_from.remove(&id);
+            self.moved_from.take_settled_by(id);
             if id.kind.is_query() {
                 db.queries().set_stale(id, false);
             }
@@ -3457,16 +4009,13 @@ impl Engine {
                 ran.insert(*member);
             }
             self.stats.evaluated(*member);
-            if member.kind.closes_loops()
-                && self.loops.ran.insert(*member)
+            if member.kind.settles_loops()
+                && self.loops.note_ran(*member)
                 && db.reader_graph().contains(*member)
             {
                 self.loops.from_before.insert(*member);
             }
-            let moved = self.moved_from.remove(member).unwrap_or_default();
-            if member.kind.closes_loops() {
-                self.settled_on(*member, moved);
-            }
+            self.settled_on_moved(*member);
         }
         self.evaluated.extend(
             group
@@ -3477,12 +4026,24 @@ impl Engine {
         let rebuilt = group
             .iter()
             .copied()
-            .filter(|member| member.kind.closes_loops() && self.rebuilt.contains(&member.file_id))
+            .filter(|member| member.kind.settles_loops() && self.rebuilt.contains(&member.file_id))
             .collect::<Vec<_>>();
+        let guesses = |db: &DbIndex| {
+            group
+                .iter()
+                .filter(|member| member.kind == DerivationKind::LocalFallbacks)
+                .flat_map(|member| settled_by(db, *member))
+                .collect::<Vec<_>>()
+        };
+        let guessed_before = guesses(db);
         let started = self.stats.profiling().then(std::time::Instant::now);
         let touched = crate::profile::phase("engine: evaluate", || {
             self.evaluate_group(db, &group, recipe)
         });
+        let new_guesses = guesses(db)
+            .into_iter()
+            .filter(|guess| !guessed_before.contains(guess));
+        self.loops.new_guesses.extend(new_guesses);
         for member in &group {
             if self.back_edges.remove(member)
                 && self.outputs_alternate(db, *member)
@@ -3518,23 +4079,57 @@ impl Engine {
         }
     }
 
-    /// Notes that `member`, a statement of a rebuilt file, settled before the
+    /// Notes that what `ran`, of a rebuilt file, settled, settled before the
     /// run on what the removed derivations it reads wrote, unless its loop
     /// was cleared before release since: settled from nothing after the
     /// removal, it holds nothing the removed derivations supplied.
-    fn settled_on_removed(&mut self, db: &DbIndex, member: DerivationId) {
-        if self.loops.removed_outputs.is_empty() || self.cleared_parked.contains(&member) {
+    fn settled_on_removed(&mut self, db: &DbIndex, ran: DerivationId) {
+        if self.loops.removed_outputs.is_empty() {
             return;
         }
-        let removed = db
-            .reader_graph()
-            .reads_of(member)
-            .filter_map(|key| {
-                let seen = *self.loops.removed_outputs.get(key)?;
-                Some(Moved::new(key.clone(), seen, true))
-            })
-            .collect::<Vec<_>>();
-        self.settled_on(member, removed);
+        for member in settled_by(db, ran) {
+            if self.cleared_parked.contains(&member) {
+                continue;
+            }
+            let removed = db
+                .reader_graph()
+                .reads_of(member)
+                .filter_map(|key| {
+                    let seen = *self.loops.removed_outputs.get(key)?;
+                    Some(Moved::new(key.clone(), seen, true))
+                })
+                .collect::<Vec<_>>();
+            self.settled_on(member, removed);
+        }
+    }
+
+    /// Notes that what `ran` settled, about to run, settles on what moved
+    /// under it since it last did.
+    fn settled_on_moved(&mut self, ran: DerivationId) {
+        for (member, moved) in self.moved_from.take_settled_by(ran) {
+            self.settled_on(member, moved);
+        }
+    }
+
+    /// Has the reads loop members made on the way and no more see what stands
+    /// (see [`derivation::ReaderGraph::restart_loops`]), noting each
+    /// that moved as settled on.
+    fn rebase_kept_reads(&mut self, db: &mut DbIndex) {
+        if !db.reader_graph().has_kept_reads() {
+            return;
+        }
+        let kept = db.reader_graph_mut().take_kept_reads();
+        for &(reader, slot) in &kept {
+            let stands = db
+                .reader_graph()
+                .slot_fingerprint(slot, |key| db.fact_fingerprint(key));
+            let moved = db.reader_graph_mut().rebase_kept_read(reader, slot, stands);
+            if let Some((key, seen)) = moved {
+                self.settled_on(reader, vec![Moved::new(key, seen, false)]);
+            }
+        }
+        db.reader_graph_mut()
+            .note_kept_reads_rebased(kept.into_iter().map(|(reader, _)| reader));
     }
 
     /// Notes that `member` settled on what it saw of each fact in `moved`.
@@ -3554,13 +4149,13 @@ impl Engine {
 
     /// At quiescence, once no source layer is left to rebuild, clears every
     /// loop of statements, closed directly or through the passes that run
-    /// once statements settle (see [`DerivationKind::closes_loops`]), one of
-    /// whose members, or a derivation sharing a key one writes, reads from
-    /// outside the loop a fact that moved since it settled on it, and that is
-    /// not cleared already (see [`LoopChecks::settled_loop_members`]): each
-    /// member's primary outputs, and those of whatever shares them, go back to
-    /// the source layer, they run again, and the run starts over from the
-    /// first stage, as a cold build settles a loop through them. Returns
+    /// once statements settle (see [`DerivationKind::closes_loops`]), that the
+    /// run changed (see [`NetMoves::loop_changed`]) and that is not cleared
+    /// already (see [`LoopChecks::settled_alone`]): each member's primary
+    /// outputs go back to the source layer, they run again with whatever
+    /// shares one, and the run starts over from the first stage. A first load
+    /// clears every loop it finds, so what a loop holds follows from what its
+    /// members read from outside it alone, whatever ran before. Returns
     /// whether it cleared any; one that cleared none clears for good the loops
     /// cleared at quiescence since the last that did not.
     fn clear_loops(&mut self, db: &mut DbIndex) -> bool {
@@ -3573,10 +4168,14 @@ impl Engine {
         self.loops.since_search = None;
         self.loops.settled_early.extend(found.settled_early);
         if crate::profile::tracing_evaluations() {
-            let moves = self.loops.net_moves(&self.edits, None);
+            let moves = self.loops.net_moves(&self.edits, None, None);
             for root in &found.roots {
-                let moved = self.loops.settled_on[root]
-                    .iter()
+                let moved = self
+                    .loops
+                    .settled_on
+                    .get(root)
+                    .into_iter()
+                    .flatten()
                     .filter(|moved| moves.moved(db, *root, moved))
                     .map(|moved| {
                         format!(
@@ -3593,12 +4192,17 @@ impl Engine {
             }
         }
         if found.loops.is_empty() {
+            db.reader_graph_mut().leave_read_loops();
             self.loops.commit_cleared();
             self.loops.settled_on.clear();
+            self.rejoin_split_loops(db);
             return false;
         }
-        self.loops.since_search = Some(FxHashSet::default());
-        self.clear(db, found.loops, true);
+        self.loops.since_search = Some(SinceSearch {
+            left: found.left,
+            ..SinceSearch::default()
+        });
+        self.clear(db, found.loops, &found.looped, true);
         true
     }
 
@@ -3643,7 +4247,7 @@ impl Engine {
         }
         let parked_roots = released
             .iter()
-            .copied()
+            .flat_map(|reader| settled_by(db, *reader))
             .filter(|reader| {
                 reader.kind.closes_loops() && db.reader_graph().outputs_of(*reader).next().is_some()
             })
@@ -3651,7 +4255,10 @@ impl Engine {
         if parked_roots.is_empty() {
             return false;
         }
-        let parked = released.iter().copied().collect::<FxHashSet<_>>();
+        let parked = released
+            .iter()
+            .flat_map(|reader| settled_by(db, *reader))
+            .collect::<FxHashSet<_>>();
         // A loop cleared since the last check that cleared none settles at
         // quiescence.
         let pending = self
@@ -3661,10 +4268,10 @@ impl Engine {
             .flat_map(|lp| &lp.members)
             .copied()
             .collect::<FxHashSet<_>>();
-        let moves = self.loops.net_moves(&self.edits, None);
+        let moves = self.loops.net_moves(&self.edits, None, None);
         let moved_since = |member: DerivationId| {
             let parked = parked.contains(&member);
-            parked.then(|| self.moved_from.get(&member)).flatten()
+            parked.then(|| self.moved_from.get(member)).flatten()
         };
         let clears = |lp: &[DerivationId]| {
             lp.iter().any(|member| {
@@ -3702,21 +4309,26 @@ impl Engine {
             net_moved_members(
                 db,
                 &moves,
-                released
+                parked
                     .iter()
-                    .filter_map(|reader| self.moved_from.get_key_value(reader))
+                    .filter_map(|reader| Some((reader, self.moved_from.get(*reader)?)))
                     .chain(&self.loops.settled_on),
+                |_, _| true,
             )
         };
         if roots.is_empty() {
             return false;
         }
+        let mut looped = FxHashSet::default();
         let loops = {
             let _search = crate::profile::PhaseGuard::new("release: loops search");
             db.reader_graph().read_loops(
                 with_co_producers(db, roots),
                 DerivationKind::closes_loops,
-                clears,
+                |lp| {
+                    looped.extend(lp.iter().copied());
+                    clears(lp)
+                },
                 &stop,
             )
         };
@@ -3730,7 +4342,7 @@ impl Engine {
         }
         self.stats.loops_cleared_parked += loops.len();
         self.cleared_parked.extend(loops.iter().flatten().copied());
-        self.clear(db, loops, false);
+        self.clear(db, loops, &looped, false);
         true
     }
 
@@ -3757,93 +4369,39 @@ impl Engine {
                 .derivations_of_file(*file_id)
                 .filter(|id| id.kind == DerivationKind::Source)
         });
+        // Of the guesses of local fallbacks, those run to guess again what
+        // moved under them.
         let upstream = released
             .iter()
-            .copied()
+            .flat_map(|reader| match self.moved_from.settled_by(*reader) {
+                moved if moved.is_empty() => settled_by(db, *reader),
+                moved => moved,
+            })
             .filter(|reader| !members.contains(reader))
             .chain(sources);
         graph.filter_loops_not_downstream_of_derivs(upstream, loops, |_| true)
     }
 
-    /// The loops `loops` clears, with the loops cleared before that it takes
-    /// along, as one loop wherever they share a derivation, and every
-    /// derivation they clear. Loops overlap when the derivations that share a
-    /// key with the members of one run as a group with members of another:
-    /// clearing either resets part of the other, which then starts over with
-    /// it, so cleared apart each would clear the other again without end.
-    fn merge_overlapping_loops(
-        &mut self,
-        db: &DbIndex,
-        loops: Vec<Vec<DerivationId>>,
-        at_quiescence: bool,
-        wave: usize,
-    ) -> (Vec<ClearedLoop>, BTreeSet<DerivationId>) {
-        let mut loops = loops
-            .into_iter()
-            .map(|members| ClearedLoop {
-                members,
-                at_quiescence,
-                wave,
-            })
-            .collect::<Vec<_>>();
-        let mut pending = std::mem::take(&mut self.loops.pending_loops)
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<_>>();
-        let mut pending_with = FxHashMap::<DerivationId, Vec<usize>>::default();
-        for (at, lp) in pending.iter().flatten().enumerate() {
-            for member in &lp.members {
-                pending_with.entry(*member).or_default().push(at);
-            }
-        }
-        let mut joined = (0..loops.len()).collect::<Vec<_>>();
-        let mut reached_by = FxHashMap::<DerivationId, usize>::default();
-        let mut next = 0;
-        while next < loops.len() {
-            let reach = db
-                .reader_graph()
-                .co_producers_of(loops[next].members.iter().copied());
-            for reached in reach {
-                let first = *reached_by.entry(reached).or_insert(next);
-                join(&mut joined, first, next);
-                for at in pending_with.remove(&reached).into_iter().flatten() {
-                    if let Some(lp) = pending[at].take() {
-                        joined.push(next);
-                        loops.push(lp);
-                    }
-                }
-            }
-            next += 1;
-        }
-        self.loops.pending_loops = pending.into_iter().flatten().collect();
-        let mut merged = BTreeMap::<usize, ClearedLoop>::new();
-        for (at, lp) in loops.into_iter().enumerate() {
-            let group = merged
-                .entry(joined_with(&mut joined, at))
-                .or_insert_with(|| ClearedLoop {
-                    members: Vec::new(),
-                    at_quiescence,
-                    wave,
-                });
-            group.members.extend(lp.members);
-            group.at_quiescence |= lp.at_quiescence;
-        }
-        let mut cleared = merged.into_values().collect::<Vec<_>>();
-        for lp in &mut cleared {
-            lp.members.sort_unstable();
-            lp.members.dedup();
-        }
-        cleared.sort_by(|a, b| a.members.cmp(&b.members));
-        let members = reached_by.into_keys().collect();
-        (cleared, members)
-    }
-
     /// Clears `loops`, at quiescence or before waiting work is released:
-    /// each member's primary outputs, and those of whatever shares them, go
-    /// back to the source layer, they run again before any other work, and
-    /// the run starts over from the first stage. Checks at quiescence clear
+    /// each member's primary outputs go back to the source layer, they and
+    /// whatever shares one run again before any other work, and the run
+    /// starts over from the first stage. Checks at quiescence clear
     /// them again or leave them (see [`LoopChecks::settled_loop_members`]).
-    fn clear(&mut self, db: &mut DbIndex, loops: Vec<Vec<DerivationId>>, at_quiescence: bool) {
+    ///
+    /// The statements that write to where what a loop holds leads are cleared
+    /// and settle with it, as do those they read from that read the loop (see
+    /// [`derivation::ReaderGraph::settling_beside`]): by what the loop held on
+    /// the way, one may write back onto it and be among its members, or not.
+    /// Those of `looped`, the members of every loop found, are left out, as are
+    /// those that settled with a loop cleared before the run and not parted
+    /// since: they settle with theirs.
+    fn clear(
+        &mut self,
+        db: &mut DbIndex,
+        loops: Vec<Vec<DerivationId>>,
+        looped: &FxHashSet<DerivationId>,
+        at_quiescence: bool,
+    ) {
         let _clear = crate::profile::PhaseGuard::new("loops: clear");
         self.forget_before();
         if crate::profile::tracing_evaluations() {
@@ -3851,9 +4409,26 @@ impl Engine {
         }
         self.stats.loop_waves += 1;
         let wave = self.stats.loop_waves;
-        let (cleared, members) = self.merge_overlapping_loops(db, loops, at_quiescence, wave);
-        self.stats.loops_cleared += cleared.len();
-
+        self.stats.loops_cleared += loops.len();
+        let clears_before = *self
+            .loops
+            .clears_before
+            .get_or_insert_with(|| db.reader_graph().clears());
+        let mut parted = db.reader_graph().members_left_behind(&loops);
+        parted.retain(|member| !looped.contains(member));
+        db.reader_graph_mut().leave_loops(&parted);
+        let cleared = loops.iter().flatten().copied().collect::<FxHashSet<_>>();
+        self.loops.split_pending(|member| cleared.contains(member));
+        let graph = db.reader_graph();
+        let mut beside = graph.settling_beside(loops.iter().flatten());
+        beside.retain(|reader| {
+            !looped.contains(reader) && !graph.settled_with_loop_at(reader, clears_before)
+        });
+        let looped = cleared
+            .into_iter()
+            .chain(beside.iter().copied())
+            .collect::<FxHashSet<_>>();
+        let members = with_co_producers(db, looped.iter().copied());
         if crate::profile::tracing_evaluations() {
             for member in &members {
                 self.trace(db, *member, "loop cleared", &[]);
@@ -3861,7 +4436,7 @@ impl Engine {
         }
         self.stats.loop_members_cleared += members.len();
         let mut touched = FxHashSet::default();
-        for member in &members {
+        for member in &looped {
             touched.extend(
                 db.reader_graph()
                     .outputs_of(*member)
@@ -3869,7 +4444,22 @@ impl Engine {
                     .map(HashedKey::new),
             );
         }
-        self.loops.pending_loops.extend(cleared);
+        db.reader_graph_mut().restart_loops(&loops, &beside);
+        for members in loops {
+            let whole = Arc::<[DerivationId]>::from(members.as_slice());
+            let cleared = if at_quiescence {
+                &mut self.loops.cleared_whole
+            } else {
+                &mut self.loops.cleared_ahead
+            };
+            cleared.insert(whole.clone());
+            self.loops.pending_loops.push(ClearedLoop {
+                members,
+                whole,
+                at_quiescence,
+                wave,
+            });
+        }
         self.loop_before = touched
             .iter()
             .map(|key| (key.clone(), self.fingerprint(db, key)))
@@ -3899,9 +4489,14 @@ impl Engine {
         self.superstep_sweep = None;
         self.readers_of(db, touched.iter());
         for member in members {
-            // The loop's own reset is not a fact from outside it.
-            self.moved_from.remove(&member);
-            self.loops.settled_on.remove(&member);
+            if looped.contains(&member) {
+                // The loop's own reset is not a fact from outside it.
+                self.moved_from.forget(member);
+                self.loops.settled_on.remove(&member);
+            }
+            if member.kind == DerivationKind::LocalGuess {
+                continue;
+            }
             self.stats.requeue_cause(member, "loop cleared");
             self.queue(member, Reason::Changed);
         }
@@ -3956,25 +4551,22 @@ impl Engine {
         }
     }
 
-    /// Re-records every read that held only with the edits mapped back as a
-    /// read of the value as it stands now, so the next edit of the same file
-    /// compares against it rather than against the text before this one.
+    /// Re-records every read of what the edits moved as a read of the value as
+    /// it stands now, so the next edit of the same file compares against it
+    /// rather than against the text before this one.
     fn rebase_moved_reads(&self, db: &mut DbIndex) {
         if self.edits.is_empty() {
             return;
         }
-        // Only a reader that saw another value can have seen it before the
-        // edits; the others read the value as it stands.
         let graph = db.reader_graph();
         let edits = &self.edits;
         let moved_value = |key: &&HashedKey| {
-            if !graph.read_other_than(key, || current_fingerprint(db, key)) {
+            if !graph.is_read(key) {
                 return None;
             }
             let current = current_fingerprint(db, key);
-            let mut before = edits.each_before(db, key).collect::<Vec<_>>();
-            before.retain(|before| *before != current);
-            (!before.is_empty()).then(|| ((*key).clone(), before, current))
+            let held = edits.held(db, key, current);
+            (held.iter().any(|held| *held != current)).then(|| ((*key).clone(), held, current))
         };
         // Fingerprinting a query's output may compute it.
         let (queries, facts) = self
@@ -3983,36 +4575,130 @@ impl Engine {
             .partition::<Vec<_>, _>(|key| key.is_query_output());
         let mut moved = par::map_ref(&facts, 1, |key| moved_value(key));
         moved.extend(queries.iter().map(moved_value));
-        for (key, before, current) in moved.into_iter().flatten() {
-            for before in before {
-                db.reader_graph_mut().rebase_readers(&key, before, current);
-            }
-        }
+        db.reader_graph_mut()
+            .follow_edits(moved.into_iter().flatten().collect());
     }
 
-    /// Counts a run of `id` on the index and returns whether it may run. Past
-    /// [`MAX_INDEX_RUNS`] within one stage the facts it reads keep moving, so
-    /// some rule among them does not converge: it panics under
-    /// `GLUALS_CHECK_CONVERGENCE` or debug assertions, and otherwise warns
-    /// once and leaves `id` as its last run left it.
-    fn admit_run(&mut self, db: &DbIndex, id: DerivationId) -> bool {
+    /// Counts a run of `id` on the index and returns whether it may run.
+    ///
+    /// Rules that disagree about a fact they compute from one another take
+    /// turns at it for good. Once what `id` produces changed more than
+    /// [`WIDENS_AFTER`] times past its first runs in a stage and went back to
+    /// what it was, `id` therefore keeps the types it stored before as
+    /// alternatives of those it stores next, and the dynamic fields it filed
+    /// before besides those it files next, which settles any such loop these
+    /// close. What only grows never goes back. From the first time it goes
+    /// back, its record keeps every read it makes, as those of a cleared loop
+    /// do (see [`derivation::ReaderGraph::restart_loops`]).
+    ///
+    /// Past [`MAX_TURNS`] changes with nothing new widening some rule among
+    /// those `id` follows from does not converge: it panics under
+    /// `GLUALS_CHECK_CONVERGENCE` or debug
+    /// assertions, and otherwise warns once and leaves `id` as its last run
+    /// left it.
+    fn admit_run(&mut self, db: &mut DbIndex, id: DerivationId) -> bool {
         let slot = db.reader_graph().deriv_slot(&id);
         let runs = &mut self.stage_runs.of(id, slot).on_index;
         *runs = runs.saturating_add(1);
-        self.stats.note_runs(id, *runs);
-        if *runs <= MAX_INDEX_RUNS {
+        let runs = *runs;
+        self.stats.note_runs(id, runs);
+        if runs <= WIDENS_AFTER {
+            return true;
+        }
+        let produced = outputs_fingerprint(db, id);
+        let turns = self.turns.entry(id).or_default();
+        turns.runs = turns.runs.saturating_add(1);
+        let mut widens = false;
+        if turns.produced.last() != Some(&produced) {
+            if turns.produced.contains(&produced) {
+                db.reader_graph_mut().join_loop(&id);
+                widens = turns.produced.len() > WIDENS_AFTER.into();
+            }
+            turns.produced.push(produced);
+            turns.changes += 1;
+        }
+        if widens && self.widens.insert(id) {
+            for turns in self.turns.values_mut() {
+                (turns.changes, turns.runs) = (0, 0);
+            }
+            return true;
+        }
+        if turns.changes <= MAX_TURNS && turns.runs <= MAX_INDEX_RUNS {
             return true;
         }
         assert!(
             !self.unsettled_panics,
             "{id:?} evaluated {runs} times without the run moving to another stage"
         );
-        if *runs == MAX_INDEX_RUNS + 1 {
-            log::warn!(
-                "{id:?} ran {MAX_INDEX_RUNS} times without settling; it keeps what its last run left"
-            );
+        if self.unsettled.insert(id) {
+            log::warn!("{id:?} ran {runs} times without settling; it keeps what its last run left");
         }
         false
+    }
+
+    /// At quiescence, queues each derivation that widens to run once more
+    /// without: once the others hold still, what it writes may be less than
+    /// what it held on the way, which depends on how the loop was reached.
+    /// One that takes turns again widens for good, unless it only follows from
+    /// those that do: it then runs once more on what they settled on. Returns
+    /// whether it queued any.
+    fn narrow(&mut self, db: &DbIndex) -> bool {
+        let mut narrows = self
+            .widens
+            .difference(&self.narrowed)
+            .filter(|id| !self.unsettled.contains(id))
+            .copied()
+            .collect::<Vec<_>>();
+        if narrows.is_empty() {
+            narrows = self.widened_followers(db);
+            self.followers.extend(narrows.iter().copied());
+        }
+        if narrows.is_empty() {
+            return false;
+        }
+        narrows.sort_unstable();
+        self.cursor = None;
+        for id in &narrows {
+            self.widens.remove(id);
+            self.turns.remove(id);
+            let slot = db.reader_graph().deriv_slot(id);
+            self.stage_runs.of(*id, slot).on_index = 0;
+            if self.waits(*id) {
+                self.wait(*id, Reason::Changed);
+            } else {
+                self.worklist.insert(*id, Reason::Changed);
+            }
+        }
+        self.narrowed.extend(narrows);
+        true
+    }
+
+    /// The derivations that widen though they read, through what they read,
+    /// nothing they write, and did not run without since.
+    fn widened_followers(&self, db: &DbIndex) -> Vec<DerivationId> {
+        let widens = self
+            .widens
+            .difference(&self.followers)
+            .filter(|id| !self.unsettled.contains(id))
+            .copied()
+            .collect::<Vec<_>>();
+        if widens.is_empty() {
+            return widens;
+        }
+        let mut looped = FxHashSet::default();
+        db.reader_graph().read_loops(
+            with_co_producers(db, widens.iter().copied()),
+            |_| true,
+            |members| {
+                looped.extend(members.iter().copied());
+                false
+            },
+            &derivation::Stop::never(),
+        );
+        widens
+            .into_iter()
+            .filter(|id| !co_producers(db, *id).iter().any(|id| looped.contains(id)))
+            .collect()
     }
 
     /// Takes back a run [`Self::admit_run`] counted that did not happen.
@@ -4025,6 +4711,11 @@ impl Engine {
     /// Moves the run to `stage`. Returns the keys of the rules that moved.
     fn enter_stage(&mut self, db: &mut DbIndex, stage: AnalysisStage) -> Vec<HashedKey> {
         self.stage_runs = StageRunCounts::default();
+        self.turns.clear();
+        self.widens.clear();
+        self.unsettled.clear();
+        self.narrowed.clear();
+        self.followers.clear();
         self.serial_files.clear();
         self.cycle_members.clear();
         self.cycle_outputs.clear();
@@ -4052,8 +4743,7 @@ impl Engine {
             let moved = self.enter_stage(db, stage);
             let mut waited = BTreeSet::new();
             for key in &moved {
-                let current = db.fact_fingerprint(key);
-                waited.extend(db.reader_graph().stale_readers(key, |seen| seen == current));
+                waited.extend(self.stale_readers(db, key).into_iter().map(|(id, _)| id));
             }
             let mut reached = self.held.extract_if(|id| id.kind.first_stage() <= stage);
             // Work outside a settling focus waits for it, as it would queued
@@ -4142,7 +4832,7 @@ impl Engine {
                 Vec::new()
             };
             if !self.settle_staleness(db, reader, staleness) {
-                self.moved_from.remove(&reader);
+                self.moved_from.take_settled_by(reader);
                 continue;
             }
             if crate::profile::tracing_evaluations() {
@@ -4202,13 +4892,13 @@ impl Engine {
             .filter(|(_, reason)| *reason != Reason::Changed)
             .map(|(reader, _)| *reader)
             .collect::<FxHashSet<_>>();
-        let moved = moved_reads_of(db, &self.touched, |reader| readers.contains(&reader));
+        let moved = moved_reads_of(db, edits, &self.touched, |reader| readers.contains(&reader));
         let checked = par::map_ref(waiting, 1, |(reader, reason)| {
             if *reason == Reason::Changed || !db.reader_graph().contains(*reader) {
                 return Staleness::Stale;
             }
             moved.get(reader).map_or(Staleness::Holds, |moved| {
-                staleness_of_moved(db, edits, *reader, moved)
+                staleness_of_reads(db, edits, *reader, moved)
             })
         });
         debug_assert!(
@@ -4227,12 +4917,36 @@ impl Engine {
     /// fact it read moved. A stage rule it saw holds: only a stage barrier
     /// moves one, and the barrier queues the rule's readers itself.
     fn needs_evaluation(&mut self, db: &mut DbIndex, id: DerivationId, reason: Reason) -> bool {
-        if id.file_id == crate::FileId::VIRTUAL && reason != Reason::Changed {
-            db.reader_graph()
-                .warm_reads(std::iter::once(id), |key| db.fact_fingerprint(key));
-        }
-        let staleness = staleness(db, &self.edits, id, reason);
+        let staleness = if reason != Reason::Changed
+            && self.notes_touched
+            && db.reader_graph().stands(id)
+            && db.reader_graph().recorded_len(id) > self.touched.len()
+        {
+            self.staleness_among_touched(db, id)
+        } else {
+            if id.file_id == crate::FileId::VIRTUAL && reason != Reason::Changed {
+                db.reader_graph()
+                    .warm_reads(std::iter::once(id), |key| db.fact_fingerprint(key));
+            }
+            staleness(db, &self.edits, id, reason)
+        };
         self.settle_staleness(db, id, staleness)
+    }
+
+    /// [`staleness`] of a reader of more keys than the runs touched: only one
+    /// they touched can have moved.
+    fn staleness_among_touched(&self, db: &DbIndex, id: DerivationId) -> Staleness {
+        let graph = db.reader_graph();
+        let touched = self.touched.iter().collect::<Vec<_>>();
+        let slots = par::map_ref(&touched, KEYS_PER_JOB, |key| graph.find_slot(key));
+        let slots = slots.into_iter().flatten().collect::<FxHashSet<_>>();
+        let reads = graph.recorded_slots_among(id, &slots);
+        let staleness = staleness_of_reads(db, &self.edits, id, &reads);
+        debug_assert!(
+            staleness == self::staleness(db, &self.edits, id, Reason::Read),
+            "a read of {id:?} moved without its key being touched"
+        );
+        staleness
     }
 
     /// Applies what [`staleness`] found of `id`: whether it has to run.
@@ -4246,6 +4960,12 @@ impl Engine {
             Staleness::Stale => true,
             Staleness::Holds => false,
             Staleness::Rebased(moved) => {
+                for guess in settled_by(db, id) {
+                    if guess != id {
+                        let moved = followed_reads(db, &self.edits, guess);
+                        db.reader_graph_mut().set_fingerprints(guess, moved);
+                    }
+                }
                 db.reader_graph_mut().set_fingerprints(id, moved);
                 false
             }
@@ -4273,13 +4993,7 @@ impl Engine {
             .reads_of(id)
             .zip(graph.recorded_slots(id))
             .filter(|(key, (_, seen))| {
-                !key.is_stage_rule()
-                    && *seen != db.fact_fingerprint(key)
-                    && self
-                        .edits
-                        .undone_to(db, &HashedKey::new((*key).clone()), *seen)
-                        .next()
-                        .is_none()
+                !key.is_stage_rule() && !self.key_holds(db, &HashedKey::new((*key).clone()))(*seen)
             })
             .map(|(key, _)| format!("{key:?}"))
             .collect()
@@ -4477,7 +5191,7 @@ impl Engine {
             let batched = runs && co_producers(db, id).len() == 1;
             // A query left out of the batch is counted when it is stepped.
             if !runs || (batched && !self.admit_run(db, id)) {
-                self.moved_from.remove(&id);
+                self.moved_from.take_settled_by(id);
                 db.queries().set_stale(id, false);
                 continue;
             }
@@ -4781,6 +5495,11 @@ impl Engine {
         group: &[DerivationId],
         recipe: &dyn Recipe,
     ) -> FxHashSet<HashedKey> {
+        let widened = if group.iter().any(|member| self.widens.contains(member)) {
+            held_facts(db, group)
+        } else {
+            FxHashMap::default()
+        };
         let mut touched = FxHashSet::default();
         // Keys runs of this evaluation showed two members writing, and what
         // the discarded runs wrote.
@@ -4814,6 +5533,9 @@ impl Engine {
                     |db, member| {
                         let _recording = derivation::begin(member);
                         recipe.evaluate(db, member);
+                        if let Some(held) = widened.get(&member) {
+                            held.widen(db);
+                        }
                         derivation::end()
                     },
                     |evaluation| evaluation.outputs().cloned().collect(),
@@ -4870,8 +5592,9 @@ impl Engine {
         // Out of the index while its records are replaced, so the reads can be
         // fingerprinted against it.
         let mut graph = std::mem::take(db.reader_graph_mut());
-        for (position, (evaluation, ended)) in evaluations.into_iter().enumerate() {
+        for (position, (mut evaluation, ended)) in evaluations.into_iter().enumerate() {
             touched.extend(evaluation.moved().cloned());
+            let guesses = evaluation.take_guesses();
             let (id, mut slots, reads, outputs) = evaluation.into_recorded();
             let now = derivation::new_stamp();
             slots.extend(reads.into_iter().map(|key| graph.intern_read_at(key, now)));
@@ -4890,6 +5613,7 @@ impl Engine {
                 id,
                 slots,
                 outputs,
+                guesses,
                 |key| db.fact_fingerprint(key),
                 &mut released,
                 now,
@@ -5415,15 +6139,12 @@ struct StopSignal {
     /// A slice of no evaluations: it only installs what the tasks ran.
     exhausted: bool,
     deadline: Option<std::time::Instant>,
-    interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
     progressed: std::sync::atomic::AtomicBool,
 }
 
 impl StopSignal {
-    fn new(
-        slice: Slice,
-        interrupt: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Self {
+    fn new(slice: Slice, interrupt: Option<&Arc<std::sync::atomic::AtomicBool>>) -> Self {
         Self {
             exhausted: matches!(slice, Slice::Evaluations(0)),
             deadline: match slice {
@@ -5581,6 +6302,7 @@ struct FiledTasks {
     /// The slot of each touched key that has one, in order, with the task
     /// that touched it and its place among that task's keys.
     resolved: Vec<(derivation::KeyIdx, u32, u32)>,
+    new_guesses: Vec<DerivationId>,
 }
 
 /// Files what a superstep's tasks `recorded` in `graph`, in task order, lets
@@ -5634,6 +6356,7 @@ fn file_recorded(
         records.extend(task.records);
         written_slots.extend(task.written_slots);
     }
+    let new_guesses = graph.file_guesses(&mut records);
     let mut released = Vec::new();
     let mut dropped_producers = FxHashMap::default();
     let list_ran = || {
@@ -5698,6 +6421,7 @@ fn file_recorded(
         dropped_producers,
         ran,
         resolved,
+        new_guesses,
     }
 }
 
@@ -5837,8 +6561,11 @@ fn current_fingerprint(db: &DbIndex, key: &HashedKey) -> derivation::Fingerprint
 /// ones alone, undone, leave the key what it saw.
 #[derive(Default)]
 struct UnsettledEdits {
-    /// Each edit composed with every later one, oldest first.
-    since: Vec<derivation::EditMaps>,
+    /// Each edit composed with every later one, oldest first, with how many
+    /// came before it.
+    since: Vec<(u32, derivation::EditMaps)>,
+    /// How many edits were taken in.
+    taken: u32,
     /// Fingerprints of keys with each of `since` undone, taken once per value:
     /// the same moved key is checked for every reader it queued.
     before: std::sync::Mutex<EditMemo>,
@@ -5856,16 +6583,22 @@ impl UnsettledEdits {
     }
 
     fn is_empty(&self) -> bool {
-        self.since.is_empty()
+        self.taken == 0
     }
 
-    fn take(&mut self, later: &derivation::EditMaps) {
-        for edits in &mut self.since {
+    /// Takes `later` in and returns whether it is one to tell reads apart by.
+    fn take(&mut self, later: &derivation::EditMaps) -> bool {
+        if later.is_empty() {
+            return false;
+        }
+        for (_, edits) in &mut self.since {
             *edits = edits.then(later);
         }
-        self.since.push(later.clone());
-        self.since.retain(|edits| !edits.is_empty());
+        self.since.push((self.taken, later.clone()));
+        self.since.retain(|(_, edits)| !edits.is_empty());
+        self.taken += 1;
         self.before_mut().clear();
+        true
     }
 
     fn before_mut(&mut self) -> &mut EditMemo {
@@ -5879,8 +6612,9 @@ impl UnsettledEdits {
         if let Some(fingerprint) = lock(&self.before).get(key).and_then(|taken| taken[at]) {
             return fingerprint;
         }
+        let (_, edits) = &self.since[at];
         let (fingerprint, named) =
-            derivation::fingerprint_naming_edited(&self.since[at], || db.fact_fingerprint(key));
+            derivation::fingerprint_naming_edited(edits, || db.fact_fingerprint(key));
         let mut memo = lock(&self.before);
         let taken = memo
             .entry(key.clone())
@@ -5888,8 +6622,8 @@ impl UnsettledEdits {
         if named {
             taken[at] = Some(fingerprint);
         } else {
-            for (taken, edits) in taken.iter_mut().zip(&self.since) {
-                if edits.files().all(|file_id| self.since[at].edits(file_id)) {
+            for (taken, (_, other)) in taken.iter_mut().zip(&self.since) {
+                if other.files().all(|file_id| edits.edits(file_id)) {
                     *taken = Some(fingerprint);
                 }
             }
@@ -5897,27 +6631,61 @@ impl UnsettledEdits {
         fingerprint
     }
 
-    /// `key`'s fingerprint with each of `since` undone, oldest first.
-    fn each_before<'a>(
-        &'a self,
-        db: &'a DbIndex,
-        key: &'a HashedKey,
-    ) -> impl Iterator<Item = derivation::Fingerprint> + 'a {
-        (0..self.since.len()).map(|at| self.before(db, key, at))
+    /// The place in `since` of the edit that `edits` came before, unless later
+    /// ones put back all it moved.
+    fn place(&self, edits: u32) -> Option<usize> {
+        self.since
+            .binary_search_by_key(&edits, |(before, _)| *before)
+            .ok()
     }
 
-    /// Those of `since` that, undone, leave `key` what a reader saw.
-    fn undone_to<'a>(
-        &'a self,
-        db: &'a DbIndex,
-        key: &'a HashedKey,
-        seen: derivation::Fingerprint,
-    ) -> impl Iterator<Item = usize> + 'a {
-        self.each_before(db, key)
-            .enumerate()
-            .filter(move |(_, before)| *before == seen)
-            .map(|(at, _)| at)
+    /// What `key`, which fingerprints to `now`, held before each edit, oldest
+    /// first.
+    fn held(
+        &self,
+        db: &DbIndex,
+        key: &HashedKey,
+        now: derivation::Fingerprint,
+    ) -> Vec<derivation::Fingerprint> {
+        (0..self.taken)
+            .map(|edits| self.place(edits).map_or(now, |at| self.before(db, key, at)))
+            .collect()
     }
+
+    /// Whether a read that saw `seen` of `key`, which fingerprints to `now`,
+    /// would see the same value now, wherever the edits moved what it names.
+    fn sight(
+        &self,
+        db: &DbIndex,
+        key: &HashedKey,
+        now: derivation::Fingerprint,
+        seen: derivation::Fingerprint,
+    ) -> Sight {
+        if seen == db.reader_graph().as_seen_now(now) {
+            return Sight::Same;
+        }
+        for edits in (0..self.taken).rev() {
+            let at = self.place(edits);
+            let held = at.map_or(now, |at| self.before(db, key, at));
+            if seen == derivation::seen_after(edits, held) {
+                return match at {
+                    Some(at) if held != now => Sight::Moved(at),
+                    _ => Sight::Same,
+                };
+            }
+        }
+        Sight::Gone
+    }
+}
+
+/// How a value read before now compares with what the key holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sight {
+    Same,
+    /// It is the same once the edits from this place in
+    /// [`UnsettledEdits::since`] on are undone.
+    Moved(usize),
+    Gone,
 }
 
 /// What [`Engine::net_moved`] judges a moved fact by.
@@ -5925,6 +6693,8 @@ struct NetMoves<'a> {
     checks: &'a LoopChecks,
     /// What a search adds to [`LoopChecks::settled_early`].
     settled_early: Option<&'a FxHashSet<DerivationId>>,
+    /// What [`StandingReads::holding`] answers.
+    holding: Option<&'a FxHashSet<DerivationId>>,
     edits: &'a UnsettledEdits,
 }
 
@@ -5952,12 +6722,13 @@ impl NetMoves<'_> {
     /// has not run in it yet; or what a loop cleared with its own held on the
     /// way.
     fn settled_before_run(&self, member: DerivationId) -> bool {
-        self.checks.from_before.contains(&member)
+        let evaluator = member.evaluator();
+        self.checks.from_before.contains(&evaluator)
             || self.checks.settled_early.contains(&member)
             || self
                 .settled_early
                 .is_some_and(|settled_early| settled_early.contains(&member))
-            || !self.checks.ran.contains(&member)
+            || !self.checks.ran.contains(&evaluator)
     }
 
     /// Whether a fact `member` of `lp` reads from outside the loop now holds
@@ -5990,6 +6761,24 @@ impl NetMoves<'_> {
             })
     }
 
+    /// Whether the run changed the loop `lp`: a member of it, or a derivation
+    /// that shares a key one writes, is new or read a fact that net-moved.
+    /// What such a loop holds rests on what its members held before the run
+    /// and on the order they ran in, even if that is what it held.
+    fn loop_changed(&self, db: &DbIndex, lp: &[DerivationId]) -> bool {
+        with_co_producers(db, lp.iter().copied())
+            .into_iter()
+            .any(|producer| {
+                (self.checks.is_new(&producer)
+                    && !self
+                        .holding
+                        .is_some_and(|holding| holding.contains(&producer)))
+                    || self.checks.settled_on.get(&producer).is_some_and(|moved| {
+                        moved.iter().any(|moved| self.moved(db, producer, moved))
+                    })
+            })
+    }
+
     /// Whether a fact read from outside `lp` moved under a member of it or
     /// under a derivation that shares a key one writes: such a co-producer
     /// runs and is cleared with the loop, and what the loop holds can rest on
@@ -6007,21 +6796,85 @@ impl NetMoves<'_> {
     }
 }
 
-/// The members among `settled` that a fact net-moved under (see
-/// [`NetMoves::moved`]), checked on worker threads but for query outputs,
+/// What running `id` settles that loops close through: the guesses filed for
+/// a file's local fallbacks, and any other itself.
+fn settled_by(db: &DbIndex, id: DerivationId) -> Vec<DerivationId> {
+    match id.kind {
+        DerivationKind::LocalFallbacks => db.reader_graph().guesses_of(id.file_id).collect(),
+        _ => vec![id],
+    }
+}
+
+/// The fingerprint of everything running `id` produces, as it stands.
+fn outputs_fingerprint(db: &DbIndex, id: DerivationId) -> derivation::Fingerprint {
+    let mut outputs = settled_by(db, id)
+        .into_iter()
+        .flat_map(|settled| db.reader_graph().outputs_of(settled))
+        .map(|key| (derivation::fingerprint_of(key), db.fact_fingerprint(key)))
+        .collect::<Vec<_>>();
+    outputs.sort_unstable();
+    derivation::fingerprint_of(&outputs)
+}
+
+/// The stored types and dynamic fields one derivation wrote when it last ran,
+/// as they stand.
+struct HeldFacts {
+    types: Vec<(FactKey, crate::db_index::StatementType)>,
+    fields: Option<(
+        crate::InFiled<rowan::TextRange>,
+        Vec<crate::db_index::SiteFact>,
+    )>,
+}
+
+impl HeldFacts {
+    fn of(db: &DbIndex, id: DerivationId) -> Self {
+        let types = settled_by(db, id)
+            .into_iter()
+            .flat_map(|settled| db.reader_graph().outputs_of(settled))
+            .filter_map(|key| Some((key.clone(), db.get_type_index().held_type(key)?)))
+            .collect();
+        let fields = (id.kind == DerivationKind::DynamicFieldWrite).then(|| {
+            let site = crate::InFiled::new(id.file_id, id.syntax_id().get_range());
+            let facts = db.get_dynamic_field_index().site_facts(&site);
+            (site, facts)
+        });
+        Self { types, fields }
+    }
+
+    /// Has what the derivation, which just ran again, wrote hold this besides.
+    fn widen(&self, db: &mut DbIndex) {
+        for (key, held) in &self.types {
+            db.get_type_index_mut().widen_type(key, held.clone());
+        }
+        if let Some((site, held)) = &self.fields {
+            db.get_dynamic_field_index_mut().widen_site(site, held);
+        }
+    }
+}
+
+fn held_facts(db: &DbIndex, group: &[DerivationId]) -> FxHashMap<DerivationId, HeldFacts> {
+    group
+        .iter()
+        .map(|id| (*id, HeldFacts::of(db, *id)))
+        .collect()
+}
+
+/// The members among `settled` that a fact `counts` accepts net-moved under
+/// (see [`NetMoves::moved`]), checked on worker threads but for query outputs,
 /// whose fingerprint may compute the query.
 fn net_moved_members<'a>(
     db: &DbIndex,
     moves: &NetMoves<'_>,
     settled: impl Iterator<Item = (&'a DerivationId, &'a Vec<Moved>)>,
-) -> BTreeSet<DerivationId> {
+    counts: impl Fn(&DerivationId, &Moved) -> bool + Sync,
+) -> Vec<DerivationId> {
     let settled = settled.collect::<Vec<_>>();
     let on_queries = |moved: &&Moved| moved.key.is_query_output();
     let on_moved_facts = par::map_ref(&settled, KEYS_PER_JOB, |(member, moved)| {
         moved
             .iter()
             .filter(|moved| !on_queries(moved))
-            .any(|moved| moves.moved(db, **member, moved))
+            .any(|moved| counts(member, moved) && moves.moved(db, **member, moved))
     });
     settled
         .into_iter()
@@ -6031,14 +6884,14 @@ fn net_moved_members<'a>(
                 || moved
                     .iter()
                     .filter(on_queries)
-                    .any(|moved| moves.moved(db, **member, moved))
+                    .any(|moved| counts(member, moved) && moves.moved(db, **member, moved))
         })
         .map(|((member, _), _)| *member)
         .collect()
 }
 
-/// Whether reads of `key` that saw a fingerprint still hold: the value is the
-/// same, or the same once `edits`' moves are undone.
+/// Whether reads of `key` that saw a value (see [`derivation::seen_after`])
+/// still hold: it is the same, or the same once `edits`' moves are undone.
 fn holds<'a>(
     db: &'a DbIndex,
     edits: &'a UnsettledEdits,
@@ -6056,8 +6909,8 @@ fn holds_current<'a>(
 ) -> impl Fn(derivation::Fingerprint) -> bool + 'a {
     let current = std::cell::OnceCell::new();
     move |seen| {
-        seen == *current.get_or_init(&take_current)
-            || edits.undone_to(db, key, seen).next().is_some()
+        let now = *current.get_or_init(&take_current);
+        edits.sight(db, key, now, seen) != Sight::Gone
     }
 }
 
@@ -6076,28 +6929,50 @@ fn holds_current<'a>(
 /// and one checked again before it runs must still be found to need it.
 fn staleness(db: &DbIndex, edits: &UnsettledEdits, id: DerivationId, reason: Reason) -> Staleness {
     let graph = db.reader_graph();
-    if reason == Reason::Changed
-        || graph.is_stale(
-            id,
-            |key| db.fact_fingerprint(key),
-            |key, seen| key.is_stage_rule() || edits.undone_to(db, key, seen).next().is_some(),
-        )
-    {
+    if reason == Reason::Changed || !graph.stands(id) {
         return Staleness::Stale;
     }
-    if edits.is_empty() {
-        return Staleness::Holds;
+    if !edits.is_empty() {
+        return staleness_of_reads(db, edits, id, &graph.recorded_slots(id));
     }
-    let mut moved = graph.recorded_slots(id);
-    moved.retain(|&(slot, seen)| {
-        seen != graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key))
-    });
-    staleness_of_moved(db, edits, id, &moved)
+    let stale = graph.is_stale(
+        id,
+        |key| db.fact_fingerprint(key),
+        |key, _| key.is_stage_rule(),
+    );
+    if stale {
+        Staleness::Stale
+    } else {
+        Staleness::Holds
+    }
+}
+
+/// The reads of `id` that saw another value than their key's current one, with
+/// what each sees now that the edits are followed: that value if the edits
+/// only moved it.
+fn followed_reads(
+    db: &DbIndex,
+    edits: &UnsettledEdits,
+    id: DerivationId,
+) -> Vec<(derivation::KeyIdx, derivation::Fingerprint)> {
+    let graph = db.reader_graph();
+    let reads = graph.recorded_slots(id).into_iter();
+    reads
+        .filter_map(|(slot, seen)| {
+            let key = graph.live_key(slot).filter(|key| !key.is_stage_rule())?;
+            let now = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
+            match edits.sight(db, &HashedKey::new(key.clone()), now, seen) {
+                Sight::Same => None,
+                Sight::Moved(_) => Some((slot, now)),
+                Sight::Gone => Some((slot, derivation::UNSEEN)),
+            }
+        })
+        .collect()
 }
 
 /// [`staleness`] of a reader queued for its reads, of which only those of
-/// `moved` saw another value than their key's current one.
-fn staleness_of_moved(
+/// `reads` may have seen another value than their key's current one.
+fn staleness_of_reads(
     db: &DbIndex,
     edits: &UnsettledEdits,
     id: DerivationId,
@@ -6110,14 +6985,18 @@ fn staleness_of_moved(
         let Some(key) = graph.live_key(slot).filter(|key| !key.is_stage_rule()) else {
             continue;
         };
-        let key = HashedKey::new(key.clone());
-        let mut holding = edits.undone_to(db, &key, seen).peekable();
-        if holding.peek().is_none() {
-            return Staleness::Stale;
+        let now = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
+        if seen == graph.as_seen_now(now) {
+            continue;
         }
-        since.extend(holding);
-        let current = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
-        moved.push((slot, current));
+        match edits.sight(db, &HashedKey::new(key.clone()), now, seen) {
+            Sight::Same => {}
+            Sight::Moved(at) => {
+                since.insert(at);
+                moved.push((slot, now));
+            }
+            Sight::Gone => return Staleness::Stale,
+        }
     }
     if moved.is_empty() {
         return Staleness::Holds;
@@ -6287,7 +7166,7 @@ fn run_task_on_worker(
                         let place = committed.recorded.len();
                         committed
                             .recorded
-                            .push(member.kind.closes_loops() && recorded_before);
+                            .push(member.kind.settles_loops() && recorded_before);
                         if !touched.is_empty() {
                             let moved = moved_in_task(&db, frozen, &recorder, &written, *member);
                             committed
@@ -6413,6 +7292,11 @@ fn run_task_on_worker(
                             continue;
                         }
                         let member = plan.groups[idx].members[0];
+                        // Only its last run is filed, and its record keeps
+                        // what each one read.
+                        if frozen.reader_graph().keeps_reads(&member) {
+                            continue;
+                        }
                         let written_by_another = |key: &HashedKey| {
                             primary_writer_group
                                 .get(key)
@@ -6516,7 +7400,7 @@ fn run_task_on_worker(
                 let base_place = committed.recorded.len();
                 for member in &run.members {
                     committed.recorded.push(
-                        member.kind.closes_loops() && frozen.reader_graph().contains(*member),
+                        member.kind.settles_loops() && frozen.reader_graph().contains(*member),
                     );
                 }
                 for (member_idx, key, seen) in std::mem::take(&mut per_group_moved[idx]) {
@@ -6691,12 +7575,14 @@ fn moved_in_task(
     if !member.kind.closes_loops() || written.is_empty() {
         return Vec::new();
     }
-    frozen
-        .reader_graph()
+    let graph = frozen.reader_graph();
+    graph
         .reads_among(member, written)
         .filter(|(slot, key, seen)| {
             !key.is_stage_rule()
-                && recorder.slot_fingerprint(*slot, |state| fingerprint_in_task(db, state)) != *seen
+                && graph.as_seen_now(
+                    recorder.slot_fingerprint(*slot, |state| fingerprint_in_task(db, state)),
+                ) != *seen
         })
         .map(|(_, key, seen)| (HashedKey::new(key.clone()), seen))
         .collect()
@@ -7007,36 +7893,16 @@ fn cold_group_already_canonical(
 /// among `moved`, unless it is read from in turn.
 fn latest_upstream(
     db: &DbIndex,
-    loops: &[ClearedLoop],
+    loops: &[(&[DerivationId], usize)],
     moved: &FxHashSet<HashedKey>,
     stop: &derivation::Stop,
 ) -> Vec<Option<usize>> {
-    let loops = loops
-        .iter()
-        .map(|lp| (lp.members.as_slice(), lp.wave))
-        .collect::<Vec<_>>();
     db.reader_graph().latest_upstream_loops(
-        &loops,
+        loops,
         moved,
         |kind| !matches!(kind, DerivationKind::Source | DerivationKind::Diagnostics),
         stop,
     )
-}
-
-/// The one of the items joined with `at` that stands for them all.
-fn joined_with(joined: &mut [usize], mut at: usize) -> usize {
-    while joined[at] != at {
-        joined[at] = joined[joined[at]];
-        at = joined[at];
-    }
-    at
-}
-
-/// Joins the items joined with `left` and those joined with `right`.
-fn join(joined: &mut [usize], left: usize, right: usize) {
-    let left = joined_with(joined, left);
-    let right = joined_with(joined, right);
-    joined[right] = left;
 }
 
 /// `ids` and the derivations that share a key one of them writes: a loop
@@ -7044,8 +7910,8 @@ fn join(joined: &mut [usize], left: usize, right: usize) {
 fn with_co_producers(
     db: &DbIndex,
     ids: impl IntoIterator<Item = DerivationId>,
-) -> BTreeSet<DerivationId> {
-    db.reader_graph().co_producers_of(ids).into_iter().collect()
+) -> Vec<DerivationId> {
+    db.reader_graph().co_producers_of(ids)
 }
 
 /// `id` and every derivation that shares a primary output key with it,
@@ -7059,9 +7925,18 @@ fn scopeguard_lent_keys() -> impl Drop {
     OnDrop(derivation::forget_lent_keys)
 }
 
-/// How often one derivation may run on the index within one stage before
+/// How often one derivation runs on the index within one stage before
+/// [`Engine::admit_run`] follows what it produces, and how often that changes
+/// before the types it stores widen.
+const WIDENS_AFTER: u16 = 8;
+
+/// How often what one derivation produces may change from then on before
 /// [`Engine::admit_run`] takes it that the facts it reads do not settle.
-const MAX_INDEX_RUNS: u16 = 16;
+const MAX_TURNS: usize = 3 * WIDENS_AFTER as usize;
+
+/// How often one derivation may run on the index within one stage, changing
+/// what it produces or not.
+const MAX_INDEX_RUNS: u16 = 32 * WIDENS_AFTER;
 
 /// The queued entries one worker superstep takes at most, short of a file's:
 /// its tasks' forks and recordings live until it installs them, so this
@@ -7162,9 +8037,11 @@ fn resolve_slots<'k>(
 }
 
 /// The recorded reads of each reader `wanted` that saw another value than
-/// the current one of a key of `keys`, by slot, with what the reader saw.
+/// the current one of a key of `keys`, or that value where `edits` moved it
+/// from, by slot, with what the reader saw.
 fn moved_reads_of(
     db: &DbIndex,
+    edits: &UnsettledEdits,
     keys: &FxHashSet<HashedKey>,
     wanted: impl Fn(DerivationId) -> bool + Sync,
 ) -> FxHashMap<DerivationId, Vec<(derivation::KeyIdx, derivation::Fingerprint)>> {
@@ -7182,7 +8059,9 @@ fn moved_reads_of(
         }
         let current = graph.slot_fingerprint(slot, |key| db.fact_fingerprint(key));
         let readers = graph
-            .stale_readers_seen_slot(slot, |seen| seen == current)
+            .stale_readers_seen_slot(slot, |seen| {
+                edits.sight(db, key, current, seen) == Sight::Same
+            })
             .filter(|(reader, _)| wanted(*reader))
             .collect::<Vec<_>>();
         (!readers.is_empty()).then_some((slot, readers))
@@ -7204,7 +8083,7 @@ pub(crate) struct StaleCheck {
     /// The files whose diagnostics read a fact that moved in the run.
     files: Vec<crate::FileId>,
     /// Every key the run touched, unless it did not note them from the start.
-    touched: Option<std::sync::Arc<FxHashSet<HashedKey>>>,
+    touched: Option<Arc<FxHashSet<HashedKey>>>,
 }
 
 impl StaleCheck {
@@ -7229,7 +8108,7 @@ impl StaleCheck {
             return stale.into_iter().flatten().collect();
         };
         let files = self.files.iter().copied().collect::<FxHashSet<_>>();
-        let moved = moved_reads_of(db, &touched, |reader| {
+        let moved = moved_reads_of(db, &UnsettledEdits::default(), &touched, |reader| {
             reader.kind == DerivationKind::Diagnostics && files.contains(&reader.file_id)
         });
         let stale = par::map(self.files, |file_id| {
@@ -7785,11 +8664,63 @@ print(tuned{index})"
 
         let settled = engine.run(db, &Feedback, Slice::Whole);
 
-        let runs = i64::from(MAX_INDEX_RUNS);
-        assert_eq!(
-            (settled, integer(db, COPIED), integer(db, WRITTEN)),
-            (true, runs, runs)
-        );
+        assert!(settled);
+        assert!(integer(db, WRITTEN) >= MAX_TURNS as i64);
+        assert_eq!(integer(db, COPIED), integer(db, WRITTEN));
+    }
+
+    /// Two statements in a loop that disagree: the reader stores into `COPIED`
+    /// the one of two types `WRITTEN` does not hold, and the writer copies it
+    /// into `WRITTEN`.
+    struct Dispute;
+
+    impl Recipe for Dispute {
+        fn evaluate(&self, db: &mut DbIndex, id: DerivationId) {
+            let held = |position| {
+                db.get_type_index()
+                    .get_type_cache(&owner(position))
+                    .map(|cache| cache.as_type().clone())
+            };
+            if id == statement(READER) {
+                let other = match held(WRITTEN) {
+                    Some(LuaType::Integer) => LuaType::String,
+                    _ => LuaType::Integer,
+                };
+                bind(db, COPIED, other);
+            } else if let Some(copied) = held(COPIED) {
+                bind(db, WRITTEN, copied);
+            }
+        }
+
+        fn splits(&self, _: DerivationKind) -> bool {
+            false
+        }
+
+        fn compute(&self, _: &DbIndex, _: DerivationId) -> Box<dyn std::any::Any + Send> {
+            unreachable!("a dispute does not split")
+        }
+
+        fn apply(&self, _: &mut DbIndex, _: DerivationId, _: Box<dyn std::any::Any + Send>) {
+            unreachable!("a dispute does not split")
+        }
+    }
+
+    #[test]
+    fn a_loop_whose_rules_take_turns_settles_on_every_type_they_take() {
+        let both = LuaType::from_inferred_vec(vec![LuaType::Integer, LuaType::String]);
+        for first in [[READER, WRITER], [WRITER, READER]] {
+            let mut ws = VirtualWorkspace::new();
+            let db = ws.get_db_mut();
+            let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
+            for start in first {
+                engine.changed(statement(start));
+            }
+            engine.open(db);
+
+            let settled = engine.run(db, &Dispute, Slice::Whole);
+
+            assert_eq!((settled, copied(db)), (true, Some(both.clone())));
+        }
     }
 
     #[test]
@@ -7934,7 +8865,8 @@ print(tuned{index})"
         };
         engine
             .moved_from
-            .insert(second, vec![Moved::new(moved_key(1).into_key(), 7, false)]);
+            .of(second)
+            .push(Moved::new(moved_key(1).into_key(), 7, false));
         let mut moved = vec![
             (0, moved_key(0), 1),
             (1, moved_key(1), 2),
@@ -8480,7 +9412,7 @@ print(tuned{index})"
         assert!(
             engine
                 .moved_from
-                .get(&statement(READER))
+                .get(statement(READER))
                 .is_some_and(|moved| moved.iter().any(|entry| matches!(
                     &entry.key,
                     FactKey::MemberOwnerMap(_)
@@ -8838,9 +9770,7 @@ function holder.receiver:Use() end
         let (mut ws, recipe, _, statements) = relay_workspace();
         let db = ws.get_db_mut();
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
-        engine.interrupt_with(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            interrupted,
-        )));
+        engine.interrupt_with(Arc::new(std::sync::atomic::AtomicBool::new(interrupted)));
         for id in &statements {
             engine.changed(*id);
         }
@@ -8917,9 +9847,7 @@ function holder.receiver:Use() end
         let (mut ws, recipe, _, statements) = relay_workspace();
         let db = ws.get_db_mut();
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
-        engine.interrupt_with(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            false,
-        )));
+        engine.interrupt_with(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         engine.detach_supersteps();
         for id in &statements {
             engine.changed(*id);
@@ -9626,7 +10554,7 @@ function holder.receiver:Use() end
         let mut warm = recipe.settled_from("old");
         let db = warm.get_db_mut();
         let mut engine = Engine::new(derivation::EditMaps::default(), Schedule::Canonical);
-        let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
         engine.interrupt_with(interrupt.clone());
         engine.detach_supersteps();
         move_input(db, &mut engine, "new");
@@ -10277,8 +11205,9 @@ function holder.receiver:Use() end
 
     #[test]
     fn a_loop_keeps_nothing_of_a_value_an_outside_fact_held_on_the_way() {
-        /// `first` and `second` read each other, and `first` a fact another
-        /// file writes, which holds another value once `root` ran.
+        /// The first two statements of `file` read each other, and the first a
+        /// fact `outside` writes, which holds another value once the local
+        /// fallbacks of `outside` guessed one.
         struct ReplacedFact {
             file: FileId,
             outside: FileId,
@@ -10296,7 +11225,10 @@ function holder.receiver:Use() end
                         .map(|cache| cache.as_type().clone())
                         .filter(|typ| !typ.is_unknown())
                 };
-                let at = u32::from(id.syntax_id().get_range().start());
+                let at = match id.kind {
+                    DerivationKind::LocalFallbacks => 30,
+                    _ => u32::from(id.syntax_id().get_range().start()),
+                };
                 let value = match at {
                     0 => match (held(self.outside, 20), held(self.file, 10)) {
                         (Some(outside), Some(looped)) if outside != looped => {
@@ -10326,40 +11258,26 @@ function holder.receiver:Use() end
             }
         }
 
-        let cases = [
-            (DerivationKind::LocalStat, DerivationKind::LocalFallbacks),
-            (
-                DerivationKind::DynamicFieldWrite,
-                DerivationKind::LocalFallbacks,
-            ),
-        ];
-        for (first, root) in cases {
+        for first in [DerivationKind::LocalStat, DerivationKind::DynamicFieldWrite] {
             for schedule in [Schedule::Canonical, Schedule::Reversed] {
                 let mut ws = VirtualWorkspace::new();
                 let file = ws.def_file("lua/autorun/a.lua", "local a = 1\n");
                 let outside = ws.def_file("lua/autorun/b.lua", "local b = 1\n");
-                let of_kind = |kind, file_id, start| {
-                    let mut id = statement_in(file_id, start);
-                    id.kind = kind;
-                    id
-                };
                 let db = ws.get_db_mut();
                 let mut engine = Engine::new(derivation::EditMaps::default(), schedule);
-                engine.changed(of_kind(first, file, 0));
+                let mut looped = statement_in(file, 0);
+                looped.kind = first;
+                engine.changed(looped);
                 engine.changed(statement_in(file, 10));
                 engine.changed(statement_in(outside, 20));
-                engine.changed(of_kind(root, outside, 30));
+                engine.changed(DerivationId::local_fallbacks(outside));
                 engine.open(db);
                 assert!(engine.run(db, &ReplacedFact { file, outside }, Slice::Whole));
                 let settled = db
                     .get_type_index()
                     .get_type_cache(&owner_in(file, 0))
                     .map(|cache| cache.as_type().clone());
-                assert_eq!(
-                    settled,
-                    Some(text("settled")),
-                    "{first:?} {root:?} {schedule:?}"
-                );
+                assert_eq!(settled, Some(text("settled")), "{first:?} {schedule:?}");
             }
         }
     }

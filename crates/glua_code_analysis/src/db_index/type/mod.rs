@@ -1649,15 +1649,23 @@ pub struct LuaTypeIndex {
     /// what the statements writing each left there: readers see the fallback,
     /// a statement's write lands underneath it, and a reset of the fallbacks
     /// restores it. See [`derivation::writes_fallback_of`].
-    fallbacks: CowShards<FileId, HashMap<CompactTypeOwner, StatementType>>,
+    fallbacks: CowShards<FileId, HashMap<CompactTypeOwner, FallbackCover>>,
 }
 
 /// What the statements writing an owner's type left there, under the type a
 /// local fallback published over it.
 #[derive(Debug, Clone, Default, PartialEq, Hash)]
-struct StatementType {
+pub(crate) struct StatementType {
     cache: Option<LuaTypeCache>,
     metadata: Option<LuaTypeFactMetadata>,
+}
+
+/// A type a local fallback published over what the statements left.
+#[derive(Debug, Clone, PartialEq)]
+struct FallbackCover {
+    statement: StatementType,
+    /// Reads of the published type.
+    read: derivation::FactRead,
 }
 
 /// The fact holding the type `owner`'s statements wrote.
@@ -1667,12 +1675,11 @@ fn statement_fact(owner: &LuaTypeOwner) -> crate::LostFact {
 
 /// Notes a write of `owner`'s stored type. A file's local fallbacks move it
 /// without producing it: what they publish over the statements is theirs, a
-/// [`FactKey::TypeFallbacks`], and the statements stay its producers.
+/// [`FactKey::type_fallback`], and the statements stay its producers.
 fn note_type_written(owner: &LuaTypeOwner) {
-    let file_id = owner.get_file_id();
-    if derivation::writes_fallback_of(file_id) {
+    if derivation::writes_fallback_of(owner.get_file_id()) {
         derivation::rehoming(|| derivation::note_write(|| FactKey::type_cache(owner)));
-        derivation::note_write(|| FactKey::TypeFallbacks(file_id));
+        derivation::note_write(|| FactKey::type_fallback(owner));
     } else {
         derivation::note_write(|| FactKey::type_cache(owner));
     }
@@ -3104,31 +3111,40 @@ impl LuaTypeIndex {
     /// behalf of a caller goes through here. The write paths compare against
     /// what they write over directly: it is not something they depend on.
     ///
-    /// An evaluation computing `owner`'s type again reads what the statements
-    /// left under a fallback covering it: a statement reads the type the
-    /// others write, never the guess made from it.
+    /// A type a fallback covers is read as that fallback's, except by an
+    /// evaluation computing `owner`'s type again, which reads what the
+    /// statements left under it: a statement reads the type the others write,
+    /// never the guess made from it.
     fn read_type<const WITH_METADATA: bool>(
         &self,
         owner: &LuaTypeOwner,
     ) -> (Option<&LuaTypeCache>, Option<&LuaTypeFactMetadata>) {
         let key = CompactTypeOwner::from_owner(owner);
         let stored = self.types.get(&key);
-        if let Some(stored) = stored {
-            if !stored.read.note(
-                || FactKey::type_cache(owner),
-                |key| key.matches_type_owner(owner),
-            ) {
-                derivation::note_type_cache_read(owner);
-            }
-        } else {
-            derivation::note_type_cache_read(owner);
-        }
-        let statement = self.statement_type(owner).filter(|_| {
-            stored.map_or_else(
+        let cover = self.fallback_cover(owner);
+        let recomputes = cover.is_some()
+            && stored.map_or_else(
                 || derivation::recomputes(FactKey::type_cache(owner)),
                 |stored| stored.read.recomputes(owner),
+            );
+        if let Some(cover) = cover
+            && !recomputes
+        {
+            if !cover.read.note(
+                || FactKey::type_fallback(owner),
+                |key| key.matches_fallback_owner(owner),
+            ) {
+                derivation::note_read(|| FactKey::type_fallback(owner));
+            }
+        } else if !stored.is_some_and(|stored| {
+            stored.read.note(
+                || FactKey::type_cache(owner),
+                |key| key.matches_type_owner(owner),
             )
-        });
+        }) {
+            derivation::note_type_cache_read(owner);
+        }
+        let statement = cover.filter(|_| recomputes).map(|cover| &cover.statement);
         let metadata = match statement {
             Some(statement) => statement.metadata.as_ref(),
             None if WITH_METADATA || (stored.is_some() && derivation::tracks_fallback_reads()) => {
@@ -3153,15 +3169,19 @@ impl LuaTypeIndex {
         }
     }
 
-    /// What the statements left under the fallback covering `owner`, if one
-    /// does.
-    fn statement_type(&self, owner: &LuaTypeOwner) -> Option<&StatementType> {
+    fn fallback_cover(&self, owner: &LuaTypeOwner) -> Option<&FallbackCover> {
         let key = CompactTypeOwner::from_owner(owner);
         self.fallbacks.get(&owner.get_file_id())?.get(&key)
     }
 
+    /// What the statements left under the fallback covering `owner`, if one
+    /// does.
+    fn statement_type(&self, owner: &LuaTypeOwner) -> Option<&StatementType> {
+        self.fallback_cover(owner).map(|cover| &cover.statement)
+    }
+
     pub(crate) fn has_fallback_cover(&self, owner: &LuaTypeOwner) -> bool {
-        self.statement_type(owner).is_some()
+        self.fallback_cover(owner).is_some()
     }
 
     /// Lands a write of `owner`'s type under the fallback covering it, unless
@@ -3214,11 +3234,14 @@ impl LuaTypeIndex {
         if let Some(cache) = &statement.cache {
             self.cache_refs.add(file_id, cache.as_type());
         }
-        self.fallbacks
-            .entry(file_id)
-            .or_default()
-            .insert(key, statement);
-        derivation::note_write(|| FactKey::TypeFallbacks(file_id));
+        self.fallbacks.entry(file_id).or_default().insert(
+            key,
+            FallbackCover {
+                statement,
+                read: derivation::FactRead::default(),
+            },
+        );
+        derivation::note_write(|| FactKey::type_fallback(owner));
     }
 
     /// Keeps [`Self::derived_call_types`] in step with a write of `owner`'s
@@ -3251,7 +3274,7 @@ impl LuaTypeIndex {
     fn set_statement_type(&mut self, owner: &LuaTypeOwner, written: StatementType) {
         let file_id = owner.get_file_id();
         let key = CompactTypeOwner::from_owner(owner);
-        let Some(statement) = self
+        let Some(FallbackCover { statement, .. }) = self
             .fallbacks
             .get_mut(&file_id)
             .and_then(|covered| covered.get_mut(&key))
@@ -3272,27 +3295,96 @@ impl LuaTypeIndex {
         derivation::note_write(|| FactKey::type_cache(owner));
     }
 
-    /// Drops the types `file_id`'s local fallbacks published, restoring what
-    /// the statements left under each.
-    pub(crate) fn retract_fallbacks(&mut self, file_id: FileId) {
-        let Some(covered) = self.fallbacks.remove(&file_id) else {
+    /// What the stored type `key` names holds: for a
+    /// [`FactKey::type_fallback`] the published type, and for a
+    /// [`FactKey::type_cache`] what the statements left, under a fallback too.
+    pub(crate) fn held_type(&self, key: &FactKey) -> Option<StatementType> {
+        if let FactKey::MemberCollection(member_id) = key {
+            let base = self.member_collection_bases.get(&member_id.to_id())?;
+            return Some(StatementType {
+                cache: Some(LuaTypeCache::InferType(base.clone())),
+                metadata: None,
+            });
+        }
+        let owner = match key.as_fallback_owner() {
+            Some(owner) if self.has_fallback_cover(&owner) => owner,
+            Some(_) => return None,
+            None => {
+                let owner = key.as_type_owner()?;
+                if let Some(statement) = self.statement_type(&owner) {
+                    return Some(statement.clone());
+                }
+                owner
+            }
+        };
+        let key = CompactTypeOwner::from_owner(&owner);
+        Some(StatementType {
+            cache: Some(self.types.get(&key)?.cache.clone()),
+            metadata: self.fact_metadata.get(&key).cloned(),
+        })
+    }
+
+    /// Has the inferred type `key` names, just written, hold what it held
+    /// `before` besides.
+    pub(crate) fn widen_type(&mut self, key: &FactKey, before: StatementType) {
+        let now = self.held_type(key).unwrap_or_default();
+        let Some(LuaTypeCache::InferType(held)) = before.cache else {
             return;
         };
-        derivation::note_write(|| FactKey::TypeFallbacks(file_id));
-        let mut covered = covered
-            .into_iter()
-            .map(|(key, statement)| (key.to_owner(), statement))
-            .collect::<Vec<_>>();
-        covered.sort_by(|(left, _), (right, _)| left.stable_cmp(right));
-        for (owner, statement) in covered {
-            if let Some(cache) = &statement.cache {
-                self.cache_refs.remove(file_id, cache.as_type());
+        let typ = match &now.cache {
+            Some(LuaTypeCache::DocType(_)) => return,
+            Some(LuaTypeCache::InferType(written)) => {
+                LuaType::from_inferred_vec(vec![held, written.clone()])
             }
-            self.restore_type(
-                &owner,
-                statement.cache.map(|cache| (cache, statement.metadata)),
-            );
+            None => held,
+        };
+        if let FactKey::MemberCollection(member_id) = key {
+            self.set_member_collection_base(member_id.to_id(), Some(typ));
+            return;
         }
+        let cache = LuaTypeCache::InferType(typ);
+        let metadata = before.metadata.or_else(|| now.metadata.clone());
+        if now.cache.as_ref() == Some(&cache) && now.metadata == metadata {
+            return;
+        }
+        let Some(owner) = key.as_type_owner().or_else(|| key.as_fallback_owner()) else {
+            return;
+        };
+        match metadata {
+            Some(metadata) => {
+                self.force_bind_type_fact(owner, cache, metadata);
+            }
+            None => self.force_bind_type(owner, cache),
+        }
+    }
+
+    /// Drops the type a local fallback published for `owner`, restoring what
+    /// the statements left under it.
+    pub(crate) fn retract_fallback(&mut self, owner: &LuaTypeOwner) {
+        let Some(statement) = self.remove_fallback_cover(owner) else {
+            return;
+        };
+        if let Some(cache) = &statement.cache {
+            self.cache_refs.remove(owner.get_file_id(), cache.as_type());
+        }
+        self.restore_type(
+            owner,
+            statement.cache.map(|cache| (cache, statement.metadata)),
+        );
+    }
+
+    fn remove_fallback_cover(&mut self, owner: &LuaTypeOwner) -> Option<StatementType> {
+        let file_id = owner.get_file_id();
+        if !self.has_fallback_cover(owner) {
+            return None;
+        }
+        let covered = self.fallbacks.get_mut(&file_id)?;
+        let cover = covered.remove(&CompactTypeOwner::from_owner(owner))?;
+        if covered.is_empty() {
+            self.fallbacks.remove(&file_id);
+        }
+        derivation::note_write(|| FactKey::type_fallback(owner));
+        Some(cover.statement)
     }
 
     /// Keeps a declaration write that reproduced a contextual fallback from
@@ -3302,12 +3394,12 @@ impl LuaTypeIndex {
         owner: LuaTypeOwner,
         cache: LuaTypeCache,
     ) -> bool {
-        derivation::note_read(|| FactKey::TypeFallbacks(owner.get_file_id()));
         derivation::note_type_cache_read(&owner);
-        let key = CompactTypeOwner::from_owner(&owner);
-        if self.statement_type(&owner).is_none() {
+        if !self.has_fallback_cover(&owner) {
             return false;
         }
+        derivation::note_read(|| FactKey::type_fallback(&owner));
+        let key = CompactTypeOwner::from_owner(&owner);
         let Some(stored) = self.types.get(&key) else {
             return false;
         };
@@ -3715,7 +3807,9 @@ impl LuaTypeIndex {
             let file_fallbacks = self.fallbacks.get(&owner_file_id);
             let check_rebuilt = owner_file_id == remap.file_id && !rebuilt.is_empty();
             for (key, cache) in self.types.file_entries(owner_file_id) {
-                let statement = file_fallbacks.and_then(|fb| fb.get(key));
+                let statement = file_fallbacks
+                    .and_then(|covered| covered.get(key))
+                    .map(|cover| &cover.statement);
                 let stmt_res = statement
                     .and_then(|s| s.cache.as_ref())
                     .map(|c| remap_identities_in_type(c.as_type(), remap));
@@ -3765,6 +3859,7 @@ impl LuaTypeIndex {
         }
         updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (owner, new_cache) in updates {
+            derivation::note_write(|| self.visible_type_fact(&owner).key);
             self.insert_type_cache(owner, new_cache);
         }
         let mut collection_updates = Vec::new();
@@ -3805,12 +3900,11 @@ impl LuaTypeIndex {
         lost
     }
 
-    /// The fact holding `owner`'s visible type: its file's local fallbacks
-    /// when they cover it, else the type the statements wrote.
+    /// The fact holding `owner`'s visible type: the local fallback covering
+    /// it, if one does, else the type the statements wrote.
     fn visible_type_fact(&self, owner: &LuaTypeOwner) -> crate::LostFact {
-        if self.statement_type(owner).is_some() {
-            let file_id = owner.get_file_id();
-            crate::LostFact::new(file_id, FactKey::TypeFallbacks(file_id))
+        if self.has_fallback_cover(owner) {
+            crate::LostFact::new(owner.get_file_id(), FactKey::type_fallback(owner))
         } else {
             statement_fact(owner)
         }
@@ -3887,7 +3981,7 @@ impl LuaTypeIndex {
         // Ordered by a real key rather than hash-map iteration order.
         metadata_updates.sort_by(|left, right| left.0.stable_cmp(&right.0));
         for (owner, metadata) in metadata_updates {
-            derivation::note_write(|| FactKey::type_cache(&owner));
+            derivation::note_write(|| self.visible_type_fact(&owner).key);
             let key = CompactTypeOwner::from_owner(&owner);
             self.keep_source_type(&key);
             self.fact_metadata.insert(key, metadata);
@@ -4057,16 +4151,22 @@ impl LuaTypeIndex {
             let Some(cache) = self.types.get(&compact) else {
                 return derivation::ABSENT;
             };
-            let metadata = self.fact_metadata.get(&compact);
-            // What the statements left under a fallback moves the key
-            // too: the fallback was guessed from it.
-            return match self.statement_type(&owner).filter(|statement| {
-                statement.cache.as_ref() != Some(&cache.cache)
-                    || statement.metadata.as_ref() != metadata
-            }) {
-                Some(statement) => derivation::fingerprint_of(&(cache, metadata, statement)),
-                None => derivation::fingerprint_of(&(cache, metadata)),
+            // Under a fallback the key holds what the statements left: the
+            // fallback was guessed from it, and is a fact of its own.
+            return match self.statement_type(&owner) {
+                Some(statement) => derivation::fingerprint_of(&(true, statement)),
+                None => derivation::fingerprint_of(&(cache, self.fact_metadata.get(&compact))),
             };
+        }
+        if let Some(owner) = key.as_fallback_owner() {
+            if !self.has_fallback_cover(&owner) {
+                return derivation::ABSENT;
+            }
+            let compact = CompactTypeOwner::from_owner(&owner);
+            return derivation::fingerprint_of(&(
+                self.types.get(&compact),
+                self.fact_metadata.get(&compact),
+            ));
         }
         match key {
             FactKey::CallTypes(file_id) => {
@@ -4083,23 +4183,6 @@ impl LuaTypeIndex {
             FactKey::InferenceEvents(file_id) => {
                 let events = self.inference_events(*file_id);
                 derivation::fingerprint_opt((!events.is_empty()).then_some(&events))
-            }
-            FactKey::TypeFallbacks(file_id) => {
-                self.fallbacks
-                    .get(file_id)
-                    .map_or(derivation::ABSENT, |covered| {
-                        covered
-                            .keys()
-                            .fold(derivation::ABSENT, |sum, compact| {
-                                let owner = compact.to_owner();
-                                sum.wrapping_add(derivation::fingerprint_of(&(
-                                    &owner,
-                                    self.types.get(compact),
-                                    self.fact_metadata.get(compact),
-                                )))
-                            })
-                            .max(1)
-                    })
             }
             FactKey::DefinitionFact(definition) => {
                 derivation::fingerprint_opt(self.definition_facts.get(definition.as_ref()))
@@ -4677,8 +4760,13 @@ impl LuaTypeIndex {
             }
         }
 
-        if self.fallbacks.remove(&file_id).is_some() {
-            derivation::note_write(|| FactKey::TypeFallbacks(file_id));
+        for key in self
+            .fallbacks
+            .remove(&file_id)
+            .iter()
+            .flat_map(HashMap::keys)
+        {
+            derivation::note_write(|| FactKey::type_fallback(&key.to_owner()));
         }
         let type_owners: Vec<CompactTypeOwner> = self
             .types
@@ -4764,8 +4852,8 @@ impl LuaTypeIndex {
         for owner in self.types.keys() {
             derivation::note_write(|| FactKey::type_cache(&owner.to_owner()));
         }
-        for file_id in self.fallbacks.keys() {
-            derivation::note_write(|| FactKey::TypeFallbacks(*file_id));
+        for key in self.fallbacks.values().flat_map(HashMap::keys) {
+            derivation::note_write(|| FactKey::type_fallback(&key.to_owner()));
         }
         for file_id in self
             .fact_refs_by_file

@@ -1059,6 +1059,11 @@ fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
         ended.rare.as_ref().is_none_or(|rare| rare.reads.is_empty()),
         "worker reads bypassed its registry"
     );
+    for guess in ended.rare.iter_mut().flat_map(|rare| &mut rare.guesses) {
+        for slot in &mut guess.reads {
+            *slot = slots[*slot as usize];
+        }
+    }
     if let Some(log_handle) = &ended.log_handle
         && Arc::strong_count(log_handle) > 1
     {

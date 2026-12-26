@@ -1081,7 +1081,7 @@ impl VirtualWorkspace {
         stale
     }
 
-    /// The derivations of a file that name no node of its current text.
+    /// The derivations of a file that name nothing in its current text.
     #[cfg(test)]
     pub fn phantom_derivations(&self) -> Vec<crate::db_index::derivation::DerivationId> {
         use crate::db_index::derivation::DerivationKind;
@@ -1096,13 +1096,22 @@ impl VirtualWorkspace {
                         crate::LuaSignatureId::new(id.file_id, id.syntax_id().get_range().start());
                     return db.get_signature_index().get(&signature_id).is_none();
                 }
-                db.get_vfs()
-                    .get_syntax_tree(&id.file_id)
-                    .is_none_or(|tree| {
-                        id.syntax_id()
-                            .to_node_from_root(&tree.get_red_root())
+                let Some(tree) = db.get_vfs().get_syntax_tree(&id.file_id) else {
+                    return true;
+                };
+                match id.kind {
+                    DerivationKind::LocalFallbacks => false,
+                    DerivationKind::LocalGuess => {
+                        let position = id.syntax_id().get_range().start();
+                        db.get_decl_index()
+                            .get_decl(&crate::LuaDeclId::new(id.file_id, position))
                             .is_none()
-                    })
+                    }
+                    _ => id
+                        .syntax_id()
+                        .to_node_from_root(&tree.get_red_root())
+                        .is_none(),
+                }
             })
             .collect::<Vec<_>>();
         phantoms.sort();

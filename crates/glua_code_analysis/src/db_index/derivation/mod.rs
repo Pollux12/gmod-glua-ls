@@ -8,6 +8,7 @@
 
 mod frames;
 mod graph;
+mod guesses;
 mod key_index;
 mod parts;
 mod positions;
@@ -82,6 +83,7 @@ impl std::fmt::Debug for dyn DerivedFact {
 }
 pub(crate) use graph::SourceRecord;
 pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph, Stop};
+pub use guesses::{claim_guess, guess_scope};
 pub(crate) use parts::{KeptReads, ReadParts};
 pub use parts::{Parts, charge_parts};
 pub use positions::{
@@ -464,9 +466,13 @@ pub enum FactKey {
     /// Which of a file's calls hold a type its source layer did not write:
     /// what a derivation of the file itself reads for a call that holds none.
     CallTypes(FileId),
-    /// The types a file's local fallbacks published over what its statements
-    /// left (see [`writes_fallback_of`]).
-    TypeFallbacks(FileId),
+    /// The type its file's local fallbacks published for a declaration over
+    /// what its statements left (see [`writes_fallback_of`]).
+    TypeFallbackDecl(LuaDeclId),
+    /// [`Self::TypeFallbackDecl`] for a member.
+    TypeFallbackMember(CompactMemberId),
+    /// [`Self::TypeFallbackDecl`] for a syntax id.
+    TypeFallbackSyntax(CompactSyntaxId),
     /// The inference events reported in a file, whichever file holds the type
     /// that carries each.
     InferenceEvents(FileId),
@@ -885,6 +891,27 @@ impl FactKey {
         }
     }
 
+    /// The type a local fallback published for `owner`.
+    pub fn type_fallback(owner: &LuaTypeOwner) -> Self {
+        match owner {
+            LuaTypeOwner::Decl(id) => Self::TypeFallbackDecl(*id),
+            LuaTypeOwner::Member(id) => Self::TypeFallbackMember(CompactMemberId::from_id(*id)),
+            LuaTypeOwner::SyntaxId(id) => {
+                Self::TypeFallbackSyntax(CompactSyntaxId::from_in_filed(id.clone()))
+            }
+        }
+    }
+
+    /// The owner a [`Self::type_fallback`] key names.
+    pub fn as_fallback_owner(&self) -> Option<LuaTypeOwner> {
+        match self {
+            Self::TypeFallbackDecl(id) => Some(LuaTypeOwner::Decl(*id)),
+            Self::TypeFallbackMember(id) => Some(LuaTypeOwner::Member(id.to_id())),
+            Self::TypeFallbackSyntax(id) => Some(LuaTypeOwner::SyntaxId(id.to_in_filed())),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn matches_type_owner(&self, owner: &LuaTypeOwner) -> bool {
         self.as_type_owner().as_ref() == Some(owner)
@@ -1134,6 +1161,17 @@ pub const ABSENT: Fingerprint = 0;
 /// known: no value fingerprints to it, so the read never holds.
 pub const UNSEEN: Fingerprint = Fingerprint::MAX;
 
+/// What a read that saw a value fingerprinting to `held` is told to have seen,
+/// if `edits` of those a re-analysis took in came before it. A fingerprint
+/// alone does not tell a value naming a position before an edit from one that
+/// names what the edit put there.
+pub fn seen_after(edits: u32, held: Fingerprint) -> Fingerprint {
+    if edits == 0 || held == ABSENT || held == UNSEEN {
+        return held;
+    }
+    fingerprint_of(&(held, edits))
+}
+
 /// The fingerprint of a present value; never [`ABSENT`]. Fx hashes are
 /// nearly linear in their input words, so the hash is mixed before use: a
 /// wrapping sum of fingerprints would otherwise take equal steps for unequal
@@ -1239,6 +1277,12 @@ impl FactKey {
         matches!(self, Self::ReceiverAuthority(_) | Self::CallbackParams(_))
     }
 
+    /// Whether the key holds the type a local fallback published for `owner`.
+    #[inline]
+    pub fn matches_fallback_owner(&self, owner: &LuaTypeOwner) -> bool {
+        self.as_fallback_owner().as_ref() == Some(owner)
+    }
+
     /// Whether the key holds one value that writes overwrite, as opposed to a
     /// view other keys determine (a member slot is the members filed under
     /// it; a scan is every entry) or a set that writers add to independently
@@ -1252,7 +1296,9 @@ impl FactKey {
             K::TypeCacheDecl(_)
                 | K::TypeCacheMember(_)
                 | K::TypeCacheSyntax(_)
-                | K::TypeFallbacks(_)
+                | K::TypeFallbackDecl(_)
+                | K::TypeFallbackMember(_)
+                | K::TypeFallbackSyntax(_)
                 | K::DefinitionFact(_)
                 | K::DeclClaim(_)
                 | K::MemberCollection(_)
@@ -1345,7 +1391,9 @@ impl FactKey {
                 | K::TypeCacheDecl(_)
                 | K::TypeCacheMember(_)
                 | K::TypeCacheSyntax(_)
-                | K::TypeFallbacks(_)
+                | K::TypeFallbackDecl(_)
+                | K::TypeFallbackMember(_)
+                | K::TypeFallbackSyntax(_)
                 | K::InferenceEvents(_)
                 | K::DefinitionFact(_)
                 | K::Signature(_)
@@ -1595,9 +1643,9 @@ impl FactKey {
     pub fn owning_file(&self) -> Option<FileId> {
         use FactKey as K;
         match self {
-            K::TypeCacheDecl(id) => Some(id.file_id),
-            K::TypeCacheMember(id) => Some(id.file_id()),
-            K::TypeCacheSyntax(id) => Some(id.file_id()),
+            K::TypeCacheDecl(id) | K::TypeFallbackDecl(id) => Some(id.file_id),
+            K::TypeCacheMember(id) | K::TypeFallbackMember(id) => Some(id.file_id()),
+            K::TypeCacheSyntax(id) | K::TypeFallbackSyntax(id) => Some(id.file_id()),
             K::DefinitionFact(id) => Some(id.file_id()),
             K::BoundDecls(_, file_id) => Some(*file_id),
             K::DeclClaim(decl_id) | K::Decl(decl_id) | K::DeclDefault(decl_id) => {
@@ -1698,7 +1746,6 @@ impl FactKey {
             | K::DiagnosticFile(file_id)
             | K::CallSiteFile(file_id)
             | K::CallSiteCallbacks(file_id)
-            | K::TypeFallbacks(file_id)
             | K::InferenceEvents(file_id)
             | K::CallTypes(file_id)
             | K::DerivedReferences(file_id)
@@ -1875,6 +1922,9 @@ pub enum DerivationKind {
     /// closed-stage passes so dynamic fields, call-site params, and net flows
     /// have settled first.
     LocalFallbacks,
+    /// What a file's local fallbacks guessed for one declaration: filed by the
+    /// run of them that guessed it, never evaluated by itself.
+    LocalGuess,
     /// A file's diagnostics: reads only, never evaluated by the engine.
     Diagnostics,
 }
@@ -1918,7 +1968,8 @@ impl DerivationKind {
             33 => Self::NetHelper,
             34 => Self::NetFlows,
             35 => Self::LocalFallbacks,
-            36 => Self::Diagnostics,
+            36 => Self::LocalGuess,
+            37 => Self::Diagnostics,
             other => unreachable!("invalid DerivationKind discriminant {other}"),
         }
     }
@@ -1944,7 +1995,7 @@ impl DerivationKind {
     pub fn first_stage(self) -> AnalysisStage {
         match self {
             // Locals are guessed only once unsettled reads floor.
-            Self::LocalFallbacks => StageRule::FloorUnsettled.holds_from(),
+            Self::LocalFallbacks | Self::LocalGuess => StageRule::FloorUnsettled.holds_from(),
             // The passes that infer across a whole file, and the per-site
             // dynamic-field writes, call targets and net derivations, run once
             // the statements settled: run earlier, each runs again for every
@@ -1970,9 +2021,25 @@ impl DerivationKind {
     /// Whether a loop of statements can close through derivations of this
     /// kind: statements, and the passes that run once the statements settle,
     /// which read what statements settled to and write facts statements read
-    /// back. A cold build settles such a loop from the statements alone.
+    /// back. A cold build settles such a loop from the statements alone. A
+    /// file's local fallbacks close one through the guess it rests on, not as
+    /// a whole.
     pub fn closes_loops(self) -> bool {
-        self.is_statement() || (self.first_stage() == AnalysisStage::Closed && !self.is_query())
+        self != Self::LocalFallbacks
+            && (self.is_statement()
+                || (self.first_stage() == AnalysisStage::Closed && !self.is_query()))
+    }
+
+    /// Whether running a derivation of this kind settles one loops close
+    /// through: itself, or the guesses local fallbacks make.
+    pub fn settles_loops(self) -> bool {
+        self == Self::LocalFallbacks || (self.closes_loops() && self != Self::LocalGuess)
+    }
+
+    /// Whether derivations of this kind write fields of the tables the types
+    /// they read lead to.
+    pub fn writes_found_fields(self) -> bool {
+        matches!(self, Self::DynamicFieldWrite | Self::Setmetatable)
     }
 
     /// Whether derivations of this kind are queries: computed when first
@@ -2019,12 +2086,79 @@ impl DerivationId {
 
     /// `file_id`'s diagnostics, whatever its text.
     pub fn diagnostics(file_id: FileId) -> Self {
+        Self::of_file(DerivationKind::Diagnostics, file_id)
+    }
+
+    /// `file_id`'s local fallbacks, whatever its text.
+    pub fn local_fallbacks(file_id: FileId) -> Self {
+        Self::of_file(DerivationKind::LocalFallbacks, file_id)
+    }
+
+    /// The derivations of the statement or call this one derives, itself among
+    /// them.
+    pub(crate) fn same_statement(self) -> impl Iterator<Item = Self> {
+        use DerivationKind as K;
+        [
+            K::AssignStat,
+            K::FuncStat,
+            K::Call,
+            K::DynamicFieldWrite,
+            K::Setmetatable,
+        ]
+        .into_iter()
+        .map(move |kind| Self { kind, ..self })
+    }
+
+    fn of_file(kind: DerivationKind, file_id: FileId) -> Self {
         Self {
-            kind: DerivationKind::Diagnostics,
+            kind,
             file_id,
             syntax_kind: LuaSyntaxKind::None,
             start: 0,
             end: 0,
+        }
+    }
+
+    /// What `decl_id`'s file's local fallbacks guess for it.
+    pub fn guess(decl_id: LuaDeclId) -> Self {
+        let position = decl_id.position.into();
+        Self {
+            start: position,
+            end: position,
+            ..Self::of_file(DerivationKind::LocalGuess, decl_id.file_id)
+        }
+    }
+
+    /// What `file_id`'s local fallbacks write for no one declaration.
+    fn unclaimed_guess(file_id: FileId) -> Self {
+        Self {
+            end: u32::MAX,
+            ..Self::of_file(DerivationKind::LocalGuess, file_id)
+        }
+    }
+
+    /// This derivation once what `from` holds of its file stands at `to`, if
+    /// that holds the syntax it is applied at.
+    pub(crate) fn moved_with(self, from: TextRange, to: TextRange) -> Option<Self> {
+        let applied_at_syntax =
+            self.syntax_kind != LuaSyntaxKind::None || self.kind == DerivationKind::LocalGuess;
+        let range = TextRange::new(self.start.into(), self.end.into());
+        (applied_at_syntax && from.contains_range(range)).then(|| {
+            let moved = range - from.start() + to.start();
+            Self {
+                start: moved.start().into(),
+                end: moved.end().into(),
+                ..self
+            }
+        })
+    }
+
+    /// The derivation whose evaluation computes this one: a guess's file's
+    /// local fallbacks, and any other itself.
+    pub fn evaluator(self) -> Self {
+        match self.kind {
+            DerivationKind::LocalGuess => Self::local_fallbacks(self.file_id),
+            _ => self,
         }
     }
 
@@ -2078,6 +2212,8 @@ pub struct Evaluation {
     checks: FxHashSet<u64>,
     /// The log as memos outliving the evaluation see it.
     log_handle: std::sync::Arc<frames::LogHandle>,
+    /// What it read for each declaration it guesses, of local fallbacks.
+    guesses: Option<Box<guesses::GuessLog>>,
     /// The stamp the evaluation began under.
     stamp: u64,
     /// Reads made while no key table is lent, of keys the viewed graph (see
@@ -2142,6 +2278,7 @@ pub(crate) struct EndedEvaluation {
 /// The results of an [`EndedEvaluation`] that are empty for most.
 #[derive(Default)]
 struct RareResults {
+    guesses: Vec<guesses::Guess>,
     #[cfg(test)]
     checks: FxHashSet<u64>,
     reads: FxHashSet<HashedKey>,
@@ -2180,10 +2317,17 @@ impl EndedEvaluation {
         &read_pool[self.read_range()]
     }
 
-    pub(crate) fn into_recorded_raw(
+    fn into_recorded_raw(
         self,
-    ) -> (DerivationId, std::ops::Range<usize>, Vec<HashedKey>) {
-        (self.id, self.read_range(), self.outputs)
+    ) -> (
+        DerivationId,
+        std::ops::Range<usize>,
+        Vec<HashedKey>,
+        Vec<guesses::Guess>,
+    ) {
+        let read_range = self.read_range();
+        let guesses = self.rare.map(|rare| rare.guesses).unwrap_or_default();
+        (self.id, read_range, self.outputs, guesses)
     }
 
     /// The evaluation as it ended, to file.
@@ -2211,6 +2355,7 @@ impl EndedEvaluation {
             moved: rare.moved,
             staged: rare.staged,
             shared: None,
+            guesses: None,
         }
     }
 }
@@ -2236,11 +2381,14 @@ impl Evaluation {
         } else {
             (Vec::new(), None)
         };
+        let guesses = self.take_guesses();
         let has_rare = !self.reads.is_empty()
             || !self.moved.is_empty()
+            || !guesses.is_empty()
             || cfg!(test) && (!self.checks.is_empty() || !self.staged.is_empty());
         let rare = has_rare.then(|| {
             Box::new(RareResults {
+                guesses,
                 #[cfg(test)]
                 checks: std::mem::take(&mut self.checks),
                 reads: std::mem::take(&mut self.reads),
@@ -3060,6 +3208,7 @@ impl Default for Evaluation {
             moved: FxHashSet::default(),
             staged: rustc_hash::FxHashMap::default(),
             shared: None,
+            guesses: None,
         }
     }
 }
@@ -3086,6 +3235,7 @@ impl Evaluation {
             moved: std::mem::take(&mut self.moved),
             staged: std::mem::take(&mut self.staged),
             shared: self.shared.take(),
+            guesses: self.guesses.take(),
         }
     }
 
@@ -3131,6 +3281,7 @@ impl Evaluation {
         }
         self.shared = None;
         self.viewed = None;
+        self.guesses = None;
     }
 
     /// Takes each buffer of `other` that is the roomier.

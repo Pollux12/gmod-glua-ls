@@ -450,6 +450,7 @@ pub enum Reuse {
 impl Provenance {
     /// Whether any of `reads`, this value's, was written after it was
     /// computed.
+    #[inline]
     fn freshness(&self, table: &KeyTable, reads: &[KeyIdx]) -> Freshness {
         if !table.written_after(self.0.checked.load(Ordering::Relaxed)) {
             return Freshness::Unwritten;
@@ -578,31 +579,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             depth + 1,
             "frames close in order"
         );
-        let closed = evaluation.frames.pop()?;
-        let unkeyed = closed
-            .taint
-            .is_none()
-            .then(|| unkeyed_since(&evaluation.unkeyed, closed.unkeyed))
-            .flatten();
-        if evaluation.frames.is_empty() {
-            evaluation.unkeyed.clear();
-        }
-        if let Some(parent) = evaluation.frames.last_mut() {
-            let parent_depth = depth - 1;
-            if let Some(reach) = closed.taint
-                && reach <= parent_depth
-            {
-                parent.taint = Some(parent.taint.map_or(reach, |taint| taint.min(reach)));
-            }
-            parent.gates |= closed.gates;
-            parent.has_query |= closed.has_query;
-            parent.fallback_read |= closed.fallback_read;
-            if let Some((realm, base)) = closed.realm
-                && base <= parent_depth
-            {
-                parent.realm = Some((realm, base));
-            }
-        }
+        let (closed, unkeyed) = pop_frame(evaluation)?;
         if closed.taint.is_some() {
             count(|stats| {
                 stats.tainted += 1;
@@ -642,6 +619,54 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             viewed,
         })))
     })
+}
+
+/// Closes the innermost open frame, handing on to the one it opened in what
+/// that one saw through it, with the references it read as unkeyed, unless it
+/// was tainted.
+#[inline]
+fn pop_frame(evaluation: &mut Evaluation) -> Option<(Frame, Option<Box<[u64]>>)> {
+    let closed = evaluation.frames.pop()?;
+    let unkeyed = closed
+        .taint
+        .is_none()
+        .then(|| unkeyed_since(&evaluation.unkeyed, closed.unkeyed))
+        .flatten();
+    if evaluation.frames.is_empty() {
+        evaluation.unkeyed.clear();
+    }
+    let depth = evaluation.frames.len() as u32;
+    if let Some(parent) = evaluation.frames.last_mut() {
+        let parent_depth = depth - 1;
+        if let Some(reach) = closed.taint
+            && reach <= parent_depth
+        {
+            parent.taint = Some(parent.taint.map_or(reach, |taint| taint.min(reach)));
+        }
+        parent.gates |= closed.gates;
+        parent.has_query |= closed.has_query;
+        parent.fallback_read |= closed.fallback_read;
+        if let Some((realm, base)) = closed.realm
+            && base <= parent_depth
+        {
+            parent.realm = Some((realm, base));
+        }
+    }
+    Some((closed, unkeyed))
+}
+
+/// Closes `frame` and returns where in the log what was read in it lies.
+/// `None` when it closes out of order, as an evaluation unwinding does.
+pub(super) fn end_span(
+    evaluation: &mut Evaluation,
+    frame: OpenFrame,
+) -> Option<std::ops::Range<u32>> {
+    if evaluation.frames.len() as u32 != frame.0 + 1 {
+        return None;
+    }
+    let (closed, _) = pop_frame(evaluation)?;
+    let end = u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads");
+    Some(closed.start..end)
 }
 
 /// The distinct references `log` holds from `start` on.

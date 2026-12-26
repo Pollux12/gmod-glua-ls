@@ -1,0 +1,604 @@
+//! Which of a file's top-level statements an edit leaves with the rules they
+//! had.
+
+use glua_parser::{
+    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaComment,
+    LuaCommentOwner, LuaDocTag, LuaFuncStat, LuaIndexKey, LuaNameExpr, LuaNameToken, LuaStat,
+    LuaSyntaxTree, LuaTokenKind, LuaVarExpr,
+};
+use rowan::{TextRange, TextSize};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::PositionMap;
+
+/// A top-level statement of an edited file whose evaluation rests on the code
+/// it rested on before the edit: where it was and where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandingStatement {
+    pub old: TextRange,
+    pub new: TextRange,
+}
+
+/// The statements of `new` that `old` held too, where `map` moved them, and
+/// that no changed statement reaches. A changed statement reaches those that
+/// name what it defines or assigns, or a top-level local it names, and every
+/// statement after it unless it only defines or assigns; so does each
+/// statement it reaches in turn. Whatever else a statement's evaluation reads
+/// of its file is a fact it reads. An edit that changes an annotation other
+/// than a function's `@param` and `@return` leaves none.
+pub(super) fn standing_statements(
+    old: &LuaSyntaxTree,
+    new: &LuaSyntaxTree,
+    map: &PositionMap,
+) -> Vec<StandingStatement> {
+    let (old, new) = (Code::of(old), Code::of(new));
+    if old.jumps || new.jumps || old.annotations != new.annotations {
+        return Vec::new();
+    }
+    let moved = old
+        .statements
+        .iter()
+        .enumerate()
+        .filter_map(|(at, statement)| Some((map.map_range(statement.range)?, at)))
+        .collect::<FxHashMap<_, _>>();
+    let old_of = new
+        .statements
+        .iter()
+        .map(|statement| {
+            moved
+                .get(&statement.range)
+                .copied()
+                .filter(|at| old.statements[*at].reads_like(statement))
+        })
+        .collect::<Vec<_>>();
+    if !old_of
+        .iter()
+        .flatten()
+        .is_sorted_by(|left, right| left < right)
+    {
+        return Vec::new();
+    }
+    let locals = old.locals.union(&new.locals).copied().collect();
+    let mut reach = Reach::new(&new, &old_of, &locals);
+    let mut next_old = 0;
+    let mut next_new = 0;
+    for kept in old_of
+        .iter()
+        .enumerate()
+        .filter_map(|(at, old)| Some((at, (*old)?)))
+        .chain([(new.statements.len(), old.statements.len())])
+    {
+        let gone = &old.statements[next_old..kept.1];
+        let added = &new.statements[next_new..kept.0];
+        let same_flow = gone.len() == added.len()
+            && gone.iter().zip(added).all(|(old, new)| old.flows_like(new));
+        for changed in gone.iter().chain(added) {
+            reach.names.extend(changed.effects(&locals));
+            if !same_flow && changed.redirects_flow() {
+                reach.fall_from(kept.0);
+            }
+        }
+        (next_old, next_new) = (kept.1 + 1, kept.0 + 1);
+    }
+    reach.spread();
+    new.statements
+        .iter()
+        .zip(&old_of)
+        .zip(&reach.stands)
+        .filter(|(_, stands)| **stands)
+        .filter_map(|((statement, old_at), _)| {
+            Some(StandingStatement {
+                old: old.statements[(*old_at)?].range,
+                new: statement.range,
+            })
+        })
+        .collect()
+}
+
+/// The top-level statements of a file.
+struct Code<'a> {
+    statements: Vec<Statement<'a>>,
+    /// The names of the locals they declare.
+    locals: FxHashSet<&'a str>,
+    /// The text of each comment with an annotation other than a function's
+    /// `@param` and `@return`.
+    annotations: Vec<&'a str>,
+    /// Whether one is a label or jumps to one.
+    jumps: bool,
+}
+
+struct Statement<'a> {
+    text: &'a str,
+    stat: LuaStat,
+    range: TextRange,
+    /// The text of the comments attached to it, above it and on its line.
+    comments: Vec<(bool, &'a str)>,
+    /// The bodies of its outermost closures.
+    bodies: Vec<TextRange>,
+}
+
+impl<'a> Code<'a> {
+    fn of(tree: &'a LuaSyntaxTree) -> Self {
+        let text = tree.text().as_str();
+        let chunk = tree.get_chunk_node();
+        let annotations = chunk
+            .descendants::<LuaComment>()
+            .filter(|comment| {
+                comment
+                    .get_doc_tags()
+                    .any(|tag| !matches!(tag, LuaDocTag::Param(_) | LuaDocTag::Return(_)))
+            })
+            .map(|comment| &text[comment.get_range()])
+            .collect();
+        let statements = chunk
+            .get_block()
+            .into_iter()
+            .flat_map(|block| block.get_stats())
+            .map(|stat| Statement::of(text, stat))
+            .collect::<Vec<_>>();
+        let locals = statements
+            .iter()
+            .flat_map(|statement| statement.declared_locals())
+            .collect();
+        let jumps = statements.iter().any(|statement| {
+            statement.stat.descendants::<LuaStat>().any(|stat| {
+                matches!(stat, LuaStat::GotoStat(_) | LuaStat::LabelStat(_))
+                    && statement.is_outside_closures(stat.get_position())
+            })
+        });
+        Self {
+            statements,
+            locals,
+            annotations,
+            jumps,
+        }
+    }
+}
+
+impl<'a> Statement<'a> {
+    fn of(text: &'a str, stat: LuaStat) -> Self {
+        let range = stat.get_range();
+        let comments = stat
+            .get_comments()
+            .iter()
+            .map(|comment| {
+                let range = comment.get_range();
+                (range.start() < stat.get_position(), &text[range])
+            })
+            .collect();
+        let mut bodies = Vec::<TextRange>::new();
+        for closure in stat.descendants::<LuaClosureExpr>() {
+            if let Some(body) = closure.get_block().map(|block| block.get_range())
+                && !bodies.last().is_some_and(|last| last.contains_range(body))
+            {
+                bodies.push(body);
+            }
+        }
+        Self {
+            text,
+            stat,
+            range,
+            comments,
+            bodies,
+        }
+    }
+
+    fn reads_like(&self, other: &Self) -> bool {
+        self.stat.syntax().kind() == other.stat.syntax().kind()
+            && self.text[self.range] == other.text[other.range]
+            && self.comments == other.comments
+    }
+
+    fn is_outside_closures(&self, position: TextSize) -> bool {
+        let after = self.bodies.partition_point(|body| body.end() <= position);
+        !self
+            .bodies
+            .get(after)
+            .is_some_and(|body| body.contains(position))
+    }
+
+    /// Whether the two differ at most in the bodies of closures neither calls
+    /// where it writes them.
+    fn flows_like(&self, other: &Self) -> bool {
+        let calls_own_closure = |statement: &Self| {
+            statement.outer_calls().any(|call| {
+                call.get_prefix_expr()
+                    .is_some_and(|callee| callee.descendants::<LuaClosureExpr>().next().is_some())
+            })
+        };
+        self.stat.syntax().kind() == other.stat.syntax().kind()
+            && self
+                .words()
+                .filter(|(_, position)| self.is_outside_closures(*position))
+                .map(|(word, _)| word)
+                .eq(other
+                    .words()
+                    .filter(|(_, position)| other.is_outside_closures(*position))
+                    .map(|(word, _)| word))
+            && !calls_own_closure(self)
+            && !calls_own_closure(other)
+    }
+
+    /// Its tokens but for trivia, with where each starts.
+    fn words(&self) -> impl Iterator<Item = (&'a str, TextSize)> + '_ {
+        let text = self.text;
+        self.stat
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| {
+                !matches!(
+                    token.kind().into(),
+                    LuaTokenKind::TkWhitespace
+                        | LuaTokenKind::TkEndOfLine
+                        | LuaTokenKind::TkShortComment
+                        | LuaTokenKind::TkLongComment
+                )
+            })
+            .map(move |token| (&text[token.text_range()], token.text_range().start()))
+    }
+
+    /// The names it holds, those in strings included: a string can key what a
+    /// name does.
+    fn names(&self) -> impl Iterator<Item = (&'a str, TextSize)> + '_ {
+        self.words()
+            .map(|(word, position)| (unquoted(word), position))
+            .filter(|(word, _)| word.starts_with(|c: char| c == '_' || c.is_alphabetic()))
+    }
+
+    fn outer_calls(&self) -> impl Iterator<Item = LuaCallExpr> + '_ {
+        self.stat
+            .descendants::<LuaCallExpr>()
+            .filter(|call| self.is_outside_closures(call.get_position()))
+    }
+
+    /// Whether what follows it can hold because of it: it returns, branches or
+    /// calls. One that only defines or assigns lets everything through but
+    /// what it defines or assigns.
+    fn redirects_flow(&self) -> bool {
+        match &self.stat {
+            LuaStat::FuncStat(_) | LuaStat::LocalFuncStat(_) | LuaStat::EmptyStat(_) => false,
+            LuaStat::LocalStat(_) | LuaStat::AssignStat(_) => self.outer_calls().next().is_some(),
+            _ => true,
+        }
+    }
+
+    /// The names of the top-level locals it declares.
+    fn declared_locals(&self) -> Vec<&'a str> {
+        let names = match &self.stat {
+            LuaStat::LocalStat(stat) => stat.get_local_name_list().collect(),
+            LuaStat::LocalFuncStat(stat) => stat.get_local_name().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        names
+            .iter()
+            .filter_map(|name| name.get_name_token())
+            .map(|name| &self.text[name.get_range()])
+            .collect()
+    }
+
+    /// The names through which it can change what another statement holds: what
+    /// it declares or defines, the variables it assigns that it does not
+    /// declare, and those of `locals` it names.
+    fn effects(&self, locals: &FxHashSet<&str>) -> Vec<&'a str> {
+        let text = self.text;
+        let bound = self.bindings();
+        let word_of = |name: Option<LuaNameToken>| Some(&text[name?.get_range()]);
+        let is_free = |name: &str, position: TextSize| {
+            !bound
+                .get(name)
+                .is_some_and(|scopes| scopes.iter().any(|scope| scope.contains(position)))
+        };
+        let mut names = self.declared_locals();
+        let mut assign = |target: LuaVarExpr| match target {
+            LuaVarExpr::NameExpr(name) => {
+                if let Some(word) = word_of(name.get_name_token())
+                    && is_free(word, name.get_position())
+                {
+                    names.push(word);
+                }
+            }
+            LuaVarExpr::IndexExpr(index) => {
+                if !self.is_outside_closures(index.get_position()) {
+                    return;
+                }
+                match index.get_index_key() {
+                    Some(LuaIndexKey::Name(name)) => names.push(&text[name.get_range()]),
+                    Some(LuaIndexKey::String(key)) => {
+                        names.push(unquoted(&text[key.get_range()]));
+                    }
+                    _ => {
+                        let range = index.get_range();
+                        names.extend(
+                            self.names()
+                                .filter(|(_, position)| range.contains(*position))
+                                .map(|(name, _)| name),
+                        );
+                    }
+                }
+            }
+        };
+        for stat in self.stat.descendants::<LuaAssignStat>() {
+            stat.get_var_and_expr_list()
+                .0
+                .into_iter()
+                .for_each(&mut assign);
+        }
+        for stat in self.stat.descendants::<LuaFuncStat>() {
+            stat.get_func_name().into_iter().for_each(&mut assign);
+        }
+        for name in self.stat.descendants::<LuaNameExpr>() {
+            if let Some(word) = word_of(name.get_name_token())
+                && locals.contains(word)
+                && is_free(word, name.get_position())
+            {
+                names.push(word);
+            }
+        }
+        names
+    }
+
+    /// Where each name it declares inside itself is that declaration.
+    fn bindings(&self) -> FxHashMap<&'a str, Vec<TextRange>> {
+        let text = self.text;
+        let mut bound = FxHashMap::<&str, Vec<TextRange>>::default();
+        let mut bind = |name: Option<LuaNameToken>, scope: Option<TextRange>| {
+            if let Some(name) = name {
+                bound
+                    .entry(&text[name.get_range()])
+                    .or_default()
+                    .extend(scope);
+            }
+        };
+        let mut methods = Vec::new();
+        let rest_of_block = |stat: &LuaStat, from: TextSize| {
+            let block = stat.get_parent_block()?.get_range();
+            (*stat != self.stat && from <= block.end()).then(|| TextRange::new(from, block.end()))
+        };
+        for node in self.stat.descendants::<LuaAst>() {
+            match node {
+                LuaAst::LuaLocalStat(local) => {
+                    let scope =
+                        rest_of_block(&LuaStat::LocalStat(local.clone()), local.get_range().end());
+                    for name in local.get_local_name_list() {
+                        bind(name.get_name_token(), scope);
+                    }
+                }
+                LuaAst::LuaLocalFuncStat(local) => {
+                    let scope =
+                        rest_of_block(&LuaStat::LocalFuncStat(local.clone()), local.get_position());
+                    let name = local.get_local_name();
+                    bind(name.and_then(|name| name.get_name_token()), scope);
+                }
+                LuaAst::LuaForStat(stat) => {
+                    let scope = stat.get_block().map(|block| block.get_range());
+                    bind(stat.get_var_name(), scope);
+                }
+                LuaAst::LuaForRangeStat(stat) => {
+                    let scope = stat.get_block().map(|block| block.get_range());
+                    for name in stat.get_var_name_list() {
+                        bind(Some(name), scope);
+                    }
+                }
+                LuaAst::LuaClosureExpr(closure) => {
+                    let scope = closure.get_block().map(|block| block.get_range());
+                    for param in closure
+                        .get_params_list()
+                        .into_iter()
+                        .flat_map(|params| params.get_params())
+                    {
+                        bind(param.get_name_token(), scope);
+                    }
+                    let is_method = closure.get_parent::<LuaFuncStat>().is_some_and(|stat| {
+                        matches!(
+                            stat.get_func_name(),
+                            Some(LuaVarExpr::IndexExpr(index))
+                                if index.get_index_token().is_some_and(|token| token.is_colon())
+                        )
+                    });
+                    if is_method {
+                        methods.extend(scope);
+                    }
+                }
+                _ => {}
+            }
+        }
+        bound.entry("self").or_default().extend(methods);
+        bound
+    }
+}
+
+fn unquoted(word: &str) -> &str {
+    word.trim_matches(['"', '\'', '[', '=', ']'])
+}
+
+/// How far a change reaches through the statements that held before it.
+struct Reach<'a, 'c> {
+    code: &'c Code<'a>,
+    locals: &'c FxHashSet<&'a str>,
+    /// The statements that hold each name, each with whether it may redirect
+    /// the flow by it.
+    holders: FxHashMap<&'a str, Vec<(usize, bool)>>,
+    /// Whether each statement still holds what it did as far as was found.
+    stands: Vec<bool>,
+    /// The names yet to follow.
+    names: Vec<&'a str>,
+}
+
+impl<'a, 'c> Reach<'a, 'c> {
+    fn new(code: &'c Code<'a>, old_of: &[Option<usize>], locals: &'c FxHashSet<&'a str>) -> Self {
+        let mut holders = FxHashMap::<&str, Vec<(usize, bool)>>::default();
+        for (at, statement) in code.statements.iter().enumerate() {
+            if old_of[at].is_none() {
+                continue;
+            }
+            let redirects_flow = statement.redirects_flow();
+            for (name, position) in statement.names() {
+                let holders = holders.entry(name).or_default();
+                if holders.last().is_none_or(|(last, _)| *last != at) {
+                    holders.push((at, false));
+                }
+                if let Some((_, redirects)) = holders.last_mut()
+                    && redirects_flow
+                    && !*redirects
+                {
+                    *redirects = statement.is_outside_closures(position);
+                }
+            }
+        }
+        Self {
+            code,
+            locals,
+            holders,
+            stands: old_of.iter().map(Option::is_some).collect(),
+            names: Vec::new(),
+        }
+    }
+
+    fn fall(&mut self, at: usize) {
+        if std::mem::take(&mut self.stands[at]) {
+            let effects = self.code.statements[at].effects(self.locals);
+            self.names.extend(effects);
+        }
+    }
+
+    fn fall_from(&mut self, first: usize) {
+        for at in first..self.stands.len() {
+            self.fall(at);
+        }
+    }
+
+    fn spread(&mut self) {
+        while let Some(name) = self.names.pop() {
+            for (at, redirects) in self.holders.remove(name).unwrap_or_default() {
+                self.fall(at);
+                if redirects {
+                    self.fall_from(at + 1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glua_parser::{LuaParser, ParserConfig};
+
+    use super::standing_statements;
+    use crate::PositionMap;
+
+    /// The text of each statement that stands once `old` reads `new`.
+    fn standing<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+        let parse = |text: &str| LuaParser::parse(text, ParserConfig::default());
+        let (old_tree, new_tree) = (parse(old), parse(new));
+        let map = PositionMap::new(old, new);
+        standing_statements(&old_tree, &new_tree, &map)
+            .into_iter()
+            .map(|statement| {
+                assert_eq!(&old[statement.old], &new[statement.new]);
+                &new[statement.new]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_definition_added_among_others_leaves_those_that_do_not_name_it() {
+        assert_eq!(
+            standing(
+                "T.a = 1\nT.b = T.a\n",
+                "T.a = 1\nfunction T.new() end\nT.b = T.a\n"
+            ),
+            ["T.a = 1", "T.b = T.a"]
+        );
+        assert_eq!(
+            standing(
+                "T.a = 1\nT.b = T.a\nT.c = 2\n",
+                "T.a = \"x\"\nT.b = T.a\nT.c = 2\n"
+            ),
+            ["T.c = 2"]
+        );
+    }
+
+    #[test]
+    fn a_change_reaches_through_what_it_reaches() {
+        assert_eq!(
+            standing(
+                "local a = 1\nlocal b = a\nT.c = b\nT.d = T.c\nT.e = 1\n",
+                "local a = \"x\"\nlocal b = a\nT.c = b\nT.d = T.c\nT.e = 1\n"
+            ),
+            ["T.e = 1"]
+        );
+        assert_eq!(
+            standing(
+                "local a\nfunction T.set(p) a = p end\nT.b = a\nT.c = 1\n",
+                "local a\nfunction T.set(p) a = 1 end\nT.b = a\nT.c = 1\n"
+            ),
+            ["T.c = 1"]
+        );
+    }
+
+    #[test]
+    fn what_follows_a_changed_branch_or_call_falls_with_it() {
+        let after = "T.a = 1\nif x then return end\nT.b = 2\n";
+        assert_eq!(standing("T.a = 1\nT.b = 2\n", after), ["T.a = 1"]);
+        assert_eq!(
+            standing("T.a = 1\nrun(1)\nT.b = 2\n", "T.a = 1\nrun(2)\nT.b = 2\n"),
+            ["T.a = 1"]
+        );
+        assert_eq!(
+            standing(
+                "local x = 1\nif x then return end\nT.b = 2\n",
+                "local x\nif x then return end\nT.b = 2\n"
+            ),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_callback_body_changes_nothing_after_the_call_it_is_passed_to() {
+        assert_eq!(
+            standing(
+                "hook.Add(\"a\", function() T.x = 1 end)\nT.b = 2\n",
+                "hook.Add(\"a\", function() T.x = 2 end)\nT.b = 2\n"
+            ),
+            ["T.b = 2"]
+        );
+        assert_eq!(
+            standing(
+                "(function() T.x = 1 end)()\nT.b = 2\n",
+                "(function() T.x = 2 end)()\nT.b = 2\n"
+            ),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_name_bound_inside_the_changed_statement_reaches_nothing() {
+        assert_eq!(
+            standing(
+                "local v = 1\nfunction T.f() local v v = 1 end\nT.b = v\n",
+                "local v = 1\nfunction T.f() local v v = 2 end\nT.b = v\n"
+            ),
+            ["local v = 1", "T.b = v"]
+        );
+    }
+
+    #[test]
+    fn a_changed_annotation_or_jump_leaves_nothing() {
+        assert_eq!(
+            standing(
+                "---@class A\nT.a = 1\nT.b = 2\n",
+                "---@class B\nT.a = 1\nT.b = 2\n"
+            ),
+            [""; 0]
+        );
+        assert_eq!(
+            standing(
+                "---@param a number\nfunction T.a(a) end\nT.b = 2\n",
+                "---@param a string\nfunction T.a(a) end\nT.b = 2\n"
+            ),
+            ["T.b = 2"]
+        );
+        assert_eq!(standing("T.a = 1\n", "::top::\nT.a = 1\n"), [""; 0]);
+    }
+}

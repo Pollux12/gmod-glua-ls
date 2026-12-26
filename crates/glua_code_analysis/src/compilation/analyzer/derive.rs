@@ -320,10 +320,10 @@ pub(super) fn file_derivations(
         DerivationKind::AccessorFunc,
         DerivationKind::SetmetatableFactory,
         DerivationKind::CallSiteParams,
-        DerivationKind::LocalFallbacks,
     ] {
         ids.push(DerivationId::new(kind, file_id, chunk));
     }
+    ids.push(DerivationId::local_fallbacks(file_id));
     ids
 }
 
@@ -982,7 +982,7 @@ impl super::engine::Recipe for Recipes {
                 let mut context = AnalyzeContext::for_files(db, Vec::new(), &self.scopes);
                 gmod::evaluate_vgui_chains(db, &mut context);
             }
-            DerivationKind::Source | DerivationKind::Diagnostics => {
+            DerivationKind::Source | DerivationKind::Diagnostics | DerivationKind::LocalGuess => {
                 unreachable!("{:?} derivations are not evaluated by recipe", id.kind)
             }
             kind if kind.is_query() => {
@@ -1179,6 +1179,7 @@ impl Recipes {
             }
             DerivationKind::Source
             | DerivationKind::LocalFallbacks
+            | DerivationKind::LocalGuess
             | DerivationKind::DynamicFieldWrite
             | DerivationKind::GmodPre
             | DerivationKind::GmodHelperScan

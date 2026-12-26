@@ -29,7 +29,7 @@ use crate::{
 };
 
 use self::evidence::ContextualTypeEvidence;
-use crate::db_index::derivation::{self, Provenance, Reuse};
+use crate::db_index::derivation::{self, FactKey, Provenance, Reuse};
 
 #[cfg(test)]
 thread_local! {
@@ -111,6 +111,7 @@ pub(super) fn stabilize_unknown_locals(
         FxHashMap::<LuaInferenceNodeId, Vec<ContextualTypeEvidence>>::default();
     let mut roots = FxHashMap::<crate::FileId, LuaSyntaxNode>::default();
     for (file_id, decl_id, references) in candidates {
+        let _guess = derivation::guess_scope(decl_id);
         if single_file
             && let Some(memo) = memo.as_deref()
             && let Some((prov, cached)) = memo.contextual.get(&decl_id)
@@ -118,10 +119,7 @@ pub(super) fn stabilize_unknown_locals(
             let gates = cache_view_gates(context.infer_manager.get_infer_cache(file_id));
             if derivation::reuse(prov, gates, &[], None) == Reuse::Held {
                 for (target, item) in cached {
-                    evidence_by_node
-                        .entry(target.clone())
-                        .or_default()
-                        .push(item.clone());
+                    evidence_for(&mut evidence_by_node, decl_id, target.clone()).push(item.clone());
                 }
                 continue;
             }
@@ -140,6 +138,7 @@ pub(super) fn stabilize_unknown_locals(
             }
         };
         let flow_tree = db.get_flow_index().get_flow_tree(&file_id);
+        context.infer_manager.get_infer_cache(file_id).clear();
         let frame = (single_file && memo.is_some())
             .then(derivation::open_frame)
             .flatten();
@@ -240,7 +239,7 @@ pub(super) fn stabilize_unknown_locals(
             }
         }
         for (target, item) in decl_evidence {
-            evidence_by_node.entry(target).or_default().push(item);
+            evidence_for(&mut evidence_by_node, decl_id, target).push(item);
         }
     }
 
@@ -272,6 +271,28 @@ pub(super) fn stabilize_unknown_locals(
     changed_any
 }
 
+/// The evidence for `target`, a definition of `decl_id`, to add to.
+fn evidence_for(
+    evidence_by_node: &mut FxHashMap<LuaInferenceNodeId, Vec<ContextualTypeEvidence>>,
+    decl_id: crate::LuaDeclId,
+    target: LuaInferenceNodeId,
+) -> &mut Vec<ContextualTypeEvidence> {
+    evidence_by_node.entry(target).or_insert_with_key(|target| {
+        if let LuaInferenceNodeId::Definition(definition) = target {
+            claim_definition(decl_id, definition);
+        }
+        Vec::new()
+    })
+}
+
+/// Files what is guessed for `definition` as guessed for `decl_id`, which it
+/// defines.
+fn claim_definition(decl_id: crate::LuaDeclId, definition: &LuaDefinitionId) {
+    if matches!(definition, LuaDefinitionId::Assignment { .. }) {
+        derivation::claim_guess(decl_id, FactKey::definition_fact(definition.clone()));
+    }
+}
+
 /// The name expression of exactly `range` under `root`.
 fn name_expr_at(root: &LuaSyntaxNode, range: rowan::TextRange) -> Option<LuaNameExpr> {
     root.covering_element(range)
@@ -281,9 +302,7 @@ fn name_expr_at(root: &LuaSyntaxNode, range: rowan::TextRange) -> Option<LuaName
 }
 
 /// The declarations of `file_id` this pass may guess a definition of, with
-/// their references: a local the statements left without a type, one holding
-/// a guess it published before, or one assigned again, since what an
-/// assignment stores may be what has no type.
+/// their references (see [`may_guess`]).
 fn guessed_decls(
     db: &crate::DbIndex,
     file_id: crate::FileId,
@@ -293,10 +312,19 @@ fn guessed_decls(
         .into_iter()
         .flatten()
         .map(|(decl_id, references)| (decl_id, references))
-        .filter(|(decl_id, references)| {
-            guesses(db, decl_id)
-                || (is_local(db, decl_id) && references.cells.iter().any(|cell| cell.is_write))
-        })
+        .filter(|(decl_id, references)| may_guess(db, decl_id, references))
+}
+
+/// Whether this pass may guess a definition of `decl_id`: a local the
+/// statements left without a type, one holding a guess it published before, or
+/// one assigned again, since what an assignment stores may be what has no type.
+fn may_guess(
+    db: &crate::DbIndex,
+    decl_id: &crate::LuaDeclId,
+    references: &crate::DeclReference,
+) -> bool {
+    guesses(db, decl_id)
+        || (is_local(db, decl_id) && references.cells.iter().any(|cell| cell.is_write))
 }
 
 /// Whether this pass guesses the value `definition` gives its local: a
@@ -564,6 +592,7 @@ fn rederive_settled_initializers(
 ) {
     let mut roots = FxHashMap::<crate::FileId, glua_parser::LuaSyntaxNode>::default();
     candidates.retain(|(file_id, decl_id, _)| {
+        let _guess = derivation::guess_scope(*decl_id);
         if !guesses(db, decl_id) {
             return true;
         }
@@ -595,6 +624,7 @@ fn rederive_settled_initializers(
             return true;
         }
         let cache = context.infer_manager.get_infer_cache(*file_id);
+        cache.clear();
         let Ok(typ) = infer_expr(db, cache, expr) else {
             return true;
         };
@@ -673,6 +703,7 @@ impl UnguardedChildProfile {
 
 #[derive(Clone)]
 struct UnguardedChildCandidates {
+    decl_id: crate::LuaDeclId,
     parent_type: LuaType,
     children: HashMap<crate::LuaTypeDeclId, FxHashSet<LuaMemberKey>>,
 }
@@ -886,6 +917,7 @@ impl UnionArmEvidence<'_> {
                 self.scores
                     .entry(definition.clone())
                     .or_insert_with(|| UnguardedChildCandidates {
+                        decl_id: self.decl_id,
                         parent_type: self.base_type.clone(),
                         children: HashMap::default(),
                     })
@@ -1013,6 +1045,8 @@ pub(crate) fn publish_unguarded_children(
     let mut scores = scores.into_iter().collect::<Vec<_>>();
     scores.sort_by(|(left, _), (right, _)| left.stable_cmp(right));
     for (definition, candidates) in scores {
+        let _guess = derivation::guess_scope(candidates.decl_id);
+        claim_definition(candidates.decl_id, &definition);
         let parent_type = candidates.parent_type;
         let mut candidates = candidates.children;
         credit_inherited_members(db, &mut candidates);
@@ -1086,9 +1120,13 @@ pub(crate) fn publish_unguarded_children(
         ));
     }
 
-    let mut nested_scores = nested_scores.into_values().collect::<Vec<_>>();
-    nested_scores.sort_by_key(|candidates| candidates.earliest_site().map(in_filed_order));
-    for candidates in nested_scores {
+    let mut nested_scores = nested_scores
+        .into_iter()
+        .map(|(target, candidates)| (target.root_decl_id, candidates))
+        .collect::<Vec<_>>();
+    nested_scores.sort_by_key(|(_, candidates)| candidates.earliest_site().map(in_filed_order));
+    for (root_decl_id, candidates) in nested_scores {
+        let _guess = derivation::guess_scope(root_decl_id);
         let found_type = candidates.parent_type;
         let mut children = candidates.children;
         credit_inherited_members(db, &mut children);
@@ -1130,12 +1168,12 @@ pub(crate) fn publish_unguarded_children(
         };
         let mut receivers = candidates.receivers.into_iter().collect::<Vec<_>>();
         receivers.sort_by_key(in_filed_order);
-        let nodes = receivers
-            .into_iter()
-            .map(|receiver| LuaInferenceNodeId::TypeOwner(crate::LuaTypeOwner::SyntaxId(receiver)));
         let event_node =
             LuaInferenceNodeId::TypeOwner(crate::LuaTypeOwner::SyntaxId(source.clone()));
-        for node in nodes {
+        for receiver in receivers {
+            let receiver = crate::LuaTypeOwner::SyntaxId(receiver);
+            derivation::claim_guess(root_decl_id, FactKey::type_fallback(&receiver));
+            let node = LuaInferenceNodeId::TypeOwner(receiver);
             let event = LuaInferenceEventId {
                 node: event_node.clone(),
                 kind: LuaInferenceProvenanceKind::UnguardedChild,
@@ -1159,6 +1197,7 @@ pub(crate) fn publish_unguarded_children(
 
     let mut refinement_changed_files = FxHashSet::default();
     for (decl_id, initializer_type) in initializer_refinements {
+        let _guess = derivation::guess_scope(decl_id);
         if db.get_decl_index().get_decl(&decl_id).is_none() {
             continue;
         }
@@ -1241,7 +1280,13 @@ fn collect_unguarded_child_file(
                 MEMO_UNGUARDED_HITS.with(|hits| hits.set(hits.get() + 1));
                 continue;
             }
+        }
+        let mut guess = None;
+        if let Some(memo) = memo.as_deref() {
             if let Some((prov, cached)) = memo.unguarded.get(&decl_id) {
+                if cached.is_some() || may_guess(db, &decl_id, reference) {
+                    guess = Some(derivation::guess_scope(decl_id));
+                }
                 let gates = cache_view_gates(infer_cache);
                 if derivation::reuse(prov, gates, &[], None) == Reuse::Held {
                     #[cfg(test)]
@@ -1261,6 +1306,8 @@ fn collect_unguarded_child_file(
                 }
             }
         }
+        infer_cache.clear();
+        let _guess = guess.unwrap_or_else(|| derivation::guess_scope(decl_id));
         let Some(root) = root
             .get_or_insert_with(|| {
                 db.get_vfs()
@@ -1556,6 +1603,7 @@ fn collect_unguarded_child_decl(
                     .scores
                     .entry(definition.clone())
                     .or_insert_with(|| UnguardedChildCandidates {
+                        decl_id,
                         parent_type: base_type.clone(),
                         children: HashMap::default(),
                     })
@@ -4293,14 +4341,7 @@ b:BetaOnly()
 ",
         );
         let db = ws.get_db_mut();
-        let deriv_id = crate::db_index::derivation::DerivationId::new(
-            crate::db_index::derivation::DerivationKind::LocalFallbacks,
-            file_id,
-            glua_parser::LuaSyntaxId::new(
-                glua_parser::LuaSyntaxKind::Chunk.into(),
-                rowan::TextRange::new(rowan::TextSize::new(0), rowan::TextSize::new(1)),
-            ),
-        );
+        let deriv_id = crate::db_index::derivation::DerivationId::local_fallbacks(file_id);
         let b_decl = db
             .get_decl_index()
             .get_decl_tree(&file_id)
@@ -4311,9 +4352,15 @@ b:BetaOnly()
             .expect("param b")
             .get_id();
 
-        db.reset_fact(&crate::db_index::derivation::FactKey::TypeFallbacks(
-            file_id,
-        ));
+        let covered = db
+            .reader_graph()
+            .outputs_of(deriv_id)
+            .filter(|key| key.is_primary())
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in covered {
+            db.reset_fact(&key);
+        }
         let mut memo = super::FileLocalFallbackMemo::default();
         let table = db.reader_graph_mut().lend_keys();
         crate::db_index::derivation::lend_keys(table);

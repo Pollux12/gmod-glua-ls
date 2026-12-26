@@ -66,7 +66,7 @@ pub use dynamic_field::{
     is_pure_wildcard_registry,
 };
 pub(crate) use dynamic_field::{
-    InstalledKeyLiteral, decode_installed_field_name, encode_installed_boolean_key,
+    InstalledKeyLiteral, SiteFact, decode_installed_field_name, encode_installed_boolean_key,
     encode_installed_integer_key, encode_installed_string_key, installed_field_names_from_type,
     installed_key_lua_type, installed_string_key_has_sentinel, is_synthetic_installed_field_name,
 };
@@ -474,8 +474,11 @@ impl DbIndex {
             self.get_type_index_mut().reset_type_cache(&owner);
             return;
         }
+        if let Some(owner) = key.as_fallback_owner() {
+            self.get_type_index_mut().retract_fallback(&owner);
+            return;
+        }
         match key {
-            K::TypeFallbacks(file_id) => self.get_type_index_mut().retract_fallbacks(*file_id),
             K::HelperScan(file_id) => self.remove_helper_scan(*file_id),
             K::RoleMentions(file_id) => self.remove_role_mentions(*file_id),
             K::LoadScan(file_id) => self.remove_load_scan(*file_id),
@@ -694,7 +697,9 @@ impl DbIndex {
             | K::TypeCacheMember(_)
             | K::TypeCacheSyntax(_)
             | K::CallTypes(_)
-            | K::TypeFallbacks(_)
+            | K::TypeFallbackDecl(_)
+            | K::TypeFallbackMember(_)
+            | K::TypeFallbackSyntax(_)
             | K::InferenceEvents(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)

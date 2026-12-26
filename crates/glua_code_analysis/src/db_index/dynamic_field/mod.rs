@@ -839,6 +839,21 @@ struct SiteContributionsData {
     unattributed: Vec<(ArcIntern<SmolStr>, TextRange)>,
 }
 
+/// One thing a write site filed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SiteFact {
+    /// A named definition, `direct` unless it is only propagated to `owner`.
+    Named {
+        owner: DynamicFieldOwner,
+        field_name: SmolStr,
+        range: TextRange,
+        direct: bool,
+    },
+    Wildcard(DynamicFieldOwner, TextRange),
+    Finite(DynamicFieldOwner, LuaMemberId),
+    Unattributed(SmolStr, TextRange),
+}
+
 impl SiteContributions {
     fn is_empty(&self) -> bool {
         match self {
@@ -1807,6 +1822,79 @@ impl DynamicFieldIndex {
                     }
                 }
             }
+        }
+    }
+
+    /// Everything `site` filed, in order.
+    pub(crate) fn site_facts(&self, site: &InFiled<TextRange>) -> Vec<SiteFact> {
+        let named = |(owner, field_name, range): &(DynamicFieldOwner, ArcIntern<SmolStr>, _)| {
+            let definition = InFiled::new(site.file_id, *range);
+            let direct = self
+                .direct_field_definitions
+                .get(owner)
+                .and_then(|fields| fields.get(field_name.as_str()))
+                .is_some_and(|sites| sites.as_slice().contains(&definition));
+            SiteFact::Named {
+                owner: owner.clone(),
+                field_name: field_name.as_ref().clone(),
+                range: *range,
+                direct,
+            }
+        };
+        match self.site_contributions.get(site) {
+            None | Some(SiteContributions::Empty) => Vec::new(),
+            Some(SiteContributions::OneNamed(owner, field_name, range)) => {
+                vec![named(&(owner.clone(), field_name.clone(), *range))]
+            }
+            Some(SiteContributions::Many(data)) => {
+                let wildcards = data.wildcards.iter().cloned();
+                let finite = data.finite.iter().cloned();
+                let unattributed = data.unattributed.iter();
+                data.named
+                    .iter()
+                    .map(named)
+                    .chain(wildcards.map(|(owner, range)| SiteFact::Wildcard(owner, range)))
+                    .chain(finite.map(|(owner, member_id)| SiteFact::Finite(owner, member_id)))
+                    .chain(unattributed.map(|(field_name, range)| {
+                        SiteFact::Unattributed(field_name.as_ref().clone(), *range)
+                    }))
+                    .collect()
+            }
+        }
+    }
+
+    /// Has `site`, just filed, hold what it held `before` besides.
+    pub(crate) fn widen_site(&mut self, site: &InFiled<TextRange>, before: &[SiteFact]) {
+        let now = self.site_facts(site);
+        if now == before {
+            return;
+        }
+        self.retract_site(site);
+        let added = now.iter().filter(|fact| !before.contains(fact));
+        for fact in before.iter().chain(added).cloned() {
+            match fact {
+                SiteFact::Named {
+                    owner,
+                    field_name,
+                    range,
+                    direct: true,
+                } => self.add_field(site, owner, field_name, range),
+                SiteFact::Named {
+                    owner,
+                    field_name,
+                    range,
+                    direct: false,
+                } => self.add_propagated_field(site, owner, field_name, range),
+                SiteFact::Wildcard(owner, range) => {
+                    self.add_wildcard_definition(site, owner, range)
+                }
+                SiteFact::Finite(owner, member_id) => {
+                    self.add_finite_named_member(site, owner, member_id)
+                }
+                SiteFact::Unattributed(field_name, range) => {
+                    self.add_unattributed_field(site, field_name, range)
+                }
+            };
         }
     }
 

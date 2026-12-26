@@ -196,6 +196,7 @@ impl LuaCompilation {
                     std::mem::take(&mut self.scopes),
                     self.interrupt.clone(),
                     taken.keeps_code,
+                    taken.standing,
                 );
                 if self.detach_tasks {
                     begun.detach_supersteps();

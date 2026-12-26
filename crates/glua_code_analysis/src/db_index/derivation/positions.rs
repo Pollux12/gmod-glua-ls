@@ -220,6 +220,17 @@ impl EditMaps {
                     self.syntax_id(id.file_id, id.value)?,
                 )))
             }
+            K::TypeFallbackDecl(id) => K::TypeFallbackDecl(self.decl_id(*id)?),
+            K::TypeFallbackMember(id) => {
+                K::TypeFallbackMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
+            }
+            K::TypeFallbackSyntax(id) => {
+                let id = id.to_in_filed();
+                K::TypeFallbackSyntax(super::CompactSyntaxId::from_in_filed(InFiled::new(
+                    id.file_id,
+                    self.syntax_id(id.file_id, id.value)?,
+                )))
+            }
             K::DefinitionFact(id) => K::definition_fact(self.definition_id(id)?),
             K::DeclClaim(id) => K::DeclClaim(self.decl_id(*id)?),
             K::MemberCollection(id) => K::member_collection(self.member_id(id.to_id())?),
