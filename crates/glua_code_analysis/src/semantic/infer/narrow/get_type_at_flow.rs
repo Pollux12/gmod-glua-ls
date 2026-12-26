@@ -661,7 +661,10 @@ fn get_type_at_flow_walk(
                 );
             }
             FlowNodeKind::DeclPosition(position) => {
-                if *position <= var_ref_id.get_position() {
+                if var_ref_id
+                    .position_in(cache.get_file_id())
+                    .is_some_and(|own| *position <= own)
+                {
                     if var_ref_id.is_self_ref()
                         && cache
                             .self_base_seed
@@ -2597,10 +2600,13 @@ fn get_type_at_assign_stat(
     policy: FlowWalkPolicy,
 ) -> Result<ResultTypeOrContinue, InferFailReason> {
     let (vars, exprs) = assign_stat.get_var_and_expr_list();
+    let file_id = cache.get_file_id();
     let key_name = LazyCell::new(|| {
         numeric_table_index_query_key_name(var_ref_id)
             .map(smol_str::SmolStr::new)
-            .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id))
+            .or_else(|| {
+                numeric_table_index_query_key_name_from_initializer(db, file_id, root, var_ref_id)
+            })
     });
     for (i, var) in vars.iter().cloned().enumerate() {
         if let Some(prefix_collection_type) = maybe_get_collection_append_assignment_type(
@@ -2662,8 +2668,8 @@ fn get_type_at_assign_stat(
                         db,
                         cache,
                         var_ref_id,
-                        &maybe_ref_id,
                         &expr_type,
+                        var.get_position(),
                     )?
                 {
                     return Ok(ResultTypeOrContinue::Result(member_type));
@@ -2834,9 +2840,12 @@ fn try_get_numeric_range_table_arg_population_type(
     let Some((query_root, access_index)) = numeric_index_query else {
         return Ok(None);
     };
+    let file_id = cache.get_file_id();
     let key_name = numeric_table_index_query_key_name(var_ref_id)
         .map(smol_str::SmolStr::new)
-        .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id));
+        .or_else(|| {
+            numeric_table_index_query_key_name_from_initializer(db, file_id, root, var_ref_id)
+        });
 
     let args = call_expr
         .get_args_list()
@@ -3528,8 +3537,12 @@ fn numeric_table_index_query_uncached(
 )> {
     if let VarRefId::IndexRef(query_root, query_path) = var_ref_id
         && let Some(index_name) = dynamic_bracket_index_name(query_path.deref())
-        && let Some(index) =
-            unambiguous_integer_const_name_value(db, cache, index_name, var_ref_id.get_position())
+        && let Some(index) = unambiguous_integer_const_name_value(
+            db,
+            cache,
+            index_name,
+            var_ref_id.position_in(cache.get_file_id()),
+        )
     {
         return Some((query_root.clone(), index));
     }
@@ -3555,18 +3568,7 @@ fn numeric_table_index_query_from_decl_initializer(
     crate::semantic::infer::narrow::var_ref_id::VarRefRootId,
     i64,
 )> {
-    let decl = db.get_decl_index().get_decl(&decl_id)?;
-    let initializer = decl.get_initializer()?;
-    if initializer.get_ret_idx() != 0 {
-        return None;
-    }
-    let expr_id = initializer.get_expr_syntax_id();
-    if !LuaIndexExpr::can_cast(expr_id.get_kind()) {
-        return None;
-    }
-    let index_expr = expr_id
-        .to_node_from_root(root.syntax())
-        .and_then(LuaIndexExpr::cast)?;
+    let index_expr = own_index_initializer(db, cache.get_file_id(), root, decl_id)?;
     let access_index = index_expr_numeric_key_value(db, cache, &index_expr)?;
     let prefix_expr = index_expr.get_prefix_expr()?;
     let query_root = index_expr_root_id(db, cache, prefix_expr)?;
@@ -3723,6 +3725,7 @@ fn numeric_table_index_query_key_name(var_ref_id: &VarRefId) -> Option<&str> {
 
 fn numeric_table_index_query_key_name_from_initializer(
     db: &DbIndex,
+    file_id: FileId,
     root: &LuaChunk,
     var_ref_id: &VarRefId,
 ) -> Option<smol_str::SmolStr> {
@@ -3730,18 +3733,7 @@ fn numeric_table_index_query_key_name_from_initializer(
         VarRefId::IndexRef(query_root, _) => query_root.as_decl_id(),
         _ => var_ref_id.get_decl_id_ref(),
     }?;
-    let decl = db.get_decl_index().get_decl(&decl_id)?;
-    let initializer = decl.get_initializer()?;
-    if initializer.get_ret_idx() != 0 {
-        return None;
-    }
-    let expr_id = initializer.get_expr_syntax_id();
-    if !LuaIndexExpr::can_cast(expr_id.get_kind()) {
-        return None;
-    }
-    let index_expr = expr_id
-        .to_node_from_root(root.syntax())
-        .and_then(LuaIndexExpr::cast)?;
+    let index_expr = own_index_initializer(db, file_id, root, decl_id)?;
     let LuaIndexKey::Expr(LuaExpr::NameExpr(name_expr)) = index_expr.get_index_key()? else {
         return None;
     };
@@ -3759,7 +3751,7 @@ fn unambiguous_integer_const_name_value(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     name: &str,
-    before: TextSize,
+    before: Option<TextSize>,
 ) -> Option<i64> {
     // The scan below walks the whole decl tree; each distinct (name,
     // position) pays it at most once per inference wave.
@@ -3802,12 +3794,12 @@ fn unambiguous_integer_const_name_value_uncached(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     name: &str,
-    before: TextSize,
+    before: Option<TextSize>,
 ) -> Option<i64> {
     let decl_ids = file_decl_name_index(db, cache)?.get(&SmolStr::new(name))?;
     let mut value = None;
     for decl_id in decl_ids {
-        if decl_id.position > before {
+        if before.is_some_and(|before| decl_id.position > before) {
             continue;
         }
         let type_cache = db.get_type_index().get_type_cache(&(*decl_id).into())?;
@@ -3902,8 +3894,8 @@ fn assigned_prefix_member_type(
     db: &DbIndex,
     cache: &LuaInferCache,
     query_ref_id: &VarRefId,
-    assigned_ref_id: &VarRefId,
     assigned_type: &LuaType,
+    assigned_at: TextSize,
 ) -> Result<Option<LuaType>, InferFailReason> {
     let VarRefId::IndexRef(_, path) = query_ref_id else {
         return Ok(None);
@@ -3918,8 +3910,7 @@ fn assigned_prefix_member_type(
         return Ok(None);
     };
 
-    resolve_assigned_type_member(db, cache, &type_id, &key, assigned_ref_id.get_position())
-        .map(Some)
+    resolve_assigned_type_member(db, cache, &type_id, &key, assigned_at).map(Some)
 }
 
 fn assigned_member_type_id(assigned_type: &LuaType) -> Option<LuaTypeDeclId> {
@@ -4436,6 +4427,30 @@ fn is_literal_integer_one(expr: &LuaExpr) -> bool {
     )
 }
 
+/// The index expression `decl_id` takes its value from, when `file_id`, which
+/// `root` parses, declares it.
+fn own_index_initializer(
+    db: &DbIndex,
+    file_id: FileId,
+    root: &LuaChunk,
+    decl_id: LuaDeclId,
+) -> Option<LuaIndexExpr> {
+    if decl_id.file_id != file_id {
+        return None;
+    }
+    let initializer = db.get_decl_index().get_decl(&decl_id)?.get_initializer()?;
+    if initializer.get_ret_idx() != 0 {
+        return None;
+    }
+    let expr_id = initializer.get_expr_syntax_id();
+    if !LuaIndexExpr::can_cast(expr_id.get_kind()) {
+        return None;
+    }
+    expr_id
+        .to_node_from_root(root.syntax())
+        .and_then(LuaIndexExpr::cast)
+}
+
 fn try_infer_decl_initializer_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -4654,7 +4669,7 @@ fn explicit_default_reaches_inner(
         // Reached the declaration origin for our target variable —
         // explicit default is proven valid.
         FlowNodeKind::DeclPosition(position) => {
-            if matches!(var_ref_id.get_decl_id_ref(), Some(decl_id) if decl_id.position == *position)
+            if var_ref_id.get_decl_id_ref() == Some(LuaDeclId::new(cache.get_file_id(), *position))
             {
                 true
             } else {

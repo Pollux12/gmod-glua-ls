@@ -10965,4 +10965,44 @@ _2 = a[1]
             any!(contains_substring("text"), contains_substring("string"))
         );
     }
+
+    #[gtest]
+    fn a_global_another_file_declares_holds_nothing_of_what_sits_at_its_offsets() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_files(vec![
+            (
+                "lua/autorun/types.lua",
+                "---@type { first: unknown, count: integer }\nRecord = {}",
+            ),
+            (
+                "lua/autorun/declares.lua",
+                "local one = 1 Mixed = Record.first",
+            ),
+            (
+                "lua/autorun/reads.lua",
+                "local one = 1 Other = Record.count\nSeen = Mixed",
+            ),
+        ]);
+        expect_that!(ws.expr_ty("Seen"), eq(&LuaType::Unknown));
+    }
+
+    #[gtest]
+    fn a_guard_on_another_files_global_holds_wherever_that_file_declares_it() {
+        for lines_above in [0, 100] {
+            let mut ws = VirtualWorkspace::new();
+            let declares = format!("{}---@type string?\nFound = nil", "\n".repeat(lines_above));
+            ws.def_files(vec![
+                ("lua/autorun/declares.lua", declares.as_str()),
+                (
+                    "lua/autorun/reads.lua",
+                    "if not Found then return end\nlocal one = 1\nSeen = Found",
+                ),
+            ]);
+            expect_that!(
+                ws.expr_ty("Seen"),
+                eq(&LuaType::String),
+                "{lines_above} lines above"
+            );
+        }
+    }
 }

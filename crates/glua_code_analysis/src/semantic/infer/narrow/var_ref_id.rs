@@ -9,7 +9,7 @@ use rowan::TextSize;
 use smol_str::SmolStr;
 
 use crate::{
-    DbIndex, LuaAliasCallKind, LuaDeclExtra, LuaDeclId, LuaDeclOrMemberId, LuaInferCache,
+    DbIndex, FileId, LuaAliasCallKind, LuaDeclExtra, LuaDeclId, LuaDeclOrMemberId, LuaInferCache,
     LuaMemberId, LuaType, infer_expr,
     semantic::infer::{
         infer_index::{decl_rooted_index_ref, get_index_expr_var_ref_id},
@@ -237,6 +237,15 @@ impl VarRefRootId {
         }
     }
 
+    /// The file [`Self::get_position`] is in.
+    fn get_file_id(&self) -> FileId {
+        match self {
+            Self::Decl(d) => d.file_id,
+            Self::Member(m) => m.file_id,
+            Self::SelfRef(s) => s.self_decl_id.file_id,
+        }
+    }
+
     /// Returns true when this root represents the same *receiver object* as the
     /// given [`LuaDeclOrMemberId`].
     ///
@@ -330,6 +339,18 @@ impl VarRefId {
             VarRefId::IndexRef(root, _) => root.get_position(),
             VarRefId::GlobalName(_, position) => *position,
         }
+    }
+
+    /// [`Self::get_position`] when that position is in `file_id`: nothing in
+    /// the file comes before or after a variable another file declares.
+    pub fn position_in(&self, file_id: FileId) -> Option<TextSize> {
+        let declared_in = match self {
+            VarRefId::VarRef(decl_id) => decl_id.file_id,
+            VarRefId::SelfRef(self_ref_id) => self_ref_id.self_decl_id.file_id,
+            VarRefId::IndexRef(root, _) => root.get_file_id(),
+            VarRefId::GlobalName(..) => file_id,
+        };
+        (declared_in == file_id).then(|| self.get_position())
     }
 
     pub fn start_with(&self, prefix: &VarRefId) -> bool {

@@ -327,7 +327,7 @@ pub struct LuaInferCache {
     /// read position. The scan walks the whole decl tree, so each distinct
     /// (name, position) pays it at most once per inference wave. Dropped
     /// wherever `expr_cache` is dropped: the scanned types settle over waves.
-    pub unambiguous_int_const_cache: Untracked<FxHashMap<(SmolStr, TextSize), Option<i64>>>,
+    pub unambiguous_int_const_cache: Untracked<FxHashMap<(SmolStr, Option<TextSize>), Option<i64>>>,
     /// Lazily built per-file `name -> decls` lookup feeding the scan above.
     /// One decl-tree walk per wave instead of one per distinct (name,
     /// position) query. Derives only from the immutable decl tree, so it is
