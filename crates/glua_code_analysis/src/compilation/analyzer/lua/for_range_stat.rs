@@ -3,7 +3,7 @@ use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaIndexKey,
     LuaNameExpr, PathTrait,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -17,7 +17,7 @@ use crate::{
         initializer_may_improve_after_resolve, is_provably_builtin_iterator_call,
         writes_own_pairs_key,
     },
-    db_index::{copy_table_field, derivation},
+    db_index::{copy_member, derivation, yield_member},
     get_member_map, infer_expr, instantiate_doc_function,
     semantic::get_buildin_type_map_type_id,
     tpl_pattern_match_args,
@@ -619,9 +619,12 @@ fn try_infer_pairs_iter_types_from_call(
         let value_type = match evidence.as_slice() {
             [] if member_infos.is_empty() => LuaType::Any,
             [] => continue,
-            [member] => member.typ.clone(),
+            [member] => yield_member(db, &table_type, member).into_owned(),
             _ => LuaType::from_inferred_vec(
-                evidence.iter().map(|member| member.typ.clone()).collect(),
+                evidence
+                    .iter()
+                    .map(|member| yield_member(db, &table_type, member).into_owned())
+                    .collect(),
             ),
         };
         values.push(value_type);
@@ -937,15 +940,9 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
         let Some(member_map) = get_member_map(db, value) else {
             continue;
         };
-        let table = match value {
-            LuaType::TableConst(range) => Some(range),
-            LuaType::Instance(instance) => Some(instance.get_range()),
-            LuaType::Object(object) => {
-                holders.extend_from_slice(object.get_holders());
-                None
-            }
-            _ => None,
-        };
+        if let LuaType::Object(object) = value {
+            holders.extend_from_slice(object.get_holders());
+        }
         let mut present_keys = HashSet::default();
         for (key, member_infos) in member_map.iter() {
             if matches!(key, LuaMemberKey::None) || member_infos.is_empty() {
@@ -954,10 +951,7 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
 
             present_keys.insert(key.clone());
             for member in member_infos {
-                let typ = match table {
-                    Some(table) => copy_table_field(&member.typ, table, &mut holders),
-                    None => Cow::Borrowed(&member.typ),
-                };
+                let typ = copy_member(db, value, member, &mut holders);
                 fields
                     .entry(key.clone())
                     .and_modify(|(existing, _)| {

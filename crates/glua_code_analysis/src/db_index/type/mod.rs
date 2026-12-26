@@ -18,9 +18,9 @@ use crate::db_index::dense_map::Entry;
 use crate::db_index::derivation::{self, DerivationId, FactKey, Fingerprint};
 use crate::{
     DbIndex, FileId, InFiled, LuaDeclId, LuaDeclSourceKey, LuaMemberId, LuaMemberOwner,
-    LuaSignatureId, db_index::r#type::type_decl::LuaTypeIdentifier,
+    LuaSignatureId,
 };
-pub(crate) use copied_record::copy_table_field;
+pub(crate) use copied_record::{copy_member, merge_copies, merge_copies_among, yield_member};
 use flagset::FlagSet;
 pub use generic_param::GenericParam;
 use glua_parser::{LuaAstNode, LuaCallExpr, LuaSyntaxId, LuaSyntaxKind};
@@ -36,7 +36,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 use type_decl::LuaLocationOrigin;
 pub use type_decl::{LuaDeclLocation, LuaDeclTypeKind, LuaTypeDecl, LuaTypeDeclId, LuaTypeFlag};
-pub(crate) use type_decl::{LuaTypeExtra, clear_type_decl_id_intern_cache};
+pub(crate) use type_decl::{LuaTypeExtra, LuaTypeIdentifier, clear_type_decl_id_intern_cache};
 pub use type_ops::TypeOps;
 pub(crate) use type_owner::widens_primitive;
 pub use type_owner::{LuaTypeCache, LuaTypeOwner, is_informative_type, leaks_unsubstituted_tpl};
@@ -445,13 +445,17 @@ pub fn remap_identities_in_type(typ: &LuaType, remap: &crate::FileRemap) -> Type
                 new_index_access.push((nk, nv));
             }
             let mut new_holders = Vec::with_capacity(obj.get_holders().len());
-            for table in obj.get_holders() {
+            for holder in obj.get_holders() {
+                let LuaMemberOwner::Element(table) = holder else {
+                    new_holders.push(holder.clone());
+                    continue;
+                };
                 match remap.table_range(table) {
                     crate::Remap::Moved(moved) => {
                         changed |= moved != *table;
-                        new_holders.push(moved);
+                        new_holders.push(moved.into());
                     }
-                    crate::Remap::Unrelated => new_holders.push(table.clone()),
+                    crate::Remap::Unrelated => new_holders.push(holder.clone()),
                     crate::Remap::Lost => lost = true,
                 }
             }
@@ -979,6 +983,7 @@ pub(crate) fn merge_table_assignment_types(types: Vec<LuaType>) -> LuaType {
         seen.push(component.clone());
         true
     });
+    merge_copies_among(&mut table_components);
 
     if table_components
         .iter()

@@ -40,6 +40,7 @@ pub(crate) use infer_index::global_expr_access_path;
 pub use infer_index::infer_index_expr;
 pub(crate) use infer_index::infer_member_by_member_key;
 pub(crate) use infer_index::instance_base_is_own_metatable;
+pub(crate) use infer_index::member_owner_for_prefix;
 pub(crate) use infer_index::pairs_iter_value_registry_path;
 pub(crate) use infer_index::resolve_decl_backed_global_path_member_type;
 pub(crate) use infer_index::{

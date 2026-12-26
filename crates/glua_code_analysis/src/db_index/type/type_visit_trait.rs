@@ -1,4 +1,4 @@
-use crate::LuaType;
+use crate::{LuaMemberOwner, LuaType};
 
 pub trait TypeVisitTrait {
     fn visit_type<F>(&self, f: &mut F)
@@ -42,7 +42,11 @@ impl LuaType {
                             typ.visit_type_identities(f);
                         }
                     }
-                    for table in object.get_holders() {
+                    for table in object
+                        .get_holders()
+                        .iter()
+                        .filter_map(LuaMemberOwner::get_element_range)
+                    {
                         f(&LuaType::TableConst(table.clone()));
                     }
                 }

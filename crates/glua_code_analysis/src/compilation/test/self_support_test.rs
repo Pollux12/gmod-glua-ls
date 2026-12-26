@@ -675,6 +675,44 @@ function Panel:open() self.Outputs = Ports.adjust(self) end
         );
     }
 
+    /// What the table holds of itself is in a record that is no table, made for
+    /// each loop anew.
+    #[test]
+    fn a_table_its_loops_store_in_itself_by_way_of_a_record_settles() {
+        const PATH: &str = "lua/autorun/b_kinds.lua";
+        const WRAP: &str = "---@generic T
+---@param value T
+---@return { inner: T, made: fun(): { inner: T } }
+function Wrap(value) end
+";
+        let loops = |table: &str| {
+            format!(
+                "for _, kind in pairs({table}) do Kinds.slow = Wrap(kind) end
+for _, kind in pairs({table}) do Kinds.quick = Wrap(kind) end
+"
+            )
+        };
+        for (globals, looped) in [
+            ("Kinds = Kinds or {}\n", loops("Kinds")),
+            (
+                "---@class Kinds\nKinds = {}\n",
+                format!("function Kinds:Go() {} end\n", loops("self")),
+            ),
+        ] {
+            settles_as_cold(
+                &[
+                    ("lua/autorun/a_globals.lua", &format!("{WRAP}{globals}")),
+                    (
+                        PATH,
+                        "Kinds.base = { speed = 1 }\nKinds.fast = { speed = 5 }\n",
+                    ),
+                    ("lua/autorun/c_copy.lua", &looped),
+                ],
+                &[Step::Delete(PATH)],
+            );
+        }
+    }
+
     #[test]
     fn a_table_its_callback_stores_in_itself_settles() {
         const PATH: &str = "lua/autorun/b_kinds.lua";

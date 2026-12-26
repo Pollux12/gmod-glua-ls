@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    AsyncState, DbIndex, FileId, InFiled, LuaCallArgRole, LuaMember, SemanticModel,
+    AsyncState, DbIndex, FileId, InFiled, LuaCallArgRole, LuaMember, LuaMemberOwner, SemanticModel,
     db_index::{LuaMemberKey, LuaSignatureId, r#type::type_visit_trait::TypeVisitTrait},
     first_param_may_not_self,
 };
@@ -616,6 +616,7 @@ impl LuaType {
                         }
                     }
                 }
+                super::merge_copies_among(&mut result_types);
 
                 match result_types.len() {
                     0 => LuaType::Nil,
@@ -1056,7 +1057,7 @@ pub enum LuaIndexAccessKey {
 pub struct LuaObjectType {
     fields: BTreeMap<LuaMemberKey, LuaType>,
     index_access: Vec<(LuaType, LuaType)>,
-    holders: Vec<InFiled<TextRange>>,
+    holders: Vec<LuaMemberOwner>,
 }
 
 impl TypeVisitTrait for LuaObjectType {
@@ -1106,16 +1107,16 @@ impl LuaObjectType {
         }
     }
 
-    /// The same shape, copied from `holders` among other tables.
-    pub(crate) fn with_holders(mut self, mut holders: Vec<InFiled<TextRange>>) -> Self {
-        holders.sort_by_key(|table| (table.file_id, table.value.start(), table.value.end()));
+    /// The same shape, copied from the members of `holders` among others.
+    pub(crate) fn with_holders(mut self, mut holders: Vec<LuaMemberOwner>) -> Self {
+        holders.sort_by(LuaMemberOwner::cmp_content);
         holders.dedup();
         self.holders = holders;
         self
     }
 
-    /// The tables this record was copied from that held a record by value.
-    pub(crate) fn get_holders(&self) -> &[InFiled<TextRange>] {
+    /// The owners this record was copied from that held a record by value.
+    pub(crate) fn get_holders(&self) -> &[LuaMemberOwner] {
         &self.holders
     }
 
@@ -1241,6 +1242,7 @@ impl LuaUnionType {
         // candidate to member resolution, purely because the contributing
         // files were analysed in a different order or batch.
         if types.len() > 1 && types.iter().all(Self::is_order_insensitive_member) {
+            super::merge_copies_among(&mut types);
             types.sort_by_cached_key(lua_type_sort_key);
             types.dedup();
         }
@@ -1255,6 +1257,7 @@ impl LuaUnionType {
     /// from inference results carries no author intent about order.
     pub fn from_inferred_vec(mut types: Vec<LuaType>) -> Self {
         if types.len() > 1 {
+            super::merge_copies_among(&mut types);
             types.sort_by_cached_key(lua_type_sort_key);
             types.dedup();
         }

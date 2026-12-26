@@ -1952,7 +1952,7 @@ struct InstalledFieldTypes {
     slot_absent_without_runtime: bool,
 }
 
-fn member_owner_for_prefix(prefix_type: &LuaType) -> Option<LuaMemberOwner> {
+pub(crate) fn member_owner_for_prefix(prefix_type: &LuaType) -> Option<LuaMemberOwner> {
     match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) => {
             Some(LuaMemberOwner::Type(type_id.clone()))

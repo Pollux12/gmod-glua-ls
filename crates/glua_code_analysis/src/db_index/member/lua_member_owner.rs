@@ -1,8 +1,10 @@
+use std::cmp::Ordering;
+
 use internment::ArcIntern;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
-use crate::{GlobalId, InFiled, LuaTypeDeclId};
+use crate::{FileId, GlobalId, InFiled, LuaTypeDeclId, db_index::LuaTypeIdentifier};
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
 pub enum LuaMemberOwner {
@@ -43,6 +45,27 @@ impl From<GlobalId> for LuaMemberOwner {
 }
 
 impl LuaMemberOwner {
+    /// An order by what an owner names, the same however the owners were made.
+    pub(crate) fn cmp_content(&self, other: &Self) -> Ordering {
+        self.content().cmp(&other.content())
+    }
+
+    fn content(&self) -> (u8, Option<FileId>, &str, TextSize, TextSize) {
+        let start = TextSize::default();
+        match self {
+            Self::LocalUnresolve => (0, None, "", start, start),
+            Self::Type(id) => match id.get_id() {
+                LuaTypeIdentifier::Global(name) => (1, None, name, start, start),
+                LuaTypeIdentifier::Local(file_id, name) => (1, Some(*file_id), name, start, start),
+            },
+            Self::Element(table) => {
+                let range = table.value;
+                (2, Some(table.file_id), "", range.start(), range.end())
+            }
+            Self::GlobalPath(id) => (3, None, id.get_name(), start, start),
+        }
+    }
+
     pub fn get_type_id(&self) -> Option<&LuaTypeDeclId> {
         match self {
             LuaMemberOwner::Type(id) => Some(id),

@@ -48,8 +48,9 @@ thread_local! {
 }
 
 use super::{
-    InferFailReason, LuaInferCache, SemanticDeclLevel, infer::indexed_table, infer_expr,
-    infer_expr_list_value_type_at, infer_node_semantic_decl, infer_table_should_be,
+    InferFailReason, LuaInferCache, SemanticDeclLevel, infer::indexed_table,
+    infer::member_owner_for_prefix, infer_expr, infer_expr_list_value_type_at,
+    infer_node_semantic_decl, infer_table_should_be,
 };
 
 pub fn get_buildin_type_map_type_id(type_: &LuaType) -> Option<LuaTypeDeclId> {
@@ -70,6 +71,19 @@ pub struct LuaMemberInfo {
     pub typ: LuaType,
     pub feature: Option<LuaMemberFeature>,
     pub overload_index: Option<usize>,
+}
+
+impl LuaMemberInfo {
+    /// What this member of a value of type `typ` belongs to.
+    pub(crate) fn owner(&self, db: &DbIndex, typ: &LuaType) -> Option<LuaMemberOwner> {
+        let index = db.get_member_index();
+        if let Some(LuaSemanticDeclId::Member(id)) = &self.property_owner_id
+            && let Some(owner) = index.get_current_owner(id)
+        {
+            return Some(owner.clone());
+        }
+        member_owner_for_prefix(typ).map(|owner| index.canonical_owner(owner))
+    }
 }
 
 type FindMembersResult = Option<Vec<LuaMemberInfo>>;

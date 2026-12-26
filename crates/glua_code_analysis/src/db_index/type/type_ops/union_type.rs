@@ -1,3 +1,4 @@
+use crate::db_index::r#type::merge_copies;
 use crate::db_index::r#type::types::{LuaTypeSortKey, lua_type_sort_key, lua_type_sort_ordinal};
 use crate::{DbIndex, LuaMultiLineUnion, LuaType, LuaUnionType, get_real_type};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -785,7 +786,7 @@ fn try_collapse(match_source: &LuaType, source: &LuaType, target: &LuaType) -> O
         (LuaType::Ref(id1), LuaType::Ref(id2)) if id1 == id2 => source.clone(),
         // same type
         (left, right) if *left == *right => source.clone(),
-        _ => return None,
+        _ => return merge_copies(source, target),
     })
 }
 
@@ -939,6 +940,13 @@ fn union_sorted_insert(left: &LuaUnionType, source: &LuaType, right: &LuaType) -
                 .any(|member| member == right)
                 .then(|| source.clone())
         }
+        Err(_)
+            if members
+                .iter()
+                .any(|member| merge_copies(member, right).is_some()) =>
+        {
+            None
+        }
         Err(at) => {
             let mut inserted = Vec::with_capacity(members.len() + 1);
             inserted.extend_from_slice(&members[..at]);
@@ -995,8 +1003,25 @@ mod union_shortcut_tests {
         })
     }
 
+    /// Records of two shapes, each copied from one of several tables.
+    fn copied_record(pick: u64) -> LuaType {
+        let table = crate::InFiled::new(
+            FileId::new((pick % 3) as u32),
+            rowan::TextRange::at(TextSize::new(0), TextSize::new(1)),
+        );
+        let held = LuaIndexAccessKey::String(SmolStr::new("held"));
+        let field = match (pick >> 3) % 2 {
+            0 => LuaType::Integer,
+            _ => LuaType::String,
+        };
+        LuaObjectType::new(vec![(held, field)])
+            .with_holders(vec![table.into()])
+            .into()
+    }
+
     fn sample(pick: u64) -> LuaType {
-        match pick % 16 {
+        match pick % 17 {
+            16 => copied_record(pick >> 4),
             0 => LuaType::Nil,
             1 => LuaType::Boolean,
             2 => LuaType::BooleanConst(pick % 32 < 16),
@@ -1057,7 +1082,8 @@ mod union_shortcut_tests {
     }
 
     fn fold_sample(pick: u64) -> LuaType {
-        match pick % 25 {
+        match pick % 26 {
+            25 => copied_record(pick >> 4),
             24 => LuaType::Union(
                 LuaUnionType::from_vec(vec![LuaType::Any, fold_sample(pick >> 5)]).into(),
             ),

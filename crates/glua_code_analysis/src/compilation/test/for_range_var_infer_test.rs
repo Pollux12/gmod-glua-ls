@@ -545,6 +545,49 @@ mod test {
     }
 
     #[test]
+    fn records_alike_copied_from_different_tables_are_one_type() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local a, b = { x = 1 }, { x = 1 }
+            for _, row in pairs({ { k = 1 }, { k = 2 } }) do
+                a.held = row
+                b.held = row
+            end
+            for _, row in pairs({ one = a, two = a }) do from_a = row end
+            for _, row in pairs({ one = b, two = b }) do from_b = row end
+            ---@type boolean
+            first = nil
+            ---@generic T
+            ---@param value T
+            ---@return { [string]: T }
+            function keyed(value) end
+            ---@generic T
+            ---@param value T
+            ---@return fun(): T
+            function getter(value) end
+            either = first and from_a or from_b
+            listed = first and { from_a } or { from_b }
+            by_key = first and keyed(from_a) or keyed(from_b)
+            got = first and getter(from_a) or getter(from_b)
+        "#,
+        );
+
+        for (joined, one) in [
+            ("either", "from_a"),
+            ("listed", "{ from_a }"),
+            ("by_key", "keyed(from_a)"),
+            ("got", "getter(from_a)"),
+        ] {
+            let (joined, one) = (ws.expr_ty(joined), ws.expr_ty(one));
+            assert_eq!(
+                ws.humanize_type_detailed(joined),
+                ws.humanize_type_detailed(one)
+            );
+        }
+    }
+
+    #[test]
     fn test_pairs_nil_only_values_fall_back_to_unknown() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 

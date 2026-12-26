@@ -142,7 +142,8 @@ fn identities() -> Vec<LuaType> {
             range.clone(),
         ))),
         LuaType::Object(Arc::new(
-            LuaObjectType::new_with_fields(BTreeMap::new(), vec![]).with_holders(vec![range]),
+            LuaObjectType::new_with_fields(BTreeMap::new(), vec![])
+                .with_holders(vec![range.into()]),
         )),
     ]
 }
