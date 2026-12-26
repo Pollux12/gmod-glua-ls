@@ -11005,4 +11005,22 @@ _2 = a[1]
             );
         }
     }
+
+    #[gtest]
+    fn code_after_a_lookup_in_a_table_filled_elsewhere_is_reached() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_files(vec![
+            ("lua/autorun/count.lua", "---@type integer\nCount = 1"),
+            (
+                "lua/autorun/reads.lua",
+                r#"
+                local poses = {}
+                local function FindPose() return poses[1][2] end
+                local pose = FindPose()
+                Seen = Count
+                "#,
+            ),
+        ]);
+        expect_that!(ws.expr_ty("Seen"), eq(&LuaType::Integer));
+    }
 }

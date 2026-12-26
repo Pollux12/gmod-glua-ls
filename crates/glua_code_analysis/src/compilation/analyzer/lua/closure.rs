@@ -3280,14 +3280,50 @@ pub fn analyze_return_point(
         }
     }
 
+    let return_type = match return_type.unwrap_or(LuaType::Never) {
+        LuaType::Never
+            if return_points.iter().any(|point| {
+                matches!(point, LuaReturnPoint::Expr(expr) if reads_member_of_nil(db, cache, expr))
+            }) =>
+        {
+            LuaType::Unknown
+        }
+        return_type => return_type,
+    };
+
     Ok(vec![LuaDocReturnInfo {
-        type_ref: return_type.unwrap_or(LuaType::Never),
+        type_ref: return_type,
         default_value: None,
         description: None,
         name: None,
         attributes: None,
         return_kind: ReturnTypeKind::default(),
     }])
+}
+
+/// Whether `expr` reads a member of what holds only `nil` as far as inference
+/// sees, such as an entry of a table filled from elsewhere. The type of such a
+/// read is `never`, which says nothing about whether the read returns.
+fn reads_member_of_nil(db: &DbIndex, cache: &mut LuaInferCache, expr: &LuaExpr) -> bool {
+    let mut expr = expr.clone();
+    loop {
+        expr = match expr {
+            LuaExpr::ParenExpr(paren) => match paren.get_expr() {
+                Some(inner) => inner,
+                None => return false,
+            },
+            LuaExpr::IndexExpr(index) => {
+                let Some(prefix) = index.get_prefix_expr() else {
+                    return false;
+                };
+                match infer_expr(db, cache, prefix.clone()) {
+                    Ok(LuaType::Never) => prefix,
+                    prefix_type => return matches!(prefix_type, Ok(LuaType::Nil)),
+                }
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// Whether `expr`, returned from its function, is a guard call testing the
