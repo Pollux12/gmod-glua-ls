@@ -243,7 +243,7 @@ impl<'a> Statement<'a> {
     fn names(&self) -> impl Iterator<Item = (&'a str, TextSize)> + '_ {
         self.words()
             .map(|(word, position)| (unquoted(word), position))
-            .filter(|(word, _)| word.starts_with(|c: char| c == '_' || c.is_alphabetic()))
+            .filter(|(word, _)| is_name(word))
     }
 
     fn outer_calls(&self) -> impl Iterator<Item = LuaCallExpr> + '_ {
@@ -304,7 +304,7 @@ impl<'a> Statement<'a> {
                 }
                 match index.get_index_key() {
                     Some(LuaIndexKey::Name(name)) => names.push(&text[name.get_range()]),
-                    Some(LuaIndexKey::String(key)) => {
+                    Some(LuaIndexKey::String(key)) if is_name(unquoted(&text[key.get_range()])) => {
                         names.push(unquoted(&text[key.get_range()]));
                     }
                     _ => {
@@ -412,6 +412,10 @@ fn unquoted(word: &str) -> &str {
     word.trim_matches(['"', '\'', '[', '=', ']'])
 }
 
+fn is_name(word: &str) -> bool {
+    word.starts_with(|c: char| c == '_' || c.is_alphabetic())
+}
+
 /// How far a change reaches through the statements that held before it.
 struct Reach<'a, 'c> {
     code: &'c Code<'a>,
@@ -516,6 +520,17 @@ mod tests {
                 "T.a = \"x\"\nT.b = T.a\nT.c = 2\n"
             ),
             ["T.c = 2"]
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_no_name_reaches_what_names_its_table() {
+        assert_eq!(
+            standing(
+                "T[\"1\"] = 1\nT.b = T[\"1\"]\nU.c = 2\n",
+                "T[\"1\"] = \"x\"\nT.b = T[\"1\"]\nU.c = 2\n"
+            ),
+            ["U.c = 2"]
         );
     }
 
