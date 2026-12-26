@@ -58,7 +58,9 @@
 //! to hold, so what they conclude is no longer a question of which derivation
 //! happened to run first.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -1124,13 +1126,14 @@ impl LoopChecks {
         if self.stand_as_before(db, edits) {
             return FoundLoops::default();
         }
+        let moved = LazyCell::new(|| db.reader_graph().key_slots(&self.pending_moved));
         let upstream = crate::profile::phase("loops: order", || {
             let loops = self
                 .pending_loops
                 .iter()
                 .map(|lp| (lp.members.as_slice(), lp.wave))
                 .collect::<Vec<_>>();
-            latest_upstream(db, &loops, &self.pending_moved, stop)
+            latest_upstream(db, &loops, loops.len(), &moved, stop)
         });
         let (settled, settled_early) = self.settled_loop_members(upstream);
         let cleared_in = self
@@ -1182,7 +1185,7 @@ impl LoopChecks {
                     |lp| {
                         looped.extend(lp.iter().copied());
                         let clears = !self.settled_alone(lp, &settled)
-                            && !self.settled_in_parts(db, lp, &cleared_in, stop)
+                            && !self.settled_in_parts(db, lp, &cleared_in, &moved, stop)
                             && if self.cleared_whole.contains(lp) || self.cleared_ahead.contains(lp)
                             {
                                 moves.loop_moved_from_outside(db, lp, |_| None)
@@ -1343,6 +1346,7 @@ impl LoopChecks {
         db: &DbIndex,
         lp: &[DerivationId],
         cleared_in: &FxHashMap<DerivationId, usize>,
+        moved: &impl Deref<Target = derivation::KeySlots>,
         stop: &derivation::Stop,
     ) -> bool {
         if !self.cleared_whole.contains(lp) || !self.settled_alone(lp, cleared_in) {
@@ -1376,7 +1380,7 @@ impl LoopChecks {
                     .map(|(members, wave)| (members.as_slice(), *wave)),
             )
             .collect::<Vec<_>>();
-        latest_upstream(db, &loops, &self.pending_moved, stop)[0].is_none()
+        latest_upstream(db, &loops, 1, moved, stop)[0].is_none()
     }
 
     /// Drops the members `cleared` selects from the loops cleared before.
@@ -7889,16 +7893,21 @@ fn cold_group_already_canonical(
     true
 }
 
-/// The wave of the latest of the other `loops` each reads from, through keys
-/// among `moved`, unless it is read from in turn.
+/// The wave of the latest of the other `loops` each of the first `asked` reads
+/// from, through keys among `moved`, unless it is read from in turn.
 fn latest_upstream(
     db: &DbIndex,
     loops: &[(&[DerivationId], usize)],
-    moved: &FxHashSet<HashedKey>,
+    asked: usize,
+    moved: &impl Deref<Target = derivation::KeySlots>,
     stop: &derivation::Stop,
 ) -> Vec<Option<usize>> {
+    if loops.len() < 2 {
+        return vec![None; asked];
+    }
     db.reader_graph().latest_upstream_loops(
         loops,
+        asked,
         moved,
         |kind| !matches!(kind, DerivationKind::Source | DerivationKind::Diagnostics),
         stop,

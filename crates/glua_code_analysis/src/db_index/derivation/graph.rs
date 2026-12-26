@@ -12,6 +12,14 @@ use super::{DerivationId, DerivationKind, EditMaps, FactKey, Fingerprint, Hashed
 use crate::FileId;
 use crate::db_index::slot_table::SlotTable;
 
+/// The slots of a set of keys.
+pub(crate) struct KeySlots {
+    /// One bit per slot.
+    bits: Vec<u64>,
+    /// The slot of the base of each derived key among them.
+    bases: FxHashMap<KeyIdx, KeyIdx>,
+}
+
 /// Asks a search of the reader graph to end early.
 pub struct Stop<'a> {
     flag: Option<&'a AtomicBool>,
@@ -6099,34 +6107,43 @@ impl ReaderGraph {
             .chain(past)
     }
 
-    /// Of `loops`, each with a stamp, the latest stamp of the others each
-    /// reads from, through keys among `moved` and derivations of the kinds
-    /// `follows` accepts, that do not read from it in turn. The search keeps
-    /// to what the loops' moved outputs reach, and answers nothing once `stop`
-    /// is requested.
-    pub fn latest_upstream_loops(
-        &self,
-        loops: &[(&[DerivationId], usize)],
-        moved: &FxHashSet<HashedKey>,
-        follows: impl Fn(DerivationKind) -> bool,
-        stop: &Stop,
-    ) -> Vec<Option<usize>> {
-        if loops.len() < 2 {
-            return vec![None; loops.len()];
-        }
-        let mut moved_bits = vec![0u64; self.table.keys.len().div_ceil(64)];
-        let mut derived_to_base = FxHashMap::<KeyIdx, KeyIdx>::default();
-        for key in moved {
+    /// Where the table holds `keys`.
+    pub(crate) fn key_slots<'k>(&self, keys: impl IntoIterator<Item = &'k HashedKey>) -> KeySlots {
+        let mut slots = KeySlots {
+            bits: vec![0u64; self.table.keys.len().div_ceil(64)],
+            bases: FxHashMap::default(),
+        };
+        for key in keys {
             let Some(slot) = self.table.find(key) else {
                 continue;
             };
-            moved_bits[slot as usize >> 6] |= 1u64 << (slot & 63);
+            slots.bits[slot as usize >> 6] |= 1u64 << (slot & 63);
             if let Some(base_key) = key.key().base()
                 && let Some(base_slot) = self.table.find(&HashedKey::new(base_key))
             {
-                derived_to_base.insert(slot, base_slot);
+                slots.bases.insert(slot, base_slot);
             }
         }
+        slots
+    }
+
+    /// Of the first `asked` of `loops`, each with a stamp, the latest stamp of
+    /// the others each reads from, through keys among `moved` and derivations
+    /// of the kinds `follows` accepts, that do not read from it in turn. The
+    /// search keeps to what the loops' moved outputs reach, and answers
+    /// nothing once `stop` is requested.
+    pub(crate) fn latest_upstream_loops(
+        &self,
+        loops: &[(&[DerivationId], usize)],
+        asked: usize,
+        moved: &KeySlots,
+        follows: impl Fn(DerivationKind) -> bool,
+        stop: &Stop,
+    ) -> Vec<Option<usize>> {
+        let KeySlots {
+            bits: moved_bits,
+            bases: derived_to_base,
+        } = moved;
         // Each loop is one node, numbered `0..loops.len()`; each other
         // derivation Tarjan visits gets an index starting at `loops.len()`.
         let mut reachable_derivs = vec![0u64; self.derivations.len().div_ceil(64)];
@@ -6153,7 +6170,7 @@ impl ReaderGraph {
         let mut seen_bfs_slots = vec![0u64; self.table.keys.len().div_ceil(64)];
         while let Some(deriv) = pending.pop() {
             if stop.requested() {
-                return vec![None; loops.len()];
+                return vec![None; asked];
             }
             let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
                 continue;
@@ -6280,14 +6297,14 @@ impl ReaderGraph {
             }};
         }
 
-        for root in 0..u32::try_from(loop_count).expect("fewer than 2^32 loops") {
+        for root in 0..u32::try_from(asked).expect("fewer than 2^32 loops") {
             if order[root as usize].0 != UNVISITED {
                 continue;
             }
             calls.push(visit_node!(root));
             while let Some(top) = calls.last_mut() {
                 if stop.requested() {
-                    return vec![None; loops.len()];
+                    return vec![None; asked];
                 }
                 if let Some(producer) = producer_stack.get(top.next).copied() {
                     top.next += 1;
@@ -6346,6 +6363,7 @@ impl ReaderGraph {
                 }
             }
         }
+        upstream.truncate(asked);
         upstream
     }
 
@@ -8751,18 +8769,21 @@ mod tests {
             .filter(|moved| **moved != key(20))
             .cloned()
             .collect::<FxHashSet<_>>();
+        let all = graph.key_slots(&all);
+        let pass_held = graph.key_slots(&pass_held);
 
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &all, |_| true, &Stop::never()),
+            graph.latest_upstream_loops(&loops, loops.len(), &all, |_| true, &Stop::never()),
             [None, Some(2)]
         );
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &pass_held, |_| true, &Stop::never()),
+            graph.latest_upstream_loops(&loops, loops.len(), &pass_held, |_| true, &Stop::never()),
             [None, None]
         );
         assert_eq!(
             graph.latest_upstream_loops(
                 &loops,
+                loops.len(),
                 &all,
                 |kind| kind != DerivationKind::LocalStat,
                 &Stop::never()
@@ -8772,18 +8793,30 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_asked_for_alone_takes_the_stamp_it_takes_among_all() {
+        let mut graph = ReaderGraph::default();
+        let [first, second] = two_loops(&mut graph, &[12]);
+        let moved = graph.key_slots(&[11, 12, 20, 31, 32].map(key));
+
+        for (asked, others, stamp) in [(&second, &first, Some(2)), (&first, &second, None)] {
+            let loops = [(asked.as_slice(), 1), (others.as_slice(), 2)];
+            assert_eq!(
+                graph.latest_upstream_loops(&loops, 1, &moved, |_| true, &Stop::never()),
+                [stamp]
+            );
+        }
+    }
+
+    #[test]
     fn loops_that_reach_each_other_through_moved_keys_take_no_stamp_of_each_other() {
         let mut graph = ReaderGraph::default();
         let [first, second] = two_loops(&mut graph, &[12, 40]);
         record(&mut graph, id(4, 0), &[31], &[40]);
         let loops = [(first.as_slice(), 1), (second.as_slice(), 2)];
-        let all = [11, 12, 20, 31, 32, 40]
-            .map(key)
-            .into_iter()
-            .collect::<FxHashSet<_>>();
+        let all = graph.key_slots(&[11, 12, 20, 31, 32, 40].map(key));
 
         assert_eq!(
-            graph.latest_upstream_loops(&loops, &all, |_| true, &Stop::never()),
+            graph.latest_upstream_loops(&loops, loops.len(), &all, |_| true, &Stop::never()),
             [None, None]
         );
     }

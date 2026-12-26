@@ -81,6 +81,7 @@ impl std::fmt::Debug for dyn DerivedFact {
         f.write_str("DerivedFact")
     }
 }
+pub(crate) use graph::KeySlots;
 pub(crate) use graph::SourceRecord;
 pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph, Stop};
 pub use guesses::{claim_guess, guess_scope};
