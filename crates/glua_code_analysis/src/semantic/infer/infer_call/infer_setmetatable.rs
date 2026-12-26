@@ -6,13 +6,14 @@ use glua_parser::{
     LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat, LuaTableExpr,
     LuaTableField, LuaVarExpr,
 };
+use rustc_hash::FxHashMap;
 
 use crate::compilation::analyzer::{is_bound_setmetatable_call, is_unshadowed_metatable_name};
 use crate::semantic::semantic_decl_value;
 use crate::{
     DbIndex, FileId, FlowAntecedent, FlowNodeKind, InFiled, InferFailReason, LuaDeclExtra,
-    LuaDeclId, LuaInferCache, LuaInstanceType, LuaMemberKey, LuaMemberOwner, LuaObjectType,
-    LuaType, SemanticDeclLevel, TypeOps, infer_expr,
+    LuaDeclId, LuaInferCache, LuaInstanceKind, LuaInstanceType, LuaMemberKey, LuaMemberOwner,
+    LuaObjectType, LuaType, SemanticDeclLevel, TypeOps, infer_expr,
     semantic::{
         SemanticDeclGuard, get_member_value_expr, infer::InferResult, infer_expr_semantic_decl,
         member::find_members_with_key,
@@ -57,17 +58,12 @@ pub fn infer_setmetatable_call(
             if is_index {
                 let range = InFiled::new(cache.get_file_id(), table_expr.get_range());
                 if result_used_as_class(db, cache, &call_expr) {
-                    return Ok(LuaType::Instance(
-                        LuaInstanceType::with_kind(meta_type, range, crate::LuaInstanceKind::Copy)
-                            .into(),
-                    ));
+                    return Ok(indexed_table(meta_type, range, LuaInstanceKind::Copy));
                 }
                 if table_expr.is_empty() {
                     return Ok(meta_type);
                 }
-                return Ok(LuaType::Instance(
-                    LuaInstanceType::new(meta_type, range).into(),
-                ));
+                return Ok(indexed_table(meta_type, range, LuaInstanceKind::Shared));
             }
 
             Ok(LuaType::TableConst(InFiled::new(
@@ -81,9 +77,7 @@ pub fn infer_setmetatable_call(
             }
 
             if is_index && let Some(range) = resolve_table_backing_range(db, cache, &basic_table) {
-                return Ok(LuaType::Instance(
-                    LuaInstanceType::new(meta_type, range).into(),
-                ));
+                return Ok(indexed_table(meta_type, range, LuaInstanceKind::Shared));
             }
 
             Ok(meta_type)
@@ -169,8 +163,10 @@ pub(crate) fn infer_setmetatable_statement_type(
                 } else {
                     meta_type
                 };
-                return Some(StatementMetatableType::Narrowed(LuaType::Instance(
-                    LuaInstanceType::new(base, range).into(),
+                return Some(StatementMetatableType::Narrowed(indexed_table(
+                    base,
+                    range,
+                    LuaInstanceKind::Shared,
                 )));
             }
             Some(StatementMetatableType::Narrowed(meta_type))
@@ -548,9 +544,7 @@ pub fn infer_newproxy_call(
     match index_type_from_writers(db, &metatable_type(db, metatable))? {
         MetatableIndex::Index(index_type) => {
             let range = InFiled::new(cache.get_file_id(), call_expr.get_range());
-            Some(LuaType::Instance(
-                LuaInstanceType::with_kind(index_type, range, crate::LuaInstanceKind::Copy).into(),
-            ))
+            Some(indexed_table(index_type, range, LuaInstanceKind::Copy))
         }
         MetatableIndex::NoIndex(_) | MetatableIndex::Unresolved => None,
     }
@@ -805,33 +799,136 @@ pub(crate) fn infer_instance_on_index(
                         .is_some_and(|members| !members.is_empty())) =>
         {
             if has_field_params {
-                let inner = LuaType::Instance(LuaInstanceType::new(index, table).into());
-                return Some(LuaType::Instance(
-                    LuaInstanceType::with_kind(
-                        inner,
-                        call,
-                        if result_used_as_class(db, cache, call_expr) {
-                            crate::LuaInstanceKind::Copy
-                        } else {
-                            crate::LuaInstanceKind::Made
-                        },
-                    )
-                    .into(),
-                ));
+                let kind = if result_used_as_class(db, cache, call_expr) {
+                    LuaInstanceKind::Copy
+                } else {
+                    LuaInstanceKind::Made
+                };
+                let inner = indexed_table(index, table, LuaInstanceKind::Shared);
+                return Some(indexed_table(inner, call, kind));
             }
-            LuaType::Instance(LuaInstanceType::new(index, table).into())
+            indexed_table(index, table, LuaInstanceKind::Shared)
         }
         _ => index,
     };
     Some(
         if result_used_as_class(db, cache, call_expr) && !index_chain_reaches(&index, &call) {
-            LuaType::Instance(
-                LuaInstanceType::with_kind(index, call, crate::LuaInstanceKind::Copy).into(),
-            )
+            indexed_table(index, call, LuaInstanceKind::Copy)
         } else {
             index
         },
     )
+}
+
+/// The table built at `table`, or handed out by the call there, reading what it
+/// does not hold through `index`.
+///
+/// Tables that index each other in a loop lead back to `table`. What they lead
+/// back to is the table itself, so `index` holds what that one reads through in
+/// its place: a chain names each table once, however often the loop is
+/// followed. Of an index with no value yet nothing is known.
+pub(crate) fn indexed_table(
+    index: LuaType,
+    table: InFiled<rowan::TextRange>,
+    kind: LuaInstanceKind,
+) -> LuaType {
+    let index = match beyond_table(&index, &table, &mut FxHashMap::default()) {
+        Beyond::Unchanged => index,
+        Beyond::Rest(rest) => rest,
+        Beyond::Nothing => LuaType::Unknown,
+    };
+    let index = without_arms(&index, LuaType::is_never).unwrap_or(LuaType::Unknown);
+    LuaType::Instance(LuaInstanceType::with_kind(index, table, kind).into())
+}
+
+/// What an index holds besides the table reading through it.
+#[derive(Clone)]
+enum Beyond {
+    /// It never leads back to the table.
+    Unchanged,
+    Rest(LuaType),
+    /// It is the table, which reads through nothing known.
+    Nothing,
+}
+
+/// `seen` holds the answer for each shared part of the type, by address.
+fn beyond_table(
+    index: &LuaType,
+    table: &InFiled<rowan::TextRange>,
+    seen: &mut FxHashMap<usize, Beyond>,
+) -> Beyond {
+    match index {
+        LuaType::Instance(instance) if instance.get_range() == table => {
+            match without_arms(instance.get_base(), |arm| {
+                arm.is_unknown() || arm.is_never()
+            }) {
+                Some(base) => Beyond::Rest(base),
+                None => Beyond::Nothing,
+            }
+        }
+        LuaType::Instance(instance) => {
+            let address = Arc::as_ptr(instance) as usize;
+            if let Some(beyond) = seen.get(&address) {
+                return beyond.clone();
+            }
+            let rebased = |base| Beyond::Rest(LuaType::Instance(instance.rebased(base).into()));
+            let beyond = match beyond_table(instance.get_base(), table, seen) {
+                Beyond::Unchanged => Beyond::Unchanged,
+                Beyond::Rest(base) => rebased(base),
+                Beyond::Nothing => rebased(LuaType::Unknown),
+            };
+            seen.insert(address, beyond.clone());
+            beyond
+        }
+        LuaType::Union(union) => {
+            let address = Arc::as_ptr(union) as usize;
+            if let Some(beyond) = seen.get(&address) {
+                return beyond.clone();
+            }
+            let arms = union
+                .types()
+                .map(|arm| (arm, beyond_table(arm, table, seen)))
+                .collect::<Vec<_>>();
+            let beyond = if arms
+                .iter()
+                .all(|(_, beyond)| matches!(beyond, Beyond::Unchanged))
+            {
+                Beyond::Unchanged
+            } else {
+                let rest = arms
+                    .into_iter()
+                    .filter_map(|(arm, beyond)| match beyond {
+                        Beyond::Unchanged => Some(arm.clone()),
+                        Beyond::Rest(rest) => Some(rest),
+                        Beyond::Nothing => None,
+                    })
+                    .collect::<Vec<_>>();
+                if rest.is_empty() {
+                    Beyond::Nothing
+                } else {
+                    Beyond::Rest(LuaType::from_vec(rest))
+                }
+            };
+            seen.insert(address, beyond.clone());
+            beyond
+        }
+        _ => Beyond::Unchanged,
+    }
+}
+
+/// `typ` without the arms `drops` selects, `None` if it selects them all.
+fn without_arms(typ: &LuaType, drops: impl Fn(&LuaType) -> bool) -> Option<LuaType> {
+    match typ {
+        LuaType::Union(union) if union.types().any(&drops) => {
+            let kept = union
+                .types()
+                .filter(|arm| !drops(arm))
+                .cloned()
+                .collect::<Vec<_>>();
+            (!kept.is_empty()).then(|| LuaType::from_vec(kept))
+        }
+        _ => (!drops(typ)).then(|| typ.clone()),
+    }
 }
 
 fn index_chain_reaches(typ: &LuaType, range: &InFiled<rowan::TextRange>) -> bool {

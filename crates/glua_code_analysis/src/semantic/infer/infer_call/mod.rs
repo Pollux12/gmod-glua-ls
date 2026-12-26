@@ -45,8 +45,8 @@ use infer_require::{
 };
 pub(crate) use infer_setmetatable::{
     LocalMetatable, MetatableIndexCandidate, StatementMetatableType,
-    classify_metatable_index_candidate, infer_setmetatable_statement_type, local_metatable_at_use,
-    raw_metatable_member, table_backing_range_from_expr,
+    classify_metatable_index_candidate, indexed_table, infer_setmetatable_statement_type,
+    local_metatable_at_use, raw_metatable_member, table_backing_range_from_expr,
 };
 use infer_setmetatable::{infer_getmetatable_call, infer_newproxy_call};
 use infer_setmetatable::{
@@ -2715,8 +2715,7 @@ fn materialize_instance_return(
     let Some(non_nil_base) = non_nil_base else {
         return LuaType::Nil;
     };
-    let materialized =
-        LuaType::Instance(LuaInstanceType::with_kind(non_nil_base, range, kind).into());
+    let materialized = indexed_table(non_nil_base, range, kind);
     if nullable {
         LuaType::from_vec(vec![materialized, LuaType::Nil])
     } else {

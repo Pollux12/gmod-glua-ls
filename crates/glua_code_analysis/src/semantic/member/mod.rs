@@ -48,8 +48,8 @@ thread_local! {
 }
 
 use super::{
-    InferFailReason, LuaInferCache, SemanticDeclLevel, infer_expr, infer_expr_list_value_type_at,
-    infer_node_semantic_decl, infer_table_should_be,
+    InferFailReason, LuaInferCache, SemanticDeclLevel, infer::indexed_table, infer_expr,
+    infer_expr_list_value_type_at, infer_node_semantic_decl, infer_table_should_be,
 };
 
 pub fn get_buildin_type_map_type_id(type_: &LuaType) -> Option<LuaTypeDeclId> {
@@ -1918,17 +1918,14 @@ fn give_constructed_rhs_call_identity(
             if shared_call_owner {
                 return snapshot_unowned_installed_table(db, &LuaType::Instance(instance));
             }
-            let new_instance = match instance.get_kind() {
-                crate::LuaInstanceKind::Shared => crate::LuaInstanceType::with_kind(
-                    LuaType::Instance(instance.clone()),
+            match instance.get_kind() {
+                crate::LuaInstanceKind::Shared => indexed_table(
+                    LuaType::Instance(instance),
                     site_range,
                     crate::LuaInstanceKind::Made,
                 ),
-                kind => {
-                    crate::LuaInstanceType::with_kind(instance.get_base().clone(), site_range, kind)
-                }
-            };
-            LuaType::Instance(new_instance.into())
+                kind => indexed_table(instance.get_base().clone(), site_range, kind),
+            }
         }
         LuaType::Union(union_type) => {
             let arms = union_type

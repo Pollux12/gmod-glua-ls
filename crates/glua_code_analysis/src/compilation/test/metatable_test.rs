@@ -446,6 +446,29 @@ mod test {
         );
     }
 
+    /// Each table's type holds the other's, which leads back to its own.
+    #[test]
+    fn test_tables_indexing_each_other_across_files_read_both_their_fields() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_files(vec![
+            (
+                "lua/autorun/a_registry.lua",
+                "Registry = { left = {}, right = {} }",
+            ),
+            (
+                "lua/autorun/b_left.lua",
+                "Registry.left = setmetatable({ width = 1 }, { __index = Registry.right })",
+            ),
+            (
+                "lua/autorun/c_right.lua",
+                "Registry.right = setmetatable({ height = 2 }, { __index = Registry.left })",
+            ),
+        ]);
+
+        assert_eq!(ws.expr_ty("Registry.right.width"), LuaType::IntegerConst(1));
+        assert_eq!(ws.expr_ty("Registry.left.height"), LuaType::IntegerConst(2));
+    }
+
     #[test]
     fn test_composite_anonymous_metatable_index_cycle_does_not_overflow() {
         let mut ws = VirtualWorkspace::new();

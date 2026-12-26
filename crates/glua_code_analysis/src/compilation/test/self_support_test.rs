@@ -543,6 +543,44 @@ function vgui.Register(classname, panelTable, baseName) end",
         }
     }
 
+    /// What a table indexes that leads back to itself is what it would have
+    /// indexed otherwise, whether it is built in place or by a call.
+    #[test]
+    fn a_table_that_indexes_itself_settles() {
+        const GLOBALS: (&str, &str) = ("lua/autorun/a_globals.lua", "Store = Store or {}\n");
+        const METHODS: &str = "lua/autorun/b_methods.lua";
+        const OTHER: &str = "lua/autorun/c_other.lua";
+        const REMEMBER: &str = "function Store:remember()
+ local seen = self.base or {}
+ self.base = seen
+ for key, value in pairs(self) do seen[key] = Store[key] end
+end
+";
+        const IN_PLACE: &str =
+            "Store.base = setmetatable({ limit = 1 }, { __index = Store.base })\n";
+        const BY_CALL: &str =
+            "function Store.wrap(value) return setmetatable({ inner = value }, { __index = Store.base }) end
+Store.base = Store.wrap(Store.limit)
+";
+        const RESET: &str = "function Store:reset() self.base = Store.make(self) end\n";
+        settles_as_cold(
+            &[
+                GLOBALS,
+                (METHODS, REMEMBER),
+                (OTHER, "Store.last = Store.other.limit\n"),
+            ],
+            &[Step::Write(METHODS, &format!("{IN_PLACE}{REMEMBER}"))],
+        );
+        settles_as_cold(
+            &[
+                GLOBALS,
+                (METHODS, REMEMBER),
+                (OTHER, &format!("{BY_CALL}{RESET}")),
+            ],
+            &[Step::Write(OTHER, BY_CALL)],
+        );
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 

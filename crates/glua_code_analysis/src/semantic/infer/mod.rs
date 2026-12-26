@@ -26,7 +26,8 @@ pub(crate) use infer_call::is_get_parent_call;
 pub(crate) use infer_call::signature_call_selects_declared_overload;
 pub(crate) use infer_call::{CalledFunction, infer_called_function};
 pub(crate) use infer_call::{
-    MetatableIndexCandidate, classify_metatable_index_candidate, table_backing_range_from_expr,
+    MetatableIndexCandidate, classify_metatable_index_candidate, indexed_table,
+    table_backing_range_from_expr,
 };
 pub(crate) use infer_call::{
     infer_instance_type_doc_function, infer_table_type_doc_function,
