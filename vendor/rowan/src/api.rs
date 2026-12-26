@@ -367,7 +367,7 @@ impl<L: Language> SyntaxNode<L> {
     }
 
     /// Find a token in the subtree corresponding to this node, which covers the offset.
-    /// Precondition: offset must be within node's range.
+    /// There is none at an offset outside the node's range.
     pub fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken<L>> {
         match self.tree().tokens_at(self.at(), offset) {
             None => TokenAtOffset::None,

@@ -493,6 +493,28 @@ function vgui.Register(classname, panelTable, baseName) end",
         );
     }
 
+    /// The other file's field still holds the deleted table while the edit
+    /// settles, and the file ends above where that table stood.
+    #[test]
+    fn a_table_deleted_at_the_end_of_its_file_settles_while_another_file_holds_it() {
+        const FIELDS: (&str, &str) = ("lua/autorun/a_fields.lua", "Config = Config or {}");
+        const TABLES: (&str, &str) = (
+            "lua/autorun/b_tables.lua",
+            "Config.copy = Config.current\nConfig.current = { hud = {} }\n",
+        );
+        const HOLDER: (&str, &str) = (
+            "lua/autorun/c_holder.lua",
+            "Config.current = Config.current\nConfig.copy.hud.scale = 1\n",
+        );
+        settles_as_cold(
+            &[FIELDS, TABLES, HOLDER],
+            &[
+                Step::Write(TABLES.0, "Config.copy = Config.current\n"),
+                Step::Write(TABLES.0, TABLES.1),
+            ],
+        );
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 

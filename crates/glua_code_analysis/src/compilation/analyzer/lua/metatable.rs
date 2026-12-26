@@ -342,7 +342,7 @@ fn table_expr_from_range(
     let root = analyzer
         .db
         .get_vfs()
-        .get_syntax_tree(&range.file_id)?
+        .syntax_tree_around(&range.file_id, range.value)?
         .get_red_root();
     root.token_at_offset(range.value.start())
         .right_biased()?

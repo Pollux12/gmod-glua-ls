@@ -206,8 +206,7 @@ impl TreeData {
     /// before it and the one after it, or twice the one it is inside.
     pub(crate) fn tokens_at(&self, node: At, offset: TextSize) -> Option<(At, At)> {
         let range = self.range(node);
-        assert!(range.contains_inclusive(offset), "Bad offset: range {range:?} offset {offset:?}");
-        if range.is_empty() {
+        if range.is_empty() || !range.contains_inclusive(offset) {
             return None;
         }
         let at = u32::from(offset);

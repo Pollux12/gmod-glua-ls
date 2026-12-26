@@ -729,6 +729,8 @@ impl Vfs {
     /// `id`'s syntax tree, for a caller that inspects only the top-level
     /// statement containing `range`: that statement is what it reads, not the
     /// whole file, so edits elsewhere in the file leave the read standing.
+    /// `None` when `range` reaches past the end of the file, as one an edit
+    /// removed can.
     pub fn syntax_tree_around(&self, id: &FileId, range: TextRange) -> Option<&LuaSyntaxTree> {
         self.syntax_tree_reading(id, range, top_level_statement)
     }
@@ -767,7 +769,7 @@ impl Vfs {
                 None => crate::db_index::derivation::note_file_read(*id),
             }
         }
-        Some(tree)
+        (usize::from(range.end()) <= tree.text().len()).then_some(tree)
     }
 
     /// The fingerprint of the statement at `site`, for
