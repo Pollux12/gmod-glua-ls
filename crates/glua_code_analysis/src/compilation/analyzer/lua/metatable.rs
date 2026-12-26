@@ -1,6 +1,6 @@
 use glua_parser::{
     BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexKey,
-    LuaNameExpr, LuaTableExpr, LuaTableField, LuaVarExpr,
+    LuaNameExpr, LuaNameToken, LuaTableExpr, LuaTableField, LuaVarExpr,
 };
 
 use super::StatementWrite;
@@ -20,7 +20,8 @@ pub(crate) fn is_debug_setmetatable_call(call_expr: &LuaCallExpr) -> bool {
     let Some(LuaExpr::NameExpr(prefix)) = index_expr.get_prefix_expr() else {
         return false;
     };
-    if prefix.get_name_text().as_deref() != Some("debug") {
+    let names_debug = |name: LuaNameToken| name.get_name_text() == "debug";
+    if !prefix.get_name_token().is_some_and(names_debug) {
         return false;
     }
     matches!(
