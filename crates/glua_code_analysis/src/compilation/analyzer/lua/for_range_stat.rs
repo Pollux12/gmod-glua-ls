@@ -3,12 +3,14 @@ use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaIndexKey,
     LuaNameExpr, PathTrait,
 };
+use std::collections::BTreeMap;
+
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
     DbIndex, FileId, FuncGenericBinding, FuncGenericBindingState, GenericTplId, InFiled,
-    InferFailReason, LuaAliasCallKind, LuaAliasCallType, LuaDeclId, LuaInferCache, LuaMemberId,
-    LuaMemberInfo, LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod,
+    InferFailReason, LuaAliasCallKind, LuaAliasCallType, LuaArrayType, LuaDeclId, LuaInferCache,
+    LuaMemberId, LuaMemberInfo, LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod,
     LuaSemanticDeclId, LuaType, LuaTypeCache, TplContext, TypeOps, TypeSubstitutor, VariadicType,
     compilation::analyzer::{
         common::DeclWrite, dynamic_field::for_range_pairs_source_for_var,
@@ -956,11 +958,65 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
             };
             (key, typ)
         })
+        .collect::<BTreeMap<_, _>>();
+    let object_fields = object_fields
+        .iter()
+        .map(|(key, typ)| {
+            let folded = fold_own_record(typ, &object_fields);
+            (key.clone(), folded.unwrap_or_else(|| typ.clone()))
+        })
         .collect();
 
     Some(LuaType::Object(
         LuaObjectType::new_with_fields(object_fields, Vec::new()).into(),
     ))
+}
+
+/// `typ`, a field of the record merging `fields`, with a plain table for each
+/// such record in it, or `None` if it holds none. A table that stores the
+/// values merged from it holds their record again: followed through, it would
+/// nest one level deeper each time the values are inferred.
+fn fold_own_record(typ: &LuaType, fields: &BTreeMap<LuaMemberKey, LuaType>) -> Option<LuaType> {
+    match typ {
+        LuaType::Object(object) => {
+            if object.get_fields().keys().eq(fields.keys()) {
+                return Some(LuaType::Table);
+            }
+            let (keys, types) = object.get_fields().iter().unzip::<_, _, Vec<_>, Vec<_>>();
+            let folded = fold_own_records(types.into_iter(), fields)?;
+            let held = keys.into_iter().cloned().zip(folded).collect();
+            let index_access = object.get_index_access().to_vec();
+            Some(LuaType::Object(
+                LuaObjectType::new_with_fields(held, index_access).into(),
+            ))
+        }
+        LuaType::Union(union) => {
+            fold_own_records(union.types(), fields).map(LuaType::from_inferred_vec)
+        }
+        LuaType::Array(array) => {
+            let base = fold_own_record(array.get_base(), fields)?;
+            Some(LuaType::Array(
+                LuaArrayType::new(base, array.get_len().clone()).into(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// [`fold_own_record`] of each of `types`, or `None` if it leaves all of them.
+fn fold_own_records<'a>(
+    types: impl Iterator<Item = &'a LuaType>,
+    fields: &BTreeMap<LuaMemberKey, LuaType>,
+) -> Option<Vec<LuaType>> {
+    let mut changed = false;
+    let folded = types
+        .map(|typ| {
+            let folded = fold_own_record(typ, fields);
+            changed |= folded.is_some();
+            folded.unwrap_or_else(|| typ.clone())
+        })
+        .collect();
+    changed.then_some(folded)
 }
 
 fn is_record_like_value_type(value: &LuaType) -> bool {

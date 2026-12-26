@@ -649,6 +649,26 @@ function Panel:open() self.Outputs = Ports.adjust(self) end
         );
     }
 
+    /// Its record holds itself, which following it into the tables would nest
+    /// deeper on every look.
+    #[test]
+    fn a_table_of_tables_copied_into_one_of_them_settles() {
+        const PATH: &str = "lua/autorun/b_kinds.lua";
+        const SLOW: &str = "Kinds.base = { speed = 1 }\nKinds.fast = { speed = 5 }\n";
+        const FAST: &str = "Kinds.base = { speed = 2 }\nKinds.fast = { speed = 5 }\n";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Kinds = Kinds or {}\n"),
+                (PATH, SLOW),
+                (
+                    "lua/autorun/c_copy.lua",
+                    "for name, kind in pairs(Kinds) do Kinds.base[name] = kind end\n",
+                ),
+            ],
+            &[Step::Write(PATH, FAST), Step::Delete(PATH)],
+        );
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 
