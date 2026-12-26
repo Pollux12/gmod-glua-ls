@@ -1351,110 +1351,6 @@ impl LuaDocParamInfo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{CALL_ARG_ATTRIBUTE, LuaDocParamInfo, LuaSignature};
-    use crate::{LuaAttributeUse, LuaType, LuaTypeDeclId};
-    use smol_str::SmolStr;
-
-    fn call_arg_attribute(domain: &str, role: &str) -> LuaAttributeUse {
-        LuaAttributeUse::new(
-            LuaTypeDeclId::global(CALL_ARG_ATTRIBUTE),
-            vec![
-                (
-                    "domain".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
-                ),
-                (
-                    "role".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
-                ),
-            ],
-        )
-    }
-
-    fn call_arg_field_attribute(domain: &str, role: &str, field_path: &str) -> LuaAttributeUse {
-        LuaAttributeUse::new(
-            LuaTypeDeclId::global(super::CALL_ARG_FIELD_ATTRIBUTE),
-            vec![
-                (
-                    "domain".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
-                ),
-                (
-                    "role".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
-                ),
-                (
-                    "field_path".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(field_path).into())),
-                ),
-            ],
-        )
-    }
-
-    #[test]
-    fn call_arg_roles_for_param_keeps_multiple_attributes() {
-        let mut signature = LuaSignature::new();
-        signature.params.push("name".into());
-        signature.param_docs.insert(
-            0,
-            LuaDocParamInfo {
-                name: "name".to_string(),
-                type_ref: LuaType::String,
-                default_value: None,
-                nullable: false,
-                description: None,
-                attributes: Some(vec![
-                    call_arg_attribute("gmod.vgui_panel", "define"),
-                    call_arg_attribute("gmod.derma_skin", "reference"),
-                ]),
-            },
-        );
-
-        let roles = signature.call_arg_roles_for_param(0);
-
-        assert_eq!(roles.len(), 2);
-        assert_eq!(roles[0].domain, "gmod.vgui_panel");
-        assert_eq!(roles[0].role, "define");
-        assert_eq!(roles[0].param_idx, 0);
-        assert!(roles[0].field_path.is_empty());
-        assert_eq!(roles[1].domain, "gmod.derma_skin");
-        assert_eq!(roles[1].role, "reference");
-        assert_eq!(roles[1].param_idx, 0);
-        assert!(roles[1].field_path.is_empty());
-    }
-
-    #[test]
-    fn call_arg_roles_for_param_keeps_field_path_attributes() {
-        let mut signature = LuaSignature::new();
-        signature.params.push("panel".into());
-        signature.param_docs.insert(
-            0,
-            LuaDocParamInfo {
-                name: "panel".to_string(),
-                type_ref: LuaType::Table,
-                default_value: None,
-                nullable: false,
-                description: None,
-                attributes: Some(vec![call_arg_field_attribute(
-                    "gmod.vgui_panel",
-                    "base",
-                    "Base.Name",
-                )]),
-            },
-        );
-
-        let roles = signature.call_arg_roles_for_param(0);
-
-        assert_eq!(roles.len(), 1);
-        assert_eq!(roles[0].domain, "gmod.vgui_panel");
-        assert_eq!(roles[0].role, "base");
-        assert_eq!(roles[0].param_idx, 0);
-        assert_eq!(roles[0].field_path, vec!["Base", "Name"]);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LuaOutParamRoot {
     Param(usize),
@@ -1606,5 +1502,109 @@ impl LuaGenericParamInfo {
             constraint,
             attributes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CALL_ARG_ATTRIBUTE, LuaDocParamInfo, LuaSignature};
+    use crate::{LuaAttributeUse, LuaType, LuaTypeDeclId};
+    use smol_str::SmolStr;
+
+    fn call_arg_attribute(domain: &str, role: &str) -> LuaAttributeUse {
+        LuaAttributeUse::new(
+            LuaTypeDeclId::global(CALL_ARG_ATTRIBUTE),
+            vec![
+                (
+                    "domain".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
+                ),
+                (
+                    "role".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
+                ),
+            ],
+        )
+    }
+
+    fn call_arg_field_attribute(domain: &str, role: &str, field_path: &str) -> LuaAttributeUse {
+        LuaAttributeUse::new(
+            LuaTypeDeclId::global(super::CALL_ARG_FIELD_ATTRIBUTE),
+            vec![
+                (
+                    "domain".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
+                ),
+                (
+                    "role".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
+                ),
+                (
+                    "field_path".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(field_path).into())),
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn call_arg_roles_for_param_keeps_multiple_attributes() {
+        let mut signature = LuaSignature::new();
+        signature.params.push("name".into());
+        signature.param_docs.insert(
+            0,
+            LuaDocParamInfo {
+                name: "name".to_string(),
+                type_ref: LuaType::String,
+                default_value: None,
+                nullable: false,
+                description: None,
+                attributes: Some(vec![
+                    call_arg_attribute("gmod.vgui_panel", "define"),
+                    call_arg_attribute("gmod.derma_skin", "reference"),
+                ]),
+            },
+        );
+
+        let roles = signature.call_arg_roles_for_param(0);
+
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].domain, "gmod.vgui_panel");
+        assert_eq!(roles[0].role, "define");
+        assert_eq!(roles[0].param_idx, 0);
+        assert!(roles[0].field_path.is_empty());
+        assert_eq!(roles[1].domain, "gmod.derma_skin");
+        assert_eq!(roles[1].role, "reference");
+        assert_eq!(roles[1].param_idx, 0);
+        assert!(roles[1].field_path.is_empty());
+    }
+
+    #[test]
+    fn call_arg_roles_for_param_keeps_field_path_attributes() {
+        let mut signature = LuaSignature::new();
+        signature.params.push("panel".into());
+        signature.param_docs.insert(
+            0,
+            LuaDocParamInfo {
+                name: "panel".to_string(),
+                type_ref: LuaType::Table,
+                default_value: None,
+                nullable: false,
+                description: None,
+                attributes: Some(vec![call_arg_field_attribute(
+                    "gmod.vgui_panel",
+                    "base",
+                    "Base.Name",
+                )]),
+            },
+        );
+
+        let roles = signature.call_arg_roles_for_param(0);
+
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].domain, "gmod.vgui_panel");
+        assert_eq!(roles[0].role, "base");
+        assert_eq!(roles[0].param_idx, 0);
+        assert_eq!(roles[0].field_path, vec!["Base", "Name"]);
     }
 }

@@ -267,312 +267,6 @@ impl Hash for AssignmentFlowInfo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{AssignVarHint, FileId, FlowAntecedent, FlowNodeKind};
-    use glua_parser::{LuaAssignStat, LuaAstNode, LuaParser, ParserConfig};
-    use rowan::TextSize;
-
-    fn assignment_ptr(source: &str) -> LuaAstPtr<LuaAssignStat> {
-        let tree = LuaParser::parse(source, ParserConfig::default());
-        tree.get_chunk_node()
-            .descendants::<LuaAssignStat>()
-            .next()
-            .expect("assignment")
-            .to_ptr()
-    }
-
-    fn node(kind: FlowNodeKind, antecedent: Option<FlowAntecedent>) -> FlowNode {
-        FlowNode { kind, antecedent }
-    }
-
-    #[test]
-    fn fingerprint_tracks_condition_info_by_flow_node() {
-        let syntax_tree = LuaParser::parse("if flag then end", ParserConfig::default());
-        let condition = syntax_tree
-            .get_chunk_node()
-            .descendants::<LuaExpr>()
-            .next()
-            .expect("condition")
-            .to_ptr();
-        let start = Some(FlowAntecedent::Single(FlowId(0)));
-        let base = tree(
-            vec![
-                node(FlowNodeKind::Start, None),
-                node(
-                    FlowNodeKind::TrueCondition(condition.clone()),
-                    start.clone(),
-                ),
-                node(FlowNodeKind::FalseCondition(condition), start),
-            ],
-            vec![],
-            vec![],
-        );
-        let fingerprint = |flow_id, may_narrow_realm| {
-            base.clone()
-                .with_condition_info(
-                    vec![ConditionNarrowingInfo {
-                        may_narrow_realm,
-                        ..ConditionNarrowingInfo::default()
-                    }],
-                    vec![(flow_id, 0)],
-                )
-                .content_fingerprint()
-        };
-
-        assert_ne!(fingerprint(FlowId(1), false), fingerprint(FlowId(1), true));
-        assert_ne!(fingerprint(FlowId(1), true), fingerprint(FlowId(2), true));
-    }
-
-    fn tree(
-        nodes: Vec<FlowNode>,
-        branches: Vec<Vec<FlowId>>,
-        infos: Vec<AssignmentFlowInfo>,
-    ) -> FlowTree {
-        FlowTree::new(
-            HashMap::default(),
-            nodes,
-            branches,
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            infos,
-            FileNarrowingCapability::default(),
-        )
-    }
-
-    #[test]
-    fn reaching_definitions_stops_at_nearest_assignment() {
-        let file_id = FileId::new(1);
-        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
-        let first = assignment_ptr("value = 1");
-        let second = assignment_ptr("value = 2");
-        let nodes = vec![
-            node(FlowNodeKind::Start, None),
-            node(
-                FlowNodeKind::DeclPosition(decl_id.position),
-                Some(FlowAntecedent::Single(FlowId(0))),
-            ),
-            node(
-                FlowNodeKind::Assignment(first, AssignVarHint::NameOnly),
-                Some(FlowAntecedent::Single(FlowId(1))),
-            ),
-            node(
-                FlowNodeKind::Assignment(second.clone(), AssignVarHint::NameOnly),
-                Some(FlowAntecedent::Single(FlowId(2))),
-            ),
-        ];
-        let target = |target_idx| AssignmentFlowInfo {
-            name_targets: SiteList::One(AssignmentNameTarget {
-                decl_id,
-                target_idx,
-            }),
-            ..AssignmentFlowInfo::default()
-        };
-        let tree = tree(
-            nodes,
-            vec![],
-            vec![
-                AssignmentFlowInfo::default(),
-                AssignmentFlowInfo::default(),
-                target(0),
-                target(0),
-            ],
-        );
-
-        assert_eq!(
-            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
-            &[LuaDefinitionId::Assignment {
-                file_id,
-                assignment: second.get_syntax_id(),
-                target_idx: 0
-            }]
-        );
-    }
-
-    #[test]
-    fn reaching_definitions_unions_and_sorts_branch_assignments() {
-        let file_id = FileId::new(2);
-        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
-        let left = assignment_ptr("value = 1");
-        let right = assignment_ptr("value = 22");
-        let nodes = vec![
-            node(FlowNodeKind::Start, None),
-            node(
-                FlowNodeKind::Assignment(right, AssignVarHint::NameOnly),
-                Some(FlowAntecedent::Single(FlowId(0))),
-            ),
-            node(
-                FlowNodeKind::Assignment(left, AssignVarHint::NameOnly),
-                Some(FlowAntecedent::Single(FlowId(0))),
-            ),
-            node(FlowNodeKind::BranchLabel, Some(FlowAntecedent::Multiple(0))),
-        ];
-        let target = || AssignmentFlowInfo {
-            name_targets: SiteList::One(AssignmentNameTarget {
-                decl_id,
-                target_idx: 0,
-            }),
-            ..AssignmentFlowInfo::default()
-        };
-        let tree = tree(
-            nodes,
-            vec![vec![FlowId(1), FlowId(2)]],
-            vec![
-                AssignmentFlowInfo::default(),
-                target(),
-                target(),
-                AssignmentFlowInfo::default(),
-            ],
-        );
-        let result = tree.reaching_definitions(decl_id, FlowId(3));
-
-        assert_eq!(result.len(), 2);
-        assert!(result[0].stable_cmp(&result[1]).is_lt());
-    }
-
-    #[test]
-    fn reaching_definitions_falls_back_to_declaration() {
-        let file_id = FileId::new(3);
-        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
-        let nodes = vec![
-            node(FlowNodeKind::Start, None),
-            node(
-                FlowNodeKind::DeclPosition(decl_id.position),
-                Some(FlowAntecedent::Single(FlowId(0))),
-            ),
-        ];
-        let tree = tree(
-            nodes,
-            vec![],
-            vec![AssignmentFlowInfo::default(), AssignmentFlowInfo::default()],
-        );
-
-        assert_eq!(
-            tree.reaching_definitions(decl_id, FlowId(1)).as_ref(),
-            &[LuaDefinitionId::Declaration(decl_id)]
-        );
-    }
-
-    #[test]
-    fn reaching_definitions_leaves_a_loop_that_defines_nothing() {
-        let file_id = FileId::new(3);
-        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
-        let nodes = vec![
-            node(
-                FlowNodeKind::DeclPosition(decl_id.position),
-                Some(FlowAntecedent::Single(FlowId(4))),
-            ),
-            node(FlowNodeKind::LoopLabel, Some(FlowAntecedent::Multiple(0))),
-            node(
-                FlowNodeKind::DeclPosition(TextSize::new(20)),
-                Some(FlowAntecedent::Single(FlowId(1))),
-            ),
-            node(
-                FlowNodeKind::DeclPosition(TextSize::new(30)),
-                Some(FlowAntecedent::Single(FlowId(2))),
-            ),
-            node(FlowNodeKind::Start, None),
-        ];
-        let tree = tree(nodes, vec![vec![FlowId(0), FlowId(3)]], vec![]);
-
-        assert_eq!(
-            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
-            &[LuaDefinitionId::Declaration(decl_id)]
-        );
-    }
-
-    #[test]
-    fn reaching_definitions_walks_through_closure_entry_to_assignment() {
-        let file_id = FileId::new(4);
-        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
-        let assignment = assignment_ptr("value = 1");
-        let nodes = vec![
-            node(FlowNodeKind::Start, None),
-            node(
-                FlowNodeKind::Assignment(assignment.clone(), AssignVarHint::NameOnly),
-                Some(FlowAntecedent::Single(FlowId(0))),
-            ),
-            node(
-                FlowNodeKind::ClosureEntry(TextSize::new(12)),
-                Some(FlowAntecedent::Single(FlowId(1))),
-            ),
-        ];
-        let tree = tree(
-            nodes,
-            vec![],
-            vec![
-                AssignmentFlowInfo::default(),
-                AssignmentFlowInfo {
-                    name_targets: SiteList::One(AssignmentNameTarget {
-                        decl_id,
-                        target_idx: 0,
-                    }),
-                    ..AssignmentFlowInfo::default()
-                },
-                AssignmentFlowInfo::default(),
-            ],
-        );
-
-        assert_eq!(
-            tree.reaching_definitions(decl_id, FlowId(2)).as_ref(),
-            &[LuaDefinitionId::Assignment {
-                file_id,
-                assignment: assignment.get_syntax_id(),
-                target_idx: 0,
-            }]
-        );
-    }
-
-    #[test]
-    fn reaching_definitions_walks_through_nested_closure_entries_to_assignment() {
-        let file_id = FileId::new(5);
-        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
-        let assignment = assignment_ptr("value = 1");
-        let nodes = vec![
-            node(FlowNodeKind::Start, None),
-            node(
-                FlowNodeKind::Assignment(assignment.clone(), AssignVarHint::NameOnly),
-                Some(FlowAntecedent::Single(FlowId(0))),
-            ),
-            node(
-                FlowNodeKind::ClosureEntry(TextSize::new(12)),
-                Some(FlowAntecedent::Single(FlowId(1))),
-            ),
-            node(
-                FlowNodeKind::ClosureEntry(TextSize::new(24)),
-                Some(FlowAntecedent::Single(FlowId(2))),
-            ),
-        ];
-        let tree = tree(
-            nodes,
-            vec![],
-            vec![
-                AssignmentFlowInfo::default(),
-                AssignmentFlowInfo {
-                    name_targets: SiteList::One(AssignmentNameTarget {
-                        decl_id,
-                        target_idx: 0,
-                    }),
-                    ..AssignmentFlowInfo::default()
-                },
-                AssignmentFlowInfo::default(),
-                AssignmentFlowInfo::default(),
-            ],
-        );
-
-        assert_eq!(
-            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
-            &[LuaDefinitionId::Assignment {
-                file_id,
-                assignment: assignment.get_syntax_id(),
-                target_idx: 0,
-            }]
-        );
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AssignmentNameTarget {
     pub decl_id: LuaDeclId,
@@ -1064,5 +758,311 @@ impl FlowTree {
         definitions.sort_by(LuaDefinitionId::stable_cmp);
         definitions.dedup();
         definitions.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AssignVarHint, FileId, FlowAntecedent, FlowNodeKind};
+    use glua_parser::{LuaAssignStat, LuaAstNode, LuaParser, ParserConfig};
+    use rowan::TextSize;
+
+    fn assignment_ptr(source: &str) -> LuaAstPtr<LuaAssignStat> {
+        let tree = LuaParser::parse(source, ParserConfig::default());
+        tree.get_chunk_node()
+            .descendants::<LuaAssignStat>()
+            .next()
+            .expect("assignment")
+            .to_ptr()
+    }
+
+    fn node(kind: FlowNodeKind, antecedent: Option<FlowAntecedent>) -> FlowNode {
+        FlowNode { kind, antecedent }
+    }
+
+    #[test]
+    fn fingerprint_tracks_condition_info_by_flow_node() {
+        let syntax_tree = LuaParser::parse("if flag then end", ParserConfig::default());
+        let condition = syntax_tree
+            .get_chunk_node()
+            .descendants::<LuaExpr>()
+            .next()
+            .expect("condition")
+            .to_ptr();
+        let start = Some(FlowAntecedent::Single(FlowId(0)));
+        let base = tree(
+            vec![
+                node(FlowNodeKind::Start, None),
+                node(
+                    FlowNodeKind::TrueCondition(condition.clone()),
+                    start.clone(),
+                ),
+                node(FlowNodeKind::FalseCondition(condition), start),
+            ],
+            vec![],
+            vec![],
+        );
+        let fingerprint = |flow_id, may_narrow_realm| {
+            base.clone()
+                .with_condition_info(
+                    vec![ConditionNarrowingInfo {
+                        may_narrow_realm,
+                        ..ConditionNarrowingInfo::default()
+                    }],
+                    vec![(flow_id, 0)],
+                )
+                .content_fingerprint()
+        };
+
+        assert_ne!(fingerprint(FlowId(1), false), fingerprint(FlowId(1), true));
+        assert_ne!(fingerprint(FlowId(1), true), fingerprint(FlowId(2), true));
+    }
+
+    fn tree(
+        nodes: Vec<FlowNode>,
+        branches: Vec<Vec<FlowId>>,
+        infos: Vec<AssignmentFlowInfo>,
+    ) -> FlowTree {
+        FlowTree::new(
+            HashMap::default(),
+            nodes,
+            branches,
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            infos,
+            FileNarrowingCapability::default(),
+        )
+    }
+
+    #[test]
+    fn reaching_definitions_stops_at_nearest_assignment() {
+        let file_id = FileId::new(1);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let first = assignment_ptr("value = 1");
+        let second = assignment_ptr("value = 2");
+        let nodes = vec![
+            node(FlowNodeKind::Start, None),
+            node(
+                FlowNodeKind::DeclPosition(decl_id.position),
+                Some(FlowAntecedent::Single(FlowId(0))),
+            ),
+            node(
+                FlowNodeKind::Assignment(first, AssignVarHint::NameOnly),
+                Some(FlowAntecedent::Single(FlowId(1))),
+            ),
+            node(
+                FlowNodeKind::Assignment(second.clone(), AssignVarHint::NameOnly),
+                Some(FlowAntecedent::Single(FlowId(2))),
+            ),
+        ];
+        let target = |target_idx| AssignmentFlowInfo {
+            name_targets: SiteList::One(AssignmentNameTarget {
+                decl_id,
+                target_idx,
+            }),
+            ..AssignmentFlowInfo::default()
+        };
+        let tree = tree(
+            nodes,
+            vec![],
+            vec![
+                AssignmentFlowInfo::default(),
+                AssignmentFlowInfo::default(),
+                target(0),
+                target(0),
+            ],
+        );
+
+        assert_eq!(
+            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
+            &[LuaDefinitionId::Assignment {
+                file_id,
+                assignment: second.get_syntax_id(),
+                target_idx: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn reaching_definitions_unions_and_sorts_branch_assignments() {
+        let file_id = FileId::new(2);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let left = assignment_ptr("value = 1");
+        let right = assignment_ptr("value = 22");
+        let nodes = vec![
+            node(FlowNodeKind::Start, None),
+            node(
+                FlowNodeKind::Assignment(right, AssignVarHint::NameOnly),
+                Some(FlowAntecedent::Single(FlowId(0))),
+            ),
+            node(
+                FlowNodeKind::Assignment(left, AssignVarHint::NameOnly),
+                Some(FlowAntecedent::Single(FlowId(0))),
+            ),
+            node(FlowNodeKind::BranchLabel, Some(FlowAntecedent::Multiple(0))),
+        ];
+        let target = || AssignmentFlowInfo {
+            name_targets: SiteList::One(AssignmentNameTarget {
+                decl_id,
+                target_idx: 0,
+            }),
+            ..AssignmentFlowInfo::default()
+        };
+        let tree = tree(
+            nodes,
+            vec![vec![FlowId(1), FlowId(2)]],
+            vec![
+                AssignmentFlowInfo::default(),
+                target(),
+                target(),
+                AssignmentFlowInfo::default(),
+            ],
+        );
+        let result = tree.reaching_definitions(decl_id, FlowId(3));
+
+        assert_eq!(result.len(), 2);
+        assert!(result[0].stable_cmp(&result[1]).is_lt());
+    }
+
+    #[test]
+    fn reaching_definitions_falls_back_to_declaration() {
+        let file_id = FileId::new(3);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let nodes = vec![
+            node(FlowNodeKind::Start, None),
+            node(
+                FlowNodeKind::DeclPosition(decl_id.position),
+                Some(FlowAntecedent::Single(FlowId(0))),
+            ),
+        ];
+        let tree = tree(
+            nodes,
+            vec![],
+            vec![AssignmentFlowInfo::default(), AssignmentFlowInfo::default()],
+        );
+
+        assert_eq!(
+            tree.reaching_definitions(decl_id, FlowId(1)).as_ref(),
+            &[LuaDefinitionId::Declaration(decl_id)]
+        );
+    }
+
+    #[test]
+    fn reaching_definitions_leaves_a_loop_that_defines_nothing() {
+        let file_id = FileId::new(3);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let nodes = vec![
+            node(
+                FlowNodeKind::DeclPosition(decl_id.position),
+                Some(FlowAntecedent::Single(FlowId(4))),
+            ),
+            node(FlowNodeKind::LoopLabel, Some(FlowAntecedent::Multiple(0))),
+            node(
+                FlowNodeKind::DeclPosition(TextSize::new(20)),
+                Some(FlowAntecedent::Single(FlowId(1))),
+            ),
+            node(
+                FlowNodeKind::DeclPosition(TextSize::new(30)),
+                Some(FlowAntecedent::Single(FlowId(2))),
+            ),
+            node(FlowNodeKind::Start, None),
+        ];
+        let tree = tree(nodes, vec![vec![FlowId(0), FlowId(3)]], vec![]);
+
+        assert_eq!(
+            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
+            &[LuaDefinitionId::Declaration(decl_id)]
+        );
+    }
+
+    #[test]
+    fn reaching_definitions_walks_through_closure_entry_to_assignment() {
+        let file_id = FileId::new(4);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let assignment = assignment_ptr("value = 1");
+        let nodes = vec![
+            node(FlowNodeKind::Start, None),
+            node(
+                FlowNodeKind::Assignment(assignment.clone(), AssignVarHint::NameOnly),
+                Some(FlowAntecedent::Single(FlowId(0))),
+            ),
+            node(
+                FlowNodeKind::ClosureEntry(TextSize::new(12)),
+                Some(FlowAntecedent::Single(FlowId(1))),
+            ),
+        ];
+        let tree = tree(
+            nodes,
+            vec![],
+            vec![
+                AssignmentFlowInfo::default(),
+                AssignmentFlowInfo {
+                    name_targets: SiteList::One(AssignmentNameTarget {
+                        decl_id,
+                        target_idx: 0,
+                    }),
+                    ..AssignmentFlowInfo::default()
+                },
+                AssignmentFlowInfo::default(),
+            ],
+        );
+
+        assert_eq!(
+            tree.reaching_definitions(decl_id, FlowId(2)).as_ref(),
+            &[LuaDefinitionId::Assignment {
+                file_id,
+                assignment: assignment.get_syntax_id(),
+                target_idx: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn reaching_definitions_walks_through_nested_closure_entries_to_assignment() {
+        let file_id = FileId::new(5);
+        let decl_id = LuaDeclId::new(file_id, TextSize::new(4));
+        let assignment = assignment_ptr("value = 1");
+        let nodes = vec![
+            node(FlowNodeKind::Start, None),
+            node(
+                FlowNodeKind::Assignment(assignment.clone(), AssignVarHint::NameOnly),
+                Some(FlowAntecedent::Single(FlowId(0))),
+            ),
+            node(
+                FlowNodeKind::ClosureEntry(TextSize::new(12)),
+                Some(FlowAntecedent::Single(FlowId(1))),
+            ),
+            node(
+                FlowNodeKind::ClosureEntry(TextSize::new(24)),
+                Some(FlowAntecedent::Single(FlowId(2))),
+            ),
+        ];
+        let tree = tree(
+            nodes,
+            vec![],
+            vec![
+                AssignmentFlowInfo::default(),
+                AssignmentFlowInfo {
+                    name_targets: SiteList::One(AssignmentNameTarget {
+                        decl_id,
+                        target_idx: 0,
+                    }),
+                    ..AssignmentFlowInfo::default()
+                },
+                AssignmentFlowInfo::default(),
+                AssignmentFlowInfo::default(),
+            ],
+        );
+
+        assert_eq!(
+            tree.reaching_definitions(decl_id, FlowId(3)).as_ref(),
+            &[LuaDefinitionId::Assignment {
+                file_id,
+                assignment: assignment.get_syntax_id(),
+                target_idx: 0,
+            }]
+        );
     }
 }

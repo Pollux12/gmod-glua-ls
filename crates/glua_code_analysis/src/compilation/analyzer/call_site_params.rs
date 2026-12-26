@@ -1713,48 +1713,6 @@ fn installer_concat_capacity(
         .then_some(count)
 }
 
-#[cfg(test)]
-mod installer_concat_tests {
-    use super::*;
-
-    #[test]
-    fn ordinary_concatenation_retains_all_keys() {
-        let keys = |part: &[&str]| {
-            InstallerKeyEval::values(
-                part.iter()
-                    .map(|word| InstallerKeyValue::String((*word).into()))
-                    .collect(),
-            )
-        };
-        let result = concat_installer_keys([keys(&["CAR_", "BUS_"]), keys(&["red", "blue"])]);
-        assert!(!result.open);
-        assert_eq!(
-            result.values,
-            ["BUS_blue", "BUS_red", "CAR_blue", "CAR_red"]
-                .map(|key| InstallerKeyValue::String(key.into()))
-        );
-    }
-
-    #[test]
-    fn concats_over_the_key_budget_remain_open_without_partial_keys() {
-        let mut prefixes = vec!["prefix".into(); MAX_INSTALLER_CONCAT_KEYS];
-        let suffixes = vec!["suffix".into()];
-        assert_eq!(
-            installer_concat_capacity(&prefixes, &suffixes),
-            Some(MAX_INSTALLER_CONCAT_KEYS)
-        );
-        prefixes.push("extra".into());
-        assert!(installer_concat_capacity(&prefixes, &suffixes).is_none());
-        let alternatives = InstallerKeyEval::values(
-            (0..=MAX_INSTALLER_CONCAT_KEYS)
-                .map(|key| InstallerKeyValue::Integer(key as i64))
-                .collect(),
-        );
-        let result = concat_installer_keys([alternatives]);
-        assert!(result.open && result.values.is_empty());
-    }
-}
-
 fn installer_key_eval_for_source(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -5443,4 +5401,46 @@ fn is_zero_arg_call(call_expr: &LuaCallExpr) -> bool {
     call_expr
         .get_args_list()
         .is_none_or(|args| args.get_args().next().is_none())
+}
+
+#[cfg(test)]
+mod installer_concat_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_concatenation_retains_all_keys() {
+        let keys = |part: &[&str]| {
+            InstallerKeyEval::values(
+                part.iter()
+                    .map(|word| InstallerKeyValue::String((*word).into()))
+                    .collect(),
+            )
+        };
+        let result = concat_installer_keys([keys(&["CAR_", "BUS_"]), keys(&["red", "blue"])]);
+        assert!(!result.open);
+        assert_eq!(
+            result.values,
+            ["BUS_blue", "BUS_red", "CAR_blue", "CAR_red"]
+                .map(|key| InstallerKeyValue::String(key.into()))
+        );
+    }
+
+    #[test]
+    fn concats_over_the_key_budget_remain_open_without_partial_keys() {
+        let mut prefixes = vec!["prefix".into(); MAX_INSTALLER_CONCAT_KEYS];
+        let suffixes = vec!["suffix".into()];
+        assert_eq!(
+            installer_concat_capacity(&prefixes, &suffixes),
+            Some(MAX_INSTALLER_CONCAT_KEYS)
+        );
+        prefixes.push("extra".into());
+        assert!(installer_concat_capacity(&prefixes, &suffixes).is_none());
+        let alternatives = InstallerKeyEval::values(
+            (0..=MAX_INSTALLER_CONCAT_KEYS)
+                .map(|key| InstallerKeyValue::Integer(key as i64))
+                .collect(),
+        );
+        let result = concat_installer_keys([alternatives]);
+        assert!(result.open && result.values.is_empty());
+    }
 }
