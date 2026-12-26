@@ -3,6 +3,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use itertools::{Either, Itertools};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::key_index::{Claimed, KeyIndex};
@@ -3347,6 +3348,29 @@ struct KeptOnLoop {
     read_at: u32,
 }
 
+impl KeptOnLoop {
+    /// These among `reads`, all a record holds, once each slot is `renamed`. A
+    /// slot that a read the last run made takes too is no longer among them.
+    fn renamed(
+        &self,
+        reads: impl Iterator<Item = KeyIdx>,
+        renamed: impl Fn(KeyIdx) -> KeyIdx,
+    ) -> Self {
+        let (mut slots, made): (Vec<_>, FxHashSet<_>) =
+            reads.partition_map(|slot| match self.slots.binary_search(&slot) {
+                Ok(_) => Either::Left(renamed(slot)),
+                Err(_) => Either::Right(renamed(slot)),
+            });
+        slots.retain(|slot| !made.contains(slot));
+        slots.sort_unstable();
+        slots.dedup();
+        Self {
+            slots,
+            read_at: self.read_at,
+        }
+    }
+}
+
 /// A derivation whose record keeps every read it makes.
 #[derive(Debug, Clone, Copy)]
 struct LoopMember {
@@ -5487,6 +5511,7 @@ impl ReaderGraph {
                 .collect::<Vec<_>>();
             moves.par_sort_unstable();
             let (derivations, diagnosed_parts) = (&self.derivations, &self.diagnosed_parts);
+            let kept_reads = &self.kept_reads;
             let rewritten = moves
                 .par_chunk_by(|left, right| left.0 == right.0)
                 .map_init(
@@ -5505,18 +5530,28 @@ impl ReaderGraph {
                         shifts.clear();
                         shifts.extend(group.iter().map(|&(_, source, target)| (source, target)));
                         rename_slots_into(record.reads(), shifts, kept, renamed, merged);
+                        let renamed = |slot| {
+                            shifts
+                                .binary_search_by_key(&slot, |(source, _)| *source)
+                                .map_or(slot, |at| shifts[at].1)
+                        };
                         let parts = (id.kind == DerivationKind::Diagnostics)
                             .then(|| diagnosed_parts.get(&id.file_id)?.as_deref())
                             .flatten()
                             .map(|parts| {
-                                let renamed = record.reads().map(|slot| {
-                                    shifts
-                                        .binary_search_by_key(&slot, |(source, _)| *source)
-                                        .map_or(slot, |at| shifts[at].1)
-                                });
-                                (id.file_id, Arc::new(parts.reordered(renamed)))
+                                let reads = record.reads().map(renamed);
+                                (id.file_id, Arc::new(parts.reordered(reads)))
                             });
-                        Some((deriv, record.with_reads(merged), merged.len(), parts))
+                        let on_loop = kept_reads
+                            .get(&deriv)
+                            .map(|on_loop| on_loop.renamed(record.reads(), renamed));
+                        Some((
+                            deriv,
+                            record.with_reads(merged),
+                            merged.len(),
+                            parts,
+                            on_loop,
+                        ))
                     },
                 )
                 .flatten()
@@ -5524,12 +5559,15 @@ impl ReaderGraph {
             (moves.len(), rewritten)
         });
         let rewrite_stats = crate::profile::phase_enabled().then(|| {
-            let reads = rewritten.iter().map(|(_, _, len, _)| *len).sum::<usize>();
+            let reads = rewritten.iter().map(|(_, _, len, ..)| *len).sum::<usize>();
             (rewritten.len(), reads)
         });
-        for (deriv, new_record, _, parts) in rewritten {
+        for (deriv, new_record, _, parts, on_loop) in rewritten {
             if let Some((file_id, parts)) = parts {
                 self.diagnosed_parts.insert(file_id, Some(parts));
+            }
+            if let Some(on_loop) = on_loop {
+                self.kept_reads.insert(deriv, on_loop);
             }
             if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
                 *record = new_record;
@@ -7827,6 +7865,34 @@ mod tests {
 
         let reads = graph.reads_of(id(1, 0)).collect::<Vec<_>>();
         assert_eq!(reads, [key(9).key()]);
+    }
+
+    /// The place an edit moves a read of the last run to can be the one a kept
+    /// read had.
+    #[test]
+    fn a_member_leaving_its_loop_after_an_edit_keeps_the_reads_its_last_run_made() {
+        use crate::{LuaDeclId, PositionMap};
+        let decl = |position: u32| {
+            HashedKey::new(FactKey::Decl(LuaDeclId::new(
+                FileId::new(1),
+                TextSize::new(position),
+            )))
+        };
+        let mut graph = ReaderGraph::default();
+        graph.replace(id(2, 0), vec![(decl(10), Some(5))], vec![key(1)], |_| 0);
+        graph.rejoin_loop(&id(2, 0), 1, vec![(decl(20), 6)]);
+        let old_text = "a".repeat(40);
+        let new_text = format!("{}{old_text}", "b".repeat(10));
+
+        graph.apply_edits(&EditMaps::new([(
+            FileId::new(1),
+            PositionMap::new(&old_text, &new_text),
+        )]));
+        graph.leave_loops(&[id(2, 0)]);
+
+        let reads = graph.reads_of(id(2, 0)).collect::<Vec<_>>();
+        assert_eq!(reads, [decl(20).key()]);
+        assert_eq!(graph.stale_readers(&decl(30), |_| false).count(), 0);
     }
 
     #[test]
