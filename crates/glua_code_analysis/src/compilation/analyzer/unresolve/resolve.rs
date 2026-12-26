@@ -619,11 +619,11 @@ pub fn try_resolve_return_point(
         }
     }
 
-    let (return_correlations, return_docs) =
+    let (return_correlations, returns) =
         derive_inferred_return_with_reads(db, cache, &return_.return_points);
-    let return_docs = return_docs?;
+    let returns = returns?;
 
-    let inferred_return = return_docs_to_type(&return_docs);
+    let inferred_return = return_docs_to_type(&returns.docs);
     let inherited_tail = db
         .get_signature_index()
         .get(&return_.signature_id)
@@ -680,17 +680,17 @@ pub fn try_resolve_return_point(
             return;
         }
 
-        if should_apply_resolved_return_docs(&signature, &return_docs) {
+        if should_apply_resolved_return_docs(&signature, &returns.docs) {
             let moved = signature
                 .return_docs
                 .iter()
                 .map(|doc| &doc.type_ref)
-                .ne(return_docs.iter().map(|doc| &doc.type_ref));
+                .ne(returns.docs.iter().map(|doc| &doc.type_ref));
             let correlations_moved =
                 signature.return_correlations() != return_correlations.as_slice();
             signature.resolve_return = SignatureReturnStatus::InferResolve;
             signature.return_filled_from_slot = false;
-            signature.set_body_returns(signature_id, return_docs);
+            signature.set_body_returns(signature_id, returns);
             signature.set_return_correlations(return_correlations);
             drop(signature);
             if moved || correlations_moved {

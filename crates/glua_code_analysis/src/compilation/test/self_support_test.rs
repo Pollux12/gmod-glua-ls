@@ -669,6 +669,25 @@ function Panel:open() self.Outputs = Ports.adjust(self) end
         );
     }
 
+    /// A call of a function that hands out a field returns while the field has
+    /// no type yet, so the code past it, which holds the field's only writer,
+    /// is reached.
+    #[test]
+    fn a_getter_of_a_field_written_past_its_call_settles() {
+        const STORE: &str = "lua/autorun/b_store.lua";
+        const GETTER: &str = "function Store.current() return Store.active end
+Store.first = Store.current()
+";
+        const WRITER: &str = "function Store:choose() self.active = Store.pick(self) end\n";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Store = Store or {}\n"),
+                (STORE, WRITER),
+            ],
+            &[Step::Write(STORE, &format!("{GETTER}{WRITER}"))],
+        );
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 

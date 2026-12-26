@@ -74,7 +74,6 @@ pub(crate) use infer::resolve_type_text;
 pub(crate) use infer::setmetatable_target_of_literal;
 pub(crate) use infer::stands_in_bind_context;
 pub(crate) use infer::table_backing_range_from_expr;
-pub(crate) use infer::type_guard_target_expr;
 pub(crate) use infer::{
     AccessPaths, keep_access_paths, restore_access_path_snapshot, stop_keeping_access_paths,
     take_access_path_snapshot, with_access_paths,
@@ -82,6 +81,7 @@ pub(crate) use infer::{
 pub(crate) use infer::{code_index_function, index_function_is_open};
 pub(crate) use infer::{declaring_for_range, try_infer_enclosing_for_range_iter_type};
 pub use infer::{infer_table_field_value_should_be, infer_table_should_be};
+pub(crate) use infer::{type_guard_target_expr, type_returns_never};
 use lsp_types::Uri;
 pub use member::LuaMemberInfo;
 pub use member::find_index_operations;

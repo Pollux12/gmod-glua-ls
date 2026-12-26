@@ -170,6 +170,7 @@ pub fn try_resolve_closure_return(
             SignatureReturnStatus::UnResolve => {}
             SignatureReturnStatus::InferResolve => {
                 signature.return_docs.clear();
+                signature.hands_out_untyped = false;
             }
             _ => return,
         }
@@ -764,10 +765,11 @@ fn fill_unsettled_return(
             // A partial multi-return still establishes the body's return slots.
             || (!matches!(inferred_return, LuaType::Variadic(_))
                 && is_unsettled_inferred_return(&inferred_return)));
-    if !fillable || inferred_return == documented_return {
+    if !fillable || (inferred_return == documented_return && !signature.hands_out_untyped) {
         return;
     }
     signature.return_filled_from_slot = true;
+    signature.hands_out_untyped = false;
     signature.return_docs = vec![LuaDocReturnInfo {
         name: None,
         type_ref: documented_return,
@@ -1084,6 +1086,7 @@ fn resolve_doc_function(
     if let Some(inferred_tail) = inferred_tail {
         signature.resolve_return = SignatureReturnStatus::DocResolve;
         signature.return_filled_from_slot = true;
+        signature.hands_out_untyped = false;
         signature.return_docs.clear();
         signature.return_docs.push(LuaDocReturnInfo {
             name: None,
@@ -1107,6 +1110,7 @@ fn resolve_doc_function(
         let slot_refresh = signature.resolve_return == SignatureReturnStatus::DocResolve;
         signature.resolve_return = SignatureReturnStatus::DocResolve;
         signature.return_filled_from_slot = true;
+        signature.hands_out_untyped = false;
         if slot_refresh {
             if let Some(first) = signature.return_docs.first_mut() {
                 first.type_ref = doc_return.clone();

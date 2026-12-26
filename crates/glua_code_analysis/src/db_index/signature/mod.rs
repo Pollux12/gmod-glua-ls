@@ -44,13 +44,13 @@ pub use gmod_domains::{
 };
 pub(crate) use signature::callee_signature_ids;
 pub use signature::{
-    ADDS_FIELD_ATTRIBUTE, BASE_CLASS_ATTRIBUTE, CALL_ARG_ATTRIBUTE, CALL_ARG_FIELD_ATTRIBUTE,
-    IndexFunctionSummary, IndexLookupSource, IndexParentWalk, IndexSourceRoot, LuaCallArgRole,
-    LuaClassNameReturnAlias, LuaDocDefaultValue, LuaDocParamInfo, LuaDocReturnInfo,
-    LuaGenericParamInfo, LuaInstanceMetatable, LuaInstanceReturnAlias, LuaNoDiscard,
-    LuaOutParamInfo, LuaOutParamRoot, LuaReturnCorrelation, LuaSignature, LuaSignatureId,
-    OVERLOAD_CALL_ARG_ATTRIBUTE, OVERLOAD_CALL_ARG_FIELD_ATTRIBUTE, ParamDocs, ReturnTypeKind,
-    SignaturePayloadRemap, SignatureReturnStatus, find_call_arg_role_from_type,
+    ADDS_FIELD_ATTRIBUTE, BASE_CLASS_ATTRIBUTE, BodyReturns, CALL_ARG_ATTRIBUTE,
+    CALL_ARG_FIELD_ATTRIBUTE, IndexFunctionSummary, IndexLookupSource, IndexParentWalk,
+    IndexSourceRoot, LuaCallArgRole, LuaClassNameReturnAlias, LuaDocDefaultValue, LuaDocParamInfo,
+    LuaDocReturnInfo, LuaGenericParamInfo, LuaInstanceMetatable, LuaInstanceReturnAlias,
+    LuaNoDiscard, LuaOutParamInfo, LuaOutParamRoot, LuaReturnCorrelation, LuaSignature,
+    LuaSignatureId, OVERLOAD_CALL_ARG_ATTRIBUTE, OVERLOAD_CALL_ARG_FIELD_ATTRIBUTE, ParamDocs,
+    ReturnTypeKind, SignaturePayloadRemap, SignatureReturnStatus, find_call_arg_role_from_type,
     visit_call_arg_roles_from_type,
 };
 pub use signature_cast::{LuaCastAction, LuaCastOp, LuaCastTarget, LuaSignatureCast};

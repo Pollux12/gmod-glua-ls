@@ -47,6 +47,9 @@ pub struct LuaSignature {
     /// returns may be refreshed when the inherited contract settles; explicit
     /// doc-tag returns may not.
     pub return_filled_from_slot: bool,
+    /// Whether `return_docs` came from a body that returns a value whose type is
+    /// still `never`.
+    pub hands_out_untyped: bool,
     /// Whether syntax suggests a direct or protected call to a formal parameter.
     /// Skips `CallbackParamsQuery` for functions that never invoke a callback.
     pub calls_param: bool,
@@ -59,6 +62,14 @@ pub struct LuaSignature {
 }
 
 const _: () = assert!(std::mem::size_of::<LuaSignature>() <= 96);
+
+/// What the returns in a function's body say it returns.
+#[derive(Debug, Clone)]
+pub struct BodyReturns {
+    pub docs: Vec<LuaDocReturnInfo>,
+    /// See [`LuaSignature::hands_out_untyped`].
+    pub hands_out_untyped: bool,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SignatureDocExtras {
@@ -354,6 +365,7 @@ impl LuaSignature {
             self.is_member_define,
             self.async_state,
             self.return_filled_from_slot,
+            self.hands_out_untyped,
             self.facts.as_deref().map(|facts| facts.of_result(id)),
             self.returned_freshness(id),
             &self.return_cast,
@@ -380,6 +392,7 @@ impl Hash for LuaSignature {
         self.params_filled_from_slot.hash(state);
         self.receiver_filled_from_slot.hash(state);
         self.return_filled_from_slot.hash(state);
+        self.hands_out_untyped.hash(state);
         self.calls_param.hash(state);
         self.require_guard_param().hash(state);
         self.nil_return_guard_params().hash(state);
@@ -416,6 +429,7 @@ impl LuaSignature {
             params_filled_from_slot: false,
             receiver_filled_from_slot: false,
             return_filled_from_slot: false,
+            hands_out_untyped: false,
             calls_param: false,
             doc_extras: None,
             facts: None,
@@ -829,21 +843,21 @@ impl LuaSignature {
         type_contains_str_tpl_ref(type_ref).then_some(type_ref)
     }
 
-    /// Whether [`Self::get_return_type`] is `never`.
+    /// Whether a call never returns: [`Self::get_return_type`] is `never`, and
+    /// not because the value handed out has no type yet.
     pub fn returns_never(&self) -> bool {
-        Self::docs_return_never(&self.return_docs)
+        !self.hands_out_untyped
+            && matches!(self.return_docs.as_slice(), [only] if only.type_ref.is_never())
     }
 
-    pub(crate) fn set_body_returns(&mut self, id: LuaSignatureId, docs: Vec<LuaDocReturnInfo>) {
+    pub(crate) fn set_body_returns(&mut self, id: LuaSignatureId, returns: BodyReturns) {
         use crate::db_index::derivation::{self, FactKey};
-        if self.returns_never() || Self::docs_return_never(&docs) {
+        let returned_never = self.returns_never();
+        self.return_docs = returns.docs;
+        self.hands_out_untyped = returns.hands_out_untyped;
+        if returned_never || self.returns_never() {
             derivation::note_write(|| FactKey::SignatureReturnsNever(id));
         }
-        self.return_docs = docs;
-    }
-
-    fn docs_return_never(docs: &[LuaDocReturnInfo]) -> bool {
-        matches!(docs, [only] if only.type_ref.is_never())
     }
 
     pub fn get_return_type(&self) -> LuaType {

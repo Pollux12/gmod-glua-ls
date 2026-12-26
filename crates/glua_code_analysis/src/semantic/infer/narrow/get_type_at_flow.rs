@@ -1858,7 +1858,7 @@ fn signature_returns_never(db: &DbIndex, signature_id: LuaSignatureId) -> bool {
     db.get_signature_index().returns_never(&signature_id)
 }
 
-fn type_returns_never(db: &DbIndex, typ: &LuaType) -> bool {
+pub(crate) fn type_returns_never(db: &DbIndex, typ: &LuaType) -> bool {
     match typ {
         LuaType::Signature(signature_id) => signature_returns_never(db, *signature_id),
         LuaType::DocFunction(func) => func.get_ret().is_never(),

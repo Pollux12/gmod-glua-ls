@@ -71,7 +71,7 @@ pub(crate) use narrow::{
     condition_has_concrete_type_evidence, condition_nominal_type, contains_gmod_null_type,
     get_var_expr_var_ref_id, getter_access_path, gmod_null_type, is_gmod_null_entity_candidate,
     narrowing_root_decl, presence_guard_target, raw_get_access_path, remove_false_or_nil,
-    respell_path_root, type_guard_target_expr,
+    respell_path_root, type_guard_target_expr, type_returns_never,
 };
 
 use rowan::TextRange;

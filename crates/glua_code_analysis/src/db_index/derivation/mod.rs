@@ -697,7 +697,7 @@ pub enum FactKey {
     /// overloads, generic params and colon and vararg flags, and the local
     /// function declaration it is bound to.
     SignatureDecl(LuaSignatureId),
-    /// Whether a signature returns `never`.
+    /// Whether a call of a signature never returns.
     SignatureReturnsNever(LuaSignatureId),
     /// What a signature's declaration says short of naming a parameter (see
     /// [`crate::SignatureTraits`]). A write of the signature that leaves them

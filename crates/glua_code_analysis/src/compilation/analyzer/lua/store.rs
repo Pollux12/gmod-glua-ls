@@ -8,9 +8,9 @@ use smol_str::SmolStr;
 
 use crate::{
     BoundMetatable, DbIndex, FileId, GlobalId, InFiled, LuaClassNameReturnAlias, LuaDeclId,
-    LuaDocReturnInfo, LuaInferenceNodeId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberKey,
-    LuaMemberOwner, LuaOperator, LuaReturnCorrelation, LuaSemanticDeclId, LuaSignatureId, LuaType,
-    LuaTypeCache, LuaTypeFact, LuaTypeOwner, SignatureReturnStatus,
+    LuaInferenceNodeId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberKey, LuaMemberOwner,
+    LuaOperator, LuaReturnCorrelation, LuaSemanticDeclId, LuaSignatureId, LuaType, LuaTypeCache,
+    LuaTypeFact, LuaTypeOwner, SignatureReturnStatus,
     compilation::analyzer::{
         common::{
             DeclWrite, TypeCacheWriteMode, add_member, bind_decl_write, bind_type, write_type_cache,
@@ -18,8 +18,8 @@ use crate::{
         unresolve::iter_var_updates,
     },
     db_index::{
-        AccessorFuncCallMetadata, GmodScriptedClassCallKind, GmodScriptedClassCallMetadata,
-        SetmetatableFactoryBinding,
+        AccessorFuncCallMetadata, BodyReturns, GmodScriptedClassCallKind,
+        GmodScriptedClassCallMetadata, SetmetatableFactoryBinding,
     },
 };
 
@@ -157,7 +157,7 @@ pub(in crate::compilation::analyzer) enum SignatureChange {
     /// A closure without a body returns nothing it infers.
     BodilessReturn,
     InferredReturns {
-        returns: Vec<LuaDocReturnInfo>,
+        returns: BodyReturns,
         correlations: Vec<LuaReturnCorrelation>,
     },
 }
