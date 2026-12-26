@@ -1,18 +1,64 @@
 use crate::{LuaAstNode, LuaSyntaxNode};
-use smol_str::{SmolStr, SmolStrBuilder};
+use smol_str::SmolStr;
 
 use super::{LuaExpr, LuaIndexKey};
 
-/// Join path segments (stored in reverse order: leaf first, root last) with `.`
-/// into a single `SmolStr`, avoiding any heap `String` for inline paths.
-fn join_path_rev(root: &str, parts: &[SmolStr]) -> SmolStr {
-    let mut builder = SmolStrBuilder::new();
-    builder.push_str(root);
-    for part in parts.iter().rev() {
-        builder.push('.');
-        builder.push_str(part);
+/// A path written from its last segment to its first.
+struct PathTail {
+    inline: [u8; 64],
+    /// Holds the path in place of `inline` once it outgrew that.
+    spilled: Vec<u8>,
+    start: usize,
+}
+
+impl PathTail {
+    fn new() -> Self {
+        Self {
+            inline: [0; 64],
+            spilled: Vec::new(),
+            start: 64,
+        }
     }
-    builder.finish()
+
+    fn bytes(&mut self) -> &mut [u8] {
+        match self.spilled.as_mut_slice() {
+            [] => &mut self.inline,
+            spilled => spilled,
+        }
+    }
+
+    fn is_empty(&mut self) -> bool {
+        self.start == self.bytes().len()
+    }
+
+    fn prepend(&mut self, text: &str) {
+        if text.len() > self.start {
+            let start = self.start;
+            let held = self.bytes()[start..].to_vec();
+            let mut grown = vec![0; 2 * (held.len() + text.len())];
+            self.start = grown.len() - held.len();
+            grown[self.start..].copy_from_slice(&held);
+            self.spilled = grown;
+        }
+        let end = self.start;
+        self.start -= text.len();
+        let start = self.start;
+        self.bytes()[start..end].copy_from_slice(text.as_bytes());
+    }
+
+    /// Writes `segment` before what the path holds.
+    fn prepend_segment(&mut self, segment: &str) {
+        if !self.is_empty() {
+            self.prepend(".");
+        }
+        self.prepend(segment);
+    }
+
+    fn finish(mut self) -> SmolStr {
+        let start = self.start;
+        let path = std::str::from_utf8(&self.bytes()[start..]);
+        SmolStr::new(path.expect("a path is made of whole strings"))
+    }
 }
 
 /// The access-path segment of the string key `key`: bare where it reads as a
@@ -108,65 +154,38 @@ enum ComputedKey {
 
 /// Walk an expression's prefix chain into a dotted path, innermost name first.
 fn access_path(node: &LuaSyntaxNode, computed: ComputedKey) -> Option<SmolStr> {
-    let mut stack: [Option<SmolStr>; 4] = [None, None, None, None];
-    let mut stack_len = 0usize;
-    let mut overflow: Vec<SmolStr> = Vec::new();
+    let mut path = PathTail::new();
     let mut current_node = node.clone();
     loop {
         match LuaExpr::cast(current_node)? {
             LuaExpr::NameExpr(name_expr) => {
                 let token = name_expr.get_name_token()?;
-                let name = token.get_name_text();
-                if stack_len == 0 {
-                    return Some(SmolStr::new(name));
-                }
-                if overflow.is_empty() {
-                    let mut builder = SmolStrBuilder::new();
-                    builder.push_str(name);
-                    for seg in stack[..stack_len].iter().rev() {
-                        builder.push('.');
-                        builder.push_str(seg.as_deref().unwrap());
-                    }
-                    return Some(builder.finish());
-                }
-                return Some(join_path_rev(name, &overflow));
+                path.prepend_segment(token.get_name_text());
+                return Some(path.finish());
             }
             LuaExpr::CallExpr(call_expr) => {
                 current_node = call_expr.get_prefix_expr()?.syntax().clone();
             }
             LuaExpr::IndexExpr(index_expr) => {
-                let seg = match index_expr.get_index_key()? {
-                    LuaIndexKey::String(s) => path_segment(&s.get_value()),
-                    LuaIndexKey::Name(name) => SmolStr::new(name.get_name_text()),
-                    LuaIndexKey::Integer(i) => SmolStr::new(i.get_number_value().to_string()),
-                    LuaIndexKey::Expr(expr) => match computed {
-                        ComputedKey::Spelled => {
-                            let mut b = SmolStrBuilder::new();
-                            b.push('[');
-                            b.push_str(expr.syntax().text());
-                            b.push(']');
-                            b.finish()
-                        }
-                        ComputedKey::Collapsed => SmolStr::new_static("[]"),
-                    },
-                    LuaIndexKey::Idx(idx) => match computed {
-                        ComputedKey::Spelled => SmolStr::new(format!("[{idx}]")),
-                        ComputedKey::Collapsed => SmolStr::new_static("[]"),
-                    },
-                };
-                if overflow.is_empty() && stack_len < stack.len() {
-                    stack[stack_len] = Some(seg);
-                    stack_len += 1;
-                } else {
-                    if overflow.is_empty() {
-                        overflow.reserve(stack.len() + 2);
-                        for slot in &mut stack {
-                            if let Some(s) = slot.take() {
-                                overflow.push(s);
-                            }
-                        }
+                match (index_expr.get_index_key()?, computed) {
+                    (LuaIndexKey::String(key), _) => {
+                        path.prepend_segment(&path_segment(&key.get_value()));
                     }
-                    overflow.push(seg);
+                    (LuaIndexKey::Name(name), _) => path.prepend_segment(name.get_name_text()),
+                    (LuaIndexKey::Integer(key), _) => {
+                        path.prepend_segment(&key.get_number_value().to_string());
+                    }
+                    (LuaIndexKey::Expr(expr), ComputedKey::Spelled) => {
+                        path.prepend_segment("]");
+                        path.prepend(expr.syntax().text());
+                        path.prepend("[");
+                    }
+                    (LuaIndexKey::Idx(key), ComputedKey::Spelled) => {
+                        path.prepend_segment(&format!("[{key}]"));
+                    }
+                    (LuaIndexKey::Expr(_) | LuaIndexKey::Idx(_), ComputedKey::Collapsed) => {
+                        path.prepend_segment("[]");
+                    }
                 }
                 current_node = index_expr.get_prefix_expr()?.syntax().clone();
             }
@@ -179,9 +198,7 @@ pub trait PathTrait: LuaAstNode {
     /// The dotted access path of this expression, e.g. `foo.bar.baz`.
     ///
     /// Returns `SmolStr` because paths are short and this is one of the hottest
-    /// allocation sites in analysis. A bare name — by far the common case —
-    /// returns without allocating at all: a name of 22 bytes or fewer lives
-    /// inline and the segment buffer is never allocated.
+    /// allocation sites in analysis: one of 23 bytes or fewer lives inline.
     fn get_access_path(&self) -> Option<SmolStr> {
         access_path(self.syntax(), ComputedKey::Spelled)
     }

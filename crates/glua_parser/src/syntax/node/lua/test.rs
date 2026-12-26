@@ -58,6 +58,20 @@ mod tests {
     }
 
     #[test]
+    fn an_access_path_of_any_length_joins_every_segment() {
+        for length in [1, 20, 63, 64, 65, 200] {
+            let name = "n".repeat(length);
+            let code = format!("local a = {name}.b[\"c.{name}\"][1][{name} + 1].{name}");
+            let tree = get_tree(&code);
+            let index_expr = tree.get_chunk_node().descendants::<LuaIndexExpr>().next();
+            assert_eq!(
+                index_expr.unwrap().get_access_path().unwrap(),
+                format!("{name}.b.[\"c.{name}\"].1.[{name} + 1].{name}")
+            );
+        }
+    }
+
+    #[test]
     fn test_index_expr_get_index_key_with_whitespace() {
         let code = "local a = t[ 1 ]";
         let tree = get_tree(code);
