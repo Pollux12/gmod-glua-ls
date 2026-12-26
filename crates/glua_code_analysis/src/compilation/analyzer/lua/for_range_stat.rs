@@ -566,7 +566,9 @@ fn try_infer_pairs_iter_types_from_call(
     // the sampling decision — only when every writer under the key is one of
     // these write-backs and its key variable was not reassigned before the
     // write; a reassigned key or an independent writer under the same key is
-    // real computed-key evidence.
+    // real computed-key evidence. Nor is a key no writer has a type for yet:
+    // it may be this loop's own variable, written back under another name of
+    // the table.
     let mut self_write_only = |member_infos: &[LuaMemberInfo]| {
         !member_infos.is_empty()
             && member_infos.iter().all(|member| {
@@ -577,7 +579,7 @@ fn try_infer_pairs_iter_types_from_call(
             })
     };
     for (_, member_infos, self_feedback) in &mut member_entries {
-        *self_feedback = self_write_only(member_infos);
+        *self_feedback = are_keys_untyped(db, member_infos) || self_write_only(member_infos);
     }
     let keys_are_sampled = member_entries
         .iter()
@@ -712,6 +714,21 @@ fn writes_back_loop_value(db: &DbIndex, member_id: &LuaMemberId) -> bool {
         return false;
     };
     is_unreassigned_loop_var_over(db, member_id.file_id, value_name, 1, &index_expr)
+}
+
+/// Whether each of the members sharing a slot stands there for want of a type
+/// its key may still get.
+fn are_keys_untyped(db: &DbIndex, member_infos: &[LuaMemberInfo]) -> bool {
+    !member_infos.is_empty()
+        && member_infos.iter().all(|info| {
+            matches!(
+                &info.property_owner_id,
+                Some(LuaSemanticDeclId::Member(member_id)) if db
+                    .get_member_index()
+                    .get_member(member_id)
+                    .is_some_and(crate::LuaMember::is_key_untyped)
+            )
+        })
 }
 
 fn written_index_expr(db: &DbIndex, member_id: &LuaMemberId) -> Option<LuaIndexExpr> {

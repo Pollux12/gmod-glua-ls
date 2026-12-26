@@ -940,6 +940,7 @@ fn apply_index_expr_member_owner_with_guarded(
     else {
         return Some(());
     };
+    let key_untyped = LuaMemberKey::is_index_key_untyped(&analyzer.db, cache, &index_key);
     let new_member = if analyzer
         .db
         .get_member_index()
@@ -971,6 +972,7 @@ fn apply_index_expr_member_owner_with_guarded(
         set_owner_only,
         guarded_table_assignment,
         loader_default,
+        key_untyped,
         alias_path,
     }));
 

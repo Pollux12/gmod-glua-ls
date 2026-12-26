@@ -3145,16 +3145,27 @@ impl LuaMemberIndex {
     /// its navigation identity. The usual source member snapshot restores
     /// these flags with the member when its producer retracts.
     pub(crate) fn set_loader_default_mark(&mut self, member_id: LuaMemberId, is_default: bool) {
-        if !self
-            .members
-            .get(&member_id)
-            .is_some_and(|member| member.is_loader_default() != is_default)
-        {
+        self.mark_member(member_id, |member| member.set_loader_default(is_default));
+    }
+
+    /// Notes whether `member_id` stands under `unknown` for want of a type its
+    /// key may still get.
+    pub(crate) fn set_key_untyped_mark(&mut self, member_id: LuaMemberId, is_untyped: bool) {
+        self.mark_member(member_id, |member| member.set_key_untyped(is_untyped));
+    }
+
+    fn mark_member(&mut self, member_id: LuaMemberId, mark: impl FnOnce(&mut LuaMember)) {
+        let Some(member) = self.members.get(&member_id) else {
+            return;
+        };
+        let mut marked = member.clone();
+        mark(&mut marked);
+        if marked.get_syntax_flags() == member.get_syntax_flags() {
             return;
         }
         self.snapshot_member(member_id);
         if let Some(member) = self.members.get_mut(&member_id) {
-            member.set_loader_default(is_default);
+            *member = marked;
         }
         self.note_member_object_write(member_id);
         derivation::note_write(|| FactKey::member_object(member_id));

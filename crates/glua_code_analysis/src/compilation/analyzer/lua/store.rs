@@ -44,6 +44,8 @@ pub(in crate::compilation::analyzer) struct MemberHoming {
     pub set_owner_only: bool,
     pub guarded_table_assignment: bool,
     pub loader_default: bool,
+    /// Whether `key` stands in for one its expression has no type for yet.
+    pub key_untyped: bool,
     /// The global path the owner class is an alias of, for provenance.
     pub alias_path: Option<GlobalId>,
 }
@@ -83,6 +85,7 @@ impl MemberHoming {
                 member_index.set_member_function_scope_range(member_id, function_scope);
             }
             member_index.set_loader_default_mark(member_id, self.loader_default);
+            member_index.set_key_untyped_mark(member_id, self.key_untyped);
             return;
         }
 
@@ -123,6 +126,7 @@ impl MemberHoming {
         let member_index = db.get_member_index_mut();
         member_index.set_member_function_scope_range(member_id, function_scope);
         member_index.set_loader_default_mark(member_id, self.loader_default);
+        member_index.set_key_untyped_mark(member_id, self.key_untyped);
     }
 }
 

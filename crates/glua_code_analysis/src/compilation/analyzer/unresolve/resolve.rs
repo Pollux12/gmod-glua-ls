@@ -146,6 +146,7 @@ fn create_deferred_index_expr_member(
     )?;
     let index_key = index_expr.get_index_key()?;
     let member_key = LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key).ok()?;
+    let key_untyped = LuaMemberKey::is_index_key_untyped(db, cache, &index_key);
     // An unknown key cannot pick between candidate tables, so pinning the member
     // to one of them would be a guess. Same skip as the Lua pass.
     if matches!(member_key, LuaMemberKey::ExprType(ref typ) if typ.is_unknown())
@@ -165,6 +166,7 @@ fn create_deferred_index_expr_member(
     {
         let member_index = db.get_member_index_mut();
         member_index.add_member_with_owner_only(owner.clone(), member, set_owner_only);
+        member_index.set_key_untyped_mark(member_id, key_untyped);
         // The same alias provenance the immediate path records: a write
         // through an alias of a global path must follow the path's
         // `---@class` flips even though its first home came from a prefix
