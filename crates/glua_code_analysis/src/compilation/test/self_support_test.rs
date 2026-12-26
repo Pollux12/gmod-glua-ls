@@ -581,6 +581,31 @@ Store.base = Store.wrap(Store.limit)
         );
     }
 
+    /// A write under a condition leaves the field absent wherever its file
+    /// holds it: the reader's offset says nothing of a block in another file.
+    #[test]
+    fn a_conditional_write_in_another_file_never_encloses_the_read() {
+        const WRITER: &str = "lua/autorun/b_writer.lua";
+        const READ: &str = "function Store.read() return { limit = Store.limit } end
+function Store.set(value) Store.limit = value end
+Store.set(\"all\")
+";
+        let write = format!(
+            "if Store.enabled then Store.limit = \"{}\" end\n",
+            "none".repeat(30)
+        );
+        let read = format!("{:200}{READ}", "");
+        let write_around_the_read = format!("{:170}{write}", "");
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Store = Store or {}\n"),
+                (WRITER, &write),
+                ("lua/autorun/c_reader.lua", &read),
+            ],
+            &[Step::Write(WRITER, &write_around_the_read)],
+        );
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 

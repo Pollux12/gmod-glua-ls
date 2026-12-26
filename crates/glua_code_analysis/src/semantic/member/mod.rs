@@ -2596,6 +2596,7 @@ fn dynamic_field_definition_visibility_at(
 
 fn member_assignment_guaranteed_at(
     db: &DbIndex,
+    caller_file_id: FileId,
     member_id: LuaMemberId,
     access_position: TextSize,
 ) -> bool {
@@ -2630,7 +2631,8 @@ fn member_assignment_guaranteed_at(
                 | LuaSyntaxKind::RepeatStat
                 | LuaSyntaxKind::ForStat
                 | LuaSyntaxKind::ForRangeStat
-        ) && !child.text_range().contains(access_position)
+        ) && !(member_id.file_id == caller_file_id
+            && child.text_range().contains(access_position))
         {
             return false;
         }
@@ -2662,7 +2664,7 @@ fn member_writer_guarantees_present_at(
     {
         return false;
     }
-    if !member_assignment_guaranteed_at(db, member_id, access_position) {
+    if !member_assignment_guaranteed_at(db, caller_file_id, member_id, access_position) {
         return false;
     }
     dynamic_field_member_type(db, cache, &member_id)
