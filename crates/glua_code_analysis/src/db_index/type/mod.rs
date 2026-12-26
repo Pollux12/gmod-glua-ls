@@ -3801,7 +3801,7 @@ impl LuaTypeIndex {
             self.cache_refs.add(member_id.file_id, &new_base);
             derivation::note_write(|| FactKey::member_collection(member_id));
         }
-        lost.extend(self.remap_inference_facts(remap));
+        lost.extend(self.remap_inference_facts(remap, rebuilt));
         lost
     }
 
@@ -3825,7 +3825,13 @@ impl LuaTypeIndex {
     /// itself. A definition fact's payload comes from inference and can name
     /// another file's table literal or signature; its provenance names the
     /// inference nodes the fact was derived from.
-    fn remap_inference_facts(&mut self, remap: &crate::FileRemap) -> Vec<crate::LostFact> {
+    ///
+    /// The facts of `rebuilt` name the new positions already.
+    fn remap_inference_facts(
+        &mut self,
+        remap: &crate::FileRemap,
+        rebuilt: &HashSet<LuaTypeOwner>,
+    ) -> Vec<crate::LostFact> {
         let mut lost_facts = Vec::new();
         let mut metadata_updates = Vec::new();
         let candidates = self
@@ -3836,6 +3842,9 @@ impl LuaTypeIndex {
         let mut statement_updates = Vec::new();
         for key in candidates {
             let owner = key.to_owner();
+            if rebuilt.contains(&owner) {
+                continue;
+            }
             let remapped = |metadata: &LuaTypeFactMetadata, lost: &mut bool| {
                 remap_provenance(&metadata.provenance, remap, lost).map(|provenance| {
                     LuaTypeFactMetadata {

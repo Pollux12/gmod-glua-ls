@@ -3669,8 +3669,10 @@ impl LuaMemberIndex {
         }
     }
 
-    /// Re-homes every table-literal owner in the edited file onto its new
-    /// range, and purges the ones the edit destroyed.
+    /// Re-homes what other files filed under the edited file's table literals
+    /// onto the literals' new ranges, and purges the literals the edit
+    /// destroyed. The edited file's own members and definition sites, filed
+    /// when it was re-indexed, are where they belong.
     ///
     /// Returns the members forgotten with a destroyed owner: their cached
     /// types have to come off with them, and their writers have to take them
@@ -3691,38 +3693,13 @@ impl LuaMemberIndex {
             }
         }
 
-        // A definition site is a literal range in the edited file too, and the
-        // edit moves it exactly as it moves an element owner's. It owns no
-        // members of its own, so a site the edit destroyed dirties nothing:
-        // the path keeps every other file's members, and this file re-registers
-        // its own sites when it is re-indexed.
-        let mut deleted_sites: Vec<crate::InFiled<TextRange>> = Vec::new();
-        let sites = self
-            .definition_sites_by_file
-            .get(&remap.file_id)
-            .cloned()
-            .unwrap_or_default();
-        for site in sites {
-            match remap.table_range(&site) {
-                crate::Remap::Moved(new) => {
-                    if new != site {
-                        moved.insert(site, new);
-                    }
-                }
-                crate::Remap::Unrelated => {}
-                crate::Remap::Lost => deleted_sites.push(site),
-            }
-        }
-        for site in &deleted_sites {
-            self.forget_definition_site(site);
-        }
-
-        self.remap_elements(&moved);
+        self.remap_elements(remap.file_id, &moved);
         self.remove_deleted_element_owners(&deleted)
     }
 
-    pub fn remap_elements(
+    fn remap_elements(
         &mut self,
+        edited: FileId,
         map: &rustc_hash::FxHashMap<crate::InFiled<TextRange>, crate::InFiled<TextRange>>,
     ) {
         if map.is_empty() {
@@ -3747,11 +3724,11 @@ impl LuaMemberIndex {
                     .into_iter()
                     .flat_map(|items| items.get_member_items())
                     .flat_map(|item| item.member_ids_slice().iter().copied())
+                    .filter(|id| id.file_id != edited)
                     .map(move |id| (id, old_owner.clone(), new_owner.clone()))
                     .collect::<Vec<_>>()
             })
             .collect();
-        self.remap_definition_sites(map);
         let mut moved_from: HashMap<LuaMemberOwner, Vec<LuaMemberId>> = HashMap::default();
         for (member_id, old_owner, _) in &to_move {
             moved_from
@@ -3809,7 +3786,7 @@ impl LuaMemberIndex {
         lost
     }
 
-    /// The members filed under an expression key naming a position of
+    /// Other files' members filed under an expression key naming a position of
     /// `remap`'s file that the edit moved or destroyed.
     fn members_with_moved_expr_keys(&self, remap: &crate::FileRemap) -> Vec<LuaMemberId> {
         let mut members = self
@@ -3818,6 +3795,7 @@ impl LuaMemberIndex {
             .into_iter()
             .flatten()
             .copied()
+            .filter(|member_id| member_id.file_id != remap.file_id)
             .filter(
                 |member_id| match self.members.get(member_id).map(LuaMember::get_key) {
                     Some(LuaMemberKey::ExprType(typ)) => {
@@ -3830,27 +3808,6 @@ impl LuaMemberIndex {
             .collect::<Vec<_>>();
         members.sort_unstable_by_key(|member_id| member_id_sort_key(*member_id));
         members
-    }
-
-    /// Re-keys the definition sites an edit moved.
-    fn remap_definition_sites(
-        &mut self,
-        map: &rustc_hash::FxHashMap<crate::InFiled<TextRange>, crate::InFiled<TextRange>>,
-    ) {
-        let mut moves: Vec<(crate::InFiled<TextRange>, GlobalId)> = map
-            .keys()
-            .filter_map(|old| {
-                let path = self.definition_site_owner.get(old)?.get_path()?.clone();
-                Some((old.clone(), path))
-            })
-            .collect();
-        moves.sort_unstable_by_key(|(old, _)| site_sort_key(old));
-        for (old, _) in &moves {
-            self.forget_definition_site(old);
-        }
-        for (old, path) in moves {
-            self.set_definition_site(path, map[&old].clone());
-        }
     }
 
     /// Drops the owners for table literals an edit removed, and every member

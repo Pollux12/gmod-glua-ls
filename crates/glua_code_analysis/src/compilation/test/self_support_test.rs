@@ -515,6 +515,34 @@ function vgui.Register(classname, panelTable, baseName) end",
         );
     }
 
+    /// What is inserted stands where one of the same shape stood, which moves
+    /// down.
+    #[test]
+    fn a_table_inserted_above_one_like_it_keeps_its_own_fields() {
+        const GLOBALS: (&str, &str) = ("lua/autorun/a_globals.lua", "Weapons = Weapons or {}");
+        const PATH: &str = "lua/autorun/b_tables.lua";
+        for (before, inserted) in [
+            (
+                "local shotgun = { ammo = 8 }\nWeapons.shotgun = shotgun.ammo\n",
+                "local crowbar = { ammo = 0 }\nWeapons.crowbar = crowbar.ammo\n",
+            ),
+            (
+                "Weapons.shotgun = {}\nfunction Weapons.shotgun.Reload() end\n",
+                "Weapons.crowbar = {}\nfunction Weapons.crowbar.Swing() end\n",
+            ),
+            (
+                "Weapons.shotgun = { ammo = 8 }\nWeapons.left = Weapons.shotgun.ammo\n",
+                "Weapons.crowbar = { ammo = 0 }\nWeapons.used = Weapons.crowbar.ammo\n",
+            ),
+        ] {
+            let after = format!("{inserted}{before}");
+            settles_as_cold(
+                &[GLOBALS, (PATH, before)],
+                &[Step::Write(PATH, &after), Step::Write(PATH, before)],
+            );
+        }
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 
