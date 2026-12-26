@@ -216,7 +216,10 @@ impl LuaType {
             LuaType::Never => 45.hash(state),
             LuaType::ConstTplRef(a) => (46, a.tpl_id).hash(state),
             LuaType::Language(a) => (47, a.as_str()).hash(state),
-            LuaType::ModuleRef(a) => (48, a).hash(state),
+            LuaType::ModuleRef(a) => {
+                48.hash(state);
+                crate::db_index::derivation::hash_file(*a, state);
+            }
             LuaType::Conditional(a) => {
                 (49, a.has_new, std::mem::discriminant(a.get_condition())).hash(state)
             }
@@ -2731,6 +2734,29 @@ mod tests {
                 unedited,
                 "the order moved with a shift of {shift}"
             );
+        }
+    }
+
+    /// A file deleted and created again is opened under a higher id, and types
+    /// that differ only in the file they name keep the order of those files.
+    #[test]
+    fn inferred_unions_order_instances_by_their_files_whatever_id_each_has() {
+        let instance = |file: u32| {
+            LuaType::Instance(Arc::new(LuaInstanceType::new(
+                LuaType::Unknown,
+                InFiled::new(
+                    crate::FileId::new(file),
+                    TextRange::at(20.into(), 10.into()),
+                ),
+            )))
+        };
+        for reopened in 4..32 {
+            let LuaType::Union(union) =
+                LuaType::from_inferred_vec(vec![instance(reopened), instance(3)])
+            else {
+                unreachable!();
+            };
+            assert_eq!(union.into_vec(), vec![instance(3), instance(reopened)]);
         }
     }
 

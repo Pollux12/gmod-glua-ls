@@ -509,7 +509,14 @@ impl LuaTypeDeclId {
 /// last holder dropped it must hash as before.
 impl Hash for LuaTypeDeclId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (*self.id).hash(state);
+        std::mem::discriminant(&*self.id).hash(state);
+        match &*self.id {
+            LuaTypeIdentifier::Global(name) => name.hash(state),
+            LuaTypeIdentifier::Local(file_id, name) => {
+                crate::db_index::derivation::hash_file(*file_id, state);
+                name.hash(state);
+            }
+        }
     }
 }
 

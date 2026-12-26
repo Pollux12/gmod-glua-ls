@@ -86,8 +86,8 @@ pub(crate) use parts::{KeptReads, ReadParts};
 pub use parts::{Parts, charge_parts};
 pub use positions::{
     EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprint_naming_edited,
-    fingerprinting, hash_apart_from_positions, hash_local, in_file, mapping_back, maps_back,
-    unmapped,
+    fingerprinting, hash_apart_from_positions, hash_file, hash_local, in_file, mapping_back,
+    maps_back, unmapped,
 };
 
 use glua_parser::{LuaSyntaxId, LuaSyntaxKind};

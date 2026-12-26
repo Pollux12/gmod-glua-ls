@@ -497,10 +497,11 @@ impl Drop for HashingValue {
     }
 }
 
-/// Hashes `value` as a fingerprint does but with every position it names left
-/// out, and returns that hash with the positions, each packed file-major, in
-/// the order it named them. An edit that only moves positions leaves the hash
-/// as it is and the positions in the same order.
+/// Hashes `value` as a fingerprint does but with every file and position it
+/// names left out, and returns that hash with those, each packed file-major,
+/// in the order it named them. An edit that only moves positions leaves the
+/// hash as it is and the positions in the same order, and the hash is the same
+/// whichever id a file was opened under.
 pub fn hash_apart_from_positions<T: Hash + ?Sized>(value: &T) -> (u64, Vec<u64>) {
     let mut outer = SET_ASIDE.with(|positions| positions.replace(Some(Vec::new())));
     let fingerprinting = FINGERPRINTING.with(|flag| flag.replace(true));
@@ -611,11 +612,59 @@ fn hash_mapped_slow<T: Hash + Offset, H: Hasher>(
     }
 }
 
+/// Hashes a file's id, or sets it aside as [`hash_apart_from_positions`] does
+/// a position: ids number files in the order they were opened.
+#[inline(always)]
+pub fn hash_file<H: Hasher>(file_id: FileId, state: &mut H) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        file_id.hash(state);
+        return;
+    }
+    hash_file_slow(file_id, state);
+}
+
+#[cold]
+#[inline(never)]
+fn hash_file_slow<H: Hasher>(file_id: FileId, state: &mut H) {
+    if !set_aside(file_id, 0) {
+        file_id.hash(state);
+    }
+}
+
+/// Hashes `file_id` and a position in it, which name something together.
+#[inline(always)]
+fn hash_identity<T: Hash + Offset, H: Hasher>(
+    file_id: FileId,
+    value: &T,
+    map: impl FnOnce(&EditMaps) -> Option<T>,
+    state: &mut H,
+) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        file_id.hash(state);
+        value.hash(state);
+        return;
+    }
+    hash_identity_slow(file_id, value, map, state);
+}
+
+#[cold]
+#[inline(never)]
+fn hash_identity_slow<T: Hash + Offset, H: Hasher>(
+    file_id: FileId,
+    value: &T,
+    map: impl FnOnce(&EditMaps) -> Option<T>,
+    state: &mut H,
+) {
+    if !set_aside(file_id, value.offset()) {
+        file_id.hash(state);
+        hash_mapped_slow(file_id, value, map, state);
+    }
+}
+
 impl Hash for LuaSignatureId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let file_id = self.get_file_id();
-        file_id.hash(state);
-        hash_mapped(
+        hash_identity(
             file_id,
             &self.get_position(),
             |maps| maps.position(file_id, self.get_position()),
@@ -626,8 +675,7 @@ impl Hash for LuaSignatureId {
 
 impl Hash for LuaDeclId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.file_id.hash(state);
-        hash_mapped(
+        hash_identity(
             self.file_id,
             &self.position,
             |maps| maps.position(self.file_id, self.position),
@@ -638,9 +686,8 @@ impl Hash for LuaDeclId {
 
 impl Hash for LuaMemberId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.file_id.hash(state);
         let id = self.get_syntax_id();
-        hash_mapped(
+        hash_identity(
             self.file_id,
             &id,
             |maps| maps.syntax_id(self.file_id, id),
@@ -663,8 +710,7 @@ impl Hash for LuaDefinitionId {
                 target_idx,
             } => {
                 1u8.hash(state);
-                file_id.hash(state);
-                hash_mapped(
+                hash_identity(
                     *file_id,
                     assignment,
                     |maps| maps.syntax_id(*file_id, *assignment),
@@ -679,11 +725,21 @@ impl Hash for LuaDefinitionId {
 /// A value that names a position inside the file an [`InFiled`] wraps it in.
 pub trait FilePosition {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H);
+
+    /// Hashes `file_id`, then this in it.
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_file(file_id, state);
+        self.hash_in_file(file_id, state);
+    }
 }
 
 impl FilePosition for TextRange {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
         hash_mapped(file_id, self, |maps| maps.range(file_id, *self), state);
+    }
+
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_identity(file_id, self, |maps| maps.range(file_id, *self), state);
     }
 }
 
@@ -691,11 +747,19 @@ impl FilePosition for TextSize {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
         hash_mapped(file_id, self, |maps| maps.position(file_id, *self), state);
     }
+
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_identity(file_id, self, |maps| maps.position(file_id, *self), state);
+    }
 }
 
 impl FilePosition for LuaSyntaxId {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
         hash_mapped(file_id, self, |maps| maps.syntax_id(file_id, *self), state);
+    }
+
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_identity(file_id, self, |maps| maps.syntax_id(file_id, *self), state);
     }
 }
 
@@ -725,7 +789,6 @@ impl<P: FilePosition> FilePosition for Vec<P> {
 
 impl<N: FilePosition> Hash for InFiled<N> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.file_id.hash(state);
-        self.value.hash_in_file(self.file_id, state);
+        self.value.hash_with_file(self.file_id, state);
     }
 }
