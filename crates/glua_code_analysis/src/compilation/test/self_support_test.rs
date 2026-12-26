@@ -606,6 +606,49 @@ Store.set(\"all\")
         );
     }
 
+    /// `copy` stores what it reads under each key back under any key, so what
+    /// `Panel[key]` holds before `restore`'s own write under one is typed
+    /// would hold itself for good.
+    #[test]
+    fn a_read_by_a_computed_key_waits_for_the_writer_under_one() {
+        const PORTS: &str = "local name = string.match(line, \"x\")
+port = name
+function Ports.adjust(panel)
+ local ports = {}
+ panel.Outputs = ports
+ ports[port] = 1
+ return ports
+end
+";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_ports.lua", "Ports = Ports or {}\n"),
+                (
+                    "lua/autorun/b_panel.lua",
+                    "local Panel = {}
+function Panel:restore()
+ for key, value in pairs(self.data.saved) do self[key] = value end
+end
+function Panel:copy()
+ local data = self.data or {}
+ self.data = data
+ Panel.restored(self)
+ local saved = data.saved or {}
+ data.saved = saved
+ for key, value in pairs(self) do saved[key] = Panel[key] end
+end
+function Panel:open() self.Outputs = Ports.adjust(self) end
+",
+                ),
+            ],
+            &[
+                Step::Write("lua/autorun/c_adjust.lua", PORTS),
+                Step::Delete("lua/autorun/c_adjust.lua"),
+                Step::Write("lua/autorun/c_adjust.lua", PORTS),
+            ],
+        );
+    }
+
     const ITEM_REGISTRY: &str = "ix.item.list = ix.item.list or {}
 ix.item.base = ix.item.base or {}
 

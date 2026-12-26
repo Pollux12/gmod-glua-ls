@@ -47,6 +47,7 @@ use crate::{
             },
         },
         is_doc_tag_table_const,
+        member::MatchedSlots,
         member::MemberReadSite,
         member::cached_local_class_table_member_ids,
         member::find_members_with_key,
@@ -2184,7 +2185,7 @@ fn infer_table_member_owner(
             cache.get_file_id(),
             index_expr.get_position(),
             source_min_position.as_ref(),
-        )
+        )?
     {
         let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
         return join_installed_field_type(
@@ -2309,7 +2310,7 @@ fn infer_table_member_owner(
         // A write through an integer-typed key (`t[i] = v`) may have replaced
         // any element, so an element read by its index sees those values too.
         let member_type = match (&key, crate::db_index::is_informative_type(&member_type)) {
-            (LuaMemberKey::Integer(_), true) => infer_table_dynamic_key_member_type(
+            (LuaMemberKey::Integer(_), true) => match infer_table_dynamic_key_member_type(
                 db,
                 &owner,
                 &key,
@@ -2317,12 +2318,17 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
                 source_min_position.as_ref(),
                 true,
-            )
-            .filter(crate::db_index::is_informative_type)
-            .map_or(member_type.clone(), |written| {
-                let written = TypeOps::Remove.apply(db, &written, &LuaType::Nil);
-                TypeOps::Union.apply(db, &member_type, &written)
-            }),
+            ) {
+                Ok(Some(written)) if crate::db_index::is_informative_type(&written) => {
+                    let written = TypeOps::Remove.apply(db, &written, &LuaType::Nil);
+                    TypeOps::Union.apply(db, &member_type, &written)
+                }
+                Ok(_) => member_type,
+                Err(reason) => {
+                    cache.close_frame(frame);
+                    return Err(reason);
+                }
+            },
             _ => member_type,
         };
         let finite_named_dynamic = is_literal_table_field_access(&index_key)
@@ -2388,7 +2394,7 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
                 source_min_position.as_ref(),
                 true,
-            )
+            )?
             && crate::db_index::is_informative_type(&dynamic_member_type)
         {
             let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
@@ -2442,7 +2448,7 @@ fn infer_table_member_owner(
             cache.get_file_id(),
             index_expr.get_position(),
             source_min_position.as_ref(),
-        )
+        )?
     {
         let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
         return join_installed_field_type(
@@ -2504,7 +2510,7 @@ fn infer_table_member_owner(
                     Some(index_expr.get_position()),
                     source_min_position.as_ref(),
                     true,
-                )
+                )?
                 && crate::db_index::is_informative_type(&dynamic_member_type)
             {
                 let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
@@ -2569,7 +2575,7 @@ fn infer_table_member_owner(
                     Some(index_expr.get_position()),
                     source_min_position.as_ref(),
                     true,
-                ) && crate::db_index::is_informative_type(&dynamic_member_type)
+                )? && crate::db_index::is_informative_type(&dynamic_member_type)
                 {
                     return Ok(dynamic_member_type);
                 }
@@ -2584,7 +2590,7 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
                 source_min_position.as_ref(),
                 false,
-            ) && crate::db_index::is_informative_type(&dynamic_member_type)
+            )? && crate::db_index::is_informative_type(&dynamic_member_type)
             {
                 return Ok(dynamic_member_type);
             }
@@ -2785,7 +2791,7 @@ fn infer_table_dynamic_key_member_type(
     caller_position: Option<TextSize>,
     source_min_position: Option<&InFiled<TextSize>>,
     allow_unobserved_named_access: bool,
-) -> Option<LuaType> {
+) -> Result<Option<LuaType>, InferFailReason> {
     // Apply a table's dynamic-key value type to named fields only after the
     // caller proves this is not an arbitrary typo, or when the value type is a
     // precise class-like dynamic map where GMod addons commonly omit every
@@ -2798,7 +2804,7 @@ fn infer_table_dynamic_key_member_type(
     // sinks with arbitrary dynamic value unions.
     if !allow_unobserved_named_access {
         let LuaMemberOwner::Element(inst) = owner else {
-            return None;
+            return Ok(None);
         };
         let table_type = LuaType::TableConst(inst.clone());
         if find_members_with_key(db, &table_type, key.clone(), true)
@@ -2811,13 +2817,17 @@ fn infer_table_dynamic_key_member_type(
                 source_min_position,
             )
         {
-            return None;
+            return Ok(None);
         }
     }
 
-    let access_key_type = member_key_as_type(key)?;
-    let members = db.get_member_index().get_expr_key_members(owner)?;
-    let mut member_types = Vec::with_capacity(members.len());
+    let Some(access_key_type) = member_key_as_type(key) else {
+        return Ok(None);
+    };
+    let Some(members) = db.get_member_index().get_expr_key_members(owner) else {
+        return Ok(None);
+    };
+    let mut slots = MatchedSlots::default();
 
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
     for member in members {
@@ -2838,25 +2848,23 @@ fn infer_table_dynamic_key_member_type(
         }
 
         let member_item = LuaMemberIndexItem::One(member.get_id());
-        if let Ok(member_type) = resolve_member_item_with_realm(
+        slots.add(resolve_member_item_with_realm(
             db,
             &member_item,
             caller_file_id,
             caller_position,
             source_min_position,
-        ) {
-            member_types.push(member_type);
-        }
+        ));
     }
 
-    let result_type = TypeOps::union_all(db, member_types);
-    if result_type.is_never() {
+    let result_type = TypeOps::union_all(db, slots.types(db)?);
+    Ok(if result_type.is_never() {
         None
     } else if access_key_type.is_number() {
         Some(nullable_if_needed(db, result_type))
     } else {
         Some(result_type)
-    }
+    })
 }
 
 fn owner_has_precise_dynamic_value(
@@ -2883,9 +2891,11 @@ fn owner_has_precise_dynamic_value(
     })
 }
 
+/// Whether every write to a slot clears it. A slot no writer of which has a
+/// type yet reads as `never`, which clears nothing.
 fn type_is_nil_placeholder(typ: &LuaType) -> bool {
     match typ {
-        LuaType::Nil | LuaType::Never => true,
+        LuaType::Nil => true,
         LuaType::Union(union) => union.types().all(type_is_nil_placeholder),
         LuaType::MultiLineUnion(union) => union
             .get_unions()
@@ -2908,20 +2918,22 @@ fn infer_gmod_same_file_expr_key_member_type(
     access_file_id: FileId,
     access_position: TextSize,
     source_min_position: Option<&InFiled<TextSize>>,
-) -> Option<LuaType> {
+) -> Result<Option<LuaType>, InferFailReason> {
     let gmod = &db.get_file_emmyrc(access_file_id).gmod;
     if !gmod.enabled || !gmod.infer_dynamic_fields {
-        return None;
+        return Ok(None);
     }
 
-    let access_key_type = crate::semantic::member::member_key_as_type(key)?;
-    let members = db
+    let Some(access_key_type) = crate::semantic::member::member_key_as_type(key) else {
+        return Ok(None);
+    };
+    let Some(members) = db
         .get_member_index()
-        .get_members_in_file(owner, access_file_id)?;
-    let mut member_types = Vec::with_capacity(members.len());
-    // Track matches independently of the accumulated type: a matched member
-    // whose type is (still) Unknown must not read as "no member matched".
-    let mut saw_match = false;
+        .get_members_in_file(owner, access_file_id)
+    else {
+        return Ok(None);
+    };
+    let mut slots = MatchedSlots::default();
 
     let mut matched_covered_numeric_for_write = false;
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
@@ -2946,29 +2958,29 @@ fn infer_gmod_same_file_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        let Ok(member_type) = resolve_member_item_with_realm(
+        slots.add(resolve_member_item_with_realm(
             db,
             &member_item,
             access_file_id,
             Some(access_position),
             source_min_position,
-        ) else {
-            continue;
-        };
-        saw_match = true;
-        member_types.push(member_type);
+        ));
     }
 
-    let result = TypeOps::union_all(db, member_types);
-    if !saw_match {
-        None
-    } else if matched_covered_numeric_for_write
-        || has_definite_numeric_loop_value(db, access_file_id, owner, site, &result)
-    {
-        Some(result)
-    } else {
-        Some(nullable_if_needed(db, result))
+    let member_types = slots.types(db)?;
+    if member_types.is_empty() {
+        return Ok(None);
     }
+    let result = TypeOps::union_all(db, member_types);
+    Ok(
+        if matched_covered_numeric_for_write
+            || has_definite_numeric_loop_value(db, access_file_id, owner, site, &result)
+        {
+            Some(result)
+        } else {
+            Some(nullable_if_needed(db, result))
+        },
+    )
 }
 
 // This proof just avoids the additional absent-key nil. Uncertain or
@@ -3165,11 +3177,7 @@ fn infer_owner_expr_key_member_type(
     let Some(members) = db.get_member_index().get_expr_key_members(owner) else {
         return Ok(None);
     };
-    let mut member_types = Vec::with_capacity(members.len());
-    // A matched member that still resolves to nothing must not read as "no
-    // member matched" — the write is there even if its type is not yet.
-    let mut saw_match = false;
-    let mut pending_reason = None;
+    let mut slots = MatchedSlots::default();
 
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
     for member in members {
@@ -3184,34 +3192,17 @@ fn infer_owner_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        match resolve_member_item_with_realm(
+        slots.add(resolve_member_item_with_realm(
             db,
             &member_item,
             access_file_id,
             Some(access_position),
             source_min_position,
-        ) {
-            Ok(member_type) => {
-                saw_match = true;
-                member_types.push(member_type);
-            }
-            // Same pending-read rule as the raw member scan: a key-matched
-            // member whose type is still resolving is a dependency, not an
-            // absence.
-            Err(reason) if reason.is_need_resolve() => {
-                pending_reason.get_or_insert(reason);
-            }
-            Err(_) => {}
-        }
+        ));
     }
 
-    if !saw_match {
-        return match pending_reason {
-            Some(reason) => Err(reason),
-            None => Ok(None),
-        };
-    }
-    Ok(Some(TypeOps::union_all(db, member_types)))
+    let member_types = slots.types(db)?;
+    Ok((!member_types.is_empty()).then(|| TypeOps::union_all(db, member_types)))
 }
 
 fn expr_dynamic_access_matches_unknown_member(access_key_type: &LuaType) -> bool {
@@ -3268,11 +3259,7 @@ fn infer_cross_file_matching_expr_key_member_type(
     let Some(members) = db.get_member_index().get_expr_key_members(owner) else {
         return Ok(None);
     };
-    let mut member_types = Vec::with_capacity(members.len());
-    // See `infer_gmod_same_file_expr_key_member_type`: matching is tracked
-    // separately so an Unknown member type does not read as "no match".
-    let mut saw_match = false;
-    let mut pending_reason = None;
+    let mut slots = MatchedSlots::default();
 
     for member in members {
         if member.get_file_id() == access_file_id
@@ -3292,49 +3279,30 @@ fn infer_cross_file_matching_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        let member_type = match member_item.resolve_type_with_realm_at_offset(
-            db,
-            &access_file_id,
-            access_position,
-        ) {
-            Ok(member_type) => member_type,
-            // A member this reader can see whose type is still resolving
-            // is a pending read, not an absent member: the read must retry
-            // rather than fall through to the no-data fallback.
-            Err(reason) if reason.is_need_resolve() => {
-                pending_reason.get_or_insert(reason);
-                continue;
-            }
-            Err(_) => continue,
-        };
+        let read =
+            member_item.resolve_type_with_realm_at_offset(db, &access_file_id, access_position);
 
         let key_match = if is_literal_member_key(key)
             && member_key_is_unknown_expr(member.get_key())
         {
             allow_wildcard_expr_literal_match
-                || is_precise_unknown_wildcard_value_type(&member_type)
+                || read
+                    .as_ref()
+                    .is_ok_and(is_precise_unknown_wildcard_value_type)
+                || read.as_ref().is_err_and(|reason| reason.is_need_resolve())
         } else if is_literal_member_key(key) && member_key_is_broad_wildcard_expr(member.get_key())
         {
             allow_wildcard_expr_literal_match
         } else {
             member_key_matches_type(db, &access_key_type, member.get_key())
         };
-        if !key_match {
-            continue;
-        }
-
-        saw_match = true;
-        member_types.push(member_type);
-    }
-
-    if saw_match {
-        Ok(Some(TypeOps::union_all(db, member_types)))
-    } else {
-        match pending_reason {
-            Some(reason) => Err(reason),
-            None => Ok(None),
+        if key_match {
+            slots.add(read);
         }
     }
+
+    let member_types = slots.types(db)?;
+    Ok((!member_types.is_empty()).then(|| TypeOps::union_all(db, member_types)))
 }
 
 fn table_has_cross_file_matching_expr_key_member(
@@ -5607,36 +5575,30 @@ fn infer_member_by_index_table(
                 if members.len() > 1 {
                     members.sort_by(|a, b| a.get_key().cmp(b.get_key()));
                 }
-                let mut member_types = Vec::with_capacity(members.len());
+                let mut slots = MatchedSlots::default();
                 let mut matched_inferred_index_key = false;
-                let mut saw_match = false;
                 let matcher = crate::semantic::member::AccessKeyMatcher::new(key_type);
                 for member in members {
                     if !matcher.matches(db, member.get_key()) {
                         continue;
                     }
-                    let Some(member_type) = db
-                        .get_member_index()
-                        .get_member_item(&owner, member.get_key())
-                        .and_then(|item| {
-                            resolve_member_item_with_realm(
-                                db,
-                                item,
-                                cache.get_file_id(),
-                                Some(index_expr.get_position()),
-                                source_min_position.as_ref(),
-                            )
-                            .ok()
-                        })
-                    else {
+                    let Some(item) = member_index.get_member_item(&owner, member.get_key()) else {
                         continue;
                     };
-                    saw_match = true;
-                    matched_inferred_index_key |= is_inferred_index_member_key(member.get_key());
-                    member_types.push(member_type);
+                    let read = resolve_member_item_with_realm(
+                        db,
+                        item,
+                        cache.get_file_id(),
+                        Some(index_expr.get_position()),
+                        source_min_position.as_ref(),
+                    );
+                    matched_inferred_index_key |=
+                        read.is_ok() && is_inferred_index_member_key(member.get_key());
+                    slots.add(read);
                 }
 
-                if saw_match {
+                let member_types = slots.types(db)?;
+                if !member_types.is_empty() {
                     let mut result_type = TypeOps::union_all(db, member_types);
                     if table_index_result_may_be_nil(
                         db,
