@@ -2349,6 +2349,10 @@ mod test {
             Mask = { Zero = 0, One = 1 }
             ---@enum Toggle : boolean
             Toggle = { Off = false, On = true }
+            ---@enum Listed
+            Listed = { Zero = 0, One = 1 }
+            ---@enum ListedToggle
+            ListedToggle = { Off = false, On = 1 }
             ---@alias TruthA Mask | string
             ---@alias TruthB TruthA | number
             ---@alias TruthC TruthA | TruthB
@@ -2361,20 +2365,23 @@ mod test {
             ---@param bool Toggle
             ---@param aliases TruthC
             ---@param optional MaybeTruth
-            local function check(numeric, bool, aliases, optional)
+            ---@param listed Listed
+            ---@param listed_bool ListedToggle
+            local function check(numeric, bool, aliases, optional, listed, listed_bool)
                 local numeric_result = wrap(numeric)
                 local bool_result = wrap(bool)
                 local shared_result = wrap(aliases)
                 local optional_result = wrap(optional)
-                return numeric_result, bool_result, shared_result, optional_result
+                local listed_result = wrap(listed)
+                local listed_bool_result = wrap(listed_bool)
             end
         "#,
         );
-        for name in ["numeric_result", "shared_result"] {
+        for name in ["numeric_result", "shared_result", "listed_result"] {
             let typ = ws.local_ty(file, name);
             assert!(!typ.is_nullable() && !typ.is_unknown(), "{name}: {typ:?}");
         }
-        for name in ["bool_result", "optional_result"] {
+        for name in ["bool_result", "optional_result", "listed_bool_result"] {
             let typ = ws.local_ty(file, name);
             assert!(typ.is_nullable(), "{name}: {typ:?}");
         }

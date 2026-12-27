@@ -1802,15 +1802,16 @@ fn nil_guard_arg_is_truthy(
                 return false;
             };
             let inner = if decl.is_alias() {
-                decl.get_alias_ref()
+                decl.get_alias_ref().cloned()
             } else {
-                decl.get_enum_base()
+                decl.get_enum_field_type(db)
+                    .or_else(|| decl.get_enum_base().cloned())
             };
             let Some(inner) = inner else {
                 return decl.is_class();
             };
             checked.insert(id.clone(), None);
-            let truthy = nil_guard_arg_is_truthy(db, inner, checked);
+            let truthy = nil_guard_arg_is_truthy(db, &inner, checked);
             checked.insert(id.clone(), Some(truthy));
             truthy
         }
