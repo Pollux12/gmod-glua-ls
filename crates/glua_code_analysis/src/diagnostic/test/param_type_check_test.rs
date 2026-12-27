@@ -1466,6 +1466,59 @@ mod test {
     }
 
     #[test]
+    fn a_defaulted_param_accepts_nil_and_still_checks_other_values() {
+        let mut ws = VirtualWorkspace::new();
+        let calls = |call: &str| {
+            format!(
+                r#"
+                ---@class Popup
+                local Popup = {{}}
+                ---@param title string = "Message"
+                ---@param count number
+                function Popup:Show(title, count) end
+                {call}
+                "#
+            )
+        };
+        for (call, accepted) in [
+            ("Popup:Show(nil, 1)", true),
+            ("Popup.Show(Popup, nil, 1)", true),
+            ("Popup:Show({}, 1)", false),
+            ("Popup:Show(nil, nil)", false),
+        ] {
+            assert_eq!(
+                ws.check_code_for(DiagnosticCode::ParamTypeMismatch, &calls(call)),
+                accepted,
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_edited_in_another_file_changes_whether_nil_is_accepted() {
+        let mut ws = VirtualWorkspace::new();
+        let declaration = "---@param title string = \"Message\"\nfunction Popup(title) end\n";
+        ws.def_file("popup.lua", declaration);
+        let caller = ws.def_file("caller.lua", "Popup(nil)\n");
+        ws.enable_check(DiagnosticCode::ParamTypeMismatch);
+        let mut mismatches = |text: &str| {
+            ws.def_file("popup.lua", text);
+            let code = Some(NumberOrString::String(
+                DiagnosticCode::ParamTypeMismatch.get_name().to_string(),
+            ));
+            ws.analysis
+                .diagnose_file(caller, CancellationToken::new())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == code)
+                .count()
+        };
+        assert_eq!(mismatches(declaration), 0);
+        assert_eq!(mismatches(&declaration.replace(" = \"Message\"", "")), 1);
+        assert_eq!(mismatches(declaration), 0);
+    }
+
+    #[test]
     fn issue_54_default_after_type_is_checked_when_present() {
         let mut ws = VirtualWorkspace::new();
 
