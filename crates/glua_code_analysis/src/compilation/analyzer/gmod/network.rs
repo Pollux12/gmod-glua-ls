@@ -1796,9 +1796,10 @@ fn stable_payload_value(db: &DbIndex, file_id: FileId, mut value: LuaExpr) -> Op
     }
 }
 
-/// A stable payload initialized in the write's own block is fresh for each
-/// execution of that block. Do not assume source order for tables reused by
-/// a closure or an outer loop, or where a label can skip the initialization.
+/// A stable payload initialized in the write's own block, with the tables its
+/// literal builds in place, is fresh for each execution of that block. Do not
+/// assume source order for tables reused by a closure or an outer loop, or
+/// where a label can skip the initialization.
 fn payload_is_fresh_in_write_block(
     db: &DbIndex,
     file_id: FileId,
@@ -1825,7 +1826,11 @@ fn payload_is_fresh_in_write_block(
     let Some(LuaExpr::TableExpr(literal)) = stable_payload_value(db, file_id, value) else {
         return false;
     };
-    if literal.get_range() != range.value || literal.ancestors::<LuaBlock>().next() != Some(block) {
+    if !literal
+        .syntax()
+        .node_at_range(range.value, |kind| LuaTableExpr::can_cast(kind.into()))
+        .is_some_and(|table| table.ancestors().find_map(LuaBlock::cast) == Some(block))
+    {
         return false;
     }
     !std::iter::successors(stat.syntax().prev_sibling(), |node| node.prev_sibling())

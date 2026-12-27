@@ -1180,6 +1180,32 @@ end
     }
 
     #[gtest]
+    fn test_net_payload_snapshot_excludes_later_writes_to_nested_literals() {
+        const RECEIVE: &str =
+            r#"net.Receive("Msg", function() ret = net.ReadTable().inner.count end)"#;
+        let send = |inner: &str, before: &str, after: &str| {
+            let source = format!(
+                r#"local payload = {{ inner = {inner} }}
+                {before}
+                net.Start("Msg")
+                net.WriteTable(payload)
+                net.Broadcast()
+                {after}"#
+            );
+            received(&[&source], RECEIVE, "ret")
+        };
+        let write = "payload.inner.count = 9";
+        let missing = send("{}", "", "");
+        expect_that!(missing.as_str(), not(contains_substring("9")));
+        expect_that!(send("{}", "", write), eq(missing.as_str()));
+        expect_that!(send("{}", write, ""), eq("9"));
+        expect_that!(
+            send("{ count = 9 }", "", "payload.inner.count = true"),
+            eq("9")
+        );
+    }
+
+    #[gtest]
     fn test_net_payload_snapshot_requires_execution_evidence_for_helper_writes() {
         const RECEIVE: &str = r#"net.Receive("Msg", function() ret = net.ReadTable().count end)"#;
         let helper = r#"
