@@ -1337,7 +1337,10 @@ fn specialize_class_name_param_return_alias_for_call(
     }
     let wrapper_file = signature.id().get_file_id();
     let wrapper_start = signature.id().get_position();
-    let root = db.get_vfs().get_syntax_tree(&wrapper_file)?.get_red_root();
+    let root = db
+        .get_vfs()
+        .syntax_tree_around(&wrapper_file, TextRange::empty(wrapper_start))?
+        .get_red_root();
     let call_at = |range: TextRange| {
         let range = range + wrapper_start;
         root.token_at_offset(range.start())
