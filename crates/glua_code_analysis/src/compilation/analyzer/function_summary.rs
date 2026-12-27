@@ -1743,8 +1743,8 @@ impl<'a> InstallerExtractor<'a> {
         }
     }
 
-    /// The parameter `slot` holds since an earlier write of the function
-    /// stored it there.
+    /// The parameter `slot` holds since an earlier write of the function, one
+    /// that ran if `slot` is reached, stored it there.
     fn resolve_stored_param(
         &self,
         slot: &LuaIndexExpr,
@@ -1767,6 +1767,17 @@ impl<'a> InstallerExtractor<'a> {
         let InstallerRhsSource::Param { param_idx } = stored.rhs else {
             return None;
         };
+        let ran_before_slot = !stored.conditional
+            || slot
+                .ancestors::<LuaBlock>()
+                .flat_map(|block| block.get_stats().collect::<Vec<_>>())
+                .any(|stat| {
+                    matches!(stat, LuaStat::AssignStat(_))
+                        && stat.get_range().contains_range(stored.lhs.value)
+                });
+        if !ran_before_slot {
+            return None;
+        }
         Some(ReceiverResolution {
             receiver: InstallerReceiver::Param { param_idx },
             decls: Vec::new(),

@@ -2328,6 +2328,35 @@ Registry.Add("gun", { damage = 5 })
     }
 
     #[test]
+    fn a_table_that_may_not_be_stored_has_nothing_written_through_the_slot() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_registry.lua",
+            r#"local List = {}
+local function Skip(id, data, replace)
+    if replace then List[id] = data end
+    List[id].id = id
+end
+local function Replace(id, data, replace)
+    if replace then
+        List[id] = data
+        List[id].id = id
+    end
+end
+local skipped = { damage = 5 }
+Skip("skipped", skipped, false)
+local replaced = { damage = 5 }
+Replace("replaced", replaced, true)
+local none = skipped.id
+local id = replaced.id
+"#,
+        );
+        let id = ws.local_ty(file, "id");
+        assert_eq!(ws.humanize_type(id), "\"replaced\"?");
+        assert_eq!(undefined_fields(&mut ws, file), ["Undefined field `id`. "]);
+    }
+
+    #[test]
     fn a_field_an_object_sets_itself_gains_no_nil_from_a_function_it_is_passed_to() {
         let mut ws = workspace();
         let file = ws.def_file(
