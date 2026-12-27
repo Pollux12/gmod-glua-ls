@@ -502,6 +502,13 @@ pub enum FactKey {
     /// What one dynamic-field write site filed: an assignment or function
     /// statement, or a call, by its range.
     DynamicFieldSite(InFiled<TextRange>),
+    /// The installed registry bindings published by one call site, by its
+    /// range.
+    InstalledSite(InFiled<TextRange>),
+    /// The installed registry bindings of one named slot: a distinct fact
+    /// from legacy dynamic-field writers, so a legacy write never wakes an
+    /// installed-only reader.
+    InstalledField(Box<(DynamicFieldOwner, FactName)>),
     /// The direct subtypes of a type declaration.
     SubTypes(LuaTypeDeclId),
     HasSubTypes(LuaTypeDeclId),
@@ -735,6 +742,9 @@ pub enum FactKey {
     NetFlows(FileId),
     /// A file's function-body summaries, from its syntax and local references.
     FunctionSummaries(FileId),
+    /// One signature's projected installer-write summary, read out of its
+    /// file's [`FactKey::FunctionSummaries`].
+    InstallerSummary(LuaSignatureId),
     /// A property (docs, attributes, visibility) of a type declaration.
     PropertyTypeDecl(LuaTypeDeclId),
     /// A property (docs, attributes, visibility) of a member.
@@ -964,6 +974,11 @@ impl FactKey {
     #[inline]
     pub fn dynamic_field(owner: DynamicFieldOwner, name: Option<FactName>) -> Self {
         Self::DynamicField(Box::new((owner, name)))
+    }
+
+    #[inline]
+    pub fn installed_field(owner: DynamicFieldOwner, name: FactName) -> Self {
+        Self::InstalledField(Box::new((owner, name)))
     }
 
     #[inline]
@@ -1214,6 +1229,7 @@ impl FactKey {
                 | K::ReferenceContrib(_)
                 | K::OperatorContrib(_)
                 | K::DynamicFieldSite(_)
+                | K::InstalledSite(_)
                 | K::GmodClassFile(_)
                 | K::CallSiteParam(_)
                 | K::CallSiteCallbacks(_)
@@ -1260,6 +1276,8 @@ impl FactKey {
                 | K::ModuleName(_)
                 | K::ModulePath(_)
                 | K::DynamicFieldSite(_)
+                | K::InstalledSite(_)
+                | K::InstallerSummary(_)
                 | K::TypeCacheDecl(_)
                 | K::TypeCacheMember(_)
                 | K::TypeCacheSyntax(_)
@@ -1272,6 +1290,7 @@ impl FactKey {
                 | K::DynamicField(..)
                 | K::DynamicFieldWildcards(_)
                 | K::DynamicFieldFinite(_)
+                | K::InstalledField(..)
                 | K::Metatable(_)
                 | K::SpecialCall(..)
                 | K::Member(_)
@@ -1348,6 +1367,7 @@ impl FactKey {
                 | K::DynamicField(..)
                 | K::DynamicFieldWildcards(_)
                 | K::DynamicFieldFinite(_)
+                | K::InstalledField(..)
                 | K::Contrib(..)
                 | K::CallRole(_)
                 | K::GmodRealm(_)
@@ -1405,6 +1425,7 @@ impl FactKey {
                 | FactKey::GmodClassFile(_)
                 | FactKey::TypeDeclLocations(_)
                 | FactKey::TypeSupers(_)
+                | FactKey::FunctionSummaries(_)
         )
     }
 
@@ -1432,6 +1453,7 @@ impl FactKey {
                 | FactKey::TypeSuperTypes(_)
                 | FactKey::TypeSuperEdges(_)
                 | FactKey::TypeSuperRealms(_, _)
+                | FactKey::InstallerSummary(_)
         )
     }
 
@@ -1464,6 +1486,9 @@ impl FactKey {
                 Some(FactKey::TypeSupers(decl_id.clone()))
             }
             FactKey::TypeSuperRealms(_, file_id) => Some(FactKey::GmodRealm(*file_id)),
+            FactKey::InstallerSummary(signature_id) => {
+                Some(FactKey::FunctionSummaries(signature_id.get_file_id()))
+            }
             _ => None,
         }
     }
@@ -1513,6 +1538,7 @@ impl FactKey {
             | K::Metatable(site)
             | K::TableClass(site)
             | K::DynamicFieldSite(site)
+            | K::InstalledSite(site)
             | K::Syntax(site) => Some(site.file_id),
             K::Signature(signature_id)
             | K::SignatureDecl(signature_id)
@@ -1522,7 +1548,8 @@ impl FactKey {
             | K::InferredGuard(signature_id)
             | K::Contrib(signature_id, _)
             | K::ReceiverAuthority(signature_id)
-            | K::CallbackParams(signature_id) => Some(signature_id.get_file_id()),
+            | K::CallbackParams(signature_id)
+            | K::InstallerSummary(signature_id) => Some(signature_id.get_file_id()),
             K::CallRole(boxed) => match boxed.as_ref() {
                 CallRoleKey::Signature(signature_id) => Some(signature_id.get_file_id()),
                 CallRoleKey::Path(_)
@@ -1580,6 +1607,10 @@ impl FactKey {
                     _ => None,
                 }
             }
+            K::InstalledField(boxed) => match &boxed.0 {
+                DynamicFieldOwner::Table(site) => Some(site.file_id),
+                _ => None,
+            },
             K::OperatorOwner(owner) => match owner.as_ref() {
                 LuaOperatorOwner::Table(site) => Some(site.file_id),
                 _ => None,
@@ -3208,6 +3239,21 @@ pub fn note_dynamic_field_read(owner: &DynamicFieldOwner, name: Option<&str>) {
     };
     note_named_read(u8::MAX - 18, owner_id, name, || {
         FactKey::dynamic_field(owner.clone(), name.map(FactName::new))
+    });
+}
+
+/// Records a read of the installed registry bindings of `owner`'s named
+/// slot, alone.
+pub fn note_installed_field_read(owner: &DynamicFieldOwner, name: &str) {
+    let owner_id = match owner {
+        DynamicFieldOwner::Type(id) => owner_identity(1, u128::from(id.interned_address())),
+        DynamicFieldOwner::GlobalPath(path) => {
+            owner_identity(2, u128::from(path.interned_address()))
+        }
+        DynamicFieldOwner::Table(site) => owner_identity(3, site_identity(site)),
+    };
+    note_named_read(u8::MAX - 26, owner_id, Some(name), || {
+        FactKey::installed_field(owner.clone(), FactName::new(name))
     });
 }
 

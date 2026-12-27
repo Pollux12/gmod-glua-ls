@@ -665,6 +665,14 @@ fn collect_statement_fields(
     // different table than the complete one will. Neither is read here, so
     // both builds decide the same way.
     for (var, index_expr, value_expr) in field_definition_sites(db, file_id, node) {
+        let installer_represented = super::function_summary::installer_effect_represented(
+            db,
+            file_id,
+            index_expr.get_range(),
+        );
+        if installer_represented == Some(true) {
+            continue;
+        }
         let value_expr = value_expr.as_ref();
         let Some(ReachedTarget {
             prefix_expr,
@@ -721,7 +729,6 @@ fn collect_statement_fields(
                 &mut fields.wildcards,
             );
         }
-
         if is_dynamic_index_key(&index_expr) && !field_names.names.is_empty() {
             collect_finite_member_for_type(
                 db,

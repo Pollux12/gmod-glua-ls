@@ -82,6 +82,71 @@ pub(crate) fn resolve_call_target(
         .with_hook_callbacks(hook_callbacks_of(db, file_id, call_expr))
 }
 
+/// Visible callable signatures of an ambiguous member declaration, used only
+/// when the declaration has more than one callable member in its history.
+pub(super) fn ambiguous_declared_member_signature_ids(
+    db: &DbIndex,
+    file_id: FileId,
+    call_position: rowan::TextSize,
+    signature_id: LuaSignatureId,
+) -> Option<Vec<LuaSignatureId>> {
+    if db
+        .get_signature_index()
+        .local_func_decl_for(&signature_id)
+        .is_some()
+    {
+        return None;
+    }
+    let signature_file = signature_id.get_file_id();
+    let Some(tree) = db.get_vfs().syntax_tree_unread(&signature_file) else {
+        db.get_member_index().note_member_file_read(signature_file);
+        return None;
+    };
+    let Some(leaf) = tree
+        .get_red_root()
+        .token_at_offset(signature_id.get_position())
+        .right_biased()
+    else {
+        db.get_member_index().note_member_file_read(signature_file);
+        return None;
+    };
+    let Some(func_stat) = leaf
+        .parent_ancestors()
+        .find_map(glua_parser::LuaFuncStat::cast)
+    else {
+        db.get_member_index().note_member_file_read(signature_file);
+        return None;
+    };
+    let Some(func_name) = func_stat.get_func_name() else {
+        db.get_member_index().note_member_file_read(signature_file);
+        return None;
+    };
+    let glua_parser::LuaVarExpr::IndexExpr(func_name) = func_name else {
+        db.get_member_index().note_member_file_read(signature_file);
+        return None;
+    };
+    let member_id = crate::LuaMemberId::new(func_name.get_syntax_id(), signature_id.get_file_id());
+    let item = db
+        .get_member_index()
+        .get_member_item_by_member_id(member_id)?;
+    if item.is_one() {
+        return None;
+    }
+    let visible = item.visible_member_ids_with_realm_at_offset(db, &file_id, call_position);
+    let mut signature_ids = Vec::new();
+    for member_id in visible {
+        let Some(expr) = crate::get_member_value_expr(db, member_id) else {
+            continue;
+        };
+        if let LuaExpr::ClosureExpr(closure) = expr {
+            signature_ids.push(LuaSignatureId::from_closure(member_id.file_id, &closure));
+        }
+    }
+    signature_ids.sort_unstable_by_key(|id| (id.get_file_id().id, id.get_position()));
+    signature_ids.dedup();
+    (signature_ids.len() > 1 && signature_ids.contains(&signature_id)).then_some(signature_ids)
+}
+
 /// The closures `hook.Add` registers under the literal name `call_expr` emits.
 fn hook_callbacks_of(
     db: &DbIndex,

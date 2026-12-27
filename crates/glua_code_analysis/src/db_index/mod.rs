@@ -57,8 +57,14 @@ pub use dependency::{
 };
 pub use diagnostic::{AnalyzeError, DiagnosticAction, DiagnosticActionKind, DiagnosticIndex};
 pub use dynamic_field::{
-    DynamicFieldIndex, DynamicFieldOwner, canonical_dynamic_field_owner, dynamic_field_owner_of,
+    DynamicFieldIndex, DynamicFieldOwner, InstalledBinding, InstalledRhsAccess,
+    InstalledSiteRecord, canonical_dynamic_field_owner, dynamic_field_owner_of,
     is_pure_wildcard_registry,
+};
+pub(crate) use dynamic_field::{
+    InstalledKeyLiteral, decode_installed_field_name, encode_installed_boolean_key,
+    encode_installed_integer_key, encode_installed_string_key, installed_field_names_from_type,
+    installed_key_lua_type, installed_string_key_has_sentinel, is_synthetic_installed_field_name,
 };
 pub use edit::*;
 pub use flow::*;
@@ -268,7 +274,7 @@ fn stored_fact_fingerprint(
     (fact, fingerprint): &(Arc<dyn derivation::DerivedFact>, derivation::Fingerprint),
 ) -> derivation::Fingerprint {
     if derivation::mapping_back() {
-        fact.fingerprint().max(1)
+        fact.fingerprint()
     } else {
         *fingerprint
     }
@@ -517,6 +523,9 @@ impl DbIndex {
                 .get_call_target_index_mut()
                 .reset_target(site.file_id, site.value),
             K::DynamicFieldSite(site) => self.get_dynamic_field_index_mut().retract_site(site),
+            K::InstalledSite(site) => self
+                .get_dynamic_field_index_mut()
+                .retract_installed_site(site),
             K::Module(file_id) => self.get_module_index_mut().reset_export(*file_id),
             K::Metatable(table) => self.get_metatable_index_mut().reset_table(table),
             K::MetatableFactory(file_id) => self
@@ -766,7 +775,9 @@ impl DbIndex {
             | K::DynamicFieldFinite(_)
             | K::DynamicFieldName(_)
             | K::UnattributedField(_)
-            | K::DynamicFieldSite(_) => self.dynamic_field_index.fact_fingerprint(key),
+            | K::DynamicFieldSite(_)
+            | K::InstalledSite(_)
+            | K::InstalledField(..) => self.dynamic_field_index.fact_fingerprint(key),
             K::OperatorOwner(_) | K::OperatorFile(_) | K::OperatorContrib(_) => {
                 self.operator_index.fact_fingerprint(key)
             }
@@ -840,6 +851,16 @@ impl DbIndex {
                 .function_summaries
                 .get(file_id)
                 .map_or(derivation::ABSENT, stored_fact_fingerprint),
+            K::InstallerSummary(signature_id) => self
+                .function_summaries
+                .get(&signature_id.get_file_id())
+                .and_then(|(fact, _)| {
+                    downcast_fact::<
+                        crate::compilation::analyzer::function_summary::FileFunctionSummaries,
+                    >(fact)
+                })
+                .and_then(|summaries| summaries.installer_digest_at(signature_id.get_position()))
+                .map_or(derivation::ABSENT, |digest| digest.max(1)),
             K::PropertyTypeDecl(_)
             | K::PropertyMember(_)
             | K::PropertyDecl(_)
@@ -1279,6 +1300,34 @@ impl DbIndex {
             .and_then(|(helpers, _)| downcast_fact(helpers))
     }
 
+    /// The stored `FunctionSummaries` fact without recording a read of
+    /// [`derivation::FileFact::FunctionSummaries`], for projected per-signature
+    /// facts that record their own keys.
+    pub(crate) fn raw_function_summaries<T: derivation::DerivedFact>(
+        &self,
+        file_id: FileId,
+    ) -> Option<Arc<T>> {
+        self.function_summaries
+            .get(&file_id)
+            .and_then(|(helpers, _)| downcast_fact(helpers))
+    }
+
+    /// Borrows the stored `FunctionSummaries` fact without recording a read
+    /// or cloning its `Arc`.
+    pub(crate) fn with_raw_function_summaries<T: derivation::DerivedFact, R>(
+        &self,
+        file_id: FileId,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        self.function_summaries
+            .get(&file_id)
+            .and_then(|(helpers, _)| {
+                (helpers.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<T>()
+                    .map(f)
+            })
+    }
+
     /// Files `helpers` under `fingerprint`, computed by the caller as
     /// `helpers`' [`derivation::DerivedFact::fingerprint`] under
     /// [`derivation::in_file`]`(Some(file_id), ..)`.
@@ -1288,6 +1337,14 @@ impl DbIndex {
         helpers: Arc<T>,
         fingerprint: derivation::Fingerprint,
     ) {
+        type FileSummaries = crate::compilation::analyzer::function_summary::FileFunctionSummaries;
+        let old = self.raw_function_summaries::<FileSummaries>(file_id);
+        let new = (helpers.as_ref() as &dyn std::any::Any).downcast_ref::<FileSummaries>();
+        crate::compilation::analyzer::function_summary::notify_installer_summary_changes(
+            file_id,
+            old.as_deref(),
+            new,
+        );
         derivation::note_write(|| derivation::FactKey::FunctionSummaries(file_id));
         self.function_summaries
             .insert(file_id, (helpers, fingerprint));
@@ -1314,7 +1371,15 @@ impl DbIndex {
             self.remove_role_mentions(file_id);
             self.remove_load_scan(file_id);
             self.remove_net_sites(file_id);
-            if self.function_summaries.remove(&file_id).is_some() {
+            if let Some((old, _)) = self.function_summaries.remove(&file_id) {
+                type FileSummaries =
+                    crate::compilation::analyzer::function_summary::FileFunctionSummaries;
+                let old = downcast_fact::<FileSummaries>(&old);
+                crate::compilation::analyzer::function_summary::notify_installer_summary_changes(
+                    file_id,
+                    old.as_deref(),
+                    None,
+                );
                 derivation::note_write(|| derivation::FactKey::FunctionSummaries(file_id));
             }
         }

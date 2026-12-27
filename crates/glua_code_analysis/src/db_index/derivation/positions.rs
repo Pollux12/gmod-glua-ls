@@ -250,6 +250,7 @@ impl EditMaps {
             K::CallSiteParam(site) => K::CallSiteParam(self.site(site)?),
             K::TableClass(site) => K::TableClass(self.site(site)?),
             K::DynamicFieldSite(site) => K::DynamicFieldSite(self.site(site)?),
+            K::InstalledSite(site) => K::InstalledSite(self.site(site)?),
             K::NetHelper(site) => K::NetHelper(self.site(site)?),
             K::NetDefinitionUses(site) => K::NetDefinitionUses(self.site(site)?),
             K::Syntax(site) => K::Syntax(self.site(site)?),
@@ -266,6 +267,7 @@ impl EditMaps {
             K::Contrib(id, idx) => K::Contrib(self.signature_id(*id)?, *idx),
             K::ReceiverAuthority(id) => K::ReceiverAuthority(self.signature_id(*id)?),
             K::CallbackParams(id) => K::CallbackParams(self.signature_id(*id)?),
+            K::InstallerSummary(id) => K::InstallerSummary(self.signature_id(*id)?),
             K::CallRole(boxed) => match boxed.as_ref() {
                 super::CallRoleKey::Signature(id) => {
                     K::call_role(super::CallRoleKey::Signature(self.signature_id(*id)?))
@@ -302,6 +304,12 @@ impl EditMaps {
             K::DynamicField(boxed) => match &boxed.0 {
                 DynamicFieldOwner::Table(site) => {
                     K::dynamic_field(DynamicFieldOwner::Table(self.site(site)?), boxed.1.clone())
+                }
+                _ => key.clone(),
+            },
+            K::InstalledField(boxed) => match &boxed.0 {
+                DynamicFieldOwner::Table(site) => {
+                    K::installed_field(DynamicFieldOwner::Table(self.site(site)?), boxed.1.clone())
                 }
                 _ => key.clone(),
             },

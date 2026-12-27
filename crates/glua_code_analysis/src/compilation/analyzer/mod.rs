@@ -7,7 +7,7 @@ mod doc;
 mod dynamic_field;
 mod engine;
 mod flow;
-mod function_summary;
+pub(crate) mod function_summary;
 pub(crate) mod gmod;
 mod infer_cache_manager;
 mod local_inference;

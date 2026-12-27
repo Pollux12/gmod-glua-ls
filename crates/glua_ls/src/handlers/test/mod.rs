@@ -1,6 +1,7 @@
 mod code_actions_test;
 mod completion_resolve_test;
 mod completion_test;
+mod computed_registry_test;
 mod definition_test;
 mod document_link_test;
 mod flat_enum_completion_test;

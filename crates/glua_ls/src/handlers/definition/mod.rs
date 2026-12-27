@@ -298,14 +298,12 @@ fn collect_dynamic_field_locations(
     match typ {
         LuaType::Ref(type_decl_id) | LuaType::Def(type_decl_id) => {
             let owner = glua_code_analysis::DynamicFieldOwner::Type(type_decl_id.clone());
-            let definitions = semantic_model
-                .get_db()
-                .get_dynamic_field_index()
-                .field_definitions(&owner, field_name);
+            let index = semantic_model.get_db().get_dynamic_field_index();
+            let definitions = index.field_definitions(&owner, field_name);
             for definition in definitions {
                 if respect_file_scope
                     && !dynamic_fields_global
-                    && definition.file_id != caller_file_id
+                    && !index.definition_in_file(&owner, field_name, definition, caller_file_id)
                 {
                     continue;
                 }
@@ -321,14 +319,12 @@ fn collect_dynamic_field_locations(
                 semantic_model.get_db(),
                 glua_code_analysis::DynamicFieldOwner::Table(table_range.clone()),
             );
-            let definitions = semantic_model
-                .get_db()
-                .get_dynamic_field_index()
-                .field_definitions(&owner, field_name);
+            let index = semantic_model.get_db().get_dynamic_field_index();
+            let definitions = index.field_definitions(&owner, field_name);
             for definition in definitions {
                 if respect_file_scope
                     && !dynamic_fields_global
-                    && definition.file_id != caller_file_id
+                    && !index.definition_in_file(&owner, field_name, definition, caller_file_id)
                 {
                     continue;
                 }
