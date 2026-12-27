@@ -6,9 +6,9 @@ use rowan::TextSize;
 use smol_str::SmolStr;
 
 use crate::{
-    AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, ConditionNarrowingInfo,
-    DbIndex, FileId, FileNarrowingCapability, FlowAntecedent, FlowId, FlowNode, FlowNodeKind,
-    FlowTree, LuaDeclId,
+    AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, CompactNameSet,
+    ConditionNarrowingInfo, DbIndex, FileId, FileNarrowingCapability, FlowAntecedent, FlowId,
+    FlowNode, FlowNodeKind, FlowTree, LuaDeclId,
 };
 
 /// Snapshot of the modification counters, used to detect what was created
@@ -28,6 +28,8 @@ enum NarrowingTarget {
     IndexPath(ArcIntern<SmolStr>),
     OpaqueName,
     OpaqueIndex,
+    CallArgumentName(ArcIntern<SmolStr>),
+    CallArgumentPath(ArcIntern<SmolStr>),
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,10 @@ pub struct FlowBinder<'a> {
     has_opaque_name_target: bool,
     has_opaque_index_target: bool,
     narrowing_events: Vec<NarrowingEvent>,
+    // The names and paths call statements pass, which an asserting callee
+    // narrows once the call returns.
+    call_argument_names: rustc_hash::FxHashSet<ArcIntern<SmolStr>>,
+    call_argument_paths: rustc_hash::FxHashSet<ArcIntern<SmolStr>>,
 }
 
 impl<'a> FlowBinder<'a> {
@@ -133,6 +139,8 @@ impl<'a> FlowBinder<'a> {
             has_opaque_name_target: false,
             has_opaque_index_target: false,
             narrowing_events: Vec::new(),
+            call_argument_names: rustc_hash::FxHashSet::default(),
+            call_argument_paths: rustc_hash::FxHashSet::default(),
         };
 
         binder.start = binder.create_start();
@@ -337,6 +345,8 @@ impl<'a> FlowBinder<'a> {
         let mut index_paths = Vec::new();
         let mut has_opaque_name = false;
         let mut has_opaque_index = false;
+        let mut call_argument_names = Vec::new();
+        let mut call_argument_paths = Vec::new();
         for event in self
             .narrowing_events
             .iter()
@@ -348,6 +358,8 @@ impl<'a> FlowBinder<'a> {
                 NarrowingTarget::IndexPath(path) => index_paths.push(path.clone()),
                 NarrowingTarget::OpaqueName => has_opaque_name = true,
                 NarrowingTarget::OpaqueIndex => has_opaque_index = true,
+                NarrowingTarget::CallArgumentName(name) => call_argument_names.push(name.clone()),
+                NarrowingTarget::CallArgumentPath(path) => call_argument_paths.push(path.clone()),
             }
         }
         FileNarrowingCapability::from_parts(
@@ -355,6 +367,10 @@ impl<'a> FlowBinder<'a> {
             crate::db_index::CompactNameSet::from_vec(index_paths),
             has_opaque_name,
             has_opaque_index,
+        )
+        .with_call_arguments(
+            call_argument_names_with_aliases(&self.name_aliases, call_argument_names),
+            crate::db_index::CompactNameSet::from_vec(call_argument_paths),
         )
     }
 
@@ -435,6 +451,71 @@ impl<'a> FlowBinder<'a> {
     /// references as narrowable. Used for cast expressions.
     pub fn record_narrowable_refs_in_expr(&mut self, expr: &LuaExpr) {
         self.record_narrowable_refs(expr, false);
+    }
+
+    /// Record the names and paths a call statement passes, which a callee that
+    /// asserts them narrows once the call returns.
+    pub fn record_call_argument_refs(&mut self, call: &glua_parser::LuaCallExpr) {
+        use glua_parser::PathTrait;
+        let Some(args) = call.get_args_list() else {
+            return;
+        };
+        for arg in args.get_args().map(crate::semantic::without_parens) {
+            match arg {
+                LuaExpr::NameExpr(name_expr) => {
+                    if let Some(name) = name_expr.get_name_text() {
+                        self.record_call_argument(NarrowingTarget::CallArgumentName(
+                            crate::db_index::intern_smol_str(&name),
+                        ));
+                    }
+                }
+                LuaExpr::IndexExpr(index_expr) => {
+                    let Some(path) = crate::semantic::getter_access_path(&LuaExpr::IndexExpr(
+                        index_expr.clone(),
+                    ))
+                    .map(SmolStr::new)
+                    .or_else(|| index_expr.get_access_path()) else {
+                        continue;
+                    };
+                    self.record_call_argument_path(&index_expr, &path);
+                }
+                LuaExpr::CallExpr(call_expr) => {
+                    if let Some(path) =
+                        crate::semantic::getter_access_path(&LuaExpr::CallExpr(call_expr.clone()))
+                        && let Some(LuaExpr::IndexExpr(method)) = call_expr.get_prefix_expr()
+                    {
+                        self.record_call_argument_path(&method, &path);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Records the path `index_expr` reads, and the same path spelled from the
+    /// binding its root aliases.
+    fn record_call_argument_path(&mut self, index_expr: &LuaIndexExpr, path: &str) {
+        if let Some(aliased) = self.aliased_index_path(index_expr, path) {
+            self.record_call_argument(NarrowingTarget::CallArgumentPath(
+                crate::db_index::intern_smol_str(&aliased),
+            ));
+        }
+        self.record_call_argument(NarrowingTarget::CallArgumentPath(
+            crate::db_index::intern_smol_str(path),
+        ));
+    }
+
+    fn record_call_argument(&mut self, target: NarrowingTarget) {
+        match &target {
+            NarrowingTarget::CallArgumentName(name) => {
+                self.call_argument_names.insert(name.clone());
+            }
+            NarrowingTarget::CallArgumentPath(path) => {
+                self.call_argument_paths.insert(path.clone());
+            }
+            _ => {}
+        }
+        self.push_narrowing_event(target, false);
     }
 
     /// Record condition references separately from assignment and cast targets,
@@ -775,6 +856,10 @@ impl<'a> FlowBinder<'a> {
             crate::db_index::CompactNameSet::from_iter(self.narrowing_index_paths),
             self.has_opaque_name_target,
             self.has_opaque_index_target,
+        )
+        .with_call_arguments(
+            call_argument_names_with_aliases(&self.name_aliases, self.call_argument_names),
+            crate::db_index::CompactNameSet::from_iter(self.call_argument_paths),
         );
         let flow_tree = FlowTree::new(
             self.decl_bind_expr_ref,
@@ -789,6 +874,25 @@ impl<'a> FlowBinder<'a> {
         .with_condition_info(self.condition_infos, self.condition_info_index);
         (flow_tree, self.errors)
     }
+}
+
+// These spellings only keep candidate calls visible to the flow walk. The
+// call still has to prove that the aliases refer to the same unchanged value.
+fn call_argument_names_with_aliases(
+    name_aliases: &FxHashMap<ArcIntern<SmolStr>, Vec<ArcIntern<SmolStr>>>,
+    names: impl IntoIterator<Item = ArcIntern<SmolStr>>,
+) -> CompactNameSet {
+    if name_aliases.is_empty() {
+        return names.into_iter().collect();
+    }
+
+    names
+        .into_iter()
+        .flat_map(|name| {
+            let aliases = name_aliases.get(&name).into_iter().flatten().cloned();
+            std::iter::once(name).chain(aliases)
+        })
+        .collect()
 }
 
 fn expr_may_narrow_realm(expr: &LuaExpr) -> bool {

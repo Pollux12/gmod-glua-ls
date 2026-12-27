@@ -26,7 +26,8 @@ impl Checker for InferenceTrustChecker {
     ];
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
-        let mut usage_advisories = FxHashSet::default();
+        // A read several guessed definitions reach is reported once per message.
+        let mut reported = FxHashSet::default();
         for inference in file_inference_events(semantic_model, context.get_file_id()) {
             let (code, is_unguarded_child) = match inference.event.kind {
                 LuaInferenceProvenanceKind::ContextualUnknown => {
@@ -92,14 +93,11 @@ impl Checker for InferenceTrustChecker {
                     &found,
                 )
             } else {
-                // Several reachable signatures may learn the same type from
-                // one argument. Keep the evidence for every signature, but
-                // show identical advice only once at that argument.
-                if !usage_advisories.insert((range, typ.clone())) {
-                    continue;
-                }
                 inferred_from_usage_message(&typ)
             };
+            if !reported.insert((code, range, message.clone())) {
+                continue;
+            }
             context.add_diagnostic_with_severity(code, range, message, severity, None);
         }
     }
@@ -479,7 +477,9 @@ fn local_flow_evidence_reaches(
                     return true;
                 }
             }
-            FlowNodeKind::TrueCondition(_) | FlowNodeKind::FalseCondition(_) => {
+            FlowNodeKind::TrueCondition(_)
+            | FlowNodeKind::FalseCondition(_)
+            | FlowNodeKind::Call(_) => {
                 if condition_has_concrete_type_evidence(
                     semantic_model.get_db(),
                     flow_tree,

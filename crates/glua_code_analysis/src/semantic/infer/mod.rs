@@ -18,6 +18,7 @@ use glua_parser::{
 #[cfg(test)]
 pub(crate) use infer_binary::CONSTANT_EXPR_CLASSIFICATIONS;
 use infer_binary::infer_binary_expr;
+pub(crate) use infer_binary::infer_binary_expr_and;
 pub(crate) use infer_call::get_prefix_expr_signature_id;
 use infer_call::infer_call_expr;
 pub use infer_call::infer_call_expr_func;
@@ -66,7 +67,7 @@ pub(crate) use narrow::{
     condition_has_concrete_type_evidence, condition_nominal_type, contains_gmod_null_type,
     get_var_expr_var_ref_id, getter_access_path, is_gmod_null_entity_candidate,
     narrowing_root_decl, presence_guard_target, raw_get_access_path, remove_false_or_nil,
-    respell_path_root,
+    respell_path_root, type_guard_target_expr,
 };
 
 use rowan::TextRange;
@@ -425,6 +426,9 @@ pub fn infer_expr_list_value_type_at(
         )
     } else {
         let last_idx = exprs_len - 1;
+        if !crate::compilation::analyzer::expr_expands_to_fill_slots(&exprs[last_idx]) {
+            return Ok(None);
+        }
         let offset = value_idx - last_idx;
         Ok(
             infer_expr_list_types(db, cache, &exprs[last_idx..], Some(offset + 1), infer_expr)?

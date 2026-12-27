@@ -77,6 +77,10 @@ pub struct LuaSignatureIndex {
     valid_guard_names: CowCell<HashMap<FileId, Vec<SmolStr>>>,
     /// How many marked definitions carry each name, over every file.
     valid_guard_name_counts: CowCell<HashMap<SmolStr, usize>>,
+    /// The names of the definitions each file gives a body that asserts some
+    /// of its arguments, which a call through the name narrows.
+    asserting_callee_names: CowShards<FileId, HashSet<SmolStr>>,
+    asserting_callee_files: CowShards<SmolStr, HashSet<FileId>>,
     inferred_positive_guards: CowShards<LuaSignatureId, LuaInferredPositiveGuard>,
     inferred_guard_owners: CowCell<HashMap<LuaSignatureId, LuaInferredGuardOwner>>,
     inferred_guard_facts: CowCell<HashMap<LuaInferredGuardOwner, LuaInferredPositiveGuard>>,
@@ -90,34 +94,88 @@ pub struct LuaSignatureIndex {
     table_constructors: CowShards<FileId, HashMap<rowan::TextRange, LuaSignatureId>>,
 }
 
-/// A conservative parameter narrowing derived from a function body: the type
-/// the parameter holds where the call is truthy, and, for a helper that is
-/// exactly one primitive or leaf-class type test, the type removed where it is falsy.
+/// A conservative narrowing derived from a function body: the type each
+/// parameter it narrows holds where the call is truthy, the type each holds
+/// once the call returns, and, for a helper that is exactly one primitive or
+/// leaf-class type test of one parameter, the type removed where it is falsy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LuaInferredPositiveGuard {
+    pub narrowed: Vec<LuaGuardedParam>,
+    pub asserted: Vec<LuaGuardedParam>,
+    pub false_removed_type: Option<LuaType>,
+    /// The name the statement defining this guard assigns, so a call through
+    /// it is not mistaken for a call a write may have replaced.
+    pub definition_name: Option<LuaGuardDefinitionName>,
+}
+
+/// A parameter an inferred guard narrows, and the type it holds there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LuaGuardedParam {
     pub param_idx: usize,
     pub narrowed_type: LuaType,
-    pub false_removed_type: Option<LuaType>,
+}
+
+/// The name a defining statement assigns to a guard, as a signed byte offset
+/// from the guard's start and a length, so a shift of its file leaves the fact
+/// unchanged and lookup needs no syntax tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LuaGuardDefinitionName {
+    pub offset: i64,
+    pub len: u32,
+}
+
+impl LuaGuardDefinitionName {
+    /// The name's range in the file of `signature_id`.
+    pub fn range_in(
+        &self,
+        signature_id: LuaSignatureId,
+    ) -> Option<crate::InFiled<rowan::TextRange>> {
+        let start = i64::from(u32::from(signature_id.get_position()))
+            .checked_add(self.offset)
+            .and_then(|start| u32::try_from(start).ok())?;
+        Some(crate::InFiled::new(
+            signature_id.get_file_id(),
+            rowan::TextRange::at(rowan::TextSize::new(start), rowan::TextSize::new(self.len)),
+        ))
+    }
 }
 
 impl LuaInferredPositiveGuard {
     fn payload_types(&self) -> impl Iterator<Item = &LuaType> {
-        std::iter::once(&self.narrowed_type).chain(self.false_removed_type.as_ref())
+        self.narrowed
+            .iter()
+            .chain(&self.asserted)
+            .map(|param| &param.narrowed_type)
+            .chain(self.false_removed_type.as_ref())
     }
 
-    /// Remaps both payload types as one unit; `true` when either names an
+    /// Remaps every payload type as one unit; `true` when any names an
     /// identity the remap lost, leaving the guard untouched.
     fn remap_payload_types(&mut self, remap: &crate::FileRemap) -> bool {
-        let narrowed = crate::db_index::remap_identities_in_type(&self.narrowed_type, remap);
+        let narrowed = self
+            .narrowed
+            .iter()
+            .chain(&self.asserted)
+            .map(|param| crate::db_index::remap_identities_in_type(&param.narrowed_type, remap))
+            .collect::<Vec<_>>();
         let removed = self
             .false_removed_type
             .as_ref()
             .map(|typ| crate::db_index::remap_identities_in_type(typ, remap));
-        if narrowed.lost || removed.as_ref().is_some_and(|removed| removed.lost) {
+        if narrowed.iter().any(|narrowed| narrowed.lost)
+            || removed.as_ref().is_some_and(|removed| removed.lost)
+        {
             return true;
         }
-        if let Some(typ) = narrowed.typ {
-            self.narrowed_type = typ;
+        for (param, narrowed) in self
+            .narrowed
+            .iter_mut()
+            .chain(&mut self.asserted)
+            .zip(narrowed)
+        {
+            if let Some(typ) = narrowed.typ {
+                param.narrowed_type = typ;
+            }
         }
         if let Some(typ) = removed.and_then(|removed| removed.typ) {
             self.false_removed_type = Some(typ);
@@ -225,7 +283,8 @@ impl LuaSignatureIndex {
             valid_guard_files: derivation::SetFingerprint::default(),
             valid_guard_names: Default::default(),
             valid_guard_name_counts: Default::default(),
-
+            asserting_callee_names: Default::default(),
+            asserting_callee_files: Default::default(),
             inferred_positive_guards: Default::default(),
             inferred_guard_owners: Default::default(),
             inferred_guard_facts: Default::default(),
@@ -442,6 +501,44 @@ impl LuaSignatureIndex {
     pub(crate) fn is_valid_guard_name(&self, name: &str) -> bool {
         derivation::note_read(|| FactKey::ValidGuardName(name.into()));
         self.valid_guard_name_counts.contains_key(name)
+    }
+
+    /// Records that a definition named `name` in `file_id` has a body that
+    /// asserts some of its arguments.
+    pub(crate) fn add_asserting_callee_name(&mut self, file_id: FileId, name: SmolStr) {
+        derivation::note_write(|| FactKey::AssertingCalleeName(name.as_str().into()));
+        self.asserting_callee_files
+            .entry(name.clone())
+            .or_default()
+            .insert(file_id);
+        self.asserting_callee_names
+            .entry(file_id)
+            .or_default()
+            .insert(name);
+    }
+
+    fn remove_asserting_callee_names(&mut self, file_id: FileId) {
+        for name in self
+            .asserting_callee_names
+            .remove(&file_id)
+            .unwrap_or_default()
+        {
+            derivation::note_write(|| FactKey::AssertingCalleeName(name.as_str().into()));
+            let Some(files) = self.asserting_callee_files.get_mut(&name) else {
+                continue;
+            };
+            files.remove(&file_id);
+            if files.is_empty() {
+                self.asserting_callee_files.remove(&name);
+            }
+        }
+    }
+
+    /// Whether some definition named `name` has a body that asserts some of its
+    /// arguments.
+    pub(crate) fn is_asserting_callee_name(&self, name: &str) -> bool {
+        derivation::note_read(|| FactKey::AssertingCalleeName(name.into()));
+        self.asserting_callee_files.contains_key(name)
     }
 
     /// Drops one file's valid-guard signatures.
@@ -760,6 +857,7 @@ impl LuaSignatureIndex {
     }
 
     pub fn clear_inferred_positive_guards_for_file(&mut self, file_id: FileId) {
+        self.remove_asserting_callee_names(file_id);
         for owner in self
             .inferred_guard_owners_by_file
             .remove(&file_id)
@@ -849,6 +947,13 @@ impl LuaSignatureIndex {
             FactKey::ValidGuardFiles => self.valid_guard_files.get(),
             FactKey::ValidGuardName(name) => {
                 if self.valid_guard_name_counts.contains_key(name.as_str()) {
+                    derivation::fingerprint_of(name)
+                } else {
+                    derivation::ABSENT
+                }
+            }
+            FactKey::AssertingCalleeName(name) => {
+                if self.asserting_callee_files.contains_key(name.as_str()) {
                     derivation::fingerprint_of(name)
                 } else {
                     derivation::ABSENT
@@ -1008,12 +1113,17 @@ impl LuaIndex for LuaSignatureIndex {
             for member_name in self.receiver_out_param_member_names.keys() {
                 derivation::note_write(|| FactKey::ReceiverOutParam(member_name.as_str().into()));
             }
+            for name in self.asserting_callee_files.keys() {
+                derivation::note_write(|| FactKey::AssertingCalleeName(name.as_str().into()));
+            }
         }
         self.signatures.clear();
         self.source_signatures.clear();
         self.local_func_decls.clear();
         self.effective_valid_guard_signatures.clear();
         self.clear_valid_guard_contributions();
+        self.asserting_callee_names.clear();
+        self.asserting_callee_files.clear();
         self.inferred_positive_guards.clear();
         self.inferred_guard_owners.clear();
         self.inferred_guard_facts.clear();
@@ -1029,6 +1139,37 @@ impl LuaIndex for LuaSignatureIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db_index::cow_shards::TaskFork;
+
+    #[test]
+    fn asserting_callee_contributions_merge_and_remove_by_file() {
+        let first_file = FileId::new(1);
+        let second_file = FileId::new(2);
+        let mut index = LuaSignatureIndex::new();
+        let frozen = index.clone();
+        let mut first = frozen.task_fork();
+        let mut second = frozen.task_fork();
+        first.add_asserting_callee_name(first_file, "check".into());
+        second.add_asserting_callee_name(second_file, "check".into());
+
+        assert!(!index.install_task(&frozen, first));
+        assert!(!index.install_task(&frozen, second));
+        index.remove(first_file);
+        assert!(index.is_asserting_callee_name("check"));
+        index.remove(second_file);
+        assert!(!index.is_asserting_callee_name("check"));
+    }
+
+    #[test]
+    fn clearing_asserting_callee_contributions_removes_all_files() {
+        let mut index = LuaSignatureIndex::new();
+        index.add_asserting_callee_name(FileId::new(1), "check".into());
+        index.add_asserting_callee_name(FileId::new(2), "check".into());
+
+        index.clear();
+
+        assert!(!index.is_asserting_callee_name("check"));
+    }
 
     fn owner(source_file_id: FileId) -> LuaInferredGuardOwner {
         LuaInferredGuardOwner::GlobalPath {
@@ -1051,9 +1192,13 @@ mod tests {
         index.inferred_guard_facts.insert(
             owner.clone(),
             LuaInferredPositiveGuard {
-                param_idx: 0,
-                narrowed_type: LuaType::String,
+                narrowed: vec![LuaGuardedParam {
+                    param_idx: 0,
+                    narrowed_type: LuaType::String,
+                }],
+                asserted: Vec::new(),
                 false_removed_type: None,
+                definition_name: None,
             },
         );
 
@@ -1156,9 +1301,13 @@ mod tests {
         index.set_inferred_positive_guard(
             signature_id,
             LuaInferredPositiveGuard {
-                param_idx: 0,
-                narrowed_type: table_ref(source_b, 0, 1),
+                narrowed: vec![LuaGuardedParam {
+                    param_idx: 0,
+                    narrowed_type: table_ref(source_b, 0, 1),
+                }],
+                asserted: Vec::new(),
                 false_removed_type: None,
+                definition_name: None,
             },
         );
         let fact_owner = LuaInferredGuardOwner::GlobalPath {
@@ -1170,9 +1319,13 @@ mod tests {
             fact_owner.signature_id(),
             fact_owner.clone(),
             LuaInferredPositiveGuard {
-                param_idx: 0,
-                narrowed_type: table_ref(source_c, 0, 1),
+                narrowed: vec![LuaGuardedParam {
+                    param_idx: 0,
+                    narrowed_type: table_ref(source_c, 0, 1),
+                }],
+                asserted: Vec::new(),
                 false_removed_type: None,
+                definition_name: None,
             },
         );
 
@@ -1243,11 +1396,13 @@ mod tests {
             .inferred_positive_guards
             .get_mut(&signature_id)
             .expect("guard")
+            .narrowed[0]
             .narrowed_type = LuaType::String;
         index
             .inferred_guard_facts
             .get_mut(&fact_owner)
             .expect("fact")
+            .narrowed[0]
             .narrowed_type = LuaType::String;
         index.snapshot_payload_refs(holder);
 
@@ -1351,6 +1506,8 @@ crate::db_index::cow_shards::task_fork_fields!(LuaSignatureIndex {
     valid_guard_files,
     valid_guard_names,
     valid_guard_name_counts,
+    asserting_callee_names => crate::db_index::cow_shards::merge_set,
+    asserting_callee_files => crate::db_index::cow_shards::merge_set,
     inferred_positive_guards,
     inferred_guard_owners => |current, frozen, fork| {
         crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::refuse)

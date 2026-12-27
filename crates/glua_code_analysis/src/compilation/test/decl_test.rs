@@ -63,6 +63,93 @@ mod test {
         );
     }
 
+    #[test]
+    fn assignment_inference_preserves_missing_values_without_disabling_unknown_results() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "annotations/assignment-context.lua",
+            r#"
+            ---@meta
+            ---@param name string
+            function takes_name(name) end
+
+            ---@return integer
+            ---@return string
+            function known_pair() end
+
+            ---@return unknown
+            function unknown_result() end
+            "#,
+        );
+
+        for (assignment, expected) in [
+            ("a, value = 1", LuaType::Nil),
+            ("a, b, value = known_pair()", LuaType::Nil),
+            ("a, value = known_pair()", LuaType::String),
+            ("a, value = unknown_result()", LuaType::String),
+            ("a, value = (unknown_result())", LuaType::Nil),
+        ] {
+            let file_id = ws.def_file(
+                "lua/autorun/assignment-context.lua",
+                &format!("local a, b, value = 0, 0, 0\n{assignment}\ntakes_name(value)"),
+            );
+            let model = ws
+                .analysis
+                .compilation
+                .get_semantic_model(file_id)
+                .expect("semantic model");
+            let root = model
+                .get_db()
+                .get_vfs()
+                .get_syntax_tree(&file_id)
+                .expect("syntax tree")
+                .get_chunk_node();
+            let read = root
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_name_text().as_deref() == Some("value"))
+                .last()
+                .expect("argument read");
+            let token = read
+                .get_name_token()
+                .expect("argument name")
+                .syntax()
+                .clone();
+            assert_eq!(
+                model.infer_expr(LuaVarExpr::NameExpr(read).into()).unwrap(),
+                expected,
+                "{assignment}"
+            );
+            assert_eq!(
+                model
+                    .get_semantic_info(token.into())
+                    .expect("hover semantic info")
+                    .display_typ(),
+                &expected,
+                "{assignment}"
+            );
+        }
+    }
+
+    #[test]
+    fn assignment_missing_value_still_reports_nil_access_after_use() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.check_code_for(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@class Payload
+            ---@field count integer
+
+            ---@param payload Payload
+            local function consume(payload) end
+
+            local result, payload = 0, {}
+            result, payload = 1
+            consume(payload)
+            print(payload.count)
+            "#,
+        ));
+    }
+
     /// An unknown-from-field initializer followed by a call assignment must land
     /// the call's type whether the call resolves eagerly or defers to the
     /// unresolve pass — the two write paths apply different acceptance rules, so

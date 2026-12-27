@@ -1311,23 +1311,28 @@ pub(crate) fn dynamic_field_type_without(
     prefix_type: &LuaType,
     field_name: &str,
     access_position: TextSize,
-    skip: impl Fn(LuaMemberId) -> bool,
+    skip: impl Fn(&mut LuaInferCache, LuaMemberId) -> bool,
 ) -> Option<Option<LuaType>> {
     let caller_file_id = cache.get_file_id();
     let gmod = &db.get_file_emmyrc(caller_file_id).gmod;
     if !gmod.enabled || !gmod.infer_dynamic_fields {
         return None;
     }
-    let (skipped, kept): (Vec<_>, Vec<_>) = dynamic_field_definitions(
+    let mut skipped = Vec::new();
+    let mut kept = Vec::new();
+    for definition in dynamic_field_definitions(
         db,
         cache,
         caller_file_id,
         prefix_type,
         field_name,
         Some(access_position),
-    )
-    .into_iter()
-    .partition(|definition| definition.member_id.is_some_and(&skip));
+    ) {
+        match definition.member_id {
+            Some(member_id) if skip(cache, member_id) => skipped.push(definition),
+            _ => kept.push(definition),
+        }
+    }
     if skipped.is_empty() {
         return None;
     }

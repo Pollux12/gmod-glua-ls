@@ -105,6 +105,20 @@ impl LuaMemberIndexItem {
         self.resolve_type_at_site(db, &CallerSite::new(*caller_file_id, caller_position))
     }
 
+    /// Resolves only this item's ids at the site, without expanding owner/key history.
+    pub(crate) fn resolve_type_with_realm_at_offset_exact(
+        &self,
+        db: &DbIndex,
+        caller_file_id: &FileId,
+        caller_position: TextSize,
+    ) -> Result<LuaType, InferFailReason> {
+        resolve_member_type_at_site_exact(
+            db,
+            self,
+            &CallerSite::new(*caller_file_id, caller_position),
+        )
+    }
+
     pub(crate) fn resolve_type_at_site(
         &self,
         db: &DbIndex,
@@ -183,7 +197,15 @@ impl LuaMemberIndexItem {
         db: &DbIndex,
         site: &CallerSite,
     ) -> Vec<LuaMemberId> {
-        self.visible_member_ids_at_site_in_realm(db, site, site.realm(db))
+        self.visible_member_ids_at_site_in_realm(db, site, site.realm(db), false)
+    }
+
+    fn visible_member_ids_at_site_exact(
+        &self,
+        db: &DbIndex,
+        site: &CallerSite,
+    ) -> Vec<LuaMemberId> {
+        self.visible_member_ids_at_site_in_realm(db, site, site.realm(db), true)
     }
 
     /// [`Self::visible_member_ids_at_site`] for a caller in `caller_realm`.
@@ -192,6 +214,7 @@ impl LuaMemberIndexItem {
         db: &DbIndex,
         site: &CallerSite,
         caller_realm: GmodRealm,
+        exact: bool,
     ) -> Vec<LuaMemberId> {
         if let LuaMemberIndexItem::One(member_id) = self {
             if let Some(visible_member_id) =
@@ -212,7 +235,7 @@ impl LuaMemberIndexItem {
         // takes it; `base` borrows whichever candidate set is current.
         let expanded: Vec<LuaMemberId>;
         let mut base = member_ids;
-        if visible.is_empty() || query.should_expand_history(base, &visible) {
+        if !exact && (visible.is_empty() || query.should_expand_history(base, &visible)) {
             let historical = expand_member_ids_with_owner_key_history(db, base);
             if historical.as_slice() != base {
                 visible = query.visible_indices(&historical);
@@ -795,16 +818,21 @@ fn typed_members<'a>(
         }
     }
     match untyped {
-        Some(member_id)
-            if typed.is_empty()
-                || !db.stage_rule_holds(
-                    crate::db_index::derivation::StageRule::SkipUntypedWriters,
-                ) =>
-        {
+        Some(member_id) if !untyped_writers_are_skipped(db, typed.is_empty()) => {
             Err(InferFailReason::UnResolveMemberType(member_id))
         }
         _ => Ok(typed),
     }
+}
+
+/// Whether a slot's untyped writers are left out. While others have a type
+/// they are from the stage that skips them; when none has, they hold no value
+/// yet only until the run closes, so writers on a cycle through the slot
+/// settle from nothing and a writer that never lands still reads as a floor.
+fn untyped_writers_are_skipped(db: &DbIndex, none_typed: bool) -> bool {
+    use crate::db_index::derivation::StageRule;
+    db.stage_rule_holds(StageRule::SkipUntypedWriters)
+        && !(none_typed && db.stage_rule_holds(StageRule::FloorUnsettled))
 }
 
 fn resolve_member_type(
@@ -816,6 +844,7 @@ fn resolve_member_type(
             let member_type_cache = db.get_type_index().get_type_cache(&(*member_id).into());
             match member_type_cache {
                 Some(cache) => Ok(cache.as_type().clone()),
+                None if untyped_writers_are_skipped(db, true) => Ok(LuaType::Never),
                 None => Err(InferFailReason::UnResolveMemberType(*member_id)),
             }
         }
@@ -1212,6 +1241,23 @@ fn resolve_member_type_at_site(
     member_item: &LuaMemberIndexItem,
     site: &CallerSite,
 ) -> Result<LuaType, InferFailReason> {
+    resolve_member_type_at_site_impl(db, member_item, site, false)
+}
+
+fn resolve_member_type_at_site_exact(
+    db: &DbIndex,
+    member_item: &LuaMemberIndexItem,
+    site: &CallerSite,
+) -> Result<LuaType, InferFailReason> {
+    resolve_member_type_at_site_impl(db, member_item, site, true)
+}
+
+fn resolve_member_type_at_site_impl(
+    db: &DbIndex,
+    member_item: &LuaMemberIndexItem,
+    site: &CallerSite,
+    exact: bool,
+) -> Result<LuaType, InferFailReason> {
     if let LuaMemberIndexItem::One(member_id) = member_item {
         if let Some(visible_member_id) =
             visible_single_member_id_at_site(db, *member_id, site, site.realm(db))
@@ -1225,7 +1271,11 @@ fn resolve_member_type_at_site(
             };
         }
     }
-    let visible_member_ids = member_item.visible_member_ids_at_site(db, site);
+    let visible_member_ids = if exact {
+        member_item.visible_member_ids_at_site_exact(db, site)
+    } else {
+        member_item.visible_member_ids_at_site(db, site)
+    };
     if visible_member_ids.is_empty() {
         return resolve_member_type(db, &LuaMemberIndexItem::Many(Box::new([])));
     }
@@ -1355,7 +1405,7 @@ fn resolve_member_semantic_id_at_site(
     let mut visible_member_ids = member_item.visible_member_ids_at_site(db, site);
     if visible_member_ids.is_empty() {
         visible_member_ids =
-            member_item.visible_member_ids_at_site_in_realm(db, site, GmodRealm::Unknown);
+            member_item.visible_member_ids_at_site_in_realm(db, site, GmodRealm::Unknown, false);
     }
 
     resolve_member_semantic_id(db, &member_item_from_ids(visible_member_ids))
@@ -2617,6 +2667,53 @@ mod tests {
                 .visible_member_ids_with_realm_at_offset(&db, &caller_file, TextSize::new(20))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn exact_site_resolution_does_not_expand_filtered_history() {
+        let mut db = make_db();
+        let caller_file = FileId::new(10);
+        let earlier_member = make_member_id_with_kind(caller_file, 10, LuaSyntaxKind::IndexExpr);
+        let later_member = make_member_id_with_kind(caller_file, 30, LuaSyntaxKind::IndexExpr);
+        let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("ExactSiteOwner"));
+        let key = LuaMemberKey::name("field");
+        let shared_scope = TextRange::new(TextSize::new(0), TextSize::new(100));
+
+        db.get_member_index_mut().add_member(
+            owner.clone(),
+            LuaMember::new(
+                earlier_member,
+                key.clone(),
+                LuaMemberFeature::FileDefine,
+                None,
+            ),
+        );
+        db.get_member_index_mut().add_member(
+            owner,
+            LuaMember::new(later_member, key, LuaMemberFeature::FileDefine, None),
+        );
+        db.get_member_index_mut()
+            .set_member_function_scope_range(earlier_member, Some(shared_scope));
+        db.get_member_index_mut()
+            .set_member_function_scope_range(later_member, Some(shared_scope));
+        db.get_member_index_mut()
+            .add_function_scope_range(caller_file, shared_scope);
+        db.get_type_index_mut().force_bind_type(
+            earlier_member.into(),
+            crate::LuaTypeCache::InferType(LuaType::String),
+        );
+
+        let item = LuaMemberIndexItem::One(later_member);
+        let position = TextSize::new(20);
+        let expanded = item
+            .resolve_type_with_realm_at_offset(&db, &caller_file, position)
+            .expect("ordinary resolution expands history");
+        let exact = item
+            .resolve_type_with_realm_at_offset_exact(&db, &caller_file, position)
+            .expect("exact resolution keeps the filtered set");
+
+        assert_eq!(expanded, LuaType::String);
+        assert_eq!(exact, LuaType::Unknown);
     }
 
     #[test]
