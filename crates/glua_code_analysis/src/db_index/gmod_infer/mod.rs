@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use glua_parser::LuaSyntaxId;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
 use super::{GmodLoadIndex, GmodLoadStatus, GmodStateMask, LuaIndex};
@@ -485,6 +485,9 @@ pub struct GmodScopedClassInfo {
 pub(crate) struct LoaderClassBinding {
     pub(crate) class: crate::LuaTypeDeclId,
     pub(crate) slot: String,
+    /// Where the file has put a value of its own in the slot, if it does: what
+    /// starts there or later no longer sees the loaded class through it.
+    pub(crate) replaced_at: Option<TextSize>,
     pub(crate) getter_calls: Vec<LuaSyntaxId>,
     /// Sorted identities of immutable locals holding this exact prototype.
     pub(crate) prototype_locals: Vec<LuaDeclId>,
@@ -495,11 +498,16 @@ impl Hash for LoaderClassBinding {
         let Self {
             class,
             slot,
+            replaced_at,
             getter_calls,
             prototype_locals,
         } = self;
         class.hash(state);
         slot.hash(state);
+        replaced_at.is_some().hash(state);
+        if let Some(position) = replaced_at {
+            hash_local(position, state);
+        }
         getter_calls.len().hash(state);
         for syntax in getter_calls {
             hash_local(syntax, state);
@@ -1275,14 +1283,18 @@ impl GmodInferIndex {
         }
     }
 
+    /// The class the loader put in the global `name`, as `file` reads it at
+    /// `position`.
     pub(crate) fn loader_binding_for_slot(
         &self,
         file: FileId,
         name: &str,
+        position: TextSize,
     ) -> Option<&crate::LuaTypeDeclId> {
         derivation::note_file_fact_read(derivation::FileFact::GmodLoaderBindings, file);
         let binding = self.loader_class_bindings.get(&file)?;
-        (binding.slot == name).then_some(&binding.class)
+        (binding.slot == name && binding.replaced_at.is_none_or(|end| position < end))
+            .then_some(&binding.class)
     }
 
     pub(crate) fn loader_binding_for_call(

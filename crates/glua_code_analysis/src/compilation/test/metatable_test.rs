@@ -2852,16 +2852,85 @@ mod test {
         let db = ws.get_db_mut();
         let inference = db.get_gmod_infer_index();
         assert_eq!(
-            inference.loader_binding_for_slot(positive, "META"),
+            inference.loader_binding_for_slot(positive, "META", 0.into()),
             Some(&LuaTypeDeclId::global("RealPrototype"))
         );
         for (target, name) in negatives {
             assert_eq!(
-                inference.loader_binding_for_slot(target, "META"),
+                inference.loader_binding_for_slot(target, "META", 0.into()),
                 None,
                 "{name} was synthesized from private state"
             );
         }
+    }
+
+    #[test]
+    fn a_loaded_file_that_replaces_the_loader_slot_leaves_the_class_there() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/addon/sh_loader.lua",
+            r#"
+            exmeta = {}
+            function exmeta.New() return _G["META"] end
+            function exmeta.LoadFile(filename)
+                NAME = nil
+                _G["META"] = {}
+                include(filename)
+            end
+            "#,
+        );
+        let path = "lua/addon/meta/widget.lua";
+        let source = r#"
+            NAME = "Widget"
+            META = META or {}
+            local original = META
+            function original:Kept() end
+            META = {}
+            local replacement = META
+            function replacement:Stray() end
+            function META:AlsoStray() end
+            local fetched = exmeta.New()
+            function META:__call() end
+        "#;
+        let file = ws.def_file(path, source);
+        ws.def_file(
+            "lua/autorun/sh_init.lua",
+            r#"
+            include("addon/sh_loader.lua")
+            exmeta.LoadFile("addon/meta/widget.lua")
+            "#,
+        );
+        let class = LuaType::Def(LuaTypeDeclId::global("Widget"));
+        let members = |ws: &mut VirtualWorkspace| {
+            let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("Widget"));
+            let mut names = ws
+                .get_db_mut()
+                .get_member_index()
+                .get_members(&owner)
+                .into_iter()
+                .flatten()
+                .map(|member| member.get_key().to_path())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(ws.local_ty(file, "original"), class);
+        assert_ne!(ws.local_ty(file, "replacement"), class);
+        assert_ne!(ws.local_ty(file, "fetched"), class);
+        assert_eq!(members(&mut ws), ["Kept"]);
+
+        ws.def_file(path, &source.replace("META = {}\n", "\n"));
+        assert_eq!(ws.local_ty(file, "replacement"), class);
+        assert_eq!(ws.local_ty(file, "fetched"), class);
+        assert_eq!(members(&mut ws), ["AlsoStray", "Kept", "Stray", "__call"]);
+
+        ws.def_file(path, source);
+        assert_ne!(ws.local_ty(file, "replacement"), class);
+        assert_eq!(members(&mut ws), ["Kept"]);
     }
 
     #[test]
@@ -3457,7 +3526,7 @@ mod test {
         assert_eq!(
             ws.get_db_mut()
                 .get_gmod_infer_index()
-                .loader_binding_for_slot(runtime_base_file, "META"),
+                .loader_binding_for_slot(runtime_base_file, "META", 0.into()),
             Some(&LuaTypeDeclId::global("_RuntimeBaseAlias")),
         );
         let owner = LuaMemberOwner::Type(LuaTypeDeclId::global("AlreadyDeclaredRegistryName"));

@@ -1292,7 +1292,10 @@ fn called_global_guard(
         return None;
     }
     let infer_index = db.get_gmod_infer_index();
-    if infer_index.loader_binding_for_slot(file_id, name).is_some() {
+    if infer_index
+        .loader_binding_for_slot(file_id, name, name_expr.get_position())
+        .is_some()
+    {
         return None;
     }
     guard

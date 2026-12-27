@@ -67,9 +67,9 @@ pub fn infer_name_expr(
     // execution context. A same-spelled lexical local still takes precedence.
     if !reads_local
         && db.get_emmyrc().gmod.enabled
-        && let Some(class) = db
-            .get_gmod_infer_index()
-            .loader_binding_for_slot(file_id, name)
+        && let Some(class) =
+            db.get_gmod_infer_index()
+                .loader_binding_for_slot(file_id, name, range.start())
         && name_expr.ancestors::<LuaClosureExpr>().next().is_none()
     {
         return Ok(LuaType::Def(class.clone()));

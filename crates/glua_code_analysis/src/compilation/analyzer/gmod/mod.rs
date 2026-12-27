@@ -1534,8 +1534,9 @@ fn file_scoped_loader_class(
 
     let (class_name, name_range, literal_range) = class_name?;
     let runtime_class = LuaTypeDeclId::global(&class_name);
+    let replaced_at = loader_slot_replaced_at(db, target_file_id, &block, spec);
     let (getter_calls, immutable_getters) =
-        collect_file_scoped_getters(db, target_file_id, &chunk, spec);
+        collect_file_scoped_getters(db, target_file_id, &chunk, spec, replaced_at);
     let class_decl_id = if base_name.is_none() {
         authored_loader_class_alias(db, target_file_id, &runtime_class, &immutable_getters)
             .filter(|_| {
@@ -1621,6 +1622,7 @@ fn file_scoped_loader_class(
         &class_decl_id,
         &block,
         spec.slot.as_str(),
+        replaced_at,
         &getter_locals,
     );
 
@@ -1629,8 +1631,46 @@ fn file_scoped_loader_class(
     Some(LoaderClassBinding {
         class: class_decl_id,
         slot: spec.slot.clone(),
+        replaced_at,
         getter_calls,
         prototype_locals,
+    })
+}
+
+/// Where the loaded file has put a value of its own in the loader's slot: past
+/// the first statement of the chunk that assigns the slot something not made
+/// from what it holds.
+fn loader_slot_replaced_at(
+    db: &DbIndex,
+    file: FileId,
+    block: &LuaBlock,
+    spec: &LoaderClassShape,
+) -> Option<TextSize> {
+    let names_slot = |name: &LuaNameExpr| {
+        name.get_name_text().as_deref() == Some(spec.slot.as_str())
+            && !name_expr_resolves_to_local(db, file, name)
+    };
+    let reads_slot = |value: &LuaExpr| {
+        value.syntax().descendants().any(|node| {
+            LuaNameExpr::cast(node.clone()).is_some_and(|name| names_slot(&name))
+                || LuaCallExpr::cast(node)
+                    .and_then(|call| call.get_access_path())
+                    .is_some_and(|path| {
+                        spec.getters
+                            .contains(path.strip_prefix("_G.").unwrap_or(&path))
+                    })
+        })
+    };
+    block.get_stats().find_map(|stat| {
+        let LuaStat::AssignStat(assign) = stat else {
+            return None;
+        };
+        let (vars, values) = assign.get_var_and_expr_list();
+        vars.iter()
+            .position(|var| matches!(var, LuaVarExpr::NameExpr(name) if names_slot(name)))
+            .and_then(|i| values.get(i))
+            .is_some_and(|value| !reads_slot(value))
+            .then(|| assign.get_range().end())
     })
 }
 
@@ -1639,6 +1679,7 @@ fn collect_file_scoped_getters(
     file: FileId,
     chunk: &LuaChunk,
     spec: &LoaderClassShape,
+    replaced_at: Option<TextSize>,
 ) -> (Vec<LuaSyntaxId>, Vec<(LuaDeclId, LuaSyntaxId)>) {
     let mut calls = Vec::new();
     let mut immutable = Vec::new();
@@ -1655,6 +1696,7 @@ fn collect_file_scoped_getters(
                 .is_some_and(|args| args.get_args().next().is_none())
             || call_expr_local_root_decl_id(db, file, &call).is_some()
             || call.ancestors::<LuaClosureExpr>().next().is_some()
+            || replaced_at.is_some_and(|end| call.get_position() >= end)
         {
             continue;
         }
@@ -1784,6 +1826,7 @@ fn install_file_scoped_class_call_operator(
     class_decl_id: &LuaTypeDeclId,
     block: &LuaBlock,
     slot: &str,
+    replaced_at: Option<TextSize>,
     getter_locals: &HashSet<LuaDeclId>,
 ) {
     for stat in block.get_stats() {
@@ -1810,7 +1853,10 @@ fn install_file_scoped_class_call_operator(
         };
         let prefix_names_class_table = match name_expr_local_decl_id(db, target_file_id, &prefix) {
             Some(declaration) => getter_locals.contains(&declaration),
-            None => prefix.get_name_text().as_deref() == Some(slot),
+            None => {
+                prefix.get_name_text().as_deref() == Some(slot)
+                    && replaced_at.is_none_or(|end| prefix.get_position() < end)
+            }
         };
         if !prefix_names_class_table {
             continue;
