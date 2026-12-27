@@ -17,7 +17,7 @@ use glua_parser::{
     LuaWhileStat, NumberResult, PathTrait,
 };
 
-use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id};
+use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id, without_parens};
 use crate::{
     EmmyrcGmodRealm, FileId, GlobalId, GmodClassCallArg, GmodClassCallArgSource,
     GmodClassCallLiteral, GmodDermaSkinCallRoles, GmodNamedStringCallRoles,
@@ -1651,7 +1651,7 @@ fn loader_slot_replaced_at(
             if name.get_name_text().as_deref() == Some(slot)
                 && !name_expr_resolves_to_local(db, file, name))
     };
-    let written_there = |value: &LuaExpr| match value {
+    let written_there = |value: &LuaExpr| match without_parens(value.clone()) {
         LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => true,
         LuaExpr::LiteralExpr(literal) => {
             !matches!(literal.get_literal(), Some(LuaLiteralToken::Dots(_)))
