@@ -7000,4 +7000,81 @@ string = {}
             );
         }
     }
+
+    #[gtest]
+    fn a_method_read_before_its_override_is_the_inherited_one() -> Result<()> {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "lua/api.lua",
+            r#"
+            ---@class TreeNode
+
+            ---@class Tree
+            local Tree = {}
+            ---@param name string
+            ---@return TreeNode
+            function Tree:AddNode(name) end
+            ---@class LargeTree : Tree
+            ---@return (instance) Tree
+            function CreateTree() end
+            "#,
+        );
+        let instance = ws.def_file(
+            "lua/instance.lua",
+            r#"
+            local view = CreateTree()
+            view.OldAddNode = view.AddNode
+            function view:AddNode(text)
+                local node = self:OldAddNode(text)
+                return node
+            end
+            "#,
+        );
+        let class = ws.def_file(
+            "lua/class.lua",
+            r#"
+            ---@type LargeTree
+            local LargeTree = {}
+            local original = LargeTree.AddNode
+            function LargeTree:AddNode(text)
+                local node = original(self, text)
+                return node
+            end
+            "#,
+        );
+        let table = ws.def_file(
+            "lua/table.lua",
+            r#"
+            local base = {}
+            function base:AddNode(text) return 1 end
+            local derived = setmetatable({}, { __index = base })
+            local original = derived.AddNode
+            function derived:AddNode(text)
+                local node = original(self, text)
+                return node
+            end
+            "#,
+        );
+
+        verify_eq!(ws.local_ty(instance, "node"), ws.ty("TreeNode"))?;
+        verify_eq!(ws.local_ty(class, "node"), ws.ty("TreeNode"))?;
+        verify_eq!(ws.local_ty(table, "node"), LuaType::IntegerConst(1))
+    }
+
+    #[gtest]
+    fn a_method_nothing_else_names_is_read_before_its_definition() -> Result<()> {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def_file(
+            "lua/library.lua",
+            r#"
+            local library = {}
+            local early = library.Count
+            function library.Count() return 1 end
+            "#,
+        );
+        verify_that!(
+            ws.local_ty(file, "early"),
+            matches_pattern!(LuaType::Signature(_))
+        )
+    }
 }

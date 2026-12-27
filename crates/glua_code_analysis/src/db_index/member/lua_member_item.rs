@@ -259,6 +259,16 @@ impl LuaMemberIndexItem {
         visible_member_ids_at_offset(db, self.member_ids_slice(), site)
     }
 
+    /// Whether every definition is a `function x.y()` that has not run yet at
+    /// `site`, so a read there sees what the owner inherits, if anything.
+    pub(crate) fn defined_only_later(&self, db: &DbIndex, site: &CallerSite) -> bool {
+        self.member_ids_slice().iter().all(|member_id| {
+            db.get_member_index()
+                .get_member(member_id)
+                .is_some_and(|member| method_runs_later(db, member, site))
+        })
+    }
+
     pub fn get_member_ids(&self) -> Vec<LuaMemberId> {
         self.member_ids_slice().to_vec()
     }
@@ -466,17 +476,7 @@ impl<'a> OffsetVisibilityQuery<'a> {
     /// what the access reads.
     fn drop_later_method_decls(&self, visible: &mut Vec<&LuaMember>) {
         let site = self.site;
-        let not_yet_run = |member: &LuaMember| {
-            member.get_file_id() == site.file_id
-                && matches!(member.get_feature(), LuaMemberFeature::FileMethodDecl)
-                && member.get_range().start() > site.position()
-                && same_file_define_shares_execution_region(
-                    self.db,
-                    member.get_id(),
-                    &site.file_id,
-                    site.position(),
-                )
-        };
+        let not_yet_run = |member: &LuaMember| method_runs_later(self.db, member, site);
         let at_site = |member: &LuaMember| {
             member.get_file_id() == site.file_id && member.get_range().contains(site.position())
         };
@@ -551,6 +551,20 @@ fn member_visible_at_offset(
     }
 
     !member_hidden_by_enclosing_assignment(db, member_id, caller_position, caller_root)
+}
+
+/// Whether `member` is a `function x.y()` the caller's file makes after `site`
+/// in the same execution region, which has not run yet there.
+fn method_runs_later(db: &DbIndex, member: &LuaMember, site: &CallerSite) -> bool {
+    member.get_file_id() == site.file_id
+        && matches!(member.get_feature(), LuaMemberFeature::FileMethodDecl)
+        && member.get_range().start() > site.position()
+        && same_file_define_shares_execution_region(
+            db,
+            member.get_id(),
+            &site.file_id,
+            site.position(),
+        )
 }
 
 fn same_file_define_shares_execution_region(

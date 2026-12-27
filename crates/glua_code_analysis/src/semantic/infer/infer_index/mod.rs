@@ -1681,17 +1681,30 @@ fn infer_table_member(
     if let Ok(own) = &result
         && has_metatable
         && let Some(index_key) = index_expr.get_index_key()
-        && reads_through(db, cache, &index_key, own)
-        && let Ok(fallback) = infer_table_metatable_member(
+    {
+        let defined_later = own_member_defined_later(
             db,
             cache,
-            &inst,
-            index_expr,
-            &index_key,
+            &LuaMemberOwner::Element(inst.clone()),
+            &index_expr,
             table_member_lookup_guard,
-        )
-    {
-        result = Ok(read_through_to(db, own, &fallback));
+        );
+        if (defined_later || reads_through(db, cache, &index_key, own))
+            && let Ok(fallback) = infer_table_metatable_member(
+                db,
+                cache,
+                &inst,
+                index_expr,
+                &index_key,
+                table_member_lookup_guard,
+            )
+        {
+            result = Ok(if defined_later {
+                fallback
+            } else {
+                read_through_to(db, own, &fallback)
+            });
+        }
     }
     let saw_recursive_class = table_member_lookup_guard.saw_cycle;
     table_member_lookup_guard.saw_cycle = prev_saw_cycle || saw_recursive_class;
@@ -4019,6 +4032,21 @@ fn infer_custom_type_member(
             access_position,
         );
         if !visible_member_ids.is_empty() {
+            let site = CallerSite::new(cache.get_file_id(), access_position);
+            if type_decl.is_class()
+                && member_item.defined_only_later(db, &site)
+                && let Some(inherited) = infer_super_types_member(
+                    db,
+                    cache,
+                    &prefix_type_id,
+                    &index_expr,
+                    infer_guard,
+                    table_member_lookup_guard,
+                )?
+                && crate::db_index::is_informative_type(&inherited)
+            {
+                return Ok(inherited);
+            }
             let loader_default = match visible_member_ids.as_slice() {
                 [member_id] if direct_ref && !table_member_lookup_guard.inherited => {
                     Some(*member_id)
@@ -4258,30 +4286,16 @@ fn infer_custom_type_member(
     }
 
     if type_decl.is_class()
-        && let Some(super_types) =
-            cached_visible_super_types(db, cache, &prefix_type_id, index_expr.get_position())
+        && let Some(inherited) = infer_super_types_member(
+            db,
+            cache,
+            &prefix_type_id,
+            &index_expr,
+            infer_guard,
+            table_member_lookup_guard,
+        )?
     {
-        for super_type in super_types.iter() {
-            let result = infer_inherited_member(
-                db,
-                cache,
-                super_type,
-                &index_expr,
-                infer_guard,
-                table_member_lookup_guard,
-            );
-
-            match result {
-                Ok(member_type) => {
-                    return Ok(member_type);
-                }
-                Err(InferFailReason::FieldNotFound) | Err(InferFailReason::None) => {}
-                Err(InferFailReason::RecursiveInfer) => {
-                    table_member_lookup_guard.saw_cycle = true;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        return Ok(inherited);
     }
 
     infer_filling_table_member(
@@ -4291,6 +4305,64 @@ fn infer_custom_type_member(
         &index_expr,
         table_member_lookup_guard,
     )
+}
+
+/// `index_expr`'s member on the first super type of the class `type_id` that
+/// has it.
+fn infer_super_types_member(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    type_id: &LuaTypeDeclId,
+    index_expr: &LuaIndexMemberExpr,
+    infer_guard: &InferGuardRef,
+    table_member_lookup_guard: &mut TableMemberLookupGuard,
+) -> Result<Option<LuaType>, InferFailReason> {
+    let Some(super_types) =
+        cached_visible_super_types(db, cache, type_id, index_expr.get_position())
+    else {
+        return Ok(None);
+    };
+    for super_type in super_types.iter() {
+        let result = infer_inherited_member(
+            db,
+            cache,
+            super_type,
+            index_expr,
+            infer_guard,
+            table_member_lookup_guard,
+        );
+        match result {
+            Ok(member_type) => return Ok(Some(member_type)),
+            Err(InferFailReason::FieldNotFound) | Err(InferFailReason::None) => {}
+            Err(InferFailReason::RecursiveInfer) => {
+                table_member_lookup_guard.saw_cycle = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `owner` gets `index_expr`'s member only from methods defined after
+/// the read (see [`LuaMemberIndexItem::defined_only_later`]).
+fn own_member_defined_later(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    owner: &LuaMemberOwner,
+    index_expr: &LuaIndexMemberExpr,
+    table_member_lookup_guard: &mut TableMemberLookupGuard,
+) -> bool {
+    let Some(index_key) = table_member_lookup_guard.resolve_index_key(index_expr) else {
+        return false;
+    };
+    let site = CallerSite::new(cache.get_file_id(), index_expr.get_position());
+    table_member_lookup_guard
+        .resolve_member_key(db, cache, index_expr, &index_key)
+        .is_ok_and(|key| {
+            db.get_member_index()
+                .get_member_item(owner, &key)
+                .is_some_and(|item| item.defined_only_later(db, &site))
+        })
 }
 
 /// `index_expr`'s member on `super_type` as a subclass inherits it.
@@ -5111,6 +5183,18 @@ fn infer_instance_member_walk(
         table_member_lookup_guard.instance = previous;
     }
     match base_result {
+        Ok(typ)
+            if crate::db_index::is_informative_type(&typ)
+                && own_member_defined_later(
+                    db,
+                    cache,
+                    &LuaMemberOwner::Element(range.clone()),
+                    &index_expr,
+                    table_member_lookup_guard,
+                ) =>
+        {
+            return Ok(typ);
+        }
         Ok(typ) => {
             let own_result = if table_member_lookup_guard.insert(range.clone()) {
                 let res = infer_table_member_owner(

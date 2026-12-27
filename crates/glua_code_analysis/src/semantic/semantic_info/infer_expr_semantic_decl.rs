@@ -7,6 +7,7 @@ use crate::{
     DbIndex, GlobalId, InferFailReason, LuaDeclId, LuaInferCache, LuaInstanceType, LuaMemberId,
     LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType, LuaTypeDeclId,
     compilation::analyzer::gmod::name_expr_resolves_to_scoped_authoring_table,
+    db_index::CallerSite,
     semantic::{
         member::{
             filling_table_type, get_buildin_type_map_type_id, resolve_dynamic_field_member,
@@ -563,15 +564,23 @@ fn infer_custom_type_member_semantic_decl(
     }
 
     let owner = LuaMemberOwner::Type(prefix_type_id.clone());
+    let mut defined_later = None;
     if let Some(member_item) = db.get_member_index().get_member_item(&owner, member_key) {
-        return Ok(match member_access_position {
+        let own = match member_access_position {
             Some(position) => member_item.resolve_semantic_decl_with_realm_at_offset(
                 db,
                 &cache.get_file_id(),
                 position,
             ),
             None => member_item.resolve_semantic_decl_with_realm(db, &cache.get_file_id()),
+        };
+        let inherits = member_access_position.is_some_and(|position| {
+            member_item.defined_only_later(db, &CallerSite::new(cache.get_file_id(), position))
         });
+        if !inherits {
+            return Ok(own);
+        }
+        defined_later = own;
     }
     if let Some(global_owner) = prefix_type_id.global_member_owner(db)
         && let Some(member_item) = db
@@ -611,11 +620,11 @@ fn infer_custom_type_member_semantic_decl(
 
     if type_decl.is_class() {
         let Some(super_types) = type_index.get_super_types(&prefix_type_id) else {
-            return pending.map_or(Ok(None), Err);
+            return pending.map_or(Ok(defined_later), Err);
         };
         for super_type in super_types {
             let Some(next_guard) = semantic_guard.next_super_level() else {
-                return pending.map_or(Ok(None), Err);
+                return pending.map_or(Ok(defined_later), Err);
             };
             match infer_member_semantic_decl_by_member_key(
                 db,
@@ -632,7 +641,7 @@ fn infer_custom_type_member_semantic_decl(
         }
     }
 
-    pending.map_or(Ok(None), Err)
+    pending.map_or(Ok(defined_later), Err)
 }
 
 /// The first arm of a composite type that owns `member_key`.
