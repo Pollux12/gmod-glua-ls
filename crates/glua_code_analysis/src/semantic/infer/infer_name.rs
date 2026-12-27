@@ -1813,7 +1813,7 @@ fn find_local_function_call_sites(
             .and_then(|name| name.parent())
             .is_some_and(|name| in_dead_code(&name))
     });
-    cells
+    let calls = cells
         .into_iter()
         .filter_map(|cell| {
             element_at(cell.range)?
@@ -1824,8 +1824,22 @@ fn find_local_function_call_sites(
         .filter_map(|name_expr| name_expr.get_parent::<LuaCallExpr>())
         .filter(|call_expr| matches!(call_expr.get_prefix_expr(), Some(LuaExpr::NameExpr(_))))
         .filter(|call_expr| !in_dead_code(call_expr.syntax()) || *in_dead_function)
+        .collect::<Vec<_>>();
+    let flow = db.get_flow_index().get_flow_tree(&file_id);
+    let reached = calls
+        .iter()
+        .filter(|call_expr| {
+            let callee = call_expr.get_prefix_expr().map(|it| it.get_syntax_id());
+            !flow
+                .and_then(|flow| flow.get_flow_node(flow.get_flow_id(callee?)?))
+                .is_some_and(|node| node.kind.is_unreachable())
+        })
         .map(|call_expr| call_expr.get_syntax_id())
-        .collect()
+        .collect::<Vec<_>>();
+    if reached.is_empty() {
+        return calls.iter().map(|call| call.get_syntax_id()).collect();
+    }
+    reached
 }
 
 fn can_call_arg_drive_local_param_inference(
