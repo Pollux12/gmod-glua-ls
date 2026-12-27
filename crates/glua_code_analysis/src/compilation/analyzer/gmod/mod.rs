@@ -1534,7 +1534,7 @@ fn file_scoped_loader_class(
 
     let (class_name, name_range, literal_range) = class_name?;
     let runtime_class = LuaTypeDeclId::global(&class_name);
-    let replaced_at = loader_slot_replaced_at(db, target_file_id, &block, spec);
+    let replaced_at = loader_slot_replaced_at(db, target_file_id, &block, &spec.slot);
     let (getter_calls, immutable_getters) =
         collect_file_scoped_getters(db, target_file_id, &chunk, spec, replaced_at);
     let class_decl_id = if base_name.is_none() {
@@ -1638,28 +1638,25 @@ fn file_scoped_loader_class(
 }
 
 /// Where the loaded file has put a value of its own in the loader's slot: past
-/// the first statement of the chunk that assigns the slot something not made
-/// from what it holds.
+/// the first statement of the chunk that assigns the slot a table, function or
+/// literal written there. Any other value may be what the slot held.
 fn loader_slot_replaced_at(
     db: &DbIndex,
     file: FileId,
     block: &LuaBlock,
-    spec: &LoaderClassShape,
+    slot: &str,
 ) -> Option<TextSize> {
-    let names_slot = |name: &LuaNameExpr| {
-        name.get_name_text().as_deref() == Some(spec.slot.as_str())
-            && !name_expr_resolves_to_local(db, file, name)
+    let names_slot = |var: &LuaVarExpr| {
+        matches!(var, LuaVarExpr::NameExpr(name)
+            if name.get_name_text().as_deref() == Some(slot)
+                && !name_expr_resolves_to_local(db, file, name))
     };
-    let reads_slot = |value: &LuaExpr| {
-        value.syntax().descendants().any(|node| {
-            LuaNameExpr::cast(node.clone()).is_some_and(|name| names_slot(&name))
-                || LuaCallExpr::cast(node)
-                    .and_then(|call| call.get_access_path())
-                    .is_some_and(|path| {
-                        spec.getters
-                            .contains(path.strip_prefix("_G.").unwrap_or(&path))
-                    })
-        })
+    let written_there = |value: &LuaExpr| match value {
+        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => true,
+        LuaExpr::LiteralExpr(literal) => {
+            !matches!(literal.get_literal(), Some(LuaLiteralToken::Dots(_)))
+        }
+        _ => false,
     };
     block.get_stats().find_map(|stat| {
         let LuaStat::AssignStat(assign) = stat else {
@@ -1667,9 +1664,8 @@ fn loader_slot_replaced_at(
         };
         let (vars, values) = assign.get_var_and_expr_list();
         vars.iter()
-            .position(|var| matches!(var, LuaVarExpr::NameExpr(name) if names_slot(name)))
-            .and_then(|i| values.get(i))
-            .is_some_and(|value| !reads_slot(value))
+            .zip(&values)
+            .any(|(var, value)| names_slot(var) && written_there(value))
             .then(|| assign.get_range().end())
     })
 }

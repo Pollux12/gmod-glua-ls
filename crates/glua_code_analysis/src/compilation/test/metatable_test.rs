@@ -2887,9 +2887,11 @@ mod test {
         let source = r#"
             NAME = "Widget"
             META = META or {}
+            META = _G.META or {}
+            META = rawget(_G, "META") or {}
             local original = META
             function original:Kept() end
-            META = {}
+            META = { base = META }
             local replacement = META
             function replacement:Stray() end
             function META:AlsoStray() end
@@ -2923,7 +2925,7 @@ mod test {
         assert_ne!(ws.local_ty(file, "fetched"), class);
         assert_eq!(members(&mut ws), ["Kept"]);
 
-        ws.def_file(path, &source.replace("META = {}\n", "\n"));
+        ws.def_file(path, &source.replace("META = { base = META }", ""));
         assert_eq!(ws.local_ty(file, "replacement"), class);
         assert_eq!(ws.local_ty(file, "fetched"), class);
         assert_eq!(members(&mut ws), ["AlsoStray", "Kept", "Stray", "__call"]);
