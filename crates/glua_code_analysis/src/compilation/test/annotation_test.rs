@@ -775,6 +775,13 @@ local value = receiver.value
             local merged = combine(source, {[1] = false})
             local first = merged[1]
             local tail = second(merged)
+            local again = combine({}, combine(merged, {}))
+            local again_first = again[1]
+            local again_tail = second(again)
+
+            ---@type [integer, boolean...]
+            local other
+            local replaced_tail = second(combine(merged, other))
         "#,
         );
         assert!(matches!(ws.local_ty(file, "source"), LuaType::Tuple(tuple)
@@ -785,6 +792,12 @@ local value = receiver.value
         );
         assert_eq!(ws.local_ty(file, "first"), LuaType::BooleanConst(false));
         assert_eq!(ws.local_ty(file, "tail"), LuaType::String);
+        assert_eq!(
+            ws.local_ty(file, "again_first"),
+            LuaType::BooleanConst(false)
+        );
+        assert_eq!(ws.local_ty(file, "again_tail"), LuaType::String);
+        assert_eq!(ws.local_ty(file, "replaced_tail"), LuaType::Boolean);
     }
 
     #[test]

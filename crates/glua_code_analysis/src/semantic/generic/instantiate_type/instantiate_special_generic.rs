@@ -120,27 +120,38 @@ fn instantiate_merge_call(db: &DbIndex, operands: &[LuaType]) -> LuaType {
         right_map.entry(member.key).or_insert(member.typ);
     }
 
-    // Tuple enumeration describes the open tail as an integer index, not a
-    // literal field. Keep it readable by both ordinary indexing and RawGet.
-    let tail_key = LuaMemberKey::ExprType(Box::new(LuaType::Integer));
-    let left_tail = matches!(operands[0], LuaType::Tuple(_))
-        .then(|| left_map.remove(&tail_key))
-        .flatten();
-    let right_tail = matches!(operands[1], LuaType::Tuple(_))
-        .then(|| right_map.remove(&tail_key))
-        .flatten();
+    let left_index = take_open_index(&operands[0], &mut left_map);
+    let mut index_access = take_open_index(&operands[1], &mut right_map);
+    for (key, value) in left_index {
+        if !index_access.iter().any(|(taken, _)| *taken == key) {
+            index_access.push((key, value));
+        }
+    }
 
     let mut fields = left_map;
     for (k, v) in right_map {
         fields.insert(k, v);
     }
-    let index_access = right_tail
-        .or(left_tail)
-        .map(|tail| (LuaType::Integer, tail))
-        .into_iter()
-        .collect();
 
     LuaType::Object(LuaObjectType::new_with_fields(fields, index_access).into())
+}
+
+/// The keys `operand` holds without naming each, with their value types.
+/// Tuple enumeration describes the open tail as an integer field, which is
+/// taken out of `fields` to keep it readable by both indexing and RawGet.
+fn take_open_index(
+    operand: &LuaType,
+    fields: &mut BTreeMap<LuaMemberKey, LuaType>,
+) -> Vec<(LuaType, LuaType)> {
+    match operand {
+        LuaType::Object(object) => object.get_index_access().to_vec(),
+        LuaType::Tuple(_) => fields
+            .remove(&LuaMemberKey::ExprType(Box::new(LuaType::Integer)))
+            .map(|tail| (LuaType::Integer, tail))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn resolve_literal_operand(
@@ -318,6 +329,7 @@ fn instantiate_unpack_call(db: &DbIndex, operands: &[LuaType]) -> LuaType {
                     )
                 })
                 .flat_map(|(_, infos)| infos.iter().map(|info| info.typ.clone()))
+                .chain(object_index_values(need_unpack_type))
                 .reduce(|left, right| TypeOps::Union.apply(db, &left, &right));
             if let Some(open) = open {
                 multi_types.push(LuaType::Variadic(
@@ -328,6 +340,18 @@ fn instantiate_unpack_call(db: &DbIndex, operands: &[LuaType]) -> LuaType {
             LuaType::Variadic(VariadicType::Multi(multi_types).into())
         }
     }
+}
+
+/// The values an object holds under integer keys it does not name.
+fn object_index_values(typ: &LuaType) -> impl Iterator<Item = LuaType> + '_ {
+    let index_access = match typ {
+        LuaType::Object(object) => object.get_index_access(),
+        _ => &[],
+    };
+    index_access
+        .iter()
+        .filter(|(key, _)| matches!(key, LuaType::Integer | LuaType::Number))
+        .map(|(_, value)| value.clone())
 }
 
 fn instantiate_rawget_call(db: &DbIndex, owner: &LuaType, key: &LuaType) -> LuaType {
