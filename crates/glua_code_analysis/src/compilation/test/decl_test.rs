@@ -579,4 +579,162 @@ local copy = PLUGIN
         let resolved = referenced_decl(&ws, file_id, &param_use).map(|decl| decl.is_param());
         assert_that!(resolved, some(eq(true)));
     }
+
+    const FALLBACK_CYCLE_ANNOTATIONS: &str = r#"
+        ---@meta
+        ---@class CycleVector
+        ---@field [integer] number
+        ---@class CycleColor
+        ---@field r number
+        cycle_render = {}
+        ---@param pos CycleVector
+        function cycle_render.DrawSphere(pos) end
+        ---@param from CycleVector
+        ---@param to CycleVector
+        function cycle_render.DrawLine(from, to) end
+        ---@param col CycleColor
+        function cycle_render.UseColor(col) end
+        ---@return unknown
+        function cycle_unknown() end
+    "#;
+    const FALLBACK_CYCLE_FILE: &str = "lua/autorun/fallback-cycle.lua";
+    const FALLBACK_CYCLE_SOURCE: &str = r#"
+        local pos = cycle_unknown()
+        local seatedPos = pos + cycle_unknown()
+        local col = cycle_unknown()
+        cycle_render.DrawSphere(pos)
+        cycle_render.DrawLine(pos, seatedPos)
+        cycle_render.UseColor(col)
+        local shadow
+        pos, shadow = seatedPos, col.r
+        pos[1] = pos[1] + 1
+    "#;
+
+    fn fallback_cycle_workspace() -> (VirtualWorkspace, FileId) {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("annotations/fallback-cycle.lua", FALLBACK_CYCLE_ANNOTATIONS);
+        let file_id = ws.def_file(FALLBACK_CYCLE_FILE, FALLBACK_CYCLE_SOURCE);
+        (ws, file_id)
+    }
+
+    /// Locals guessed from their uses can write each other under the fallback.
+    /// Those writes must stay under the guess instead of becoming independent
+    /// statement results that retract it and start the guess again.
+    #[test]
+    fn locals_that_write_each_other_under_a_fallback_settle_without_retracting_it() {
+        let (ws, file_id) = fallback_cycle_workspace();
+        let expected = LuaType::Ref(crate::LuaTypeDeclId::global("CycleVector"));
+        assert_eq!(ws.local_ty(file_id, "pos"), expected);
+        assert_eq!(ws.local_ty(file_id, "seatedPos"), expected);
+        assert_eq!(
+            ws.local_ty(file_id, "col"),
+            LuaType::Ref(crate::LuaTypeDeclId::global("CycleColor"))
+        );
+        assert_eq!(ws.local_ty(file_id, "shadow"), LuaType::Number);
+        let fallback_evals = ws
+            .analysis
+            .compilation
+            .last_stats()
+            .evaluations(crate::db_index::derivation::DerivationKind::LocalFallbacks);
+        assert!(
+            fallback_evals <= 3,
+            "local fallbacks must settle without oscillating, got {fallback_evals} evaluations"
+        );
+        assert!(ws.stale_derivations().is_empty());
+        assert!(ws.phantom_derivations().is_empty());
+    }
+
+    /// Breaking the fallback feedback cycle by an edit and restoring it again
+    /// settles to what a cold build of each text has.
+    #[test]
+    fn editing_the_fallback_feedback_cycle_matches_a_cold_build() {
+        let broken = FALLBACK_CYCLE_SOURCE.replace(
+            "pos, shadow = seatedPos, col.r",
+            "pos, shadow = cycle_unknown(), col.r",
+        );
+        assert_ne!(broken, FALLBACK_CYCLE_SOURCE);
+        let mut warm = fallback_cycle_workspace();
+        let file_id = warm.1;
+
+        let mut cold_broken = VirtualWorkspace::new();
+        cold_broken.def_file("annotations/fallback-cycle.lua", FALLBACK_CYCLE_ANNOTATIONS);
+        cold_broken.def_file(FALLBACK_CYCLE_FILE, &broken);
+        warm.0.def_file(FALLBACK_CYCLE_FILE, &broken);
+        assert_eq!(warm.0.settled_digest(), cold_broken.settled_digest());
+        assert!(warm.0.stale_derivations().is_empty());
+        assert!(warm.0.phantom_derivations().is_empty());
+
+        let mut cold_restored = VirtualWorkspace::new();
+        cold_restored.def_file("annotations/fallback-cycle.lua", FALLBACK_CYCLE_ANNOTATIONS);
+        cold_restored.def_file(FALLBACK_CYCLE_FILE, FALLBACK_CYCLE_SOURCE);
+        warm.0.def_file(FALLBACK_CYCLE_FILE, FALLBACK_CYCLE_SOURCE);
+        assert_eq!(warm.0.settled_digest(), cold_restored.settled_digest());
+        assert_eq!(
+            warm.0.local_ty(file_id, "pos"),
+            LuaType::Ref(crate::LuaTypeDeclId::global("CycleVector"))
+        );
+        assert_eq!(warm.0.local_ty(file_id, "shadow"), LuaType::Number);
+        assert!(warm.0.stale_derivations().is_empty());
+        assert!(warm.0.phantom_derivations().is_empty());
+    }
+
+    /// A multi-assignment where one right-hand side reads a covered local's
+    /// fallback and another independently produces the same concrete type.
+    /// Withdrawing the contextual call must leave the independent evidence
+    /// standing, matching a cold build of the same text.
+    #[test]
+    fn multi_assignment_independent_rhs_survives_contextual_call_withdrawal() {
+        const ANNOTATIONS: &str = r#"
+            ---@meta
+            ---@class DiscVector
+            ---@field [integer] number
+            disc_render = {}
+            ---@param pos DiscVector
+            function disc_render.DrawSphere(pos) end
+            ---@param pos DiscVector
+            function disc_render.DrawLine(pos) end
+            ---@return DiscVector
+            function disc_get_vector() end
+            ---@return unknown
+            function disc_unknown() end
+        "#;
+        const FILE: &str = "lua/autorun/disc.lua";
+        const WITH_CALL: &str = r#"
+            local a = disc_unknown()
+            local b = disc_unknown()
+            disc_render.DrawSphere(a)
+            disc_render.DrawLine(b)
+            a, b = b, disc_get_vector()
+        "#;
+        const WITHOUT_CALL: &str = r#"
+            local a = disc_unknown()
+            local b = disc_unknown()
+            disc_render.DrawSphere(a)
+            a, b = b, disc_get_vector()
+        "#;
+        let expected = LuaType::Ref(crate::LuaTypeDeclId::global("DiscVector"));
+
+        // While the contextual call is active, both locals settle to the
+        // guessed type and the run converges.
+        let mut warm = VirtualWorkspace::new();
+        warm.def_file("annotations/disc.lua", ANNOTATIONS);
+        let file_id = warm.def_file(FILE, WITH_CALL);
+        assert_eq!(warm.local_ty(file_id, "a"), expected);
+        assert_eq!(warm.local_ty(file_id, "b"), expected);
+        assert!(warm.stale_derivations().is_empty());
+        assert!(warm.phantom_derivations().is_empty());
+
+        // Withdrawing the contextual call: `b` keeps DiscVector from the
+        // independent `disc_get_vector()` right-hand side, and the warm build
+        // matches a cold build of the same text.
+        warm.def_file(FILE, WITHOUT_CALL);
+        let mut cold = VirtualWorkspace::new();
+        cold.def_file("annotations/disc.lua", ANNOTATIONS);
+        let cold_file = cold.def_file(FILE, WITHOUT_CALL);
+        assert_eq!(warm.local_ty(file_id, "b"), expected);
+        assert_eq!(cold.local_ty(cold_file, "b"), expected);
+        assert_eq!(warm.settled_digest(), cold.settled_digest());
+        assert!(warm.stale_derivations().is_empty());
+        assert!(warm.phantom_derivations().is_empty());
+    }
 }

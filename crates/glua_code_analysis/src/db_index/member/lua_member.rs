@@ -1,4 +1,5 @@
 use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 
 use glua_parser::{
     LuaAstNode, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaSyntaxId,
@@ -233,6 +234,13 @@ impl Hash for LuaMemberKey {
 impl LuaMemberKey {
     pub fn name(name: impl Into<SmolStr>) -> Self {
         Self::Name(ArcIntern::new(name.into()))
+    }
+
+    /// The hot metatable lookup key is fixed. Clone its interned handle
+    /// without reacquiring the intern map's shared write shard for each use.
+    pub(crate) fn metatable_index() -> Self {
+        static INDEX: LazyLock<LuaMemberKey> = LazyLock::new(|| LuaMemberKey::name("__index"));
+        INDEX.clone()
     }
 
     pub fn from_index_key(

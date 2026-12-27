@@ -1410,7 +1410,20 @@ impl DbIndex {
             }
             previous_node = Some(node.clone());
             if self.get_inference_fact(&node).as_ref() == Some(&fact) {
-                continue;
+                let needs_cover = fact.provenance().iter().any(|step| {
+                    step.event.kind == crate::LuaInferenceProvenanceKind::ContextualUnknown
+                }) && match &node {
+                    LuaInferenceNodeId::TypeOwner(owner) => {
+                        !self.types_index.has_fallback_cover(owner)
+                    }
+                    LuaInferenceNodeId::Definition(LuaDefinitionId::Declaration(decl_id)) => !self
+                        .types_index
+                        .has_fallback_cover(&LuaTypeOwner::Decl(*decl_id)),
+                    _ => false,
+                };
+                if !needs_cover {
+                    continue;
+                }
             }
 
             match node {

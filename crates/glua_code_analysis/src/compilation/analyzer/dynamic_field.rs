@@ -194,7 +194,7 @@ fn extends_prototype_class(
     db.get_member_index().is_member_owner_only(&member_id)
         && db
             .get_member_index()
-            .get_current_owner_members_for_key(owner, &LuaMemberKey::name("__index"))
+            .get_current_owner_members_for_key(owner, &LuaMemberKey::metatable_index())
             .into_iter()
             .any(|member| {
                 db.get_type_index()
@@ -1424,7 +1424,7 @@ fn infer_enclosing_method_self_type(
 
 fn infer_index_type_from_metatable_type(db: &DbIndex, metatable_type: &LuaType) -> Option<LuaType> {
     let index_members =
-        find_members_with_key(db, metatable_type, LuaMemberKey::name("__index"), false)?;
+        find_members_with_key(db, metatable_type, LuaMemberKey::metatable_index(), false)?;
 
     index_members
         .into_iter()

@@ -386,7 +386,13 @@ fn escape_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
                 return Some(origin_type.clone());
             }
         }
-        // todo donot escape
+        // A table given a metatable answers with the fields it holds, then
+        // through the metatable it carries: the structural check reads the
+        // table and finds the rest of the keys through `__index`. Only a table
+        // with no metatable reads through its base alone.
+        LuaType::Instance(inst) if db.get_metatable_index().get(inst.get_range()).is_some() => {
+            return Some(LuaType::TableConst(inst.get_range().clone()));
+        }
         LuaType::Instance(inst) => {
             let base = inst.get_base();
             return Some(base.clone());

@@ -13,6 +13,10 @@ use crate::{
 
 use super::LuaAnalyzer;
 
+pub(crate) fn is_any_setmetatable_call(call_expr: &LuaCallExpr) -> bool {
+    call_expr.is_setmetatable()
+}
+
 pub fn analyze_setmetatable(analyzer: &mut LuaAnalyzer, call_expr: LuaCallExpr) -> Option<()> {
     let arg_list = call_expr.get_args_list()?;
     let args = arg_list.get_args().collect::<Vec<_>>();
@@ -116,25 +120,42 @@ fn setmetatable_factory_binding(
     metatable: &LuaExpr,
     metatable_range: InFiled<rowan::TextRange>,
 ) -> Option<SetmetatableFactoryBinding> {
-    // The post-UnResolve transfer is intentionally limited to the canonical
-    // factory idiom: a direct local table variable is given a direct class table
-    // metatable. Inline metatables, aliases, and reassigned locals are handled by
-    // ordinary table/metatable inference and are not bridged into class members.
-    let LuaExpr::NameExpr(table_name) = table else {
-        return None;
+    let valid_metatable = match metatable {
+        LuaExpr::NameExpr(_) => true,
+        LuaExpr::TableExpr(table_expr) => table_expr.get_fields().any(|field| {
+            matches!(
+                field.get_field_key(),
+                Some(glua_parser::LuaIndexKey::Name(key)) if key.get_name_text() == "__index"
+            ) && matches!(
+                field.get_value_expr(),
+                Some(LuaExpr::NameExpr(name)) if name.get_name_text().as_deref() == Some("self")
+            )
+        }),
+        _ => false,
     };
-    let LuaExpr::NameExpr(_) = metatable else {
-        return None;
-    };
-
-    let decl_id = analyzer
-        .db
-        .get_reference_index()
-        .get_var_reference_decl(&analyzer.file_id, table_name.get_range())?;
-    let decl = analyzer.db.get_decl_index().get_decl(&decl_id)?;
-    if !decl.is_local() {
+    if !valid_metatable {
         return None;
     }
+
+    let local_name = match table {
+        LuaExpr::NameExpr(table_name) => {
+            let decl_id = analyzer
+                .db
+                .get_reference_index()
+                .get_var_reference_decl(&analyzer.file_id, table_name.get_range())?;
+            let decl = analyzer.db.get_decl_index().get_decl(&decl_id)?;
+            if !decl.is_local() {
+                return None;
+            }
+            Some(table_name.get_name_text()?)
+        }
+        // An inline literal can only transfer its own fields; an empty one
+        // transfers nothing, and recording a binding for it would still make
+        // the writing file re-derive whenever the metatable's file shifts.
+        LuaExpr::TableExpr(literal) if literal.get_fields().next().is_none() => return None,
+        LuaExpr::TableExpr(_) => None,
+        _ => return None,
+    };
 
     let table_range = resolve_metatable_backing_table(analyzer, table)?;
     let function_scope = analyzer
@@ -146,7 +167,7 @@ fn setmetatable_factory_binding(
         file_id: analyzer.file_id,
         table_range,
         metatable_range,
-        local_name: table_name.get_name_text()?,
+        local_name,
         call_position: call_expr.get_position(),
         function_scope,
     })

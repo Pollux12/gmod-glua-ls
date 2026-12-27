@@ -1004,11 +1004,17 @@ impl DebouncedAnalysis {
         if file_ids.is_empty() {
             return;
         }
+        // A newer edit can be scheduled after the completed slice took its
+        // input. Its blocked entry still protects the newest editor text.
+        // Follow refresh_dirty_state's pending -> reindexing lock order.
+        let pending = self.pending_files.lock().await;
         let mut reindexing = self.reindexing_files.lock().await;
         let mut blocked = self.blocked_documents.lock().await;
         for id in file_ids {
             reindexing.remove(id);
-            blocked.remove(id);
+            if !pending.contains(id) {
+                blocked.remove(id);
+            }
         }
     }
 
@@ -2792,6 +2798,39 @@ mod tests {
                 eq(true)
             )?;
             verify_that!(debounced_analysis.is_dirty(), eq(false))
+        })
+    }
+
+    #[gtest]
+    fn settling_previous_edit_cannot_release_a_newer_queued_edit() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should build");
+        runtime.block_on(async {
+            let debounce = test_debounced_analysis();
+            let edited = Uri::from_str("file:///workspace/edited.lua").expect("uri should parse");
+            let other = Uri::from_str("file:///workspace/other.lua").expect("uri should parse");
+            let (id, _) = debounce
+                .analysis
+                .write()
+                .await
+                .update_file_by_uri(&edited, Some("local value = 1".to_owned()))
+                .expect("initial file should be installed");
+
+            // First edit was taken and its slice is about to release the file.
+            debounce.schedule(id, edited.clone()).await;
+            assert!(debounce.pending_files.lock().await.remove(&id));
+            debounce.reindexing_files.lock().await.insert(id);
+
+            // A newly queued edit must stay blocked after the old release.
+            debounce.schedule(id, edited.clone()).await;
+            debounce.release_documents(&[id]).await;
+            verify_that!(debounce.file_is_answerable(&edited).await, eq(false))?;
+            verify_that!(debounce.file_is_answerable(&other).await, eq(true))?;
+
+            // Once the newer edit itself settles, requests are free to read.
+            assert!(debounce.pending_files.lock().await.remove(&id));
+            debounce.reindexing_files.lock().await.insert(id);
+            debounce.release_documents(&[id]).await;
+            verify_that!(debounce.file_is_answerable(&edited).await, eq(true))
         })
     }
 

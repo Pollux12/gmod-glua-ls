@@ -459,6 +459,7 @@ pub fn bind_decl_write(
     decl_id: LuaDeclId,
     type_cache: LuaTypeCache,
     write: DeclWrite,
+    read_fallback: bool,
 ) -> Option<()> {
     let DeclWrite {
         position,
@@ -469,6 +470,14 @@ pub fn bind_decl_write(
         fills_own_default,
     } = write;
     let type_owner = LuaTypeOwner::Decl(decl_id);
+    if read_fallback
+        && is_informative_type(type_cache.as_type())
+        && db
+            .get_type_index_mut()
+            .preserve_contextual_fallback(type_owner.clone(), type_cache.clone())
+    {
+        return Some(());
+    }
     let fallback = |db: &mut DbIndex, type_cache| {
         if resolved_initializer {
             bind_resolved_type(db, type_owner.clone(), type_cache)
@@ -1030,6 +1039,7 @@ snd = string.sub('x', 1)
                         may_narrow_uninformative: true,
                         resolved_initializer: false,
                     },
+                    false,
                 );
             };
             if loop_write_first {

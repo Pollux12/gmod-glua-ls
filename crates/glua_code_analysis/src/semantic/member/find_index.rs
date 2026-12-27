@@ -508,7 +508,7 @@ impl IndexLookup<'_> {
         };
         if let Some(index_item) = db.get_member_index().get_member_item(
             &crate::semantic::metatable_member_owner(db, metatable),
-            &LuaMemberKey::name("__index"),
+            &LuaMemberKey::metatable_index(),
         ) {
             let Ok(index_type) = index_item.resolve_type(db) else {
                 self.add(MetatableIndexField::Unknown);

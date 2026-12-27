@@ -1,12 +1,13 @@
 use glua_parser::{
-    BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexKey,
-    LuaTableExpr, LuaTableField, LuaVarExpr,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaClosureExpr,
+    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat, LuaTableExpr,
+    LuaTableField, LuaVarExpr,
 };
 
 use crate::semantic::semantic_decl_value;
 use crate::{
-    DbIndex, InFiled, InferFailReason, LuaDeclExtra, LuaInferCache, LuaInstanceType, LuaMemberKey,
-    LuaMemberOwner, LuaType, SemanticDeclLevel, infer_expr,
+    DbIndex, InFiled, InferFailReason, LuaDeclExtra, LuaDeclId, LuaInferCache, LuaInstanceType,
+    LuaMemberKey, LuaMemberOwner, LuaType, SemanticDeclLevel, infer_expr,
     semantic::{
         SemanticDeclGuard, get_member_value_expr, infer::InferResult, infer_expr_semantic_decl,
         member::find_members_with_key,
@@ -48,17 +49,19 @@ pub fn infer_setmetatable_call(
     };
     match &basic_table {
         LuaExpr::TableExpr(table_expr) => {
-            if table_expr.is_empty() && is_index {
-                return Ok(meta_type);
-            }
-
             if is_index {
+                let range = InFiled::new(cache.get_file_id(), table_expr.get_range());
+                if result_used_as_class(db, cache, &call_expr) {
+                    return Ok(LuaType::Instance(
+                        LuaInstanceType::with_kind(meta_type, range, crate::LuaInstanceKind::Copy)
+                            .into(),
+                    ));
+                }
+                if table_expr.is_empty() {
+                    return Ok(meta_type);
+                }
                 return Ok(LuaType::Instance(
-                    LuaInstanceType::new(
-                        meta_type,
-                        InFiled::new(cache.get_file_id(), table_expr.get_range()),
-                    )
-                    .into(),
+                    LuaInstanceType::new(meta_type, range).into(),
                 ));
             }
 
@@ -79,6 +82,315 @@ pub fn infer_setmetatable_call(
             }
 
             Ok(meta_type)
+        }
+    }
+}
+
+/// What a statement-form `setmetatable(target, mt)` does to `target`'s type.
+pub(crate) enum StatementMetatableType {
+    /// `mt` provides a supported `__index`; `target` reads through it from here on.
+    Narrowed(LuaType),
+    /// `mt` resolved and provides no usable `__index` (including `nil`, which
+    /// removes the metatable): inheritance from an earlier binding stops here.
+    NoIndex,
+}
+
+/// For statement-form `setmetatable(target, mt)`, the type `target` narrows to
+/// when `mt` provides a supported `__index`.
+pub(crate) fn infer_setmetatable_statement_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+) -> Option<StatementMetatableType> {
+    let arg_list = call_expr.get_args_list()?;
+    let mut args = arg_list.get_args();
+    let basic_table = args.next()?;
+    let metatable = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+
+    match infer_metatable_index_type(db, cache, metatable.clone()).ok()? {
+        MetatableIndex::Index(meta_type) => {
+            if meta_type.is_unknown() {
+                return None;
+            }
+            // The backing literal may come from an assignment rather than the
+            // declaration's initializer (`local T; T = {...}`), which the
+            // semantic-decl lookup cannot see. The target's flow type at the
+            // call still names it; without a range the narrowed type would
+            // drop the target's own members.
+            let range = resolve_table_backing_range(db, cache, &basic_table).or_else(|| {
+                infer_expr(db, cache, basic_table.clone())
+                    .ok()
+                    .and_then(|typ| match typ {
+                        LuaType::TableConst(range) => Some(range),
+                        LuaType::Instance(instance) => Some(instance.get_range().clone()),
+                        _ => None,
+                    })
+            });
+            if let Some(range) = range {
+                // Wrapping the target in an instance whose base embeds the
+                // resolved `__index` type re-embeds the whole previous
+                // structure at every level of a layered chain (exponential
+                // type growth) when that type is itself built from instances.
+                // Shallow index types (a class table, a generic table, an
+                // alias) keep the wrapper: structural checks read the target
+                // through its registered metatable binding, and literals
+                // carrying own members keep them. Deep index types read
+                // through the resolved type directly when the literal has no
+                // members of its own, or through the named metatable (reads
+                // resolve the index lazily per level via the binding) when
+                // it does.
+                let has_own_members = db
+                    .get_member_index()
+                    .get_members(&LuaMemberOwner::Element(range.clone()))
+                    .is_some_and(|members| !members.is_empty());
+                let deep = type_contains_instance(&meta_type);
+                if deep && !has_own_members {
+                    return Some(StatementMetatableType::Narrowed(meta_type));
+                }
+                let base = if deep {
+                    match &metatable {
+                        LuaExpr::TableExpr(literal) => LuaType::TableConst(InFiled::new(
+                            cache.get_file_id(),
+                            literal.get_range(),
+                        )),
+                        _ => infer_expr(db, cache, metatable)
+                            .ok()
+                            .filter(|typ| !typ.is_unknown())
+                            .unwrap_or_else(|| meta_type.clone()),
+                    }
+                } else {
+                    meta_type
+                };
+                return Some(StatementMetatableType::Narrowed(LuaType::Instance(
+                    LuaInstanceType::new(base, range).into(),
+                )));
+            }
+            Some(StatementMetatableType::Narrowed(meta_type))
+        }
+        MetatableIndex::NoIndex(meta_type) => {
+            (!meta_type.is_unknown()).then_some(StatementMetatableType::NoIndex)
+        }
+        MetatableIndex::Unresolved => None,
+    }
+}
+
+/// Whether `typ` contains an instance anywhere inside it (shared subtrees
+/// counted once). Used to keep statement narrowing from embedding a whole
+/// layered instance tree into the next level's base.
+fn type_contains_instance(typ: &LuaType) -> bool {
+    fn visit(typ: &LuaType, seen: &mut Vec<usize>) -> bool {
+        match typ {
+            LuaType::Instance(_) => true,
+            LuaType::Union(union) => {
+                let ptr = std::sync::Arc::as_ptr(union) as *const _ as usize;
+                if seen.contains(&ptr) {
+                    return false;
+                }
+                seen.push(ptr);
+                union.types().any(|arm| visit(arm, seen))
+            }
+            LuaType::MultiLineUnion(multi) => {
+                multi.get_unions().iter().any(|(arm, _)| visit(arm, seen))
+            }
+            LuaType::Intersection(intersection) => {
+                intersection.get_types().iter().any(|arm| visit(arm, seen))
+            }
+            LuaType::TypeGuard(inner) => visit(inner, seen),
+            LuaType::TableOf(inner) => visit(inner, seen),
+            _ => false,
+        }
+    }
+    visit(typ, &mut Vec::new())
+}
+
+fn result_used_as_class(db: &DbIndex, cache: &LuaInferCache, call_expr: &LuaCallExpr) -> bool {
+    let Some(holder) = call_expr.get_parent::<LuaStat>() else {
+        return false;
+    };
+    let Some(root) = call_expr.syntax().ancestors().last() else {
+        return false;
+    };
+    let file_id = cache.get_file_id();
+    let decl_used_as_class = |decl_id: LuaDeclId| {
+        db.get_reference_index()
+            .get_decl_references(&file_id, &decl_id)
+            .is_some_and(|references| {
+                references.cells.iter().any(|cell| {
+                    root.covering_element(cell.range)
+                        .parent()
+                        .and_then(LuaNameExpr::cast)
+                        .is_some_and(|use_| is_class_use(&use_))
+                })
+            })
+    };
+    match holder {
+        LuaStat::LocalStat(local_stat) => {
+            let Some(pos) = local_stat
+                .get_value_exprs()
+                .position(|expr| expr.syntax() == call_expr.syntax())
+            else {
+                return false;
+            };
+            let Some(name) = local_stat.get_local_name_list().nth(pos) else {
+                return false;
+            };
+            decl_used_as_class(LuaDeclId::new(file_id, name.get_position()))
+        }
+        LuaStat::AssignStat(assign_stat) => {
+            let (vars, exprs) = assign_stat.get_var_and_expr_list();
+            let Some(pos) = exprs
+                .iter()
+                .position(|expr| expr.syntax() == call_expr.syntax())
+            else {
+                return false;
+            };
+            let Some(LuaVarExpr::NameExpr(target)) = vars.get(pos) else {
+                return false;
+            };
+            if let Some(decl_id) = db
+                .get_reference_index()
+                .get_var_reference_decl(&file_id, target.get_range())
+                && db
+                    .get_decl_index()
+                    .get_decl(&decl_id)
+                    .is_some_and(|decl| decl.is_local())
+            {
+                return decl_used_as_class(decl_id);
+            }
+            let Some(name) = target.get_name_text() else {
+                return false;
+            };
+            root.descendants()
+                .filter_map(LuaNameExpr::cast)
+                .any(|use_| {
+                    use_.get_name_text() == Some(name.clone())
+                        && !db
+                            .get_reference_index()
+                            .get_var_reference_decl(&file_id, use_.get_range())
+                            .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
+                            .is_some_and(|decl| decl.is_local())
+                        && is_class_use(&use_)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_class_use(name: &LuaNameExpr) -> bool {
+    let Some(parent) = name.syntax().parent() else {
+        return false;
+    };
+    if let Some(index_expr) = LuaIndexExpr::cast(parent.clone()) {
+        if index_expr.get_parent::<LuaFuncStat>().is_some() {
+            return true;
+        }
+        return index_expr
+            .get_name_token()
+            .is_some_and(|key| key.get_name_text() == "__index")
+            && index_expr
+                .get_parent::<LuaAssignStat>()
+                .is_some_and(|assign| {
+                    assign
+                        .get_var_and_expr_list()
+                        .0
+                        .iter()
+                        .any(|var| var.syntax() == index_expr.syntax())
+                });
+    }
+    if let Some(arg_list) = LuaCallArgList::cast(parent)
+        && let Some(call) = arg_list.get_parent::<LuaCallExpr>()
+        && call.is_setmetatable()
+    {
+        return arg_list
+            .get_args()
+            .nth(1)
+            .is_some_and(|arg| arg.syntax() == name.syntax());
+    }
+    false
+}
+
+pub(crate) fn infer_metatable_index_of(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    metatable: LuaExpr,
+) -> Option<LuaType> {
+    match infer_metatable_index_type(db, cache, metatable).ok()? {
+        MetatableIndex::Index(index) => Some(index),
+        _ => None,
+    }
+}
+
+pub(crate) fn infer_instance_on_index(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_expr: &LuaCallExpr,
+    index: LuaType,
+    table: Option<InFiled<rowan::TextRange>>,
+    has_field_params: bool,
+) -> Option<LuaType> {
+    let call = InFiled::new(cache.get_file_id(), call_expr.get_range());
+    let index = match table {
+        Some(table)
+            if !index_chain_reaches(&index, &table)
+                && (has_field_params
+                    || db
+                        .get_member_index()
+                        .get_members(&LuaMemberOwner::Element(table.clone()))
+                        .is_some_and(|members| !members.is_empty())) =>
+        {
+            if has_field_params {
+                let inner = LuaType::Instance(LuaInstanceType::new(index, table).into());
+                return Some(LuaType::Instance(
+                    LuaInstanceType::with_kind(
+                        inner,
+                        call,
+                        if result_used_as_class(db, cache, call_expr) {
+                            crate::LuaInstanceKind::Copy
+                        } else {
+                            crate::LuaInstanceKind::Made
+                        },
+                    )
+                    .into(),
+                ));
+            }
+            LuaType::Instance(LuaInstanceType::new(index, table).into())
+        }
+        _ => index,
+    };
+    Some(
+        if result_used_as_class(db, cache, call_expr) && !index_chain_reaches(&index, &call) {
+            LuaType::Instance(
+                LuaInstanceType::with_kind(index, call, crate::LuaInstanceKind::Copy).into(),
+            )
+        } else {
+            index
+        },
+    )
+}
+
+fn index_chain_reaches(typ: &LuaType, range: &InFiled<rowan::TextRange>) -> bool {
+    // No length cap: instance bases are finite trees, and a repeated arc
+    // (a cycle) stops the walk instead of spinning.
+    let mut seen: Vec<usize> = Vec::new();
+    let mut current = typ;
+    loop {
+        match current {
+            LuaType::Instance(inst) => {
+                if inst.get_range() == range {
+                    return true;
+                }
+                let ptr = std::sync::Arc::as_ptr(inst) as *const _ as usize;
+                if seen.contains(&ptr) {
+                    return false;
+                }
+                seen.push(ptr);
+                current = inst.get_base();
+            }
+            LuaType::TableConst(table) => return table == range,
+            _ => return false,
         }
     }
 }
@@ -166,14 +478,16 @@ fn infer_metatable_index_type(
                 })
                 .or(inferred_type);
             if let Some(index_type) = index_type {
-                return Ok(match classify_metatable_index_candidate(&index_type) {
-                    MetatableIndexCandidate::Supported(index_type) => {
-                        MetatableIndex::Index(index_type)
-                    }
-                    MetatableIndexCandidate::Unsupported => {
-                        MetatableIndex::NoIndex(LuaType::Unknown)
-                    }
-                });
+                return Ok(
+                    match classify_inline_metatable_index_candidate(&index_type) {
+                        MetatableIndexCandidate::Supported(index_type) => {
+                            MetatableIndex::Index(index_type)
+                        }
+                        MetatableIndexCandidate::Unsupported => {
+                            MetatableIndex::NoIndex(LuaType::Unknown)
+                        }
+                    },
+                );
             }
         }
     }
@@ -193,7 +507,7 @@ fn infer_metatable_index_type(
 
     // Every `__index` writer, so writers that disagree are seen to disagree.
     if let Some(meta_members) =
-        find_members_with_key(db, &meta_type, LuaMemberKey::name("__index"), true)
+        find_members_with_key(db, &meta_type, LuaMemberKey::metatable_index(), true)
     {
         let mut index_types = Vec::with_capacity(meta_members.len());
         for meta_member in meta_members {
@@ -391,7 +705,7 @@ fn exact_table_index_type(
         _ => return ExactMetatableIndexType::None,
     };
     let owner = LuaMemberOwner::Element(table_range.clone());
-    let key = LuaMemberKey::name("__index");
+    let key = LuaMemberKey::metatable_index();
     // The writers a reader at the call sees: a later plain write in the same
     // file has replaced the earlier ones by then.
     let mut member_ids = crate::LuaMemberIndexItem::Many(
@@ -515,6 +829,31 @@ fn last_table_literal_index_value(table: &LuaTableExpr) -> Option<LuaExpr> {
         };
         is_index.then(|| field.get_value_expr()).flatten()
     })
+}
+
+/// Inline literal `__index` values may be a union of tables (`flag and A or B`):
+/// every non-nil arm is a supported index, and the arms union together. The
+/// writers path keeps `classify_metatable_index_candidate`, which requires the
+/// arms to agree because writers that disagree are seen to disagree.
+fn classify_inline_metatable_index_candidate(typ: &LuaType) -> MetatableIndexCandidate {
+    match typ {
+        LuaType::Union(union) => {
+            let mut supported_types = Vec::new();
+            for arm in union.types().filter(|typ| !typ.is_nil()) {
+                match classify_inline_metatable_index_candidate(arm) {
+                    MetatableIndexCandidate::Supported(typ) => supported_types.push(typ),
+                    MetatableIndexCandidate::Unsupported => {
+                        return MetatableIndexCandidate::Unsupported;
+                    }
+                }
+            }
+            if supported_types.is_empty() {
+                return MetatableIndexCandidate::Unsupported;
+            }
+            MetatableIndexCandidate::Supported(LuaType::from_vec(supported_types))
+        }
+        _ => classify_metatable_index_candidate(typ),
+    }
 }
 
 pub(crate) fn classify_metatable_index_candidate(typ: &LuaType) -> MetatableIndexCandidate {

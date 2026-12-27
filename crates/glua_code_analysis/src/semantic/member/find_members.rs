@@ -166,6 +166,9 @@ struct FindMembersContext {
     dynamic_fields: bool,
     /// Whether the lookup reached the current class from one of its subclasses.
     inherited: bool,
+    /// Table literals whose metatable this lookup already followed, so a
+    /// cyclic `__index` chain lists each provider once.
+    visited_metatable_tables: Vec<crate::InFiled<rowan::TextRange>>,
 }
 
 impl FindMembersContext {
@@ -178,6 +181,7 @@ impl FindMembersContext {
             caller_position: None,
             dynamic_fields: true,
             inherited: false,
+            visited_metatable_tables: Vec::new(),
         }
     }
 
@@ -194,6 +198,7 @@ impl FindMembersContext {
             caller_position: None,
             dynamic_fields: true,
             inherited: false,
+            visited_metatable_tables: Vec::new(),
         }
     }
 
@@ -211,6 +216,7 @@ impl FindMembersContext {
             caller_position: Some(caller_position),
             dynamic_fields: true,
             inherited: false,
+            visited_metatable_tables: Vec::new(),
         }
     }
 
@@ -223,6 +229,7 @@ impl FindMembersContext {
             caller_position: self.caller_position,
             dynamic_fields: self.dynamic_fields,
             inherited: self.inherited,
+            visited_metatable_tables: self.visited_metatable_tables.clone(),
         }
     }
 
@@ -235,6 +242,7 @@ impl FindMembersContext {
             caller_position: self.caller_position,
             dynamic_fields: self.dynamic_fields,
             inherited: self.inherited,
+            visited_metatable_tables: self.visited_metatable_tables.clone(),
         }
     }
 
@@ -300,6 +308,59 @@ struct DynamicFieldAccessSite {
     in_function: bool,
 }
 
+/// A statement-bound metatable contributes its `__index` providers after the
+/// table's own members, the same fallback value reads use. `id` is the table
+/// literal the binding is registered for, whether reached as a plain table or
+/// as an instance's own range.
+fn append_bound_metatable_members(
+    db: &DbIndex,
+    ctx: &FindMembersContext,
+    id: &crate::InFiled<rowan::TextRange>,
+    filter: &FindMemberFilter,
+    members: &mut Vec<LuaMemberInfo>,
+) {
+    if !should_stop_collecting(members.len(), filter)
+        && !matches!(
+            filter,
+            FindMemberFilter::ByKey { member_key, .. }
+                if *member_key == LuaMemberKey::metatable_index()
+        )
+        && let Some(metatable_range) = db.get_metatable_index().get(id)
+        && metatable_range != id
+        && !ctx.visited_metatable_tables.contains(id)
+    {
+        let mut next_ctx = ctx.clone();
+        next_ctx.infer_guard = ctx.infer_guard.fork();
+        next_ctx.visited_metatable_tables.push(id.clone());
+        let meta_type = LuaType::TableConst(metatable_range.clone());
+        if let Some(index_members) = find_members_guard(
+            db,
+            &meta_type,
+            &next_ctx,
+            &FindMemberFilter::ByKey {
+                member_key: LuaMemberKey::metatable_index(),
+                find_all: true,
+            },
+        ) {
+            for index_member in index_members {
+                if let crate::semantic::infer::MetatableIndexCandidate::Supported(index_type) =
+                    crate::semantic::infer::classify_metatable_index_candidate(&index_member.typ)
+                {
+                    let index_type = next_ctx.instantiate_type(db, &index_type);
+                    if let Some(inherited_members) =
+                        find_members_guard(db, &index_type, &next_ctx, filter)
+                    {
+                        members.extend(inherited_members);
+                        if should_stop_collecting(members.len(), filter) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn find_members_guard(
     db: &DbIndex,
     prefix_type: &LuaType,
@@ -312,6 +373,7 @@ fn find_members_guard(
             let mut members =
                 find_owner_members(db, ctx, &member_owner, filter).unwrap_or_default();
             append_dynamic_fields_for_table(db, ctx, id, &mut members, filter);
+            append_bound_metatable_members(db, ctx, id, filter, &mut members);
             Some(members)
         }
         LuaType::TableGeneric(table_type) => {
@@ -1088,9 +1150,18 @@ fn find_instance_members(
     }
 
     let origin_type = ctx.instantiate_type(db, inst.get_base());
-    if let Some(origin_members) = find_members_guard(db, &origin_type, ctx, filter) {
+    let origin_ctx = if inst.get_kind() == crate::LuaInstanceKind::Made {
+        ctx.inherited()
+    } else {
+        ctx.clone()
+    };
+    if !crate::semantic::infer::instance_base_is_own_metatable(db, inst)
+        && let Some(origin_members) = find_members_guard(db, &origin_type, &origin_ctx, filter)
+    {
         members.extend(origin_members);
     }
+
+    append_bound_metatable_members(db, ctx, range, filter, &mut members);
 
     Some(members)
 }

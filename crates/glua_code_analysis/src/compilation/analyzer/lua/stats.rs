@@ -10,7 +10,7 @@ use crate::{
         unresolve::{UnResolveDecl, UnResolveMember},
     },
     db_index::{
-        LuaDeclId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberOwner, LuaType,
+        LuaDeclId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberOwner, LuaType, derivation,
         member_id_sort_key,
     },
     semantic::{merge_open_table_types, pairs_iter_value_registry_path, remove_false_or_nil},
@@ -88,6 +88,7 @@ pub fn analyze_local_stat(analyzer: &mut LuaAnalyzer, local_stat: LuaLocalStat) 
             continue;
         }
 
+        let _rhs_guard = derivation::set_rhs_read_fallback();
         match analyzer.infer_expr(&expr) {
             Ok(mut expr_type) => {
                 if let LuaType::Variadic(multi) = expr_type {
@@ -157,6 +158,7 @@ pub fn analyze_local_stat(analyzer: &mut LuaAnalyzer, local_stat: LuaLocalStat) 
                 let retry_uninformative = should_retry_uninformative_initializer(&expr, &expr_type);
                 let write = initializer_decl_write(analyzer, decl_id, &expr);
                 analyzer.write(StatementWrite::BindDeclWrite {
+                    read_fallback: derivation::rhs_read_fallback(),
                     decl_id,
                     cache: LuaTypeCache::InferType(expr_type),
                     write,
@@ -207,6 +209,7 @@ pub fn analyze_local_stat(analyzer: &mut LuaAnalyzer, local_stat: LuaLocalStat) 
         let last_expr = expr_list.last();
         if let Some(last_expr) = last_expr {
             let last_expr_is_call = matches!(last_expr, LuaExpr::CallExpr(_));
+            let _rhs_guard = derivation::set_rhs_read_fallback();
             match analyzer.infer_expr(last_expr) {
                 Ok(last_expr_type) => {
                     if let LuaType::Variadic(variadic) = last_expr_type {
@@ -218,6 +221,7 @@ pub fn analyze_local_stat(analyzer: &mut LuaAnalyzer, local_stat: LuaLocalStat) 
                             let ret_type = ret_type.cloned().unwrap_or(LuaType::Nil);
                             let write = initializer_decl_write(analyzer, decl_id, last_expr);
                             analyzer.write(StatementWrite::BindDeclWrite {
+                                read_fallback: derivation::rhs_read_fallback(),
                                 decl_id,
                                 cache: LuaTypeCache::InferType(ret_type),
                                 write,
@@ -238,6 +242,7 @@ pub fn analyze_local_stat(analyzer: &mut LuaAnalyzer, local_stat: LuaLocalStat) 
                             };
                             let write = initializer_decl_write(analyzer, decl_id, last_expr);
                             analyzer.write(StatementWrite::BindDeclWrite {
+                                read_fallback: derivation::rhs_read_fallback(),
                                 decl_id,
                                 cache: LuaTypeCache::InferType(typ),
                                 write,
@@ -254,6 +259,7 @@ pub fn analyze_local_stat(analyzer: &mut LuaAnalyzer, local_stat: LuaLocalStat) 
                         if last_expr_is_call {
                             let write = initializer_decl_write(analyzer, decl_id, last_expr);
                             analyzer.write(StatementWrite::BindDeclWrite {
+                                read_fallback: derivation::rhs_read_fallback(),
                                 decl_id,
                                 cache: LuaTypeCache::InferType(LuaType::Unknown),
                                 write,
@@ -840,7 +846,11 @@ fn publish_initializer_fact(analyzer: &mut LuaAnalyzer, decl_id: LuaDeclId, expr
         },
         _ => fact,
     };
-    analyzer.write(StatementWrite::PublishInitializerFact { decl_id, fact });
+    analyzer.write(StatementWrite::PublishInitializerFact {
+        decl_id,
+        fact,
+        read_fallback: derivation::rhs_read_fallback(),
+    });
 }
 
 pub fn analyze_assign_stat(analyzer: &mut LuaAnalyzer, assign_stat: LuaAssignStat) -> Option<()> {
@@ -913,6 +923,7 @@ pub fn analyze_assign_stat(analyzer: &mut LuaAnalyzer, assign_stat: LuaAssignSta
             continue;
         }
 
+        let _rhs_guard = derivation::set_rhs_read_fallback();
         let expr_type = match declared_empty_table_type
             .map(Ok)
             .unwrap_or_else(|| analyzer.infer_expr(expr))
@@ -1776,6 +1787,7 @@ fn assign_merge_type_owner_and_expr_type(
     match &type_owner {
         LuaTypeOwner::Decl(decl_id) => {
             analyzer.write(StatementWrite::BindDeclWrite {
+                read_fallback: derivation::rhs_read_fallback(),
                 decl_id: *decl_id,
                 cache: LuaTypeCache::InferType(expr_type),
                 write,

@@ -21,13 +21,58 @@ pub fn synthesize_setmetatable_factory_members(db: &mut DbIndex, file_ids: &[Fil
     bindings.sort_by_key(|binding| (binding.file_id.id, u32::from(binding.call_position)));
 
     for binding in bindings {
+        let Some(class_owner) = resolve_factory_target_owner(db, &binding) else {
+            continue;
+        };
         let Some(member_ids) = transferable_factory_member_ids(db, &binding) else {
             continue;
         };
-        let class_owner = crate::semantic::metatable_member_owner(db, &binding.metatable_range);
         for member_id in member_ids {
             add_member(db, class_owner.clone(), member_id);
         }
+    }
+}
+
+fn resolve_factory_target_owner(
+    db: &DbIndex,
+    binding: &SetmetatableFactoryBinding,
+) -> Option<LuaMemberOwner> {
+    if metatable_has_self_index(db, binding) {
+        return Some(crate::semantic::metatable_member_owner(
+            db,
+            &binding.metatable_range,
+        ));
+    }
+
+    let owner = LuaMemberOwner::Element(binding.metatable_range.clone());
+    let key = LuaMemberKey::metatable_index();
+    let members = db
+        .get_member_index()
+        .get_current_owner_members_for_key(&owner, &key);
+    let [member] = members.as_slice() else {
+        return None;
+    };
+    let index_type = db
+        .get_type_index()
+        .get_type_cache(&member.get_id().into())?
+        .as_type();
+    match index_type {
+        LuaType::Def(type_id) | LuaType::Ref(type_id) => {
+            Some(LuaMemberOwner::Type(type_id.clone()))
+        }
+        LuaType::TableConst(table_range) => {
+            Some(crate::semantic::metatable_member_owner(db, table_range))
+        }
+        LuaType::Instance(inst) => match inst.get_base() {
+            LuaType::Def(type_id) | LuaType::Ref(type_id) => {
+                Some(LuaMemberOwner::Type(type_id.clone()))
+            }
+            LuaType::TableConst(table_range) => {
+                Some(crate::semantic::metatable_member_owner(db, table_range))
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -35,9 +80,6 @@ fn transferable_factory_member_ids(
     db: &DbIndex,
     binding: &SetmetatableFactoryBinding,
 ) -> Option<Vec<LuaMemberId>> {
-    if !metatable_has_self_index(db, binding) {
-        return None;
-    }
     if factory_local_has_blocking_write_or_alias(db, binding) {
         return None;
     }
@@ -49,23 +91,20 @@ fn transferable_factory_member_ids(
     for member in members {
         let member_id = member.get_id();
         let member_position = member_id.get_position();
-        if member_id.file_id != binding.file_id || member_position >= binding.call_position {
+        let in_constructor = binding.table_range.value.contains(member_position);
+        if member_id.file_id != binding.file_id
+            || (!in_constructor && member_position >= binding.call_position)
+        {
             continue;
         }
 
         let member_scope = db.get_member_index().member_function_scope_range(member_id);
-        let in_constructor = binding.table_range.value.contains(member_position);
         let direct_member = in_constructor
-            || member_defined_via_variable_strict(
-                db,
-                binding.file_id,
-                member_position,
-                binding.local_name.as_str(),
-            );
+            || binding.local_name.as_deref().is_some_and(|local_name| {
+                member_defined_via_variable_strict(db, binding.file_id, member_position, local_name)
+            });
 
         if !direct_member || (!in_constructor && member_scope != Some(binding.function_scope)) {
-            // Any field collected for the factory table through an alias or a
-            // nested closure makes the constructor ambiguous. Transfer nothing.
             return None;
         }
 
@@ -79,7 +118,7 @@ fn transferable_factory_member_ids(
 
 fn metatable_has_self_index(db: &DbIndex, binding: &SetmetatableFactoryBinding) -> bool {
     let owner = crate::semantic::metatable_member_owner(db, &binding.metatable_range);
-    let key = LuaMemberKey::name("__index");
+    let key = LuaMemberKey::metatable_index();
     db.get_member_index()
         .get_current_owner_members_for_key(&owner, &key)
         .into_iter()
@@ -108,6 +147,9 @@ fn factory_local_has_blocking_write_or_alias(
     db: &DbIndex,
     binding: &SetmetatableFactoryBinding,
 ) -> bool {
+    let Some(local_name) = binding.local_name.as_deref() else {
+        return false;
+    };
     let Some(tree) = db.get_vfs().get_syntax_tree(&binding.file_id) else {
         return true;
     };
@@ -118,16 +160,10 @@ fn factory_local_has_blocking_write_or_alias(
             continue;
         }
         let (vars, exprs) = assign_stat.get_var_and_expr_list();
-        if vars
-            .iter()
-            .any(|var| var_is_name(var, binding.local_name.as_str()))
-        {
+        if vars.iter().any(|var| var_is_name(var, local_name)) {
             return true;
         }
-        if exprs
-            .iter()
-            .any(|expr| expr_is_name(expr, binding.local_name.as_str()))
-        {
+        if exprs.iter().any(|expr| expr_is_name(expr, local_name)) {
             return true;
         }
     }
@@ -138,7 +174,7 @@ fn factory_local_has_blocking_write_or_alias(
         }
         if local_stat
             .get_value_exprs()
-            .any(|expr| expr_is_name(&expr, binding.local_name.as_str()))
+            .any(|expr| expr_is_name(&expr, local_name))
         {
             return true;
         }

@@ -18,8 +18,9 @@ pub(crate) mod unresolve;
 
 pub(crate) use call_site_params::{CallbackArg, CallbackParamsQuery, ReceiverAuthorityQuery};
 pub(crate) use common::{
-    is_falsy_literal_expr, is_nil_literal_expr, is_presence_tested, settled_covers_cached_type,
-    settled_extends_cached_classes, union_widens_cached_type, widen_mutable_decl_literal,
+    expr_expands_to_fill_slots, is_falsy_literal_expr, is_nil_literal_expr, is_presence_tested,
+    settled_covers_cached_type, settled_extends_cached_classes, union_widens_cached_type,
+    widen_mutable_decl_literal,
 };
 pub(crate) use decl::stats::assign_stat_var_carries_doc_type;
 pub(crate) use dynamic_field::is_provably_builtin_iterator_call;

@@ -32,7 +32,8 @@ use crate::{
     },
     db_index::{
         BASE_CLASS_ATTRIBUTE, LuaFunctionType, LuaMemberFeature, LuaMemberOwner, LuaOutParamRoot,
-        LuaSignature, LuaSignatureId, SpecialCallFact, derivation::StageRule,
+        LuaSignature, LuaSignatureId, SpecialCallFact,
+        derivation::{self, StageRule},
     },
     find_members_with_key, humanize_type,
     semantic::{
@@ -58,7 +59,11 @@ pub fn try_resolve_decl(
         return Err(InferFailReason::FieldNotFound);
     }
 
-    let expr_type = infer_expr(db, cache, expr.clone())?;
+    let (expr_type, read_fallback) = {
+        let _rhs_guard = derivation::set_rhs_read_fallback();
+        let expr_type = infer_expr(db, cache, expr.clone())?;
+        (expr_type, derivation::rhs_read_fallback())
+    };
     let decl_id = decl.decl_id;
     let expr_type = match &expr_type {
         LuaType::Variadic(multi) => multi
@@ -109,7 +114,13 @@ pub fn try_resolve_decl(
         ),
     };
     writes.push(move |db, _| {
-        bind_decl_write(db, decl_id, LuaTypeCache::InferType(expr_type), write);
+        bind_decl_write(
+            db,
+            decl_id,
+            LuaTypeCache::InferType(expr_type),
+            write,
+            read_fallback,
+        );
     });
     Ok(())
 }
