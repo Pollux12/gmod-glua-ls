@@ -157,6 +157,17 @@ fn maybe_field_exist_narrow(
         return Ok(ResultTypeOrContinue::Result(left_type));
     }
 
+    // An exact tuple read from this panel instance already explains the guard.
+    // Leave nominal panel fields to the usual subtype narrowing.
+    if matches!(condition_flow, InferConditionFlow::TrueCondition)
+        && matches!(left_type, LuaType::Instance(_))
+        && is_vgui_instance(db, &left_type)
+        && infer_field_guard_member(db, cache, &left_type, &member_key, index.clone())
+            .is_ok_and(|field| matches!(remove_false_or_nil(field), LuaType::Tuple(_)))
+    {
+        return Ok(ResultTypeOrContinue::Result(left_type));
+    }
+
     let Some(candidates) =
         collect_field_exist_narrow_candidates(db, cache, &left_type, &member_key, &index)
     else {
@@ -477,6 +488,19 @@ fn collect_field_exist_narrow_candidates(
     }
 
     (!candidates.is_empty()).then_some(candidates)
+}
+
+fn is_vgui_instance(db: &DbIndex, mut typ: &LuaType) -> bool {
+    while let LuaType::Instance(instance) = typ {
+        typ = instance.get_base();
+    }
+    match typ {
+        LuaType::Ref(id) | LuaType::Def(id) => {
+            crate::semantic::infer::infer_name::type_decl_is_vgui_panel(db, id, 0)
+                || db.get_gmod_class_metadata_index().has_vgui_panel(id.get_name())
+        }
+        _ => false,
+    }
 }
 
 fn collect_antecedent_nominal_arms(left_type: &LuaType) -> Vec<LuaType> {

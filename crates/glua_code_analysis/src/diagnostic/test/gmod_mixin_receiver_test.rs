@@ -749,8 +749,9 @@ mod tests {
     /// Either compiled mixin may be the one dispatched, so each runs with the
     /// panel as its receiver.
     #[test]
-    fn either_compilefile_target_receives_the_dispatch_receiver() {
+    fn conditional_exact_compilefile_targets_receive_dispatch_receiver() {
         let mut ws = gmod_workspace();
+        ws.enable_check(DiagnosticCode::InferUnknown);
         let _file_ids = ws.def_files(vec![
             (
                 "lua/mixins/compiled_first.lua",
@@ -796,7 +797,215 @@ mod tests {
             "lua/mixins/compiled_first.lua",
             "lua/mixins/compiled_second.lua",
         ] {
-            assert!(has_inferred_receiver(&ws, file_id(&ws, path), "MIXIN.Run"));
+            assert!(
+                has_inferred_receiver(&ws, file_id(&ws, path), "MIXIN.Run"),
+                "the reachable exact load target {path} needs the dispatch receiver"
+            );
+            assert!(!has_undefined_method(&ws, file_id(&ws, path)));
+        }
+
+        let caller = file_id(&ws, "lua/autorun/compiled_ambiguous_consumer.lua");
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(caller, CancellationToken::new())
+            .unwrap_or_default();
+        let usage_code =
+            NumberOrString::String(DiagnosticCode::InferUnknown.get_name().to_string());
+        let advisories: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code.as_ref() == Some(&usage_code))
+            .collect();
+        assert_eq!(advisories.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn conditional_exact_include_targets_receive_dispatch_receiver() {
+        let mut ws = gmod_workspace();
+        ws.enable_check(DiagnosticCode::InferUnknown);
+        let _file_ids = ws.def_files(vec![
+            (
+                "lua/mixins/compiled_first.lua",
+                r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+            ),
+            (
+                "lua/mixins/compiled_second.lua",
+                r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+            ),
+            (
+                "lua/autorun/compiled_ambiguous_consumer.lua",
+                r#"
+                local PANEL = {}
+                function PANEL:ProvidedByReceiver() end
+                function PANEL:Load(useFirst)
+                    if useFirst then
+                        self.Mixin = include("mixins/compiled_first.lua")
+                    else
+                        self.Mixin = include("mixins/compiled_second.lua")
+                    end
+                end
+                function PANEL:Dispatch(name)
+                    local callback = self.Mixin[name]
+                    callback(self)
+                    callback(self)
+                end
+                "#,
+            ),
+        ]);
+
+        for path in [
+            "lua/mixins/compiled_first.lua",
+            "lua/mixins/compiled_second.lua",
+        ] {
+            assert!(
+                has_inferred_receiver(&ws, file_id(&ws, path), "MIXIN.Run"),
+                "the reachable exact load target {path} needs the dispatch receiver"
+            );
+            assert!(!has_undefined_method(&ws, file_id(&ws, path)));
+        }
+
+        let caller = file_id(&ws, "lua/autorun/compiled_ambiguous_consumer.lua");
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(caller, CancellationToken::new())
+            .unwrap_or_default();
+        let usage_code =
+            NumberOrString::String(DiagnosticCode::InferUnknown.get_name().to_string());
+        let advisories: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code.as_ref() == Some(&usage_code))
+            .collect();
+        assert_eq!(advisories.len(), 2, "{diagnostics:?}");
+        assert_ne!(advisories[0].range, advisories[1].range);
+    }
+
+    #[test]
+    fn an_impossible_compilefile_branch_does_not_receive_dispatch_receiver() {
+        let mut ws = gmod_workspace();
+        let _file_ids = ws.def_files(vec![
+            (
+                "lua/mixins/compiled_first.lua",
+                r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+            ),
+            (
+                "lua/mixins/compiled_second.lua",
+                r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+            ),
+            (
+                "lua/autorun/compiled_ambiguous_consumer.lua",
+                r#"
+                local PANEL = {}
+                function PANEL:ProvidedByReceiver() end
+                function PANEL:Load(useFirst)
+                    if false then
+                        self.Mixin = CompileFile("mixins/compiled_first.lua")()
+                    else
+                        self.Mixin = CompileFile("mixins/compiled_second.lua")()
+                    end
+                end
+                function PANEL:Dispatch(name)
+                    local callback = self.Mixin[name]
+                    callback(self)
+                end
+                "#,
+            ),
+        ]);
+
+        assert!(!has_inferred_receiver(
+            &ws,
+            file_id(&ws, "lua/mixins/compiled_first.lua"),
+            "MIXIN.Run"
+        ));
+    }
+
+    #[test]
+    fn a_reassigned_compilefile_branch_guard_keeps_the_unreachable_target_uninferred() {
+        for (flag, chosen, rejected) in [
+            (
+                "false",
+                "lua/mixins/compiled_second.lua",
+                "lua/mixins/compiled_first.lua",
+            ),
+            (
+                "true",
+                "lua/mixins/compiled_first.lua",
+                "lua/mixins/compiled_second.lua",
+            ),
+        ] {
+            let consumer = format!(
+                r#"
+                local PANEL = {{}}
+                function PANEL:ProvidedByReceiver() end
+                function PANEL:Load(useFirst)
+                    useFirst = {flag}
+                    if useFirst then
+                        self.Mixin = CompileFile("mixins/compiled_first.lua")()
+                    else
+                        self.Mixin = CompileFile("mixins/compiled_second.lua")()
+                    end
+                end
+                function PANEL:Dispatch(name)
+                    local callback = self.Mixin[name]
+                    callback(self)
+                end
+                "#
+            );
+            let mut ws = gmod_workspace();
+            let _file_ids = ws.def_files(vec![
+                (
+                    "lua/mixins/compiled_first.lua",
+                    r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+                ),
+                (
+                    "lua/mixins/compiled_second.lua",
+                    r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:ProvidedByReceiver()
+                end
+                return MIXIN
+                "#,
+                ),
+                ("lua/autorun/compiled_ambiguous_consumer.lua", &consumer),
+            ]);
+
+            assert!(
+                has_inferred_receiver(&ws, file_id(&ws, chosen), "MIXIN.Run"),
+                "{flag}: {chosen}"
+            );
+            assert!(
+                !has_inferred_receiver(&ws, file_id(&ws, rejected), "MIXIN.Run"),
+                "{flag}: {rejected}"
+            );
         }
     }
 
@@ -1527,7 +1736,113 @@ mod tests {
     /// The mixin method runs with the panel whenever the branch that replaces
     /// the callback is not taken.
     #[test]
-    fn conditionally_reassigned_callback_does_not_receive_dispatch_receiver() {
+    fn a_conditionally_replaced_callback_still_receives_the_dispatch_receiver() {
+        let mut ws = gmod_workspace();
+        let _file_ids = ws.def_files(vec![
+            (
+                "lua/mixins/conditional_callback.lua",
+                r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:OnlyOnReceiver()
+                end
+                return MIXIN
+                "#,
+            ),
+            (
+                "lua/autorun/conditional_callback_consumer.lua",
+                r#"
+                local PANEL = {}
+                function PANEL:OnlyOnReceiver() end
+                function PANEL:Load()
+                    self.Selected = include("mixins/conditional_callback.lua")
+                end
+                function PANEL:Dispatch(name, replace)
+                    local callback = self.Selected[name]
+                    if replace then
+                        callback = function(self)
+                            self:OnlyOnReceiver()
+                        end
+                    end
+                    callback(self)
+                end
+                "#,
+            ),
+        ]);
+
+        assert!(has_inferred_receiver(
+            &ws,
+            file_id(&ws, "lua/mixins/conditional_callback.lua"),
+            "MIXIN.Run"
+        ));
+        assert!(!has_undefined_method(
+            &ws,
+            file_id(&ws, "lua/mixins/conditional_callback.lua"),
+        ));
+
+        let consumer = file_id(&ws, "lua/autorun/conditional_callback_consumer.lua");
+        let db = ws.analysis.compilation.get_db();
+        let root = db
+            .get_vfs()
+            .get_syntax_tree(&consumer)
+            .unwrap()
+            .get_red_root();
+        let replacement = root
+            .descendants()
+            .filter_map(LuaClosureExpr::cast)
+            .find(|closure| closure.get_parent::<glua_parser::LuaAssignStat>().is_some())
+            .expect("replacement closure");
+        let signature_id = crate::LuaSignatureId::from_closure(consumer, &replacement);
+        assert!(has_inferred_param(&ws, signature_id, 0));
+        assert!(!has_undefined_method(&ws, consumer));
+    }
+
+    /// The mixin method runs with the panel whenever the loop that replaces the
+    /// callback runs no iterations.
+    #[test]
+    fn a_callback_replaced_in_a_known_taken_branch_keeps_no_original_receiver() {
+        let mut ws = gmod_workspace();
+        let _file_ids = ws.def_files(vec![
+            (
+                "lua/mixins/conditional_callback.lua",
+                r#"
+                local MIXIN = {}
+                function MIXIN:Run()
+                    self:OnlyOnReceiver()
+                end
+                return MIXIN
+                "#,
+            ),
+            (
+                "lua/autorun/conditional_callback_consumer.lua",
+                r#"
+                local PANEL = {}
+                function PANEL:OnlyOnReceiver() end
+                function PANEL:Load()
+                    self.Selected = include("mixins/conditional_callback.lua")
+                end
+                function PANEL:Dispatch(name, replace)
+                    local callback = self.Selected[name]
+                    if true then
+                        callback = function() end
+                    end
+                    callback(self)
+                end
+                "#,
+            ),
+        ]);
+
+        assert!(!has_inferred_receiver(
+            &ws,
+            file_id(&ws, "lua/mixins/conditional_callback.lua"),
+            "MIXIN.Run"
+        ));
+    }
+
+    /// The mixin method runs with the panel whenever the closure that replaces
+    /// the callback is not called.
+    #[test]
+    fn a_callback_replaced_in_both_branches_keeps_no_original_receiver() {
         let mut ws = gmod_workspace();
         let _file_ids = ws.def_files(vec![
             (
@@ -1552,6 +1867,8 @@ mod tests {
                     local callback = self.Selected[name]
                     if replace then
                         callback = function() end
+                    else
+                        callback = function() end
                     end
                     callback(self)
                 end
@@ -1566,14 +1883,39 @@ mod tests {
         ));
     }
 
-    /// The mixin method runs with the panel whenever the loop that replaces the
-    /// callback runs no iterations.
-    #[test]
-    fn loop_reassigned_callback_does_not_receive_dispatch_receiver() {
+    fn assert_receiver_after_callback_loop(setup: &str, limit: &str, prep: &str, expected: bool) {
+        let body = format!(
+            r#"
+                {setup}
+                local callback = self.Selected[name]
+                for _ = 1, {limit} do
+                    callback = function() end
+                end
+                callback(self)
+            "#,
+        );
+        assert_loop_dispatch_receiver(&body, prep, expected);
+    }
+
+    fn assert_loop_dispatch_receiver(body: &str, prep: &str, expected: bool) {
         let mut ws = gmod_workspace();
-        let _file_ids = ws.def_files(vec![
+        let mixin_path = "lua/mixins/loop_callback.lua";
+        let consumer = format!(
+            r#"
+                local PANEL = {{}}
+                function PANEL:OnlyOnReceiver() end
+                function PANEL:Load()
+                    self.Selected = include("mixins/loop_callback.lua")
+                end
+                {prep}
+                function PANEL:Dispatch(name, count)
+                    {body}
+                end
+            "#,
+        );
+        ws.def_files(vec![
             (
-                "lua/mixins/loop_callback.lua",
+                mixin_path,
                 r#"
                 local MIXIN = {}
                 function MIXIN:Run()
@@ -1582,40 +1924,84 @@ mod tests {
                 return MIXIN
                 "#,
             ),
-            (
-                "lua/autorun/loop_callback_consumer.lua",
-                r#"
-                local PANEL = {}
-                function PANEL:OnlyOnReceiver() end
-                function PANEL:Load()
-                    self.Selected = include("mixins/loop_callback.lua")
-                end
-                function PANEL:Dispatch(name, count)
-                    local callback = self.Selected[name]
-                    for _ = 1, count do
-                        callback = function() end
-                    end
-                    callback(self)
-                end
-                "#,
-            ),
+            ("lua/autorun/loop_callback_consumer.lua", consumer.as_str()),
         ]);
-
-        assert!(!has_inferred_receiver(
-            &ws,
-            file_id(&ws, "lua/mixins/loop_callback.lua"),
-            "MIXIN.Run"
-        ));
+        let mixin = file_id(&ws, mixin_path);
+        assert_eq!(has_inferred_receiver(&ws, mixin, "MIXIN.Run"), expected);
+        assert_eq!(has_undefined_method(&ws, mixin), !expected);
     }
 
-    /// The mixin method runs with the panel whenever the closure that replaces
-    /// the callback is not called.
     #[test]
-    fn captured_callback_reassignment_does_not_receive_dispatch_receiver() {
+    fn a_callback_a_loop_may_replace_still_receives_the_dispatch_receiver() {
+        assert_receiver_after_callback_loop("", "count", "", true);
+    }
+
+    #[test]
+    fn a_zero_iteration_callback_loop_preserves_the_dispatch_receiver() {
+        assert_receiver_after_callback_loop("", "0", "", true);
+    }
+
+    #[test]
+    fn a_definitely_nonempty_callback_loop_does_not_preserve_the_dispatch_receiver() {
+        assert_receiver_after_callback_loop("", "2", "", false);
+        assert_receiver_after_callback_loop("", "1", "", false);
+        assert_receiver_after_callback_loop("", "count", "---@param count 2", false);
+    }
+
+    #[test]
+    fn a_guard_that_excludes_zero_iterations_keeps_the_old_receiver_out() {
+        assert_receiver_after_callback_loop("if count < 1 then return end", "count", "", false);
+        assert_receiver_after_callback_loop("count = 2", "count", "", false);
+    }
+
+    #[test]
+    fn callback_setup_or_call_can_exclude_the_zero_iteration_path() {
+        assert_loop_dispatch_receiver(
+            r#"
+            local callback, guard = self.Selected[name], assert(count > 0)
+            for _ = 1, count do callback = function() end end
+            callback(self)
+            "#,
+            "",
+            false,
+        );
+        assert_loop_dispatch_receiver(
+            r#"
+            local callback = self.Selected[name]
+            for _ = 1, count do callback = function() end end
+            callback(self, assert(count > 0))
+            "#,
+            "",
+            false,
+        );
+    }
+
+    #[test]
+    fn an_explicit_nonempty_decreasing_loop_is_not_an_optional_write() {
+        assert_receiver_after_callback_loop("", "0, -1", "", false);
+    }
+
+    fn assert_captured_callback_receiver(helper: &str, invocation: &str, expected: bool) {
         let mut ws = gmod_workspace();
-        let _file_ids = ws.def_files(vec![
+        let mixin_path = "lua/mixins/captured_callback.lua";
+        let consumer = format!(
+            r#"
+                local PANEL = {{}}
+                function PANEL:OnlyOnReceiver() end
+                function PANEL:Load()
+                    self.Selected = include("mixins/captured_callback.lua")
+                end
+                function PANEL:Dispatch(name, replace)
+                    local callback = self.Selected[name]
+                    {helper}
+                    {invocation}
+                    callback(self)
+                end
+            "#,
+        );
+        ws.def_files(vec![
             (
-                "lua/mixins/captured_callback.lua",
+                mixin_path,
                 r#"
                 local MIXIN = {}
                 function MIXIN:Run()
@@ -1626,31 +2012,74 @@ mod tests {
             ),
             (
                 "lua/autorun/captured_callback_consumer.lua",
-                r#"
-                local PANEL = {}
-                function PANEL:OnlyOnReceiver() end
-                function PANEL:Load()
-                    self.Selected = include("mixins/captured_callback.lua")
-                end
-                function PANEL:Dispatch(name, replace)
-                    local callback = self.Selected[name]
-                    local function replaceCallback()
-                        callback = function() end
-                    end
-                    if replace then
-                        replaceCallback()
-                    end
-                    callback(self)
-                end
-                "#,
+                consumer.as_str(),
             ),
         ]);
+        let mixin = file_id(&ws, mixin_path);
+        assert_eq!(has_inferred_receiver(&ws, mixin, "MIXIN.Run"), expected);
+        assert_eq!(has_undefined_method(&ws, mixin), !expected);
+    }
 
-        assert!(!has_inferred_receiver(
-            &ws,
-            file_id(&ws, "lua/mixins/captured_callback.lua"),
-            "MIXIN.Run"
-        ));
+    const REPLACE_CALLBACK: &str = "local function replaceCallback() callback = function() end end";
+
+    #[test]
+    fn a_callback_a_closure_may_replace_still_receives_the_dispatch_receiver() {
+        assert_captured_callback_receiver(
+            REPLACE_CALLBACK,
+            "if replace then replaceCallback() end",
+            true,
+        );
+    }
+
+    #[test]
+    fn a_definitely_executed_captured_write_excludes_the_original_receiver() {
+        for invocation in [
+            "replaceCallback()",
+            "if true then replaceCallback() end",
+            "if replace then replaceCallback() else replaceCallback() end",
+        ] {
+            assert_captured_callback_receiver(REPLACE_CALLBACK, invocation, false);
+        }
+    }
+
+    #[test]
+    fn rebinding_the_helper_or_guard_is_not_a_proven_optional_write() {
+        for invocation in [
+            "replaceCallback = function() callback = function() end end; if replace then replaceCallback() end",
+            "replace = true; if replace then replaceCallback() end",
+        ] {
+            assert_captured_callback_receiver(REPLACE_CALLBACK, invocation, false);
+        }
+    }
+
+    #[test]
+    fn multiple_indirect_or_escaping_helper_uses_are_not_proven_optional() {
+        for invocation in [
+            "if replace then replaceCallback(); replaceCallback() end",
+            "if replace then replaceCallback() end; replaceCallback()",
+            "local alias = replaceCallback; if replace then alias() end",
+            "if replace then (replaceCallback)() end",
+            "if replace then replaceCallback(replaceCallback) end",
+            "if replace then replaceCallback() else handler = replaceCallback end",
+        ] {
+            assert_captured_callback_receiver(REPLACE_CALLBACK, invocation, false);
+        }
+    }
+
+    #[test]
+    fn nested_or_shadowed_captured_writes_do_not_imply_the_same_receiver() {
+        let nested = "local function replaceCallback() local function inner() callback = function() end end; inner() end";
+        assert_captured_callback_receiver(nested, "if replace then replaceCallback() end", false);
+        assert_captured_callback_receiver(
+            REPLACE_CALLBACK,
+            "if replace then local function replaceCallback() callback = function() end end; replaceCallback() end",
+            false,
+        );
+        assert_captured_callback_receiver(
+            REPLACE_CALLBACK,
+            "if replace then do replaceCallback() end end",
+            false,
+        );
     }
 
     #[test]

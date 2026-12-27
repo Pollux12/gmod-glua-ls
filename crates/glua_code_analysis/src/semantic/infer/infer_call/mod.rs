@@ -52,6 +52,7 @@ use infer_setmetatable::{
     infer_instance_on_index, infer_metatable_index_of, infer_setmetatable_call,
 };
 
+mod infer_gmod_table_inherit;
 mod infer_require;
 mod infer_setmetatable;
 
@@ -1154,6 +1155,15 @@ fn infer_signature_doc_function(
             &call_expr,
         )
         .unwrap_or(fake_doc_function);
+        if let Some(ret) = infer_gmod_table_inherit::infer_inherit_result(
+            db,
+            cache,
+            signature_id,
+            fake_doc_function.as_ref(),
+            &call_expr,
+        ) {
+            return Ok(Arc::new(fake_doc_function.as_ref().clone().with_ret(ret)));
+        }
         Ok(specialize_registered_convar_return_for_call(
             db,
             cache,
