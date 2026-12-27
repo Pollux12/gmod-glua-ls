@@ -1746,6 +1746,118 @@ mod test {
         ));
     }
 
+    const OVERRIDE_FILE: &str = "lua/autorun/sh_validity_override.lua";
+    const OVERRIDE_WITH_UNKNOWN_RESULT: &str = r#"
+        function IsValid(object)
+            if not object then return false end
+            if object == NULL then return false end
+            local func = object.IsValid
+            if not func then return false end
+            return func(object)
+        end
+    "#;
+
+    fn workspace_with_library_validity_guard() -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new();
+        let library_root = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library_root);
+        ws.def_file(
+            "library/globals.lua",
+            r#"
+            ---@meta
+            NULL = {}
+            ---@param value any
+            ---@return TypeGuard<any>
+            function IsValid(value) end
+            "#,
+        );
+        ws
+    }
+
+    #[test]
+    fn documented_override_guard_does_not_hide_a_missing_global() {
+        let mut ws = workspace_with_library_validity_guard();
+        ws.def_file(OVERRIDE_FILE, OVERRIDE_WITH_UNKNOWN_RESULT);
+        let caller = r#"
+            if IsValid(physicsObject) then
+                physicsObject:EnableMotion(false)
+            end
+        "#;
+        assert!(has_undefined_global_name(
+            &mut ws,
+            "lua/autorun/sh_caller.lua",
+            caller,
+            "physicsObject"
+        ));
+        assert!(has_undefined_global_assignment_name(
+            &mut ws,
+            "lua/autorun/sh_caller.lua",
+            caller,
+            "physicsObject"
+        ));
+    }
+
+    #[test]
+    fn documented_override_guard_respects_explicit_annotations_and_revert() {
+        use crate::LuaType;
+
+        let mut ws = workspace_with_library_validity_guard();
+        let caller = r#"
+            Result = IsValid(nil)
+            if IsValid(physicsObject) then
+                physicsObject:EnableMotion(false)
+            end
+        "#;
+        let file_id = ws.def_file("lua/autorun/sh_caller.lua", caller);
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedGlobal);
+        let has_missing_global = |ws: &VirtualWorkspace| {
+            ws.analysis
+                .diagnose_file(file_id, CancellationToken::new())
+                .unwrap()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic
+                        .message
+                        .contains("undefined global variable: physicsObject")
+                })
+        };
+        assert!(
+            !has_missing_global(&ws),
+            "the documented guard remains trusted"
+        );
+
+        ws.def_file(OVERRIDE_FILE, OVERRIDE_WITH_UNKNOWN_RESULT);
+        assert_eq!(ws.expr_ty("Result"), LuaType::Boolean);
+        assert!(
+            has_missing_global(&ws),
+            "an unresolved override does not promise a guard"
+        );
+
+        let explicit_guard = format!(
+            "---@return TypeGuard<any>\n{}",
+            OVERRIDE_WITH_UNKNOWN_RESULT.trim_start()
+        );
+        ws.def_file(OVERRIDE_FILE, &explicit_guard);
+        assert!(
+            !has_missing_global(&ws),
+            "the override can explicitly declare a guard"
+        );
+
+        ws.def_file(OVERRIDE_FILE, OVERRIDE_WITH_UNKNOWN_RESULT);
+        assert!(
+            has_missing_global(&ws),
+            "revert must discard the explicit guard"
+        );
+        let uri = ws.virtual_url_generator.new_uri(OVERRIDE_FILE);
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(
+            !has_missing_global(&ws),
+            "removing the override restores the library guard"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Colon-call self-guard branch tests
     // -----------------------------------------------------------------------

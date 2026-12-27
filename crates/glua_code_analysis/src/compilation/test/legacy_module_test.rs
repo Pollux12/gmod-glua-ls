@@ -8,6 +8,96 @@ mod test {
         LuaType, RenderLevel, VirtualWorkspace,
     };
 
+    /// Only the global `module` makes a file a module: a method or a local
+    /// function of that name does not.
+    #[test]
+    fn a_call_of_something_else_named_module_makes_no_module() {
+        for source in [
+            "local obj = {}\nfunction obj.module(name) end\nobj.module(\"zzz\")\n",
+            "local obj = {}\nfunction obj:module(name) end\nobj:module(\"zzz\")\n",
+            "local function module(name) end\nmodule(\"zzz\")\n",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let file_id = ws.def_file("lua/autorun/sh_caller.lua", source);
+            assert!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(file_id)
+                    .is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn review121_a_module_alias_is_checked_at_its_exact_call() {
+        for (before, after, expected) in [
+            ("", "module = nil", true),
+            ("do local module = 1; module = nil end", "", true),
+            ("module = function() end", "", false),
+            ("function module() end", "", false),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let mut emmyrc = Emmyrc::default();
+            emmyrc.runtime.version = EmmyrcLuaVersion::Lua51;
+            ws.update_emmyrc(emmyrc);
+            let file = ws.def_file("observed.lua", &format!(
+                "local module = module\n{before}\nmodule(\"review_module\", package.seeall)\nfunction Foo() end\n{after}"
+            ));
+            assert_eq!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(file)
+                    .is_some(),
+                expected,
+                "{before}/{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn review121_explicit_global_module_preserves_exports() {
+        for prefix in ["_G.module", "_G[\"module\"]"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let mut emmyrc = Emmyrc::default();
+            emmyrc.runtime.version = EmmyrcLuaVersion::Lua51;
+            ws.update_emmyrc(emmyrc);
+            let file = ws.def_file(
+                "review_explicit.lua",
+                &format!(
+                    "{prefix}(\"review_explicit\", package.seeall)\nfunction Read() return 7 end"
+                ),
+            );
+            let probe = ws.def_file(
+                "review_probe.lua",
+                "local inherited = review_explicit.Read()",
+            );
+            assert_eq!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(file)
+                    .map(|env| env.module_path.as_str()),
+                Some("review_explicit"),
+                "{prefix}"
+            );
+            assert!(matches!(
+                ws.local_ty(probe, "inherited"),
+                LuaType::Integer | LuaType::IntegerConst(7)
+            ));
+
+            let shadow = ws.def_file(
+                "review_shadow.lua",
+                r#"local _G = {module = function() end}; _G.module("review_shadow")"#,
+            );
+            assert!(
+                ws.get_db_mut()
+                    .get_module_index()
+                    .get_legacy_module_env(shadow)
+                    .is_none()
+            );
+        }
+    }
+
     fn local_type_by_name(
         ws: &mut VirtualWorkspace,
         file_id: crate::FileId,

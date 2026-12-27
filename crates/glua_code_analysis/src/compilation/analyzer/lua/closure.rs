@@ -1869,6 +1869,16 @@ fn analyze_nil_return_guard_params(
         })
         .collect::<Vec<_>>();
     let block = closure.get_block()?;
+    if let Some(indices) = compound_entry_nil_guard(analyzer, &block, &params) {
+        for param_idx in indices {
+            analyzer.write(StatementWrite::Signature {
+                signature_id: *signature_id,
+                change: SignatureChange::NilReturnGuardParam(param_idx),
+            });
+        }
+        return Some(());
+    }
+
     let mut guard_param_indices = Vec::new();
     let mut guard_return_ranges = Vec::new();
     for stat in block.get_stats() {
@@ -1902,6 +1912,94 @@ fn analyze_nil_return_guard_params(
     }
 
     Some(())
+}
+
+/// A wrapper can return nil only when one of several inputs is falsy.
+/// Require an entry guard and a direct tail return: no prior writes, shadowing,
+/// fallthrough, or alternative exit can invalidate the call-site proof.
+fn compound_entry_nil_guard(
+    analyzer: &mut LuaAnalyzer,
+    block: &LuaBlock,
+    params: &[String],
+) -> Option<Vec<usize>> {
+    let mut stats = block.get_stats();
+    let LuaStat::IfStat(guard) = stats.next()? else {
+        return None;
+    };
+    let LuaStat::ReturnStat(tail) = stats.next()? else {
+        return None;
+    };
+    if stats.next().is_some()
+        || guard.get_else_if_clause_list().next().is_some()
+        || guard.get_else_clause().is_some()
+    {
+        return None;
+    }
+
+    let condition = guard.get_condition_expr()?;
+    let LuaExpr::BinaryExpr(_) = &condition else {
+        return None;
+    };
+    let mut indices = Vec::new();
+    collect_compound_nil_guard_params(&condition, params, &mut indices)?;
+
+    // Statements on this path run only when the guard fails at the call site.
+    let LuaStat::ReturnStat(early) = guard.get_block()?.get_stats().last()? else {
+        return None;
+    };
+    if early.get_expr_list().next().is_some() {
+        return None;
+    }
+
+    let return_expr = tail.get_expr_list().next()?;
+    let typ = infer_expr(
+        analyzer.db,
+        analyzer
+            .context
+            .infer_manager
+            .get_infer_cache(analyzer.file_id),
+        return_expr,
+    )
+    .ok()?;
+    // Unknown or deferred aliases cannot prove the normal return is non-nil.
+    let typ = crate::get_real_type(analyzer.db, &typ)?;
+    let proven = match typ {
+        LuaType::Ref(id) | LuaType::Def(id) => analyzer
+            .db
+            .get_type_index()
+            .get_type_decl(id)
+            .is_some_and(|decl| decl.is_class()),
+        LuaType::Table | LuaType::TableConst(_) | LuaType::Object(_) => true,
+        typ => typ.is_number() || typ.is_string() || typ.is_boolean(),
+    };
+    proven.then_some(indices)
+}
+
+fn collect_compound_nil_guard_params(
+    condition: &LuaExpr,
+    params: &[String],
+    indices: &mut Vec<usize>,
+) -> Option<()> {
+    match condition {
+        LuaExpr::ParenExpr(paren) => {
+            collect_compound_nil_guard_params(&paren.get_expr()?, params, indices)
+        }
+        LuaExpr::BinaryExpr(binary) if binary.get_op_token()?.get_op() == BinaryOperator::OpOr => {
+            let (left, right) = binary.get_exprs()?;
+            collect_compound_nil_guard_params(&left, params, indices)?;
+            collect_compound_nil_guard_params(&right, params, indices)
+        }
+        LuaExpr::UnaryExpr(unary) if unary.get_op_token()?.get_op() == UnaryOperator::OpNot => {
+            let name = expr_name_text(&unary.get_expr()?)?;
+            let idx = params.iter().position(|param| *param == name)?;
+            if indices.contains(&idx) || params[idx + 1..].contains(&name) {
+                return None;
+            }
+            indices.push(idx);
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 fn nil_return_guard_param_name(if_stat: &LuaIfStat) -> Option<String> {
@@ -2571,9 +2669,13 @@ fn analyze_lambda_params(
         }
         LuaAst::LuaFuncStat(func_stat) => {
             // `try_resolve_closure_parent_params` returns `Ok` without reading
-            // or writing anything unless the defined name is an index expression,
-            // so a plain `function foo() end` is not enqueued.
-            if !func_stat_defines_index_target(&func_stat) {
+            // or writing anything unless the defined name is an index expression
+            // or a global a library may document, so a local one is not enqueued.
+            if !func_stat_defines_index_target(&func_stat)
+                && !func_stat
+                    .get_func_name()
+                    .is_some_and(|name| names_global(analyzer, &name))
+            {
                 return Some(());
             }
             let unresolved = UnResolveParentClosureParams {
@@ -2595,10 +2697,13 @@ fn analyze_lambda_params(
         }
         LuaAst::LuaAssignStat(assign_stat) => {
             // Same no-op rule as the `FuncStat` arm: an assignment whose slot for
-            // this closure is a plain name returns `Ok` with no reads or writes.
-            // Only the slot at this closure's position matters; when it cannot
-            // be identified the item is enqueued as before.
-            if assign_slot_is_plain_name(&assign_stat, closure.get_position()) {
+            // this closure is a plain local name returns `Ok` with no reads or
+            // writes. Only the slot at this closure's position matters; when it
+            // cannot be identified the item is enqueued as before.
+            if assign_slot_is_plain_name(&assign_stat, closure.get_position())
+                && !assign_slot(&assign_stat, closure.get_position())
+                    .is_some_and(|var| names_global(analyzer, &var))
+            {
                 return Some(());
             }
             let unresolved = UnResolveParentClosureParams {
@@ -2621,16 +2726,36 @@ fn func_stat_defines_index_target(func_stat: &LuaFuncStat) -> bool {
     matches!(func_stat.get_func_name(), Some(LuaVarExpr::IndexExpr(_)))
 }
 
-/// Whether the assignment slot holding the closure at `closure_pos` is a plain
-/// name. Mirrors the `UnResolveParentClosureParams::LuaAssignStat` attempt,
-/// which returns `Ok` without reads or writes for any non-index target. A slot
-/// that cannot be found is enqueued.
-fn assign_slot_is_plain_name(assign_stat: &LuaAssignStat, closure_pos: rowan::TextSize) -> bool {
+/// Whether `var` is a name no local declares: a definition through it may
+/// replace a function a library documents.
+fn names_global(analyzer: &LuaAnalyzer, var: &LuaVarExpr) -> bool {
+    let LuaVarExpr::NameExpr(name_expr) = var else {
+        return false;
+    };
+    !analyzer
+        .db
+        .get_reference_index()
+        .get_local_reference(&analyzer.file_id)
+        .and_then(|references| references.get_decl_id(&name_expr.get_range()))
+        .and_then(|decl_id| analyzer.db.get_decl_index().get_decl(&decl_id))
+        .is_some_and(|decl| decl.is_local())
+}
+
+/// The assignment target holding the closure at `closure_pos`.
+fn assign_slot(assign_stat: &LuaAssignStat, closure_pos: rowan::TextSize) -> Option<LuaVarExpr> {
     let (vars, exprs) = assign_stat.get_var_and_expr_list();
     exprs
         .iter()
         .position(|expr| expr.get_position() == closure_pos)
-        .and_then(|idx| vars.get(idx))
+        .and_then(|idx| vars.get(idx).cloned())
+}
+
+/// Whether the assignment slot holding the closure at `closure_pos` is a plain
+/// name. Mirrors the `UnResolveParentClosureParams::LuaAssignStat` attempt,
+/// which reads a plain name only for a global a library documents. A slot
+/// that cannot be found is enqueued.
+fn assign_slot_is_plain_name(assign_stat: &LuaAssignStat, closure_pos: rowan::TextSize) -> bool {
+    assign_slot(assign_stat, closure_pos)
         .is_some_and(|var| !matches!(var, LuaVarExpr::IndexExpr(_)))
 }
 
@@ -3418,14 +3543,14 @@ mod closure_parent_enqueue_tests {
     }
 
     #[test]
-    fn plain_function_name_needs_no_parent_param_item() {
+    fn plain_function_name_is_not_an_index_target() {
         assert!(!func_stat_defines_index_target(&single_func_stat(
             "function foo() end"
         )));
     }
 
     #[test]
-    fn dotted_and_colon_definitions_keep_parent_param_item() {
+    fn dotted_and_colon_definitions_are_index_targets() {
         assert!(func_stat_defines_index_target(&single_func_stat(
             "function foo.bar() end"
         )));
@@ -3435,7 +3560,7 @@ mod closure_parent_enqueue_tests {
     }
 
     #[test]
-    fn plain_assign_slot_needs_no_parent_param_item() {
+    fn plain_assign_slot_reads_as_a_plain_name() {
         let (assign, closures) = single_assign_and_closures("foo = function() end");
         assert_eq!(closures.len(), 1);
         assert!(assign_slot_is_plain_name(
@@ -3445,7 +3570,7 @@ mod closure_parent_enqueue_tests {
     }
 
     #[test]
-    fn index_assign_slot_keeps_parent_param_item() {
+    fn index_assign_slot_is_no_plain_name() {
         let (assign, closures) = single_assign_and_closures("foo.bar = function() end");
         assert_eq!(closures.len(), 1);
         assert!(!assign_slot_is_plain_name(
@@ -3470,7 +3595,7 @@ mod closure_parent_enqueue_tests {
     }
 
     #[test]
-    fn unknown_assign_slot_keeps_parent_param_item() {
+    fn unknown_assign_slot_is_no_plain_name() {
         let (assign, _) = single_assign_and_closures("foo = function() end");
         assert!(!assign_slot_is_plain_name(
             &assign,

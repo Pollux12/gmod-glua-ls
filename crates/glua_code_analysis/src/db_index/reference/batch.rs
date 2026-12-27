@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
 use glua_parser::LuaSyntaxId;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
@@ -100,6 +100,18 @@ impl FileReferenceBatch {
 
     pub fn get_decl_id(&self, range: &TextRange) -> Option<LuaDeclId> {
         self.references_to_decl.get(range).copied()
+    }
+
+    pub(crate) fn has_decl_write_before(&self, decl: LuaDeclId, position: TextSize) -> bool {
+        self.decl_references
+            .get(&decl)
+            .is_some_and(|(cells, mutable)| {
+                *mutable
+                    && cells.iter().any(|cell| {
+                        let start = cell.range.start();
+                        cell.is_write && decl.position < start && start < position
+                    })
+            })
     }
 
     pub(super) fn take_file_reference_and_strings(&mut self) -> (FileReference, StringReference) {

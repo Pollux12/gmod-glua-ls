@@ -10421,6 +10421,130 @@ mod test {
     }
 
     #[gtest]
+    fn test_compound_entry_nil_guard_keeps_only_the_proven_calls_non_nil() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let code = r#"
+            ---@class WrapperResult
+            ---@field value number
+
+            ---@return WrapperResult
+            local function build() end
+
+            local function wrap(first, second, third)
+                if !first || !second || !third then
+                    print("Missing arguments")
+                    return
+                end
+                return build()
+            end
+
+            local known = wrap(1, 0, 3)
+            known.value = 1
+
+            local missing = wrap(1, 0)
+            missing.value = 1
+
+            local falsy = wrap(1, false, 3)
+            falsy.value = 1
+        "#;
+        let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::NeedCheckNil, code);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| !d.message.contains("known may be nil")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("missing may be nil")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("falsy may be nil")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[gtest]
+    fn test_compound_nil_guard_resolves_call_argument_aliases() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let code = r#"
+            ---@alias MaybeChannel number?
+            ---@alias NestedChannel MaybeChannel
+            ---@alias Flag boolean
+            ---@alias KnownChannel number|string
+
+            local function wrap(first, second)
+                if not first or not second then return end
+                return { value = 0 }
+            end
+
+            ---@param maybe NestedChannel
+            ---@param flag Flag
+            ---@param known KnownChannel
+            local function check(maybe, flag, known)
+                local nullable = wrap(1, maybe)
+                nullable.value = 1
+                local boolean = wrap(1, flag)
+                boolean.value = 1
+                local truthy = wrap(1, known)
+                truthy.value = 1
+            end
+        "#;
+        let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::NeedCheckNil, code);
+        let reports = |name| {
+            diagnostics
+                .iter()
+                .any(|d| d.message == format!("{name} may be nil"))
+        };
+        assert!(reports("nullable"), "{diagnostics:?}");
+        assert!(reports("boolean"), "{diagnostics:?}");
+        assert!(!reports("truthy"), "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn test_compound_entry_nil_guard_does_not_hide_unproven_returns() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let code = r#"
+            ---@class WrapperResult
+            ---@field value number
+
+            ---@return WrapperResult?
+            local function maybe_build() end
+
+            local function wrap(first, second)
+                if not first or not second then return end
+                return maybe_build()
+            end
+
+            local result = wrap(1, 2)
+            result.value = 1
+        "#;
+        let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::NeedCheckNil, code);
+        assert_that!(diagnostics, not(is_empty()));
+    }
+
+    #[gtest]
+    fn test_compound_nil_guard_after_parameter_reassignment_does_not_specialize() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let code = r#"
+            local function wrap(first, second)
+                first = nil
+                if not first or not second then return end
+                return { value = 0 }
+            end
+
+            local result = wrap(1, 2)
+            result.value = 1
+        "#;
+        let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::NeedCheckNil, code);
+        assert_that!(diagnostics, not(is_empty()));
+    }
+
+    #[gtest]
     fn test_unproven_nil_return_guard_param_preserves_nullable_return() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 
