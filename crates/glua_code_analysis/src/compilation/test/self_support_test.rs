@@ -1167,6 +1167,37 @@ Store.active = setmetatable({ inner = Store.active }, { __index = Store.active }
         );
     }
 
+    /// Two fields each file hands on to the other: what one holds is worked out
+    /// by way of the other, from whichever a statement reads first.
+    #[test]
+    fn a_statement_that_reads_two_fields_set_from_each_other_settles_as_cold() {
+        const EDITED: &str = "lua/autorun/b_read.lua";
+        const READ: &str = "Store.active = Store.queue or Store.last
+function Store.adopt(list) local item = list.last Store.last = item list.active = Store.last end
+";
+        settles_as_cold_in(
+            bare_workspace,
+            &[
+                BARE_GLOBALS,
+                (EDITED, &format!("{READ}for _, item in ipairs(Store.active) do Store.last = item end\n")),
+                (
+                    "lua/autorun/c_last.lua",
+                    "function Store.larger(a, b) if a > b then return a end Store.last = b return b end
+Store.active = Store.larger(Store.last, Store.queue)
+",
+                ),
+                (
+                    "lua/autorun/d_queue.lua",
+                    "function Store.smaller(a, b) if a < b then return a end Store.queue = b return b end
+Store.last = Store.smaller(Store.queue, Store.last)
+Store.last = true
+",
+                ),
+            ],
+            &[Step::Write(EDITED, READ)],
+        );
+    }
+
     /// The edit moves the first function's line down and puts another like it
     /// where it stood, table and all.
     #[test]

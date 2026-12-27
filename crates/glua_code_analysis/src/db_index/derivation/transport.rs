@@ -1267,7 +1267,7 @@ mod tests {
             assert_eq!(keys.new_keys.len(), 1);
             derivation::lend_keys(table);
             let _recording = derivation::resume(evaluation);
-            assert!(derivation::close_frame(frame, 0).is_none());
+            assert!(derivation::close_frame(frame, 0).is_err());
             derivation::end();
             derivation::take_keys();
         }
@@ -1307,7 +1307,7 @@ mod tests {
                         )
                     });
                     assert!(keys.entries[local as usize].is_tainted());
-                    assert!(derivation::close_frame(frame, 0).is_none());
+                    assert!(derivation::close_frame(frame, 0).is_err());
                     let frame = derivation::open_frame().unwrap();
                     derivation::RECORDER.with(|r| {
                         let mut current = r.current.borrow_mut();
@@ -1315,7 +1315,7 @@ mod tests {
                         keys.log(evaluation, local, &graph);
                         assert_eq!(keys.record(evaluation, child.clone(), &graph), local);
                     });
-                    assert!(derivation::close_frame(frame, 0).is_none());
+                    assert!(derivation::close_frame(frame, 0).is_err());
                     assert_eq!(keys.entries.len(), 1);
                     assert!(keys.entries[local as usize].is_tainted());
                     let evaluation = derivation::suspend();

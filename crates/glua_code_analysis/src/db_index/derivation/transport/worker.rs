@@ -1917,7 +1917,7 @@ mod tests {
                 assert!(handle.recomputes(&owner));
                 assert!(derivation::recomputes(fact.key().clone()));
                 handle.note(|| fact.key().clone(), |key| key == fact.key());
-                assert!(derivation::close_frame(frame, 0).is_none());
+                assert!(derivation::close_frame(frame, 0).is_err());
             },
             |_| 17,
         );
@@ -2046,7 +2046,7 @@ mod tests {
         assert!(!query_requires_canonical());
         assert_eq!(Arc::strong_count(&snapshot.0.graph), 1);
         derivation::note_read(|| key(4).key().clone());
-        assert!(derivation::close_frame(frame, 0).is_some());
+        assert!(derivation::close_frame(frame, 0).is_ok());
         assert_eq!(derivation::end().into_recorded().1.len(), 2);
         derivation::take_keys();
         let mut graph = recover(snapshot);
@@ -2110,7 +2110,7 @@ mod tests {
                 note_observed_query_read(query.key().clone(), 17);
                 note_observed_query_read(query.key().clone(), 18);
                 assert!(query_requires_canonical());
-                assert!(derivation::close_frame(frame, 0).is_none());
+                assert!(derivation::close_frame(frame, 0).is_err());
             },
             |_| panic!("query fingerprint must be observed"),
         );

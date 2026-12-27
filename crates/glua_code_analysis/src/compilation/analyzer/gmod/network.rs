@@ -2117,7 +2117,7 @@ fn composed<V: Clone>(
     }
     let frame = derivation::open_frame();
     let value = compose();
-    match frame.and_then(|frame| derivation::close_frame(frame, 0)) {
+    match frame.and_then(|frame| derivation::close_frame(frame, 0).ok()) {
         Some(provenance) => {
             memo.insert(id.clone(), (value.clone(), provenance));
         }

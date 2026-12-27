@@ -19,7 +19,7 @@ pub use tracked::{Lookup, TrackedMap, Untracked};
 
 use crate::db_index::derivation::{
     self, CALL_SITE_PARAMS_GATE, DIAGNOSTICS_PHASE_GATE, DYNAMIC_FIELDS_GATE, FORCE_PHASE_GATE,
-    Gates, ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse,
+    Gates, ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, Tainted,
 };
 use crate::{
     FileId, FlowId, GmodRealm, InFiled, LuaDeclId, LuaFunctionType, LuaMemberId, LuaMemberKey,
@@ -285,8 +285,10 @@ pub struct LuaInferCache {
     >,
     /// Call resolutions only the evaluation that made them may use.
     #[allow(clippy::type_complexity)]
-    call_cache_local:
-        FxHashMap<(LuaSyntaxId, Option<usize>), Vec<(LuaType, CacheEntry<Arc<LuaFunctionType>>)>>,
+    call_cache_local: FxHashMap<
+        (LuaSyntaxId, Option<usize>),
+        Vec<(LuaType, CacheEntry<Arc<LuaFunctionType>>, Tainted)>,
+    >,
     pub call_arg_types_cache: TrackedMap<(LuaSyntaxId, Option<usize>), Arc<[(LuaType, TextRange)]>>,
     pub generic_call_bindings: Untracked<FxHashMap<LuaSyntaxId, GenericCallBindings>>,
     pub flow_node_cache: FxHashMap<VarRefCacheKey, FlowEntries>,
@@ -715,10 +717,11 @@ impl LuaInferCache {
     }
 
     /// Closes a frame opened for a memo miss: what the value was computed
-    /// from, or `None` when it stays with this evaluation.
+    /// from, unless it stays with this evaluation.
     #[track_caller]
-    pub fn close_frame(&self, frame: Option<OpenFrame>) -> Option<Provenance> {
-        derivation::close_frame(frame?, self.view_gates())
+    pub fn close_frame(&self, frame: Option<OpenFrame>) -> Result<Provenance, Tainted> {
+        let frame = frame.ok_or_else(Tainted::default)?;
+        derivation::close_frame(frame, self.view_gates())
     }
 
     /// Under `GLUALS_CHECK_CACHE`, starts watching lookups for a value another
@@ -960,7 +963,7 @@ impl LuaInferCache {
         frame: Option<OpenFrame>,
     ) {
         let provenance = self.close_frame(frame);
-        if var_ref_id.is_some() || provenance.is_some() {
+        if var_ref_id.is_some() || provenance.is_ok() {
             self.expr_var_ref_id_cache
                 .insert(syntax_id, var_ref_id, provenance);
         }
@@ -1214,7 +1217,7 @@ impl LuaInferCache {
             query_realm,
             origin,
             entry,
-            None,
+            Err(Tainted::default()),
         );
     }
 
@@ -1245,9 +1248,9 @@ impl LuaInferCache {
         query_realm: GmodRealm,
         origin: FlowOrigin,
         entry: CacheEntry<Arc<LuaType>>,
-        provenance: Option<Provenance>,
+        provenance: Result<Provenance, Tainted>,
     ) {
-        let is_local = provenance.is_none();
+        let is_local = provenance.is_err();
         if !is_local {
             self.touch_flow(cache_key);
         }
@@ -1277,14 +1280,14 @@ impl LuaInferCache {
         query_realm: GmodRealm,
         origin: FlowOrigin,
         entry: CacheEntry<Arc<LuaType>>,
-        provenance: Option<Provenance>,
+        provenance: Result<Provenance, Tainted>,
     ) {
         // The walk ordinarily visits its starting node first. The final
         // insert below already publishes it, so reserve and insert it once.
         let visited_flow_ids = visited_flow_ids
             .strip_prefix(&[flow_id])
             .unwrap_or(visited_flow_ids);
-        let is_local = provenance.is_none();
+        let is_local = provenance.is_err();
         if !is_local {
             self.touch_flow(cache_key);
         }
@@ -1395,12 +1398,12 @@ impl LuaInferCache {
         call_expr_type: &LuaType,
     ) -> Option<CacheEntry<Arc<LuaFunctionType>>> {
         let key = (syntax_id, args_count);
-        if let Some((_, entry)) = self
+        if let Some((_, entry, tainted)) = self
             .call_cache_local
             .get(&key)
-            .and_then(|bucket| bucket.iter().find(|(ty, _)| ty == call_expr_type))
+            .and_then(|bucket| bucket.iter().find(|(ty, _, _)| ty == call_expr_type))
+            && tainted.reuse()
         {
-            derivation::taint();
             return Some(entry.clone());
         }
         let lookup = self.lookup();
@@ -1425,22 +1428,25 @@ impl LuaInferCache {
         args_count: Option<usize>,
         call_expr_type: LuaType,
         entry: CacheEntry<Arc<LuaFunctionType>>,
-        provenance: Option<Provenance>,
+        provenance: Result<Provenance, Tainted>,
     ) {
         let key = (syntax_id, args_count);
-        let Some(provenance) = provenance else {
-            let bucket = self
-                .call_cache_local
-                .entry(key)
-                .or_insert_with(|| Vec::with_capacity(1));
-            match bucket.iter_mut().find(|(ty, _)| *ty == call_expr_type) {
-                Some(slot) => *slot = (call_expr_type, entry),
-                None => bucket.push((call_expr_type, entry)),
+        let provenance = match provenance {
+            Ok(provenance) => provenance,
+            Err(tainted) => {
+                let bucket = self
+                    .call_cache_local
+                    .entry(key)
+                    .or_insert_with(|| Vec::with_capacity(1));
+                match bucket.iter_mut().find(|(ty, _, _)| *ty == call_expr_type) {
+                    Some(slot) => *slot = (call_expr_type, entry, tainted),
+                    None => bucket.push((call_expr_type, entry, tainted)),
+                }
+                return;
             }
-            return;
         };
         if let Some(bucket) = self.call_cache_local.get_mut(&key) {
-            bucket.retain(|(ty, _)| *ty != call_expr_type);
+            bucket.retain(|(ty, _, _)| *ty != call_expr_type);
         }
         self.capture_call(&key);
         // Almost every call site holds one entry: a bucket starts sized for it.
@@ -1462,7 +1468,7 @@ impl LuaInferCache {
     ) {
         let key = (syntax_id, args_count);
         if let Some(bucket) = self.call_cache_local.get_mut(&key) {
-            bucket.retain(|(ty, _)| ty != call_expr_type);
+            bucket.retain(|(ty, _, _)| ty != call_expr_type);
         }
         self.capture_call(&key);
         if let Some(bucket) = self.call_cache.get_mut(&key) {
@@ -1681,7 +1687,7 @@ mod tests {
             query_realm,
             FlowOrigin::Real,
             CacheEntry::Cache(Arc::new(LuaType::String)),
-            None,
+            Err(Default::default()),
         );
         assert!(matches!(
             cache.get_flow_cache_with_origin_by_key(
@@ -1700,7 +1706,7 @@ mod tests {
             query_realm,
             FlowOrigin::Real,
             CacheEntry::Cache(Arc::new(LuaType::Number)),
-            None,
+            Err(Default::default()),
         );
         for flow_id in [FlowId(2), FlowId(3), FlowId(4)] {
             assert!(matches!(
@@ -1721,7 +1727,7 @@ mod tests {
             query_realm,
             FlowOrigin::Real,
             CacheEntry::Cache(Arc::new(LuaType::Integer)),
-            None,
+            Err(Default::default()),
         );
         for flow_id in [FlowId(5), FlowId(6)] {
             assert!(matches!(
@@ -1750,7 +1756,7 @@ mod tests {
             query_realm,
             FlowOrigin::Real,
             CacheEntry::error(InferFailReason::None),
-            None,
+            Err(Default::default()),
         );
         assert!(matches!(
             cache.get_flow_cache_with_origin_by_key(
@@ -1769,7 +1775,7 @@ mod tests {
             query_realm,
             FlowOrigin::Real,
             CacheEntry::error(InferFailReason::FieldNotFound),
-            None,
+            Err(Default::default()),
         );
         for flow_id in [FlowId(2), FlowId(3)] {
             assert!(matches!(

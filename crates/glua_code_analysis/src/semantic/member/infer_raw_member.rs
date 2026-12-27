@@ -393,7 +393,7 @@ pub(crate) fn infer_owner_raw_member_type_with_realm_cached(
         cache_key.3 = shared;
     }
     if matches!(result, Err(InferFailReason::RecursiveInfer)) {
-        cache.close_frame(frame);
+        let _ = cache.close_frame(frame);
     } else {
         cache.tracked_insert(
             |cache| &mut cache.owner_raw_member_type_cache,

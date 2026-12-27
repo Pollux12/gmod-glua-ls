@@ -49,7 +49,7 @@ fn parallel_cache_rollback_restores_overwritten_canonical_proof_and_removes_unfr
     let old = proof(&cache);
     cache
         .expr_cache
-        .insert(syntax(1), CacheEntry::Cache(LuaType::Integer), Some(old));
+        .insert(syntax(1), CacheEntry::Cache(LuaType::Integer), Ok(old));
     derivation::end();
     next();
     let transaction = cache.begin_transaction();
@@ -57,12 +57,12 @@ fn parallel_cache_rollback_restores_overwritten_canonical_proof_and_removes_unfr
     cache.expr_cache.insert(
         syntax(1),
         CacheEntry::Cache(LuaType::String),
-        Some(provisional.clone()),
+        Ok(provisional.clone()),
     );
     cache.expr_cache.insert(
         syntax(2),
         CacheEntry::Cache(LuaType::Boolean),
-        Some(provisional),
+        Ok(provisional),
     );
     drop(transaction);
     cache.rollback_transaction();
@@ -87,7 +87,7 @@ fn parallel_cache_rollback_restores_stale_removal_retain_and_clear() {
         cache.expr_cache.insert(
             syntax(at),
             CacheEntry::Cache(LuaType::Integer),
-            Some(old.clone()),
+            Ok(old.clone()),
         );
     }
     derivation::end();
@@ -115,7 +115,7 @@ fn parallel_cache_commit_retains_finalised_new_proof() {
     cache.expr_cache.insert(
         syntax(1),
         CacheEntry::Cache(LuaType::Integer),
-        Some(provisional),
+        Ok(provisional),
     );
     drop(transaction);
     derivation::end();
@@ -139,7 +139,7 @@ fn parallel_cache_rollback_preserves_raw_call_bucket_and_old_lookup_during_compu
         None,
         LuaType::Integer,
         CacheEntry::Ready,
-        Some(old),
+        Ok(old),
     );
     derivation::end();
     next();
@@ -150,7 +150,7 @@ fn parallel_cache_rollback_preserves_raw_call_bucket_and_old_lookup_during_compu
         None,
         LuaType::String,
         CacheEntry::Ready,
-        Some(provisional.clone()),
+        Ok(provisional.clone()),
     );
     assert!(matches!(
         cache.get_call_func_cache(syntax(1), None, &LuaType::Integer),
@@ -161,7 +161,7 @@ fn parallel_cache_rollback_preserves_raw_call_bucket_and_old_lookup_during_compu
         None,
         LuaType::Integer,
         CacheEntry::error(super::super::InferFailReason::FieldNotFound),
-        Some(provisional),
+        Ok(provisional),
     );
     cache.remove_call_func_cache(syntax(1), None, &LuaType::String);
     drop(transaction);
@@ -188,7 +188,7 @@ fn parallel_cache_rollback_restores_discarded_flow_and_removes_new_outer_map() {
         GmodRealm::Server,
         super::super::FlowOrigin::Real,
         CacheEntry::Cache(Arc::new(LuaType::Integer)),
-        Some(old),
+        Ok(old),
     );
     derivation::end();
     next();
@@ -200,7 +200,7 @@ fn parallel_cache_rollback_restores_discarded_flow_and_removes_new_outer_map() {
         GmodRealm::Server,
         super::super::FlowOrigin::Real,
         CacheEntry::Cache(Arc::new(LuaType::String)),
-        Some(provisional.clone()),
+        Ok(provisional.clone()),
     );
     let discarded = cache.take_flow_cache_for_var_ref(&reference);
     assert!(discarded.is_some());
@@ -212,7 +212,7 @@ fn parallel_cache_rollback_restores_discarded_flow_and_removes_new_outer_map() {
         GmodRealm::Server,
         super::super::FlowOrigin::Real,
         CacheEntry::Cache(Arc::new(LuaType::Boolean)),
-        Some(provisional),
+        Ok(provisional),
     );
     drop(transaction);
     cache.rollback_transaction();
@@ -234,14 +234,14 @@ fn parallel_cache_rollback_restores_keyed_flow_locations_after_nested_swaps() {
     plain.insert(
         inner,
         CacheEntry::Cache(Arc::new(LuaType::Integer)),
-        Some(proof(&cache)),
+        Ok(proof(&cache)),
     );
     cache.flow_node_cache.insert(key.clone(), plain);
     let mut keyed = FlowEntries::default();
     keyed.insert(
         inner,
         CacheEntry::Cache(Arc::new(LuaType::String)),
-        Some(proof(&cache)),
+        Ok(proof(&cache)),
     );
     cache
         .keyed_flow_node_cache
@@ -257,7 +257,7 @@ fn parallel_cache_rollback_restores_keyed_flow_locations_after_nested_swaps() {
         GmodRealm::Server,
         super::super::FlowOrigin::Real,
         CacheEntry::Cache(Arc::new(LuaType::Boolean)),
-        Some(proof(&cache)),
+        Ok(proof(&cache)),
     );
     cache.unkey_flow_cache(&reference, LuaType::Boolean, nested);
     cache.unkey_flow_cache(&reference, LuaType::String, previous);
@@ -297,7 +297,7 @@ fn keyed_flow_keeps_local_entries_for_its_origin_until_cleared() {
         GmodRealm::Server,
         super::super::FlowOrigin::Real,
         CacheEntry::Cache(Arc::new(LuaType::String)),
-        None,
+        Err(Default::default()),
     );
     cache.unkey_flow_cache(&reference, LuaType::String, previous);
 
@@ -322,13 +322,13 @@ fn parallel_cache_clone_has_independent_undo_and_query_marker_is_detached() {
     cache.expr_cache.insert(
         syntax(1),
         CacheEntry::Cache(LuaType::Integer),
-        Some(proof(&cache)),
+        Ok(proof(&cache)),
     );
     let transaction = cache.begin_transaction();
     cache.expr_cache.insert(
         syntax(1),
         CacheEntry::Cache(LuaType::String),
-        Some(proof(&cache)),
+        Ok(proof(&cache)),
     );
     let mut cloned = cache.clone();
     {
@@ -338,7 +338,7 @@ fn parallel_cache_clone_has_independent_undo_and_query_marker_is_detached() {
         query.expr_cache.insert(
             syntax(2),
             CacheEntry::Cache(LuaType::Boolean),
-            Some(proof(&query)),
+            Ok(proof(&query)),
         );
         query.rollback_transaction();
         assert_eq!(stored(&query, syntax(2)), Some(&LuaType::Boolean));
@@ -375,10 +375,10 @@ fn parallel_cache_replacement_preserves_equal_keys_and_rolls_back_collisions() {
     begin();
     let mut cache = cache();
     let mut map = super::super::TrackedMap::default();
-    map.insert(EqualKey(1, "original"), 10, Some(proof(&cache)));
-    map.insert(EqualKey(2, "second"), 20, Some(proof(&cache)));
+    map.insert(EqualKey(1, "original"), 10, Ok(proof(&cache)));
+    map.insert(EqualKey(2, "second"), 20, Ok(proof(&cache)));
     let transaction = cache.begin_transaction();
-    map.insert(EqualKey(1, "replacement"), 30, Some(proof(&cache)));
+    map.insert(EqualKey(1, "replacement"), 30, Ok(proof(&cache)));
     map.retain(|key, _| {
         if key.0 == 1 {
             assert_eq!(key.1, "original");
@@ -410,7 +410,7 @@ fn put_flow(
         GmodRealm::Server,
         super::super::FlowOrigin::Real,
         entry,
-        Some(provenance),
+        Ok(provenance),
     );
 }
 
@@ -425,7 +425,7 @@ fn parallel_cache_flow_hits_and_elsewhere_misses_do_not_queue_finish() {
     derivation::note_read(|| FactKey::GmodRealm(FileId::new(7)));
     let old = cache.close_frame(Some(inner)).unwrap();
     cache.restore_query_realm(previous_realm);
-    cache.close_frame(Some(outer));
+    let _ = cache.close_frame(Some(outer));
     for at in 1..=32 {
         put_flow(
             &mut cache,

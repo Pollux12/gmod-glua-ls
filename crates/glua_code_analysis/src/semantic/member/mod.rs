@@ -250,7 +250,7 @@ fn cached_local_class_tables(
     let provenance = cache.close_frame(frame);
     cache.local_class_tables_cache.insert(
         type_id.clone(),
-        (provenance.is_none().then_some(revision), tables.clone()),
+        (provenance.is_err().then_some(revision), tables.clone()),
         provenance,
     );
     tables
@@ -293,7 +293,7 @@ pub(crate) fn cached_local_class_table_member_ids(
     cache.local_class_table_member_ids_cache.insert(
         cache_key,
         (
-            provenance.is_none().then_some(revision),
+            provenance.is_err().then_some(revision),
             tables,
             Arc::clone(&member_ids),
         ),
@@ -325,7 +325,7 @@ pub(crate) fn resolve_member_item_type(
             frame,
         ),
         _ => {
-            cache.close_frame(frame);
+            let _ = cache.close_frame(frame);
         }
     }
     result
@@ -1367,7 +1367,7 @@ fn resolve_dynamic_field_member_mode(
     // evaluation around this read, so it stays with the read. That no writer
     // is visible is read off the index alone.
     if let Some([states, function]) = shared_sites
-        && (provenance.is_some() || resolved.is_none())
+        && (provenance.is_ok() || resolved.is_none())
     {
         match access.need.get() {
             AccessNeed::States => cache_key.2 = states,

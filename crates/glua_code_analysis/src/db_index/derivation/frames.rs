@@ -37,8 +37,11 @@ pub const DIAGNOSTICS_PHASE_GATE: Gates = 16;
 pub(super) struct Frame {
     pub(super) start: u32,
     pub(super) stamp: u64,
-    /// The outermost frame index a taint reaches, if any.
-    taint: Option<u32>,
+    /// The outermost frame index a taint reaches, or [`NO_FRAME`].
+    taint: u32,
+    /// The index of the outermost frame a recursion was cut back to from here,
+    /// or [`NO_FRAME`]; see [`consult_cycle`].
+    cut: u32,
     gates: Gates,
     /// The inherited realm consulted (`None`: none was inherited), and the
     /// frame index its scope began at.
@@ -52,6 +55,34 @@ pub(super) struct Frame {
     pub(super) has_query: bool,
     /// Whether this frame read a contextual local fallback.
     fallback_read: bool,
+}
+
+/// What [`Frame::taint`] and [`Frame::cut`] hold when nothing reached a frame.
+const NO_FRAME: u32 = u32::MAX;
+
+/// Why a value stays with the evaluation that computed it: its frame was
+/// tainted. One a recursion cut short holds no longer than the computation it
+/// was cut back to, which would answer otherwise from anywhere else.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tainted {
+    /// That computation, if any.
+    within: Option<ScopeMark>,
+}
+
+impl Tainted {
+    /// Notes a reuse of the value in the open frames, if it still holds.
+    /// Returns whether it does.
+    #[track_caller]
+    pub fn reuse(self) -> bool {
+        if let Some(within) = self.within {
+            if !scope_open(within) {
+                return false;
+            }
+            note_cut(within.depth - 1);
+        }
+        taint();
+        true
+    }
 }
 
 /// An open frame, to hand back to [`close_frame`].
@@ -270,7 +301,7 @@ mod query_presence_tests {
         let inner = open_frame().unwrap();
         derivation::note_read(query);
         taint();
-        assert!(close_frame(inner, 0).is_none());
+        assert!(close_frame(inner, 0).is_err());
         RECORDER.with(|r| {
             assert!(
                 r.current
@@ -283,7 +314,7 @@ mod query_presence_tests {
                     .has_query
             )
         });
-        assert!(close_frame(outer, 0).is_none());
+        assert!(close_frame(outer, 0).is_err());
         derivation::end();
         derivation::take_keys();
     }
@@ -551,7 +582,8 @@ fn push_frame(evaluation: &mut Evaluation, absorbs: u64) -> OpenFrame {
     evaluation.frames.push(Frame {
         start,
         stamp,
-        taint: None,
+        taint: NO_FRAME,
+        cut: NO_FRAME,
         gates: 0,
         realm: None,
         absorbs,
@@ -563,29 +595,40 @@ fn push_frame(evaluation: &mut Evaluation, absorbs: u64) -> OpenFrame {
 }
 
 /// Closes `frame` and returns what its value was computed from under `view`,
-/// or `None` when the frame was tainted.
+/// unless the frame was tainted.
 #[track_caller]
-pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
+pub fn close_frame(frame: OpenFrame, view: Gates) -> Result<Provenance, Tainted> {
     let caller = std::panic::Location::caller();
     RECORDER.with(|r| {
         if (r.flags.get() & FLAG_CURRENT) == 0 {
-            return None;
+            return Err(Tainted::default());
         }
         let mut current = r.current.borrow_mut();
-        let evaluation = current.as_mut()?;
+        let Some(evaluation) = current.as_mut() else {
+            return Err(Tainted::default());
+        };
         let depth = frame.0;
         debug_assert_eq!(
             evaluation.frames.len() as u32,
             depth + 1,
             "frames close in order"
         );
-        let (closed, unkeyed) = pop_frame(evaluation)?;
-        if closed.taint.is_some() {
+        let Some((closed, unkeyed)) = pop_frame(evaluation) else {
+            return Err(Tainted::default());
+        };
+        if closed.taint != NO_FRAME {
             count(|stats| {
                 stats.tainted += 1;
                 stats.sites.entry(caller).or_default()[0] += 1;
             });
-            return None;
+            let within = evaluation
+                .frames
+                .get(closed.cut as usize)
+                .map(|frame| ScopeMark {
+                    depth: closed.cut + 1,
+                    stamp: frame.stamp,
+                });
+            return Err(Tainted { within });
         }
         count(|stats| {
             stats.shared += 1;
@@ -603,7 +646,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             }
         };
         let viewed = evaluation.viewed.is_some();
-        Some(Provenance(Arc::new(Computed {
+        Ok(Provenance(Arc::new(Computed {
             log: Arc::clone(&evaluation.log_handle),
             start,
             end,
@@ -627,9 +670,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
 #[inline]
 fn pop_frame(evaluation: &mut Evaluation) -> Option<(Frame, Option<Box<[u64]>>)> {
     let closed = evaluation.frames.pop()?;
-    let unkeyed = closed
-        .taint
-        .is_none()
+    let unkeyed = (closed.taint == NO_FRAME)
         .then(|| unkeyed_since(&evaluation.unkeyed, closed.unkeyed))
         .flatten();
     if evaluation.frames.is_empty() {
@@ -638,10 +679,11 @@ fn pop_frame(evaluation: &mut Evaluation) -> Option<(Frame, Option<Box<[u64]>>)>
     let depth = evaluation.frames.len() as u32;
     if let Some(parent) = evaluation.frames.last_mut() {
         let parent_depth = depth - 1;
-        if let Some(reach) = closed.taint
-            && reach <= parent_depth
-        {
-            parent.taint = Some(parent.taint.map_or(reach, |taint| taint.min(reach)));
+        if closed.taint <= parent_depth {
+            parent.taint = parent.taint.min(closed.taint);
+        }
+        if closed.cut <= parent_depth {
+            parent.cut = parent.cut.min(closed.cut);
         }
         parent.gates |= closed.gates;
         parent.has_query |= closed.has_query;
@@ -732,7 +774,7 @@ pub fn taint() {
 pub fn taint_scoped(base: u32) {
     with_innermost(|depth, frame| {
         if base <= depth {
-            frame.taint = Some(frame.taint.map_or(base, |taint| taint.min(base)));
+            frame.taint = frame.taint.min(base);
         }
     });
 }
@@ -773,6 +815,12 @@ pub fn consult_scope(mark: ScopeMark) {
     }
 }
 
+/// Notes that the open frames from index `head` on saw a recursion cut back to
+/// the computation of the frame there.
+fn note_cut(head: u32) {
+    with_innermost(|_, frame| frame.cut = frame.cut.min(head));
+}
+
 /// Whether the scope `mark` began is still open on this thread.
 fn scope_open(mark: ScopeMark) -> bool {
     RECORDER.with(|r| {
@@ -810,7 +858,7 @@ pub fn consult_absorbed(key: u64, mark: ScopeMark) {
                     break;
                 }
                 if frame.absorbs != key {
-                    frame.taint = Some(frame.taint.map_or(index, |taint| taint.min(index)));
+                    frame.taint = frame.taint.min(index);
                 }
             }
         }
@@ -822,6 +870,9 @@ pub fn consult_absorbed(key: u64, mark: ScopeMark) {
 /// values depend on where the computation started.
 #[track_caller]
 pub fn consult_cycle(mark: ScopeMark) {
+    if mark.depth > 0 && scope_open(mark) {
+        note_cut(mark.depth - 1);
+    }
     consult_scope(ScopeMark {
         depth: mark.depth.saturating_sub(1),
         stamp: RECORDER.with(|r| {
@@ -1293,7 +1344,7 @@ pub fn note_recomputed(unchanged: impl Fn(&super::HashedKey) -> bool) {
 /// again, which only this evaluation sees.
 pub(super) fn taint_evaluation(evaluation: &mut Evaluation) {
     if let Some(frame) = evaluation.frames.last_mut() {
-        frame.taint = Some(0);
+        frame.taint = 0;
     }
 }
 
@@ -1679,7 +1730,7 @@ mod tests {
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
         let frame = open_frame().expect("a table is lent");
         derivation::note_read(read);
-        let shared = close_frame(frame, 0).is_some();
+        let shared = close_frame(frame, 0).is_ok();
         derivation::end();
         note_recomputed(|_| true);
         derivation::take_keys();
@@ -1757,7 +1808,7 @@ mod tests {
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
         let frame = open_frame().expect("a table is lent");
         derivation::note_read(read);
-        let shared = close_frame(frame, 0).is_some();
+        let shared = close_frame(frame, 0).is_ok();
         derivation::end();
         release(true);
         derivation::take_keys();
@@ -1841,7 +1892,7 @@ mod tests {
         note();
         let frame = open_frame().expect("a table is lent");
         note();
-        let shared = close_frame(frame, 0).is_some();
+        let shared = close_frame(frame, 0).is_ok();
         derivation::end();
         note_recomputed(|_| true);
         derivation::take_keys();

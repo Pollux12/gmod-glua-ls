@@ -3,8 +3,8 @@
 //! A [`TrackedMap`] entry carries the [`Provenance`] of its value: any later
 //! evaluation may reuse it once its reads still hold, recording them as its
 //! own. A value its frame could not vouch for stays local to the evaluation
-//! that computed it. An [`Untracked`] map keeps no provenance, so a hit taints
-//! the open frames.
+//! that computed it, or to the computation a recursion in it was cut back to.
+//! An [`Untracked`] map keeps no provenance, so a hit taints the open frames.
 
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
@@ -12,7 +12,7 @@ use std::ops::{Deref, DerefMut};
 use rustc_hash::FxHashMap;
 
 use crate::GmodRealm;
-use crate::db_index::derivation::{self, Gates, Provenance, Reuse};
+use crate::db_index::derivation::{self, Gates, Provenance, Reuse, Tainted};
 
 /// What a lookup is made under: the view's gates, and the inherited query
 /// realm with the frame depth its scope began at.
@@ -25,7 +25,7 @@ pub struct Lookup {
 #[derive(Debug, Clone)]
 pub struct TrackedMap<K, V> {
     shared: FxHashMap<K, (V, Provenance)>,
-    local: FxHashMap<K, V>,
+    local: FxHashMap<K, (V, Tainted)>,
     undo: Option<Box<SharedUndo<K, V>>>,
 }
 
@@ -47,7 +47,7 @@ impl<K, V> Default for TrackedMap<K, V> {
 
 impl<K, V> TrackedMap<K, V> {
     /// The shared and local tables, for measuring them.
-    pub(super) fn tables(&self) -> (&FxHashMap<K, (V, Provenance)>, &FxHashMap<K, V>) {
+    pub(super) fn tables(&self) -> (&FxHashMap<K, (V, Provenance)>, &FxHashMap<K, (V, Tainted)>) {
         (&self.shared, &self.local)
     }
 }
@@ -69,9 +69,13 @@ impl<K: Hash + Eq + Clone, V> TrackedMap<K, V> {
         lookup: Lookup,
         keyed: &[u64],
     ) -> (Option<&V>, bool) {
-        if !self.local.is_empty() && self.local.contains_key(key) {
-            derivation::taint();
-            return (self.local.get(key), false);
+        if !self.local.is_empty()
+            && self
+                .local
+                .get(key)
+                .is_some_and(|(_, tainted)| tainted.reuse())
+        {
+            return (self.local.get(key).map(|(value, _)| value), false);
         }
         let Some((_, provenance)) = self.shared.get(key) else {
             return (None, false);
@@ -99,6 +103,7 @@ impl<K: Hash + Eq + Clone, V> TrackedMap<K, V> {
     pub fn peek(&self, key: &K) -> Option<&V> {
         self.local
             .get(key)
+            .map(|(value, _)| value)
             .or_else(|| self.shared.get(key).map(|(value, _)| value))
     }
 
@@ -107,16 +112,21 @@ impl<K: Hash + Eq + Clone, V> TrackedMap<K, V> {
         self.shared.get(key).map(|(_, provenance)| provenance)
     }
 
-    /// Stores `value`, shared when `provenance` vouches for it.
-    pub fn insert(&mut self, key: K, value: V, provenance: Option<Provenance>) {
+    /// Stores `value`, shared when `provenance` vouches for it. One computed
+    /// from a cut answer to `key` itself is part of a cycle: another member of
+    /// it would be answered otherwise with `value` at hand than without, so it
+    /// stays local.
+    pub fn insert(&mut self, key: K, value: V, provenance: Result<Provenance, Tainted>) {
         match provenance {
-            Some(provenance) => {
-                self.local.remove(&key);
+            Ok(_) if self.local.contains_key(&key) => {
+                self.local.insert(key, (value, Tainted::default()));
+            }
+            Ok(provenance) => {
                 let key = self.capture_shared(&key).unwrap_or(key);
                 self.shared.insert(key, (value, provenance));
             }
-            None => {
-                self.local.insert(key, value);
+            Err(tainted) => {
+                self.local.insert(key, (value, tainted));
             }
         }
     }
@@ -162,7 +172,7 @@ impl<K: Hash + Eq + Clone, V> TrackedMap<K, V> {
 
     pub(super) fn retain_with_changes(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> bool {
         let before = self.shared.len();
-        self.local.retain(|key, value| keep(key, value));
+        self.local.retain(|key, (value, _)| keep(key, value));
         if self.shared.is_empty() {
             return false;
         }

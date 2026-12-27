@@ -6,7 +6,7 @@ use glua_parser::LuaSyntaxId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CacheEntry, FlowEntries, LuaInferCache, TrackedMap, VarRefCacheKey};
-use crate::db_index::derivation::Provenance;
+use crate::db_index::derivation::{Provenance, Tainted};
 use crate::{LuaFunctionType, LuaType};
 
 type CallMemo = (LuaType, CacheEntry<Arc<LuaFunctionType>>, Provenance);
@@ -58,7 +58,7 @@ impl MemoFootprint {
             name,
             shared.len() + local.len(),
             table_bytes::<(K, (V, Provenance))>(shared.capacity())
-                + table_bytes::<(K, V)>(local.capacity()),
+                + table_bytes::<(K, (V, Tainted))>(local.capacity()),
         );
         for (_, provenance) in shared.values() {
             self.provenance(provenance);

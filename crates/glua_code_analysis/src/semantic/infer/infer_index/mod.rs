@@ -1362,7 +1362,7 @@ pub fn infer_member_by_member_key(
             .member_query_local_cache
             .insert((query.clone(), realm, gates), result.clone());
     }
-    if provenance.is_some() {
+    if provenance.is_ok() {
         cache
             .member_query_cache
             .insert(query, result.clone(), provenance);
@@ -2310,7 +2310,7 @@ fn infer_table_member_owner(
         let member_type = match exact_type {
             Ok(member_type) => member_type,
             Err(reason) => {
-                cache.close_frame(frame);
+                let _ = cache.close_frame(frame);
                 return Err(reason);
             }
         };
@@ -2348,7 +2348,7 @@ fn infer_table_member_owner(
                 }
                 Ok(None) => nullable_if_needed(db, member_type),
                 Err(reason) => {
-                    cache.close_frame(frame);
+                    let _ = cache.close_frame(frame);
                     return Err(reason);
                 }
             }
@@ -2386,7 +2386,7 @@ fn infer_table_member_owner(
                 }
                 Ok(_) => member_type,
                 Err(reason) => {
-                    cache.close_frame(frame);
+                    let _ = cache.close_frame(frame);
                     return Err(reason);
                 }
             },
@@ -2417,7 +2417,7 @@ fn infer_table_member_owner(
                 member_type,
             );
         }
-        cache.close_frame(frame);
+        let _ = cache.close_frame(frame);
         if member_type.is_nil() && written_only_in_literal(db, &owner, &key) {
             let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
             if let Ok(filled) = infer_filling_table_member(
@@ -2492,7 +2492,7 @@ fn infer_table_member_owner(
             member_type,
         );
     }
-    cache.close_frame(frame);
+    let _ = cache.close_frame(frame);
 
     // Dynamic numeric index (e.g. `t[i]` where `i` is an `integer`) on a shaped
     // sequential literal: no exact `[n]` member matches, so fall back to the

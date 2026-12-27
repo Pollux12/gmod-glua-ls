@@ -2396,9 +2396,7 @@ fn infer_param_entry(
                 .param_type_cache
                 .insert(decl_id, CacheEntry::Cache(entry.clone()), provenance);
         }
-        Err(reason)
-            if provenance.is_some() || cache.get_config().analysis_phase.is_diagnostics() =>
-        {
+        Err(reason) if provenance.is_ok() || cache.get_config().analysis_phase.is_diagnostics() => {
             cache
                 .param_type_cache
                 .insert(decl_id, CacheEntry::error(reason.clone()), provenance);

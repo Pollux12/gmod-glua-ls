@@ -292,14 +292,14 @@ pub fn get_type_at_condition_flow(
         policy,
     );
     let provenance = cache.close_frame(frame);
-    if let (Ok(result), Some(provenance)) = (&result, provenance) {
+    if let (Ok(result), Ok(provenance)) = (&result, provenance) {
         let cached_val = match result {
             ResultTypeOrContinue::Result(ty) => Some(Arc::new(ty.clone())),
             ResultTypeOrContinue::Continue => None,
         };
         cache
             .condition_flow_cache
-            .insert(key, cached_val, Some(provenance));
+            .insert(key, cached_val, Ok(provenance));
     }
     result
 }
@@ -767,9 +767,11 @@ mod memo_tests {
         let (mut ws, file, root, condition, var, node) = fixture();
         let db = ws.get_db_mut();
         let mut cache = LuaInferCache::new(file, Default::default());
-        cache
-            .expr_var_ref_id_cache
-            .insert(condition.get_syntax_id(), Some(var.clone()), None);
+        cache.expr_var_ref_id_cache.insert(
+            condition.get_syntax_id(),
+            Some(var.clone()),
+            Err(Default::default()),
+        );
         derivation::lend_keys(db.reader_graph_mut().lend_keys());
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::Diagnostics));
         CONDITION_COMPUTATIONS.with(|count| count.set(0));

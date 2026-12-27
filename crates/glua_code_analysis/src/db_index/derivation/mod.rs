@@ -29,7 +29,7 @@ use rustc_hash::FxHashSet;
 mod paged;
 pub use frames::{
     CALL_SITE_PARAMS_GATE, DIAGNOSTICS_PHASE_GATE, DYNAMIC_FIELDS_GATE, FORCE_PHASE_GATE, Gates,
-    ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, ScopeMark, check_cache, close_frame,
+    ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, ScopeMark, Tainted, check_cache, close_frame,
     consult_absorbed, consult_cycle, consult_gates, consult_realm, consult_scope, consult_unkeyed,
     frame_depth, new_stamp, note_recomputed, note_recomputing, note_written, open_frame,
     open_frame_absorbing, report_frames, reuse, scope_mark, taint, take_reused_across,

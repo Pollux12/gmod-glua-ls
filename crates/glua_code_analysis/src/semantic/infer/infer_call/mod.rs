@@ -326,7 +326,7 @@ fn infer_called_func(
         args_count,
         call_expr_type.clone(),
         CacheEntry::Ready,
-        None,
+        Err(crate::db_index::derivation::Tainted::default()),
     );
     let (result, stored) = infer_call_expr_func_miss(
         db,
