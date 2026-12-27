@@ -41,6 +41,7 @@ pub(crate) use lua::{
     dominating_guarded_table_bootstrap_range, infer_for_range_iter_expr_func,
     is_guarded_table_definition_site,
 };
+pub(crate) use lua::{is_bound_setmetatable_call, is_unshadowed_metatable_name};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};

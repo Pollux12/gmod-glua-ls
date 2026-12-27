@@ -12,7 +12,11 @@ use crate::{
     get_real_type,
 };
 
-use super::{InferFailReason, InferResult, get_custom_type_operator, infer_expr};
+use super::{
+    InferFailReason, InferResult, get_custom_type_operator, infer_expr, infer_metamethod_result,
+};
+
+type BinarySite<'a> = Option<(FileId, &'a LuaExpr, &'a LuaExpr)>;
 
 pub fn infer_binary_expr(
     db: &DbIndex,
@@ -82,6 +86,7 @@ pub fn infer_binary_expr(
     } else {
         (left_type, right_type)
     };
+    let mut site = None;
     let real_left_type = get_real_type(db, &left_type);
     let real_right_type = get_real_type(db, &right_type);
     let left_type_ref = real_left_type.unwrap_or(&left_type);
@@ -100,7 +105,8 @@ pub fn infer_binary_expr(
             }
         }
         _ => {
-            if let Some(ty) = infer_union_binary_expr(db, op, left_type_ref, right_type_ref) {
+            site = Some((cache.get_file_id(), &left, &right));
+            if let Some(ty) = infer_union_binary_expr(db, op, left_type_ref, right_type_ref, site) {
                 return Ok(ty);
             }
         }
@@ -112,7 +118,7 @@ pub fn infer_binary_expr(
         (false, true) => (left_type, right_type_ref.clone()),
         (false, false) => (left_type, right_type),
     };
-    infer_binary_expr_type(db, left_ty, right_ty, op)
+    infer_binary_expr_type(db, left_ty, right_ty, op, site)
 }
 
 fn folds_constants(op: BinaryOperator) -> bool {
@@ -208,6 +214,7 @@ fn infer_union_binary_expr(
     op: BinaryOperator,
     left_type: &LuaType,
     right_type: &LuaType,
+    site: BinarySite<'_>,
 ) -> Option<LuaType> {
     let (u, other, is_left_union) = if let LuaType::Union(u) = left_type {
         (u, right_type, true)
@@ -231,9 +238,9 @@ fn infer_union_binary_expr(
                 (other.clone(), ty.clone())
             };
             // The other operand may be a union too: each pair of arms is its own operation.
-            infer_union_binary_expr(db, op, &left, &right)
+            infer_union_binary_expr(db, op, &left, &right, site)
                 .map(Ok)
-                .unwrap_or_else(|| infer_binary_expr_type(db, left, right, op))
+                .unwrap_or_else(|| infer_binary_expr_type(db, left, right, op, site))
                 .ok()
         })
         .reduce(|left, right| TypeOps::Union.apply(db, &left, &right));
@@ -271,15 +278,16 @@ fn infer_binary_expr_type(
     left_type: LuaType,
     right_type: LuaType,
     op: BinaryOperator,
+    site: BinarySite<'_>,
 ) -> InferResult {
     match op {
-        BinaryOperator::OpAdd => infer_binary_expr_add(db, left_type, right_type),
-        BinaryOperator::OpSub => infer_binary_expr_sub(db, left_type, right_type),
-        BinaryOperator::OpMul => infer_binary_expr_mul(db, left_type, right_type),
-        BinaryOperator::OpDiv => infer_binary_expr_div(db, left_type, right_type),
-        BinaryOperator::OpMod => infer_binary_expr_mod(db, left_type, right_type),
-        BinaryOperator::OpPow => infer_binary_expr_pow(db, left_type, right_type),
-        BinaryOperator::OpConcat => infer_binary_expr_concat(db, left_type, right_type),
+        BinaryOperator::OpAdd => infer_binary_expr_add(db, left_type, right_type, site),
+        BinaryOperator::OpSub => infer_binary_expr_sub(db, left_type, right_type, site),
+        BinaryOperator::OpMul => infer_binary_expr_mul(db, left_type, right_type, site),
+        BinaryOperator::OpDiv => infer_binary_expr_div(db, left_type, right_type, site),
+        BinaryOperator::OpMod => infer_binary_expr_mod(db, left_type, right_type, site),
+        BinaryOperator::OpPow => infer_binary_expr_pow(db, left_type, right_type, site),
+        BinaryOperator::OpConcat => infer_binary_expr_concat(db, left_type, right_type, site),
         BinaryOperator::OpOr => infer_binary_expr_or(db, left_type, right_type),
         BinaryOperator::OpAnd => infer_binary_expr_and(db, left_type, right_type),
         BinaryOperator::OpLt
@@ -297,6 +305,7 @@ fn infer_binary_custom_operator(
     left: &LuaType,
     right: &LuaType,
     op: LuaOperatorMetaMethod,
+    site: BinarySite<'_>,
 ) -> InferResult {
     // An operand we could not resolve matches every overload, so it picks none.
     // Check whether left is a custom type first to avoid unnecessary clones
@@ -322,6 +331,14 @@ fn infer_binary_custom_operator(
                 return operator.get_result(db);
             }
         }
+    }
+
+    if let Some(result) =
+        infer_metamethod_result(db, left, op, site.map(|(file, left, _)| (file, left))).or_else(
+            || infer_metamethod_result(db, right, op, site.map(|(file, _, right)| (file, right))),
+        )
+    {
+        return result;
     }
 
     match op {
@@ -363,7 +380,12 @@ fn infer_binary_custom_operator(
     }
 }
 
-fn infer_binary_expr_add(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_add(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_number() && right.is_number() {
         return match (&left, &right) {
             (LuaType::IntegerConst(int1), LuaType::IntegerConst(int2)) => {
@@ -402,10 +424,15 @@ fn infer_binary_expr_add(db: &DbIndex, left: LuaType, right: LuaType) -> InferRe
         _ => {}
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Add)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Add, site)
 }
 
-fn infer_binary_expr_sub(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_sub(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_number() && right.is_number() {
         return match (&left, &right) {
             (LuaType::IntegerConst(int1), LuaType::IntegerConst(int2)) => {
@@ -430,10 +457,15 @@ fn infer_binary_expr_sub(db: &DbIndex, left: LuaType, right: LuaType) -> InferRe
         };
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Sub)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Sub, site)
 }
 
-fn infer_binary_expr_mul(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_mul(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_number() && right.is_number() {
         return match (&left, &right) {
             (LuaType::IntegerConst(int1), LuaType::IntegerConst(int2)) => {
@@ -458,10 +490,15 @@ fn infer_binary_expr_mul(db: &DbIndex, left: LuaType, right: LuaType) -> InferRe
         };
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Mul)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Mul, site)
 }
 
-fn infer_binary_expr_div(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_div(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_number() && right.is_number() {
         return match (&left, &right) {
             (LuaType::IntegerConst(int1), LuaType::IntegerConst(int2)) => {
@@ -496,10 +533,15 @@ fn infer_binary_expr_div(db: &DbIndex, left: LuaType, right: LuaType) -> InferRe
         };
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Div)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Div, site)
 }
 
-fn infer_binary_expr_mod(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_mod(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_integer() && right.is_integer() {
         return match (&left, &right) {
             (LuaType::IntegerConst(int1), LuaType::IntegerConst(int2)) => {
@@ -512,10 +554,15 @@ fn infer_binary_expr_mod(db: &DbIndex, left: LuaType, right: LuaType) -> InferRe
         };
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Mod)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Mod, site)
 }
 
-fn infer_binary_expr_pow(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_pow(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_number() && right.is_number() {
         return match (&left, &right) {
             (LuaType::IntegerConst(int1), LuaType::IntegerConst(int2)) => {
@@ -532,10 +579,15 @@ fn infer_binary_expr_pow(db: &DbIndex, left: LuaType, right: LuaType) -> InferRe
         };
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Pow)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Pow, site)
 }
 
-fn infer_binary_expr_concat(db: &DbIndex, left: LuaType, right: LuaType) -> InferResult {
+fn infer_binary_expr_concat(
+    db: &DbIndex,
+    left: LuaType,
+    right: LuaType,
+    site: BinarySite<'_>,
+) -> InferResult {
     if left.is_number() || left.is_string() || right.is_number() || right.is_string() {
         match (&left, &right) {
             (LuaType::StringConst(s1), LuaType::StringConst(s2)) => {
@@ -557,7 +609,7 @@ fn infer_binary_expr_concat(db: &DbIndex, left: LuaType, right: LuaType) -> Infe
         }
     }
 
-    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Concat)
+    infer_binary_custom_operator(db, &left, &right, LuaOperatorMetaMethod::Concat, site)
 }
 
 fn infer_cmp_expr(_: &DbIndex, left: LuaType, right: LuaType, op: BinaryOperator) -> InferResult {

@@ -304,12 +304,15 @@ fn analyze_instance_return_alias(
         };
         let call = match expr {
             LuaExpr::CallExpr(call) => call,
-            LuaExpr::NameExpr(name) => {
-                setmetatable_given_to(&block, &name.get_name_text()?, return_stat.get_position())?
-            }
+            LuaExpr::NameExpr(name) => setmetatable_given_to(
+                analyzer,
+                &block,
+                &name.get_name_text()?,
+                return_stat.get_position(),
+            )?,
             _ => return Some(()),
         };
-        let found = match setmetatable_args(&call) {
+        let found = match setmetatable_args(analyzer, &call) {
             Some((table, metatable)) => {
                 let (named, index_is_metatable_field) = match metatable {
                     LuaExpr::TableExpr(literal) => (metatable_index_field(&literal)?, true),
@@ -547,7 +550,12 @@ fn name_decl(analyzer: &LuaAnalyzer, name: &glua_parser::LuaNameExpr) -> Option<
         .get_decl_id(&name.get_range())
 }
 
-fn setmetatable_given_to(block: &LuaBlock, name: &str, position: TextSize) -> Option<LuaCallExpr> {
+fn setmetatable_given_to(
+    analyzer: &LuaAnalyzer,
+    block: &LuaBlock,
+    name: &str,
+    position: TextSize,
+) -> Option<LuaCallExpr> {
     let stats = block
         .get_stats()
         .filter(|stat| stat.get_position() < position)
@@ -556,7 +564,7 @@ fn setmetatable_given_to(block: &LuaBlock, name: &str, position: TextSize) -> Op
         let call = match stat {
             LuaStat::CallExprStat(call_stat) => {
                 let call = call_stat.get_call_expr()?;
-                let (table, _) = setmetatable_args(&call)?;
+                let (table, _) = setmetatable_args(analyzer, &call)?;
                 (expr_name_text(&table)?.as_str() == name).then_some(call)?
             }
             LuaStat::LocalStat(local_stat) => {
@@ -571,7 +579,7 @@ fn setmetatable_given_to(block: &LuaBlock, name: &str, position: TextSize) -> Op
                 let (Some(LuaExpr::CallExpr(call)), None) = (values.next(), values.next()) else {
                     return None;
                 };
-                setmetatable_args(&call)?;
+                setmetatable_args(analyzer, &call)?;
                 call
             }
             LuaStat::AssignStat(assign_stat) => {
@@ -585,7 +593,7 @@ fn setmetatable_given_to(block: &LuaBlock, name: &str, position: TextSize) -> Op
                 let (Some(LuaExpr::CallExpr(call)), None) = (exprs.first(), exprs.get(1)) else {
                     return None;
                 };
-                setmetatable_args(call)?;
+                setmetatable_args(analyzer, call)?;
                 call.clone()
             }
             _ => return None,
@@ -628,8 +636,8 @@ fn local_table_constructor(block: &LuaBlock, name: &str) -> Option<LuaTableExpr>
     })
 }
 
-fn setmetatable_args(call: &LuaCallExpr) -> Option<(LuaExpr, LuaExpr)> {
-    if !super::is_any_setmetatable_call(call) {
+fn setmetatable_args(analyzer: &LuaAnalyzer, call: &LuaCallExpr) -> Option<(LuaExpr, LuaExpr)> {
+    if !super::is_bound_setmetatable_call(analyzer.db, analyzer.file_id, call) {
         return None;
     }
     let mut args = call.get_args_list()?.get_args();

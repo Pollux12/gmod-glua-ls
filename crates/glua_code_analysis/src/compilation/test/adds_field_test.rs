@@ -245,4 +245,99 @@ mod test {
             &[(REGISTER_META_TABLE.0, renamed_field)],
         );
     }
+
+    const REAL_REGISTER_META_TABLE: (&str, &str) = (
+        "annotations/global/Global.RegisterMetaTable.lua",
+        r#"
+        ---Registers a given table as a metatable. It can then be accessed by other code/addons via [Global.FindMetaTable](https://wiki.facepunch.com/gmod/Global.FindMetaTable).
+        ---@realm shared
+        ---@realm menu
+        ---@source https://wiki.facepunch.com/gmod/Global.RegisterMetaTable
+        ---@[call_arg("gmod.metatable", "define")]
+        ---@param metaName string The new metatable name. Cannot override existing types.
+        ---@[call_arg("gmod.metatable", "table")]
+        ---@[adds_field("MetaID", "integer")]
+        ---@[adds_field("MetaName", "string")]
+        ---@param metaTable table The new metatable table. It will be given a `MetaID` and `MetaName` fields.
+        function _G.RegisterMetaTable(metaName, metaTable) end
+        "#,
+    );
+
+    const REAL_FIND_META_TABLE: (&str, &str) = (
+        "annotations/global/Global.FindMetaTable.lua",
+        r#"
+        ---Returns the meta table for the class with the matching name.
+        ---@realm shared
+        ---@realm menu
+        ---@source https://wiki.facepunch.com/gmod/Global.FindMetaTable
+        ---@generic T : table
+        ---@param metaName `T` The object type to retrieve the meta table of.
+        ---@return (definition) T # The corresponding meta table.
+        function _G.FindMetaTable(metaName) end
+        "#,
+    );
+
+    /// The shipped annotation's call_arg roles ingest on the right params and
+    /// drive a real registration end to end.
+    #[gtest]
+    fn register_meta_table_builtin_annotation_ingests_roles_and_drives_registration() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let annotation_file = ws.def_file(REAL_REGISTER_META_TABLE.0, REAL_REGISTER_META_TABLE.1);
+        ws.def_file(REAL_FIND_META_TABLE.0, REAL_FIND_META_TABLE.1);
+
+        let db = ws.get_db_mut();
+        let signature_id = db
+            .get_signature_index()
+            .iter()
+            .map(|(signature_id, _)| *signature_id)
+            .find(|signature_id: &LuaSignatureId| signature_id.get_file_id() == annotation_file)
+            .expect("real RegisterMetaTable signature");
+        let signature = db.get_signature_index().get(&signature_id).unwrap();
+        let roles = |param_idx: usize| {
+            signature
+                .get_param_info_by_id(param_idx)
+                .map(|param| {
+                    param
+                        .iter_attributes_by_name(crate::CALL_ARG_ATTRIBUTE)
+                        .map(|attribute| {
+                            let domain = match attribute.get_param_by_name("domain") {
+                                Some(LuaType::DocStringConst(name)) => Some(name.to_string()),
+                                _ => None,
+                            };
+                            let role = match attribute.get_param_by_name("role") {
+                                Some(LuaType::DocStringConst(name)) => Some(name.to_string()),
+                                _ => None,
+                            };
+                            format!("{domain:?}/{role:?}")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+
+        expect_that!(
+            roles(0),
+            elements_are![eq(r#"Some("gmod.metatable")/Some("define")"#)]
+        );
+        expect_that!(
+            roles(1),
+            elements_are![eq(r#"Some("gmod.metatable")/Some("table")"#)]
+        );
+
+        let file_id = ws.def_file(
+            "addons/test/lua/autorun/sh_real.lua",
+            r#"
+            local META = {}
+            META.__index = META
+            function META:GetValue()
+                return 99
+            end
+            RegisterMetaTable("MyCustomMeta", META)
+
+            local found = FindMetaTable("MyCustomMeta")
+            local val = found:GetValue()
+            "#,
+        );
+        expect_eq!(ws.local_ty(file_id, "val"), LuaType::IntegerConst(99));
+    }
 }

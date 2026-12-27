@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::db_index::cow_shards::CowShards;
 use rustc_hash::FxHashMap;
 
-use crate::FileId;
 use crate::db_index::derivation::{self, DerivationId, FactKey, Fingerprint};
+use crate::{FileId, InFiled};
 
 use super::traits::LuaIndex;
 pub use lua_operator::{LuaOperator, LuaOperatorId, LuaOperatorOwner, OperatorFunction};
@@ -218,14 +218,17 @@ impl LuaOperatorIndex {
                         derivation::fingerprint_of(
                             &table
                                 .iter()
-                                .map(|entry| derivation::fingerprint_of(&entry))
+                                .map(|(op, ids)| {
+                                    derivation::fingerprint_of(&(op, operator_ids_fingerprint(ids)))
+                                })
                                 .fold(0u64, u64::wrapping_add),
                         )
                     })
             }
-            FactKey::OperatorContrib(id) => {
-                derivation::fingerprint_opt(self.derived.get(&id.to_id()))
-            }
+            FactKey::OperatorContrib(id) => self
+                .derived
+                .get(&id.to_id())
+                .map_or(derivation::ABSENT, |ids| operator_ids_fingerprint(ids)),
             FactKey::OperatorFile(file_id) => {
                 self.in_filed_operator_map
                     .get(file_id)
@@ -243,6 +246,10 @@ impl LuaOperatorIndex {
             }
         }
     }
+}
+
+fn operator_ids_fingerprint(ids: &[LuaOperatorId]) -> Fingerprint {
+    derivation::fingerprint_iter(ids.iter().map(|id| InFiled::new(id.file_id, id.position)))
 }
 
 /// Canonical order for an owner's operators: source position, with the
@@ -335,6 +342,109 @@ mod tests {
         index.rekey_files(&[(loaded_later, Arc::from("c.lua"))]);
 
         assert_eq!(first_call_file(&index), Some(loaded_first));
+    }
+
+    /// A pure prefix shift relocates a file's operators without changing
+    /// them: mapped back, the OperatorFile and OperatorOwner fingerprints
+    /// hold; a changed payload moves them.
+    #[test]
+    fn an_operator_file_fingerprint_holds_through_a_prefix_shift() {
+        use crate::db_index::derivation::{self, EditMaps, fingerprint_before_edits};
+        use crate::db_index::edit::PositionMap;
+
+        let file_id = FileId::new(3);
+        let owner = LuaOperatorOwner::Type(crate::LuaTypeDeclId::global("Foo"));
+        let operator = |op, position: u32| {
+            LuaOperator::new(
+                owner.clone(),
+                op,
+                file_id,
+                TextRange::new(TextSize::new(position), TextSize::new(position + 4)),
+                OperatorFunction::DefaultClassCtor {
+                    id: crate::LuaSignatureId::new(file_id, TextSize::new(position)),
+                    strip_self: false,
+                    return_self: false,
+                },
+            )
+        };
+        let index = |op, position: u32| {
+            let mut index = LuaOperatorIndex::new();
+            index.add_operator(operator(op, position), Arc::from("a.lua"));
+            index
+        };
+        let fingerprint = |index: &LuaOperatorIndex| {
+            derivation::in_file(Some(file_id), || {
+                index.fact_fingerprint(&FactKey::OperatorFile(file_id))
+            })
+        };
+
+        let seen = fingerprint(&index(LuaOperatorMetaMethod::Call, 4));
+        let edits = EditMaps::new([(file_id, PositionMap::new("abcdwxyz", "\nabcdwxyz"))]);
+
+        let shifted = fingerprint_before_edits(&edits, || {
+            fingerprint(&index(LuaOperatorMetaMethod::Call, 5))
+        });
+        assert_eq!(shifted, seen);
+
+        let changed = fingerprint_before_edits(&edits, || {
+            fingerprint(&index(LuaOperatorMetaMethod::Index, 5))
+        });
+        assert_ne!(changed, seen);
+
+        let foreign_file_id = FileId::new(9);
+        let table_owner = |position: u32| {
+            LuaOperatorOwner::Table(crate::InFiled::new(
+                file_id,
+                TextRange::new(TextSize::new(position), TextSize::new(position + 4)),
+            ))
+        };
+        let table_index = |op, owner_position: u32, position: u32| {
+            let mut index = LuaOperatorIndex::new();
+            // Distinct canonical paths per file: `operator_sort_key` orders
+            // by path before position, so a shared path would let the local
+            // shift (4 -> 5) cross the foreign operator at 4 and flip the
+            // owner list, changing the order-sensitive fingerprint.
+            for (written_in, written_at, order_key) in
+                [(file_id, position, "a.lua"), (foreign_file_id, 4, "b.lua")]
+            {
+                index.add_operator(
+                    LuaOperator::new(
+                        table_owner(owner_position),
+                        op,
+                        written_in,
+                        TextRange::new(TextSize::new(written_at), TextSize::new(written_at + 4)),
+                        OperatorFunction::DefaultClassCtor {
+                            id: crate::LuaSignatureId::new(written_in, TextSize::new(written_at)),
+                            strip_self: false,
+                            return_self: false,
+                        },
+                    ),
+                    Arc::from(order_key),
+                );
+            }
+            assert_eq!(
+                index
+                    .get_operators(&table_owner(owner_position), op)
+                    .map(Vec::len),
+                Some(2),
+                "both the local and foreign operators must survive"
+            );
+            index
+        };
+        let owner_fingerprint = |index: &LuaOperatorIndex, owner_position: u32| {
+            index.fact_fingerprint(&FactKey::operator_owner(table_owner(owner_position)))
+        };
+
+        let owner_seen = owner_fingerprint(&table_index(LuaOperatorMetaMethod::Call, 0, 4), 0);
+        let owner_shifted = fingerprint_before_edits(&edits, || {
+            owner_fingerprint(&table_index(LuaOperatorMetaMethod::Call, 1, 5), 1)
+        });
+        assert_eq!(owner_shifted, owner_seen);
+
+        let owner_changed = fingerprint_before_edits(&edits, || {
+            owner_fingerprint(&table_index(LuaOperatorMetaMethod::Index, 1, 5), 1)
+        });
+        assert_ne!(owner_changed, owner_seen);
     }
 }
 
