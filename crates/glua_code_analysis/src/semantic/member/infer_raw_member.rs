@@ -134,6 +134,24 @@ fn infer_raw_member_type_guard(
         LuaType::TableOf(inner) => {
             infer_raw_member_type_guard(db, cache, inner, member_key, file_id, infer_guard)
         }
+        LuaType::Instance(instance) => {
+            let owner = LuaMemberOwner::Element(instance.get_range().clone());
+            match infer_owner_raw_member_type(db, cache.as_deref_mut(), owner, member_key) {
+                Err(InferFailReason::FieldNotFound)
+                    if !db.get_metatable_index().has_binding(instance.get_range()) =>
+                {
+                    infer_raw_member_type_guard(
+                        db,
+                        cache,
+                        instance.get_base(),
+                        member_key,
+                        file_id,
+                        infer_guard,
+                    )
+                }
+                result => result,
+            }
+        }
         _ => Err(InferFailReason::None),
     }
 }
