@@ -6,8 +6,8 @@ use glua_parser::{
 use rowan::{TextRange, TextSize};
 
 use crate::{
-    DbIndex, FlowId, FlowNode, FlowTree, InferFailReason, LuaArrayLen, LuaArrayType, LuaInferCache,
-    LuaMemberKey, LuaType, TypeOps, infer_expr,
+    DbIndex, FlowId, FlowNode, FlowTree, InferFailReason, LuaInferCache, LuaMemberKey, LuaType,
+    TypeOps, infer_expr,
     semantic::type_check::is_sub_type_of,
     semantic::{
         decl_value_expr,
@@ -327,10 +327,7 @@ fn try_get_at_gt_or_ge_expr(
                 ) => {
                     let add = if gt { 1 } else { 0 };
                     if condition_flow.is_true() {
-                        let new_array_type = LuaArrayType::new(
-                            array_type.get_base().clone(),
-                            LuaArrayLen::Max(*i + add),
-                        );
+                        let new_array_type = array_type.with_min_len(*i + add);
                         return Ok(ResultTypeOrContinue::Result(LuaType::Array(
                             new_array_type.into(),
                         )));
@@ -1139,8 +1136,7 @@ fn maybe_var_eq_narrow(
                     LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i),
                 ) => {
                     if condition_flow.is_true() {
-                        let new_array_type =
-                            LuaArrayType::new(array_type.get_base().clone(), LuaArrayLen::Max(*i));
+                        let new_array_type = array_type.with_min_len(*i);
                         return Ok(ResultTypeOrContinue::Result(LuaType::Array(
                             new_array_type.into(),
                         )));

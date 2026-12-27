@@ -546,7 +546,7 @@ fn bind_repeat_exit(
         binder.add_antecedent(exit_label, body_end);
         return;
     };
-    let truthiness = static_truthiness(&condition_expr);
+    let truthiness = crate::compilation::analyzer::common::static_truthiness(&condition_expr);
     if truthiness.is_some() || body_end == binder.unreachable {
         bind_expr(binder, condition_expr, body_end);
         if truthiness == Some(true) {
@@ -558,20 +558,6 @@ fn bind_repeat_exit(
     // The false outcome repeats the body, which has no back edge in the flow graph.
     let repeat_target = binder.unreachable;
     bind_condition_expr(binder, condition_expr, body_end, exit_label, repeat_target);
-}
-
-fn static_truthiness(expr: &LuaExpr) -> Option<bool> {
-    match expr {
-        LuaExpr::ParenExpr(paren_expr) => static_truthiness(&paren_expr.get_expr()?),
-        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => Some(true),
-        LuaExpr::LiteralExpr(literal_expr) => match literal_expr.get_literal()? {
-            LuaLiteralToken::Bool(bool_token) => Some(bool_token.is_true()),
-            LuaLiteralToken::Nil(_) => Some(false),
-            LuaLiteralToken::Number(_) | LuaLiteralToken::String(_) => Some(true),
-            LuaLiteralToken::Dots(_) | LuaLiteralToken::Question(_) => None,
-        },
-        _ => None,
-    }
 }
 
 pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId) -> FlowId {

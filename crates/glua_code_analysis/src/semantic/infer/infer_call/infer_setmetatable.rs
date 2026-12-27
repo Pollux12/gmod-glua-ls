@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use glua_parser::{
-    BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallArgList, LuaCallExpr,
-    LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat,
-    LuaTableExpr, LuaTableField, LuaVarExpr,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaClosureExpr,
+    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaStat, LuaTableExpr,
+    LuaTableField, LuaVarExpr,
 };
 
 use crate::compilation::analyzer::{is_bound_setmetatable_call, is_unshadowed_metatable_name};

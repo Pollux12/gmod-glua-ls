@@ -651,11 +651,16 @@ pub fn try_resolve_return_point(
     // it lands, so the deferred closure replays the whole decision verbatim —
     // the same state the serial attempt would have mutated in place.
     writes.push(move |db, _| {
-        let Some(signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
+        let Some(signature) = db.get_signature_index_mut().get_mut_for_body(&signature_id) else {
             return;
         };
 
         if let Some(inherited_tail) = inherited_tail {
+            if signature.returns_never() {
+                crate::db_index::derivation::note_write(|| {
+                    crate::db_index::derivation::FactKey::SignatureReturnsNever(signature_id)
+                });
+            }
             signature
                 .return_docs
                 .extend(inherited_tail.into_iter().map(|type_ref| LuaDocReturnInfo {
@@ -681,7 +686,7 @@ pub fn try_resolve_return_point(
                 signature.return_correlations() != return_correlations.as_slice();
             signature.resolve_return = SignatureReturnStatus::InferResolve;
             signature.return_filled_from_slot = false;
-            signature.return_docs = return_docs;
+            signature.set_body_returns(signature_id, return_docs);
             signature.set_return_correlations(return_correlations);
             if moved || correlations_moved {
                 db.get_signature_index_mut().note_return_write(signature_id);

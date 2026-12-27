@@ -123,6 +123,21 @@ pub fn is_falsy_literal_expr(expr: &LuaExpr) -> bool {
     }
 }
 
+/// Lua truthiness known without type inference.
+pub(super) fn static_truthiness(expr: &LuaExpr) -> Option<bool> {
+    match expr {
+        LuaExpr::ParenExpr(paren_expr) => static_truthiness(&paren_expr.get_expr()?),
+        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => Some(true),
+        LuaExpr::LiteralExpr(literal_expr) => match literal_expr.get_literal()? {
+            LuaLiteralToken::Bool(bool_token) => Some(bool_token.is_true()),
+            LuaLiteralToken::Nil(_) => Some(false),
+            LuaLiteralToken::Number(_) | LuaLiteralToken::String(_) => Some(true),
+            LuaLiteralToken::Dots(_) | LuaLiteralToken::Question(_) => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `expr` in tail position can expand to fill extra assignment slots:
 /// a call returns all its values, and `...` spreads.
 pub fn expr_expands_to_fill_slots(expr: &LuaExpr) -> bool {

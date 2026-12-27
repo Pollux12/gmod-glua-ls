@@ -299,10 +299,21 @@ fn analyze_closure_params(
 }
 
 fn block_calls_any_param(block: &glua_parser::LuaBlock, params: &[SmolStr]) -> bool {
-    for call in block.descendants::<glua_parser::LuaCallExpr>() {
-        if let Some(glua_parser::LuaExpr::NameExpr(name_expr)) = call.get_prefix_expr()
-            && let Some(name) = name_expr.get_name_text()
-            && params.iter().any(|param| param.as_str() == name.as_str())
+    let is_param = |name: &str| params.iter().any(|param| param.as_str() == name);
+    for call in block.descendants::<LuaCallExpr>() {
+        let Some(LuaExpr::NameExpr(prefix)) = call.get_prefix_expr() else {
+            continue;
+        };
+        let Some(name) = prefix.get_name_text() else {
+            continue;
+        };
+        if is_param(&name)
+            || name == "pcall"
+                && matches!(
+                    call.get_args_list().and_then(|args| args.get_args().next()),
+                    Some(LuaExpr::NameExpr(callback))
+                        if callback.get_name_text().is_some_and(|name| is_param(&name))
+                )
         {
             return true;
         }

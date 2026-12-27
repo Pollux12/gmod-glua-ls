@@ -85,12 +85,18 @@ mod tests {
             .get_db_mut()
             .get_gmod_network_index()
             .get_send_flows_for_message("HelperFont");
-        assert!(flows.iter().any(|(file, flow)| {
-            *file == client && flow.send_display_name.as_str() == "helper:BindFont"
-        }), "{flows:?}");
-        assert!(!flows.iter().any(|(file, flow)| {
-            *file == client && flow.send_display_name.as_str() == "panel:BindFont"
-        }), "{flows:?}");
+        assert!(
+            flows.iter().any(|(file, flow)| {
+                *file == client && flow.send_display_name.as_str() == "helper:BindFont"
+            }),
+            "{flows:?}"
+        );
+        assert!(
+            !flows.iter().any(|(file, flow)| {
+                *file == client && flow.send_display_name.as_str() == "panel:BindFont"
+            }),
+            "{flows:?}"
+        );
     }
 
     #[gtest]

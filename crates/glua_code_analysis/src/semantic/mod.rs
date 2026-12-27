@@ -142,7 +142,6 @@ pub(crate) use infer::floors_unsettled;
 pub(crate) use infer::infer_authoritative_method_self_type;
 pub use infer::infer_call_expr_func;
 pub(crate) use infer::infer_enclosing_self_type;
-pub(crate) use infer::infer_expr;
 pub(crate) use infer::is_authoritative_self_receiver_type;
 pub(crate) use infer::is_concrete_self_receiver_type;
 pub(crate) use infer::remove_false_or_nil;
@@ -154,6 +153,7 @@ pub(crate) use infer::{
     get_var_expr_var_ref_id, getter_access_path, is_gmod_null_entity_candidate,
     narrowing_root_decl, raw_get_access_path, respell_path_root,
 };
+pub(crate) use infer::{infer_expr, infer_literal_expr};
 pub use infer::{infer_param, infer_param_with_cache};
 use overload_resolve::resolve_signature;
 pub use semantic_info::SemanticDeclLevel;
