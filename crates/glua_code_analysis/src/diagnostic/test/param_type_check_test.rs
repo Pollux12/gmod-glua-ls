@@ -6081,3 +6081,188 @@ fn dangling_scoped_class_ref_matches_its_own_def() {
         "a value of a dangling scripted-class ref must satisfy its own type: {diags:#?}"
     );
 }
+
+#[test]
+fn a_table_no_overload_accepts_is_reported_against_its_closest_overload() {
+    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let file = ws.def(
+        r#"
+---@alias RequestMethodWithParameters "GET"|"POST"
+---@alias RequestMethodWithoutParameters "PUT"|"DELETE"
+
+---@class (partial) Request
+---@field method string
+---@field headers? table<string, string>
+
+---@class (exact) RequestWithParameters : Request
+---@field method RequestMethodWithParameters
+---@field parameters? table<string, string>
+
+---@class (exact) RequestWithoutParameters : Request
+---@field method RequestMethodWithoutParameters
+---@field parameters nil
+
+---@overload fun(request: RequestWithParameters): boolean
+---@overload fun(request: RequestWithoutParameters): boolean
+---@param request Request
+function Send(request) end
+
+---@type (false|string)?
+local secret
+
+Send({
+    method = "DELETE",
+    headers = { ["X-Secret"] = secret },
+})
+"#,
+    );
+
+    let reports = [
+        crate::DiagnosticCode::ParamTypeMismatch,
+        crate::DiagnosticCode::AssignTypeMismatch,
+    ]
+    .into_iter()
+    .flat_map(|code| {
+        ws.analysis.diagnostic.enable_only(code);
+        ws.analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap_or_default()
+    })
+    .map(|diagnostic| diagnostic.message)
+    .collect::<Vec<_>>();
+    assert!(
+        reports.len() == 1
+            && reports[0].contains("expected `RequestWithoutParameters`")
+            && reports[0].contains("member headers"),
+        "{reports:#?}"
+    );
+}
+
+#[test]
+fn a_table_no_overload_accepts_is_not_reported_against_a_scalar_overload() {
+    for call in ["f({ count = \"wrong\" })", "f({})"] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(&format!(
+            r#"
+---@overload fun(name: string)
+---@param opts {{ count: number }}
+local function f(opts) end
+{call}
+"#
+        ));
+        let reports = [
+            crate::DiagnosticCode::ParamTypeMismatch,
+            crate::DiagnosticCode::AssignTypeMismatch,
+            crate::DiagnosticCode::MissingFields,
+        ]
+        .into_iter()
+        .flat_map(|code| {
+            ws.analysis.diagnostic.enable_only(code);
+            ws.analysis
+                .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+                .unwrap_or_default()
+        })
+        .map(|diagnostic| diagnostic.message)
+        .collect::<Vec<_>>();
+        assert!(
+            !reports.is_empty()
+                && !reports
+                    .iter()
+                    .any(|report| report.contains("expected `string`")),
+            "{call}: {reports:#?}"
+        );
+    }
+}
+
+#[test]
+fn test_union_containing_unknown_still_checks_concrete_param_members() {
+    let mut ws = crate::VirtualWorkspace::new();
+
+    assert!(!ws.check_code_for(
+        crate::DiagnosticCode::ParamTypeMismatch,
+        r#"
+            ---@param armor number
+            local function SetArmor(armor) end
+
+            local Holder = {}
+            function Holder.Set(id)
+                Holder.value = id
+            end
+            function Holder.Reset()
+                Holder.value = true
+            end
+
+            SetArmor(Holder.value)
+        "#
+    ));
+}
+
+#[test]
+fn test_union_with_unknown_checks_concrete_arms_and_preserves_leniency() {
+    for (actual, expected, mismatch) in [
+        ("string|boolean|unknown", "boolean", true),
+        ("false|number|unknown", "number", true),
+        ("string|unknown", "string", false),
+        ("unknown", "boolean", false),
+        ("string|any", "boolean", false),
+    ] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let code = format!(
+            r#"
+            ---@param value {expected}
+            local function Check(value) end
+            ---@type {actual}
+            local value
+            Check(value)
+            "#
+        );
+        assert_eq!(
+            ws.check_code_for(crate::DiagnosticCode::ParamTypeMismatch, &code),
+            !mismatch,
+            "actual {actual}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn test_guarded_or_fallback_takes_failed_guard() {
+    let mut ws = crate::VirtualWorkspace::new();
+
+    assert!(ws.check_code_for(
+        crate::DiagnosticCode::ParamTypeMismatch,
+        r#"
+            ---@class ITexture
+            ---@param tex ITexture
+            local function useTex(tex) end
+
+            ---@type (ITexture|boolean)?
+            local cached
+            ---@type ITexture
+            local whiteTex
+
+            local mat = cached ~= false and cached or whiteTex
+            if mat and mat ~= true then
+                useTex(mat)
+            end
+        "#
+    ));
+}
+
+#[test]
+fn test_table_accepts_intersection_of_tables() {
+    let mut ws = crate::VirtualWorkspace::new();
+
+    assert!(ws.check_code_for(
+        crate::DiagnosticCode::ParamTypeMismatch,
+        r#"
+            ---@class A
+            ---@class B
+            ---@param t table
+            local function takesTable(t) end
+
+            ---@type A & B
+            local ab
+            takesTable(ab)
+        "#
+    ));
+}

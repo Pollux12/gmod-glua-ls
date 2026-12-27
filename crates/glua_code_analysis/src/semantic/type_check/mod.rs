@@ -5,6 +5,8 @@ mod intersection_utils;
 mod ref_type;
 mod simple_type;
 mod sub_type;
+#[cfg(test)]
+mod table_intersection_test;
 mod test;
 mod type_check_context;
 mod type_check_fail_reason;

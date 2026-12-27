@@ -3322,6 +3322,157 @@ _2 = a[1]
         assert!(ws.check_code_for(DiagnosticCode::UndefinedField, code));
     }
 
+    /// A write under a string key proves only that key, so a read under the
+    /// same key after a branch that may skip the write may be nil.
+    #[gtest]
+    fn test_conditional_write_under_a_string_key_keeps_the_read_nilable() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@return boolean
+            local function ShouldAssign() end
+
+            ---@param key string
+            function Fill(key)
+                local cache = {}
+                if ShouldAssign() then
+                    cache[key] = {}
+                end
+                skipped = cache[key]
+                cache[key] = {}
+                written = cache[key]
+            end
+            "#,
+        );
+
+        let skipped = ws.expr_ty("skipped");
+        assert_eq!(ws.humanize_type(skipped), "table?");
+        let written = ws.expr_ty("written");
+        assert_eq!(ws.humanize_type(written), "table");
+    }
+
+    #[gtest]
+    fn test_same_table_pairs_key_read_is_not_nilable() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            local classes = {}
+            ---@param k string
+            local function register(k, v)
+                classes[k] = v
+            end
+            register("ic", { noSpaceAfter = false })
+            local function scan()
+                for k, v in pairs(classes) do
+                    local x = classes[k]
+                    local y = x.noSpaceAfter
+                    local z = classes[k].noSpaceAfter
+                    print(y, z)
+                end
+            end
+            print(scan)
+            "#
+        ));
+    }
+
+    #[gtest]
+    fn test_pairs_key_presence_guards_table_key_mutation_and_iterator() {
+        for (name, code) in [
+            (
+                "unrelated table",
+                r#"
+                local classes = {}
+                local other = {}
+                ---@param k string
+                local function register(k, v)
+                    classes[k] = v
+                    other[k] = v
+                end
+                register("ic", { noSpaceAfter = false })
+                for k in pairs(classes) do
+                    local x = other[k]
+                    print(x.noSpaceAfter)
+                end
+                "#,
+            ),
+            (
+                "reassigned key",
+                r#"
+                local classes = {}
+                ---@param k string
+                local function register(k, v)
+                    classes[k] = v
+                end
+                register("ic", { noSpaceAfter = false })
+                for k in pairs(classes) do
+                    k = k .. ""
+                    local x = classes[k]
+                    print(x.noSpaceAfter)
+                end
+                "#,
+            ),
+            (
+                "unrelated key",
+                r#"
+                local classes = {}
+                ---@param k string
+                local function register(k, v)
+                    classes[k] = v
+                end
+                register("ic", { noSpaceAfter = false })
+                for k in pairs(classes) do
+                    local otherKey = k .. ""
+                    local x = classes[otherKey]
+                    print(x.noSpaceAfter)
+                end
+                "#,
+            ),
+            (
+                "custom iterator",
+                r#"
+                ---@class ClassValue
+                ---@field noSpaceAfter boolean
+                ---@param t table<string, ClassValue>
+                ---@return fun(): string, ClassValue
+                local function iterate(t) end
+                local classes = {}
+                ---@param k string
+                local function register(k, v)
+                    classes[k] = v
+                end
+                register("ic", { noSpaceAfter = false })
+                for k in iterate(classes) do
+                    local x = classes[k]
+                    print(x.noSpaceAfter)
+                end
+                "#,
+            ),
+            (
+                "mutated table",
+                r#"
+                local classes = {}
+                ---@param k string
+                local function register(k, v)
+                    classes[k] = v
+                end
+                register("ic", { noSpaceAfter = false })
+                for k in pairs(classes) do
+                    classes[k] = nil
+                    local x = classes[k]
+                    print(x.noSpaceAfter)
+                end
+                "#,
+            ),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            assert!(
+                !ws.check_code_for(DiagnosticCode::NeedCheckNil, code),
+                "{name}: expected a nilability diagnostic"
+            );
+        }
+    }
+
     #[gtest]
     fn test_nil_guard_reassignment_join_keeps_non_nil() {
         let mut ws = VirtualWorkspace::new();

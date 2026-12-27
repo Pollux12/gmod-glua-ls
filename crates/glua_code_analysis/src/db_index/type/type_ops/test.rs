@@ -8,6 +8,26 @@ mod tests {
     use rowan::TextRange;
     use smol_str::SmolStr;
 
+    /// Intersecting `number` with a narrower number type keeps the narrower
+    /// one instead of widening back to `number`.
+    #[test]
+    fn intersect_number_with_number_subtype_keeps_the_subtype() {
+        let mut ws = VirtualWorkspace::new();
+        let db = ws.get_db_mut();
+        assert_eq!(
+            TypeOps::Intersect.apply(db, &LuaType::Number, &LuaType::Integer),
+            LuaType::Integer
+        );
+        assert_eq!(
+            TypeOps::Intersect.apply(db, &LuaType::Integer, &LuaType::Number),
+            LuaType::Integer
+        );
+        assert_eq!(
+            TypeOps::Intersect.apply(db, &LuaType::Number, &LuaType::IntegerConst(3)),
+            LuaType::IntegerConst(3)
+        );
+    }
+
     /// `LuaType::from_vec` and repeated `TypeOps::Union` must agree on the
     /// same member set, in any assembly order.
     #[test]

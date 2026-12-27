@@ -1,11 +1,12 @@
+mod definite_local_loop;
 mod function_index;
 mod infer_array;
 pub(crate) use function_index::{code_index_function, index_function_is_open};
 pub(crate) use infer_array::{check_index_in_range, check_iter_var_range};
 
 use glua_parser::{
-    LuaAstNode, LuaCallExpr, LuaExpr, LuaForStat, LuaIndexExpr, LuaIndexKey, LuaIndexMemberExpr,
-    LuaLocalStat, LuaNameExpr, NumberResult, PathTrait,
+    LuaAstNode, LuaBlock, LuaCallExpr, LuaChunk, LuaClosureExpr, LuaExpr, LuaForStat, LuaIndexExpr,
+    LuaIndexKey, LuaIndexMemberExpr, LuaLocalStat, LuaNameExpr, LuaStat, NumberResult, PathTrait,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -20,7 +21,7 @@ use crate::{
     compilation::{
         analyzer::{
             dominating_guarded_table_bootstrap_range, for_range_pairs_source_for_var,
-            is_guarded_table_definition_site,
+            is_guarded_table_definition_site, reads_own_pairs_key,
         },
         get_scripted_class_info_for_file, get_scripted_class_type_decl_id,
     },
@@ -1716,6 +1717,7 @@ fn infer_table_member_owner(
             cache,
             &owner,
             &key,
+            &index_expr,
             cache.get_file_id(),
             index_expr.get_position(),
             source_min_position.as_ref(),
@@ -1792,12 +1794,36 @@ fn infer_table_member_owner(
                         elements
                     }
                 }
+                Ok(None)
+                    if has_definite_numeric_loop_value(
+                        db,
+                        cache.get_file_id(),
+                        &owner,
+                        &index_expr,
+                        &member_type,
+                    ) =>
+                {
+                    member_type
+                }
                 Ok(None) => nullable_if_needed(db, member_type),
                 Err(reason) => {
                     cache.close_frame(frame);
                     return Err(reason);
                 }
             }
+        } else if matches!(&key, LuaMemberKey::ExprType(typ) if matches!(typ.as_ref(), LuaType::String))
+            && !constructed_under_the_reads_key(db, cache.get_file_id(), &owner, &key, &index_key)
+            && !reads_own_pairs_key(db, cache, &owner, &index_expr)
+            && !has_definite_numeric_loop_value(
+                db,
+                cache.get_file_id(),
+                &owner,
+                &index_expr,
+                &member_type,
+            )
+        {
+            // A write under some string key proves only the keys it wrote.
+            nullable_if_needed(db, member_type)
         } else {
             member_type
         };
@@ -1899,6 +1925,7 @@ fn infer_table_member_owner(
             cache,
             &owner,
             &key,
+            &index_expr,
             cache.get_file_id(),
             index_expr.get_position(),
             source_min_position.as_ref(),
@@ -2328,6 +2355,7 @@ fn infer_gmod_same_file_expr_key_member_type(
     cache: &mut LuaInferCache,
     owner: &LuaMemberOwner,
     key: &LuaMemberKey,
+    site: &LuaIndexMemberExpr,
     access_file_id: FileId,
     access_position: TextSize,
     source_min_position: Option<&InFiled<TextSize>>,
@@ -2386,11 +2414,35 @@ fn infer_gmod_same_file_expr_key_member_type(
     let result = TypeOps::union_all(db, member_types);
     if !saw_match {
         None
-    } else if matched_covered_numeric_for_write {
+    } else if matched_covered_numeric_for_write
+        || has_definite_numeric_loop_value(db, access_file_id, owner, site, &result)
+    {
         Some(result)
     } else {
         Some(nullable_if_needed(db, result))
     }
+}
+
+// This proof just avoids the additional absent-key nil. Uncertain or
+// non-numeric writer values retain the original result path.
+fn has_definite_numeric_loop_value(
+    db: &DbIndex,
+    file_id: FileId,
+    owner: &LuaMemberOwner,
+    site: &LuaIndexMemberExpr,
+    value: &LuaType,
+) -> bool {
+    let LuaMemberOwner::Element(literal) = owner else {
+        return false;
+    };
+    matches!(
+        value,
+        LuaType::Integer
+            | LuaType::Number
+            | LuaType::IntegerConst(_)
+            | LuaType::DocIntegerConst(_)
+            | LuaType::FloatConst(_)
+    ) && definite_local_loop::private_numeric_loop_covers_read(db, file_id, literal, site)
 }
 
 fn numeric_for_write_covers_integer_access(
@@ -4965,6 +5017,118 @@ fn is_numeric_access_key_type(key_type: &LuaType) -> bool {
 
 fn is_inferred_index_member_key(key: &LuaMemberKey) -> bool {
     matches!(key, LuaMemberKey::ExprType(_))
+}
+
+/// Whether every write of `key` on `owner` is a table constructor field keyed
+/// by the same local the read uses, with no reassignment that can precede
+/// either access: the table holds that key from the start.
+fn constructed_under_the_reads_key(
+    db: &DbIndex,
+    file_id: FileId,
+    owner: &LuaMemberOwner,
+    key: &LuaMemberKey,
+    index_key: &LuaIndexKey,
+) -> bool {
+    let LuaIndexKey::Expr(LuaExpr::NameExpr(read_key)) = index_key else {
+        return false;
+    };
+    let Some(file_refs) = db.get_reference_index().get_local_reference(&file_id) else {
+        return false;
+    };
+    let Some(decl_id) = file_refs.get_decl_id(&read_key.get_range()) else {
+        return false;
+    };
+    let Some(refs) = file_refs.get_decl_references(&decl_id) else {
+        return false;
+    };
+    let straight_line = if refs.is_written_after_declaration(decl_id.position) {
+        let Some(read_stat) = read_key.ancestors::<LuaStat>().next() else {
+            return false;
+        };
+        let Some(block) = read_stat.syntax().parent().and_then(LuaBlock::cast) else {
+            return false;
+        };
+        let read = read_stat.get_range();
+        let writes = || {
+            refs.cells
+                .iter()
+                .filter(|cell| cell.is_write && cell.range.start() != decl_id.position)
+        };
+        // Lexically later writes are not generally later executions. Only
+        // relax the immutable rule for plain siblings in one invocation
+        // block, with the binding declared in that block and no jumps.
+        if writes().any(|cell| cell.range.start() < read.end())
+            || !block.syntax().parent().is_some_and(|parent| {
+                LuaChunk::can_cast(parent.kind().into())
+                    || LuaClosureExpr::can_cast(parent.kind().into())
+            })
+        {
+            return false;
+        }
+        // We inspect other statements in this file only for the mutable-key
+        // case. Record text so an introduced jump cannot keep the old proof.
+        if db.get_vfs().get_syntax_tree(&file_id).is_none()
+            || block
+                .syntax()
+                .descendants()
+                .filter_map(LuaStat::cast)
+                .any(|stat| matches!(stat, LuaStat::GotoStat(_) | LuaStat::LabelStat(_)))
+            || !block.get_stats().any(|stat| {
+                matches!(stat, LuaStat::LocalStat(local)
+                    if local.get_range().end() <= read.start()
+                        && local.get_range().contains(decl_id.position))
+            })
+            || writes().any(|cell| {
+                !block.get_stats().any(|stat| {
+                    matches!(stat, LuaStat::AssignStat(assign)
+                    if assign.get_range().start() >= read.end()
+                        && assign.get_var_and_expr_list().0.iter().any(|var|
+                            matches!(var, glua_parser::LuaVarExpr::NameExpr(name)
+                                if name.get_range() == cell.range)))
+                })
+            })
+        {
+            return false;
+        }
+        Some((block.get_range(), read.start()))
+    } else {
+        None
+    };
+    let Some(item) = db.get_member_index().get_member_item(owner, key) else {
+        return false;
+    };
+    item.member_ids_slice().iter().all(|member_id| {
+        if member_id.file_id != file_id {
+            return false;
+        }
+        let Some(root) = db
+            .get_vfs()
+            .syntax_tree_around(&member_id.file_id, member_id.get_syntax_id().get_range())
+        else {
+            return false;
+        };
+        member_id
+            .get_syntax_id()
+            .to_node_from_root(&root.get_red_root())
+            .and_then(glua_parser::LuaTableField::cast)
+            .and_then(|field| {
+                if let Some((block, read_start)) = straight_line {
+                    let stat = field.ancestors::<LuaStat>().next()?;
+                    if stat.get_range().end() > read_start
+                        || stat.syntax().parent().and_then(LuaBlock::cast)?.get_range() != block
+                    {
+                        return None;
+                    }
+                }
+                match field.get_field_key()? {
+                    LuaIndexKey::Expr(LuaExpr::NameExpr(name)) => {
+                        file_refs.get_decl_id(&name.get_range())
+                    }
+                    _ => None,
+                }
+            })
+            == Some(decl_id)
+    })
 }
 
 /// Whether a member key is a non-constant numeric index (`integer`/`number`),

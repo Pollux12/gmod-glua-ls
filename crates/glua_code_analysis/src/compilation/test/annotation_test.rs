@@ -754,6 +754,113 @@ local value = receiver.value
     }
 
     #[test]
+    fn review120_merge_keeps_a_bound_open_tuple_tail_readable() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@generic T, U
+            ---@param lhs T
+            ---@param rhs U
+            ---@return Merge<T, U>
+            local function combine(lhs, rhs) end
+
+            ---@alias std.RawGet<T, K> unknown
+            ---@generic V
+            ---@param value V
+            ---@return std.RawGet<V, 2>
+            local function second(value) end
+
+            ---@type [integer, string...]
+            local source
+            local merged = combine(source, {[1] = false})
+            local first = merged[1]
+            local tail = second(merged)
+        "#,
+        );
+        assert!(matches!(ws.local_ty(file, "source"), LuaType::Tuple(tuple)
+            if matches!(tuple.get_types().last(), Some(LuaType::Variadic(_)))));
+        assert!(
+            matches!(ws.local_ty(file, "merged"), LuaType::Object(object)
+            if object.get_index_access() == [(LuaType::Integer, LuaType::String)])
+        );
+        assert_eq!(ws.local_ty(file, "first"), LuaType::BooleanConst(false));
+        assert_eq!(ws.local_ty(file, "tail"), LuaType::String);
+    }
+
+    #[test]
+    fn review120_unknown_sum_keeps_an_authored_integer_operand() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@param unresolved unknown
+            ---@param one 1
+            local function calculate(unresolved, one)
+                local left = unresolved + one
+                local right = one + unresolved
+                return left, right
+            end
+        "#,
+        );
+        assert_eq!(ws.local_ty(file, "left"), LuaType::DocIntegerConst(1));
+        assert_eq!(ws.local_ty(file, "right"), LuaType::DocIntegerConst(1));
+    }
+
+    #[test]
+    fn review120_fixed_constructor_key_ignores_only_proven_trailing_writes() {
+        let assess = |body, nullable| {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(body);
+            let access = index_expr_ty(&ws, file, "t[key]");
+            assert!(
+                !access.is_unknown(),
+                "the constructor shape must be known: {body}"
+            );
+            assert_eq!(access.is_nullable(), nullable, "{body}");
+        };
+        assess(
+            r#"
+            ---@param input string
+            ---@param other string
+            local function read(input, other)
+                local key = input
+                local t = {[key] = {field = true}}
+                local value = t[key]
+                key = other
+                return value
+            end
+        "#,
+            false,
+        );
+        assess(
+            r#"
+            ---@param input string
+            ---@param other string
+            local function read(input, other)
+                local key = input
+                local t = {[key] = {field = true}}
+                key = other
+                return t[key]
+            end
+        "#,
+            true,
+        );
+        assess(
+            r#"
+            ---@param input string
+            ---@param other string
+            local function run(input, other)
+                local key = input
+                local t = {[key] = {field = true}}
+                local function read() return t[key] end
+                key = other
+                return read()
+            end
+        "#,
+            true,
+        );
+    }
+
+    #[test]
     fn test_merge_right_mapped_type() {
         let mut ws = VirtualWorkspace::new();
 

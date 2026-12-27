@@ -3,7 +3,7 @@ use super::type_check_fail_reason::TypeCheckFailReason;
 const MAX_TYPE_CHECK_LEVEL: i32 = 100;
 pub type TypeCheckLevelResult = Result<TypeCheckGuard, TypeCheckFailReason>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeCheckGuard {
     stack_level: i32,
 }

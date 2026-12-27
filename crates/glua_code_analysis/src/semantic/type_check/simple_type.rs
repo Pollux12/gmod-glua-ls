@@ -47,6 +47,17 @@ pub fn check_simple_type_compact(
             ) {
                 return Ok(());
             }
+            if let LuaType::Intersection(intersection) = compact_type {
+                for member in intersection.get_types() {
+                    if context.table_intersection_member_matches(
+                        source,
+                        member,
+                        check_guard.next_level()?,
+                    ) {
+                        return Ok(());
+                    }
+                }
+            }
         }
         LuaType::Userdata => {
             if matches!(

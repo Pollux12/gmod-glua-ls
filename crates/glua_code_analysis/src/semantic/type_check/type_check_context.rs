@@ -4,6 +4,8 @@ use crate::{
     DbIndex, Emmyrc, FileId, InferFailReason, LuaMemberId, LuaMemberIndexItem, LuaType, LuaTypeFact,
 };
 
+use super::{check_general_type_compact, type_check_guard::TypeCheckGuard};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeCheckCheckLevel {
     Normal,
@@ -21,6 +23,7 @@ pub struct TypeCheckContext<'db> {
     pub file_id: Option<FileId>,
     pub level: TypeCheckCheckLevel,
     member_facts: FxHashMap<LuaMemberId, LuaTypeFact>,
+    table_intersection_members: FxHashMap<(LuaType, LuaType, TypeCheckGuard), bool>,
 }
 
 impl<'db> TypeCheckContext<'db> {
@@ -32,6 +35,7 @@ impl<'db> TypeCheckContext<'db> {
             file_id: None,
             level,
             member_facts: FxHashMap::default(),
+            table_intersection_members: FxHashMap::default(),
         }
     }
 
@@ -45,6 +49,25 @@ impl<'db> TypeCheckContext<'db> {
     pub fn with_member_facts(mut self, member_facts: FxHashMap<LuaMemberId, LuaTypeFact>) -> Self {
         self.member_facts = member_facts;
         self
+    }
+
+    pub(super) fn table_intersection_member_matches(
+        &mut self,
+        expected: &LuaType,
+        member: &LuaType,
+        guard: TypeCheckGuard,
+    ) -> bool {
+        // Aliases can lead back to the same intersection, and different arms
+        // can share the same alias subtree. Reuse completed checks at this exact
+        // depth so an exhausted recursion limit cannot poison a shallower arm.
+        let key = (expected.clone(), member.clone(), guard);
+        if let Some(&matches) = self.table_intersection_members.get(&key) {
+            return matches;
+        }
+
+        let matches = check_general_type_compact(self, expected, member, guard).is_ok();
+        self.table_intersection_members.insert(key, matches);
+        matches
     }
 
     pub fn member_type(&self, member_id: LuaMemberId) -> Option<LuaType> {
