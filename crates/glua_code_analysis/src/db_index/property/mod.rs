@@ -524,7 +524,12 @@ impl LuaPropertyIndex {
         &self,
         owner_id: &LuaSemanticDeclId,
     ) -> Option<&Arc<Vec<LuaAttributeUse>>> {
-        note_inferred_docs_read(owner_id);
+        match owner_id {
+            LuaSemanticDeclId::Signature(id) if !documented_by_evaluated_file(owner_id) => {
+                derivation::note_read(|| FactKey::PropertySignatureAttributes(*id));
+            }
+            _ => note_inferred_docs_read(owner_id),
+        }
         self.property_of(owner_id)?.attribute_uses()
     }
 
@@ -733,6 +738,10 @@ impl LuaPropertyIndex {
             FactKey::PropertyDeclMarks(decl_id) => {
                 let property = self.property_of(&LuaSemanticDeclId::LuaDecl(*decl_id));
                 derivation::fingerprint_of(&use_marks(property))
+            }
+            FactKey::PropertySignatureAttributes(signature_id) => {
+                let property = self.property_of(&LuaSemanticDeclId::Signature(*signature_id));
+                derivation::fingerprint_opt(property.and_then(LuaCommonProperty::attribute_uses))
             }
             FactKey::DeclDefault(decl_id) => {
                 derivation::fingerprint_opt(self.inferred_string_defaults.get(decl_id))

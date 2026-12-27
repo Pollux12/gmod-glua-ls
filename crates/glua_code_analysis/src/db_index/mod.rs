@@ -901,6 +901,7 @@ impl DbIndex {
             | K::PropertyDecl(_)
             | K::PropertyDeclMarks(_)
             | K::PropertySignature(_)
+            | K::PropertySignatureAttributes(_)
             | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
             K::Global(_) | K::GlobalScan => self.global_index.fact_fingerprint(key),
             K::References(_)

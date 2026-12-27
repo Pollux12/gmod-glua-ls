@@ -392,25 +392,23 @@ pub fn signature_attribute_uses(
     db: &DbIndex,
     signature_id: LuaSignatureId,
 ) -> Option<&[crate::LuaAttributeUse]> {
-    let property = db
-        .get_property_index()
-        .get_property(&crate::LuaSemanticDeclId::Signature(signature_id))?;
-    property.attribute_uses().map(|uses| uses.as_slice())
+    db.get_property_index()
+        .get_attribute_uses(&crate::LuaSemanticDeclId::Signature(signature_id))
+        .map(|uses| uses.as_slice())
 }
 
 /// Finds a standalone attribute use attached directly to a signature by name.
 ///
-/// Convenience wrapper over [`signature_attribute_uses`] +
-/// [`LuaCommonProperty::find_attribute_use`]. Returns `None` when the
-/// signature has no standalone attributes or none match `attribute_name`.
+/// Convenience wrapper over [`signature_attribute_uses`]. Returns `None` when
+/// the signature has no standalone attributes or none match `attribute_name`.
 pub fn find_signature_attribute_use<'a>(
     db: &'a DbIndex,
     signature_id: LuaSignatureId,
     attribute_name: &str,
 ) -> Option<&'a crate::LuaAttributeUse> {
-    db.get_property_index()
-        .get_property(&crate::LuaSemanticDeclId::Signature(signature_id))?
-        .find_attribute_use(attribute_name)
+    signature_attribute_uses(db, signature_id)?
+        .iter()
+        .find(|attribute| attribute.id.get_name() == attribute_name)
 }
 
 pub fn signature_is_exhaustive_type_guard(db: &DbIndex, signature_id: LuaSignatureId) -> bool {
