@@ -55,6 +55,7 @@ use smol_str::SmolStr;
 mod call_roles;
 mod derive;
 mod network;
+pub(crate) use network::net_read_owner;
 mod numeric_range_population;
 
 use call_roles::GmodCallRoles;
@@ -1972,6 +1973,11 @@ fn expr_written_name(expr: &LuaExpr) -> Option<SmolStr> {
     }
 }
 
+pub(super) fn is_annotated_net_operation(db: &DbIndex, prefix: &LuaExpr) -> bool {
+    expr_written_name(prefix)
+        .is_some_and(|name| db.get_gmod_network_index().is_operation_name(&name))
+}
+
 /// The names the shipped net operations are declared under (`Start`,
 /// `Receive`, and any annotated wrapper of them).
 ///
@@ -1995,12 +2001,17 @@ pub(super) fn net_operation_names(
                 )
             })
         })
-        .map(|(path, _)| {
-            SmolStr::new(
-                path.rsplit_once('.')
-                    .map_or(path.as_str(), |(_, last)| last),
-            )
-        })
+        .map(|(path, _)| path.as_str())
+        .chain(
+            annotated_roles
+                .canonical_net_ops
+                .iter()
+                .filter_map(|((_, direction), (_, op))| {
+                    (*direction == NetOpDirection::Read && !op.primitive_return)
+                        .then_some(op.name.as_str())
+                }),
+        )
+        .map(|path| SmolStr::new(path.rsplit_once('.').map_or(path, |(_, last)| last)))
         .collect()
 }
 
@@ -2081,8 +2092,7 @@ fn var_expr_written_name(var_expr: &LuaVarExpr) -> Option<SmolStr> {
     }
 }
 
-/// The names a call has to be written with for it to expand into a helper that
-/// can reach a `net.Start`.
+/// The names a call has to be written with for it to expand into a net helper.
 ///
 /// The helpers that can answer yes are a small fixed set, and resolution
 /// matches declarations by written name, so a call written with a name no such
@@ -3112,13 +3122,10 @@ fn extract_write_value_text(call_expr: &LuaCallExpr, op: &NetOpDescriptor) -> Op
     Some(trimmed.to_string())
 }
 
-/// Extracts the static bit-width literal from a payload op that declares a
-/// `gmod.net_payload`/`bits` parameter. Returns `None` for ops with no such
-/// parameter, or when the argument is not an integer literal (variable,
-/// expression, runtime computation) — anything else is unknowable at index time
-/// and would produce false-positive mismatches if compared.
-fn extract_bit_width_arg(call_expr: &LuaCallExpr, bits_arg_idx: usize) -> Option<u32> {
-    let arg_expr = call_expr.get_args_list()?.get_args().nth(bits_arg_idx)?;
+/// Reads an explicit positive integer wire size, leaving runtime expressions
+/// and omitted arguments unknown.
+fn extract_positive_u32_arg(call_expr: &LuaCallExpr, arg_idx: usize) -> Option<u32> {
+    let arg_expr = call_expr.get_args_list()?.get_args().nth(arg_idx)?;
     let LuaExpr::LiteralExpr(literal_expr) = arg_expr else {
         return None;
     };
@@ -10029,6 +10036,10 @@ impl AnnotatedGmodGlobalCallRoleMap {
                 canonical_net_op_rank(db, signature_id),
                 crate::db_index::CanonicalNetOp {
                     name: display_path,
+                    primitive_return: descriptor.is_read()
+                        && db.get_signature_index().get_declared(&signature_id).is_some_and(|sig| {
+                            matches!(sig.return_docs.as_slice(), [ret] if crate::db_index::gmod_network::is_primitive_payload(&ret.type_ref))
+                        }),
                     has_bits_param: crate::db_index::signature_net_bits_param_idx(db, signature_id)
                         .is_some(),
                 },

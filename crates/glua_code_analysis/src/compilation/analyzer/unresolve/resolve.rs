@@ -257,6 +257,48 @@ fn guarded_index_or_empty_table_left(expr: &LuaExpr) -> Option<LuaExpr> {
     Some(left)
 }
 
+/// Do not publish a temporary closed-stage floor as a value for a GMod
+/// field that copies the same field from another receiver. These assignments
+/// can form a cycle while a concrete writer is still settling. Publishing
+/// unknown inside the cycle makes subsequent successful reads retain that
+/// artificial arm. A real unknown (including an explicit cast) still lands.
+fn pending_gmod_same_field_copy(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    member: &UnResolveMember,
+    expr: &LuaExpr,
+) -> Option<InferFailReason> {
+    let LuaExpr::IndexExpr(index) = expr else {
+        return None;
+    };
+    if !cache.phase_is_force() || !db.stage_rule_holds(StageRule::FloorUnsettled) {
+        return None;
+    }
+    let config = db.get_file_emmyrc(member.file_id);
+    if !config.gmod.enabled || !config.gmod.infer_dynamic_fields {
+        return None;
+    }
+    let glua_parser::LuaIndexKey::Name(name) = index.get_index_key()? else {
+        return None;
+    };
+    let target = db.get_member_index().get_member(&member.member_id)?;
+    if target.get_key().get_name() != Some(name.get_name_text())
+        || db
+            .get_type_index()
+            .get_type_cache(&crate::InFiled::new(member.file_id, index.get_syntax_id()).into())
+            .is_some()
+    {
+        return None;
+    }
+    // The public expression inference already returned its floor. Ask only
+    // this index operation for the precise unresolved read, retaining its
+    // existing tracked dependencies so the assignment is replayed later.
+    match crate::semantic::infer_index_expr(db, cache, index.clone(), true) {
+        Err(reason @ InferFailReason::UnResolveMemberType(_)) => Some(reason),
+        _ => None,
+    }
+}
+
 pub fn try_resolve_member(
     db: &DbIndex,
     writes: &mut ResolveWrites,
@@ -449,6 +491,12 @@ pub fn try_resolve_member(
 
         if holds_unbound_iter_template(db, unresolve_member.file_id, &expr, &expr_type) {
             return Err(InferFailReason::UnResolveIterTemplate);
+        }
+
+        if expr_type.is_unknown()
+            && let Some(pending) = pending_gmod_same_field_copy(db, cache, unresolve_member, &expr)
+        {
+            return Err(pending);
         }
 
         let member_id = unresolve_member.member_id;

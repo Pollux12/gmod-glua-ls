@@ -19,11 +19,12 @@
 //! composes in the caller's evaluation, over the helpers that reach the role
 //! it asks about.
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use super::*;
 use crate::db_index::{
     derivation::{self, Provenance, Reuse},
+    gmod_network::NetReadOwner,
     intern_smol_str,
 };
 use internment::ArcIntern;
@@ -215,6 +216,8 @@ struct NetCallFact {
     target: Option<HelperId>,
     /// The payload op's bit-width parameter, as a call argument index.
     bits_param_idx: Option<usize>,
+    /// Explicit byte count for a binary-data payload op.
+    data_bytes: Option<NonZeroU32>,
     /// Whether the call goes through a name that can reach a net operation,
     /// which makes it a call site of a net helper.
     candidate: bool,
@@ -698,9 +701,15 @@ fn net_call_fact(
     helper_registry: &HelperRegistry,
     syntax: &FileNetSyntax,
 ) -> Option<NetCallFact> {
-    let signature_id = super::super::call_target::call_target_of(db, file_id, call_expr)
-        .and_then(|target| target.signature_id());
-    let role = signature_id.and_then(|signature_id| net_call_role(db, call_expr, signature_id));
+    let call_target = super::super::call_target::call_target_of(db, file_id, call_expr);
+    let signature_id = call_target
+        .as_ref()
+        .and_then(crate::LuaCallTarget::signature_id);
+    let role = call_target.as_ref().and_then(|target| {
+        target
+            .unique_then_declared()
+            .find_map(|signature| Some((signature, net_call_role(db, call_expr, signature)?)))
+    });
     let target = resolve_call_to_function_block(
         file_id,
         call_expr,
@@ -712,16 +721,23 @@ fn net_call_fact(
     if role.is_none() && target.is_none() {
         return None;
     }
-    let bits_param_idx = match (&role, signature_id) {
-        (Some(NetCallRole::Payload(_)), Some(signature_id)) => {
-            bits_param_idx(db, call_expr, signature_id)
+    let bits_param_idx = match &role {
+        Some((signature, NetCallRole::Payload(_))) => bits_param_idx(db, call_expr, *signature),
+        _ => None,
+    };
+    let data_bytes = match &role {
+        Some((signature, NetCallRole::Payload(op))) if op.is_binary_data() => {
+            data_length_arg_idx(db, call_expr, *signature)
+                .and_then(|arg_idx| extract_positive_u32_arg(call_expr, arg_idx))
+                .and_then(NonZeroU32::new)
         }
         _ => None,
     };
     Some(NetCallFact {
-        role,
+        role: role.map(|(_, role)| role),
         target,
         bits_param_idx,
+        data_bytes,
         candidate: is_net_helper_call(db, file_id, call_expr, syntax),
     })
 }
@@ -1132,8 +1148,9 @@ fn op_items(
                 dynamic: is_call_expr_in_dynamic_control_flow(block, &call_expr),
                 bits: fact
                     .bits_param_idx
-                    .and_then(|arg_idx| extract_bit_width_arg(&call_expr, arg_idx)),
+                    .and_then(|arg_idx| extract_positive_u32_arg(&call_expr, arg_idx)),
                 has_bits_param: fact.bits_param_idx.is_some(),
+                data_bytes: fact.data_bytes,
                 value_text: extract_write_value_text(&call_expr, op),
                 flow_path: extract_flow_path(site.file_id, block, &call_expr),
             }))),
@@ -1414,6 +1431,25 @@ fn bits_param_idx(
     )
 }
 
+/// Data reads and writes use a separate byte-count argument, not a bit-width
+/// role. Use the declared parameter so aliases have the same argument layout.
+fn data_length_arg_idx(
+    db: &DbIndex,
+    call_expr: &LuaCallExpr,
+    signature_id: LuaSignatureId,
+) -> Option<usize> {
+    let signature = db.get_signature_index().get_declared(&signature_id)?;
+    let param_idx = signature
+        .params
+        .iter()
+        .position(|name| name.as_str() == "length")?;
+    param_idx_to_call_arg_idx(
+        param_idx,
+        call_expr.is_colon_call(),
+        signature.is_colon_define,
+    )
+}
+
 /// Every call's net message flows in `id.file_id`.
 ///
 /// Reads the file's net call facts and the summaries of the helpers its calls
@@ -1423,6 +1459,7 @@ pub(crate) fn evaluate_net_flows(
     id: crate::db_index::derivation::DerivationId,
     syntax: &FileNetSyntax,
     compositions: &mut NetCompositions,
+    mut infer_write: impl FnMut(&DbIndex, LuaExpr) -> Option<LuaType>,
 ) {
     if !db.get_emmyrc().gmod.enabled {
         return;
@@ -1442,10 +1479,87 @@ pub(crate) fn evaluate_net_flows(
             memo: HelperMemo::default(),
             compositions,
         };
+        let mut snapshots = rustc_hash::FxHashMap::default();
+        let mut dynamic_starts = Vec::new();
         for call_expr in root.descendants::<LuaCallExpr>() {
-            let flows = collect_call_flows(&mut ctx, &call_expr);
+            let fact = match ctx.site.call(&call_expr) {
+                Some(crate::db_index::NetCallLookup::Full(fact)) => Some(fact),
+                _ => None,
+            };
+            let role = fact.as_ref().and_then(|fact| fact.role.as_ref());
+            let candidate = fact.as_ref().is_some_and(|fact| fact.candidate);
+            let mut flows = collect_call_flows(&mut ctx, &call_expr, role, candidate);
+            match role {
+                Some(NetCallRole::Payload(op))
+                    if op.is_write()
+                        && !db
+                            .get_gmod_network_index()
+                            .has_primitive_read(&op.wire_format) =>
+                {
+                    flows.write_value_type = call_expr
+                        .get_args_list()
+                        .and_then(|args| args.get_args().next())
+                        .and_then(|value| {
+                            if let Some(backing) = payload_metatable_backing(db, file_id, &value) {
+                                // The metatable's index type is a lookup fallback, not
+                                // a value the writer actually serializes.
+                                return Some(infer_write(db, backing).unwrap_or(LuaType::Table));
+                            }
+                            infer_write(db, value)
+                        })
+                        .filter(|typ| !typ.is_unknown() && !typ.is_any() && !typ.is_never())
+                        .map(|typ| {
+                            let typ = crate::db_index::widen_literal_type_for_assignment(&typ);
+                            // A field may be definite at this write but optional at another.
+                            snapshots.clear();
+                            snapshot_payload_type(db, file_id, &call_expr, &typ, &mut snapshots)
+                        });
+                }
+                Some(NetCallRole::Receive {
+                    callback_idx: Some(idx),
+                    ..
+                }) => {
+                    if let Some(arg) = call_expr
+                        .get_args_list()
+                        .and_then(|args| args.get_args().nth(*idx))
+                    {
+                        file_flows
+                            .entry(arg.get_range())
+                            .or_insert_with(CallFlows::default)
+                            .read_owner = Some(NetReadOwner::Registration(InFiled::new(
+                            file_id,
+                            call_expr.get_range(),
+                        )));
+                    }
+                }
+                None if candidate => {
+                    if let Some(prefix) = call_expr.get_prefix_expr()
+                        && let Some(owner) = net_read_owner(db, file_id, &call_expr)
+                    {
+                        file_flows
+                            .entry(prefix.get_range())
+                            .or_insert_with(CallFlows::default)
+                            .read_owner = Some(owner);
+                    }
+                }
+                _ => {}
+            }
+            if flows.dynamic_client_send
+                && let Some(NetCallRole::Start { message_idx }) = role
+            {
+                dynamic_starts.push((call_expr.clone(), *message_idx));
+            }
             if !flows.is_empty() {
-                file_flows.insert(call_expr.get_range(), flows);
+                let slot = file_flows.entry(call_expr.get_range()).or_default();
+                flows.read_owner = slot.read_owner.take();
+                *slot = flows;
+            }
+        }
+        for (start, message_idx) in dynamic_starts {
+            if local_start_covered_by_callers(&ctx.site, &start, message_idx, &file_flows)
+                && let Some(flows) = file_flows.get_mut(&start.get_range())
+            {
+                flows.dynamic_client_send = false;
             }
         }
     }
@@ -1453,22 +1567,358 @@ pub(crate) fn evaluate_net_flows(
         .set_file_call_flows(file_id, file_flows);
 }
 
+pub(crate) fn net_read_owner(
+    db: &DbIndex,
+    file_id: FileId,
+    call: &LuaCallExpr,
+) -> Option<NetReadOwner> {
+    let closure = call.syntax().ancestors().find_map(LuaClosureExpr::cast)?;
+    let parent = closure.syntax().parent()?;
+    if let Some(args) = glua_parser::LuaCallArgList::cast(parent.clone()) {
+        let registration = args.get_parent::<LuaCallExpr>()?;
+        return Some(NetReadOwner::Registration(InFiled::new(
+            file_id,
+            registration.get_range(),
+        )));
+    }
+    if let Some(decl) = closure_local_decl_id(file_id, &closure) {
+        return Some(NetReadOwner::Local(decl));
+    }
+    let var = LuaFuncStat::cast(parent)?.get_func_name()?;
+    let (name, global) = match &var {
+        LuaVarExpr::NameExpr(expr) => {
+            if db
+                .get_reference_index()
+                .get_var_reference_decl(&file_id, expr.get_range())
+                .and_then(|id| db.get_decl_index().get_decl(&id))
+                .is_some_and(|decl| decl.is_local())
+            {
+                return None;
+            }
+            (expr.get_name_text()?, true)
+        }
+        LuaVarExpr::IndexExpr(expr) => (
+            SmolStr::new(expr.get_name_token()?.get_name_text()),
+            matches!(expr.get_prefix_expr(), Some(LuaExpr::NameExpr(prefix)) if prefix.get_name_text().as_deref() == Some("_G")),
+        ),
+    };
+    Some(NetReadOwner::Named {
+        definition: InFiled::new(file_id, var.get_range()),
+        name,
+        global,
+    })
+}
+
+/// A complete local sender may be dynamic in its body but concrete at every
+/// caller. Only discard the fallback when each reference is a direct call that
+/// actually materialized this exact start, and the name uses unchanged formals.
+fn local_start_covered_by_callers(
+    site: &NetFileSite<'_>,
+    start: &LuaCallExpr,
+    message_idx: usize,
+    flows: &HashMap<TextRange, CallFlows>,
+) -> bool {
+    let Some(closure) = start.syntax().ancestors().find_map(LuaClosureExpr::cast) else {
+        return false;
+    };
+    let Some(decl) = closure_local_decl_id(site.file_id, &closure) else {
+        return false;
+    };
+    let refs = site.db.get_reference_index();
+    let Some(decl_refs) = refs.decl_references(&decl) else {
+        return false;
+    };
+    if decl_refs.is_written_after_declaration(decl.position) {
+        return false;
+    }
+    let Some(message) = start
+        .get_args_list()
+        .and_then(|args| args.get_args().nth(message_idx))
+    else {
+        return false;
+    };
+    let signature = Some(LuaSignatureId::from_closure(site.file_id, &closure));
+    for name in message.syntax().descendants().filter_map(LuaNameExpr::cast) {
+        if !matches!(param_ref(site, signature, &name), Some(ParamRef::Own(_)))
+            || refs
+                .get_var_reference_decl(&site.file_id, name.get_range())
+                .and_then(|decl| refs.decl_references(&decl).map(|cells| (decl, cells)))
+                .is_none_or(|(decl, cells)| cells.is_written_after_declaration(decl.position))
+        {
+            return false;
+        }
+    }
+    let origin = crate::db_index::NetFlowOrigin {
+        file_id: site.file_id,
+        start_range: start.get_range(),
+    };
+    let mut calls = decl_refs
+        .cells
+        .iter()
+        .filter(|cell| !cell.is_write)
+        .peekable();
+    calls.peek().is_some()
+        && calls.all(|cell| {
+            let Some(name) = site
+                .root
+                .covering_element(cell.range)
+                .ancestors()
+                .find_map(LuaNameExpr::cast)
+                .filter(|name| name.get_range() == cell.range)
+            else {
+                return false;
+            };
+            let Some(call) = name.get_parent::<LuaCallExpr>() else {
+                return false;
+            };
+            call.get_prefix_expr()
+                .is_some_and(|prefix| prefix.get_range() == cell.range)
+                && flows.get(&call.get_range()).is_some_and(|flows| {
+                    flows
+                        .send_flows
+                        .iter()
+                        .any(|flow| flow.materialized_from.as_ref() == Some(&origin))
+                })
+        })
+}
+
+/// A direct setmetatable result (including one held in a stable local) has
+/// the raw storage of its first argument, not the fallback's members.
+fn payload_metatable_backing(db: &DbIndex, file_id: FileId, value: &LuaExpr) -> Option<LuaExpr> {
+    let mut backing = None;
+    let mut value = value.clone();
+    while let Some(operand) = payload_metatable_operand(db, file_id, value) {
+        value = operand.clone();
+        backing = Some(operand);
+    }
+    backing
+}
+
+fn payload_metatable_operand(db: &DbIndex, file_id: FileId, value: LuaExpr) -> Option<LuaExpr> {
+    let LuaExpr::CallExpr(call) = stable_payload_value(db, file_id, value)? else {
+        return None;
+    };
+    if !crate::compilation::analyzer::is_bound_setmetatable_call(db, file_id, &call) {
+        return None;
+    }
+    if let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr()
+        && !crate::compilation::analyzer::is_unshadowed_metatable_name(db, file_id, &name)
+    {
+        return None;
+    }
+    let args = call.get_args_list()?;
+    let mut args = args.get_args();
+    let backing = args.next()?;
+    args.next()?;
+    args.next().is_none().then_some(backing)
+}
+
+fn stable_payload_value(db: &DbIndex, file_id: FileId, mut value: LuaExpr) -> Option<LuaExpr> {
+    let refs = db.get_reference_index();
+    loop {
+        match value {
+            LuaExpr::ParenExpr(paren) => value = paren.get_expr()?,
+            LuaExpr::NameExpr(name) => {
+                let decl = refs.get_var_reference_decl(&file_id, name.get_range())?;
+                if refs
+                    .decl_references(&decl)?
+                    .is_written_after_declaration(decl.position)
+                {
+                    return None;
+                }
+                let (0, initializer) = crate::semantic::local_initializer_expr(db, decl)? else {
+                    return None;
+                };
+                // An earlier initializer is a proof against re-entering the same binding.
+                if initializer.get_position() >= name.get_position() {
+                    return None;
+                }
+                value = initializer;
+            }
+            _ => return Some(value),
+        }
+    }
+}
+
+/// A stable payload initialized in the write's own block is fresh for each
+/// execution of that block. Do not assume source order for tables reused by
+/// a closure or an outer loop, or where a label can skip the initialization.
+fn payload_is_fresh_in_write_block(
+    db: &DbIndex,
+    file_id: FileId,
+    call: &LuaCallExpr,
+    range: &InFiled<TextRange>,
+) -> bool {
+    if range.file_id != file_id || range.value.end() > call.get_position() {
+        return false;
+    }
+    let Some((block, stat)) = call_stat_in_block(call) else {
+        return false;
+    };
+    if !block.get_range().contains_range(range.value) {
+        return false;
+    }
+    let Some(value) = call
+        .get_args_list()
+        .and_then(|args| args.get_args().next())
+        .and_then(|value| stable_payload_value(db, file_id, value))
+    else {
+        return false;
+    };
+    let value = payload_metatable_backing(db, file_id, &value).unwrap_or(value);
+    let Some(LuaExpr::TableExpr(literal)) = stable_payload_value(db, file_id, value) else {
+        return false;
+    };
+    if literal.get_range() != range.value || literal.ancestors::<LuaBlock>().next() != Some(block) {
+        return false;
+    }
+    !std::iter::successors(stat.syntax().prev_sibling(), |node| node.prev_sibling())
+        .take_while(|node| node.text_range().start() >= range.value.end())
+        .any(|node| matches!(LuaStat::cast(node), Some(LuaStat::LabelStat(_))))
+}
+
+fn snapshot_payload_type(
+    db: &DbIndex,
+    file_id: FileId,
+    call: &LuaCallExpr,
+    typ: &LuaType,
+    memo: &mut rustc_hash::FxHashMap<LuaType, LuaType>,
+) -> LuaType {
+    match typ {
+        LuaType::Union(union) => LuaType::from_inferred_vec(
+            union
+                .types()
+                .map(|member| snapshot_payload_type(db, file_id, call, member, memo))
+                .collect(),
+        ),
+        LuaType::TableConst(range) => {
+            if let Some(snapshot) = memo.get(typ) {
+                return snapshot.clone();
+            }
+            // A cyclic table cannot be copied over the wire.
+            memo.insert(typ.clone(), LuaType::Table);
+            let mut own = std::collections::BTreeMap::<_, (Vec<_>, bool)>::new();
+            let mut fresh_in_write_block = None;
+            for member in db
+                .get_member_index()
+                .get_members(&crate::LuaMemberOwner::Element(range.clone()))
+                .into_iter()
+                .flatten()
+            {
+                let later_in_source = member.is_assignment_define()
+                    && member.get_file_id() == file_id
+                    && member.get_range().start() >= call.get_range().end();
+                if later_in_source
+                    && *fresh_in_write_block.get_or_insert_with(|| {
+                        payload_is_fresh_in_write_block(db, file_id, call, range)
+                    })
+                    && db
+                        .get_member_index()
+                        .member_function_scope_range(member.get_id())
+                        == call
+                            .ancestors::<LuaClosureExpr>()
+                            .next()
+                            .map(|expr| expr.get_range())
+                {
+                    // WriteTable copies the current bytes, not the table's
+                    // state when the message is eventually broadcast.
+                    continue;
+                }
+
+                let typ = db
+                    .get_type_index()
+                    .get_type_cache(&member.get_id().into())
+                    .map(|cache| cache.as_type().clone())
+                    .unwrap_or(LuaType::Unknown);
+                let (types, present) = own.entry(member.get_key().clone()).or_default();
+                types.push(typ);
+                *present = *present
+                    || (!later_in_source && payload_member_is_present(db, member, file_id, call));
+            }
+            let mut fields = std::collections::BTreeMap::new();
+            let mut index_access = Vec::new();
+            for (key, (mut types, present)) in own {
+                if !present {
+                    types.push(LuaType::Nil);
+                }
+                let field = LuaType::from_inferred_vec(types);
+                if field.is_never() {
+                    continue;
+                }
+                let field = snapshot_payload_type(db, file_id, call, &field, memo);
+                match key {
+                    LuaMemberKey::ExprType(key) => index_access.push((*key, field)),
+                    key => {
+                        fields.insert(key, field);
+                    }
+                }
+            }
+            let snapshot =
+                LuaType::from(crate::LuaObjectType::new_with_fields(fields, index_access));
+            memo.insert(typ.clone(), snapshot.clone());
+            snapshot
+        }
+        _ => typ.clone(),
+    }
+}
+
+/// A conditional-only assignment does not guarantee a stored key, unless
+/// the payload is written after it in the same executed block.
+fn payload_member_is_present(
+    db: &DbIndex,
+    member: &crate::LuaMember,
+    file_id: FileId,
+    call: &LuaCallExpr,
+) -> bool {
+    if !member.is_assignment_define() {
+        return true;
+    }
+    // An indexed write in a separate helper does not prove that helper ran
+    // before this serialization. Keep its value as optional evidence.
+    if let Some(scope) = db
+        .get_member_index()
+        .member_function_scope_range(member.get_id())
+        && (member.get_file_id() != file_id || !scope.contains_range(call.get_range()))
+    {
+        return false;
+    }
+    if !crate::compilation::analyzer::is_member_assignment_in_conditional_branch(
+        db,
+        member.get_id(),
+    ) {
+        return true;
+    }
+    if member.get_file_id() != file_id || member.get_range().end() >= call.get_position() {
+        return false;
+    }
+
+    let Some(node) = db
+        .get_vfs()
+        .syntax_node_around(&file_id, member.get_syntax_id())
+    else {
+        return false;
+    };
+    node.ancestors()
+        .find_map(LuaBlock::cast)
+        .is_some_and(|block| {
+            block.get_range().contains_range(call.get_range())
+                && node.ancestors().find_map(LuaClosureExpr::cast)
+                    == call.ancestors::<LuaClosureExpr>().next()
+        })
+}
+
 /// The flows `call_expr` starts, receives or materializes: the receive it
 /// registers, the send written at it, the send of a wrapper that holds it, and
 /// the sends of the helper it calls.
-fn collect_call_flows(ctx: &mut NetCollectCtx<'_>, call_expr: &LuaCallExpr) -> CallFlows {
+fn collect_call_flows(
+    ctx: &mut NetCollectCtx<'_>,
+    call_expr: &LuaCallExpr,
+    role: Option<&NetCallRole>,
+    candidate: bool,
+) -> CallFlows {
     let mut flows = CallFlows::default();
     let has_literal = call_has_literal_string_arg(call_expr);
-    let may_be_candidate =
-        is_net_helper_call(ctx.site.db, ctx.site.file_id, call_expr, ctx.site.syntax);
-    if !has_literal && !may_be_candidate {
-        return flows;
-    }
-    let candidate = may_be_candidate
-        && matches!(
-            ctx.site.call(call_expr),
-            Some(crate::db_index::NetCallLookup::Full(fact)) if fact.candidate
-        );
+    let is_start = matches!(role, Some(NetCallRole::Start { .. }));
     if candidate {
         let receive_flows = collect_net_receive_flows(ctx, call_expr);
         if !receive_flows.is_empty() {
@@ -1478,11 +1928,21 @@ fn collect_call_flows(ctx: &mut NetCollectCtx<'_>, call_expr: &LuaCallExpr) -> C
         }
     }
     let mut send_flows = Vec::new();
-    if has_literal && let Some((block, stat)) = call_stat_in_block(call_expr) {
-        send_flows.extend(collect_net_send_flows(ctx, &block, &stat, call_expr));
-        send_flows.extend(collect_wrapped_net_send_flows(
-            ctx, &block, &stat, call_expr,
+    if (has_literal || is_start)
+        && let Some((block, stat)) = call_stat_in_block(call_expr)
+    {
+        send_flows.extend(collect_net_send_flows(
+            ctx,
+            &block,
+            &stat,
+            call_expr,
+            &mut flows.dynamic_client_send,
         ));
+        if has_literal {
+            send_flows.extend(collect_wrapped_net_send_flows(
+                ctx, &block, &stat, call_expr,
+            ));
+        }
     }
     if candidate {
         send_flows.extend(collect_unannotated_net_wrapper_send_flows(ctx, call_expr));
@@ -1663,8 +2123,10 @@ fn collect_net_send_flows(
     block: &LuaBlock,
     stat: &LuaStat,
     call_expr: &LuaCallExpr,
+    dynamic_client_send: &mut bool,
 ) -> Vec<NetSendFlow> {
-    let message_names = match ctx.site.role(call_expr) {
+    let role = ctx.site.role(call_expr);
+    let message_names = match role {
         Some(NetCallRole::Start { message_idx }) => {
             extract_static_string_arg_values(call_expr, message_idx)
         }
@@ -1673,10 +2135,21 @@ fn collect_net_send_flows(
             .into_iter()
             .collect(),
     };
-    if message_names.is_empty() {
+    let dynamic = message_names.is_empty()
+        && matches!(role, Some(NetCallRole::Start { message_idx })
+        if call_expr.get_args_list().and_then(|args| args.get_args().nth(message_idx))
+            .is_some_and(|arg| static_string_values(&arg).is_none()));
+    if message_names.is_empty() && !dynamic {
         return Vec::new();
     }
 
+    let dynamic_client = dynamic
+        && ctx
+            .site
+            .db
+            .get_gmod_infer_index()
+            .get_realm_at_offset(&ctx.site.file_id, call_expr.get_position())
+            != GmodRealm::Client;
     let mut writes = Vec::new();
     // A start or send helper's own writes, around the start or send it makes,
     // are not composed: one that can write leaves the payload unknown.
@@ -1687,7 +2160,7 @@ fn collect_net_send_flows(
         let TransactionScan { end, replaced } =
             transaction_end(&next_stat, |call| helper_transaction_end(ctx, call));
         match end {
-            Some(TransactionEnd::Start) => break,
+            Some(TransactionEnd::Start) => return Vec::new(),
             Some(TransactionEnd::Send { call, answer }) => {
                 // A send helper's own writes are not composed: one that can
                 // write leaves the payload unknown.
@@ -1726,8 +2199,13 @@ fn collect_net_send_flows(
     }
 
     let Some((send_range, send_kind, send_target, send_display_name)) = send else {
+        *dynamic_client_send = dynamic_client;
         return Vec::new();
     };
+    if dynamic {
+        *dynamic_client_send = dynamic_client && send_kind.receiver_realm != GmodRealm::Server;
+        return Vec::new();
+    }
     send_flow_per_name(
         message_names,
         NetSendFlow {

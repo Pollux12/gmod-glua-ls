@@ -4820,4 +4820,100 @@ Config.StartingMoney = 100
 
         verify_that!(hover_text(&ws), eq(&before))
     }
+
+    fn ordered_net_sender(table_first: bool) -> String {
+        let writes = if table_first {
+            "net.WriteTable({ count = 2 })\nnet.WriteString(\"label\")"
+        } else {
+            "net.WriteString(\"label\")\nnet.WriteTable({ count = 2 })"
+        };
+        format!(
+            "util.AddNetworkString(\"Order\")\nnet.Start(\"Order\")\n{writes}\nnet.Broadcast()\n"
+        )
+    }
+
+    #[gtest]
+    fn test_hover_net_client_message_follows_changed_sender_payload_order() -> Result<()> {
+        let mut ws = enable_gmod_workspace();
+        let sender = "lua/autorun/server/send.lua";
+        let receiver = "lua/autorun/client/receive.lua";
+        ws.def_file(sender, &ordered_net_sender(true));
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+            net.Receive("Or<??>der", function()
+                local data = net.ReadTable()
+                local label = net.ReadString()
+            end)
+            "#,
+        )?;
+        let receiver_file = ws.def_file(receiver, &content);
+
+        let before = extract_hover_markdown(&ws, receiver_file, position);
+        verify_that!(before, contains_substring("(net) \"Order\""))?;
+        let table_at = before.find("net.WriteTable").expect("table write in hover");
+        let string_at = before
+            .find("net.WriteString")
+            .expect("string write in hover");
+        verify_that!(table_at < string_at, eq(true))?;
+
+        ws.def_file(sender, &ordered_net_sender(false));
+        let after = extract_hover_markdown(&ws, receiver_file, position);
+        verify_that!(after, contains_substring("(net) \"Order\""))?;
+        let string_at = after
+            .find("net.WriteString")
+            .expect("string write in hover");
+        let table_at = after.find("net.WriteTable").expect("table write in hover");
+        verify_that!(string_at < table_at, eq(true))?;
+        verify_that!(after == before, eq(false))?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_hover_net_client_read_updates_and_retracts_with_sender_order() -> Result<()> {
+        let mut ws = enable_gmod_workspace();
+        let sender = "lua/autorun/server/send.lua";
+        let receiver = "lua/autorun/client/receive.lua";
+        ws.def_file(sender, &ordered_net_sender(true));
+
+        let (table_first_content, table_first_position) =
+            ProviderVirtualWorkspace::handle_file_content(
+                r#"
+                net.Receive("Order", function()
+                    local data = net.ReadTable()
+                    local label = net.ReadString()
+                    ret = data.<??>count
+                end)
+                "#,
+            )?;
+        let receiver_file = ws.def_file(receiver, &table_first_content);
+        let before = extract_hover_markdown(&ws, receiver_file, table_first_position);
+        verify_that!(before, contains_substring("= 2"))?;
+
+        ws.def_file(sender, &ordered_net_sender(false));
+        let mismatched = extract_hover_markdown(&ws, receiver_file, table_first_position);
+        verify_that!(mismatched, not(contains_substring("= 2")))?;
+        verify_that!(mismatched, not(contains_substring("= 3")))?;
+
+        let (string_first_content, string_first_position) =
+            ProviderVirtualWorkspace::handle_file_content(
+                r#"
+                net.Receive("Order", function()
+                    local label = net.ReadString()
+                    local data = net.ReadTable()
+                    ret = data.<??>count
+                end)
+                "#,
+            )?;
+        let receiver_file = ws.def_file(receiver, &string_first_content);
+        let matched = extract_hover_markdown(&ws, receiver_file, string_first_position);
+        verify_that!(matched, contains_substring("= 2"))?;
+
+        ws.def_file(
+            sender,
+            "util.AddNetworkString(\"Order\")\nnet.Start(\"Order\")\nnet.WriteString(\"label\")\nnet.WriteTable({ count = 5 })\nnet.Broadcast()\n",
+        );
+        let updated = extract_hover_markdown(&ws, receiver_file, string_first_position);
+        verify_that!(updated, contains_substring("= 5"))?;
+        Ok(())
+    }
 }

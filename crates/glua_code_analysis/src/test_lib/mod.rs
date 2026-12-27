@@ -145,12 +145,14 @@ function net.WriteColor(color) end
 function net.ReadColor() end
 
 ---@param binaryData any
+---@param length? number
 ---@[net_payload("write", "data")]
-function net.WriteData(binaryData) end
+function net.WriteData(binaryData, length) end
 
+---@param length number
 ---@return string
 ---@[net_payload("read", "data")]
-function net.ReadData() end
+function net.ReadData(length) end
 
 ---@param double any
 ---@[net_payload("write", "double")]
