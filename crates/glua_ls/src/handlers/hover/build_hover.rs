@@ -728,7 +728,21 @@ fn build_member_hover(
                 .get_trigger_token()
                 .and_then(|token| get_plain_assignment_target_for_token(&token))
                 .is_some();
-            let member_hover_type = if is_plain_assignment_target {
+            // A loader's default and an authored field are both real
+            // definitions, but their union omits ordinary runtime writes.
+            // Keep the actual access type without changing navigation.
+            let loader_default_origin = !is_completion
+                && unique_origin_types.len() > 1
+                && (member.is_loader_default()
+                    || semantic_decls.iter().any(|(decl, _)| {
+                        let LuaSemanticDeclId::Member(id) = decl else {
+                            return false;
+                        };
+                        db.get_member_index()
+                            .get_member(id)
+                            .is_some_and(glua_code_analysis::LuaMember::is_loader_default)
+                    }));
+            let member_hover_type = if is_plain_assignment_target || loader_default_origin {
                 typ.clone()
             } else if unique_origin_types.len() > 1 {
                 let mut acc = unique_origin_types[0].clone();

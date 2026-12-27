@@ -229,6 +229,32 @@ mod test {
             .collect()
     }
 
+    #[test]
+    fn wrapped_include_rename_retains_the_primitive_call_directory() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = crate::Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file("lua/lib/config.lua", "return {}");
+        ws.def_file("lua/autorun/config.lua", "return {}");
+        ws.def_file(
+            "lua/lib/loader.lua",
+            "function Load(path) return include(path) end",
+        );
+        let caller = "lua/autorun/sh_caller.lua";
+        ws.def_file(caller, r#"Load("config.lua")"#);
+        assert_eq!(
+            rename_edits(&ws, &[("lua/lib/config.lua", "lua/lib/settings.lua")]),
+            vec![edit(caller, "config.lua", "settings.lua")]
+        );
+        assert_eq!(
+            rename_edits(&ws, &[("lua/lib/loader.lua", "lua/other/loader.lua")]),
+            vec![edit(caller, "config.lua", "lib/config.lua")]
+        );
+        assert!(rename_edits(&ws, &[(caller, "lua/other/sh_caller.lua")]).is_empty());
+    }
+
     /// A new path holding a quote, a backslash or a long string's closing
     /// bracket is written so the literal still parses to exactly that path.
     #[test]

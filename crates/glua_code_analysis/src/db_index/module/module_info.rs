@@ -16,6 +16,9 @@ pub struct ModuleInfo {
     pub workspace_id: WorkspaceId,
     pub semantic_id: Option<LuaSemanticDeclId>,
     pub is_meta: bool,
+    /// Whether the file's chunk has a top-level `return` with a value, even
+    /// when the value itself is not (yet) inferred.
+    pub chunk_returns_value: bool,
 }
 
 impl ModuleInfo {

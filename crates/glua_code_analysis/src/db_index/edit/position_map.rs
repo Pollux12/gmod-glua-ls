@@ -1,4 +1,6 @@
-use glua_parser::{LuaAstNode, LuaExpr, LuaKind, LuaSyntaxId, LuaSyntaxKind};
+use glua_parser::{
+    LuaAstNode, LuaComment, LuaDocType, LuaExpr, LuaKind, LuaSyntaxId, LuaSyntaxKind,
+};
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
 
@@ -622,11 +624,11 @@ pub struct FileFacts {
     member_ids: FxHashSet<LuaMemberId>,
     syntax_ids: FxHashSet<LuaSyntaxId>,
     /// The ranges an identity keyed on an expression can still name: every
-    /// expression in the new tree, and every range the re-indexed file
-    /// registers an `Element` owner at. Owners and instances are keyed by
-    /// whatever expression they were made on - a table literal, but also a
-    /// `vgui.Create(..)` or `ents.Create(..)` call - so the mapped range has to
-    /// land on an expression that still exists.
+    /// expression or doc-tag `table` type in the new tree, and every range the
+    /// re-indexed file registers an `Element` owner at. Owners and instances
+    /// are keyed by whatever expression they were made on - a table literal,
+    /// but also a `vgui.Create(..)` or `ents.Create(..)` call - so the mapped
+    /// range has to land on an expression that still exists.
     owner_ranges: FxHashSet<TextRange>,
     /// Same-file type-decl locations with their kinds, backing the
     /// unique-covering-decl admission for synthesized `DocTagClass` ids in
@@ -660,7 +662,8 @@ impl FileFacts {
             .collect::<FxHashSet<_>>();
         let mut syntax_ids = FxHashSet::default();
         if let Some(tree) = db.get_vfs().get_syntax_tree(&file_id) {
-            for element in tree.get_red_root().descendants_with_tokens() {
+            let root = tree.get_red_root();
+            for element in root.descendants_with_tokens() {
                 match element {
                     rowan::NodeOrToken::Node(node) => {
                         if LuaExpr::can_cast(node.kind().into()) {
@@ -670,6 +673,19 @@ impl FileFacts {
                     }
                     rowan::NodeOrToken::Token(token) => {
                         syntax_ids.insert(LuaSyntaxId::from_token(&token));
+                    }
+                }
+            }
+            for node in root.descendants() {
+                let Some(comment) = LuaComment::cast(node) else {
+                    continue;
+                };
+                for node in comment.syntax().descendants() {
+                    if let Some(LuaDocType::Name(name)) = LuaDocType::cast(node)
+                        && name.get_name_text().as_deref() == Some("table")
+                        && crate::semantic::is_doc_tag_table_const(&root, name.get_range())
+                    {
+                        owner_ranges.insert(name.get_range());
                     }
                 }
             }

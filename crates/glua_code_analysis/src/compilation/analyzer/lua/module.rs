@@ -10,8 +10,14 @@ use super::{LuaAnalyzer, LuaReturnPoint, StatementWrite, func_body::analyze_func
 pub fn analyze_chunk_return(analyzer: &mut LuaAnalyzer, chunk: LuaChunk) -> Option<()> {
     let block = chunk.get_block()?;
     let return_exprs = analyze_func_body_returns(Some((analyzer.db, analyzer.file_id)), block);
+    let mut returns_value = false;
     for point in return_exprs {
         if let LuaReturnPoint::Expr(expr) = point {
+            returns_value = true;
+            analyzer.write(StatementWrite::SetModuleReturnsValue {
+                file_id: analyzer.file_id,
+                returns_value: true,
+            });
             let expr_type = match analyzer.infer_expr(&expr) {
                 Ok(expr_type) => expr_type,
                 Err(InferFailReason::None) => LuaType::Unknown,
@@ -38,6 +44,13 @@ pub fn analyze_chunk_return(analyzer: &mut LuaAnalyzer, chunk: LuaChunk) -> Opti
             });
             break;
         }
+    }
+
+    if !returns_value {
+        analyzer.write(StatementWrite::SetModuleReturnsValue {
+            file_id: analyzer.file_id,
+            returns_value: false,
+        });
     }
 
     Some(())

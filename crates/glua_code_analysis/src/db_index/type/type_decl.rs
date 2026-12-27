@@ -60,10 +60,19 @@ impl LuaTypeDecl {
                 file_id,
                 range,
                 flag,
+                origin: LuaLocationOrigin::Range,
             }],
             id,
             extra: LuaTypeExtra::of_kind(kind),
         }
+    }
+
+    /// Anchors a loaded class on the NAME assignment that actually declares it.
+    pub(crate) fn with_loader_name_assignment(mut self) -> Self {
+        if let Some(location) = self.locations.first_mut() {
+            location.origin = LuaLocationOrigin::LoaderNameAssignment;
+        }
+        self
     }
 
     /// Makes the declaration one of `kind`, its payload left for the winning
@@ -386,6 +395,7 @@ impl LuaTypeDecl {
             existing.file_id == location.file_id && existing.range == location.range
         }) {
             existing.flag |= location.flag;
+            existing.origin = existing.origin.max(location.origin);
             return;
         }
         let at = self.locations.partition_point(|existing| {
@@ -731,11 +741,31 @@ impl<'de> Deserialize<'de> for LuaTypeDeclId {
     }
 }
 
+/// An authored range is interpreted as before. A loaded NAME also records
+/// the kind of its real syntax so it survives a positional edit even before
+/// the loader has republished the generated declaration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum LuaLocationOrigin {
+    #[default]
+    Range,
+    LoaderNameAssignment,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaDeclLocation {
     pub file_id: FileId,
     pub range: TextRange,
     pub flag: FlagSet<LuaTypeFlag>,
+    pub(crate) origin: LuaLocationOrigin,
+}
+
+impl LuaDeclLocation {
+    pub(crate) fn support_syntax_kind(&self) -> glua_parser::LuaSyntaxKind {
+        match self.origin {
+            LuaLocationOrigin::Range => glua_parser::LuaSyntaxKind::DocTagClass,
+            LuaLocationOrigin::LoaderNameAssignment => glua_parser::LuaSyntaxKind::AssignStat,
+        }
+    }
 }
 
 impl Hash for LuaDeclLocation {
@@ -744,10 +774,12 @@ impl Hash for LuaDeclLocation {
             file_id,
             range,
             flag,
+            origin,
         } = self;
         file_id.hash(state);
         range.hash_in_file(*file_id, state);
         flag.hash(state);
+        origin.hash(state);
     }
 }
 

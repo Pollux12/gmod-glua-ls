@@ -43,6 +43,7 @@ pub(in crate::compilation::analyzer) struct MemberHoming {
     pub new_member: Option<LuaMember>,
     pub set_owner_only: bool,
     pub guarded_table_assignment: bool,
+    pub loader_default: bool,
     /// The global path the owner class is an alias of, for provenance.
     pub alias_path: Option<GlobalId>,
 }
@@ -81,6 +82,7 @@ impl MemberHoming {
                     member_index.enclosing_function_scope_range(file_id, member_id.get_position());
                 member_index.set_member_function_scope_range(member_id, function_scope);
             }
+            member_index.set_loader_default_mark(member_id, self.loader_default);
             return;
         }
 
@@ -118,8 +120,9 @@ impl MemberHoming {
         } else {
             add_member(db, self.owner.clone(), member_id);
         }
-        db.get_member_index_mut()
-            .set_member_function_scope_range(member_id, function_scope);
+        let member_index = db.get_member_index_mut();
+        member_index.set_member_function_scope_range(member_id, function_scope);
+        member_index.set_loader_default_mark(member_id, self.loader_default);
     }
 }
 
@@ -301,6 +304,10 @@ pub(in crate::compilation::analyzer) enum StatementWrite {
     },
     AddFactoryBinding(SetmetatableFactoryBinding),
     AddOperator(LuaOperator),
+    SetModuleReturnsValue {
+        file_id: FileId,
+        returns_value: bool,
+    },
     SetModuleExport {
         file_id: FileId,
         export_type: LuaType,
@@ -447,6 +454,13 @@ impl StatementWrite {
             }
             StatementWrite::AddOperator(operator) => {
                 db.add_operator(operator.clone());
+            }
+            StatementWrite::SetModuleReturnsValue {
+                file_id,
+                returns_value,
+            } => {
+                db.get_module_index_mut()
+                    .set_chunk_returns_value(*file_id, *returns_value);
             }
             StatementWrite::SetModuleExport {
                 file_id,

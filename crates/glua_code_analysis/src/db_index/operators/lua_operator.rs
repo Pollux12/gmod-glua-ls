@@ -153,8 +153,16 @@ impl LuaOperator {
                 return_self,
             } => {
                 if let Some(signature) = db.get_signature_index().get(id) {
-                    let params = signature.get_type_params();
+                    let mut params = signature.get_type_params();
                     let is_colon_define = if *strip_self {
+                        // A colon-defined signature's implicit receiver is
+                        // not among its params; a dot-defined one declares
+                        // it as a leading `self` parameter instead.
+                        if !signature.is_colon_define
+                            && params.first().is_some_and(|(name, _)| name == "self")
+                        {
+                            params.remove(0);
+                        }
                         false
                     } else {
                         signature.is_colon_define

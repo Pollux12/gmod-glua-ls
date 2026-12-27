@@ -742,7 +742,7 @@ impl super::engine::Recipe for Recipes {
             }
             DerivationKind::GmodLoadCallSites | DerivationKind::GmodClassCallSites => {
                 let sites = *computed
-                    .downcast::<Vec<gmod::PendingCallSite>>()
+                    .downcast::<gmod::PendingAnnotatedCallSites>()
                     .expect("annotated call sites");
                 gmod::apply_annotated_call_sites(db, id.file_id, sites);
             }

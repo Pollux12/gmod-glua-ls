@@ -42,7 +42,7 @@ pub fn infer_type(analyzer: &mut DocAnalyzer, node: LuaDocType) -> LuaType {
                 }
 
                 if !t.is_nullable() {
-                    return TypeOps::Union.apply(analyzer.db, &t, &LuaType::Nil);
+                    return TypeOps::nullable_source(analyzer.db, &t);
                 }
 
                 return t;
@@ -521,7 +521,7 @@ fn infer_func_type(analyzer: &mut DocAnalyzer, func: &LuaDocFuncType) -> LuaType
         let type_ref = if let Some(type_ref) = param.get_type() {
             let mut typ = infer_type(analyzer, type_ref);
             if nullable && !typ.is_nullable() {
-                typ = TypeOps::Union.apply(analyzer.db, &typ, &LuaType::Nil);
+                typ = TypeOps::nullable_source(analyzer.db, &typ);
             }
             Some(typ)
         } else {
@@ -663,7 +663,7 @@ fn infer_object_type(analyzer: &mut DocAnalyzer, object_type: &LuaDocObjectType)
         };
 
         if field.is_nullable() {
-            type_ref = TypeOps::Union.apply(analyzer.db, &type_ref, &LuaType::Nil);
+            type_ref = TypeOps::nullable_source(analyzer.db, &type_ref);
         }
 
         fields.push((key, type_ref));
@@ -763,7 +763,7 @@ fn infer_attribute_type(
         let type_ref = if let Some(type_ref) = param.get_type() {
             let mut typ = infer_type(analyzer, type_ref);
             if nullable && !typ.is_nullable() {
-                typ = TypeOps::Union.apply(analyzer.db, &typ, &LuaType::Nil);
+                typ = TypeOps::nullable_source(analyzer.db, &typ);
             }
             Some(typ)
         } else {

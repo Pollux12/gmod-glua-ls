@@ -11,9 +11,11 @@ use crate::{
     LuaMemberInfo, LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaOperatorMetaMethod,
     LuaSemanticDeclId, LuaType, LuaTypeCache, TplContext, TypeOps, TypeSubstitutor, VariadicType,
     compilation::analyzer::{
-        common::TypeCacheWriteMode, dynamic_field::for_range_pairs_source_for_var,
-        is_provably_builtin_iterator_call, writes_own_pairs_key,
+        common::DeclWrite, dynamic_field::for_range_pairs_source_for_var,
+        initializer_may_improve_after_resolve, is_provably_builtin_iterator_call,
+        writes_own_pairs_key,
     },
+    db_index::derivation,
     get_member_map, infer_expr, instantiate_doc_function,
     semantic::get_buildin_type_map_type_id,
     tpl_pattern_match_args,
@@ -27,11 +29,26 @@ pub fn analyze_for_range_stat(
 ) -> Option<()> {
     let var_name_list = for_range_stat.get_var_name_list().collect::<Vec<_>>();
     let iter_exprs = for_range_stat.get_expr_list().collect::<Vec<_>>();
+    let may_improve_after_resolve = iter_exprs
+        .first()
+        .is_some_and(initializer_may_improve_after_resolve);
+    let decl_write = |position| DeclWrite {
+        position,
+        may_improve_after_resolve,
+        reads_out_of_decl: false,
+        fills_own_default: false,
+        may_narrow_uninformative: may_improve_after_resolve,
+        resolved_initializer: false,
+    };
     let cache = analyzer
         .context
         .infer_manager
         .get_infer_cache(analyzer.file_id);
-    let iter_var_types = infer_for_range_iter_expr_func(&analyzer.db, cache, &iter_exprs);
+    let (iter_var_types, read_fallback) = {
+        let _rhs_guard = derivation::set_rhs_read_fallback();
+        let iter_var_types = infer_for_range_iter_expr_func(&analyzer.db, cache, &iter_exprs);
+        (iter_var_types, derivation::rhs_read_fallback())
+    };
     let enumerates_member_map =
         iterates_table_member_map(&analyzer.db, analyzer.file_id, &for_range_stat);
 
@@ -45,10 +62,11 @@ pub fn analyze_for_range_stat(
                     .cloned()
                     .unwrap_or(LuaType::Unknown);
                 let ret_type = TypeOps::Remove.apply(&analyzer.db, &ret_type, &LuaType::Nil);
-                analyzer.write(StatementWrite::WriteTypeCache {
-                    owner: decl_id.into(),
+                analyzer.write(StatementWrite::BindDeclWrite {
+                    decl_id,
+                    write: decl_write(position),
+                    read_fallback,
                     cache: LuaTypeCache::InferType(ret_type),
-                    mode: TypeCacheWriteMode::InsertOnly,
                 });
             }
 
@@ -73,10 +91,11 @@ pub fn analyze_for_range_stat(
             for var_name in var_name_list {
                 let position = var_name.get_position();
                 let decl_id = LuaDeclId::new(analyzer.file_id, position);
-                analyzer.write(StatementWrite::WriteTypeCache {
-                    owner: decl_id.into(),
+                analyzer.write(StatementWrite::BindDeclWrite {
+                    decl_id,
+                    write: decl_write(position),
+                    read_fallback,
                     cache: LuaTypeCache::InferType(LuaType::Unknown),
-                    mode: TypeCacheWriteMode::InsertOnly,
                 });
             }
         }
@@ -994,8 +1013,113 @@ fn is_global_pairs_call(
 
 #[cfg(test)]
 mod tests {
-    use super::compact_pairs_value_type;
-    use crate::{DbIndex, LuaType};
+    use super::super::{AssignmentStage, compute_node};
+    use super::{StatementWrite, compact_pairs_value_type};
+    use crate::{
+        DbIndex, LuaDeclId, LuaType, LuaTypeOwner, VirtualWorkspace,
+        compilation::analyzer::{AnalyzeContext, lua::call::SpecialCallDirectMatcher},
+    };
+    use glua_parser::{LuaAssignStat, LuaAstNode, LuaForRangeStat};
+
+    fn apply_decl_write(db: &mut DbIndex, write: &StatementWrite, decl_id: LuaDeclId) {
+        let targets_decl = match write {
+            StatementWrite::BindType { owner, .. }
+            | StatementWrite::WriteTypeCache { owner, .. } => owner == &LuaTypeOwner::Decl(decl_id),
+            StatementWrite::BindDeclWrite {
+                decl_id: written, ..
+            } => *written == decl_id,
+            StatementWrite::IterVarUpdates {
+                file_id,
+                var_positions,
+                ..
+            } => *file_id == decl_id.file_id && var_positions.contains(&decl_id.position),
+            _ => false,
+        };
+        if targets_decl {
+            write.apply(db);
+        }
+    }
+
+    #[test]
+    fn iterator_declaration_write_is_independent_of_arrival_order() {
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def_file(
+            "lua/autorun/iterator_write_order.lua",
+            "for optionName, option in SortedPairs(options) do\n    option = { option }\nend\n",
+        );
+        let db = ws.analysis.compilation.get_db();
+        let root = db
+            .get_vfs()
+            .get_syntax_tree(&file_id)
+            .expect("syntax tree")
+            .get_chunk_node();
+        let for_range = root
+            .descendants::<LuaForRangeStat>()
+            .next()
+            .expect("for-range statement");
+        let assignment = root
+            .descendants::<LuaAssignStat>()
+            .next()
+            .expect("body assignment");
+        let decl_tree = db
+            .get_decl_index()
+            .get_decl_tree(&file_id)
+            .expect("decl tree")
+            .clone();
+        let decl_id = decl_tree
+            .get_decls()
+            .values()
+            .find(|decl| decl.get_name() == "option")
+            .map(|decl| decl.get_id())
+            .expect("option decl");
+        let matcher = SpecialCallDirectMatcher::default();
+        let mut context = AnalyzeContext::new();
+        let (loop_writes, _) = compute_node(
+            db,
+            AssignmentStage::Whole,
+            &mut context,
+            &matcher,
+            file_id,
+            for_range.get_syntax_id(),
+        );
+        let (assignment_writes, _) = compute_node(
+            db,
+            AssignmentStage::Whole,
+            &mut context,
+            &matcher,
+            file_id,
+            assignment.get_syntax_id(),
+        );
+
+        for loop_first in [true, false] {
+            let mut db = DbIndex::new();
+            db.get_decl_index_mut().add_decl_tree(decl_tree.clone());
+            if loop_first {
+                for write in &loop_writes {
+                    apply_decl_write(&mut db, write, decl_id);
+                }
+                for write in &assignment_writes {
+                    apply_decl_write(&mut db, write, decl_id);
+                }
+            } else {
+                for write in &assignment_writes {
+                    apply_decl_write(&mut db, write, decl_id);
+                }
+                for write in &loop_writes {
+                    apply_decl_write(&mut db, write, decl_id);
+                }
+            }
+            let actual = db
+                .get_type_index()
+                .get_type_cache(&decl_id.into())
+                .map(|cache| cache.as_type().clone());
+            assert_eq!(
+                actual,
+                Some(LuaType::Unknown),
+                "loop write first: {loop_first}"
+            );
+        }
+    }
 
     #[test]
     fn compact_pairs_value_type_keeps_nil_and_any_cleanup_semantics() {

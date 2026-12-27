@@ -1364,6 +1364,7 @@ fn infer_member_by_member_key_with_table_guard(
                 db,
                 cache,
                 decl_id,
+                false,
                 index_expr,
                 infer_guard,
                 table_member_lookup_guard,
@@ -1373,6 +1374,7 @@ fn infer_member_by_member_key_with_table_guard(
             db,
             cache,
             decl_id.clone(),
+            true,
             index_expr,
             infer_guard,
             table_member_lookup_guard,
@@ -1381,6 +1383,7 @@ fn infer_member_by_member_key_with_table_guard(
             db,
             cache,
             decl_id.clone(),
+            false,
             index_expr,
             infer_guard,
             table_member_lookup_guard,
@@ -3203,6 +3206,7 @@ fn infer_custom_type_member(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     prefix_type_id: LuaTypeDeclId,
+    direct_ref: bool,
     index_expr: LuaIndexMemberExpr,
     infer_guard: &InferGuardRef,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
@@ -3266,11 +3270,51 @@ fn infer_custom_type_member(
             access_position,
         );
         if !visible_member_ids.is_empty() {
+            let loader_default = match visible_member_ids.as_slice() {
+                [member_id] if direct_ref && !table_member_lookup_guard.inherited => {
+                    Some(*member_id)
+                }
+                _ => None,
+            };
             let visible_item = match visible_member_ids.as_slice() {
                 [member_id] => LuaMemberIndexItem::One(*member_id),
                 _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
             };
-            return visible_item.resolve_type(db);
+            let own = visible_item.resolve_type(db)?;
+            if matches!(
+                own,
+                LuaType::StringConst(_)
+                    | LuaType::DocStringConst(_)
+                    | LuaType::IntegerConst(_)
+                    | LuaType::FloatConst(_)
+                    | LuaType::BooleanConst(_)
+            ) && let Some(member_id) = loader_default
+                && db
+                    .get_member_index()
+                    .get_member(&member_id)
+                    .is_some_and(crate::LuaMember::is_loader_default)
+                && db
+                    .get_gmod_infer_index()
+                    .loader_prototype_locals(member_id.file_id)
+                    .is_some_and(|(class, _)| class == &prefix_type_id)
+                && let Some(alternative) = resolve_dynamic_field_member(
+                    db,
+                    cache,
+                    &LuaType::Ref(prefix_type_id.clone()),
+                    &key,
+                    Some(access_position),
+                )?
+                && !alternative.typ.is_unknown()
+                && !alternative.typ.is_any()
+                && alternative.typ != own
+            {
+                // This literal describes the loaded prototype, not every
+                // subsequently initialized instance. Its ordinary dynamic
+                // writers remain alternatives. Navigation still sees the
+                // exact named source member and its authored contract.
+                return Ok(LuaType::from_inferred_vec(vec![own, alternative.typ]));
+            }
+            return Ok(own);
         }
         // A realm-incompatible override must not hide a compatible inherited
         // member. Continue through the normal owner hierarchy.

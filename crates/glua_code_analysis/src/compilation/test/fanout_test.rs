@@ -2075,4 +2075,107 @@ end
 
         assert_eq!(files_reading_the_text_of(&ws, base), Vec::<FileId>::new());
     }
+    const LOADED_MODULE: &str = "lua/lib/mod.lua";
+    const LOADED_MODULE_TEXT: &str =
+        "local mod = {}\nfunction mod.Get()\n    return 1\nend\nreturn mod\n";
+    const WRAPPER_LOADER: &str = "lua/lib/wrapper.lua";
+    const WRAPPER_LOADER_TEXT: &str = "function MyInclude(path)\n    return include(path)\nend\n";
+    const DIRECT_LOADER: &str = "lua/autorun/sh_direct.lua";
+    const DIRECT_LOADER_TEXT: &str = "local mod = include(\"lib/mod.lua\")\nlocal _ = mod.Get()\n";
+    const WRAPPED_LOADER: &str = "lua/autorun/sh_wrapped.lua";
+    const WRAPPED_LOADER_TEXT: &str =
+        "local mod = MyInclude(\"lib/mod.lua\")\nlocal _ = mod.Get()\n";
+    const SELF_CONTAINED: &str = "lua/autorun/sh_selfcontained.lua";
+    const SELF_CONTAINED_TEXT: &str =
+        "local x = 1\nlocal function twice(a) return a * 2 end\nlocal y = twice(x)\n";
+
+    /// A module loaded through `include` and through a wrapper that returns
+    /// the include's value.
+    fn load_fanout_workspace(ws: &mut VirtualWorkspace) {
+        let _module = ws.def_file(LOADED_MODULE, LOADED_MODULE_TEXT);
+        let _wrapper = ws.def_file(WRAPPER_LOADER, WRAPPER_LOADER_TEXT);
+        let _direct = ws.def_file(DIRECT_LOADER, DIRECT_LOADER_TEXT);
+        let _wrapped = ws.def_file(WRAPPED_LOADER, WRAPPED_LOADER_TEXT);
+        let _unrelated = ws.def_file(SELF_CONTAINED, SELF_CONTAINED_TEXT);
+    }
+
+    fn load_fanout_ids(ws: &VirtualWorkspace) -> (FileId, [FileId; 3]) {
+        let module = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_file_id(&ws.virtual_url_generator.new_uri(LOADED_MODULE))
+            .expect("loaded module");
+        let loader = |path: &str| {
+            ws.analysis
+                .compilation
+                .get_db()
+                .get_vfs()
+                .get_file_id(&ws.virtual_url_generator.new_uri(path))
+                .expect("loader file")
+        };
+        (
+            module,
+            [
+                loader(WRAPPER_LOADER),
+                loader(DIRECT_LOADER),
+                loader(WRAPPED_LOADER),
+            ],
+        )
+    }
+
+    /// Every file the loaded module's value reaches runs again when it
+    /// changes, through the wrapper's callers too. The wrapper's own body
+    /// stays out: its return is unspecified, so it holds none of the
+    /// module's facts.
+    #[test]
+    fn an_edit_of_a_loaded_module_propagates_to_its_loaders() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        load_fanout_workspace(&mut ws);
+        let (module, [wrapper, direct, wrapped]) = load_fanout_ids(&ws);
+
+        ws.def_file(
+            LOADED_MODULE,
+            &LOADED_MODULE_TEXT.replace("return 1", "return 2"),
+        );
+
+        let evaluated = ws.analysis.compilation.last_evaluated_files().to_vec();
+        for expected in [module, direct, wrapped] {
+            assert!(
+                evaluated.contains(&expected),
+                "expected {expected:?} among evaluated files {evaluated:?}"
+            );
+        }
+        assert!(
+            !evaluated.contains(&wrapper),
+            "the wrapper holds none of the module's facts, ran {evaluated:?}"
+        );
+    }
+
+    /// An edit with no load edge to the loaders runs none of them.
+    #[test]
+    fn an_edit_of_an_unrelated_file_does_not_evaluate_the_loaders() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        load_fanout_workspace(&mut ws);
+        let (_, loaders) = load_fanout_ids(&ws);
+
+        ws.def_file(SELF_CONTAINED, &SELF_CONTAINED_TEXT.replace("= 1", "= 5"));
+
+        let evaluated = ws.analysis.compilation.last_evaluated_files().to_vec();
+        for loader in loaders {
+            assert!(
+                !evaluated.contains(&loader),
+                "loader {loader:?} must not run for an unrelated edit, ran {evaluated:?}"
+            );
+        }
+    }
 }

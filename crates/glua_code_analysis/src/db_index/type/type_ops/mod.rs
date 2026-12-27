@@ -37,6 +37,13 @@ impl TypeOps {
         }
     }
 
+    /// Make a source annotation nullable without reading synthetic declarations
+    /// published by later analyzer phases. Authored aliases still normalize as
+    /// in an ordinary union, including their change dependencies.
+    pub(crate) fn nullable_source(db: &DbIndex, source: &LuaType) -> LuaType {
+        union_type::nullable_source(db, source)
+    }
+
     /// Batch equivalent of folding [`TypeOps::Union`] from [`LuaType::Never`].
     ///
     /// Collect loop outputs and finalize once instead of unioning pairwise.

@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use glua_parser::{LuaAstToken, LuaStringToken, LuaSyntaxToken};
@@ -22,7 +22,8 @@ pub struct LoadPathEdit {
 /// The `include`, `AddCSLuaFile`, `require` and other load path strings that
 /// `renames` breaks, rewritten for the files' new places, by file and range.
 ///
-/// Only the load sites of moved files and the sites loading them are visited.
+/// Rewrites sites that move, target a moved file, or resolve relative to a
+/// moved wrapper body.
 pub fn load_path_rename_edits(db: &DbIndex, renames: &FileRenames) -> Vec<LoadPathEdit> {
     let dependencies = db.get_file_dependencies_index();
     let module_index = db.get_module_index();
@@ -30,18 +31,32 @@ pub fn load_path_rename_edits(db: &DbIndex, renames: &FileRenames) -> Vec<LoadPa
     let module_names = OnceCell::new();
     let modules_after = || module_names.get_or_init(|| module_names_after(db, &moved));
     let mut edits = BTreeMap::new();
+    let mut add_edit = |site: &LuaDependencySite| {
+        if !module_index.is_std(&site.source_file_id)
+            && let Some(edit) = site_edit(db, renames, &modules_after, site)
+        {
+            edits
+                .entry((edit.file_id, edit.range.start()))
+                .or_insert(edit);
+        }
+    };
     for (file_id, _) in &moved {
         let sites = dependencies
             .get_dependency_sites(file_id)
             .unwrap_or_default()
             .iter()
             .chain(dependencies.get_sites_loading(*file_id));
-        for site in sites.filter(|site| !module_index.is_std(&site.source_file_id)) {
-            if let Some(edit) = site_edit(db, renames, &modules_after, site) {
-                edits
-                    .entry((edit.file_id, edit.range.start()))
-                    .or_insert(edit);
-            }
+        for site in sites {
+            add_edit(site);
+        }
+    }
+    if db.get_emmyrc().gmod.enabled && !moved.is_empty() {
+        let moved_ids: BTreeSet<_> = moved.iter().map(|(file, _)| *file).collect();
+        for site in dependencies
+            .forwarded_relative_sites()
+            .filter(|site| moved_ids.contains(&site.path_base_file()))
+        {
+            add_edit(site);
         }
     }
     edits.into_values().collect()
@@ -79,7 +94,7 @@ fn site_edit<'a>(
 ) -> Option<LoadPathEdit> {
     let path = site.path.as_deref()?;
     let vfs = db.get_vfs();
-    let source = vfs.get_file_path(&site.source_file_id)?;
+    let source = vfs.get_file_path(&site.path_base_file())?;
     let target_file_id = site.target_file_id?;
     let target = vfs.get_file_path(&target_file_id)?;
     let new_path = match site.kind {

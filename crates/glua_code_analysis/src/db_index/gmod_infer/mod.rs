@@ -1,3 +1,10 @@
+mod class_load_projection;
+
+use class_load_projection::LoaderClassProjection;
+pub(crate) use class_load_projection::{
+    LoaderClassContribution, LoaderClassSelection, LoaderClassShape,
+};
+
 use crate::db_index::cow_shards::{CowCell, CowShards};
 use crate::db_index::derivation::hash_local;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -10,7 +17,7 @@ use smol_str::SmolStr;
 
 use super::{GmodLoadIndex, GmodLoadStatus, GmodStateMask, LuaIndex};
 use crate::{
-    FileId, InFiled,
+    FileId, InFiled, LuaDeclId,
     db_index::derivation::{self, FactKey, Fingerprint},
 };
 
@@ -472,6 +479,40 @@ pub struct GmodScopedClassInfo {
     pub class_name_prefix: Option<String>,
 }
 
+/// The target file's exact interpretation of a loaded class. Unlike
+/// primary expression/decl type caches, only that target's GmodPre writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoaderClassBinding {
+    pub(crate) class: crate::LuaTypeDeclId,
+    pub(crate) slot: String,
+    pub(crate) getter_calls: Vec<LuaSyntaxId>,
+    /// Sorted identities of immutable locals holding this exact prototype.
+    pub(crate) prototype_locals: Vec<LuaDeclId>,
+}
+
+impl Hash for LoaderClassBinding {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            class,
+            slot,
+            getter_calls,
+            prototype_locals,
+        } = self;
+        class.hash(state);
+        slot.hash(state);
+        getter_calls.len().hash(state);
+        for syntax in getter_calls {
+            hash_local(syntax, state);
+        }
+        prototype_locals.len().hash(state);
+        for decl in prototype_locals {
+            // The enclosing binding is already keyed by the file. Source
+            // position identifies the local without hashing its workspace id.
+            decl.position.hash(state);
+        }
+    }
+}
+
 /// Reverse index from hook name to that hook's `hook.Add` callback sites.
 type HookAddsByName = HashMap<SmolStr, Vec<(FileId, LuaSyntaxId, usize)>>;
 
@@ -497,6 +538,9 @@ pub struct GmodInferIndex {
     fileparam_index: CowCell<HashMap<FileId, Vec<(String, String)>>>,
     /// Cached scoped class detection results, computed once during gmod_pre.
     scoped_class_info: CowCell<HashMap<FileId, GmodScopedClassInfo>>,
+    /// Last published loader plans survive temporary source/target reindex.
+    loader_class_projection: CowCell<LoaderClassProjection>,
+    loader_class_bindings: CowShards<FileId, LoaderClassBinding>,
     /// Incremental multiset fingerprint of the hook sites, system sites and
     /// gamemode-method realm annotations of every file.
     scan_fingerprint: Fingerprint,
@@ -516,12 +560,24 @@ impl GmodInferIndex {
             member_realm_ranges: Default::default(),
             fileparam_index: Default::default(),
             scoped_class_info: Default::default(),
+            loader_class_projection: Default::default(),
+            loader_class_bindings: Default::default(),
             scan_fingerprint: 0,
         }
     }
 
     pub(crate) fn fact_fingerprint(&self, key: &FactKey) -> Fingerprint {
         match key {
+            FactKey::GmodLoaderClassPlan(file_id) => {
+                derivation::fingerprint_opt(self.loader_class_projection.folded(*file_id))
+            }
+            FactKey::GmodLoaderBindings(file_id) => self
+                .loader_class_bindings
+                .get(file_id)
+                .map(|binding| {
+                    derivation::in_file(Some(*file_id), || derivation::fingerprint_of(binding))
+                })
+                .unwrap_or(derivation::ABSENT),
             FactKey::GmodInferFile(file_id) => {
                 let slots = (
                     self.hook_file_metadata.get(file_id),
@@ -1155,6 +1211,105 @@ impl GmodInferIndex {
             .map(|(_, t)| t.as_str())
     }
 
+    pub(crate) fn has_loader_class_source(&self, file: FileId) -> bool {
+        self.loader_class_projection.has_source(file)
+    }
+
+    pub(crate) fn has_loader_class_target(&self, file: FileId) -> bool {
+        self.loader_class_projection.folded(file).is_some()
+    }
+
+    /// Publishes a whole source's load-site plan. Register all keys the
+    /// source contributes, even when their target fingerprints do not move.
+    pub(crate) fn publish_loader_class_plans(
+        &mut self,
+        source: FileId,
+        rows: Vec<LoaderClassContribution>,
+    ) {
+        for row in &rows {
+            derivation::note_write(|| FactKey::GmodLoaderClassPlan(row.target));
+        }
+        for target in self.loader_class_projection.replace(source, rows) {
+            derivation::note_write(|| FactKey::GmodLoaderClassPlan(target));
+        }
+    }
+
+    pub(crate) fn loader_class_plan(
+        &self,
+        target: FileId,
+        realm: GmodStateMask,
+    ) -> LoaderClassSelection {
+        self.observe_loader_class_plan(target);
+        self.loader_class_projection.select(target, realm.bits())
+    }
+
+    pub(crate) fn observe_loader_class_plan(&self, target: FileId) {
+        derivation::note_read(|| FactKey::GmodLoaderClassPlan(target));
+    }
+
+    pub(crate) fn has_loader_class_binding(&self, file: FileId) -> bool {
+        self.loader_class_bindings.contains_key(&file)
+    }
+
+    pub(crate) fn publish_loader_class_binding(
+        &mut self,
+        file: FileId,
+        binding: Option<LoaderClassBinding>,
+    ) {
+        derivation::note_write(|| FactKey::GmodLoaderBindings(file));
+        if let Some(binding) = binding {
+            self.loader_class_bindings.insert(file, binding);
+        } else {
+            self.loader_class_bindings.remove(&file);
+        }
+    }
+
+    pub(crate) fn loader_binding_for_slot(
+        &self,
+        file: FileId,
+        name: &str,
+    ) -> Option<&crate::LuaTypeDeclId> {
+        derivation::note_file_fact_read(derivation::FileFact::GmodLoaderBindings, file);
+        let binding = self.loader_class_bindings.get(&file)?;
+        (binding.slot == name).then_some(&binding.class)
+    }
+
+    pub(crate) fn loader_binding_for_call(
+        &self,
+        file: FileId,
+        syntax: LuaSyntaxId,
+    ) -> Option<&crate::LuaTypeDeclId> {
+        derivation::note_file_fact_read(derivation::FileFact::GmodLoaderBindings, file);
+        let binding = self.loader_class_bindings.get(&file)?;
+        binding
+            .getter_calls
+            .contains(&syntax)
+            .then_some(&binding.class)
+    }
+
+    /// The class whose prototype the receiver local directly names. Record
+    /// absence as well so authoring writes settle after a new loader plan.
+    pub(crate) fn loader_prototype_locals(
+        &self,
+        file: FileId,
+    ) -> Option<(&crate::LuaTypeDeclId, &[LuaDeclId])> {
+        derivation::note_file_fact_read(derivation::FileFact::GmodLoaderBindings, file);
+        let binding = self.loader_class_bindings.get(&file)?;
+        (!binding.prototype_locals.is_empty())
+            .then_some((&binding.class, binding.prototype_locals.as_slice()))
+    }
+
+    /// Only for actual path removal/replacement, not ordinary file indexing.
+    /// The caller is responsible for queuing these unchanged source loaders
+    /// to resolve their annotated paths against the new workspace.
+    pub(crate) fn withdraw_loader_class_target(&mut self, target: FileId) -> Vec<FileId> {
+        let callers = self.loader_class_projection.withdraw_target(target);
+        if !callers.is_empty() {
+            derivation::note_write(|| FactKey::GmodLoaderClassPlan(target));
+        }
+        callers
+    }
+
     pub fn set_scoped_class_info(&mut self, file_id: FileId, info: GmodScopedClassInfo) {
         derivation::note_write(|| FactKey::GmodInferFile(file_id));
         self.scoped_class_info.insert(file_id, info);
@@ -1207,6 +1362,9 @@ impl LuaIndex for GmodInferIndex {
     fn remove(&mut self, file_id: FileId) {
         self.reset_file_metadata(file_id);
         self.scoped_class_info.remove(&file_id);
+        if self.loader_class_bindings.remove(&file_id).is_some() {
+            derivation::note_write(|| FactKey::GmodLoaderBindings(file_id));
+        }
     }
 
     fn clear(&mut self) {
@@ -1243,6 +1401,18 @@ impl LuaIndex for GmodInferIndex {
         self.member_realm_ranges.clear();
         self.fileparam_index.clear();
         self.scoped_class_info.clear();
+        if derivation::recording() {
+            for target in self.loader_class_projection.targets() {
+                derivation::note_write(|| FactKey::GmodLoaderClassPlan(target));
+            }
+        }
+        self.loader_class_projection = Default::default();
+        if derivation::recording() {
+            for file in self.loader_class_bindings.keys() {
+                derivation::note_write(|| FactKey::GmodLoaderBindings(*file));
+            }
+        }
+        self.loader_class_bindings.clear();
     }
 }
 
@@ -1404,5 +1574,8 @@ crate::db_index::cow_shards::task_fork_fields!(GmodInferIndex {
         crate::db_index::cow_shards::merge_map(current, frozen, fork, crate::db_index::cow_shards::refuse)
     },
     scoped_class_info,
+    // Load-plan folds publish serially; target-owned bindings merge by file.
+    loader_class_projection,
+    loader_class_bindings,
     scan_fingerprint => crate::db_index::cow_shards::merge_sum,
 } then invalidate_caches);

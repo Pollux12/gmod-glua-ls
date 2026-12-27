@@ -254,7 +254,15 @@ impl DeclOp {
                     .add_dependency_site(LuaDependencySite {
                         source_file_id: file_id,
                         target_file_id,
+                        path_origin: None,
                         kind,
+                        realms: None,
+                        returns_result: matches!(
+                            kind,
+                            LuaDependencyKind::Include
+                                | LuaDependencyKind::CompileFile
+                                | LuaDependencyKind::Require
+                        ),
                         path,
                         path_keys,
                         original_expr,

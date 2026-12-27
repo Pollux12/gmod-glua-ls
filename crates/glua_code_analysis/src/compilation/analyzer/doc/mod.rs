@@ -42,7 +42,7 @@ pub(super) fn apply_nullable_doc_default(
     if (nullable || matches!(default_value, Some(LuaDocDefaultValue::Nil)))
         && !type_ref.is_nullable()
     {
-        TypeOps::Union.apply(analyzer.db, &type_ref, &LuaType::Nil)
+        TypeOps::nullable_source(analyzer.db, &type_ref)
     } else {
         type_ref
     }
