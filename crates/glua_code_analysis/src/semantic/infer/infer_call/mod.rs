@@ -549,7 +549,6 @@ fn instantiate_call_self(
         {
             return Arc::new(
                 Arc::unwrap_or_clone(instantiated)
-                    .with_optional_params(func.get_optional_params().to_vec())
                     .with_call_arg_roles(func.get_call_arg_roles().to_vec()),
             );
         }

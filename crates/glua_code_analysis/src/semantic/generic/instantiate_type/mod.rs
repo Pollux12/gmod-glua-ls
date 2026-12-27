@@ -300,6 +300,7 @@ pub fn instantiate_doc_function(
             new_params,
             inst_ret_type,
         )
+        .with_optional_params(doc_func.get_optional_params().to_vec())
         .into(),
     )
 }

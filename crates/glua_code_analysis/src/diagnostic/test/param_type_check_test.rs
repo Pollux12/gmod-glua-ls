@@ -1468,6 +1468,9 @@ mod test {
     #[test]
     fn a_defaulted_param_accepts_nil_and_still_checks_other_values() {
         let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.strict.allow_nullable_as_non_nullable = false;
+        ws.update_emmyrc(emmyrc);
         let calls = |call: &str| {
             format!(
                 r#"
@@ -1476,11 +1479,24 @@ mod test {
                 ---@param title string = "Message"
                 ---@param count number
                 function Popup:Show(title, count) end
-                {call}
+                ---@generic T
+                ---@param title string = "Message"
+                ---@param value T
+                ---@return T
+                function Popup.Ask(title, value) end
+                ---@param title string?
+                ---@param count number?
+                ---@param rows table?
+                local function show(title, count, rows) {call} end
                 "#
             )
         };
         for (call, accepted) in [
+            ("Popup.Ask(nil, 1)", true),
+            ("Popup.Ask({}, 1)", false),
+            ("Popup:Show(title, 1)", true),
+            ("Popup:Show(rows, 1)", false),
+            ("Popup:Show(title, count)", false),
             ("Popup:Show(nil, 1)", true),
             ("Popup.Show(Popup, nil, 1)", true),
             ("Popup:Show({}, 1)", false),

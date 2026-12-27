@@ -212,14 +212,14 @@ fn check_call_expr(
             continue;
         }
         let arg_type = arg_types.get(idx).unwrap_or(&LuaType::Any);
-        if arg_type.is_nil()
-            && idx
-                .checked_sub(self_slots)
-                .is_some_and(|param| func.is_param_optional(param))
-        {
-            continue;
-        }
-        let mut check_type = param_type.clone();
+        let is_optional = idx
+            .checked_sub(self_slots)
+            .is_some_and(|param| func.is_param_optional(param));
+        let mut check_type = if is_optional {
+            TypeOps::Union.apply(semantic_model.get_db(), param_type, &LuaType::Nil)
+        } else {
+            param_type.clone()
+        };
         let was_self_infer = param_type.is_self_infer();
         // SelfInfer parameters represent `self` — they accept any class type.
         // At idx==0, try to resolve the actual self type from the call context.
