@@ -341,6 +341,111 @@ end
         }
     }
 
+    /// The parameter list says nothing about what a call yields, so only the
+    /// call's own evidence for the parameters is read again, and the checks of
+    /// its arguments.
+    #[test]
+    fn adding_a_parameter_re_runs_no_statement_that_uses_the_result() {
+        let mut workspace = cityrp_workspace();
+        let caller = workspace.ws.def_file(
+            "gamemodes/cityrp/gamemode/core/sv_speed.lua",
+            "local speed = cityrp.GetConfig(\"Walk Speed\")\nif cityrp.GetConfig(\"Sprint\") then\n    local sprint = speed\nend\n",
+        );
+        workspace.ws.enable_full_diagnostic();
+        let _ = workspace
+            .ws
+            .analysis
+            .diagnose_file(caller, tokio_util::sync::CancellationToken::new());
+
+        let edited = CONFIGURATION_TEXT.replacen(
+            "function cityrp.GetConfig(key)",
+            "function cityrp.GetConfig(key, fallback)",
+            1,
+        );
+        let uri = workspace.ws.virtual_url_generator.new_uri(CONFIGURATION);
+        let (_, stale) = workspace
+            .ws
+            .analysis
+            .update_file_by_uri(&uri, Some(edited))
+            .expect("the file is known");
+
+        assert_eq!(workspace.evaluations(DerivationKind::LocalStat), 0);
+        assert!(stale.contains(&caller));
+    }
+
+    /// A call is checked again when the function it calls comes to need more
+    /// than it passes, or takes less.
+    #[test]
+    fn a_call_is_checked_again_when_its_arguments_stop_fitting() {
+        let mut workspace = cityrp_workspace();
+        let caller = workspace.ws.def_file(
+            "gamemodes/cityrp/gamemode/core/sv_speed.lua",
+            "local speed = cityrp.GetConfig(\"Walk Speed\")\n",
+        );
+        workspace.ws.enable_full_diagnostic();
+        let mut codes_after = |declaration: &str| {
+            let edited =
+                CONFIGURATION_TEXT.replacen("function cityrp.GetConfig(key)", declaration, 1);
+            let uri = workspace.ws.virtual_url_generator.new_uri(CONFIGURATION);
+            workspace
+                .ws
+                .analysis
+                .update_file_by_uri(&uri, Some(edited))
+                .expect("the file is known");
+            workspace
+                .ws
+                .analysis
+                .diagnose_file(caller, tokio_util::sync::CancellationToken::new())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|diagnostic| match diagnostic.code {
+                    Some(lsp_types::NumberOrString::String(code)) if code != "unused" => Some(code),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(codes_after("function cityrp.GetConfig(key)").is_empty());
+        assert_eq!(
+            codes_after(
+                "---@param key string\n---@param scale number\nfunction cityrp.GetConfig(key, scale)"
+            ),
+            ["missing-parameter"]
+        );
+        assert_eq!(
+            codes_after("---@param key number\nfunction cityrp.GetConfig(key)"),
+            ["param-type-mismatch"]
+        );
+        assert_eq!(
+            codes_after("function cityrp.GetConfig()"),
+            ["redundant-parameter"]
+        );
+        assert!(codes_after("function cityrp.GetConfig(...)").is_empty());
+    }
+
+    /// A returned call is a new value each time, which its callers read; where
+    /// it stands in the function is not.
+    #[test]
+    fn a_statement_added_above_a_returned_call_re_runs_nothing_in_its_caller() {
+        const LABEL: &str = "gamemodes/cityrp/gamemode/core/sh_label.lua";
+        let mut workspace = cityrp_workspace();
+        let label = workspace.ws.def_file(
+            LABEL,
+            "function cityrp.Label()\n    return cityrp.GetConfig(\"Label\")\nend\n",
+        );
+        workspace.ws.def_file(
+            "gamemodes/cityrp/gamemode/core/sv_label.lua",
+            "local label = cityrp.Label()\n",
+        );
+
+        workspace.ws.def_file(
+            LABEL,
+            "function cityrp.Label()\n    local unused = 1\n    return cityrp.GetConfig(\"Label\")\nend\n",
+        );
+
+        assert_eq!(workspace.evaluated_files(), vec![label]);
+    }
+
     /// A caller's network flows read the summaries of the helpers they
     /// expand, so a change to another function beside the helper leaves the
     /// caller standing.
@@ -522,7 +627,8 @@ end
         analysed_after.ws.def_file(CONFIGURATION, &shifted);
         analysed_after.ws.def_file(CALLER, CALLER_TEXT);
 
-        let key = crate::db_index::derivation::FactKey::NetCall(caller);
+        let chunk = rowan::TextRange::up_to(rowan::TextSize::of(CALLER_TEXT));
+        let key = crate::db_index::derivation::FactKey::NetCall(crate::InFiled::new(caller, chunk));
         assert_eq!(
             edited.fingerprint(key.clone()),
             analysed_after.fingerprint(key)
@@ -1891,6 +1997,186 @@ return M
 
         let stats = ws.analysis.compilation.last_stats();
         assert_eq!(stats.evaluations(DerivationKind::LocalStat), 0);
+    }
+
+    const GUARD_LIBRARY: &str = r#"---@meta
+---@class Entity
+---@class NULL : Entity
+NULL = nil
+
+---@realm shared
+---@param object any
+---@return TypeGuard<any>
+---@return_cast object -NULL
+---@[valid_guard]
+function _G.IsValid(object) end
+
+---@return Entity?
+function FindEntity() end
+"#;
+    const GUARD_OVERRIDE: &str = "lua/autorun/sh_guard.lua";
+    const GUARD_OVERRIDE_TEXT: &str =
+        "function IsValid(object)\n    return object ~= nil and object:IsValid()\nend\n";
+
+    fn workspace_overriding_a_library_guard() -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        let library_root = ws.virtual_url_generator.base.join("library");
+        ws.analysis.add_library_workspace(library_root);
+        ws.def_file("library/globals.lua", GUARD_LIBRARY);
+        ws.def_file(GUARD_OVERRIDE, GUARD_OVERRIDE_TEXT);
+        ws
+    }
+
+    /// Which definition of a valid guard a condition calls says nothing about
+    /// the value it accepts, so a statement reading that value does not run
+    /// again when another definition takes over.
+    #[test]
+    fn removing_a_definition_of_a_valid_guard_re_runs_no_statement_it_guards() {
+        let mut ws = workspace_overriding_a_library_guard();
+        ws.def_file(
+            "lua/autorun/sh_use.lua",
+            r#"
+                local ent = FindEntity()
+                if IsValid(ent) then
+                    local accepted = ent
+                end
+            "#,
+        );
+
+        ws.def_file(
+            GUARD_OVERRIDE,
+            &GUARD_OVERRIDE_TEXT.replace("IsValid(object)\n", "IsUsable(object)\n"),
+        );
+
+        let stats = ws.analysis.compilation.last_stats();
+        assert_eq!(stats.evaluations(DerivationKind::LocalStat), 0);
+    }
+
+    /// The library's guard declares that it rejects `NULL` and the override
+    /// does not, so what a rejected value may be follows the definition the
+    /// condition calls.
+    #[test]
+    fn a_rejected_value_follows_the_definition_of_the_valid_guard() {
+        let mut ws = workspace_overriding_a_library_guard();
+        ws.def_file(
+            "lua/autorun/sh_use.lua",
+            r#"
+                local ent = FindEntity()
+                if not IsValid(ent) then
+                    rejected = ent
+                end
+            "#,
+        );
+        let mut rejected_with = |guard: &str| {
+            ws.def_file(GUARD_OVERRIDE, guard);
+            let rejected = ws.expr_ty("rejected");
+            ws.humanize_type(rejected)
+        };
+
+        let overridden = rejected_with(GUARD_OVERRIDE_TEXT);
+        let documented = rejected_with("");
+
+        assert!(!overridden.contains("NULL"), "{overridden}");
+        assert!(documented.contains("NULL"), "{documented}");
+        assert_eq!(rejected_with(GUARD_OVERRIDE_TEXT), overridden);
+    }
+
+    const GUARD_CALLERS: [(&str, &str); 2] = [
+        (
+            "lua/autorun/sh_alias.lua",
+            r#"
+                ValidAlias = IsValid
+                checks = {}
+                checks.Valid = IsValid
+
+                ---@param value nil
+                function TakeNil(value) end
+            "#,
+        ),
+        (
+            "lua/autorun/sh_use.lua",
+            r#"
+                local valid = IsValid
+                local ent = FindEntity()
+                if not IsValid(ent) then rejected = ent TakeNil(ent) end
+                if not valid(ent) then rejected_by_local = ent TakeNil(ent) end
+                if not ValidAlias(ent) then rejected_by_global = ent TakeNil(ent) end
+                if not checks.Valid(ent) then rejected_by_field = ent TakeNil(ent) end
+            "#,
+        ),
+    ];
+
+    /// Whatever name a caller reaches a valid guard by, an edit of the guard's
+    /// definition leaves the caller and its diagnostics as a cold build does,
+    /// diagnosing again only the files the edit reports.
+    #[test]
+    fn callers_of_an_alias_of_a_valid_guard_follow_the_guards_definition() {
+        let workspace_with = |guard: &str| {
+            let mut ws = workspace_overriding_a_library_guard();
+            ws.def_file(GUARD_OVERRIDE, guard);
+            ws.def_files(GUARD_CALLERS.to_vec());
+            ws
+        };
+        let diagnose = |ws: &VirtualWorkspace, file_id: FileId| {
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(file_id, tokio_util::sync::CancellationToken::new());
+            format!("{diagnostics:?}")
+        };
+        let mut warm = workspace_with(GUARD_OVERRIDE_TEXT);
+        let files = [GUARD_OVERRIDE, GUARD_CALLERS[0].0, GUARD_CALLERS[1].0].map(|path| {
+            let uri = warm.virtual_url_generator.new_uri(path);
+            warm.analysis.get_file_id(&uri).expect("a workspace file")
+        });
+        let mut shown = files.map(|file_id| diagnose(&warm, file_id));
+        let mut rejected = std::collections::BTreeSet::new();
+        let mut reported = std::collections::BTreeSet::new();
+
+        for guard in [
+            "",
+            "function IsValid(object)\n    return 5\nend\n",
+            GUARD_OVERRIDE_TEXT,
+            "IsValid = function(object)\n    return object ~= nil\nend\n",
+            "function IsUsable(object)\n    return object ~= nil\nend\n",
+            "function IsUsable(object)\n    return 5\nend\nIsValid = IsUsable\n",
+            GUARD_OVERRIDE_TEXT,
+        ] {
+            let uri = warm.virtual_url_generator.new_uri(GUARD_OVERRIDE);
+            let affected = warm
+                .analysis
+                .update_files_by_uri(vec![(uri, Some(guard.to_string()))]);
+            for (file_id, shown) in files.iter().zip(&mut shown) {
+                if affected.contains(file_id) || *file_id == files[0] {
+                    *shown = diagnose(&warm, *file_id);
+                }
+            }
+            let mut cold = workspace_with(guard);
+
+            assert_eq!(warm.settled_digest(), cold.settled_digest(), "{guard}");
+            assert_eq!(
+                shown,
+                files.map(|file_id| diagnose(&cold, file_id)),
+                "{guard}"
+            );
+            for name in [
+                "rejected_by_local",
+                "rejected_by_global",
+                "rejected_by_field",
+            ] {
+                let value = cold.expr_ty(name);
+                rejected.insert((name, cold.humanize_type(value)));
+            }
+            reported.insert(shown[2].clone());
+        }
+
+        assert_eq!(rejected.len(), 6, "an alias kept one answer: {rejected:?}");
+        assert!(
+            reported.len() > 1,
+            "no diagnostic followed the guard: {reported:?}"
+        );
     }
 
     /// A gamemode file's whole-file class declaration is the support of the

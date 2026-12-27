@@ -806,4 +806,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaMetatableIndex {
     factory_bindings,
     sites_by_metatable_file => crate::db_index::cow_shards::merge_set,
     factory_writers_by_file => crate::db_index::cow_shards::merge_set,
-});
+} by_field);

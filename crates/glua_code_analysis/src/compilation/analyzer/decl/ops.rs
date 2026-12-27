@@ -13,9 +13,10 @@ use crate::{
         gmod::{ensure_scoped_class_type_decl_for_file, resolve_load_dependency_target},
     },
     db_index::{
-        DbIndex, FileReferenceBatch, GlobalId, GmodScopedClassInfo, LegacyModuleEnv, LuaDecl,
-        LuaDeclId, LuaDeclarationTree, LuaDependencyKind, LuaDependencySite, LuaMember,
-        LuaMemberOwner, LuaTypeCache, LuaTypeDecl,
+        DbIndex, FileNameReferences, FileReferenceBatch, GlobalId, GmodScopedClassInfo,
+        LegacyModuleEnv, LuaDecl, LuaDeclId, LuaDeclarationTree, LuaDependencyKind,
+        LuaDependencySite, LuaMember, LuaMemberOwner, LuaTypeCache, LuaTypeDecl,
+        derivation::{self, HashedKey},
     },
 };
 
@@ -45,6 +46,7 @@ pub(super) enum DeclOp {
     Signature {
         id: LuaSignatureId,
         is_colon_define: bool,
+        is_member_define: bool,
         params: Vec<SmolStr>,
         is_vararg: Option<bool>,
         calls_param: bool,
@@ -102,6 +104,9 @@ pub(in crate::compilation::analyzer) struct DeclWalk {
     pub(super) chunk_range: TextRange,
     pub(super) estimate: usize,
     pub(super) references: FileReferenceBatch,
+    /// What the references file under names, and the facts that writes.
+    pub(super) names: FileNameReferences,
+    pub(super) name_keys: Vec<HashedKey>,
     pub(super) ops: Vec<DeclOp>,
     pub(super) decl_tree: LuaDeclarationTree,
     pub(super) reassignments: FxHashMap<LuaDeclId, TextSize>,
@@ -109,6 +114,12 @@ pub(in crate::compilation::analyzer) struct DeclWalk {
 }
 
 impl DeclWalk {
+    /// Takes out the file and what its references file under names, which the
+    /// caller files: [`Self::apply`] only records it as written.
+    pub(in crate::compilation::analyzer) fn take_names(&mut self) -> (FileId, FileNameReferences) {
+        (self.file_id, std::mem::take(&mut self.names))
+    }
+
     /// Writes the walk to the index, as the declaration walk made directly
     /// would, and adds what it found to `context`, the context of the file's
     /// source layer. Runs inside the file's source evaluation.
@@ -127,6 +138,7 @@ impl DeclWalk {
         let references = db.get_reference_index_mut();
         references.reserve_for_file(file_id, self.estimate);
         references.file_batch(self.references);
+        derivation::note_hashed_writes(self.name_keys);
         let table_literal_decls = self
             .decl_tree
             .get_decls()
@@ -188,12 +200,14 @@ impl DeclOp {
             Self::Signature {
                 id,
                 is_colon_define,
+                is_member_define,
                 params,
                 is_vararg,
                 calls_param,
             } => {
                 let signature = db.get_signature_index_mut().get_or_create(id);
                 signature.is_colon_define = is_colon_define;
+                signature.is_member_define = is_member_define;
                 signature.params.extend(params);
                 if let Some(is_vararg) = is_vararg {
                     signature.is_vararg = is_vararg;

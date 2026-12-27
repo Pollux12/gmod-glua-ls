@@ -1,4 +1,5 @@
 mod condition_flow;
+mod flow_skip;
 mod get_type_at_cast_flow;
 pub mod get_type_at_flow;
 mod narrow_type;
@@ -12,7 +13,7 @@ use crate::{
     semantic::cache::FlowOrigin,
     semantic::infer::{
         InferResult,
-        infer_name::{find_decl_member_type, infer_global_type},
+        infer_name::{find_decl_member_type, infer_global_type_cached},
     },
 };
 pub(crate) use condition_flow::{
@@ -21,6 +22,7 @@ pub(crate) use condition_flow::{
 };
 pub(crate) use get_type_at_cast_flow::apply_cast;
 pub use get_type_at_cast_flow::get_type_at_call_expr_inline_cast;
+pub(crate) use get_type_at_flow::type_returns_never;
 pub use get_type_at_flow::{
     explicit_param_string_default_reaches_flow, inferred_string_default_reaches_flow,
 };
@@ -129,20 +131,6 @@ pub(crate) fn var_ref_can_be_narrowed(
     file_id: &crate::FileId,
     var_ref_id: &VarRefId,
 ) -> bool {
-    // Special-call effects are populated after flow binding, so the file-wide
-    // capability misses them: a reference one narrows must not skip.
-    if db
-        .get_flow_index()
-        .has_special_call_effect_for(file_id, var_ref_id)
-    {
-        return true;
-    }
-
-    let Some(flow_tree) = db.get_flow_index().get_flow_tree(file_id) else {
-        return true;
-    };
-    let capability = flow_tree.get_narrowing_capability();
-
     match var_ref_id {
         // Plain locals, `self`, and globals reach the DeclPosition terminus where
         // the walk can diverge from `get_var_ref_type` (initializer retry,
@@ -154,12 +142,20 @@ pub(crate) fn var_ref_can_be_narrowed(
         // (assignment / cast / condition) on a matching access path. When no such
         // site exists in the file, the walk is provably a no-op.
         VarRefId::IndexRef(root, path) => {
-            capability.index_path_can_be_narrowed(path)
+            let flow_index = db.get_flow_index();
+            let Some(flow_tree) = flow_index.get_flow_tree(file_id) else {
+                return true;
+            };
+            let capability = flow_tree.get_narrowing_capability();
+            capability.places.index_path_can_be_narrowed(path)
                 || capability.path_is_passed_to_call(path)
                 || root
                     .as_decl_id()
                     .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
-                    .is_some_and(|decl| capability.name_str_can_be_narrowed(decl.get_name()))
+                    .is_some_and(|decl| capability.places.name_str_can_be_narrowed(decl.get_name()))
+                // Special-call effects are populated after flow binding, so the
+                // file-wide capability misses them.
+                || flow_index.has_special_call_effect_for(file_id, var_ref_id)
         }
     }
 }
@@ -498,7 +494,7 @@ pub fn get_var_ref_type(
                 let should_fallback = typ.is_nil() || matches!(typ, LuaType::TableConst(_));
                 if should_fallback
                     && let Ok(global_type) =
-                        infer_global_type(db, Some(cache.get_file_id()), None, decl.get_name())
+                        infer_global_type_cached(db, cache, None, decl.get_name())
                     && (global_type.is_custom_type()
                         || (!global_type.is_nil()
                             && !global_type.is_nullable()
@@ -516,7 +512,7 @@ pub fn get_var_ref_type(
             }
 
             let name = decl.get_name();
-            return infer_global_type(db, Some(cache.get_file_id()), None, name);
+            return infer_global_type_cached(db, cache, None, name);
         }
 
         if let Some(type_cache) = db.get_type_index().get_type_cache(&decl.get_id().into()) {
@@ -529,13 +525,10 @@ pub fn get_var_ref_type(
     } else if let Some(member_id) = var_ref_id.get_member_id_ref() {
         find_decl_member_type(db, member_id)
     } else if let VarRefId::GlobalName(name, position) = var_ref_id {
-        Ok(infer_global_type(
-            db,
-            Some(cache.get_file_id()),
-            Some(*position),
-            name.as_str(),
+        Ok(
+            infer_global_type_cached(db, cache, Some(*position), name.as_str())
+                .unwrap_or(LuaType::Unknown),
         )
-        .unwrap_or(LuaType::Unknown))
     } else {
         if let Some(type_cache) = cache.get_index_ref_origin_type_cache(var_ref_id)
             && let CacheEntry::Cache(ty) = type_cache

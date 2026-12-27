@@ -5,7 +5,6 @@ use glua_parser::{
     LuaSyntaxId, LuaTableExpr, LuaTableField, NumberResult, UnaryOperator,
 };
 
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
@@ -145,21 +144,41 @@ pub(super) fn syntax_derivations(
     let mut ids = Vec::new();
     let mut static_fields = Vec::new();
     let mut shaped_tables = FxHashMap::default();
-    // Active closure blocks `(block_end, net_helper_idx, saw_call)`. A closure
-    // whose block contains no `LuaCallExpr` descendant can never produce a net
-    // operation or call a net helper, so its `NetHelper` derivation is omitted.
-    let mut closure_stack: Vec<(rowan::TextSize, usize, bool)> = Vec::new();
+    // A closure whose block contains no `LuaCallExpr` descendant can never
+    // produce a net operation or call a net helper, so its `NetHelper`
+    // derivation is omitted.
+    struct OpenClosure {
+        block_end: rowan::TextSize,
+        net_helper_idx: usize,
+        syntax_id: LuaSyntaxId,
+        has_calls: bool,
+        has_direct_calls: bool,
+    }
+    let chunk = LuaSyntaxId::from_node(root.syntax());
+    let mut closure_stack = Vec::<OpenClosure>::new();
     let mut drop_net_helpers: Vec<usize> = Vec::new();
     let mut has_calls = false;
+    let mut has_direct_calls = false;
+    // The body a call lies directly in gets the one `NetCall` derivation of
+    // the calls there.
+    let mut note_call = |closure_stack: &mut Vec<OpenClosure>, ids: &mut Vec<DerivationId>| {
+        has_calls = true;
+        for closure in closure_stack.iter_mut() {
+            closure.has_calls = true;
+        }
+        let (noted, owner) = match closure_stack.last_mut() {
+            Some(closure) => (&mut closure.has_direct_calls, closure.syntax_id),
+            None => (&mut has_direct_calls, chunk),
+        };
+        if !std::mem::replace(noted, true) {
+            ids.push(DerivationId::new(DerivationKind::NetCall, file_id, owner));
+        }
+    };
     for node in root.descendants::<LuaAst>() {
         let node_start = node.syntax().text_range().start();
-        while let Some(&(block_end, idx, saw_call)) = closure_stack.last() {
-            if node_start < block_end {
-                break;
-            }
-            closure_stack.pop();
-            if !saw_call {
-                drop_net_helpers.push(idx);
+        while let Some(closure) = closure_stack.pop_if(|closure| node_start >= closure.block_end) {
+            if !closure.has_calls {
+                drop_net_helpers.push(closure.net_helper_idx);
             }
         }
         let kind = match &node {
@@ -185,10 +204,7 @@ pub(super) fn syntax_derivations(
             }
             LuaAst::LuaCallExpr(call) => {
                 let syntax_id = LuaSyntaxId::from_node(node.syntax());
-                has_calls = true;
-                for entry in &mut closure_stack {
-                    entry.2 = true;
-                }
+                note_call(&mut closure_stack, &mut ids);
                 if call.is_colon_call()
                     || call
                         .get_args_list()
@@ -213,10 +229,7 @@ pub(super) fn syntax_derivations(
         let syntax_id = LuaSyntaxId::from_node(node.syntax());
         ids.push(DerivationId::new(kind, file_id, syntax_id));
         if matches!(node, LuaAst::LuaCallExpr(_)) {
-            has_calls = true;
-            for entry in &mut closure_stack {
-                entry.2 = true;
-            }
+            note_call(&mut closure_stack, &mut ids);
             for kind in [DerivationKind::CallTarget, DerivationKind::CallSiteParam] {
                 ids.push(DerivationId::new(kind, file_id, syntax_id));
             }
@@ -231,7 +244,13 @@ pub(super) fn syntax_derivations(
                 file_id,
                 syntax_id,
             ));
-            closure_stack.push((block.syntax().text_range().end(), idx, false));
+            closure_stack.push(OpenClosure {
+                block_end: block.syntax().text_range().end(),
+                net_helper_idx: idx,
+                syntax_id,
+                has_calls: false,
+                has_direct_calls: false,
+            });
         }
         if matches!(
             kind,
@@ -248,14 +267,12 @@ pub(super) fn syntax_derivations(
             ));
         }
     }
-    for (_, idx, saw_call) in closure_stack {
-        if !saw_call {
-            drop_net_helpers.push(idx);
+    for closure in closure_stack {
+        if !closure.has_calls {
+            drop_net_helpers.push(closure.net_helper_idx);
         }
     }
     if has_calls {
-        let chunk = LuaSyntaxId::from_node(root.syntax());
-        ids.push(DerivationId::new(DerivationKind::NetCall, file_id, chunk));
         ids.push(DerivationId::new(DerivationKind::NetFlows, file_id, chunk));
     }
     if !drop_net_helpers.is_empty() {
@@ -303,10 +320,10 @@ pub(super) fn file_derivations(
         DerivationKind::AccessorFunc,
         DerivationKind::SetmetatableFactory,
         DerivationKind::CallSiteParams,
-        DerivationKind::LocalFallbacks,
     ] {
         ids.push(DerivationId::new(kind, file_id, chunk));
     }
+    ids.push(DerivationId::local_fallbacks(file_id));
     ids
 }
 
@@ -326,7 +343,7 @@ pub(crate) struct Recipes {
     /// Each file's inference memo, reused across its evaluations: an entry
     /// holds for as long as the reads it was computed from do. Sharded by
     /// file, so concurrent tasks on different files rarely share a lock.
-    caches: Box<[std::sync::Mutex<FxHashMap<FileId, crate::LuaInferCache>>]>,
+    caches: Box<[std::sync::Mutex<FxHashMap<FileId, Box<crate::LuaInferCache>>>]>,
     /// Memos of applied results, committed and stored by [`Self::settle_caches`].
     unsettled: std::sync::Mutex<Vec<(FileId, Box<crate::LuaInferCache>)>>,
     /// Each file's dynamic-field write targets, read off its syntax when its
@@ -338,11 +355,14 @@ pub(crate) struct Recipes {
     /// Each file's net helper compositions, taken out for one evaluation of a
     /// call's flows and returned for the next.
     net_compositions: std::sync::Mutex<FxHashMap<FileId, gmod::NetCompositions>>,
+    /// Per-declaration local-fallback memos reused across `LocalFallbacks` reruns.
+    local_fallback_memos:
+        Box<[std::sync::Mutex<FxHashMap<FileId, local_inference::FileLocalFallbackMemo>>]>,
 }
 
 struct ComputedDynamicFields {
     fields: dynamic_field::SiteDynamicFields,
-    cache: crate::LuaInferCache,
+    cache: Box<crate::LuaInferCache>,
 }
 
 impl Recipes {
@@ -357,6 +377,9 @@ impl Recipes {
             write_sites: std::sync::Mutex::default(),
             net_syntax: std::sync::Mutex::default(),
             net_compositions: std::sync::Mutex::default(),
+            local_fallback_memos: (0..CACHE_SHARDS)
+                .map(|_| std::sync::Mutex::default())
+                .collect(),
         }
     }
 }
@@ -365,7 +388,7 @@ const CACHE_SHARDS: usize = 64;
 
 struct ActiveFileTask {
     file_id: FileId,
-    cache: Option<crate::LuaInferCache>,
+    cache: Option<Box<crate::LuaInferCache>>,
     context: Option<AnalyzeContext>,
     write_sites: Option<std::sync::Arc<dynamic_field::FileWriteSites>>,
     net_syntax: Option<std::sync::Arc<gmod::FileNetSyntax>>,
@@ -377,15 +400,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn make_file_cache(file_id: FileId) -> crate::LuaInferCache {
-    crate::LuaInferCache::new(
+fn make_file_cache(file_id: FileId) -> Box<crate::LuaInferCache> {
+    Box::new(crate::LuaInferCache::new(
         file_id,
         crate::CacheOptions {
             analysis_phase: crate::LuaAnalysisPhase::Force,
             dynamic_fields_visible: true,
             call_site_params_visible: true,
         },
-    )
+    ))
 }
 
 impl Recipes {
@@ -393,7 +416,7 @@ impl Recipes {
     fn cache_shard(
         &self,
         file_id: FileId,
-    ) -> std::sync::MutexGuard<'_, FxHashMap<FileId, crate::LuaInferCache>> {
+    ) -> std::sync::MutexGuard<'_, FxHashMap<FileId, Box<crate::LuaInferCache>>> {
         self.caches[file_id.id as usize % CACHE_SHARDS]
             .lock()
             .expect("cache store")
@@ -401,13 +424,13 @@ impl Recipes {
 
     /// The file's inference memo, taken out of the store for one computation,
     /// or a new one under the view a file derivation infers with.
-    fn take_cache(&self, _db: &DbIndex, file_id: FileId) -> crate::LuaInferCache {
+    fn take_cache(&self, _db: &DbIndex, file_id: FileId) -> Box<crate::LuaInferCache> {
         self.cache_shard(file_id)
             .remove(&file_id)
             .unwrap_or_else(|| make_file_cache(file_id))
     }
 
-    fn take_active_cache(&self, file_id: FileId) -> (crate::LuaInferCache, bool) {
+    fn take_active_cache(&self, file_id: FileId) -> (Box<crate::LuaInferCache>, bool) {
         let from_task = ACTIVE_FILE_TASK.with(|slot| {
             let mut slot = slot.borrow_mut();
             let task = slot.as_mut().filter(|task| task.file_id == file_id)?;
@@ -435,7 +458,7 @@ impl Recipes {
     fn return_active_cache(
         &self,
         file_id: FileId,
-        mut cache: crate::LuaInferCache,
+        mut cache: Box<crate::LuaInferCache>,
         from_task: bool,
     ) {
         if from_task {
@@ -589,17 +612,41 @@ impl Recipes {
             .clone()
     }
 
+    fn local_fallback_memo_shard(
+        &self,
+        file_id: FileId,
+    ) -> std::sync::MutexGuard<'_, FxHashMap<FileId, local_inference::FileLocalFallbackMemo>> {
+        self.local_fallback_memos[file_id.id as usize % CACHE_SHARDS]
+            .lock()
+            .expect("local fallback memo store")
+    }
+
+    fn take_local_fallback_memo(&self, file_id: FileId) -> local_inference::FileLocalFallbackMemo {
+        self.local_fallback_memo_shard(file_id)
+            .remove(&file_id)
+            .unwrap_or_default()
+    }
+
+    fn store_local_fallback_memo(
+        &self,
+        file_id: FileId,
+        memo: local_inference::FileLocalFallbackMemo,
+    ) {
+        self.local_fallback_memo_shard(file_id)
+            .insert(file_id, memo);
+    }
+
     /// Returns the file's inference memo to the store.
-    fn store_cache(&self, file_id: FileId, cache: crate::LuaInferCache) {
+    fn store_cache(&self, file_id: FileId, cache: Box<crate::LuaInferCache>) {
         self.cache_shard(file_id).insert(file_id, cache);
     }
 
     /// Holds the memo of a result just applied until [`Self::settle_caches`].
-    fn settle_later(&self, file_id: FileId, cache: crate::LuaInferCache) {
+    fn settle_later(&self, file_id: FileId, cache: Box<crate::LuaInferCache>) {
         self.unsettled
             .lock()
             .expect("unsettled memos")
-            .push((file_id, Box::new(cache)));
+            .push((file_id, cache));
     }
 
     /// Commits the transaction and parks every memo held
@@ -610,7 +657,7 @@ impl Recipes {
         let settle = |(file_id, mut cache): (FileId, Box<crate::LuaInferCache>)| {
             cache.commit_transaction();
             cache.park();
-            self.store_cache(file_id, *cache);
+            self.store_cache(file_id, cache);
         };
         let mut held = self.unsettled.lock().expect("unsettled memos");
         if held.is_empty() {
@@ -619,7 +666,7 @@ impl Recipes {
         if !super::parallel::task_running() {
             let unsettled = std::mem::take(&mut *held);
             drop(held);
-            unsettled.into_par_iter().for_each(settle);
+            crate::par::for_each(unsettled, settle);
             return;
         }
         let mut own = Vec::new();
@@ -636,7 +683,7 @@ impl Recipes {
     }
 
     /// Each file's inference memo.
-    pub(super) fn into_memos(self) -> FxHashMap<FileId, crate::LuaInferCache> {
+    pub(super) fn into_memos(self) -> FxHashMap<FileId, Box<crate::LuaInferCache>> {
         let memos = self
             .caches
             .into_vec()
@@ -680,11 +727,6 @@ impl super::engine::Recipe for Recipes {
             DerivationKind::CallSiteParams => Box::new(
                 call_site_params::collect_callback_contributions(db, id.file_id),
             ),
-            DerivationKind::LocalFallbacks => Box::new(if guesses_locals(db) {
-                local_inference::scan_file(db, id.file_id)
-            } else {
-                local_inference::FileScan::skipped()
-            }),
             DerivationKind::GmodLoadCallSites => Box::new(gmod::compute_annotated_call_sites(
                 db, id.file_id, true, false,
             )),
@@ -724,21 +766,6 @@ impl super::engine::Recipe for Recipes {
                     .expect("call-site contributions");
                 db.get_call_site_param_index_mut()
                     .set_callback_contributions(id.file_id, contributions);
-            }
-            DerivationKind::LocalFallbacks => {
-                let scan = *computed
-                    .downcast::<local_inference::FileScan>()
-                    .expect("local fallback scan");
-                if scan.is_idle() || !guesses_locals(db) {
-                    return;
-                }
-                let scan = scan.into_evidence();
-                self.with_file_context(db, id.file_id, |db, context| {
-                    if let Some(scan) = scan {
-                        local_inference::publish_unguarded_children(db, context, scan);
-                    }
-                    local_inference::stabilize_unknown_locals(db, context);
-                });
             }
             DerivationKind::GmodLoadCallSites | DerivationKind::GmodClassCallSites => {
                 let sites = *computed
@@ -821,7 +848,7 @@ impl super::engine::Recipe for Recipes {
             }
         }
         if dropped.len() >= 16 {
-            dropped.into_par_iter().for_each(drop);
+            crate::par::for_each(dropped, drop);
         }
     }
 
@@ -837,8 +864,11 @@ impl super::engine::Recipe for Recipes {
             .lock()
             .expect("net compositions")
             .clear();
+        for shard in self.local_fallback_memos.iter() {
+            shard.lock().expect("local fallback memo store").clear();
+        }
         if dropped.len() >= 16 {
-            dropped.into_par_iter().for_each(drop);
+            crate::par::for_each(dropped, drop);
         }
     }
 
@@ -952,15 +982,35 @@ impl super::engine::Recipe for Recipes {
                 let mut context = AnalyzeContext::for_files(db, Vec::new(), &self.scopes);
                 gmod::evaluate_vgui_chains(db, &mut context);
             }
-            DerivationKind::Source | DerivationKind::Diagnostics => {
+            DerivationKind::Source | DerivationKind::Diagnostics | DerivationKind::LocalGuess => {
                 unreachable!("{:?} derivations are not evaluated by recipe", id.kind)
             }
             kind if kind.is_query() => {
                 let db: &DbIndex = db;
                 db.queries().recompute(db, id);
             }
-            DerivationKind::LocalFallbacks
-            | DerivationKind::GmodHelperScan
+            DerivationKind::LocalFallbacks => {
+                if !guesses_locals(db) {
+                    return;
+                }
+                let mut memo = self.take_local_fallback_memo(id.file_id);
+                let (mut cache, from_task) = self.take_active_cache(id.file_id);
+                let scan = local_inference::scan_file(db, &mut cache, id.file_id, Some(&mut memo));
+                self.return_active_cache(id.file_id, cache, from_task);
+                if scan.is_idle() {
+                    self.store_local_fallback_memo(id.file_id, memo);
+                    return;
+                }
+                let evidence = scan.into_evidence();
+                self.with_file_context(db, id.file_id, |db, context| {
+                    if let Some(evidence) = evidence {
+                        local_inference::publish_unguarded_children(db, context, evidence);
+                    }
+                    local_inference::stabilize_unknown_locals(db, context, Some(&mut memo));
+                });
+                self.store_local_fallback_memo(id.file_id, memo);
+            }
+            DerivationKind::GmodHelperScan
             | DerivationKind::ValidGuardScan
             | DerivationKind::GmodPre => {
                 let computed = super::engine::Recipe::compute(self, db, id);
@@ -1129,6 +1179,7 @@ impl Recipes {
             }
             DerivationKind::Source
             | DerivationKind::LocalFallbacks
+            | DerivationKind::LocalGuess
             | DerivationKind::DynamicFieldWrite
             | DerivationKind::GmodPre
             | DerivationKind::GmodHelperScan
@@ -1163,7 +1214,7 @@ mod tests {
         for file_id in [own, peer] {
             recipes.settle_later(
                 file_id,
-                LuaInferCache::new(file_id, CacheOptions::default()),
+                Box::new(LuaInferCache::new(file_id, CacheOptions::default())),
             );
         }
 

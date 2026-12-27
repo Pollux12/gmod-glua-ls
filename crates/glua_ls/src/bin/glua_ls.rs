@@ -1,7 +1,7 @@
 use clap::Parser;
 use glua_code_analysis::ANALYSIS_STACK_SIZE;
 use glua_ls::cmd_args::CmdArgs;
-use mimalloc::MiMalloc;
+use mimalloc::{MiMalloc, sys};
 use std::error::Error;
 
 #[cfg(not(feature = "alloc-sample"))]
@@ -16,6 +16,7 @@ static GLOBAL: glua_ls::alloc_sample::SamplingAlloc =
 /// Analysis runs on every runtime thread, so each one, like the thread
 /// driving the runtime, gets [`ANALYSIS_STACK_SIZE`].
 fn main() {
+    unsafe { sys::mi_option_set_default(sys::mi_option_purge_delay, 100) };
     #[cfg(feature = "alloc-sample")]
     glua_ls::alloc_sample::init();
     std::thread::Builder::new()

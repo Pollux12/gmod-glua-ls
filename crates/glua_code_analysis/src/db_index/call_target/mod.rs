@@ -187,6 +187,16 @@ impl StoredCallTarget {
         }
     }
 
+    fn mentions_file(&self, file_id: FileId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::SingleBoth(s) | Self::SingleInferred(s) | Self::SingleDeclared(s) => {
+                s.get_file_id() == file_id
+            }
+            Self::General(target) => target.signature_ids().any(|s| s.get_file_id() == file_id),
+        }
+    }
+
     fn visit_signature_ids(&self, mut f: impl FnMut(LuaSignatureId)) {
         match self {
             Self::Empty => {}
@@ -397,6 +407,13 @@ impl LuaCallTargetIndex {
             };
             let mut moved = Vec::new();
             for (range, stored) in &held.targets {
+                let role_mentions = held
+                    .role_targets
+                    .get(range)
+                    .is_some_and(|selected| selected.get_file_id() == remap.file_id);
+                if !stored.mentions_file(remap.file_id) && !role_mentions {
+                    continue;
+                }
                 let mut remapped = stored.to_target();
                 let mut changed = false;
                 let mut named_lost = false;

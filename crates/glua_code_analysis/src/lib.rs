@@ -16,6 +16,7 @@ mod diagnostic;
 mod gamemode_base;
 mod gmod_workspace;
 mod library_collision;
+mod par;
 pub mod profile;
 pub mod progress;
 mod resources;
@@ -80,24 +81,23 @@ pub(crate) fn analysis_stack_exhausted() -> bool {
     }
 }
 
-/// Drops thread-local caches held on the calling thread (syntax resolver
-/// memo, type-detail hash memo, and per-thread interner front-caches).
+/// Drops thread-local caches held on the calling thread (type-detail hash memo
+/// and per-thread interner front-caches).
 pub fn release_thread_caches() {
-    glua_parser::clear_syntax_resolver_memo();
     db_index::clear_thread_caches();
-    rowan::clear_node_pool();
 }
 
-/// Drops thread-local analysis caches on every worker in the global Rayon
-/// pool and on the calling thread, running `on_thread` on each thread
+/// Drops thread-local analysis caches on every worker of the analysis pools
+/// and on the calling thread, running `on_thread` on each thread
 /// afterward (e.g. an allocator collection hook).
 pub fn release_analysis_caches_with(on_thread: impl Fn() + Sync) {
-    rayon::broadcast(|_| {
+    let release = || {
         release_thread_caches();
         on_thread();
-    });
-    release_thread_caches();
-    on_thread();
+    };
+    rayon::broadcast(|_| release());
+    compilation::on_barrier_threads(release);
+    release();
 }
 
 static ANALYSIS_HEAP_COLLECTOR: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
@@ -296,6 +296,7 @@ pub struct EmmyLuaAnalysis {
     pub compilation: LuaCompilation,
     pub diagnostic: LuaDiagnostic,
     pub emmyrc: Arc<Emmyrc>,
+    shared_diagnostic_cache: SharedDiagnosticComponentCache,
 }
 
 impl EmmyLuaAnalysis {
@@ -305,6 +306,7 @@ impl EmmyLuaAnalysis {
             compilation: LuaCompilation::new(emmyrc.clone()),
             diagnostic: LuaDiagnostic::new(),
             emmyrc,
+            shared_diagnostic_cache: SharedDiagnosticComponentCache::new(),
         }
     }
 
@@ -316,6 +318,7 @@ impl EmmyLuaAnalysis {
             compilation: self.compilation.fork(),
             diagnostic: self.diagnostic.clone(),
             emmyrc: self.emmyrc.clone(),
+            shared_diagnostic_cache: SharedDiagnosticComponentCache::new(),
         }
     }
 
@@ -453,7 +456,6 @@ impl EmmyLuaAnalysis {
                 .stage_existing_file_edit(existing_id, |vfs| vfs.set_file_content(uri, Some(text)))
         } else {
             self.compilation
-                .get_db_mut()
                 .get_vfs_mut()
                 .set_file_content(uri, Some(text))
         };
@@ -492,7 +494,6 @@ impl EmmyLuaAnalysis {
                 })?
         } else {
             self.compilation
-                .get_db_mut()
                 .get_vfs_mut()
                 .set_file_content_preparsed(&uri, text, tree, line_index, version)?
         };
@@ -532,7 +533,6 @@ impl EmmyLuaAnalysis {
                 })
         } else {
             self.compilation
-                .get_db_mut()
                 .get_vfs_mut()
                 .set_file_content_preparsed_deferred(&uri, text, tree, line_index, version)
         }
@@ -560,7 +560,6 @@ impl EmmyLuaAnalysis {
                 .stage_existing_file_edit(existing_id, |vfs| vfs.set_file_content(uri, Some(text)))
         } else {
             self.compilation
-                .get_db_mut()
                 .get_vfs_mut()
                 .set_file_content(uri, Some(text))
         })
@@ -620,7 +619,6 @@ impl EmmyLuaAnalysis {
     ) -> (FileId, Vec<FileId>) {
         let file_id = self
             .compilation
-            .get_db_mut()
             .get_vfs_mut()
             .set_remote_file_content(uri, text);
         let affected = self.reindex_files(vec![file_id]);
@@ -695,7 +693,7 @@ impl EmmyLuaAnalysis {
             .parse_concurrently(&texts)
             .map(Vec::into_iter);
 
-        let vfs = self.compilation.get_db_mut().get_vfs_mut();
+        let vfs = self.compilation.get_vfs_mut();
         for (uri, text) in pending {
             let file_id = match text {
                 Some(text) => match parsed.as_mut().and_then(Iterator::next) {
@@ -764,10 +762,7 @@ impl EmmyLuaAnalysis {
     /// without re-analysing. `None` when `old` names no file or `new` already
     /// names one.
     pub fn move_file(&mut self, old: &Uri, new: &Uri, text: String) -> Option<FileId> {
-        self.compilation
-            .get_db_mut()
-            .get_vfs_mut()
-            .move_file(old, new, text)
+        self.compilation.get_vfs_mut().move_file(old, new, text)
     }
 
     /// For every file, the other files whose analysis read a fact it owns,
@@ -853,6 +848,7 @@ impl EmmyLuaAnalysis {
         let config = Arc::new(refreshed);
         self.emmyrc = config.clone();
         self.diagnostic.update_config(config.clone());
+        self.shared_diagnostic_cache.invalidate();
         self.compilation
             .update_config(config, shared_change.affects_index());
         self.set_root_configs(roots);
@@ -954,10 +950,7 @@ impl EmmyLuaAnalysis {
         file_id: FileId,
         cancel_token: CancellationToken,
     ) -> Option<Vec<lsp_types::Diagnostic>> {
-        self.compilation.record_diagnostic_reads(file_id, || {
-            self.diagnostic
-                .diagnose_file(&self.compilation, file_id, cancel_token)
-        })
+        self.diagnose(file_id, cancel_token, None)
     }
 
     pub fn diagnose_file_with_shared(
@@ -966,12 +959,49 @@ impl EmmyLuaAnalysis {
         cancel_token: CancellationToken,
         shared_data: std::sync::Arc<diagnostic::SharedDiagnosticData>,
     ) -> Option<Vec<lsp_types::Diagnostic>> {
-        self.compilation.record_diagnostic_reads(file_id, || {
-            self.diagnostic.diagnose_file_with_shared(
+        self.diagnose(file_id, cancel_token, Some(shared_data))
+    }
+
+    fn diagnose(
+        &self,
+        file_id: FileId,
+        cancel_token: CancellationToken,
+        shared_data: Option<std::sync::Arc<diagnostic::SharedDiagnosticData>>,
+    ) -> Option<Vec<lsp_types::Diagnostic>> {
+        if cancel_token.is_cancelled() {
+            return None;
+        }
+        let config = self
+            .diagnostic
+            .config_to_check(&self.compilation, file_id)?;
+        let check = |parts| {
+            self.diagnostic.check_parts(
                 &self.compilation,
                 file_id,
+                parts,
+                cancel_token.clone(),
+                shared_data.clone(),
+            )
+        };
+        self.compilation
+            .diagnose(file_id, &config, shared_data.as_deref(), check)
+    }
+
+    /// [`Self::diagnose_file_with_shared`] for a file no edit will follow in:
+    /// nothing is kept to diagnose it again from.
+    pub fn diagnose_file_once(
+        &self,
+        file_id: FileId,
+        cancel_token: CancellationToken,
+        shared_data: std::sync::Arc<diagnostic::SharedDiagnosticData>,
+    ) -> Option<Vec<lsp_types::Diagnostic>> {
+        self.compilation.diagnose_once(file_id, |parts| {
+            self.diagnostic.check_parts(
+                &self.compilation,
+                file_id,
+                parts,
                 cancel_token,
-                shared_data,
+                Some(shared_data),
             )
         })
     }
@@ -981,7 +1011,8 @@ impl EmmyLuaAnalysis {
     pub fn precompute_diagnostic_shared_data(
         &self,
     ) -> std::sync::Arc<diagnostic::SharedDiagnosticData> {
-        self.diagnostic.precompute_shared_data(&self.compilation)
+        self.diagnostic
+            .precompute_shared_data_with_cache(&self.compilation, &self.shared_diagnostic_cache)
     }
 
     /// Return main-workspace files in an order that keeps parallel diagnostic

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::*;
+use crate::db_index::SiteList;
+use crate::db_index::cow_shards::{CowShards, ShardKey};
 use crate::db_index::derivation::{self, CallRoleKey, Fingerprint};
 
 /// Where a file's contributions rank: files merge in `Vfs::file_order_key`
@@ -31,24 +33,27 @@ impl FileRank {
 
 /// Where a helper definition ranks among those naming the same entry: by
 /// file, then by body position, global name and signature position.
-type DefinitionRank = (FileRank, TextSize, String, TextSize);
+type DefinitionRank<'a> = (&'a FileRank, TextSize, &'a str, TextSize);
 
 /// A helper body.
 type Target = (FileId, LuaSyntaxId);
 
+/// The file whose scan holds a helper definition, and where in it.
+type DefinitionSite = (FileId, u32);
+
 /// Every file's contributions, by the entry they contribute to.
 #[derive(Default, Clone)]
 struct Contributions {
-    files: HashMap<FileId, (Arc<FileHelperScan>, FileRank)>,
-    paths: HashMap<String, Vec<(FileRank, FileId)>>,
+    files: CowShards<FileId, (Arc<FileHelperScan>, FileRank)>,
+    paths: CowShards<String, Vec<(FileRank, FileId)>>,
     net_ops: HashMap<(SmolStr, NetOpDirection), Vec<(FileRank, FileId)>>,
-    globals: HashMap<GlobalId, Vec<(DefinitionRank, Target)>>,
+    globals: CowShards<GlobalId, SiteList<DefinitionSite>>,
     /// Global functions by the method name their path ends in.
-    methods: HashMap<SmolStr, Vec<(DefinitionRank, Target)>>,
+    methods: CowShards<SmolStr, SiteList<DefinitionSite>>,
     /// Functions stored on a local table, by member name: a method name's
     /// fallback when no global function ends in it.
-    local_methods: HashMap<SmolStr, Vec<(DefinitionRank, Target)>>,
-    signatures: HashMap<LuaSignatureId, Vec<(DefinitionRank, Target)>>,
+    local_methods: CowShards<SmolStr, SiteList<DefinitionSite>>,
+    signatures: CowShards<LuaSignatureId, SiteList<DefinitionSite>>,
 }
 
 impl AnnotatedGmodGlobalCallRoleMap {
@@ -159,24 +164,12 @@ impl Contributions {
                 .push((rank.clone(), file_id));
             touched.net_ops.insert(key.clone());
         }
-        for (signature_id, body_file, syntax_id, global_id, local_member) in &scan.definitions {
-            let name = global_id
-                .as_ref()
-                .map(|id| id.get_name().to_string())
-                .unwrap_or_default();
-            let definition = (
-                (
-                    rank.clone(),
-                    syntax_id.get_range().start(),
-                    name,
-                    signature_id.get_position(),
-                ),
-                (*body_file, *syntax_id),
-            );
+        for (at, (signature_id, _, _, global_id, local_member)) in (0..).zip(&scan.definitions) {
+            let definition = (file_id, at);
             self.signatures
                 .entry(*signature_id)
                 .or_default()
-                .push(definition.clone());
+                .push(definition);
             touched.signatures.insert(*signature_id);
             let method = match global_id {
                 Some(global_id) => {
@@ -187,10 +180,7 @@ impl Contributions {
                     .map(|name| (&mut self.local_methods, name)),
             };
             if let Some((methods, method)) = method {
-                methods
-                    .entry(method.clone())
-                    .or_default()
-                    .push(definition.clone());
+                methods.entry(method.clone()).or_default().push(definition);
                 touched.methods.insert(method);
             }
             let Some(global_id) = global_id else {
@@ -209,13 +199,13 @@ impl Contributions {
         let Some((scan, _)) = self.files.remove(&file_id) else {
             return;
         };
-        fn retract<K: std::hash::Hash + Eq + Clone, R>(
-            map: &mut HashMap<K, Vec<R>>,
+        fn retract<K: ShardKey + Clone>(
+            map: &mut CowShards<K, SiteList<DefinitionSite>>,
             key: &K,
-            keep: impl FnMut(&R) -> bool,
+            file_id: FileId,
         ) {
             if let Some(contributors) = map.get_mut(key) {
-                contributors.retain(keep);
+                contributors.retain(|(file, _)| *file != file_id);
                 if contributors.is_empty() {
                     map.remove(key);
                 }
@@ -224,16 +214,25 @@ impl Contributions {
         let role_map = &scan.role_map;
         touched.forwarded_calls |= !scan.forwarded_calls.is_empty();
         for path in role_map.roles_by_path.keys() {
-            retract(&mut self.paths, path, |(_, file)| *file != file_id);
+            if let Some(contributors) = self.paths.get_mut(path) {
+                contributors.retain(|(_, file)| *file != file_id);
+                if contributors.is_empty() {
+                    self.paths.remove(path);
+                }
+            }
             touched.paths.insert(path.clone());
         }
         for key in role_map.canonical_net_ops.keys() {
-            retract(&mut self.net_ops, key, |(_, file)| *file != file_id);
+            if let Some(contributors) = self.net_ops.get_mut(key) {
+                contributors.retain(|(_, file)| *file != file_id);
+                if contributors.is_empty() {
+                    self.net_ops.remove(key);
+                }
+            }
             touched.net_ops.insert(key.clone());
         }
-        let other_file = |(_, (body_file, _)): &(DefinitionRank, Target)| *body_file != file_id;
         for (signature_id, _, _, global_id, local_member) in &scan.definitions {
-            retract(&mut self.signatures, signature_id, other_file);
+            retract(&mut self.signatures, signature_id, file_id);
             touched.signatures.insert(*signature_id);
             let method = match global_id {
                 Some(global_id) => {
@@ -244,13 +243,13 @@ impl Contributions {
                     .map(|name| (&mut self.local_methods, name)),
             };
             if let Some((methods, method)) = method {
-                retract(methods, &method, other_file);
+                retract(methods, &method, file_id);
                 touched.methods.insert(method);
             }
             let Some(global_id) = global_id else {
                 continue;
             };
-            retract(&mut self.globals, global_id, other_file);
+            retract(&mut self.globals, global_id, file_id);
             touched.globals.insert(global_id.clone());
         }
     }
@@ -259,6 +258,27 @@ impl Contributions {
     fn path_winner(&self, path: &str) -> Option<&FileHelperScan> {
         let (_, file_id) = self.paths.get(path)?.iter().min()?;
         self.files.get(file_id).map(|(scan, _)| &**scan)
+    }
+
+    fn definition(&self, (file_id, at): DefinitionSite) -> Option<(DefinitionRank<'_>, Target)> {
+        let (scan, rank) = self.files.get(&file_id)?;
+        let (signature_id, body_file, syntax_id, global_id, _) =
+            scan.definitions.get(at as usize)?;
+        let rank = (
+            rank,
+            syntax_id.get_range().start(),
+            global_id.as_ref().map_or("", |id| id.get_name()),
+            signature_id.get_position(),
+        );
+        Some((rank, (*body_file, *syntax_id)))
+    }
+
+    fn first_definition(&self, sites: Option<&SiteList<DefinitionSite>>) -> Option<Target> {
+        sites?
+            .iter()
+            .filter_map(|site| self.definition(*site))
+            .min_by(|left, right| left.0.cmp(&right.0))
+            .map(|(_, target)| target)
     }
 
     /// The canonical op `key` resolves to: the lowest rank, the first file on
@@ -283,13 +303,6 @@ impl Contributions {
             .min_by(|left, right| left.0.cmp(&right.0))
             .map(|(_, candidate)| candidate)
     }
-}
-
-fn first_definition(definitions: Option<&Vec<(DefinitionRank, Target)>>) -> Option<Target> {
-    definitions?
-        .iter()
-        .min_by(|left, right| left.0.cmp(&right.0))
-        .map(|(_, target)| *target)
 }
 
 /// The workspace call roles and net-helper registry, folded from every file's
@@ -618,7 +631,7 @@ impl GmodCallRoles {
         }
         let registry = Arc::make_mut(&mut self.registry);
         for global_id in &touched.globals {
-            match first_definition(contributions.globals.get(global_id)) {
+            match contributions.first_definition(contributions.globals.get(global_id)) {
                 Some(target) => registry.globals.insert(global_id.clone(), target),
                 None => registry.globals.remove(global_id),
             };
@@ -628,13 +641,17 @@ impl GmodCallRoles {
                 .methods
                 .get(method)
                 .or_else(|| contributions.local_methods.get(method));
-            match definitions.map(Vec::as_slice) {
-                Some([(_, target)]) => registry.methods.insert(method.clone(), *target),
-                _ => registry.methods.remove(method),
+            let target = match definitions.map(|sites| &**sites) {
+                Some([site]) => contributions.definition(*site),
+                _ => None,
+            };
+            match target {
+                Some((_, target)) => registry.methods.insert(method.clone(), target),
+                None => registry.methods.remove(method),
             };
         }
         for signature_id in &touched.signatures {
-            match first_definition(contributions.signatures.get(signature_id)) {
+            match contributions.first_definition(contributions.signatures.get(signature_id)) {
                 Some(target) => registry.signatures.insert(*signature_id, target),
                 None => registry.signatures.remove(signature_id),
             };

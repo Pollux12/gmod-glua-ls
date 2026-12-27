@@ -169,12 +169,14 @@ fn receiver_has_broad_panel_contract(
                     crate::semantic::is_broad_panel_type(func.get_ret())
                 }
                 Ok(LuaType::Signature(id)) => {
-                    db.get_signature_index().get(&id).is_some_and(|signature| {
-                        signature.resolve_return == crate::SignatureReturnStatus::DocResolve
-                            && signature.return_docs.first().is_some_and(|ret| {
-                                crate::semantic::is_broad_panel_type(&ret.type_ref)
-                            })
-                    })
+                    db.get_signature_index()
+                        .get_called(&id)
+                        .is_some_and(|signature| {
+                            signature.has_documented_return()
+                                && signature.return_docs().first().is_some_and(|ret| {
+                                    crate::semantic::is_broad_panel_type(&ret.type_ref)
+                                })
+                        })
                 }
                 _ => false,
             }
@@ -220,10 +222,7 @@ fn file_inference_events(
     file_id: FileId,
 ) -> Vec<LuaInferenceDiagnosticEvent> {
     let db = semantic_model.get_db();
-    let mut events = db
-        .get_type_index()
-        .get_inference_events_for_file(file_id)
-        .to_vec();
+    let mut events = db.get_type_index().get_inference_events_for_file(file_id);
     events.extend(
         db.get_call_site_param_index()
             .get_inference_events_for_file(file_id),
@@ -355,14 +354,14 @@ pub(super) fn is_guessed_declaration_read(
     let Some(decl) = local_read_declaration(semantic_model, &prefix) else {
         return false;
     };
-    param_read_rests_on_declaration(semantic_model, &prefix, decl)
-        && if decl.is_param() {
-            infer_param_source(db, &mut semantic_model.get_cache().borrow_mut(), decl)
-                .is_some_and(ParamInferenceSource::is_weak)
-        } else {
-            db.get_type_index()
-                .holds_contextual_fallback(&decl.get_id().into())
-        }
+    let is_guessed = if decl.is_param() {
+        infer_param_source(db, &mut semantic_model.get_cache().borrow_mut(), decl)
+            .is_some_and(ParamInferenceSource::is_weak)
+    } else {
+        db.get_type_index()
+            .holds_contextual_fallback(&decl.get_id().into())
+    };
+    is_guessed && param_read_rests_on_declaration(semantic_model, &prefix, decl)
 }
 
 pub(super) fn local_read_declaration<'a>(

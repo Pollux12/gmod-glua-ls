@@ -15,9 +15,6 @@ mod test {
     // `infer_expr` / `infer_doc_type` reserve guards from the parser guards:
     // with no parse errors to blame, `Unknown` can only come from inference
     // bailing out.
-    //
-    // Deep trees drop on the same small-stack threads via iterative rowan
-    // green-node freeing, so no test leaks to avoid teardown.
     use glua_parser::{
         LuaAstNode, LuaAstToken, LuaDocTagParam, LuaExpr, LuaLocalName, LuaParser, LuaUnaryExpr,
         ParserConfig,
@@ -229,13 +226,8 @@ mod test {
     /// recurses per level, so `Unknown` here can only come from the doc
     /// inference guard.
     ///
-    /// Depth 40000 sits above the ~28.5k first-trip point of the pre-fix tree
-    /// build (28000 parsed cleanly, 29000 aborted a 2 MB release worker
-    /// inside the vendored rowan `NodeCache` growth rehash, whose subtree
-    /// hash recursed once per level past every parser/inference reserve
-    /// guard): with the stored-hash rehash key the same shape parses in ~25
-    /// ms release / ~0.1 s debug, so the `Unknown` below still isolates the
-    /// `infer_doc_type` guard rather than the parser.
+    /// At depth 40000 the shape still parses without errors, so the `Unknown`
+    /// below isolates the `infer_doc_type` guard rather than the parser.
     #[test]
     fn infer_doc_type_bails_via_stack_reserve_not_parse_errors() {
         let body = array_type_source(40000);

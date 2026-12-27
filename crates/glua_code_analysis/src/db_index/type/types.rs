@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    AsyncState, DbIndex, FileId, InFiled, LuaCallArgRole, LuaMember, SemanticModel,
+    AsyncState, DbIndex, FileId, InFiled, LuaCallArgRole, LuaMember, LuaMemberOwner, SemanticModel,
     db_index::{LuaMemberKey, LuaSignatureId, r#type::type_visit_trait::TypeVisitTrait},
     first_param_may_not_self,
 };
@@ -100,35 +100,35 @@ impl PartialEq for LuaType {
             (LuaType::TableConst(a), LuaType::TableConst(b)) => a == b,
             (LuaType::Ref(a), LuaType::Ref(b)) => a == b,
             (LuaType::Def(a), LuaType::Def(b)) => a == b,
-            (LuaType::Array(a), LuaType::Array(b)) => a == b,
-            (LuaType::Call(a), LuaType::Call(b)) => a == b,
-            (LuaType::Tuple(a), LuaType::Tuple(b)) => a == b,
-            (LuaType::DocFunction(a), LuaType::DocFunction(b)) => a == b,
-            (LuaType::Object(a), LuaType::Object(b)) => a == b,
-            (LuaType::Union(a), LuaType::Union(b)) => a == b,
-            (LuaType::Intersection(a), LuaType::Intersection(b)) => a == b,
-            (LuaType::MergedTable(a), LuaType::MergedTable(b)) => a == b,
-            (LuaType::Generic(a), LuaType::Generic(b)) => a == b,
-            (LuaType::TableGeneric(a), LuaType::TableGeneric(b)) => a == b,
-            (LuaType::TplRef(a), LuaType::TplRef(b)) => a == b,
-            (LuaType::StrTplRef(a), LuaType::StrTplRef(b)) => a == b,
-            (LuaType::Variadic(a), LuaType::Variadic(b)) => a == b,
+            (LuaType::Array(a), LuaType::Array(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Call(a), LuaType::Call(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Tuple(a), LuaType::Tuple(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::DocFunction(a), LuaType::DocFunction(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Object(a), LuaType::Object(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Union(a), LuaType::Union(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Intersection(a), LuaType::Intersection(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::MergedTable(a), LuaType::MergedTable(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Generic(a), LuaType::Generic(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::TableGeneric(a), LuaType::TableGeneric(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::TplRef(a), LuaType::TplRef(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::StrTplRef(a), LuaType::StrTplRef(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Variadic(a), LuaType::Variadic(b)) => Arc::ptr_eq(a, b) || a == b,
             (LuaType::DocBooleanConst(a), LuaType::DocBooleanConst(b)) => a == b,
             (LuaType::Signature(a), LuaType::Signature(b)) => a == b,
-            (LuaType::Instance(a), LuaType::Instance(b)) => a == b,
+            (LuaType::Instance(a), LuaType::Instance(b)) => Arc::ptr_eq(a, b) || a == b,
             (LuaType::DocStringConst(a), LuaType::DocStringConst(b)) => a == b,
             (LuaType::DocIntegerConst(a), LuaType::DocIntegerConst(b)) => a == b,
             (LuaType::Namespace(a), LuaType::Namespace(b)) => a == b,
-            (LuaType::MultiLineUnion(a), LuaType::MultiLineUnion(b)) => a == b,
-            (LuaType::TypeGuard(a), LuaType::TypeGuard(b)) => a == b,
+            (LuaType::MultiLineUnion(a), LuaType::MultiLineUnion(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::TypeGuard(a), LuaType::TypeGuard(b)) => Arc::ptr_eq(a, b) || a == b,
             (LuaType::Never, LuaType::Never) => true,
-            (LuaType::ConstTplRef(a), LuaType::ConstTplRef(b)) => a == b,
+            (LuaType::ConstTplRef(a), LuaType::ConstTplRef(b)) => Arc::ptr_eq(a, b) || a == b,
             (LuaType::Language(a), LuaType::Language(b)) => a == b,
             (LuaType::ModuleRef(a), LuaType::ModuleRef(b)) => a == b,
-            (LuaType::DocAttribute(a), LuaType::DocAttribute(b)) => a == b,
-            (LuaType::Conditional(a), LuaType::Conditional(b)) => a == b,
+            (LuaType::DocAttribute(a), LuaType::DocAttribute(b)) => Arc::ptr_eq(a, b) || a == b,
+            (LuaType::Conditional(a), LuaType::Conditional(b)) => Arc::ptr_eq(a, b) || a == b,
             (LuaType::ConditionalInfer(a), LuaType::ConditionalInfer(b)) => a == b,
-            (LuaType::Mapped(a), LuaType::Mapped(b)) => a == b,
+            (LuaType::Mapped(a), LuaType::Mapped(b)) => Arc::ptr_eq(a, b) || a == b,
             (LuaType::TableOf(a), LuaType::TableOf(b)) => a == b,
             _ => false,
         }
@@ -216,7 +216,10 @@ impl LuaType {
             LuaType::Never => 45.hash(state),
             LuaType::ConstTplRef(a) => (46, a.tpl_id).hash(state),
             LuaType::Language(a) => (47, a.as_str()).hash(state),
-            LuaType::ModuleRef(a) => (48, a).hash(state),
+            LuaType::ModuleRef(a) => {
+                48.hash(state);
+                crate::db_index::derivation::hash_file(*a, state);
+            }
             LuaType::Conditional(a) => {
                 (49, a.has_new, std::mem::discriminant(a.get_condition())).hash(state)
             }
@@ -242,6 +245,7 @@ impl LuaType {
                     value.hash(state);
                 }
                 object.index_access.hash(state);
+                object.holders.hash(state);
             }
             LuaType::Union(union) => match union.as_ref() {
                 LuaUnionType::Nullable(inner) => (0u8, inner).hash(state),
@@ -612,6 +616,7 @@ impl LuaType {
                         }
                     }
                 }
+                super::merge_copies_among(&mut result_types);
 
                 match result_types.len() {
                     0 => LuaType::Nil,
@@ -1052,6 +1057,7 @@ pub enum LuaIndexAccessKey {
 pub struct LuaObjectType {
     fields: BTreeMap<LuaMemberKey, LuaType>,
     index_access: Vec<(LuaType, LuaType)>,
+    holders: Vec<LuaMemberOwner>,
 }
 
 impl TypeVisitTrait for LuaObjectType {
@@ -1087,10 +1093,7 @@ impl LuaObjectType {
             }
         }
 
-        Self {
-            fields,
-            index_access,
-        }
+        Self::new_with_fields(fields, index_access)
     }
 
     pub fn new_with_fields(
@@ -1100,7 +1103,21 @@ impl LuaObjectType {
         Self {
             fields,
             index_access,
+            holders: Vec::new(),
         }
+    }
+
+    /// The same shape, copied from the members of `holders` among others.
+    pub(crate) fn with_holders(mut self, mut holders: Vec<LuaMemberOwner>) -> Self {
+        holders.sort_by(LuaMemberOwner::cmp_content);
+        holders.dedup();
+        self.holders = holders;
+        self
+    }
+
+    /// The owners this record was copied from that held a record by value.
+    pub(crate) fn get_holders(&self) -> &[LuaMemberOwner] {
+        &self.holders
     }
 
     pub fn get_fields(&self) -> &BTreeMap<LuaMemberKey, LuaType> {
@@ -1225,6 +1242,7 @@ impl LuaUnionType {
         // candidate to member resolution, purely because the contributing
         // files were analysed in a different order or batch.
         if types.len() > 1 && types.iter().all(Self::is_order_insensitive_member) {
+            super::merge_copies_among(&mut types);
             types.sort_by_cached_key(lua_type_sort_key);
             types.dedup();
         }
@@ -1239,6 +1257,7 @@ impl LuaUnionType {
     /// from inference results carries no author intent about order.
     pub fn from_inferred_vec(mut types: Vec<LuaType>) -> Self {
         if types.len() > 1 {
+            super::merge_copies_among(&mut types);
             types.sort_by_cached_key(lua_type_sort_key);
             types.dedup();
         }
@@ -1781,11 +1800,26 @@ pub enum LuaInstanceKind {
     Copy,
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct LuaInstanceType {
     base: LuaType,
     range: InFiled<TextRange>,
     kind: LuaInstanceKind,
+}
+
+impl std::hash::Hash for LuaInstanceType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.base.hash(state);
+        self.range.hash(state);
+        self.kind.hash(state);
+    }
+}
+
+impl PartialEq for LuaInstanceType {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.range == other.range && self.kind == other.kind && self.base == other.base
+    }
 }
 
 impl TypeVisitTrait for LuaInstanceType {
@@ -2716,6 +2750,29 @@ mod tests {
                 unedited,
                 "the order moved with a shift of {shift}"
             );
+        }
+    }
+
+    /// A file deleted and created again is opened under a higher id, and types
+    /// that differ only in the file they name keep the order of those files.
+    #[test]
+    fn inferred_unions_order_instances_by_their_files_whatever_id_each_has() {
+        let instance = |file: u32| {
+            LuaType::Instance(Arc::new(LuaInstanceType::new(
+                LuaType::Unknown,
+                InFiled::new(
+                    crate::FileId::new(file),
+                    TextRange::at(20.into(), 10.into()),
+                ),
+            )))
+        };
+        for reopened in 4..32 {
+            let LuaType::Union(union) =
+                LuaType::from_inferred_vec(vec![instance(reopened), instance(3)])
+            else {
+                unreachable!();
+            };
+            assert_eq!(union.into_vec(), vec![instance(3), instance(reopened)]);
         }
     }
 

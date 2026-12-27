@@ -126,11 +126,14 @@ impl LuaDeclIndex {
     }
 
     pub fn get_decl(&self, decl_id: &LuaDeclId) -> Option<&LuaDecl> {
-        derivation::note_decl_read(*decl_id);
-        self.decl_trees
+        let declared = self
+            .decl_trees
             .get(&decl_id.file_id)
-            .and_then(|tree| tree.get_decl(decl_id))
-            .or_else(|| self.derived_decls.get(decl_id).map(|(decl, _)| decl))
+            .and_then(|tree| tree.get_decl(decl_id));
+        if declared.is_none() || !derivation::evaluates_file(decl_id.file_id) {
+            derivation::note_decl_read(*decl_id);
+        }
+        declared.or_else(|| self.derived_decls.get(decl_id).map(|(decl, _)| decl))
     }
 
     pub fn get_decl_mut(&mut self, decl_id: &LuaDeclId) -> Option<&mut LuaDecl> {
@@ -198,4 +201,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaDeclIndex {
     decl_trees,
     derived_decls,
     derived_decl_ids,
-});
+} by_field);

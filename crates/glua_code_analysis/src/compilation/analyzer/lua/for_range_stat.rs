@@ -3,6 +3,8 @@ use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaIndexKey,
     LuaNameExpr, PathTrait,
 };
+use std::collections::BTreeMap;
+
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
@@ -15,7 +17,7 @@ use crate::{
         initializer_may_improve_after_resolve, is_provably_builtin_iterator_call,
         writes_own_pairs_key,
     },
-    db_index::derivation,
+    db_index::{copy_member, derivation, yield_member},
     get_member_map, infer_expr, instantiate_doc_function,
     semantic::get_buildin_type_map_type_id,
     tpl_pattern_match_args,
@@ -452,7 +454,7 @@ fn find_tpl_id_in_type(typ: &LuaType) -> Option<GenericTplId> {
 fn callable_returns_variadic(db: &DbIndex, typ: &LuaType) -> bool {
     match typ {
         LuaType::Signature(sig_id) => {
-            let Some(sig) = db.get_signature_index().get(sig_id) else {
+            let Some(sig) = db.get_signature_index().get_called(sig_id) else {
                 return false;
             };
             sig.is_resolve_return()
@@ -564,7 +566,9 @@ fn try_infer_pairs_iter_types_from_call(
     // the sampling decision — only when every writer under the key is one of
     // these write-backs and its key variable was not reassigned before the
     // write; a reassigned key or an independent writer under the same key is
-    // real computed-key evidence.
+    // real computed-key evidence. Nor is a key no writer has a type for yet:
+    // it may be this loop's own variable, written back under another name of
+    // the table.
     let mut self_write_only = |member_infos: &[LuaMemberInfo]| {
         !member_infos.is_empty()
             && member_infos.iter().all(|member| {
@@ -575,7 +579,7 @@ fn try_infer_pairs_iter_types_from_call(
             })
     };
     for (_, member_infos, self_feedback) in &mut member_entries {
-        *self_feedback = self_write_only(member_infos);
+        *self_feedback = are_keys_untyped(db, member_infos) || self_write_only(member_infos);
     }
     let keys_are_sampled = member_entries
         .iter()
@@ -615,9 +619,12 @@ fn try_infer_pairs_iter_types_from_call(
         let value_type = match evidence.as_slice() {
             [] if member_infos.is_empty() => LuaType::Any,
             [] => continue,
-            [member] => member.typ.clone(),
+            [member] => yield_member(db, &table_type, member).into_owned(),
             _ => LuaType::from_inferred_vec(
-                evidence.iter().map(|member| member.typ.clone()).collect(),
+                evidence
+                    .iter()
+                    .map(|member| yield_member(db, &table_type, member).into_owned())
+                    .collect(),
             ),
         };
         values.push(value_type);
@@ -710,6 +717,21 @@ fn writes_back_loop_value(db: &DbIndex, member_id: &LuaMemberId) -> bool {
         return false;
     };
     is_unreassigned_loop_var_over(db, member_id.file_id, value_name, 1, &index_expr)
+}
+
+/// Whether each of the members sharing a slot stands there for want of a type
+/// its key may still get.
+fn are_keys_untyped(db: &DbIndex, member_infos: &[LuaMemberInfo]) -> bool {
+    !member_infos.is_empty()
+        && member_infos.iter().all(|info| {
+            matches!(
+                &info.property_owner_id,
+                Some(LuaSemanticDeclId::Member(member_id)) if db
+                    .get_member_index()
+                    .get_member(member_id)
+                    .is_some_and(crate::LuaMember::is_key_untyped)
+            )
+        })
 }
 
 fn written_index_expr(db: &DbIndex, member_id: &LuaMemberId) -> Option<LuaIndexExpr> {
@@ -913,10 +935,14 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
     }
 
     let mut fields: HashMap<LuaMemberKey, (LuaType, usize)> = HashMap::default();
+    let mut holders = Vec::new();
     for value in values {
         let Some(member_map) = get_member_map(db, value) else {
             continue;
         };
+        if let LuaType::Object(object) = value {
+            holders.extend_from_slice(object.get_holders());
+        }
         let mut present_keys = HashSet::default();
         for (key, member_infos) in member_map.iter() {
             if matches!(key, LuaMemberKey::None) || member_infos.is_empty() {
@@ -925,12 +951,13 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
 
             present_keys.insert(key.clone());
             for member in member_infos {
+                let typ = copy_member(db, value, member, &mut holders);
                 fields
                     .entry(key.clone())
                     .and_modify(|(existing, _)| {
-                        *existing = TypeOps::Union.apply(db, existing, &member.typ);
+                        *existing = TypeOps::Union.apply(db, existing, &typ);
                     })
-                    .or_insert((member.typ.clone(), 0));
+                    .or_insert_with(|| (typ.into_owned(), 0));
             }
         }
 
@@ -956,10 +983,12 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
             };
             (key, typ)
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
 
     Some(LuaType::Object(
-        LuaObjectType::new_with_fields(object_fields, Vec::new()).into(),
+        LuaObjectType::new_with_fields(object_fields, Vec::new())
+            .with_holders(holders)
+            .into(),
     ))
 }
 

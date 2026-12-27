@@ -1,8 +1,4 @@
-use std::{
-    cell::Cell,
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-};
+use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
 use crate::{
     DbIndex, FileId, InferFailReason, LuaFunctionType, LuaSemanticDeclId, LuaType, TypeOps,
@@ -11,8 +7,9 @@ use crate::{
 };
 use glua_parser::{BinaryOperator, LuaAssignStat, LuaAstNode, LuaExpr, LuaSyntaxNode, PathTrait};
 use rowan::TextSize;
+use rustc_hash::FxHashSet;
 
-use super::{LuaMemberFeature, LuaMemberId, LuaMemberOwner};
+use super::{LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberOwner};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LuaMemberIndexItem {
@@ -224,34 +221,17 @@ impl LuaMemberIndexItem {
             }
         }
 
-        // One borrowed candidate set for the whole query: every stage below
-        // selects indices into it, so the ids are materialised once, in the
-        // output, instead of once per stage.
         let member_ids = self.member_ids_slice();
-        let caller_file_id = &site.file_id;
         let mut query = OffsetVisibilityQuery::new(db, site);
-        let mut visible = query.visible_indices(member_ids);
-        // `expanded` owns the history-expanded set only when the branch below
-        // takes it; `base` borrows whichever candidate set is current.
-        let expanded: Vec<LuaMemberId>;
-        let mut base = member_ids;
-        if !exact && (visible.is_empty() || query.should_expand_history(base, &visible)) {
-            let historical = expand_member_ids_with_owner_key_history(db, base);
-            if historical.as_slice() != base {
-                visible = query.visible_indices(&historical);
-                expanded = historical;
-                base = &expanded;
+        let mut visible = query.visible_members(member_ids);
+        if !exact && (visible.is_empty() || query.should_expand_history(&visible)) {
+            let historical = expand_member_ids_with_owner_key_history(db, member_ids);
+            if historical.as_slice() != member_ids {
+                visible = query.visible_members(&historical);
             }
         }
-        let priority_tiers =
-            get_member_id_priority_tier_indices(db, caller_file_id, base, &visible);
-        select_member_ids_by_workspace_and_realm_from_indices(
-            db,
-            caller_file_id,
-            priority_tiers,
-            base,
-            caller_realm,
-        )
+        let priority_tiers = get_member_priority_tiers(db, &site.file_id, visible);
+        select_members_by_workspace_and_realm(db, &site.file_id, priority_tiers, caller_realm)
     }
 
     pub fn visible_member_ids_with_realm_at_offset_from_history(
@@ -299,9 +279,8 @@ fn visible_single_member_id_at_site(
     site: &CallerSite,
     caller_realm: GmodRealm,
 ) -> Option<LuaMemberId> {
-    if !member_visible_at_offset(db, member_id, site)
-        || should_expand_function_assignment_history(db, &[member_id], site)
-    {
+    let member = visible_member_at_offset(db, member_id, site, None)?;
+    if needs_function_assignment_history(db, member, site) {
         return None;
     }
 
@@ -325,26 +304,18 @@ fn visible_single_member_id_at_site(
     }
 }
 
-fn should_expand_function_assignment_history(
-    db: &DbIndex,
-    member_ids: &[LuaMemberId],
-    site: &CallerSite,
-) -> bool {
-    member_ids.iter().copied().any(|member_id| {
-        is_function_scoped_assignment_file_define(db, member_id)
-            && !member_assignment_shares_enclosing_function(db, member_id, site)
-    })
+/// Whether `member` is a function-scoped assignment `site` does not share the
+/// enclosing function with, so the owner-key history must be consulted too.
+fn needs_function_assignment_history(db: &DbIndex, member: &LuaMember, site: &CallerSite) -> bool {
+    is_function_scoped_assignment_file_define(db, member)
+        && !member_assignment_shares_enclosing_function(db, member.get_id(), site)
 }
 
-fn is_function_scoped_assignment_file_define(db: &DbIndex, member_id: LuaMemberId) -> bool {
-    let Some(member) = db.get_member_index().get_member(&member_id) else {
-        return false;
-    };
-    member.get_feature().is_file_define()
-        && member.get_syntax_id().get_kind() == glua_parser::LuaSyntaxKind::IndexExpr
+fn is_function_scoped_assignment_file_define(db: &DbIndex, member: &LuaMember) -> bool {
+    member.is_assignment_define()
         && db
             .get_member_index()
-            .member_function_scope_range(member_id)
+            .member_function_scope_range(member.get_id())
             .is_some()
 }
 
@@ -370,52 +341,42 @@ fn visible_member_ids_at_offset(
     member_ids: &[LuaMemberId],
     site: &CallerSite,
 ) -> Vec<LuaMemberId> {
-    let visible = member_ids
+    let mut visible = member_ids
         .iter()
-        .copied()
-        .filter(|member_id| member_visible_at_offset(db, *member_id, site))
+        .filter_map(|member_id| visible_member_at_offset(db, *member_id, site, None))
         .collect();
-    drop_overwritten_writers(db, visible)
+    drop_overwritten_writers(db, &mut visible);
+    visible.into_iter().map(LuaMember::get_id).collect()
 }
 
 /// A plain top-level write, `x.y = v` outside any function and any branch,
 /// replaces whatever the same file wrote to the slot before it, so a reader
 /// who sees that write does not see those earlier writers.
-fn drop_overwritten_writers(db: &DbIndex, visible: Vec<LuaMemberId>) -> Vec<LuaMemberId> {
+fn drop_overwritten_writers(db: &DbIndex, visible: &mut Vec<&LuaMember>) {
     let overwriters = visible
         .iter()
-        .copied()
-        .filter(|member_id| is_top_level_overwriting_assignment(db, *member_id))
+        .filter(|member| is_top_level_overwriting_assignment(db, member))
+        .map(|member| (member.get_file_id(), member.get_id().get_position()))
         .collect::<Vec<_>>();
     if overwriters.is_empty() {
-        return visible;
+        return;
     }
-    visible
-        .into_iter()
-        .filter(|member_id| {
-            !db.get_member_index()
-                .get_member(member_id)
-                .is_some_and(|member| member.get_feature().is_file_define())
-                || !overwriters.iter().any(|overwriter| {
-                    overwriter.file_id == member_id.file_id
-                        && member_id.get_position() < overwriter.get_position()
-                })
-        })
-        .collect()
+    visible.retain(|member| {
+        !member.get_feature().is_file_define()
+            || !overwriters.iter().any(|(file_id, position)| {
+                *file_id == member.get_file_id() && member.get_id().get_position() < *position
+            })
+    });
 }
 
-fn is_top_level_overwriting_assignment(db: &DbIndex, member_id: LuaMemberId) -> bool {
+fn is_top_level_overwriting_assignment(db: &DbIndex, member: &LuaMember) -> bool {
     let member_index = db.get_member_index();
-    let Some(member) = member_index.get_member(&member_id) else {
-        return false;
-    };
-    member.get_feature().is_file_define()
-        && member.get_syntax_id().get_kind() == glua_parser::LuaSyntaxKind::IndexExpr
+    member.is_assignment_define()
         && !matches!(member.get_key(), super::LuaMemberKey::ExprType(_))
         && member_index
-            .member_function_scope_range(member_id)
+            .member_function_scope_range(member.get_id())
             .is_none()
-        && !member_index.is_non_overwriting_assignment_member(member_id)
+        && !member_index.is_non_overwriting_assignment_member(member.get_id())
 }
 
 fn expand_member_ids_with_owner_key_history(
@@ -423,7 +384,8 @@ fn expand_member_ids_with_owner_key_history(
     member_ids: &[LuaMemberId],
 ) -> Vec<LuaMemberId> {
     let mut expanded = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
+    let mut expanded_slots = Vec::new();
     let member_index = db.get_member_index();
 
     for member_id in member_ids.iter().copied() {
@@ -436,9 +398,13 @@ fn expand_member_ids_with_owner_key_history(
             continue;
         };
 
-        for historical_member in
-            member_index.get_current_owner_members_for_key(owner, member.get_key())
-        {
+        let slot = (owner, member.get_key());
+        if expanded_slots.contains(&slot) {
+            continue;
+        }
+        expanded_slots.push(slot);
+
+        for historical_member in member_index.get_current_owner_members_for_key(slot.0, slot.1) {
             push_unique_member_id(&mut expanded, &mut seen, historical_member.get_id());
         }
     }
@@ -448,7 +414,7 @@ fn expand_member_ids_with_owner_key_history(
 
 fn push_unique_member_id(
     member_ids: &mut Vec<LuaMemberId>,
-    seen: &mut HashSet<LuaMemberId>,
+    seen: &mut FxHashSet<LuaMemberId>,
     member_id: LuaMemberId,
 ) {
     if seen.insert(member_id) {
@@ -476,21 +442,21 @@ impl<'a> OffsetVisibilityQuery<'a> {
         }
     }
 
-    /// Indices into `member_ids` that are visible at the caller position: the
-    /// offset filter plus the overwritten-writer drop, in a single pass that
-    /// never materialises an id vector of its own.
-    fn visible_indices(&mut self, member_ids: &[LuaMemberId]) -> Vec<usize> {
+    /// The members of `member_ids` visible at the caller position, in order.
+    fn visible_members(&mut self, member_ids: &[LuaMemberId]) -> Vec<&'a LuaMember> {
         let db = self.db;
         let site = self.site;
         let mut visible = Vec::new();
-        for (index, member_id) in member_ids.iter().enumerate() {
-            let caller_root = self.caller_root();
-            if member_visible_at_offset_with_root(db, *member_id, site, caller_root) {
-                visible.push(index);
-            }
+        for member_id in member_ids {
+            let caller_root = if member_id.file_id == site.file_id {
+                self.caller_root()
+            } else {
+                None
+            };
+            visible.extend(visible_member_at_offset(db, *member_id, site, caller_root));
         }
-        drop_overwritten_writer_indices(db, member_ids, &mut visible);
-        self.drop_later_method_decl_indices(member_ids, &mut visible);
+        drop_overwritten_writers(db, &mut visible);
+        self.drop_later_method_decls(&mut visible);
         visible
     }
 
@@ -498,51 +464,34 @@ impl<'a> OffsetVisibilityQuery<'a> {
     /// caller in the same execution region, which have not run yet there,
     /// when another definition before or outside the caller remains to name
     /// what the access reads.
-    fn drop_later_method_decl_indices(&self, member_ids: &[LuaMemberId], visible: &mut Vec<usize>) {
-        let db = self.db;
+    fn drop_later_method_decls(&self, visible: &mut Vec<&LuaMember>) {
         let site = self.site;
-        let member_index = db.get_member_index();
-        let not_yet_run = |member_id: &LuaMemberId| {
-            member_id.file_id == site.file_id
-                && member_index.get_member(member_id).is_some_and(|member| {
-                    matches!(member.get_feature(), LuaMemberFeature::FileMethodDecl)
-                        && member.get_range().start() > site.position()
-                })
+        let not_yet_run = |member: &LuaMember| {
+            member.get_file_id() == site.file_id
+                && matches!(member.get_feature(), LuaMemberFeature::FileMethodDecl)
+                && member.get_range().start() > site.position()
                 && same_file_define_shares_execution_region(
-                    db,
-                    *member_id,
+                    self.db,
+                    member.get_id(),
                     &site.file_id,
                     site.position(),
                 )
         };
-        let at_site = |member_id: &LuaMemberId| {
-            member_id.file_id == site.file_id
-                && member_index
-                    .get_member(member_id)
-                    .is_some_and(|member| member.get_range().contains(site.position()))
+        let at_site = |member: &LuaMember| {
+            member.get_file_id() == site.file_id && member.get_range().contains(site.position())
         };
-        let has_prior_or_external = visible.iter().any(|&index| {
-            let member_id = &member_ids[index];
-            !not_yet_run(member_id) && !at_site(member_id)
-        });
+        let has_prior_or_external = visible
+            .iter()
+            .any(|member| !not_yet_run(member) && !at_site(member));
         if has_prior_or_external {
-            visible.retain(|&index| !not_yet_run(&member_ids[index]));
+            visible.retain(|member| !not_yet_run(member));
         }
     }
 
-    /// Whether any visible member is a function-scoped assignment the caller
-    /// does not share its enclosing function with, in which case the owner-key
-    /// history must be consulted too. Same predicate as
-    /// `should_expand_function_assignment_history`, over selected indices.
-    fn should_expand_history(&self, member_ids: &[LuaMemberId], visible: &[usize]) -> bool {
-        let db = self.db;
+    fn should_expand_history(&self, visible: &[&LuaMember]) -> bool {
         visible
             .iter()
-            .map(|&index| member_ids[index])
-            .any(|member_id| {
-                is_function_scoped_assignment_file_define(db, member_id)
-                    && !member_assignment_shares_enclosing_function(db, member_id, self.site)
-            })
+            .any(|member| needs_function_assignment_history(self.db, member, self.site))
     }
 
     /// The caller file's red root, fetched at most once per query. Only
@@ -562,49 +511,24 @@ impl<'a> OffsetVisibilityQuery<'a> {
     }
 }
 
-/// Index analogue of `drop_overwritten_writers`: drops the visible entries a
-/// plain top-level write in the same file overwrote, without materialising an
-/// id vector.
-fn drop_overwritten_writer_indices(
-    db: &DbIndex,
-    member_ids: &[LuaMemberId],
-    visible: &mut Vec<usize>,
-) {
-    let mut overwriters = Vec::new();
-    for &index in visible.iter() {
-        let member_id = member_ids[index];
-        if is_top_level_overwriting_assignment(db, member_id) {
-            overwriters.push((member_id.file_id, member_id.get_position()));
-        }
-    }
-    if overwriters.is_empty() {
-        return;
-    }
-    let member_index = db.get_member_index();
-    visible.retain(|index| {
-        let member_id = &member_ids[*index];
-        !member_index
-            .get_member(member_id)
-            .is_some_and(|member| member.get_feature().is_file_define())
-            || !overwriters.iter().any(|(file_id, position)| {
-                *file_id == member_id.file_id && member_id.get_position() < *position
-            })
-    });
-}
-
-fn member_visible_at_offset(db: &DbIndex, member_id: LuaMemberId, site: &CallerSite) -> bool {
-    member_visible_at_offset_with_root(db, member_id, site, None)
-}
-
-fn member_visible_at_offset_with_root(
-    db: &DbIndex,
+fn visible_member_at_offset<'a>(
+    db: &'a DbIndex,
     member_id: LuaMemberId,
     site: &CallerSite,
     caller_root: Option<&LuaSyntaxNode>,
+) -> Option<&'a LuaMember> {
+    db.get_member_index()
+        .get_member(&member_id)
+        .filter(|member| member_visible_at_offset(db, member, site, caller_root))
+}
+
+fn member_visible_at_offset(
+    db: &DbIndex,
+    member: &LuaMember,
+    site: &CallerSite,
+    caller_root: Option<&LuaSyntaxNode>,
 ) -> bool {
-    let Some(member) = db.get_member_index().get_member(&member_id) else {
-        return false;
-    };
+    let member_id = member.get_id();
     if member_id.file_id != site.file_id || !member.get_feature().is_file_define() {
         return true;
     }
@@ -626,7 +550,7 @@ fn member_visible_at_offset_with_root(
         );
     }
 
-    !member_hidden_by_enclosing_assignment_with_root(db, member_id, caller_position, caller_root)
+    !member_hidden_by_enclosing_assignment(db, member_id, caller_position, caller_root)
 }
 
 fn same_file_define_shares_execution_region(
@@ -651,16 +575,13 @@ fn same_file_define_shares_execution_region(
     member_function == caller_function
 }
 
-fn member_hidden_by_enclosing_assignment_with_root(
+fn member_hidden_by_enclosing_assignment(
     db: &DbIndex,
     member_id: LuaMemberId,
     caller_position: TextSize,
     caller_root: Option<&LuaSyntaxNode>,
 ) -> bool {
-    let Some(member) = db.get_member_index().get_member(&member_id) else {
-        return false;
-    };
-    let member_range = member.get_range();
+    let member_range = member_id.get_syntax_id().get_range();
     // The assignment enclosing the member lies in the member's top-level
     // statement, which is all the probe reads.
     let Some(tree) = db
@@ -671,7 +592,7 @@ fn member_hidden_by_enclosing_assignment_with_root(
     };
     // The caller file's root, shared across every member one query probes:
     // the probe only runs for same-file members (see
-    // `member_visible_at_offset_with_root`), so it covers this member.
+    // `member_visible_at_offset`), so it covers this member.
     let fetched_root = caller_root.is_none().then(|| tree.get_red_root());
     let Some(root) = caller_root.or(fetched_root.as_ref()) else {
         return false;
@@ -802,7 +723,8 @@ fn member_is_placeholder_decl(db: &DbIndex, member: &crate::LuaMember) -> bool {
 
 /// `members` with their type caches. A writer the analysis has not typed
 /// yet holds the read until the run skips untyped writers; from then on it
-/// is left out while another writer has a type.
+/// is left out while another writer has a type. The writers after one that
+/// holds the read do not affect it, so they are not consulted.
 fn typed_members<'a>(
     db: &'a DbIndex,
     members: impl IntoIterator<Item = &'a crate::LuaMember>,
@@ -812,9 +734,9 @@ fn typed_members<'a>(
     for member in members {
         match db.get_type_index().get_type_cache(&member.get_id().into()) {
             Some(cache) => typed.push((member, cache)),
-            None => {
-                untyped.get_or_insert(member.get_id());
-            }
+            None if untyped.is_some() => {}
+            None if untyped_writers_are_skipped(db, false) => untyped = Some(member.get_id()),
+            None => return Err(InferFailReason::UnResolveMemberType(member.get_id())),
         }
     }
     match untyped {
@@ -866,19 +788,6 @@ fn resolve_member_type(
             let all_file_defines = members
                 .iter()
                 .all(|member| member.get_feature().is_file_define());
-            let should_prefer_doc_file_defines = all_file_defines
-                && members.iter().any(|member| {
-                    db.get_type_index()
-                        .get_type_cache(&member.get_id().into())
-                        .is_some_and(|cache| cache.is_doc())
-                });
-            let should_widen_file_defines =
-                !should_prefer_doc_file_defines && members.len() > 1 && all_file_defines;
-            let all_non_overwriting_assignment_file_defines = all_file_defines
-                && members.iter().all(|member| {
-                    db.get_member_index()
-                        .is_non_overwriting_assignment_member(member.get_id())
-                });
             for member in &members {
                 if !db
                     .get_file_emmyrc(member.get_id().file_id)
@@ -898,6 +807,11 @@ fn resolve_member_type(
 
             match resolve_state {
                 MemberTypeResolveState::All => {
+                    let typed_members = typed_members(db, members.iter().copied())?;
+                    let should_prefer_doc_file_defines =
+                        all_file_defines && typed_members.iter().any(|(_, cache)| cache.is_doc());
+                    let should_widen_file_defines =
+                        !should_prefer_doc_file_defines && members.len() > 1 && all_file_defines;
                     let mut collected_types = Vec::new();
                     // Decl members whose cache is an uninformative inference
                     // are existence markers, not type evidence: an unforced
@@ -907,7 +821,7 @@ fn resolve_member_type(
                     // merge; they only answer when nothing else does.
                     let mut deferred_placeholder_types = Vec::new();
                     let mut all_are_table_merges = true;
-                    for (member, member_type_cache) in typed_members(db, members.iter().copied())? {
+                    for (member, member_type_cache) in typed_members {
                         if should_prefer_doc_file_defines && !member_type_cache.is_doc() {
                             continue;
                         }
@@ -951,8 +865,12 @@ fn resolve_member_type(
                         let base_typ = prune_non_generic_callables_for_adapter_merge(db, &typ);
                         typ = TypeOps::Union.apply(db, &base_typ, &adapters);
                     }
-                    if all_non_overwriting_assignment_file_defines
+                    if all_file_defines
                         && !should_prefer_doc_file_defines
+                        && members.iter().all(|member| {
+                            db.get_member_index()
+                                .is_non_overwriting_assignment_member(member.get_id())
+                        })
                     {
                         typ = crate::prune_redundant_guarded_table_bootstrap_type(db, typ);
                     }
@@ -1004,8 +922,6 @@ fn resolve_member_type(
 struct OverrideCallableShape {
     max_required_params: usize,
     has_variadic: bool,
-    callable_member_count: usize,
-    has_non_generic_callable: bool,
 }
 
 fn build_generic_arity_adapters_for_overrides(
@@ -1013,16 +929,27 @@ fn build_generic_arity_adapters_for_overrides(
     typ: &LuaType,
     members: &[&crate::LuaMember],
 ) -> Option<LuaType> {
-    let override_shape = collect_override_callable_shape(db, members);
-    if override_shape.callable_member_count < 2 || !override_shape.has_non_generic_callable {
+    let member_types = overriding_member_types(db, members);
+    let callable_members = member_types
+        .iter()
+        .filter(|typ| type_has_callable(typ))
+        .count();
+    if callable_members < 2
+        || !member_types
+            .iter()
+            .any(|typ| type_has_non_generic_callable(db, typ))
+    {
         return None;
     }
-    if override_shape.max_required_params == 0 && !override_shape.has_variadic {
-        return None;
-    }
-
     let generic_callables = extract_generic_callables(db, typ);
     if generic_callables.is_empty() {
+        return None;
+    }
+    let mut override_shape = OverrideCallableShape::default();
+    for typ in member_types {
+        override_shape.add(db, typ);
+    }
+    if override_shape.max_required_params == 0 && !override_shape.has_variadic {
         return None;
     }
 
@@ -1057,86 +984,79 @@ fn build_generic_arity_adapters_for_overrides(
     }
 }
 
-fn collect_override_callable_shape(
-    db: &DbIndex,
-    members: &[&crate::LuaMember],
-) -> OverrideCallableShape {
-    fn type_has_callable(typ: &LuaType) -> bool {
-        match typ {
-            LuaType::DocFunction(_) | LuaType::Signature(_) => true,
-            LuaType::Union(union_type) => union_type.types().any(type_has_callable),
-            _ => false,
-        }
-    }
+/// The settled types of those of `members` a source file defines.
+fn overriding_member_types<'a>(
+    db: &'a DbIndex,
+    members: &'a [&crate::LuaMember],
+) -> Vec<&'a LuaType> {
+    members
+        .iter()
+        .filter(|member| {
+            let feature = member.get_feature();
+            feature.is_file_decl() || feature.is_file_define()
+        })
+        .filter_map(|member| {
+            Some(
+                db.get_type_index()
+                    .get_type_cache(&member.get_id().into())?
+                    .as_type(),
+            )
+        })
+        .collect()
+}
 
-    fn type_has_non_generic_callable(db: &DbIndex, typ: &LuaType) -> bool {
-        match typ {
-            LuaType::DocFunction(function_type) => !function_type.contain_tpl(),
-            LuaType::Signature(signature_id) => db
-                .get_signature_index()
-                .get(signature_id)
-                .is_some_and(|signature| {
-                    !signature.is_generic()
-                        && !signature.has_special_call_params()
-                        && !signature.to_doc_func_type().contain_tpl()
-                }),
-            LuaType::Union(union_type) => union_type
-                .types()
-                .any(|union_member| type_has_non_generic_callable(db, union_member)),
-            _ => false,
-        }
+fn type_has_callable(typ: &LuaType) -> bool {
+    match typ {
+        LuaType::DocFunction(_) | LuaType::Signature(_) => true,
+        LuaType::Union(union_type) => union_type.types().any(type_has_callable),
+        _ => false,
     }
+}
 
-    fn collect_from_type(db: &DbIndex, typ: &LuaType, shape: &mut OverrideCallableShape) {
+fn type_has_non_generic_callable(db: &DbIndex, typ: &LuaType) -> bool {
+    match typ {
+        LuaType::DocFunction(function_type) => !function_type.contain_tpl(),
+        LuaType::Signature(signature_id) => db
+            .get_signature_index()
+            .get_per_call_traits(signature_id)
+            .is_some_and(|traits| !traits.is_generic_callable()),
+        LuaType::Union(union_type) => union_type
+            .types()
+            .any(|union_member| type_has_non_generic_callable(db, union_member)),
+        _ => false,
+    }
+}
+
+impl OverrideCallableShape {
+    fn add(&mut self, db: &DbIndex, typ: &LuaType) {
         match typ {
             LuaType::DocFunction(function_type) => {
-                if function_type.is_variadic() {
-                    shape.has_variadic = true;
-                } else {
-                    shape.max_required_params = shape
-                        .max_required_params
-                        .max(function_type.get_params().len());
-                }
+                self.add_params(
+                    function_type.is_variadic(),
+                    function_type.get_params().len(),
+                );
             }
             LuaType::Signature(signature_id) => {
                 if let Some(signature) = db.get_signature_index().get_declared(signature_id) {
-                    if signature.is_vararg {
-                        shape.has_variadic = true;
-                    } else {
-                        shape.max_required_params = shape
-                            .max_required_params
-                            .max(signature.get_type_params().len());
-                    }
+                    self.add_params(signature.is_vararg, signature.params.len());
                 }
             }
             LuaType::Union(union_type) => {
                 for union_member in union_type.types() {
-                    collect_from_type(db, union_member, shape);
+                    self.add(db, union_member);
                 }
             }
             _ => {}
         }
     }
 
-    let mut shape = OverrideCallableShape::default();
-    for member in members {
-        let feature = member.get_feature();
-        if !feature.is_file_decl() && !feature.is_file_define() {
-            continue;
+    fn add_params(&mut self, is_variadic: bool, count: usize) {
+        if is_variadic {
+            self.has_variadic = true;
+        } else {
+            self.max_required_params = self.max_required_params.max(count);
         }
-        let Some(cache) = db.get_type_index().get_type_cache(&member.get_id().into()) else {
-            continue;
-        };
-        let member_type = cache.as_type();
-        if type_has_callable(member_type) {
-            shape.callable_member_count += 1;
-        }
-        if type_has_non_generic_callable(db, member_type) {
-            shape.has_non_generic_callable = true;
-        }
-        collect_from_type(db, member_type, &mut shape);
     }
-    shape
 }
 
 fn extract_generic_callables(db: &DbIndex, typ: &LuaType) -> Vec<Arc<LuaFunctionType>> {
@@ -1148,23 +1068,13 @@ fn extract_generic_callables(db: &DbIndex, typ: &LuaType) -> Vec<Arc<LuaFunction
                 }
             }
             LuaType::Signature(signature_id) => {
-                if let Some(signature) = db.get_signature_index().get(signature_id) {
-                    let function_type = Arc::new(
-                        LuaFunctionType::new(
-                            signature.async_state,
-                            signature.is_colon_define,
-                            signature.is_vararg,
-                            signature.get_type_params(),
-                            signature.get_return_type(),
-                        )
-                        .with_optional_params(signature.get_param_optional_flags()),
-                    );
-                    if signature.is_generic()
-                        || signature.has_special_call_params()
-                        || function_type.contain_tpl()
-                    {
-                        out.push(function_type);
-                    }
+                let index = db.get_signature_index();
+                if index
+                    .get_per_call_traits(signature_id)
+                    .is_some_and(|traits| traits.is_generic_callable())
+                    && let Some(signature) = index.get(signature_id)
+                {
+                    out.push(signature.to_doc_func_type());
                 }
             }
             LuaType::Union(union_type) => {
@@ -1187,12 +1097,8 @@ fn prune_non_generic_callables_for_adapter_merge(db: &DbIndex, typ: &LuaType) ->
             LuaType::DocFunction(function_type) => function_type.contain_tpl(),
             LuaType::Signature(signature_id) => db
                 .get_signature_index()
-                .get(signature_id)
-                .is_some_and(|signature| {
-                    signature.is_generic()
-                        || signature.has_special_call_params()
-                        || signature.to_doc_func_type().contain_tpl()
-                }),
+                .get_per_call_traits(signature_id)
+                .is_some_and(|traits| traits.is_generic_callable()),
             _ => false,
         }
     }
@@ -1296,17 +1202,15 @@ fn has_typed_members<'a>(
             .is_some()
         {
             any_typed = true;
-        } else {
-            untyped.get_or_insert(member.get_id());
+        } else if untyped.is_none() {
+            untyped = Some(member.get_id());
+            if !untyped_writers_are_skipped(db, false) {
+                break;
+            }
         }
     }
     match untyped {
-        Some(member_id)
-            if !any_typed
-                || !db.stage_rule_holds(
-                    crate::db_index::derivation::StageRule::SkipUntypedWriters,
-                ) =>
-        {
+        Some(member_id) if !any_typed || !untyped_writers_are_skipped(db, false) => {
             Err(InferFailReason::UnResolveMemberType(member_id))
         }
         _ => Ok(()),
@@ -1418,27 +1322,24 @@ fn infer_caller_file_realm(db: &DbIndex, caller_file_id: &FileId) -> GmodRealm {
         .unwrap_or(GmodRealm::Unknown)
 }
 
-/// Index analogue of `get_member_id_priority_tiers`: groups the selected
-/// indices by workspace resolution tier without cloning any id.
-fn get_member_id_priority_tier_indices(
+/// [`get_member_id_priority_tiers`] for members already looked up.
+fn get_member_priority_tiers<'a>(
     db: &DbIndex,
     caller_file_id: &FileId,
-    member_ids: &[LuaMemberId],
-    visible: &[usize],
-) -> Vec<(WorkspaceResolutionKey, Vec<usize>)> {
+    visible: Vec<&'a LuaMember>,
+) -> Vec<(WorkspaceResolutionKey, Vec<&'a LuaMember>)> {
     let module_index = db.get_module_index();
     let Some(caller_workspace_id) = module_index.get_workspace_id(*caller_file_id) else {
         return vec![(
             WorkspaceResolutionKey::new(0, 0, crate::WorkspaceId { id: 0 }),
-            visible.to_vec(),
+            visible,
         )];
     };
 
     let mut priority_tiers = BTreeMap::new();
-    for &index in visible {
-        let member_id = &member_ids[index];
+    for member in visible {
         let candidate_workspace_id = module_index
-            .get_workspace_id(member_id.file_id)
+            .get_workspace_id(member.get_file_id())
             .unwrap_or(crate::WorkspaceId::MAIN);
         let Some(priority) =
             module_index.workspace_resolution_key(caller_workspace_id, candidate_workspace_id)
@@ -1449,41 +1350,40 @@ fn get_member_id_priority_tier_indices(
         priority_tiers
             .entry(priority)
             .or_insert_with(Vec::new)
-            .push(index);
+            .push(member);
     }
 
     priority_tiers.into_iter().collect()
 }
 
-/// Index analogue of `select_member_ids_by_workspace_and_realm`: the same
-/// tier walk over indices into `member_ids`, materialising ids only into the
-/// returned vector.
-fn select_member_ids_by_workspace_and_realm_from_indices(
+/// [`select_member_ids_by_workspace_and_realm`] for members already looked up.
+fn select_members_by_workspace_and_realm(
     db: &DbIndex,
     caller_file_id: &FileId,
-    priority_tiers: Vec<(WorkspaceResolutionKey, Vec<usize>)>,
-    member_ids: &[LuaMemberId],
+    priority_tiers: Vec<(WorkspaceResolutionKey, Vec<&LuaMember>)>,
     caller_realm: GmodRealm,
 ) -> Vec<LuaMemberId> {
     if !db.get_emmyrc().gmod.enabled {
         return priority_tiers
             .first()
-            .map(|(_, indices)| {
+            .map(|(_, members)| {
                 let mut selected: Vec<LuaMemberId> =
-                    indices.iter().map(|&index| member_ids[index]).collect();
+                    members.iter().map(|member| member.get_id()).collect();
                 sort_member_ids_for_caller(db, caller_realm, &mut selected);
                 selected
             })
             .unwrap_or_default();
     }
 
-    let mut fallback_member_ids: Vec<LuaMemberId> = priority_tiers
-        .first()
-        .map(|(_, indices)| indices.iter().map(|&index| member_ids[index]).collect())
-        .unwrap_or_default();
-    sort_member_ids_for_caller(db, caller_realm, &mut fallback_member_ids);
+    let fallback_member_ids = || {
+        let mut fallback: Vec<LuaMemberId> = priority_tiers
+            .first()
+            .map(|(_, members)| members.iter().map(|member| member.get_id()).collect())
+            .unwrap_or_default();
+        sort_member_ids_for_caller(db, caller_realm, &mut fallback);
+        fallback
+    };
 
-    let member_index = db.get_member_index();
     let infer_index = db.get_gmod_infer_index();
     let caller_is_main = db
         .get_module_index()
@@ -1497,28 +1397,26 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
     let mut all_seen_are_non_meta = true;
     let mut can_supplement_from_library = false;
 
-    for (priority, tier_indices) in &priority_tiers {
-        let compatible_indices = tier_indices
+    for (priority, tier_members) in &priority_tiers {
+        let compatible_members = tier_members
             .iter()
             .copied()
-            .filter(|&index| {
-                let member_realm = member_effective_realm(infer_index, &member_ids[index]);
+            .filter(|member| {
+                let member_realm = member_effective_realm(infer_index, &member.get_id());
                 is_realm_compatible(caller_realm, member_realm)
             })
             .collect::<Vec<_>>();
 
-        if compatible_indices.is_empty() {
+        if compatible_members.is_empty() {
             continue;
         }
 
         if !found_first_compatible {
             // First compatible tier: include all its realm-compatible members.
-            let has_meta = compatible_indices.iter().any(|&index| {
-                member_index
-                    .get_member(&member_ids[index])
-                    .is_some_and(|m| m.get_feature().is_meta_decl())
-            });
-            result.extend(compatible_indices.iter().map(|&index| member_ids[index]));
+            let has_meta = compatible_members
+                .iter()
+                .any(|member| member.get_feature().is_meta_decl());
+            result.extend(compatible_members.iter().map(|member| member.get_id()));
             found_first_compatible = true;
             all_seen_are_non_meta = !has_meta;
             can_supplement_from_library =
@@ -1528,22 +1426,18 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
             // annotated member from this lower-priority tier — meta decls
             // and doc-sourced file decls both state a contract that
             // resolve_member_type prefers via meta_override_file_define.
-            let decl_members: Vec<_> = compatible_indices
-                .iter()
-                .map(|&index| member_ids[index])
-                .filter(|member_id| {
-                    member_index.get_member(member_id).is_some_and(|m| {
-                        m.get_feature().is_meta_decl()
+            result.extend(
+                compatible_members
+                    .iter()
+                    .filter(|member| {
+                        member.get_feature().is_meta_decl()
                             || db
                                 .get_type_index()
-                                .get_type_cache(&m.get_id().into())
+                                .get_type_cache(&member.get_id().into())
                                 .is_some_and(|cache| cache.is_doc())
                     })
-                })
-                .collect();
-            if !decl_members.is_empty() {
-                result.extend(decl_members);
-            }
+                    .map(|member| member.get_id()),
+            );
             // Each library root has its own tier. Once the first compatible
             // lower tier is examined, later libraries must not supply
             // metadata for the same member.
@@ -1552,10 +1446,10 @@ fn select_member_ids_by_workspace_and_realm_from_indices(
     }
 
     if result.is_empty() && caller_realm.state_mask().is_empty() {
-        return fallback_member_ids;
+        return fallback_member_ids();
     }
 
-    supplement_function_assignment_shape_members(db, &fallback_member_ids, &mut result);
+    supplement_function_assignment_shape_members(db, fallback_member_ids, &mut result);
 
     sort_member_ids_for_caller(db, caller_realm, &mut result);
     result
@@ -1611,14 +1505,14 @@ fn select_member_ids_by_workspace_and_realm(
             .unwrap_or_default();
     }
 
-    let fallback_member_ids = priority_tiers
-        .first()
-        .map(|(_, member_ids)| {
-            let mut member_ids = member_ids.clone();
-            sort_member_ids_for_caller(db, caller_realm, &mut member_ids);
-            member_ids
-        })
-        .unwrap_or_default();
+    let fallback_member_ids = || {
+        let mut fallback = priority_tiers
+            .first()
+            .map(|(_, member_ids)| member_ids.clone())
+            .unwrap_or_default();
+        sort_member_ids_for_caller(db, caller_realm, &mut fallback);
+        fallback
+    };
 
     let member_index = db.get_member_index();
     let infer_index = db.get_gmod_infer_index();
@@ -1634,9 +1528,10 @@ fn select_member_ids_by_workspace_and_realm(
     let mut all_seen_are_non_meta = true;
     let mut can_supplement_from_library = false;
 
-    for (priority, tier_member_ids) in priority_tiers {
+    for (priority, tier_member_ids) in &priority_tiers {
         let compatible_member_ids = tier_member_ids
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|member_id| {
                 let member_realm = member_effective_realm(infer_index, member_id);
                 is_realm_compatible(caller_realm, member_realm)
@@ -1687,10 +1582,10 @@ fn select_member_ids_by_workspace_and_realm(
     }
 
     if result.is_empty() && caller_realm.state_mask().is_empty() {
-        return fallback_member_ids;
+        return fallback_member_ids();
     }
 
-    supplement_function_assignment_shape_members(db, &fallback_member_ids, &mut result);
+    supplement_function_assignment_shape_members(db, fallback_member_ids, &mut result);
 
     sort_member_ids_for_caller(db, caller_realm, &mut result);
     result
@@ -1698,7 +1593,7 @@ fn select_member_ids_by_workspace_and_realm(
 
 fn supplement_function_assignment_shape_members(
     db: &DbIndex,
-    fallback_member_ids: &[LuaMemberId],
+    fallback_member_ids: impl FnOnce() -> Vec<LuaMemberId>,
     result: &mut Vec<LuaMemberId>,
 ) {
     if result.is_empty()
@@ -1709,12 +1604,15 @@ fn supplement_function_assignment_shape_members(
         return;
     }
 
-    let existing = result.iter().copied().collect::<HashSet<_>>();
-    let supplements = fallback_member_ids
-        .iter()
-        .copied()
+    let existing = result.iter().copied().collect::<FxHashSet<_>>();
+    let supplements = fallback_member_ids()
+        .into_iter()
         .filter(|member_id| !existing.contains(member_id))
-        .filter(|member_id| is_function_scoped_assignment_file_define(db, *member_id))
+        .filter(|member_id| {
+            db.get_member_index()
+                .get_member(member_id)
+                .is_some_and(|member| is_function_scoped_assignment_file_define(db, member))
+        })
         .filter(|member_id| !member_type_is_uninformative(db, *member_id))
         .collect::<Vec<_>>();
     result.extend(supplements);
@@ -1732,7 +1630,7 @@ fn sort_member_ids_for_caller(
     member_ids: &mut [LuaMemberId],
 ) {
     let infer_index = db.get_gmod_infer_index();
-    member_ids.sort_by_key(|member_id| {
+    member_ids.sort_by_cached_key(|member_id| {
         let member_realm = member_effective_realm(infer_index, member_id);
         (
             realm_match_rank(caller_realm, member_realm),
@@ -1749,7 +1647,7 @@ fn member_effective_realm(
     member_id: &LuaMemberId,
 ) -> GmodRealm {
     infer_index
-        .get_member_annotation_realm_at_offset(&member_id.file_id, member_id.get_position())
+        .get_member_annotation_realm(*member_id)
         .unwrap_or_else(|| {
             infer_index.get_realm_at_offset(&member_id.file_id, member_id.get_position())
         })
@@ -1951,11 +1849,7 @@ enum MemberSemanticDeclResolveState {
 }
 
 fn check_member_version(db: &DbIndex, semantic_id: LuaSemanticDeclId) -> bool {
-    let Some(property) = db.get_property_index().get_property(&semantic_id) else {
-        return true;
-    };
-
-    if let Some(version) = property.version_conds() {
+    if let Some(version) = db.get_property_index().get_version_conds(&semantic_id) {
         let version_number = db.get_emmyrc().runtime.version.to_lua_version_number();
         return version.iter().any(|cond| cond.check(&version_number));
     }

@@ -1,5 +1,13 @@
 use std::ops::{Deref, DerefMut};
 
+/// Makes room for one more item, growing a full list by an eighth: a list kept
+/// for as long as the workspace holds little room it does not use.
+pub(crate) fn reserve_tight<T>(list: &mut Vec<T>) {
+    if list.len() == list.capacity() {
+        list.reserve_exact(list.len() / 8 + 1);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SiteList<T> {
     One(T),
@@ -44,6 +52,15 @@ impl<T> DerefMut for SiteList<T> {
 impl<T> SiteList<T> {
     pub(crate) fn push(&mut self, site: T) {
         self.insert(self.len(), site);
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        let mut sites = match std::mem::take(self) {
+            Self::One(site) => vec![site],
+            Self::Many(sites) => sites.into_vec(),
+        };
+        sites.retain(keep);
+        *self = sites.into();
     }
 
     pub(crate) fn insert(&mut self, index: usize, site: T) {

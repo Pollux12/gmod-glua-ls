@@ -17,7 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::graph::Freshness;
-use super::{CURRENT, Evaluation, KEYS, KeyIdx, KeyTable, latest_stamp, next_stamp, with_viewed};
+use super::{
+    Evaluation, FLAG_CURRENT, FLAG_KEYS, FLAG_VIEW, FLAG_WORKER, KeyIdx, KeyTable, RECORDER,
+    latest_stamp, next_stamp,
+};
 use crate::GmodRealm;
 
 /// Bits of a cache's view that inference can consult.
@@ -32,7 +35,7 @@ pub const DIAGNOSTICS_PHASE_GATE: Gates = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Frame {
-    start: u32,
+    pub(super) start: u32,
     pub(super) stamp: u64,
     /// The outermost frame index a taint reaches, if any.
     taint: Option<u32>,
@@ -136,25 +139,17 @@ impl LogHandle {
         let _ = self.window.set(boxed);
     }
 
-    pub(super) fn freeze_owned(&self, mut log: Vec<KeyIdx>) {
+    /// Freezes a log of `len` reads, of which `window` holds those within
+    /// [`Self::window_bounds`].
+    pub(super) fn freeze_window(&self, window: Vec<KeyIdx>, len: u32) {
         if self.window.get().is_some() {
             return;
         }
-        let start = self.start.load(Ordering::Relaxed);
-        let end = self.end.load(Ordering::Relaxed);
-        let (start, end) = if start <= end { (start, end) } else { (0, 0) };
-        let len = u32::try_from(log.len()).expect("fewer than 2^32 reads");
-        self.start.store(start, Ordering::Relaxed);
+        let (start, end) = self.window_bounds(len as usize);
+        debug_assert_eq!(window.len(), end - start);
+        self.start.store(start as u32, Ordering::Relaxed);
         self.end.store(len, Ordering::Relaxed);
-        let boxed: Box<[KeyIdx]> = if start == end {
-            Box::new([])
-        } else if start == 0 && end <= len && log.capacity() - (end as usize) <= 8 {
-            log.truncate(end as usize);
-            log.into_boxed_slice()
-        } else {
-            log[start as usize..end as usize].into()
-        };
-        let _ = self.window.set(boxed);
+        let _ = self.window.set(window.into_boxed_slice());
     }
 
     /// The reads `start..end` of the frozen log, as slicing the whole log
@@ -205,9 +200,9 @@ struct Computed {
     has_query: bool,
     /// Whether the value read a contextual local fallback.
     fallback_read: bool,
-    /// Computed without a lent table or a recording worker, by an evaluation
-    /// viewing the reader graph: it holds only within that evaluation, whose
-    /// reads hold its own.
+    /// Computed by an evaluation viewing the reader graph: it holds only
+    /// within that evaluation, and `start` names it in the evaluation's
+    /// [`super::parts::PartLog`].
     viewed: bool,
 }
 
@@ -276,9 +271,9 @@ mod query_presence_tests {
         derivation::note_read(query);
         taint();
         assert!(close_frame(inner, 0).is_none());
-        CURRENT.with(|current| {
+        RECORDER.with(|r| {
             assert!(
-                current
+                r.current
                     .borrow()
                     .as_ref()
                     .unwrap()
@@ -402,8 +397,7 @@ mod query_presence_tests {
         let graph = Arc::new(ReaderGraph::default());
         let _recording = derivation::begin(DerivationId::diagnostics(FileId::new(1)));
         let view = derivation::view_graph(Arc::clone(&graph));
-        assert!(open_frame().is_none());
-        let frame = open_frame_viewed().unwrap();
+        let frame = open_frame().unwrap();
         let proof = close_frame(frame, 0).unwrap();
         assert!(proof.0.viewed);
         assert_eq!(reuse(&proof, 0, &[], None), Reuse::Held);
@@ -424,7 +418,7 @@ mod query_presence_tests {
             &snapshot,
             id(),
             || {
-                let frame = open_frame_viewed().unwrap();
+                let frame = open_frame().unwrap();
                 derivation::note_read(|| FactKey::FileText(FileId::new(1)));
                 let proof = close_frame(frame, 0).unwrap();
                 assert!(!proof.0.viewed);
@@ -456,6 +450,7 @@ pub enum Reuse {
 impl Provenance {
     /// Whether any of `reads`, this value's, was written after it was
     /// computed.
+    #[inline]
     fn freshness(&self, table: &KeyTable, reads: &[KeyIdx]) -> Freshness {
         if !table.written_after(self.0.checked.load(Ordering::Relaxed)) {
             return Freshness::Unwritten;
@@ -493,17 +488,14 @@ impl Provenance {
 
     /// Whether its reads still need replaying into the frame stamped
     /// `frame`, marking them replayed there.
-    fn replays_into(&self, frame: u64) -> bool {
-        self.0.replayed_into.swap(frame, Ordering::Relaxed) != frame
+    #[inline]
+    pub(super) fn replays_into(&self, frame: u64) -> bool {
+        if self.0.replayed_into.load(Ordering::Relaxed) == frame {
+            return false;
+        }
+        self.0.replayed_into.store(frame, Ordering::Relaxed);
+        true
     }
-}
-
-fn with_evaluation<T>(f: impl FnOnce(&mut Evaluation, &mut KeyTable) -> T) -> Option<T> {
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
-        let evaluation = current.as_mut()?;
-        KEYS.with(|keys| keys.borrow_mut().as_mut().map(|table| f(evaluation, table)))
-    })
 }
 
 pub(super) fn note_fallback_read(evaluation: &mut Evaluation) {
@@ -512,9 +504,13 @@ pub(super) fn note_fallback_read(evaluation: &mut Evaluation) {
     }
 }
 
+#[inline]
 fn with_innermost(f: impl FnOnce(u32, &mut Frame)) {
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
             let depth = evaluation.frames.len();
             if let Some(frame) = evaluation.frames.last_mut() {
                 f(depth as u32 - 1, frame);
@@ -523,35 +519,37 @@ fn with_innermost(f: impl FnOnce(u32, &mut Frame)) {
     });
 }
 
-/// Opens a frame, or `None` when no evaluation records into a lent table.
+/// Opens a frame, or `None` when no evaluation records into a lent table or
+/// views the reader graph (see [`super::view_graph`]). A value a frame of the
+/// latter vouches for holds only within that evaluation.
+#[inline]
 pub fn open_frame() -> Option<OpenFrame> {
     open_frame_absorbing(0)
 }
 
 /// Opens a frame whose memo is keyed by the context `absorbs` names: a read
 /// of that context inside it taints only the frames nested in it.
+#[inline]
 pub fn open_frame_absorbing(absorbs: u64) -> Option<OpenFrame> {
-    if !super::transport::active() && super::KEYS.with(|keys| keys.borrow().is_none()) {
-        return None;
-    }
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & FLAG_CURRENT) == 0 || (flags & (FLAG_WORKER | FLAG_KEYS | FLAG_VIEW)) == 0 {
+            return None;
+        }
+        let mut current = r.current.borrow_mut();
         Some(push_frame(current.as_mut()?, absorbs))
     })
-}
-
-/// Opens a frame as [`open_frame`] does, and also in an evaluation viewing the
-/// reader graph without a lent table (see [`super::view_graph`]). A value such
-/// a frame vouches for holds only within that evaluation.
-pub fn open_frame_viewed() -> Option<OpenFrame> {
-    open_frame().or_else(|| with_viewed(|evaluation, _| push_frame(evaluation, 0)))
 }
 
 fn push_frame(evaluation: &mut Evaluation, absorbs: u64) -> OpenFrame {
     let stamp = next_stamp();
     let depth = evaluation.frames.len() as u32;
+    let start = match &evaluation.viewed {
+        Some(viewed) => viewed.len(),
+        None => u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads"),
+    };
     evaluation.frames.push(Frame {
-        start: u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads"),
+        start,
         stamp,
         taint: None,
         gates: 0,
@@ -569,8 +567,11 @@ fn push_frame(evaluation: &mut Evaluation, absorbs: u64) -> OpenFrame {
 #[track_caller]
 pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
     let caller = std::panic::Location::caller();
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return None;
+        }
+        let mut current = r.current.borrow_mut();
         let evaluation = current.as_mut()?;
         let depth = frame.0;
         debug_assert_eq!(
@@ -578,31 +579,7 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             depth + 1,
             "frames close in order"
         );
-        let closed = evaluation.frames.pop()?;
-        let unkeyed = closed
-            .taint
-            .is_none()
-            .then(|| unkeyed_since(&evaluation.unkeyed, closed.unkeyed))
-            .flatten();
-        if evaluation.frames.is_empty() {
-            evaluation.unkeyed.clear();
-        }
-        if let Some(parent) = evaluation.frames.last_mut() {
-            let parent_depth = depth - 1;
-            if let Some(reach) = closed.taint
-                && reach <= parent_depth
-            {
-                parent.taint = Some(parent.taint.map_or(reach, |taint| taint.min(reach)));
-            }
-            parent.gates |= closed.gates;
-            parent.has_query |= closed.has_query;
-            parent.fallback_read |= closed.fallback_read;
-            if let Some((realm, base)) = closed.realm
-                && base <= parent_depth
-            {
-                parent.realm = Some((realm, base));
-            }
-        }
+        let (closed, unkeyed) = pop_frame(evaluation)?;
         if closed.taint.is_some() {
             count(|stats| {
                 stats.tainted += 1;
@@ -614,11 +591,21 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             stats.shared += 1;
             stats.sites.entry(caller).or_default()[1] += 1;
         });
-        let end = u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads");
-        evaluation.log_handle.cover(closed.start, end);
+        let (start, end) = match &mut evaluation.viewed {
+            Some(viewed) => {
+                let value = viewed.finish_value(closed.start);
+                (value, value)
+            }
+            None => {
+                let end = u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads");
+                evaluation.log_handle.cover(closed.start, end);
+                (closed.start, end)
+            }
+        };
+        let viewed = evaluation.viewed.is_some();
         Some(Provenance(Arc::new(Computed {
             log: Arc::clone(&evaluation.log_handle),
-            start: closed.start,
+            start,
             end,
             since: closed.stamp,
             gates: closed.gates,
@@ -629,9 +616,57 @@ pub fn close_frame(frame: OpenFrame, view: Gates) -> Option<Provenance> {
             unkeyed,
             has_query: closed.has_query,
             fallback_read: closed.fallback_read,
-            viewed: !super::transport::active() && KEYS.with(|keys| keys.borrow().is_none()),
+            viewed,
         })))
     })
+}
+
+/// Closes the innermost open frame, handing on to the one it opened in what
+/// that one saw through it, with the references it read as unkeyed, unless it
+/// was tainted.
+#[inline]
+fn pop_frame(evaluation: &mut Evaluation) -> Option<(Frame, Option<Box<[u64]>>)> {
+    let closed = evaluation.frames.pop()?;
+    let unkeyed = closed
+        .taint
+        .is_none()
+        .then(|| unkeyed_since(&evaluation.unkeyed, closed.unkeyed))
+        .flatten();
+    if evaluation.frames.is_empty() {
+        evaluation.unkeyed.clear();
+    }
+    let depth = evaluation.frames.len() as u32;
+    if let Some(parent) = evaluation.frames.last_mut() {
+        let parent_depth = depth - 1;
+        if let Some(reach) = closed.taint
+            && reach <= parent_depth
+        {
+            parent.taint = Some(parent.taint.map_or(reach, |taint| taint.min(reach)));
+        }
+        parent.gates |= closed.gates;
+        parent.has_query |= closed.has_query;
+        parent.fallback_read |= closed.fallback_read;
+        if let Some((realm, base)) = closed.realm
+            && base <= parent_depth
+        {
+            parent.realm = Some((realm, base));
+        }
+    }
+    Some((closed, unkeyed))
+}
+
+/// Closes `frame` and returns where in the log what was read in it lies.
+/// `None` when it closes out of order, as an evaluation unwinding does.
+pub(super) fn end_span(
+    evaluation: &mut Evaluation,
+    frame: OpenFrame,
+) -> Option<std::ops::Range<u32>> {
+    if evaluation.frames.len() as u32 != frame.0 + 1 {
+        return None;
+    }
+    let (closed, _) = pop_frame(evaluation)?;
+    let end = u32::try_from(evaluation.log.len()).expect("fewer than 2^32 reads");
+    Some(closed.start..end)
 }
 
 /// The distinct references `log` holds from `start` on.
@@ -645,9 +680,13 @@ fn unkeyed_since(log: &[u64], start: u32) -> Option<Box<[u64]>> {
 
 /// Notes that the open frames read the reference `key` as walking from no
 /// keyed origin: their values hold only while it does not.
+#[inline]
 pub fn consult_unkeyed(key: u64) {
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
             note_unkeyed(evaluation, key);
         }
     });
@@ -664,9 +703,13 @@ fn note_unkeyed(evaluation: &mut Evaluation, key: u64) {
 }
 
 /// The number of open frames: where a scope set now begins.
+#[inline]
 pub fn frame_depth() -> u32 {
-    CURRENT.with(|current| {
-        current
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return 0;
+        }
+        r.current
             .borrow()
             .as_ref()
             .map_or(0, |evaluation| evaluation.frames.len() as u32)
@@ -703,9 +746,13 @@ pub struct ScopeMark {
 }
 
 /// Marks where a context set now begins.
+#[inline]
 pub fn scope_mark() -> ScopeMark {
-    CURRENT.with(|current| {
-        current
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return ScopeMark::default();
+        }
+        r.current
             .borrow()
             .as_ref()
             .map_or(ScopeMark::default(), |evaluation| ScopeMark {
@@ -728,8 +775,11 @@ pub fn consult_scope(mark: ScopeMark) {
 
 /// Whether the scope `mark` began is still open on this thread.
 fn scope_open(mark: ScopeMark) -> bool {
-    CURRENT.with(|current| {
-        current.borrow().as_ref().is_some_and(|evaluation| {
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return false;
+        }
+        r.current.borrow().as_ref().is_some_and(|evaluation| {
             let stamp = match mark.depth {
                 0 => evaluation.stamp,
                 depth => match evaluation.frames.get(depth as usize - 1) {
@@ -752,8 +802,8 @@ pub fn consult_absorbed(key: u64, mark: ScopeMark) {
         taint();
         return;
     }
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
+    RECORDER.with(|r| {
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
             for (index, frame) in evaluation.frames.iter_mut().enumerate().rev() {
                 let index = index as u32;
                 if index < mark.depth {
@@ -774,8 +824,11 @@ pub fn consult_absorbed(key: u64, mark: ScopeMark) {
 pub fn consult_cycle(mark: ScopeMark) {
     consult_scope(ScopeMark {
         depth: mark.depth.saturating_sub(1),
-        stamp: CURRENT.with(|current| {
-            current
+        stamp: RECORDER.with(|r| {
+            if (r.flags.get() & FLAG_CURRENT) == 0 {
+                return 0;
+            }
+            r.current
                 .borrow()
                 .as_ref()
                 .map_or(0, |evaluation| match mark.depth.checked_sub(2) {
@@ -854,80 +907,96 @@ fn reuse_at(
     if provenance.0.viewed {
         return reuse_in_evaluation(provenance, realm);
     }
-    reuse_worker(provenance, view, keyed, realm, caller)
-        .or_else(|| {
-            with_evaluation(|evaluation, table| {
-                let range = provenance.0.start as usize..provenance.0.end as usize;
-                if Arc::ptr_eq(&provenance.0.log, &evaluation.log_handle) {
-                    // Computed by this evaluation: its reads are in the log already,
-                    // within the innermost frame if it opened before them.
-                    match provenance.freshness(table, &evaluation.log[range.clone()]) {
-                        Freshness::Unwritten => {}
-                        Freshness::Recomputing => return Reuse::Elsewhere,
-                        Freshness::Written => {
-                            count(|stats| stats.stale += 1);
-                            return Reuse::Stale;
-                        }
-                    }
-                    if provenance.0.since < evaluation.frame_stamp()
-                        && provenance.replays_into(evaluation.frame_stamp())
-                    {
-                        count(|stats| {
-                            stats.replayed += range.len() as u64;
-                        });
-                        for at in range {
-                            let slot = evaluation.log[at];
-                            evaluation.log_slot(table, slot);
-                        }
-                        replay_unkeyed(evaluation, provenance);
-                    }
-                    count(|stats| {
-                        stats.reused_here += 1;
-                        stats.sites.entry(caller).or_default()[2] += 1;
-                    });
-                } else {
-                    let Some(reads) = provenance.0.log.reads(provenance.0.start, provenance.0.end)
-                    else {
-                        return Reuse::Elsewhere;
-                    };
-                    match provenance.freshness(table, reads) {
-                        Freshness::Unwritten => {}
-                        Freshness::Recomputing => return Reuse::Elsewhere,
-                        Freshness::Written => {
-                            count(|stats| stats.stale += 1);
-                            return Reuse::Stale;
-                        }
-                    }
-                    if check_cache()
-                        && evaluation
-                            .checks
-                            .insert(check_identity(provenance, table, view, keyed, realm))
-                    {
-                        REUSED_ACROSS.with(|flag| flag.set(true));
-                    }
-                    let replays = provenance.replays_into(evaluation.frame_stamp());
-                    count(|stats| {
-                        stats.reused += 1;
-                        let site = stats.sites.entry(caller).or_default();
-                        site[3] += 1;
-                        if replays {
-                            stats.replayed += reads.len() as u64;
-                            site[4] += reads.len() as u64;
-                        }
-                    });
-                    if replays {
-                        for slot in reads {
-                            evaluation.log_slot(table, *slot);
-                        }
-                        replay_unkeyed(evaluation, provenance);
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & FLAG_CURRENT) == 0 {
+            return Reuse::Elsewhere;
+        }
+        let mut current = r.current.borrow_mut();
+        let Some(evaluation) = current.as_mut() else {
+            return Reuse::Elsewhere;
+        };
+        if (flags & FLAG_WORKER) != 0
+            && let Some(worker) = r.worker.borrow_mut().as_mut()
+        {
+            return reuse_on_worker(worker, evaluation, provenance, view, keyed, realm, caller);
+        }
+        if (flags & FLAG_KEYS) != 0
+            && let Some(table) = r.keys.borrow_mut().as_mut()
+        {
+            let range = provenance.0.start as usize..provenance.0.end as usize;
+            if Arc::ptr_eq(&provenance.0.log, &evaluation.log_handle) {
+                match provenance.freshness(table, &evaluation.log[range.clone()]) {
+                    Freshness::Unwritten => {}
+                    Freshness::Recomputing => return Reuse::Elsewhere,
+                    Freshness::Written => {
+                        count(|stats| stats.stale += 1);
+                        return Reuse::Stale;
                     }
                 }
-                record_context(evaluation, provenance, realm);
-                Reuse::Held
-            })
-        })
-        .or_else(|| reuse_viewed(provenance, view, keyed, realm, caller))
-        .unwrap_or(Reuse::Elsewhere)
+                if provenance.0.since < evaluation.frame_stamp()
+                    && provenance.replays_into(evaluation.frame_stamp())
+                {
+                    count(|stats| {
+                        stats.replayed += range.len() as u64;
+                    });
+                    for at in range {
+                        let slot = evaluation.log[at];
+                        evaluation.log_slot(table, slot);
+                    }
+                    replay_unkeyed(evaluation, provenance);
+                }
+                count(|stats| {
+                    stats.reused_here += 1;
+                    stats.sites.entry(caller).or_default()[2] += 1;
+                });
+            } else {
+                let Some(reads) = provenance.0.log.reads(provenance.0.start, provenance.0.end)
+                else {
+                    return Reuse::Elsewhere;
+                };
+                match provenance.freshness(table, reads) {
+                    Freshness::Unwritten => {}
+                    Freshness::Recomputing => return Reuse::Elsewhere,
+                    Freshness::Written => {
+                        count(|stats| stats.stale += 1);
+                        return Reuse::Stale;
+                    }
+                }
+                if check_cache()
+                    && evaluation
+                        .checks
+                        .insert(check_identity(provenance, table, view, keyed, realm))
+                {
+                    REUSED_ACROSS.with(|flag| flag.set(true));
+                }
+                let replays = provenance.replays_into(evaluation.frame_stamp());
+                count(|stats| {
+                    stats.reused += 1;
+                    let site = stats.sites.entry(caller).or_default();
+                    site[3] += 1;
+                    if replays {
+                        stats.replayed += reads.len() as u64;
+                        site[4] += reads.len() as u64;
+                    }
+                });
+                if replays {
+                    for slot in reads {
+                        evaluation.log_slot(table, *slot);
+                    }
+                    replay_unkeyed(evaluation, provenance);
+                }
+            }
+            record_context(evaluation, provenance, realm);
+            return Reuse::Held;
+        }
+        if (flags & FLAG_VIEW) != 0
+            && let Some(graph) = r.view.borrow().as_deref()
+        {
+            return reuse_viewed_in(evaluation, graph, provenance, view, keyed, realm, caller);
+        }
+        Reuse::Elsewhere
+    })
 }
 
 /// Records into the innermost open frame the context `provenance` consulted,
@@ -949,13 +1018,19 @@ fn record_context(
 }
 
 /// [`reuse`] of a value computed by an evaluation viewing the reader graph:
-/// it holds within that evaluation, whose reads already hold its own, and
-/// nowhere else.
+/// it holds within that evaluation and nowhere else.
 fn reuse_in_evaluation(provenance: &Provenance, realm: Option<(GmodRealm, u32)>) -> Reuse {
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return Reuse::Stale;
+        }
+        let mut current = r.current.borrow_mut();
         match current.as_mut() {
             Some(evaluation) if Arc::ptr_eq(&provenance.0.log, &evaluation.log_handle) => {
+                let start = evaluation.frame_start();
+                if let Some(viewed) = &mut evaluation.viewed {
+                    viewed.log_value(provenance.0.start, start);
+                }
                 replay_unkeyed(evaluation, provenance);
                 record_context(evaluation, provenance, realm);
                 count(|stats| stats.reused_here += 1);
@@ -964,25 +1039,6 @@ fn reuse_in_evaluation(provenance: &Provenance, realm: Option<(GmodRealm, u32)>)
             _ => Reuse::Stale,
         }
     })
-}
-
-fn reuse_worker(
-    provenance: &Provenance,
-    view: Gates,
-    keyed: &[u64],
-    realm: Option<(GmodRealm, u32)>,
-    caller: &'static std::panic::Location<'static>,
-) -> Option<Reuse> {
-    super::transport::with_keys(|worker| {
-        CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
-            let evaluation = current.as_mut()?;
-            Some(reuse_on_worker(
-                worker, evaluation, provenance, view, keyed, realm, caller,
-            ))
-        })
-    })
-    .flatten()
 }
 
 /// [`reuse_worker`] once the task's recorder and evaluation are in hand.
@@ -995,6 +1051,22 @@ fn reuse_on_worker(
     realm: Option<(GmodRealm, u32)>,
     caller: &'static std::panic::Location<'static>,
 ) -> Reuse {
+    if provenance.0.start == provenance.0.end {
+        if provenance.0.unkeyed.is_some() {
+            replay_unkeyed(evaluation, provenance);
+        }
+        record_context(evaluation, provenance, realm);
+        count(|stats| {
+            if Arc::ptr_eq(&provenance.0.log, &evaluation.log_handle) {
+                stats.reused_here += 1;
+                stats.sites.entry(caller).or_default()[2] += 1;
+            } else {
+                stats.reused += 1;
+                stats.sites.entry(caller).or_default()[3] += 1;
+            }
+        });
+        return Reuse::Held;
+    }
     let range = provenance.0.start as usize..provenance.0.end as usize;
     if Arc::ptr_eq(&provenance.0.log, &evaluation.log_handle) {
         if provenance.0.has_query && !worker.local_queries_hold(&evaluation.log[range.clone()]) {
@@ -1009,7 +1081,7 @@ fn reuse_on_worker(
             }
         }
         if provenance.0.since < evaluation.frame_stamp()
-            && worker.replays_into(provenance, evaluation.frame_stamp(), range.len())
+            && worker.replays_task_local(provenance, evaluation.frame_stamp(), range.len())
         {
             worker.replay_log_range(evaluation, range, provenance.0.has_query);
             replay_unkeyed(evaluation, provenance);
@@ -1106,18 +1178,23 @@ pub fn new_stamp() -> u64 {
 
 /// Marks keys written before the table was lent, now that it is.
 pub fn note_written(keys: impl IntoIterator<Item = super::HashedKey>) {
-    let mut keys = Some(keys);
-    if super::transport::with_keys(|worker| worker.note_written(keys.take().into_iter().flatten()))
-        .is_some()
-    {
-        return;
-    }
-    let keys = keys.into_iter().flatten();
-    let now = next_stamp();
-    KEYS.with(|table| {
-        if let Some(table) = table.borrow_mut().as_mut() {
-            for key in keys {
-                table.mark_written(&key, now);
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & FLAG_WORKER) != 0
+            && let Some(worker) = r.worker.borrow_mut().as_mut()
+        {
+            worker.note_written(keys);
+            return;
+        }
+        if (flags & FLAG_KEYS) != 0
+            && let Some(table) = r.keys.borrow_mut().as_mut()
+        {
+            let mut keys = keys.into_iter().peekable();
+            if keys.peek().is_some() {
+                let now = next_stamp();
+                for key in keys {
+                    table.mark_written(&key, now);
+                }
             }
         }
     });
@@ -1126,61 +1203,68 @@ pub fn note_written(keys: impl IntoIterator<Item = super::HashedKey>) {
 /// [`reuse`] for an evaluation that views the reader graph without a lent
 /// table: a value that holds adds the slots it was computed from to the
 /// evaluation's reads.
-fn reuse_viewed(
+fn reuse_viewed_in(
+    evaluation: &mut Evaluation,
+    graph: &super::ReaderGraph,
     provenance: &Provenance,
     view: Gates,
     keyed: &[u64],
     realm: Option<(GmodRealm, u32)>,
     caller: &'static std::panic::Location<'static>,
-) -> Option<Reuse> {
-    with_viewed(|evaluation, graph| {
-        let table = graph.keys();
-        let Some(reads) = provenance.0.log.reads(provenance.0.start, provenance.0.end) else {
-            return Reuse::Elsewhere;
-        };
-        match provenance.freshness(table, reads) {
-            Freshness::Unwritten => {}
-            Freshness::Recomputing => return Reuse::Elsewhere,
-            Freshness::Written => {
-                count(|stats| stats.stale += 1);
-                return Reuse::Stale;
-            }
+) -> Reuse {
+    let table = graph.keys();
+    let Some(reads) = provenance.0.log.reads(provenance.0.start, provenance.0.end) else {
+        return Reuse::Elsewhere;
+    };
+    match provenance.freshness(table, reads) {
+        Freshness::Unwritten => {}
+        Freshness::Recomputing => return Reuse::Elsewhere,
+        Freshness::Written => {
+            count(|stats| stats.stale += 1);
+            return Reuse::Stale;
         }
-        if check_cache()
-            && evaluation
-                .checks
-                .insert(check_identity(provenance, table, view, keyed, realm))
-        {
-            REUSED_ACROSS.with(|flag| flag.set(true));
+    }
+    if check_cache()
+        && evaluation
+            .checks
+            .insert(check_identity(provenance, table, view, keyed, realm))
+    {
+        REUSED_ACROSS.with(|flag| flag.set(true));
+    }
+    if provenance.replays_into(evaluation.frame_stamp()) {
+        for slot in reads {
+            evaluation.log_viewed(*slot);
         }
-        if provenance.replays_into(evaluation.stamp) {
-            evaluation.viewed.extend(reads.iter().copied());
-        }
-        replay_unkeyed(evaluation, provenance);
-        record_context(evaluation, provenance, realm);
-        count(|stats| {
-            stats.reused += 1;
-            stats.sites.entry(caller).or_default()[3] += 1;
-        });
-        Reuse::Held
-    })
+    }
+    replay_unkeyed(evaluation, provenance);
+    record_context(evaluation, provenance, realm);
+    count(|stats| {
+        stats.reused += 1;
+        stats.sites.entry(caller).or_default()[3] += 1;
+    });
+    Reuse::Held
 }
 
 /// Marks keys an evaluation is about to compute again as written, now that
 /// the table is lent; see [`KeyTable::open_window`].
 pub fn note_recomputing(keys: impl IntoIterator<Item = super::HashedKey>) {
-    let mut keys = Some(keys);
-    if super::transport::with_keys(|worker| worker.open_windows(keys.take().into_iter().flatten()))
-        .is_some()
-    {
-        return;
-    }
-    let keys = keys.into_iter().flatten();
-    let now = next_stamp();
-    KEYS.with(|table| {
-        if let Some(table) = table.borrow_mut().as_mut() {
-            for key in keys {
-                table.open_window(&key, now);
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & FLAG_WORKER) != 0
+            && let Some(worker) = r.worker.borrow_mut().as_mut()
+        {
+            worker.open_windows(keys);
+            return;
+        }
+        if (flags & FLAG_KEYS) != 0
+            && let Some(table) = r.keys.borrow_mut().as_mut()
+        {
+            let mut keys = keys.into_iter().peekable();
+            if keys.peek().is_some() {
+                let now = next_stamp();
+                for key in keys {
+                    table.open_window(&key, now);
+                }
             }
         }
     });
@@ -1189,11 +1273,17 @@ pub fn note_recomputing(keys: impl IntoIterator<Item = super::HashedKey>) {
 /// Ends [`note_recomputing`]: a key `unchanged` accepts reads as written
 /// when it was before.
 pub fn note_recomputed(unchanged: impl Fn(&super::HashedKey) -> bool) {
-    if super::transport::with_keys(|worker| worker.close_windows(&unchanged)).is_some() {
-        return;
-    }
-    KEYS.with(|table| {
-        if let Some(table) = table.borrow_mut().as_mut() {
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & FLAG_WORKER) != 0
+            && let Some(worker) = r.worker.borrow_mut().as_mut()
+        {
+            worker.close_windows(&unchanged);
+            return;
+        }
+        if (flags & FLAG_KEYS) != 0
+            && let Some(table) = r.keys.borrow_mut().as_mut()
+        {
             table.close_windows(unchanged);
         }
     });
@@ -1421,14 +1511,14 @@ mod tests {
         let mut graph = super::super::ReaderGraph::default();
         graph.restore_keys(table);
         let graph = Arc::new(graph);
-        let _recording = derivation::begin(DerivationId::diagnostics(FileId::new(1)));
+        let _recording = derivation::begin(DerivationId::diagnostics(FileId::new(2)));
         let viewed = derivation::view_graph(Arc::clone(&graph));
         assert!(handle.note(
             || panic!("viewed reads must use the cached handle"),
             |fact| matches!(fact, FactKey::GmodRealm(file) if *file == FileId::new(1))
         ));
         drop(viewed);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
     }
 
@@ -1450,7 +1540,7 @@ mod tests {
         let viewed = derivation::view_graph(Arc::clone(&graph));
         derivation::note_read(read);
         drop(viewed);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
 
         assert_eq!(reads.keys(&graph).count(), 1);
     }
@@ -1599,8 +1689,9 @@ mod tests {
 
     /// Holds `key` in the lent table as a cleared loop does.
     fn hold(key: FactKey) {
-        KEYS.with(|keys| {
-            keys.borrow_mut()
+        RECORDER.with(|r| {
+            r.keys
+                .borrow_mut()
                 .as_mut()
                 .expect("a table is lent")
                 .hold_window(&HashedKey::new(key), new_stamp());
@@ -1609,8 +1700,9 @@ mod tests {
 
     /// Releases every held key, `unchanged` deciding which came back.
     fn release(unchanged: bool) {
-        KEYS.with(|keys| {
-            keys.borrow_mut()
+        RECORDER.with(|r| {
+            r.keys
+                .borrow_mut()
                 .as_mut()
                 .expect("a table is lent")
                 .release_held(|_| unchanged);

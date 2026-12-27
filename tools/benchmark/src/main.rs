@@ -3,17 +3,12 @@
 static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 #[cfg(not(feature = "dhat-heap"))]
-use mimalloc::MiMalloc;
-
-#[cfg(not(feature = "dhat-heap"))]
-unsafe extern "C" {
-    fn mi_collect(force: bool);
-}
+use mimalloc::{MiMalloc, sys};
 
 fn collect_thread_heap(force: bool) {
     #[cfg(not(feature = "dhat-heap"))]
     unsafe {
-        mi_collect(force);
+        sys::mi_collect(force);
     }
     #[cfg(feature = "dhat-heap")]
     let _ = force;
@@ -576,7 +571,10 @@ fn load_env_file_beside_exe() {
 /// [`glua_code_analysis::ANALYSIS_STACK_SIZE`], as in the server.
 fn main() {
     #[cfg(not(feature = "dhat-heap"))]
-    glua_code_analysis::set_analysis_heap_collector(|| collect_thread_heap(true));
+    {
+        unsafe { sys::mi_option_set_default(sys::mi_option_purge_delay, 100) };
+        glua_code_analysis::set_analysis_heap_collector(|| collect_thread_heap(true));
+    }
     load_env_file_beside_exe();
     std::thread::Builder::new()
         .stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
@@ -651,10 +649,7 @@ async fn run() {
                 std::process::exit(1);
             }
         },
-        Err(_) => std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(16),
+        Err(_) => glua_code_analysis::default_analysis_threads(),
     };
     glua_code_analysis::set_analysis_threads(parallelism);
     eprintln!("Threads: {parallelism}");
@@ -935,9 +930,7 @@ async fn run() {
         alloc_sample::reset();
     }
     {
-        let db = analysis.compilation.get_db_mut();
-        let evicted = db.get_vfs_mut().evict_cold_trees(|_| false);
-        db.release_fingerprint_cache();
+        let (evicted, _) = analysis.compilation.release_idle(|_| false);
         if !evicted.is_empty() {
             drop(evicted);
             glua_code_analysis::release_analysis_caches_with(|| collect_thread_heap(true));

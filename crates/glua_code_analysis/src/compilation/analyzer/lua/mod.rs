@@ -17,7 +17,7 @@ pub use for_range_stat::{
     IterVarInference, infer_for_range_iter_expr_func, iterates_table_member_map,
 };
 pub use func_body::LuaReturnPoint;
-use glua_parser::{LuaAst, LuaAstNode, LuaChunk, LuaExpr, LuaSyntaxId, with_syntax_resolver};
+use glua_parser::{LuaAst, LuaAstNode, LuaChunk, LuaExpr, LuaSyntaxId};
 use member_write_policy::DynamicKeyCollectionWideningKey;
 pub(in crate::compilation::analyzer) use member_write_policy::{
     alias_target_global_path, record_and_widen_member_collection,
@@ -110,14 +110,12 @@ fn analyze_walk_node(
         analyzer.homed_members = homing.homed.clone();
     }
     analyzer.assignment_stage = stage;
-    with_syntax_resolver(root.syntax(), || {
-        if let Some(chunk) = LuaChunk::cast(node.clone()) {
-            analyze_chunk_return(&mut analyzer, chunk);
-        } else if let Some(node) = LuaAst::cast(node) {
-            analyze_node(&mut analyzer, node);
-        }
-        flush_pending_dynamic_key_collection_widenings(&mut analyzer);
-    });
+    if let Some(chunk) = LuaChunk::cast(node.clone()) {
+        analyze_chunk_return(&mut analyzer, chunk);
+    } else if let Some(node) = LuaAst::cast(node) {
+        analyze_node(&mut analyzer, node);
+    }
+    flush_pending_dynamic_key_collection_widenings(&mut analyzer);
     let homing = match analyzer.assignment_stage {
         AssignmentStage::Homing(homing) => homing,
         _ => AssignmentHoming::default(),

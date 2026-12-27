@@ -2,10 +2,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::StatementWrite;
 use glua_parser::{
-    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr,
-    LuaIndexKey, LuaLiteralToken, LuaNameExpr, LuaTableExpr, LuaVarExpr, NumberResult, PathTrait,
+    LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaLiteralToken,
+    LuaNameExpr, LuaTableExpr, NumberResult, PathTrait,
 };
-use rowan::TextSize;
+use rowan::{TextRange, TextSize};
 
 use smol_str::SmolStr;
 
@@ -22,6 +22,7 @@ use crate::{
     },
     get_member_value_expr,
     semantic::{find_members_with_key, get_prefix_expr_signature_id, resolve_type_text},
+    vfs::ClosureTarget,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -32,13 +33,42 @@ struct SpecialCallDirectBinding {
 
 #[derive(Debug, Default)]
 pub(in crate::compilation::analyzer) struct SpecialCallDirectMatcher {
-    name_expr_names: FxHashMap<String, Vec<SpecialCallDirectBinding>>,
-    access_paths: FxHashMap<String, Vec<SpecialCallDirectBinding>>,
+    name_expr_names: FxHashMap<SmolStr, Vec<SpecialCallDirectBinding>>,
+    access_paths: FxHashMap<SmolStr, Vec<SpecialCallDirectBinding>>,
     /// The last segment of every access path in `access_paths`.
-    member_names: FxHashSet<String>,
+    member_names: FxHashSet<SmolStr>,
 }
 
 impl SpecialCallDirectMatcher {
+    /// Matches calls of the name or access path `signature_id`'s closure is
+    /// bound to, unless that is a local.
+    fn bind(&mut self, db: &DbIndex, signature_id: LuaSignatureId) {
+        let binding = SpecialCallDirectBinding {
+            file_id: signature_id.get_file_id(),
+            position: signature_id.get_position(),
+        };
+        let bindings = match db
+            .get_vfs()
+            .closure_target(&binding.file_id, binding.position)
+        {
+            Some(ClosureTarget::Name { name, range })
+                if !is_local_name(db, binding.file_id, range) =>
+            {
+                self.name_expr_names.entry(name).or_default()
+            }
+            Some(ClosureTarget::AccessPath(path)) => {
+                if let Some(member_name) = path.rsplit('.').next()
+                    && !member_name.is_empty()
+                {
+                    self.member_names.insert(member_name.into());
+                }
+                self.access_paths.entry(path).or_default()
+            }
+            _ => return,
+        };
+        bindings.push(binding);
+    }
+
     fn matches_name(
         &self,
         db: &DbIndex,
@@ -138,6 +168,13 @@ fn is_workspace_visible_to(
         .is_some()
 }
 
+fn is_local_name(db: &DbIndex, file_id: FileId, name: TextRange) -> bool {
+    db.get_reference_index()
+        .get_var_reference_decl(&file_id, name)
+        .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
+        .is_some_and(|decl| decl.is_local())
+}
+
 pub(in crate::compilation::analyzer) fn build_special_call_direct_matcher(
     db: &DbIndex,
 ) -> SpecialCallDirectMatcher {
@@ -149,117 +186,11 @@ pub(in crate::compilation::analyzer) fn build_special_call_direct_matcher(
         })
         .collect::<Vec<_>>();
     let mut matcher = SpecialCallDirectMatcher::default();
-    let mut roots = FxHashMap::default();
-
     for signature_id in special_signatures {
-        let file_id = signature_id.get_file_id();
-        let root = roots.entry(file_id).or_insert_with(|| {
-            db.get_vfs()
-                .get_syntax_tree(&file_id)
-                .map(|tree| tree.get_chunk_node())
-        });
-        let Some(closure) = root
-            .as_ref()
-            .and_then(|root| closure_at(root, signature_id.get_position()))
-        else {
-            continue;
-        };
-        collect_direct_special_call_binding(db, file_id, &closure, &mut matcher);
+        matcher.bind(db, signature_id);
     }
 
     matcher
-}
-
-/// The closure whose signature sits at `position`.
-fn closure_at(root: &glua_parser::LuaChunk, position: TextSize) -> Option<LuaClosureExpr> {
-    root.syntax()
-        .token_at_offset(position)
-        .right_biased()?
-        .parent_ancestors()
-        .filter_map(LuaClosureExpr::cast)
-        .find(|closure| closure.get_position() == position)
-}
-
-fn collect_direct_special_call_binding(
-    db: &DbIndex,
-    file_id: FileId,
-    closure: &LuaClosureExpr,
-    matcher: &mut SpecialCallDirectMatcher,
-) {
-    let binding = SpecialCallDirectBinding {
-        file_id,
-        position: closure.get_position(),
-    };
-    if let Some(func_stat) = closure.get_parent::<LuaFuncStat>() {
-        let Some(func_name) = func_stat.get_func_name() else {
-            return;
-        };
-        add_direct_special_call_var_expr(db, file_id, &func_name, matcher, binding);
-        return;
-    }
-
-    let Some(assign_stat) = closure.get_parent::<LuaAssignStat>() else {
-        return;
-    };
-    let (vars, value_exprs) = assign_stat.get_var_and_expr_list();
-    let Some(value_idx) = value_exprs
-        .iter()
-        .position(|expr| expr.get_position() == closure.get_position())
-    else {
-        return;
-    };
-    let Some(var_expr) = vars.get(value_idx) else {
-        return;
-    };
-    add_direct_special_call_var_expr(db, file_id, &var_expr, matcher, binding);
-}
-
-fn add_direct_special_call_var_expr(
-    db: &DbIndex,
-    file_id: FileId,
-    var_expr: &LuaVarExpr,
-    matcher: &mut SpecialCallDirectMatcher,
-    binding: SpecialCallDirectBinding,
-) {
-    match var_expr {
-        LuaVarExpr::NameExpr(name_expr) => {
-            if is_local_name_expr(db, file_id, name_expr) {
-                return;
-            }
-
-            let Some(name) = name_expr.get_name_text() else {
-                return;
-            };
-            matcher
-                .name_expr_names
-                .entry(name.to_string())
-                .or_default()
-                .push(binding);
-        }
-        LuaVarExpr::IndexExpr(index_expr) => {
-            let Some(access_path) = index_expr.get_access_path() else {
-                return;
-            };
-            if let Some(member_name) = access_path.rsplit('.').next()
-                && !member_name.is_empty()
-            {
-                matcher.member_names.insert(member_name.to_string());
-            }
-            matcher
-                .access_paths
-                .entry(access_path.to_string())
-                .or_default()
-                .push(binding);
-        }
-    }
-}
-
-fn is_local_name_expr(db: &DbIndex, file_id: FileId, name_expr: &LuaNameExpr) -> bool {
-    db.get_reference_index()
-        .get_var_reference_decl(&file_id, name_expr.get_range())
-        .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
-        .map(|decl| decl.is_local())
-        .unwrap_or(false)
 }
 
 pub(super) fn analyze_call(analyzer: &mut LuaAnalyzer, call_expr: LuaCallExpr) -> Option<()> {

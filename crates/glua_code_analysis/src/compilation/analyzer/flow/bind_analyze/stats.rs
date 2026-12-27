@@ -134,7 +134,7 @@ pub fn bind_assign_stat(
     };
     let assignment_flow_info = collect_assignment_flow_info(binder, &vars);
     let assignment_kind = FlowNodeKind::Assignment(assign_stat.to_ptr(), hint);
-    let flow_id = binder.create_node(assignment_kind);
+    let flow_id = binder.create_node_with_slot(assignment_kind, assign_stat.syntax().raw_slot());
     binder.set_assignment_flow_info(flow_id, assignment_flow_info);
     binder.add_antecedent(flow_id, current);
 
@@ -153,6 +153,7 @@ fn collect_assignment_flow_info(binder: &FlowBinder, vars: &[LuaVarExpr]) -> Ass
     let mut info = AssignmentFlowInfo::default();
     for (target_idx, var) in vars.iter().enumerate() {
         if let LuaVarExpr::NameExpr(name_expr) = var {
+            info.has_other_name_target |= name_expr.get_name_text().as_deref() == Some("self");
             if let Some(decl_id) = binder
                 .db
                 .get_reference_index()
@@ -163,6 +164,8 @@ fn collect_assignment_flow_info(binder: &FlowBinder, vars: &[LuaVarExpr]) -> Ass
                     decl_id,
                     target_idx,
                 });
+            } else {
+                info.has_other_name_target = true;
             }
             continue;
         }
@@ -297,7 +300,10 @@ pub fn bind_call_expr_stat(
             bind_each_child(binder, ast, current);
         }
         binder.record_call_argument_refs(&call_expr);
-        let flow_id = binder.create_node(FlowNodeKind::Call(call_expr.to_ptr()));
+        let flow_id = binder.create_node_with_slot(
+            FlowNodeKind::Call(call_expr.to_ptr()),
+            call_expr.syntax().raw_slot(),
+        );
         binder.add_antecedent(flow_id, current);
         flow_id
     }
@@ -410,7 +416,10 @@ fn bind_top_level_expr(binder: &mut FlowBinder, expr: LuaExpr, current: FlowId) 
         return current;
     };
 
-    let flow_id = binder.create_node(FlowNodeKind::Call(call_expr.to_ptr()));
+    let flow_id = binder.create_node_with_slot(
+        FlowNodeKind::Call(call_expr.to_ptr()),
+        call_expr.syntax().raw_slot(),
+    );
     binder.add_antecedent(flow_id, current);
     flow_id
 }
@@ -569,6 +578,7 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     if let Some(condition_expr) = if_stat.get_condition_expr() {
         bind_condition_expr(binder, condition_expr, current, then_label, else_label);
     }
+    let split_places = binder.narrowed_places_since(pre_condition);
 
     // Snapshot modification counters before binding any branch blocks.
     // The outer condition belongs to the split itself; including it in the
@@ -640,9 +650,10 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
     // Record BranchLabel metadata so the flow walk can skip merges for
     // variables that were not modified inside any branch.
     let (has_name, has_index, has_casts, _) = binder.check_new_modifications(saved);
-    let narrowing_capability =
-        binder.narrowing_capability_since(if a_branch_ends { pre_condition } else { saved });
-    let written_capability = binder.written_capability_since(saved);
+    let narrowed_since = if a_branch_ends { pre_condition } else { saved };
+    let narrowing_capability = binder.narrowing_capability_since(narrowed_since);
+    let field_root_names = binder.field_root_names_since(pre_condition);
+    let written_places = binder.written_places_since(saved);
     binder.set_branch_label_info(
         post_if_label,
         BranchLabelInfo {
@@ -652,7 +663,10 @@ pub fn bind_if_stat(binder: &mut FlowBinder, if_stat: LuaIfStat, current: FlowId
             has_casts_or_implfunc: has_casts,
             has_inner_conditions: blocks_have_inner_conditions,
             narrowing_capability,
-            written_capability,
+            written_places,
+            field_root_names,
+            split_index_paths: split_places.referenced_index_paths,
+            split_has_opaque_index: split_places.has_opaque_index_target,
         },
     );
 
@@ -685,8 +699,10 @@ pub fn bind_func_stat(binder: &mut FlowBinder, func_stat: LuaFuncStat, current: 
 
     bind_each_child(binder, LuaAst::LuaFuncStat(func_stat.clone()), current);
 
+    let assignment_flow_info = collect_assignment_flow_info(binder, &[func_name]);
     let func_kind = FlowNodeKind::ImplFunc(func_stat.to_ptr());
-    let flow_id = binder.create_node(func_kind);
+    let flow_id = binder.create_node_with_slot(func_kind, func_stat.syntax().raw_slot());
+    binder.set_assignment_flow_info(flow_id, assignment_flow_info);
     binder.add_antecedent(flow_id, current);
 
     flow_id
@@ -741,7 +757,10 @@ pub fn bind_for_stat(binder: &mut FlowBinder, for_stat: LuaForStat, current: Flo
         bind_expr(binder, var_expr.clone(), current);
     }
 
-    let for_node = binder.create_node(FlowNodeKind::ForIStat(for_stat.to_ptr()));
+    let for_node = binder.create_node_with_slot(
+        FlowNodeKind::ForIStat(for_stat.to_ptr()),
+        for_stat.syntax().raw_slot(),
+    );
     binder.add_antecedent(for_node, pre_for_label);
 
     let no_continue_target = binder.unreachable;
@@ -821,8 +840,8 @@ mod tests {
         let info = collect_assignment_flow_info(&binder, &vars);
 
         assert_eq!(
-            info.name_targets,
-            vec![AssignmentNameTarget {
+            *info.name_targets,
+            [AssignmentNameTarget {
                 decl_id,
                 target_idx: 1,
             }]

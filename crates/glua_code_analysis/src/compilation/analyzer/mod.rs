@@ -18,9 +18,9 @@ pub(crate) mod unresolve;
 
 pub(crate) use call_site_params::{CallbackParam, CallbackParamsQuery, ReceiverAuthorityQuery};
 pub(crate) use common::{
-    expr_expands_to_fill_slots, is_falsy_literal_expr, is_nil_literal_expr, is_presence_tested,
-    settled_covers_cached_type, settled_extends_cached_classes, union_widens_cached_type,
-    widen_mutable_decl_literal,
+    expr_expands_to_fill_slots, in_dead_code, is_falsy_literal_expr, is_nil_literal_expr,
+    is_presence_tested, settled_covers_cached_type, settled_extends_cached_classes,
+    union_widens_cached_type, widen_mutable_decl_literal,
 };
 pub(crate) use decl::stats::assign_stat_var_carries_doc_type;
 pub(crate) use dynamic_field::is_provably_builtin_iterator_call;
@@ -29,9 +29,9 @@ pub(crate) use dynamic_field::{
     writes_own_pairs_key,
 };
 pub(crate) use engine::EngineStats;
+pub(crate) use engine::StaleCheck;
 #[cfg(test)]
 pub(crate) use engine::serial_engine;
-pub(crate) use engine::stale_among;
 pub use engine::{Schedule, Slice};
 pub(crate) use local_inference::{
     SubtypesWithMember, class_union_arms, class_union_arms_with_member, class_union_partial_arms,
@@ -54,7 +54,7 @@ use crate::{
     LuaFunctionType, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberKey, LuaSignatureId,
     LuaType, LuaTypeCache, WorkspaceId,
     compilation::analyzer::common::{TypeCacheWriteMode, write_type_cache},
-    db_index::{DbIndex, LuaMemberOwner},
+    db_index::{DbIndex, LuaMemberOwner, cow_shards::drop_apart},
 };
 use glua_parser::{LuaAstNode, LuaChunk, LuaClosureExpr, LuaExpr, LuaSyntaxId, LuaSyntaxNode};
 use infer_cache_manager::InferCacheManager;
@@ -425,12 +425,61 @@ pub(crate) struct Reanalysis {
     /// which diagnostics went stale; see [`Self::wrap_up`].
     wrapped: bool,
     /// The files whose diagnostics went stale, once checked.
-    stale: Option<Vec<FileId>>,
+    stale: Option<Vec<(FileId, derivation::Parts)>>,
+}
+
+fn file_schedule_tiers(db: &DbIndex) -> std::sync::Arc<[u8]> {
+    let module_index = db.get_module_index();
+    let vfs = db.get_vfs();
+    let file_ids = vfs.get_all_file_ids();
+    let max_id = file_ids
+        .iter()
+        .map(|file_id| file_id.id as usize)
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut tiers = vec![5u8; max_id];
+    for file_id in file_ids {
+        let workspace_kind = module_index
+            .get_workspace_id(file_id)
+            .map(|id| module_index.get_workspace_kind(id));
+        let tier = match workspace_kind {
+            Some(crate::WorkspaceKind::Std) => 0,
+            Some(crate::WorkspaceKind::Library | crate::WorkspaceKind::Remote) => 1,
+            _ => match vfs.get_file_path(&file_id) {
+                Some(path) => {
+                    let normalized = path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    let file_name = normalized.rsplit('/').next().unwrap_or("");
+                    if normalized.contains("/lua/includes/") {
+                        2
+                    } else if normalized.contains("/gamemodes/base/") {
+                        3
+                    } else if normalized.contains("/gamemodes/sandbox/")
+                        || normalized.contains("/lua/autorun/")
+                        || normalized.contains("/lua/derma/")
+                        || file_name == "shared.lua"
+                        || file_name.starts_with("sh_")
+                    {
+                        4
+                    } else {
+                        5
+                    }
+                }
+                None => 5,
+            },
+        };
+        tiers[file_id.id as usize] = tier;
+    }
+    tiers.into()
 }
 
 impl Reanalysis {
     /// Starts re-analysing `file_ids`: rebuilds their source layers and
     /// queues their derivations and whatever read a fact that moved.
+    /// `keeps_code`: `edits` only move the code the files held. `standing`:
+    /// the statements they leave with the rules they had.
     pub(crate) fn begin(
         db: &mut DbIndex,
         file_ids: Vec<FileId>,
@@ -438,10 +487,29 @@ impl Reanalysis {
         schedule: engine::Schedule,
         mut scopes: ScopesCache,
         interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        keeps_code: bool,
+        standing: Vec<(FileId, Vec<crate::vfs::StandingStatement>)>,
     ) -> Self {
-        let mut engine = engine::Engine::new(edits, schedule);
+        let tiers = (schedule == engine::Schedule::Canonical && file_ids.len() >= 16)
+            .then(|| file_schedule_tiers(db));
+        let mut engine = engine::Engine::with_file_tiers(edits, schedule, tiers);
         engine.interrupt_with(interrupt);
-        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, HashSet::default());
+        // Queries computed since the last run read the index as it stood
+        // before these edits.
+        let pending = engine::file_queries(db).into_iter().collect();
+        engine.note_edits(db);
+        if db.reader_graph().has_diagnostics() {
+            engine.note_touched();
+        }
+        // Scopes are dropped with the config they were resolved under.
+        if scopes.0.is_some() {
+            if keeps_code {
+                engine.compare_with_before();
+            } else {
+                engine.compare_standing(standing);
+            }
+        }
+        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, pending);
         let mut reanalysis = Self {
             engine,
             pass,
@@ -466,15 +534,16 @@ impl Reanalysis {
         edits: derivation::EditMaps,
     ) {
         // What a pending pass's rebuild moved follows these edits with what
-        // this rebuild moves.
-        let pending = match &mut self.pass {
+        // this rebuild moves, as does what queries computed since moved.
+        let mut pending = match &mut self.pass {
             Some(Pass::Replaced { touched, .. }) => std::mem::take(touched),
             _ => HashSet::default(),
         };
+        pending.extend(engine::file_queries(db));
         self.wrapped = false;
         self.stale = None;
         refresh_payload_refs(db, self.engine.payload_holders());
-        self.engine.take_edits(edits);
+        self.engine.take_edits(db, edits);
         if let Some(pass) = start_pass(db, &mut self.engine, file_ids, &mut self.scopes, pending) {
             self.pass = Some(pass);
             self.access_paths = crate::semantic::AccessPaths::default();
@@ -509,8 +578,7 @@ impl Reanalysis {
             if let Some(Pass::Open(recipes)) = self.pass.take() {
                 let recipes = std::sync::Arc::into_inner(recipes)
                     .expect("no superstep's tasks outlive their pass");
-                use rayon::prelude::*;
-                recipes.into_memos().into_par_iter().for_each(drop);
+                crate::par::for_each(recipes.into_memos().into_values().collect(), drop);
             }
             let stale = self.engine.take_stale_sources();
             crate::semantic::stop_keeping_access_paths();
@@ -552,7 +620,6 @@ impl Reanalysis {
         self.engine.flush_slot_notifications(db);
         self.stage = db.analysis_stage();
         db.set_analysis_stage(derivation::AnalysisStage::Closed);
-        crate::profile::phase("reanalyze: flush", || db.flush_inference_derived_state());
     }
 
     /// Has a slice that ends with a worker superstep due leave its tasks to
@@ -561,12 +628,12 @@ impl Reanalysis {
         self.engine.detach_supersteps();
     }
 
-    /// The superstep whose tasks the last slice left to run outside it, with
-    /// the recipes they evaluate by: run them while readers share the index
-    /// and hand the superstep back with [`Self::restore_detached`].
+    /// The work the last slice left to run outside it, with the recipes a
+    /// superstep's tasks evaluate by: run it while readers share the index and
+    /// hand it back with [`Self::restore_detached`].
     pub(crate) fn take_detached(
         &mut self,
-    ) -> Option<(engine::Superstep, std::sync::Arc<derive::Recipes>)> {
+    ) -> Option<(engine::Detached, std::sync::Arc<derive::Recipes>)> {
         let Some(Pass::Open(recipes)) = &self.pass else {
             return None;
         };
@@ -574,16 +641,21 @@ impl Reanalysis {
         Some((self.engine.take_detached()?, recipes))
     }
 
-    pub(crate) fn restore_detached(&mut self, superstep: engine::Superstep) {
-        self.engine.restore_detached(superstep);
+    pub(crate) fn restore_detached(&mut self, detached: engine::Detached) {
+        self.engine.restore_detached(detached);
     }
 
     pub(crate) fn has_detached(&self) -> bool {
         self.engine.has_detached()
     }
 
-    /// Installs the tasks of a superstep left to run outside the slices, so
-    /// the index can be written.
+    /// Whether installing the detached work writes the index.
+    pub(crate) fn has_detached_superstep(&self) -> bool {
+        self.engine.has_detached_superstep()
+    }
+
+    /// Installs the work left to run outside the slices, so the index can be
+    /// written.
     pub(crate) fn install_detached(&mut self, db: &mut DbIndex) {
         if self.has_detached() {
             self.run(db, engine::Slice::Evaluations(0));
@@ -641,16 +713,15 @@ impl Reanalysis {
         self.wrapped && self.stale.is_none()
     }
 
-    /// The files to check for stale diagnostics off the session's lock, when
-    /// the check is due; [`Self::keep_stale`] takes the result.
-    pub(crate) fn stale_check_files(&self) -> Option<Vec<FileId>> {
-        self.needs_stale_check()
-            .then(|| self.engine.diagnosed_files())
+    /// The check for stale diagnostics to run off the session's lock, when it
+    /// is due; [`Self::keep_stale`] takes the result.
+    pub(crate) fn stale_check(&self) -> Option<StaleCheck> {
+        self.needs_stale_check().then(|| self.engine.stale_check())
     }
 
     /// Keeps `stale`, checked on the wrapped-up index, unless a check landed
     /// meanwhile.
-    pub(crate) fn keep_stale(&mut self, db: &DbIndex, stale: Vec<FileId>) {
+    pub(crate) fn keep_stale(&mut self, db: &DbIndex, stale: Vec<(FileId, derivation::Parts)>) {
         if self.needs_stale_check() {
             self.engine.note_stale_diagnostics(db, &stale);
             self.stale = Some(stale);
@@ -663,7 +734,7 @@ impl Reanalysis {
         graph: &derivation::ReaderGraph,
     ) {
         if let Some(stale) = &mut self.stale {
-            stale.retain(|file| {
+            stale.retain(|(file, _)| {
                 part.binary_search_by_key(file, |(id, _)| id.file_id)
                     .ok()
                     .is_none_or(|index| {
@@ -673,29 +744,44 @@ impl Reanalysis {
         }
     }
 
-    /// Checks which files' diagnostics went stale, on the wrapped-up index.
-    pub(crate) fn check_stale(&mut self, db: &DbIndex) {
+    /// Checks which files' diagnostics went stale, on the wrapped-up index;
+    /// `reported` as [`StaleCheck::run`] takes it.
+    pub(crate) fn check_stale(&mut self, db: &DbIndex, reported: &HashSet<FileId>) {
         if self.stale.is_none() {
             self.stale = Some(crate::profile::phase(
                 "reanalyze: stale diagnostics",
-                || self.engine.stale_diagnostics(db),
+                || self.engine.stale_diagnostics(db, reported),
             ));
         }
     }
 
     /// Wraps up a settled re-analysis.
-    pub(crate) fn finish(mut self, db: &mut DbIndex) -> Reanalysed {
+    pub(crate) fn finish(mut self, db: &mut DbIndex, reported: &HashSet<FileId>) -> Reanalysed {
         self.wrap_up(db);
-        self.check_stale(db);
+        self.check_stale(db, reported);
+        let stale = self.stale.take().unwrap_or_default();
+        for (file_id, parts) in &stale {
+            db.reader_graph_mut().foreign_facts_moved(*file_id, *parts);
+        }
         let evaluated_files = self.engine.evaluated_files();
         if evaluated_files.len() >= 64 {
             db.reader_graph_mut().shrink_reader_sets();
+            db.reader_graph_mut().clear_fingerprint_cache();
+            let main_files: HashSet<FileId> = db
+                .get_module_index()
+                .get_main_workspace_file_ids()
+                .into_iter()
+                .collect();
+            let _evicted = db
+                .get_vfs_mut()
+                .evict_cold_trees(|id| main_files.contains(id));
         } else {
             db.reader_graph_mut().clear_stamps_if_settled();
         }
+        db.reader_graph_mut().forget_edits();
         let touched_keys = self.engine.take_touched_keys();
         Reanalysed {
-            stale_diagnostics: self.stale.take().unwrap_or_default(),
+            stale_diagnostics: stale.into_iter().map(|(file_id, _)| file_id).collect(),
             evaluated_files,
             stats: self.engine.stats().clone(),
             scopes: self.scopes,
@@ -764,16 +850,13 @@ fn start_pass(
         .copied()
         .filter(|file_id| repathed.binary_search(file_id).is_err())
         .collect::<Vec<_>>();
-    // Queries computed since the last run read the index as it stood before
-    // the rebuild moves it.
-    let mut moved = pending;
-    moved.extend(engine::file_queries(db));
+    engine.note_unchecked_outputs(db, &replaced);
     engine.replacing(&replaced);
     engine.note_rebuilt(&file_ids);
     engine.prioritise(&file_ids);
     crate::profile::memory::checkpoint("before the source layer");
     let touched = crate::profile::phase("reanalyze: replace files", || {
-        replace_files(db, engine, &replaced, &repathed, &scopes, moved)
+        replace_files(db, engine, &replaced, &repathed, &scopes, pending)
     });
     crate::profile::memory::checkpoint("after the source layer");
     db.reader_graph_mut().forget_fingerprints();
@@ -886,7 +969,6 @@ fn unkept_foreign_outputs(
     replaced: &HashSet<FileId>,
     live_files: &HashSet<FileId>,
 ) -> HashMap<derivation::DerivationId, HashSet<FileId>> {
-    use rayon::prelude::*;
     let mut producers = foreign
         .iter()
         .flatten()
@@ -895,19 +977,17 @@ fn unkept_foreign_outputs(
         .collect::<Vec<_>>();
     producers.sort_unstable();
     producers.dedup();
-    producers
-        .into_par_iter()
-        .map(|producer| {
-            let unkept = db
-                .reader_graph()
-                .outputs_of(producer)
-                .filter(|key| !key.keeps_foreign_contributions())
-                .filter_map(|key| key.owning_file())
-                .filter(|file_id| live_files.contains(file_id))
-                .collect::<HashSet<_>>();
-            (producer, unkept)
-        })
-        .collect()
+    let unkept = crate::par::map(producers, |producer| {
+        let unkept = db
+            .reader_graph()
+            .outputs_of(producer)
+            .filter(|key| !key.keeps_foreign_contributions())
+            .filter_map(|key| key.owning_file())
+            .filter(|file_id| live_files.contains(file_id))
+            .collect::<HashSet<_>>();
+        (producer, unkept)
+    });
+    unkept.into_iter().collect()
 }
 
 /// Forgets `file_ids`' derivations and facts, rebuilds the live ones' source
@@ -996,6 +1076,17 @@ fn replace_files(
                 }),
         );
     }
+    let any_existing = file_ids.iter().any(|file_id| {
+        db.reader_graph()
+            .derivations_of_file(*file_id)
+            .next()
+            .is_some()
+    });
+    if any_existing {
+        let owned_read = db.reader_graph_mut().file_owned_read_keys(&replaced);
+        touched.extend(owned_read.iter().cloned());
+        outputs.extend(owned_read);
+    }
     // A key read out of a removed output held, before the removal, what its
     // base did: its readers count against that, as the base's do.
     let derived = outputs
@@ -1005,15 +1096,28 @@ fn replace_files(
         .collect::<Vec<_>>();
     outputs.extend(derived);
     let outputs = outputs.into_iter().collect::<Vec<_>>();
-    let fingerprints = {
-        use rayon::prelude::*;
-        outputs
-            .par_iter()
-            .map(|key| db.fact_fingerprint(key))
-            .collect::<Vec<_>>()
-    };
-    for (key, fingerprint) in outputs.into_iter().zip(fingerprints) {
-        engine.note_removed_output(key, fingerprint);
+    let fingerprints = crate::par::map_ref(&outputs, 1, |key| db.fact_fingerprint(key));
+    engine.note_removed_outputs(outputs.into_iter().zip(fingerprints));
+    let kept_in_place = repathed.is_empty()
+        && live_files.len() == file_ids.len()
+        && file_ids.iter().all(|file_id| {
+            db.reader_graph()
+                .derivations_of_file(*file_id)
+                .next()
+                .is_some()
+        });
+    let removed = file_ids
+        .iter()
+        .flat_map(|file_id| db.reader_graph().derivations_of_file(*file_id))
+        .collect::<Vec<_>>();
+    if !kept_in_place {
+        engine.forget_before();
+        engine.forget_standing();
+    }
+    engine.note_split_loops(db, removed.iter().copied());
+    if kept_in_place {
+        engine.note_reads_before(db, removed.iter().copied());
+        engine.note_standing(db, removed);
     }
     let removed = db.reader_graph_mut().remove_files(file_ids);
     for file_id in file_ids
@@ -1052,6 +1156,10 @@ fn replace_files(
             registered.is_some() && registered != current.as_deref()
         })
         .collect::<HashSet<_>>();
+    if !moved.is_empty() {
+        engine.forget_before();
+        engine.forget_standing();
+    }
     let _recording = derivation::begin(derivation::DerivationId::workspace(
         derivation::DerivationKind::Source,
     ));
@@ -1143,6 +1251,12 @@ fn replace_files(
     let total = registered.len();
     crate::progress::enter_phase("Collecting declarations", total, "files");
     let mut declared = Vec::with_capacity(total);
+    let can_prune_touched =
+        before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
+    let mut declared_outputs = 0usize;
+    // How many files' own outputs are down to their hashes. Past the limit only
+    // what something reads is touched, and the reader graph tells that.
+    let mut hashed = 0;
     let mut registered = registered.into_iter();
     loop {
         let declaring = registered.by_ref().take(batch).collect::<Vec<_>>();
@@ -1154,27 +1268,54 @@ fn replace_files(
             .map(|(file_id, _)| *file_id)
             .collect::<Vec<_>>();
         debug_assert!(!derivation::recording(), "declarations walk unrecorded");
-        let walks = crate::profile::phase("declaration walks", || {
+        let mut walks = crate::profile::phase("declaration walks", || {
             parallel::map_files_collect(db, &file_ids, |db, file_id| {
                 decl::walk_file(db, file_id, scopes)
             })
         });
-        for ((file_id, evaluation), walk) in declaring.into_iter().zip(walks) {
-            declared.push((
-                file_id,
-                declare_source(db, file_id, evaluation, scopes, walk),
-            ));
+        let file_names = walks
+            .iter_mut()
+            .map(decl::DeclWalk::take_names)
+            .collect::<Vec<_>>();
+        let mut names = db.get_reference_index_mut().take_names();
+        parallel::beside(
+            !parallel::runs_inline(file_ids.len()),
+            || {
+                crate::profile::phase("reference name writes", || {
+                    for (file_id, file_names) in file_names {
+                        names.file(file_id, file_names);
+                    }
+                })
+            },
+            || {
+                for ((file_id, evaluation), walk) in declaring.into_iter().zip(walks) {
+                    let (evaluation, context) =
+                        declare_source(db, file_id, evaluation, scopes, walk);
+                    declared_outputs += evaluation.outputs().count();
+                    declared.push((file_id, evaluation, context, Vec::new()));
+                }
+            },
+        );
+        db.get_reference_index_mut().restore_names(names);
+        if can_prune_touched && declared_outputs > MAX_TOUCHED_OUTPUTS {
+            for (_, evaluation, _, own) in &mut declared[hashed..] {
+                *own = evaluation.take_own_source_outputs();
+            }
+            hashed = declared.len();
         }
         crate::progress::advance_current_phase(declared.len(), total, "files");
     }
+    crate::profile::memory::checkpoint("after the declarations");
     crate::progress::enter_phase("Reading annotations", total, "files");
     let mut documented_count = 0;
     let mut changed = Vec::new();
-    let mut pending_graph_replaces = Vec::with_capacity(total);
-    let mut pending_outputs_for_touched = Vec::new();
-    let can_prune_touched =
-        before.is_none() && !db.reader_graph().has_diagnostics() && !engine.has_edits_to_apply();
+    let mut pending_records = Vec::with_capacity(total);
+    let mut pending_outputs = Vec::new();
+    let files_batches = hashed > 0;
     let mut total_source_outputs = 0usize;
+    let mut rebuilt_source_types: HashMap<FileId, HashSet<crate::LuaTypeOwner>> =
+        HashMap::default();
+    let track_rebuilt_types = engine.has_edits_to_apply();
     // Each batch's tails are computed together on the pool, outside every
     // recording evaluation, then published file by file in canonical order.
     let mut declared = declared.into_iter();
@@ -1185,54 +1326,63 @@ fn replace_files(
         }
         let file_ids = documented
             .iter()
-            .map(|(file_id, _)| *file_id)
+            .map(|(file_id, ..)| *file_id)
             .collect::<Vec<_>>();
         debug_assert!(!derivation::recording(), "source tails compute unrecorded");
         let tails = crate::profile::phase("source tails", || {
             parallel::map_files_collect(db, &file_ids, source_tail)
         });
         documented_count += documented.len();
-        for ((file_id, (evaluation, context)), tail) in documented.into_iter().zip(tails) {
-            let (moved, output_count, derivations, graph_replace) =
+        for ((file_id, evaluation, context, own), tail) in documented.into_iter().zip(tails) {
+            let (moved, output_count, derivations, (id, reads, all_outputs)) =
                 document_source(db, file_id, evaluation, context, tail);
-            total_source_outputs += output_count;
-            if can_prune_touched && total_source_outputs > 32_768 {
+            total_source_outputs += output_count + own.len();
+            if can_prune_touched && total_source_outputs > MAX_TOUCHED_OUTPUTS {
                 engine.overflow_touched_keys();
             }
             touched.extend(moved);
             changed.extend(derivations);
-            pending_outputs_for_touched.push(graph_replace.2.clone());
-            pending_graph_replaces.push(graph_replace);
+            if track_rebuilt_types {
+                let entry = rebuilt_source_types.entry(file_id).or_default();
+                for key in &all_outputs {
+                    if let Some(owner) = key.key().as_type_owner() {
+                        entry.insert(owner);
+                    }
+                }
+            }
+            pending_outputs.push(all_outputs);
+            pending_records.push((id, reads, own));
+        }
+        if files_batches {
+            file_sources(db, std::mem::take(&mut pending_records), &pending_outputs);
+            pending_outputs.clear();
         }
         crate::progress::advance_current_phase(documented_count, total, "files");
     }
-    crate::profile::phase("replace: graph batch", || {
-        db.reader_graph_mut().replace_batch(pending_graph_replaces)
-    });
-    if !can_prune_touched || total_source_outputs <= 32_768 {
-        for outputs in pending_outputs_for_touched {
+    file_sources(db, pending_records, &pending_outputs);
+    if !can_prune_touched || total_source_outputs <= MAX_TOUCHED_OUTPUTS {
+        for outputs in pending_outputs {
             touched.extend(outputs);
         }
     } else {
-        use rayon::prelude::*;
-        let graph = db.reader_graph();
-        let live_touched: Vec<derivation::HashedKey> = pending_outputs_for_touched
-            .into_par_iter()
-            .flat_map_iter(|outputs| outputs.into_iter())
-            .filter(|key| graph.has_readers_or_derived(key))
-            .collect();
-        touched.extend(live_touched);
+        touched.extend(db.reader_graph().live_source_outputs(&live_files));
     }
     engine.changed_all(changed);
     let edits = engine.edits_to_apply();
     if let Some(edits) = &edits {
         engine.follow_removed_outputs(edits);
         touched = crate::profile::phase("reanalyze: follow edits", || {
-            follow_edits(db, engine, edits, touched)
+            follow_edits(db, engine, edits, touched, &rebuilt_source_types)
         });
     }
     if let Some(before) = before {
-        engine.compare_diagnostic_writes(db, &before, &touched, edits.as_ref());
+        // The live files' own revisions moved as their derivations went.
+        let elsewhere = touched.iter().filter(|key| {
+            key.owning_file()
+                .is_none_or(|owner| !live_files.contains(&owner))
+        });
+        engine.compare_diagnostic_writes(db, &before, elsewhere, edits.as_ref());
+        drop_apart(before);
     }
     for kind in derive::WORKSPACE_DERIVATIONS {
         let id = derivation::DerivationId::workspace(kind);
@@ -1252,6 +1402,7 @@ fn follow_edits(
     engine: &mut engine::Engine,
     edits: &derivation::EditMaps,
     touched: HashSet<derivation::HashedKey>,
+    rebuilt_source_types: &HashMap<FileId, HashSet<crate::LuaTypeOwner>>,
 ) -> HashSet<derivation::HashedKey> {
     let mut files = edits.files().collect::<Vec<_>>();
     files.sort();
@@ -1278,7 +1429,7 @@ fn follow_edits(
             derivation::DerivationKind::Source,
         ));
         let lost = crate::profile::phase("follow edits: remap indexes", || {
-            crate::remap_into_file(db, &remap)
+            crate::remap_into_file_with_rebuilt(db, &remap, rebuilt_source_types.get(&file_id))
         });
         let remap_writes = derivation::end();
         remapped.extend(remap_writes.moved().cloned());
@@ -1369,11 +1520,41 @@ fn refresh_payload_refs(db: &mut DbIndex, holders: impl Iterator<Item = FileId>)
 }
 
 fn rerun(engine: &mut engine::Engine, id: derivation::DerivationId) {
+    let id = id.evaluator();
     match id.kind {
         derivation::DerivationKind::Source => engine.source_stale(id.file_id),
         derivation::DerivationKind::Diagnostics => engine.check_diagnostics(id.file_id),
         _ => engine.changed(id),
     }
+}
+
+/// The most facts [`replace_files`] reports touched whether or not anything
+/// reads them.
+const MAX_TOUCHED_OUTPUTS: usize = 32_768;
+
+/// Files the records of ended source evaluations, each with the outputs at its
+/// place in `outputs`.
+fn file_sources(
+    db: &mut DbIndex,
+    records: Vec<(
+        derivation::DerivationId,
+        Vec<(derivation::HashedKey, derivation::Fingerprint)>,
+        Vec<u32>,
+    )>,
+    outputs: &[Vec<derivation::HashedKey>],
+) {
+    crate::profile::phase("replace: graph batch", || {
+        let records = records
+            .into_iter()
+            .zip(outputs)
+            .map(|((id, reads, own), outputs)| derivation::SourceRecord {
+                id,
+                reads,
+                outputs,
+                own,
+            });
+        db.reader_graph_mut().replace_batch(records);
+    });
 }
 
 /// The first stage of `file_id`'s source layer: module registration.
@@ -1398,7 +1579,8 @@ fn register_source(db: &mut DbIndex, file_id: FileId) -> derivation::Evaluation 
     evaluation
 }
 
-/// The second stage of a file's source layer: declarations.
+/// The second stage of a file's source layer: declarations. The names its
+/// references are filed under are its caller's to write.
 fn declare_source(
     db: &mut DbIndex,
     file_id: FileId,
@@ -1433,6 +1615,7 @@ struct SourceTail {
     role_mentions: Option<Arc<[smol_str::SmolStr]>>,
     syntax_derivations: Vec<derivation::DerivationId>,
     static_table_fields: Vec<derive::SourceTableField>,
+    member_realm_ranges: Option<Vec<crate::GmodRealmRange>>,
 }
 
 /// `file_id`'s source tail, once every file has declared. Reads only facts of
@@ -1452,6 +1635,7 @@ fn source_tail(db: &DbIndex, file_id: FileId) -> SourceTail {
         role_mentions: gmod::collect_role_mentions(db, file_id, &root),
         syntax_derivations,
         static_table_fields,
+        member_realm_ranges: gmod::collect_member_realm_ranges(db, file_id, &root),
     }
 }
 
@@ -1543,6 +1727,10 @@ fn document_source(
     }
     if let Some((summaries, fingerprint)) = tail.summaries {
         db.set_function_summaries(file_id, summaries, fingerprint);
+    }
+    if let Some(ranges) = tail.member_realm_ranges {
+        db.get_gmod_infer_index_mut()
+            .set_member_realm_ranges(file_id, ranges);
     }
     if let Some(mentions) = tail.role_mentions {
         db.set_role_mentions(file_id, mentions);

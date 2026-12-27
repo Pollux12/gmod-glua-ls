@@ -4,6 +4,9 @@ mod file_id;
 mod file_renames;
 mod file_uri_handler;
 mod loader;
+mod same_code;
+mod standing;
+mod text_memo;
 mod virtual_url;
 
 pub use collect_workspace_files::*;
@@ -18,15 +21,32 @@ use glua_parser::{
 pub(crate) use loader::normalize_path_for_ordering;
 pub use loader::{LuaFileInfo, load_workspace_files, read_file_with_encoding};
 use lsp_types::Uri;
-use rowan::NodeCache;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
+pub use standing::StandingStatement;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use text_memo::TextMemo;
+pub(crate) use text_memo::{ClosureTarget, FieldDefinitionSyntax};
 pub use virtual_url::VirtualUrlGenerator;
 
-use crate::compilation::analyzer::parallel::map_items_init;
+use crate::compilation::analyzer::parallel::map_items;
+use crate::db_index::derivation::Fingerprint;
 use crate::{Emmyrc, PositionMap, WorkspaceKind};
+
+/// What [`Vfs::take_staged`] took.
+#[derive(Debug)]
+pub struct TakenEdits {
+    /// Where each edit moved a file's positions, for the files that had text
+    /// before and still have it.
+    pub maps: Vec<(FileId, PositionMap)>,
+    /// Whether every text staged for the files asked for holds the code and
+    /// the annotations its file held before.
+    pub keeps_code: bool,
+    /// The top-level statements each edit leaves with the rules they had, for
+    /// the files whose trees, before and after it, were at hand.
+    pub standing: Vec<(FileId, Vec<StandingStatement>)>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Vfs {
@@ -42,6 +62,7 @@ pub struct Vfs {
     file_data: Vec<Option<Arc<FileContent>>>,
     line_index_map: FxHashMap<FileId, Arc<OnceLock<LineIndex>>>,
     tree_map: FxHashMap<FileId, Arc<OnceLock<LuaSyntaxTree>>>,
+    text_memos: FxHashMap<FileId, Arc<TextMemo>>,
     emmyrc: Option<Arc<Emmyrc>>,
     /// Monotonic counter bumped whenever file *content* (or existence) changes.
     /// Lets workspace-wide derived caches (e.g. the gmod helper registry) detect
@@ -133,6 +154,7 @@ impl Vfs {
             file_data: Vec::new(),
             line_index_map: FxHashMap::default(),
             tree_map: FxHashMap::default(),
+            text_memos: FxHashMap::default(),
             emmyrc: None,
             content_revision: 0,
             staged: FxHashMap::default(),
@@ -323,24 +345,20 @@ impl Vfs {
     /// the pool; callers then go through [`Vfs::set_file_content`].
     pub fn parse_concurrently(&self, texts: &[&str]) -> Option<Vec<(LuaSyntaxTree, LineIndex)>> {
         let emmyrc = self.emmyrc.as_ref()?;
-        map_items_init(texts, NodeCache::default, |node_cache, text| {
-            let tree = LuaParser::parse(text, emmyrc.get_parse_config(node_cache));
+        map_items(texts, |text| {
+            let tree = LuaParser::parse(text, emmyrc.get_parse_config());
             (tree, LineIndex::parse(text))
         })
     }
 
-    fn parse_tree(&self, text: &str) -> LuaSyntaxTree {
-        let mut node_cache = NodeCache::default();
-        let parse_config = self
-            .emmyrc
-            .as_ref()
-            .expect("emmyrc set")
-            .get_parse_config(&mut node_cache);
-        LuaParser::parse(text, parse_config)
+    fn parse_tree(&self, text: Arc<String>) -> LuaSyntaxTree {
+        let emmyrc = self.emmyrc.as_ref().expect("emmyrc set");
+        LuaParser::parse_shared(text, emmyrc.get_parse_config())
     }
 
-    fn parse(&self, text: &str) -> (LuaSyntaxTree, LineIndex) {
-        (self.parse_tree(text), LineIndex::parse(text))
+    fn parse(&self, text: Arc<String>) -> (LuaSyntaxTree, LineIndex) {
+        let line_index = LineIndex::parse(&text);
+        (self.parse_tree(text), line_index)
     }
 
     fn tree_for(&self, id: &FileId) -> Option<&LuaSyntaxTree> {
@@ -349,7 +367,7 @@ impl Vfs {
             return Some(tree);
         }
         let text = &self.file_data.get(id.id as usize)?.as_ref()?.content;
-        Some(cell.get_or_init(|| self.parse_tree(text)))
+        Some(cell.get_or_init(|| self.parse_tree(Arc::clone(text))))
     }
 
     fn line_index_for(&self, id: &FileId) -> Option<&LineIndex> {
@@ -361,8 +379,9 @@ impl Vfs {
         Some(cell.get_or_init(|| LineIndex::parse(text)))
     }
 
-    /// Stages `content` as `fid`'s newest text, replacing what an earlier
-    /// stage left untaken, which it hands back.
+    /// Stages `content` as `fid`'s newest text, held once with the tree parsed
+    /// from it, replacing what an earlier stage left untaken, which it hands
+    /// back.
     fn stage(
         &mut self,
         fid: FileId,
@@ -376,7 +395,13 @@ impl Vfs {
         if content.is_none() {
             self.deleted.insert(fid);
         }
+        let parsed = parsed.filter(|_| content.is_some());
         let content = content.map(|content| {
+            let content = parsed
+                .as_ref()
+                .map(|(tree, _)| tree.text())
+                .filter(|parsed| ***parsed == content)
+                .map_or_else(|| Arc::new(content), Arc::clone);
             Arc::new(FileContent {
                 content,
                 is_remote,
@@ -384,7 +409,6 @@ impl Vfs {
                 revision,
             })
         });
-        let parsed = parsed.filter(|_| content.is_some());
         self.staged.insert(fid, Staged { content, parsed })
     }
 
@@ -393,7 +417,7 @@ impl Vfs {
     pub fn set_file_content(&mut self, uri: &Uri, data: Option<String>) -> FileId {
         let fid = self.file_id(uri);
         log::debug!("file_id: {:?}, uri: {}", fid, uri.as_str());
-        let parsed = data.as_deref().map(|data| self.parse(data));
+        let parsed = data.clone().map(|data| self.parse(Arc::new(data)));
         self.stage(fid, data, parsed, false, None);
         fid
     }
@@ -449,7 +473,7 @@ impl Vfs {
     pub fn set_remote_file_content(&mut self, uri: &Uri, data: Option<String>) -> FileId {
         let fid = self.virtual_file_id(uri);
         log::debug!("virtual file_id: {:?}, uri: {}", fid, uri.as_str());
-        let parsed = data.as_deref().map(|data| self.parse(data));
+        let parsed = data.clone().map(|data| self.parse(Arc::new(data)));
         self.stage(fid, data, parsed, true, None);
         fid
     }
@@ -531,7 +555,7 @@ impl Vfs {
         };
         let parsed = reused
             .filter(|_| self.latest_content(&fid) == Some(&text))
-            .unwrap_or_else(|| self.parse(&text));
+            .unwrap_or_else(|| self.parse(Arc::new(text.clone())));
         self.stage(fid, Some(text), Some(parsed), false, None);
         Some(fid)
     }
@@ -568,7 +592,7 @@ impl Vfs {
     /// The newest of `file_id`'s text, staged or taken, for the code that
     /// stages edits; readers use [`Vfs::get_file_content`].
     pub fn latest_content(&self, file_id: &FileId) -> Option<&String> {
-        self.latest(file_id).map(|data| &data.content)
+        self.latest(file_id).map(|data| &*data.content)
     }
 
     /// The editor version of `file_id`'s newest text, staged or taken.
@@ -583,34 +607,60 @@ impl Vfs {
         }
     }
 
-    /// Makes the staged text of `file_ids` what readers see. Returns where
-    /// each one's edit moved its positions, for the files that had text
-    /// before and still have it.
-    pub fn take_staged(&mut self, file_ids: &[FileId]) -> Vec<(FileId, PositionMap)> {
+    /// Makes the staged text of `file_ids` what readers see.
+    pub fn take_staged(&mut self, file_ids: &[FileId]) -> TakenEdits {
+        let lexer_config = self
+            .emmyrc
+            .as_ref()
+            .map(|emmyrc| emmyrc.get_parse_config().lexer_config());
+        let taken = file_ids
+            .iter()
+            .filter_map(|file_id| Some((*file_id, self.staged.remove(file_id)?)))
+            .collect::<Vec<_>>();
+        let keeps_code = taken.iter().all(|(file_id, staged)| {
+            let old = self.file_data[file_id.id as usize].as_ref();
+            lexer_config
+                .zip(old.zip(staged.content.as_ref()))
+                .is_some_and(|(config, (old, new))| {
+                    same_code::holds_same_code(&old.content, &new.content, config)
+                })
+        });
         let mut maps = Vec::new();
-        for file_id in file_ids {
-            let Some(staged) = self.staged.remove(file_id) else {
-                continue;
-            };
+        let mut standing = Vec::new();
+        for (file_id, staged) in taken {
             let slot = &mut self.file_data[file_id.id as usize];
             if let (Some(old), Some(new)) = (slot.as_ref(), staged.content.as_ref()) {
-                maps.push((*file_id, PositionMap::new(&old.content, &new.content)));
+                let map = PositionMap::new(&old.content, &new.content);
+                if !keeps_code
+                    && let Some((new_tree, _)) = &staged.parsed
+                    && let Some(old_tree) = self.tree_map.get(&file_id).and_then(|tree| tree.get())
+                {
+                    let statements = standing::standing_statements(old_tree, new_tree, &map);
+                    standing.push((file_id, statements));
+                }
+                maps.push((file_id, map));
             }
             *slot = staged.content;
             match staged.parsed {
                 Some((tree, line_index)) => {
                     self.tree_map
-                        .insert(*file_id, Arc::new(OnceLock::from(tree)));
+                        .insert(file_id, Arc::new(OnceLock::from(tree)));
                     self.line_index_map
-                        .insert(*file_id, Arc::new(OnceLock::from(line_index)));
+                        .insert(file_id, Arc::new(OnceLock::from(line_index)));
+                    self.text_memos.insert(file_id, Arc::default());
                 }
                 None => {
-                    self.tree_map.remove(file_id);
-                    self.line_index_map.remove(file_id);
+                    self.tree_map.remove(&file_id);
+                    self.text_memos.remove(&file_id);
+                    self.line_index_map.remove(&file_id);
                 }
             }
         }
-        maps
+        TakenEdits {
+            maps,
+            keeps_code,
+            standing,
+        }
     }
 
     /// Applies `emmyrc`, parsing every held text again when it parses
@@ -637,17 +687,17 @@ impl Vfs {
                     continue;
                 }
                 if let Some(data) = self.file_data.get(id.id as usize).and_then(Option::as_ref) {
-                    taken.push((*id, data.content.as_str()));
+                    taken.push((*id, &data.content));
                 }
             }
             taken.sort_by_key(|(id, _)| *id);
-            let texts = taken.iter().map(|(_, text)| *text).collect::<Vec<_>>();
-            let trees = self.parse_concurrently(&texts).unwrap_or_else(|| {
-                texts
-                    .iter()
-                    .map(|text| self.parse(text))
-                    .collect::<Vec<_>>()
-            });
+            let trees = map_items(&taken, |(_, text)| self.parse_tree(Arc::clone(text)))
+                .unwrap_or_else(|| {
+                    taken
+                        .iter()
+                        .map(|(_, text)| self.parse_tree(Arc::clone(text)))
+                        .collect()
+                });
             (
                 taken.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
                 trees,
@@ -656,7 +706,10 @@ impl Vfs {
         for id in evicted_ids {
             self.tree_map.insert(id, Arc::new(OnceLock::new()));
         }
-        for (id, (tree, _)) in ids.into_iter().zip(trees) {
+        for memo in self.text_memos.values_mut() {
+            *memo = Arc::default();
+        }
+        for (id, tree) in ids.into_iter().zip(trees) {
             self.tree_map.insert(id, Arc::new(OnceLock::from(tree)));
         }
         let staged = self
@@ -664,7 +717,7 @@ impl Vfs {
             .iter()
             .filter_map(|(id, staged)| {
                 let content = staged.content.as_ref()?;
-                Some((*id, self.parse(&content.content)))
+                Some((*id, self.parse(Arc::clone(&content.content))))
             })
             .collect::<Vec<_>>();
         for (id, parsed) in staged {
@@ -679,7 +732,7 @@ impl Vfs {
         self.file_data
             .get(id.id as usize)?
             .as_ref()
-            .map(|data| &data.content)
+            .map(|data| &*data.content)
     }
 
     /// The fingerprint of `id`'s text, for [`FactKey::FileText`](crate::db_index::derivation::FactKey::FileText).
@@ -688,13 +741,15 @@ impl Vfs {
             self.file_data
                 .get(id.id as usize)
                 .and_then(Option::as_ref)
-                .map(|data| &data.content),
+                .map(|data| &*data.content),
         )
     }
 
     /// `id`'s syntax tree, for a caller that inspects only the top-level
     /// statement containing `range`: that statement is what it reads, not the
     /// whole file, so edits elsewhere in the file leave the read standing.
+    /// `None` when `range` reaches past the end of the file, as one an edit
+    /// removed can.
     pub fn syntax_tree_around(&self, id: &FileId, range: TextRange) -> Option<&LuaSyntaxTree> {
         self.syntax_tree_reading(id, range, top_level_statement)
     }
@@ -733,17 +788,67 @@ impl Vfs {
                 None => crate::db_index::derivation::note_file_read(*id),
             }
         }
-        Some(tree)
+        (usize::from(range.end()) <= tree.text().len()).then_some(tree)
     }
 
     /// The fingerprint of the statement at `site`, for
     /// [`FactKey::Syntax`](crate::db_index::derivation::FactKey::Syntax): its
     /// kind and text, and the kind and range of every node between it and the
     /// top-level block.
-    pub(crate) fn statement_fingerprint(
+    pub(crate) fn statement_fingerprint(&self, site: &InFiled<TextRange>) -> Fingerprint {
+        let memo = self
+            .text_memos
+            .get(&site.file_id)
+            .filter(|_| !crate::db_index::derivation::maps_back(site.file_id));
+        let compute = || self.compute_statement_fingerprint(site);
+        match memo {
+            Some(memo) => memo.statements.get_or_insert_with(site.value, compute),
+            None => compute(),
+        }
+    }
+
+    /// What `file_id`'s closure at `position` is bound to, for a caller whose
+    /// recorded reads already cover it.
+    pub(crate) fn closure_target(
         &self,
-        site: &InFiled<TextRange>,
-    ) -> crate::db_index::derivation::Fingerprint {
+        file_id: &FileId,
+        position: TextSize,
+    ) -> Option<ClosureTarget> {
+        self.text_memos
+            .get(file_id)?
+            .closure_targets
+            .get_or_insert_with(position, || {
+                ClosureTarget::of(&self.tree_for(file_id)?.get_chunk_node(), position)
+            })
+    }
+
+    /// What the syntax around the dynamic field defined at `definition` says
+    /// of it: a read of the innermost statement there.
+    pub(crate) fn field_definition_syntax(
+        &self,
+        definition: &InFiled<TextRange>,
+    ) -> FieldDefinitionSyntax {
+        let file_id = definition.file_id;
+        let Some(memo) = self.text_memos.get(&file_id) else {
+            return FieldDefinitionSyntax::default();
+        };
+        let (statement, syntax) =
+            memo.field_definitions
+                .get_or_insert_with(definition.value, || {
+                    self.tree_for(&file_id)
+                        .map(|tree| FieldDefinitionSyntax::of(tree, definition))
+                        .unwrap_or_default()
+                });
+        match statement {
+            Some(statement) => {
+                crate::db_index::derivation::note_syntax_read(file_id, statement);
+            }
+            None => crate::db_index::derivation::note_file_read(file_id),
+        }
+        syntax
+    }
+
+    fn compute_statement_fingerprint(&self, site: &InFiled<TextRange>) -> Fingerprint {
         let statement = self
             .tree_for(&site.file_id)
             .and_then(|tree| statement_around(tree, site.value))
@@ -851,6 +956,8 @@ impl Vfs {
         self.tree_for(id)
     }
 
+    /// `id`'s syntax tree, for a caller whose recorded reads already cover what
+    /// it takes from the tree.
     pub(crate) fn syntax_tree_unread(&self, id: &FileId) -> Option<&LuaSyntaxTree> {
         self.tree_for(id)
     }
@@ -953,6 +1060,7 @@ impl Vfs {
         self.file_data.clear();
         self.line_index_map.clear();
         self.tree_map.clear();
+        self.text_memos.clear();
         self.staged.clear();
         self.deleted.clear();
         self.left_paths.clear();
@@ -962,7 +1070,7 @@ impl Vfs {
 
 #[derive(Debug, Clone)]
 struct FileContent {
-    content: String,
+    content: Arc<String>,
     is_remote: bool,
     version: Option<i32>,
     /// The content revision this text was set at.
@@ -975,16 +1083,13 @@ mod tests {
 
     use glua_parser::{LineIndex, LuaParser};
     use lsp_types::Uri;
-    use rowan::NodeCache;
 
     use crate::Emmyrc;
 
     use super::Vfs;
 
     fn parse_lua(text: &str) -> (glua_parser::LuaSyntaxTree, LineIndex) {
-        let mut node_cache = NodeCache::default();
-        let emmyrc = Emmyrc::default();
-        let parse_config = emmyrc.get_parse_config(&mut node_cache);
+        let parse_config = Emmyrc::default().get_parse_config();
         (LuaParser::parse(text, parse_config), LineIndex::parse(text))
     }
 
@@ -1097,7 +1202,7 @@ mod tests {
         );
         assert!(vfs.has_untaken_edit(&file_id));
 
-        let maps = vfs.take_staged(&[file_id]);
+        let maps = vfs.take_staged(&[file_id]).maps;
         assert_eq!(maps.len(), 1, "one map from the taken text to the newest");
         assert_eq!(
             read(&vfs),
@@ -1134,7 +1239,7 @@ mod tests {
         assert!(vfs.get_syntax_tree(&file_id).is_some());
         assert_eq!(vfs.latest_content(&file_id), None);
 
-        assert!(vfs.take_staged(&[file_id]).is_empty());
+        assert!(vfs.take_staged(&[file_id]).maps.is_empty());
         assert!(vfs.get_syntax_tree(&file_id).is_none());
         assert_eq!(vfs.get_file_content(&file_id), None);
     }
@@ -1231,8 +1336,7 @@ mod tests {
     /// VFS ownership drops a guard-tripped tree safely on a production-sized
     /// (2 MB) thread. Drives the real replace/remove/stale/deferred entries —
     /// not a synthetic drop call — so the LSP/VFS boundary teardown is what is
-    /// exercised. Rowan frees green nodes iteratively, so every ordinary drop
-    /// below is O(1) stack.
+    /// exercised.
     #[test]
     fn deep_tree_vfs_replace_and_remove_drop_safely_on_small_stack() {
         fn deep_blocks(depth: usize) -> String {
@@ -1389,8 +1493,8 @@ mod tests {
                 concurrent.get_syntax_tree(&id).expect("concurrent tree"),
             );
             assert_eq!(
-                expected.get_red_root().green(),
-                actual.get_red_root().green()
+                format!("{:#?}", expected.get_red_root()),
+                format!("{:#?}", actual.get_red_root())
             );
             assert_eq!(
                 format!("{:?}", expected.get_errors()),
@@ -1403,14 +1507,8 @@ mod tests {
         }
     }
 
-    /// VFS `set_file_content` (real parse through the shared `NodeCache`)
-    /// followed by `clear` and by VFS destruction must drop safely on a
-    /// production-sized (2 MB) thread — including a red root retained past
-    /// `clear`, whose final release previously aborted in recursive `GreenNode`
-    /// destruction. Rowan now frees green nodes iteratively, so the retained
-    /// red, the cleared trees, the dropped `NodeCache`, and the destroyed VFS
-    /// below are all safe on this 2 MB stack; join-based like the existing
-    /// 2 MB test.
+    /// A deep tree drops on a production-sized (2 MB) thread wherever its last
+    /// holder goes: a node held past `clear`, or the VFS itself.
     #[test]
     fn deep_tree_vfs_clear_and_destroy_drop_safely_on_small_stack() {
         fn deep_blocks(depth: usize) -> String {
@@ -1441,8 +1539,6 @@ mod tests {
                         .any(|error| error.message.contains("too deeply nested")),
                     "deep blocks must trip the stack reserve guard"
                 );
-                // Retain a red root past `clear`: the trees are gone but the
-                // green stays pinned until this last red dies below.
                 let red = vfs
                     .get_syntax_tree(&file_id)
                     .expect("deep file must have a tree")
@@ -1450,8 +1546,6 @@ mod tests {
                 vfs.clear();
                 drop(red);
 
-                // And the destruction path: `Vfs` has no `Drop` impl, so every
-                // tree and the whole `NodeCache` release inline here on 2 MB.
                 let mut vfs = new_vfs();
                 vfs.set_file_content(&uri, Some(deep.clone()));
                 drop(vfs);
@@ -1517,7 +1611,7 @@ mod tests {
         assert_eq!(vfs.file_set_fingerprint(), fp_before);
         assert!(vfs.tree_map[&fid_b].get().is_none());
 
-        // Reading tree, document, or statement fingerprint lazily reparses.
+        // Reading tree or document lazily reparses.
         let doc = vfs.get_document(&fid_b).expect("document");
         assert_eq!(doc.get_text(), text_b);
         assert!(vfs.line_index_map[&fid_b].get().is_some());
@@ -1551,5 +1645,67 @@ mod tests {
                 .to_string(),
             text_b
         );
+    }
+
+    #[test]
+    fn what_a_text_was_derived_to_outlives_its_tree_but_not_the_text() {
+        use crate::db_index::derivation::{EditMaps, fingerprint_before_edits};
+
+        let mut vfs = new_vfs();
+        let uri: Uri = "file:///a.lua".parse().expect("valid uri");
+        let old = "function Old() end\nBox.field = 1\n";
+        let new = "function Renewed() end\nBox.field = 1\n";
+        let at = |text: &str, part: &str| {
+            let start = text.find(part).expect("part") as u32;
+            rowan::TextRange::at(start.into(), (part.len() as u32).into())
+        };
+        let closure = |text: &str| {
+            let start = text.find("()").expect("params") as u32;
+            rowan::TextSize::new(start)
+        };
+        let fid = vfs.set_file_content(&uri, Some(old.to_string()));
+        vfs.take_staged(&[fid]);
+        let assignment = |text: &str| super::InFiled::new(fid, at(text, "Box.field = 1"));
+        let field = |text: &str| super::InFiled::new(fid, at(text, "field"));
+        let bound_to = |vfs: &Vfs, text: &str| match vfs.closure_target(&fid, closure(text)) {
+            Some(super::ClosureTarget::Name { name, .. }) => name.to_string(),
+            target => panic!("a named closure, not {target:?}"),
+        };
+
+        let before = vfs.statement_fingerprint(&assignment(old));
+        let definition = vfs.field_definition_syntax(&field(old));
+        assert!(definition.member_id.is_some());
+        assert_eq!(
+            definition.enclosing_assign_range,
+            Some(assignment(old).value)
+        );
+        assert_eq!(bound_to(&vfs, old), "Old");
+
+        vfs.evict_cold_trees(|_| false);
+        assert_eq!(vfs.statement_fingerprint(&assignment(old)), before);
+        assert_eq!(vfs.field_definition_syntax(&field(old)), definition);
+        assert_eq!(bound_to(&vfs, old), "Old");
+        assert!(vfs.tree_map[&fid].get().is_none());
+
+        vfs.set_file_content(&uri, Some(new.to_string()));
+        let edits = EditMaps::new(vfs.take_staged(&[fid]).maps);
+        assert_eq!(bound_to(&vfs, new), "Renewed");
+        assert_ne!(vfs.field_definition_syntax(&field(new)), definition);
+        // The old position names no statement now, and the statement that
+        // moved is the one it was only with the edit mapped back.
+        assert_ne!(vfs.statement_fingerprint(&assignment(old)), before);
+        assert_ne!(vfs.statement_fingerprint(&assignment(new)), before);
+        assert_eq!(
+            fingerprint_before_edits(&edits, || vfs.statement_fingerprint(&assignment(new))),
+            before
+        );
+        assert_ne!(vfs.statement_fingerprint(&assignment(new)), before);
+
+        vfs.set_file_content(&uri, None);
+        vfs.take_staged(&[fid]);
+        assert_eq!(vfs.closure_target(&fid, closure(new)), None);
+        vfs.set_file_content(&uri, Some(old.to_string()));
+        vfs.take_staged(&[fid]);
+        assert_eq!(vfs.statement_fingerprint(&assignment(old)), before);
     }
 }

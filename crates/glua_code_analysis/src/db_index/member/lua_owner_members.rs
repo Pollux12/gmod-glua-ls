@@ -1,8 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::FxHashMap as HashMap;
-
 use super::member_id_sort_key;
+use crate::db_index::cow_map::CowMap;
 use crate::db_index::cow_shards::Merged;
 use crate::db_index::derivation::{Fingerprint, fingerprint_of, mapping_back};
 use crate::{LuaMemberId, LuaMemberIndexItem, LuaMemberKey};
@@ -10,16 +9,16 @@ use crate::{LuaMemberId, LuaMemberIndexItem, LuaMemberKey};
 #[allow(unused)]
 #[derive(Debug, Clone)]
 pub struct LuaOwnerMembers {
-    members: Arc<HashMap<LuaMemberKey, LuaMemberIndexItem>>,
-    // `members` is private and these four mutators are the complete id-set
-    // invalidation surface: `add_member`, `get_member_mut`, `iter_mut`, and
+    members: Arc<CowMap<LuaMemberKey, LuaMemberIndexItem>>,
+    // `members` is private and these three mutators are the complete id-set
+    // invalidation surface: `add_member`, `get_member_mut` and
     // `remove_member`.
     sorted_ids_cache: OnceLock<Arc<[LuaMemberId]>>,
     sorted_expr_ids_cache: OnceLock<Arc<[LuaMemberId]>>,
     resolve_state: OwnerMemberStatus,
     /// Wrapping sum of [`listed_id_fingerprint`] over every listed
     /// `(key, id)`. `add_member`, `remove_member` and `remove_id` keep it;
-    /// callers of `get_member_mut`/`iter_mut` report their edits through
+    /// callers of `get_member_mut` report their edits through
     /// `note_id_added`/`note_id_removed`.
     fingerprint: Fingerprint,
 }
@@ -81,7 +80,7 @@ fn item_fingerprint(key: &LuaMemberKey, item: &LuaMemberIndexItem) -> Fingerprin
 impl LuaOwnerMembers {
     pub fn new() -> Self {
         Self {
-            members: Arc::new(HashMap::default()),
+            members: Arc::new(CowMap::default()),
             sorted_ids_cache: OnceLock::new(),
             sorted_expr_ids_cache: OnceLock::new(),
             resolve_state: OwnerMemberStatus::UnResolved,
@@ -186,7 +185,7 @@ impl LuaOwnerMembers {
             .wrapping_add(listed_id_fingerprint(key, id));
     }
 
-    /// Records that `id` was unlisted from `key` through `iter_mut`.
+    /// Records that `id` was unlisted from `key` through `get_member_mut`.
     pub fn note_id_removed(&mut self, key: &LuaMemberKey, id: LuaMemberId) {
         self.fingerprint = self
             .fingerprint
@@ -246,15 +245,17 @@ impl LuaOwnerMembers {
         self.members.keys()
     }
 
+    /// Every member's id, in no order.
+    pub fn member_ids(&self) -> impl Iterator<Item = LuaMemberId> + '_ {
+        self.members
+            .values()
+            .flat_map(|item| item.member_ids_slice().iter().copied())
+    }
+
     pub fn sorted_member_ids(&self) -> &[LuaMemberId] {
         self.sorted_ids_cache.get_or_init(|| {
             let mut member_ids = Vec::with_capacity(self.members.len());
-            for item in self.members.values() {
-                match item {
-                    LuaMemberIndexItem::One(id) => member_ids.push(*id),
-                    LuaMemberIndexItem::Many(ids) => member_ids.extend(ids.iter().copied()),
-                }
-            }
+            member_ids.extend(self.member_ids());
             member_ids.sort_by_key(|member_id| member_id_sort_key(*member_id));
             Arc::from(member_ids)
         })
@@ -269,11 +270,6 @@ impl LuaOwnerMembers {
             member_ids.sort_by_key(|member_id| member_id_sort_key(*member_id));
             Arc::from(member_ids)
         })
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&LuaMemberKey, &mut LuaMemberIndexItem)> {
-        self.invalidate_sorted_member_ids();
-        Arc::make_mut(&mut self.members).iter_mut()
     }
 
     pub fn remove_member(&mut self, key: &LuaMemberKey) -> Option<LuaMemberIndexItem> {
@@ -456,10 +452,8 @@ mod tests {
         members.add_member(second_expr_key.clone(), LuaMemberIndexItem::One(third));
         assert_eq!(members.sorted_expr_key_member_ids(), &[first, third]);
 
-        for (key, item) in members.iter_mut() {
-            if key == &expr_key {
-                *item = LuaMemberIndexItem::One(second);
-            }
+        if let Some(item) = members.get_member_mut(&expr_key) {
+            *item = LuaMemberIndexItem::One(second);
         }
         assert_eq!(members.sorted_expr_key_member_ids(), &[second, third]);
 

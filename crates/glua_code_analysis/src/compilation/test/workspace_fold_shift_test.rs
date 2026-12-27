@@ -126,7 +126,7 @@ mod test {
         ] {
             assert!(graph.contains(DerivationId::workspace(kind)), "{kind:?}");
         }
-        assert!(syntax_readers(&ws).contains(&DerivationKind::NetHelperNames));
+        assert_eq!(syntax_readers(&ws), BTreeSet::new());
 
         let mut texts = FILES
             .iter()
@@ -334,5 +334,250 @@ mod test {
         ws.def_file(original[0].0, &original[0].1);
         assert_eq!(call_role_digest(&ws), call_role_digest(&workspace(FILES)));
         assert_settled_as_cold(&ws, &original, "helper removed");
+    }
+
+    #[test]
+    fn vgui_forwarding_ignores_dot_access_but_tracks_colon_changes() {
+        let base_files: Vec<(&str, &str)> = vec![
+            (
+                "lua/vgui/container.lua",
+                r#"
+                ---@class Panel
+                ---@class DTileLayout: Panel
+                ---@class RelayContainer: Panel
+                local PANEL = {}
+                function PANEL:Init()
+                    self.layout = vgui.Create("DTileLayout")
+                end
+                function PANEL:Relay(child)
+                    self.layout:Add(child)
+                end
+                vgui.Register("RelayContainer", PANEL, "Panel")
+                "#,
+            ),
+            (
+                "lua/vgui/child.lua",
+                r#"
+                ---@class ForwardChild: Panel
+                local CHILD = {}
+                vgui.Register("ForwardChild", CHILD, "Panel")
+                "#,
+            ),
+            (
+                "lua/autorun/client/cl_dot_user.lua",
+                r#"
+                local tbl = {}
+                function tbl.Relay(x) return x end
+                tbl.Relay(1)
+                "#,
+            ),
+            (
+                "lua/autorun/client/cl_colon_user.lua",
+                r#"
+                local function setup()
+                    local box = vgui.Create("RelayContainer")
+                    local child = vgui.Create("ForwardChild")
+                    box:Relay(child)
+                end
+                local function unrelated()
+                    return 1
+                end
+                "#,
+            ),
+        ];
+        let mut ws = workspace(&base_files);
+        let child_chain = |ws: &VirtualWorkspace| {
+            ws.analysis
+                .compilation
+                .get_db()
+                .get_gmod_class_metadata_index()
+                .get_vgui_panel_parent_chain(&crate::LuaTypeDeclId::global("ForwardChild"))
+                .map(|chain| {
+                    chain
+                        .iter()
+                        .map(|id| id.get_name().to_string())
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(child_chain(&ws), Some(vec!["DTileLayout".to_string()]));
+
+        let mut texts: Vec<(&str, String)> = base_files
+            .iter()
+            .map(|(path, text)| (*path, text.to_string()))
+            .collect();
+
+        // Editing a file that only uses dot `.Relay` must not re-run VguiChains.
+        texts[2].1.push_str("\n-- trailing comment\n");
+        ws.def_file(texts[2].0, &texts[2].1);
+        assert_eq!(evaluations(&ws, DerivationKind::VguiChains), 0);
+        assert_settled_as_cold(&ws, &texts, "dot-access file no-op");
+
+        texts[3].1 = texts[3].1.replace("return 1", "return 2");
+        ws.def_file(texts[3].0, &texts[3].1);
+        assert_settled_as_cold(&ws, &texts, "colon-access file unrelated edit");
+
+        // Turning a dot `.Relay` into a colon `:Relay` in another file must re-run VguiChains.
+        texts[2].1 = r#"
+            local function second()
+                local box = vgui.Create("RelayContainer")
+                local child = vgui.Create("ForwardChild")
+                box:Relay(child)
+            end
+        "#
+        .to_string();
+        ws.def_file(texts[2].0, &texts[2].1);
+        assert!(evaluations(&ws, DerivationKind::VguiChains) > 0);
+        assert_settled_as_cold(&ws, &texts, "dot turned into colon");
+    }
+
+    #[test]
+    fn prepending_to_module_file_does_not_rerun_cross_file_call_site_params() {
+        let base_files: Vec<(&str, &str)> = vec![
+            (
+                "lua/includes/modules/myhook.lua",
+                r#"
+                module("myhook", package.seeall)
+                local handlers = {}
+                function Add(event_name, id, fn)
+                    handlers[event_name] = handlers[event_name] or {}
+                    handlers[event_name][id] = fn
+                end
+                "#,
+            ),
+            (
+                "lua/autorun/sh_caller.lua",
+                r#"
+                myhook.Add("Think", "id1", function(a) return a end)
+                "#,
+            ),
+        ];
+        let mut ws = workspace(&base_files);
+        let mut texts: Vec<(&str, String)> = base_files
+            .iter()
+            .map(|(path, text)| (*path, text.to_string()))
+            .collect();
+
+        texts[0]
+            .1
+            .insert_str(0, "function PrependedHelper(x) return x end\n");
+        ws.def_file(texts[0].0, &texts[0].1);
+        assert_eq!(
+            evaluations(&ws, DerivationKind::CallSiteParam),
+            1,
+            "prepending an unrelated function should only evaluate the edited file's own CallSiteParam, not callers in other files"
+        );
+        assert_settled_as_cold(&ws, &texts, "prepended helper in module file");
+    }
+
+    const FORWARDING_FILES: &[(&str, &str)] = &[
+        (
+            "lua/vgui/container.lua",
+            r#"
+            ---@class Panel
+            ---@class DTileLayout: Panel
+            ---@class RelayPanel: Panel
+            ---@class OtherPanel: Panel
+            local PANEL = {}
+            function PANEL:Init()
+                self.layout = vgui.Create("DTileLayout")
+            end
+            function PANEL:Relay(child)
+                self.layout:Add(child)
+            end
+            vgui.Register("RelayPanel", PANEL, "Panel")
+            "#,
+        ),
+        (
+            "lua/vgui/child.lua",
+            r#"
+            ---@class ForwardChild: Panel
+            local CHILD = {}
+            vgui.Register("ForwardChild", CHILD, "Panel")
+            "#,
+        ),
+    ];
+
+    fn forward_child_chain(ws: &VirtualWorkspace) -> Option<Vec<String>> {
+        ws.analysis
+            .compilation
+            .get_db()
+            .get_gmod_class_metadata_index()
+            .get_vgui_panel_parent_chain(&crate::LuaTypeDeclId::global("ForwardChild"))
+            .map(|chain| chain.iter().map(|id| id.get_name().to_string()).collect())
+    }
+
+    /// Writes `before` as a user of the forwarding panel, then the same with a
+    /// comment behind it, then `after`, which has to forward the child.
+    fn assert_edit_forwards_child(before: &str, after: &str) {
+        const USER: &str = "lua/autorun/client/cl_relay_user.lua";
+        assert_eq!(before.len(), after.len());
+        let mut texts = FORWARDING_FILES
+            .iter()
+            .map(|(path, text)| (*path, text.to_string()))
+            .collect::<Vec<_>>();
+        texts.push((USER, before.to_string()));
+        let mut ws = workspace(
+            &texts
+                .iter()
+                .map(|(path, text)| (*path, text.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(forward_child_chain(&ws), None);
+        ws.def_file(USER, &format!("{before}-- note\n"));
+        assert_eq!(forward_child_chain(&ws), None);
+
+        let after = format!("{after}-- note\n");
+        ws.def_file(USER, &after);
+        assert_eq!(
+            forward_child_chain(&ws),
+            Some(vec!["DTileLayout".to_string()])
+        );
+        texts[FORWARDING_FILES.len()].1 = after;
+        assert_settled_as_cold(&ws, &texts, "forwarding call edited in place");
+    }
+
+    #[test]
+    fn a_dot_turned_into_a_colon_in_place_forwards_the_child() {
+        let text = |separator: &str| {
+            format!(
+                r#"
+                local box = vgui.Create("RelayPanel")
+                local child = vgui.Create("ForwardChild")
+                box{separator}Relay(child)
+                "#
+            )
+        };
+        assert_edit_forwards_child(&text("."), &text(":"));
+    }
+
+    #[test]
+    fn renaming_the_method_owner_around_a_forwarding_call_forwards_the_child() {
+        let text = |owner: &str| {
+            format!(
+                r#"
+                function {owner}:Fill()
+                    self:Relay(vgui.Create("ForwardChild"))
+                end
+                "#
+            )
+        };
+        assert_edit_forwards_child(&text("OtherPanel"), &text("RelayPanel"));
+    }
+
+    #[test]
+    fn a_condition_edited_before_a_forwarding_call_forwards_the_child() {
+        let text = |operator: &str| {
+            format!(
+                r#"
+                ---@return RelayPanel|string
+                local function find() end
+                local box = find()
+                local child = vgui.Create("ForwardChild")
+                if type(box) {operator} "string" then return end
+                box:Relay(child)
+                "#
+            )
+        };
+        assert_edit_forwards_child(&text("~="), &text("=="));
     }
 }

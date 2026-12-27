@@ -2,16 +2,16 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::graph::Freshness;
+use super::super::graph::{Freshness, NewKey};
 use super::super::{
     self as derivation, DerivationId, EndedEvaluation, Evaluation, FactKey, Fingerprint, HashedKey,
     KeyIdx, KeyTable, Provenance, ReaderGraph,
 };
-use super::WorkerKeys;
+use super::{SealedKeys, WorkerKeys};
 
 struct SnapshotData {
     graph: Arc<ReaderGraph>,
@@ -132,8 +132,7 @@ impl WorkerContext {
     ) -> Option<TaskLogReuse> {
         let task = self.task.as_ref()?;
         let at = *task.by_log.get(&log_ptr)?;
-        let log = &task.evaluations[at].0.log;
-        let Some(reads) = log.get(range) else {
+        let Some(reads) = task.evaluations[at].0.logged(range) else {
             return Some(TaskLogReuse::Elsewhere);
         };
         if has_query && !self.local_queries_hold(reads) {
@@ -145,12 +144,7 @@ impl WorkerContext {
             Freshness::Written => return Some(TaskLogReuse::Stale),
         }
         let frame = evaluation.frame_stamp();
-        let replayed = self
-            .replayed
-            .entry(provenance.identity())
-            .or_insert_with(|| (provenance.clone(), 0));
-        let performs = replayed.1 != frame;
-        replayed.1 = frame;
+        let performs = provenance.replays_into(frame);
         if cfg!(test) || crate::profile::profiling() {
             self.replay_counts.checks += 1;
             if performs {
@@ -178,6 +172,28 @@ impl WorkerContext {
             }
         }
         Some(TaskLogReuse::Held(performs))
+    }
+
+    /// Task-local provenance replay check (thread-private; no cross-thread
+    /// sharing so `provenance.replays_into` needs no `self.replayed` map).
+    pub(in super::super) fn replays_task_local(
+        &mut self,
+        provenance: &Provenance,
+        frame: u64,
+        reads: usize,
+    ) -> bool {
+        let performs = provenance.replays_into(frame);
+        if cfg!(test) || crate::profile::profiling() {
+            self.replay_counts.checks += 1;
+            if performs {
+                self.replay_counts.performed += 1;
+                self.replay_counts.performed_reads += reads as u64;
+            } else {
+                self.replay_counts.already += 1;
+                self.replay_counts.avoided_reads += reads as u64;
+            }
+        }
+        performs
     }
 
     pub(in super::super) fn replays_into(
@@ -209,12 +225,13 @@ impl WorkerContext {
         &self.snapshot.graph
     }
 
-    pub(in super::super) fn find_slot_mut(&mut self, key: &HashedKey) -> Option<KeyIdx> {
-        self.keys.find_slot_mut(&self.snapshot.graph, key)
+    pub(in super::super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
+        self.keys.find_slot(&self.snapshot.graph, key)
     }
 
-    pub(in super::super) fn find_slot(&self, key: &HashedKey) -> Option<KeyIdx> {
-        self.keys.find_slot_readonly(&self.snapshot.graph, key)
+    /// The snapshot slot of the entry `local`, unless its key is new here.
+    pub(in super::super) fn snapshot_slot(&self, local: u32) -> Option<KeyIdx> {
+        self.keys.snapshot_slot(local)
     }
 
     pub(in super::super) fn record(&mut self, evaluation: &mut Evaluation, key: HashedKey) -> u32 {
@@ -228,6 +245,29 @@ impl WorkerContext {
     ) -> Option<u32> {
         self.keys
             .record_known(evaluation, slot, &self.snapshot.graph)
+    }
+
+    /// Records a read of the key `identity` names exactly, which `key` builds.
+    pub(in super::super) fn record_identity(
+        &mut self,
+        evaluation: &mut Evaluation,
+        identity: (u8, u128),
+        key: impl FnOnce() -> FactKey,
+    ) {
+        self.keys
+            .record_identity(evaluation, identity, key, &self.snapshot.graph);
+    }
+
+    /// Records a read of the key `owner` and `name` name exactly under `tag`,
+    /// which `key` builds.
+    pub(in super::super) fn record_named(
+        &mut self,
+        evaluation: &mut Evaluation,
+        (tag, owner, name): (u8, u128, Option<&str>),
+        key: impl FnOnce() -> FactKey,
+    ) {
+        self.keys
+            .record_named(evaluation, (tag, owner, name), key, &self.snapshot.graph);
     }
 
     pub(in super::super) fn log(&mut self, evaluation: &mut Evaluation, local: u32) {
@@ -280,16 +320,22 @@ impl WorkerContext {
     }
 
     pub(in super::super) fn note_written(&mut self, keys: impl IntoIterator<Item = HashedKey>) {
-        let now = derivation::next_stamp();
-        for key in keys {
-            self.keys.mark_written(&key, now, &self.snapshot.graph);
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_some() {
+            let now = derivation::next_stamp();
+            for key in keys {
+                self.keys.mark_written(&key, now, &self.snapshot.graph);
+            }
         }
     }
 
     pub(in super::super) fn open_windows(&mut self, keys: impl IntoIterator<Item = HashedKey>) {
-        let now = derivation::next_stamp();
-        for key in keys {
-            self.keys.open_window(&key, now, &self.snapshot.graph);
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_some() {
+            let now = derivation::next_stamp();
+            for key in keys {
+                self.keys.open_window(&key, now, &self.snapshot.graph);
+            }
         }
     }
 
@@ -352,6 +398,11 @@ impl WorkerContext {
     ) {
         let frame_stamp = evaluation.frame_stamp();
         let eval_stamp = evaluation.stamp;
+        if !has_query {
+            self.keys
+                .replay_own_log_range_no_query(evaluation, range, frame_stamp);
+            return;
+        }
         let mut read_query = false;
         let mut tainted = false;
         for at in range {
@@ -361,9 +412,7 @@ impl WorkerContext {
                     .log_replayed(evaluation, local, frame_stamp, eval_stamp);
             read_query |= is_query;
             tainted |= taints;
-            if has_query {
-                self.observe_ready(local);
-            }
+            self.observe_ready(local);
         }
         finish_replay(evaluation, read_query, tainted);
     }
@@ -382,51 +431,40 @@ fn finish_replay(evaluation: &mut Evaluation, has_query: bool, tainted: bool) {
 
 const SLOT_CACHE_SETS: usize = 4096;
 const SLOT_CACHE_MASK: usize = SLOT_CACHE_SETS - 1;
-const ABSENT_SLOT: u32 = u32::MAX;
 
-#[derive(Debug, Default)]
-struct SlotCacheWay {
-    epoch: u64,
+/// A key the snapshot has a slot for, told by its hash and that slot.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CachedSlot {
     hash: u64,
-    key: Option<FactKey>,
-    slot: u32,
+    pub(super) slot: KeyIdx,
+    /// The key's entry in the [`WorkerKeys`] of `task`.
+    local: u32,
+    /// The task that looked the key up (0 = empty).
+    task: u32,
 }
 
-#[derive(Debug, Default)]
-struct SlotCacheSet {
-    ways: [SlotCacheWay; 2],
-    next_replace: u8,
-}
+const _: () = assert!(std::mem::size_of::<CachedSlot>() == 24);
 
-/// Per-worker 2-way set-associative front cache for `ReaderGraph::find_slot`.
-/// Borrowed from a thread-local pool once per task so lookups inside a task do
-/// zero TLS accesses and zero `RefCell` borrows.
+/// The snapshot slots of the keys the tasks of a thread looked up last, in
+/// sets of two, the latest first. Entries stay live across supersteps because
+/// [`Self::find`] verifies `snapshot.live_key(held.slot) == Some(key.key())`.
 #[derive(Debug, Default)]
 pub(super) struct SlotCache {
-    sets: Vec<SlotCacheSet>,
-    epoch: u64,
+    sets: Vec<[CachedSlot; 2]>,
+    task: u32,
 }
 
 impl SlotCache {
-    pub(super) fn take(epoch: u64) -> Self {
-        if epoch == 0 {
-            return Self::default();
+    /// Has the cache answer for a new task.
+    pub(super) fn start_task(&mut self) {
+        if self.sets.is_empty() {
+            self.sets = vec![Default::default(); SLOT_CACHE_SETS];
         }
-        let mut sets = SLOT_CACHE_POOL.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
-        if sets.is_empty() {
-            sets.resize_with(SLOT_CACHE_SETS, SlotCacheSet::default);
+        if self.task == u32::MAX {
+            self.sets.fill(Default::default());
+            self.task = 0;
         }
-        Self { sets, epoch }
-    }
-
-    pub(super) fn release(&mut self) {
-        if !self.sets.is_empty() {
-            let sets = std::mem::take(&mut self.sets);
-            SLOT_CACHE_POOL.with(|pool| {
-                *pool.borrow_mut() = sets;
-            });
-        }
-        self.epoch = 0;
+        self.task += 1;
     }
 
     #[inline]
@@ -434,75 +472,254 @@ impl SlotCache {
         ((hash ^ (hash >> 32)) as usize) & SLOT_CACHE_MASK
     }
 
+    /// What is kept of `key`, if `snapshot` still has it in the slot kept.
     #[inline]
-    pub(super) fn find_readonly(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<KeyIdx> {
-        if self.epoch == 0 {
-            return snapshot.find_slot(key);
+    pub(super) fn find(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<CachedSlot> {
+        self.sets
+            .get(Self::set_index(key.hash))?
+            .iter()
+            .find(|held| {
+                held.task != 0
+                    && held.hash == key.hash
+                    && snapshot.live_key(held.slot) == Some(key.key())
+            })
+            .copied()
+    }
+
+    /// The entry of a key found here, if this task gave it one.
+    #[inline]
+    pub(super) fn entry_of(&self, held: CachedSlot) -> Option<u32> {
+        (held.task == self.task).then_some(held.local)
+    }
+
+    /// Keeps `local`, the entry this task gave the key in `slot`.
+    #[inline]
+    pub(super) fn keep(&mut self, hash: u64, slot: KeyIdx, local: u32) {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return;
+        };
+        if set[0].hash != hash || set[0].slot != slot {
+            set[1] = set[0];
         }
-        let set = &self.sets[Self::set_index(key.hash)];
-        for way in &set.ways {
-            if way.epoch == self.epoch
-                && way.hash == key.hash
-                && way.key.as_ref() == Some(key.key())
-            {
-                return (way.slot != ABSENT_SLOT).then_some(way.slot);
-            }
+        set[0] = CachedSlot {
+            hash,
+            slot,
+            local,
+            task: self.task,
+        };
+    }
+}
+
+const IDENTITY_CACHE_SETS: usize = 2048;
+const IDENTITY_CACHE_MASK: usize = IDENTITY_CACHE_SETS - 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedIdentity {
+    identity: [u64; 2],
+    task: u32,
+    slot: KeyIdx,
+    local: u32,
+    tag: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<CachedIdentity>() == 32);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum IdentityHit {
+    Local(u32),
+    Slot(KeyIdx),
+    Miss,
+}
+
+/// Persistent 2-way cache of `(tag, identity) -> (slot, local)` across tasks
+/// and supersteps. Cross-task `Slot` hits are verified by the caller against
+/// `snapshot.live_key(slot)`. Each 2-way set is 64 bytes (one cache line).
+#[derive(Debug, Default)]
+pub(super) struct IdentityCache {
+    sets: Vec<[CachedIdentity; 2]>,
+    task: u32,
+}
+
+impl IdentityCache {
+    pub(super) fn start_task(&mut self) {
+        if self.sets.is_empty() {
+            self.sets = vec![Default::default(); IDENTITY_CACHE_SETS];
         }
-        snapshot.find_slot(key)
+        if self.task == u32::MAX {
+            self.sets.fill(Default::default());
+            self.task = 0;
+        }
+        self.task += 1;
     }
 
     #[inline]
-    pub(super) fn find_or_insert(
+    fn set_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & IDENTITY_CACHE_MASK
+    }
+
+    #[inline]
+    pub(super) fn probe(&mut self, hash: u64, tag: u8, identity: [u64; 2]) -> IdentityHit {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return IdentityHit::Miss;
+        };
+        let e0 = set[0];
+        if e0.task != 0 && e0.tag == tag && e0.identity == identity {
+            return if e0.task == self.task {
+                IdentityHit::Local(e0.local)
+            } else {
+                IdentityHit::Slot(e0.slot)
+            };
+        }
+        let e1 = set[1];
+        if e1.task != 0 && e1.tag == tag && e1.identity == identity {
+            if e1.task == self.task {
+                set.swap(0, 1);
+                return IdentityHit::Local(e1.local);
+            }
+            return IdentityHit::Slot(e1.slot);
+        }
+        IdentityHit::Miss
+    }
+
+    #[inline]
+    pub(super) fn keep(
+        &mut self,
+        hash: u64,
+        tag: u8,
+        identity: [u64; 2],
+        slot: KeyIdx,
+        local: u32,
+    ) {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return;
+        };
+        if set[0].tag != tag || set[0].identity != identity {
+            set[1] = set[0];
+        }
+        set[0] = CachedIdentity {
+            identity,
+            task: self.task,
+            slot,
+            local,
+            tag,
+        };
+    }
+}
+
+const NAMED_CACHE_SETS: usize = 2048;
+const NAMED_CACHE_MASK: usize = NAMED_CACHE_SETS - 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedNamed {
+    hash: u64,
+    slot: KeyIdx,
+    local: u32,
+    task: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CachedNamed>() == 24);
+
+/// Persistent 2-way cache of `(tag, owner, name) -> (slot, local)` across tasks
+/// and supersteps, always verified against `snapshot.live_key(slot)`.
+#[derive(Debug, Default)]
+pub(super) struct NamedCache {
+    sets: Vec<[CachedNamed; 2]>,
+    task: u32,
+}
+
+impl NamedCache {
+    pub(super) fn start_task(&mut self) {
+        if self.sets.is_empty() {
+            self.sets = vec![Default::default(); NAMED_CACHE_SETS];
+        }
+        if self.task == u32::MAX {
+            self.sets.fill(Default::default());
+            self.task = 0;
+        }
+        self.task += 1;
+    }
+
+    #[inline]
+    fn set_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & NAMED_CACHE_MASK
+    }
+
+    #[inline]
+    pub(super) fn probe(
         &mut self,
         snapshot: &ReaderGraph,
-        key: &HashedKey,
-    ) -> Option<KeyIdx> {
-        if self.epoch == 0 {
-            return snapshot.find_slot(key);
-        }
-        let set = &mut self.sets[Self::set_index(key.hash)];
-        if set.ways[0].epoch == self.epoch
-            && set.ways[0].hash == key.hash
-            && set.ways[0].key.as_ref() == Some(key.key())
-        {
-            set.next_replace = 1;
-            let slot = set.ways[0].slot;
-            return (slot != ABSENT_SLOT).then_some(slot);
-        }
-        if set.ways[1].epoch == self.epoch
-            && set.ways[1].hash == key.hash
-            && set.ways[1].key.as_ref() == Some(key.key())
-        {
-            set.next_replace = 0;
-            let slot = set.ways[1].slot;
-            return (slot != ABSENT_SLOT).then_some(slot);
-        }
-        let found = snapshot.find_slot(key);
-        let replace = if set.ways[0].epoch != self.epoch {
-            0
-        } else if set.ways[1].epoch != self.epoch {
-            1
-        } else {
-            (set.next_replace & 1) as usize
+        hash: u64,
+        tag: u8,
+        owner: u128,
+        name: Option<&str>,
+    ) -> IdentityHit {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return IdentityHit::Miss;
         };
-        set.next_replace = (replace ^ 1) as u8;
-        let way = &mut set.ways[replace];
-        way.epoch = self.epoch;
-        way.hash = key.hash;
-        way.key = Some(key.key().clone());
-        way.slot = found.unwrap_or(ABSENT_SLOT);
-        found
+        let e0 = set[0];
+        if e0.task != 0
+            && e0.hash == hash
+            && snapshot
+                .live_key(e0.slot)
+                .is_some_and(|k| k.matches_named(tag, owner, name))
+        {
+            return if e0.task == self.task {
+                IdentityHit::Local(e0.local)
+            } else {
+                IdentityHit::Slot(e0.slot)
+            };
+        }
+        let e1 = set[1];
+        if e1.task != 0
+            && e1.hash == hash
+            && snapshot
+                .live_key(e1.slot)
+                .is_some_and(|k| k.matches_named(tag, owner, name))
+        {
+            if e1.task == self.task {
+                set.swap(0, 1);
+                return IdentityHit::Local(e1.local);
+            }
+            return IdentityHit::Slot(e1.slot);
+        }
+        IdentityHit::Miss
+    }
+
+    #[inline]
+    pub(super) fn keep(&mut self, hash: u64, slot: KeyIdx, local: u32) {
+        let Some(set) = self.sets.get_mut(Self::set_index(hash)) else {
+            return;
+        };
+        if set[0].hash != hash || set[0].slot != slot {
+            set[1] = set[0];
+        }
+        set[0] = CachedNamed {
+            hash,
+            slot,
+            local,
+            task: self.task,
+        };
     }
 }
 
 thread_local! {
-    static WORKER: RefCell<Option<WorkerContext>> = const { RefCell::new(None) };
     static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
-    static SLOT_CACHE_POOL: RefCell<Vec<SlotCacheSet>> = const { RefCell::new(Vec::new()) };
+    /// The emptied keys of a task that ended, for the next to record in.
+    static KEPT_KEYS: RefCell<Option<WorkerKeys>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn clear_slot_cache() {
-    SLOT_CACHE_POOL.with(|pool| *pool.borrow_mut() = Vec::new());
+pub(super) fn take_kept_keys() -> WorkerKeys {
+    KEPT_KEYS
+        .with(|kept| kept.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+pub(super) fn keep_keys(keys: WorkerKeys) {
+    KEPT_KEYS.with(|kept| *kept.borrow_mut() = Some(keys));
+}
+
+pub(crate) fn clear_kept_keys() {
+    KEPT_KEYS.with(|kept| *kept.borrow_mut() = None);
 }
 
 struct QueryView {
@@ -512,19 +729,13 @@ struct QueryView {
 
 struct QueryScope(Option<QueryView>);
 
-static RECORDING_SCOPES: AtomicUsize = AtomicUsize::new(0);
-
 impl Drop for QueryScope {
     fn drop(&mut self) {
         QUERY_VIEW.with(|view| *view.borrow_mut() = self.0.take());
-        RECORDING_SCOPES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 pub(crate) fn worker_query_readiness(key: &FactKey) -> Option<Option<Fingerprint>> {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
     QUERY_VIEW.with(|view| {
         view.borrow().as_ref().map(|view| {
             if derivation::mapping_back() {
@@ -541,9 +752,6 @@ pub(crate) fn worker_query_readiness(key: &FactKey) -> Option<Option<Fingerprint
 }
 
 pub(crate) fn require_canonical_query() {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     QUERY_VIEW.with(|view| {
         if let Some(view) = view.borrow().as_ref() {
             view.requires_canonical.store(true, Ordering::Relaxed);
@@ -553,9 +761,6 @@ pub(crate) fn require_canonical_query() {
 }
 
 pub(crate) fn query_requires_canonical() -> bool {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
     QUERY_VIEW.with(|view| {
         view.borrow()
             .as_ref()
@@ -564,38 +769,38 @@ pub(crate) fn query_requires_canonical() -> bool {
 }
 
 pub(in super::super) fn with_keys<T>(f: impl FnOnce(&mut WorkerContext) -> T) -> Option<T> {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
-    WORKER.with(|worker| worker.borrow_mut().as_mut().map(f))
+    derivation::RECORDER.with(|r| {
+        if (r.flags.get() & derivation::FLAG_WORKER) == 0 {
+            return None;
+        }
+        r.worker.borrow_mut().as_mut().map(f)
+    })
 }
 
+#[cfg(test)]
 pub(in super::super) fn active() -> bool {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
-    WORKER.with(|worker| worker.borrow().is_some())
+    derivation::RECORDER.with(|r| (r.flags.get() & derivation::FLAG_WORKER) != 0)
 }
 
 pub(crate) fn note_observed_query_read(key: FactKey, seen: Fingerprint) {
-    if RECORDING_SCOPES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     if worker_query_readiness(&key).is_some_and(|ready| ready != Some(seen)) {
         require_canonical_query();
     }
-    if derivation::UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    derivation::CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
+    derivation::RECORDER.with(|r| {
+        if r.untracked.get() > 0
+            || (r.flags.get() & (derivation::FLAG_CURRENT | derivation::FLAG_WORKER))
+                != (derivation::FLAG_CURRENT | derivation::FLAG_WORKER)
+        {
+            return;
+        }
+        let mut current = r.current.borrow_mut();
         let Some(evaluation) = current.as_mut() else {
             return;
         };
-        with_keys(|worker| {
+        if let Some(worker) = r.worker.borrow_mut().as_mut() {
             let local = worker.record(evaluation, HashedKey::new(key));
             worker.observe(local, seen);
-        });
+        }
     });
 }
 
@@ -763,7 +968,7 @@ pub(crate) struct WorkerResult<T> {
 }
 
 pub(in super::super) struct SavedRecording {
-    current: Option<Evaluation>,
+    current: Option<Box<Evaluation>>,
     keys: Option<KeyTable>,
     view: Option<Arc<ReaderGraph>>,
     worker: Option<WorkerContext>,
@@ -775,28 +980,30 @@ pub(in super::super) struct SavedRecording {
 
 impl SavedRecording {
     pub(in super::super) fn take() -> Self {
-        Self {
-            current: derivation::CURRENT.with(|current| current.borrow_mut().take()),
-            keys: derivation::KEYS.with(|keys| keys.borrow_mut().take()),
-            view: derivation::VIEW.with(|view| view.borrow_mut().take()),
-            worker: WORKER.with(|worker| worker.borrow_mut().take()),
+        derivation::RECORDER.with(|r| Self {
+            current: r.set_current(None),
+            keys: r.set_keys(None),
+            view: r.set_view(None),
+            worker: r.set_worker(None),
             suspended: derivation::SUSPENDED.with(|suspended| suspended.borrow().len()),
-            untracked: derivation::UNTRACKED.with(|depth| depth.replace(0)),
-            rehoming: derivation::REHOMING.with(|depth| depth.replace(0)),
+            untracked: r.untracked.replace(0),
+            rehoming: r.rehoming.replace(0),
             thread: PhantomData,
-        }
+        })
     }
 }
 
 impl Drop for SavedRecording {
     fn drop(&mut self) {
-        derivation::CURRENT.with(|current| *current.borrow_mut() = self.current.take());
-        derivation::SUSPENDED.with(|suspended| suspended.borrow_mut().truncate(self.suspended));
-        derivation::KEYS.with(|keys| *keys.borrow_mut() = self.keys.take());
-        derivation::VIEW.with(|view| *view.borrow_mut() = self.view.take());
-        WORKER.with(|worker| *worker.borrow_mut() = self.worker.take());
-        derivation::UNTRACKED.with(|depth| depth.set(self.untracked));
-        derivation::REHOMING.with(|depth| depth.set(self.rehoming));
+        derivation::RECORDER.with(|r| {
+            r.set_current(self.current.take());
+            derivation::SUSPENDED.with(|suspended| suspended.borrow_mut().truncate(self.suspended));
+            r.set_keys(self.keys.take());
+            r.set_view(self.view.take());
+            r.set_worker(self.worker.take());
+            r.untracked.set(self.untracked);
+            r.rehoming.set(self.rehoming);
+        });
     }
 }
 
@@ -814,18 +1021,17 @@ pub(crate) fn compute_recorded<T>(
             requires_canonical: Arc::clone(&requires_canonical),
         }))
     }));
-    RECORDING_SCOPES.fetch_add(1, Ordering::Relaxed);
-    WORKER.with(|worker| {
-        *worker.borrow_mut() = Some(WorkerContext {
+    derivation::RECORDER.with(|r| {
+        r.set_worker(Some(WorkerContext {
             snapshot: Arc::clone(&snapshot.0),
-            keys: WorkerKeys::for_snapshot(snapshot.0.started),
+            keys: WorkerKeys::for_snapshot(),
             queries: FxHashMap::default(),
             ready_queries: FxHashMap::default(),
             replayed: FxHashMap::default(),
             replay_counts: ReplayCounts::default(),
             requires_canonical,
             task: None,
-        })
+        }));
     });
     let _recording = derivation::begin(id);
     let value = compute();
@@ -839,8 +1045,8 @@ pub(crate) fn compute_recorded<T>(
         "worker computation wrote domain facts"
     );
     assert!(evaluation.stamp > snapshot.0.started);
-    let mut worker = WORKER
-        .with(|worker| worker.borrow_mut().take())
+    let mut worker = derivation::RECORDER
+        .with(|r| r.set_worker(None))
         .expect("compute_recorded installed the worker context");
     if crate::profile::profiling() {
         worker.replay_counts.publish();
@@ -859,17 +1065,13 @@ pub(crate) fn compute_recorded<T>(
     WorkerResult { evaluation, value }
 }
 
-/// What a task's evaluation saw of one of its reads, short of fingerprinting
-/// it: whether another evaluation of its group moved it since it ended, the
-/// answer it took from the snapshot if it is a query output, the snapshot
-/// slot of a fact the task left as the snapshot holds it, or the key of one
-/// it wrote or the snapshot has no slot for.
+/// A fact as a task holds it, short of fingerprinting it: the snapshot slot
+/// of one the task left as the snapshot holds it, or the key of one it wrote
+/// or the snapshot has no slot for.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ReadStateRef<'a> {
-    Unseen,
-    Query(Fingerprint),
+pub(crate) enum FactStateRef<'a> {
     Snapshot(KeyIdx),
-    Fact(&'a FactKey),
+    Written(&'a FactKey),
 }
 
 /// Records the evaluations of one superstep task against a snapshot of the
@@ -900,7 +1102,6 @@ impl TaskRecorder {
                 requires_canonical: Arc::clone(&requires_canonical),
             }))
         }));
-        RECORDING_SCOPES.fetch_add(1, Ordering::Relaxed);
         let task = if capacity > 0 {
             TaskLogs {
                 evaluations: Vec::with_capacity(capacity),
@@ -910,17 +1111,17 @@ impl TaskRecorder {
         } else {
             TaskLogs::default()
         };
-        WORKER.with(|worker| {
-            *worker.borrow_mut() = Some(WorkerContext {
+        derivation::RECORDER.with(|r| {
+            r.set_worker(Some(WorkerContext {
                 snapshot: Arc::clone(&snapshot.0),
-                keys: WorkerKeys::for_snapshot(snapshot.0.started),
+                keys: WorkerKeys::for_snapshot(),
                 queries: FxHashMap::default(),
                 ready_queries: FxHashMap::default(),
                 replayed: FxHashMap::default(),
                 replay_counts: ReplayCounts::default(),
                 requires_canonical,
                 task: Some(task),
-            })
+            }));
         });
         Self {
             query_scope: Some(query_scope),
@@ -983,78 +1184,143 @@ impl TaskRecorder {
     /// What the evaluation the task ended at `at` saw of each of its reads,
     /// in order: a read of a key another member of its group wrote after it
     /// ended at stamp `ended`, unless `reset_before` accepts the key, is
-    /// unseen.
+    /// unseen, and a query output is what the task took from the snapshot.
     pub(crate) fn fingerprint_reads(
         &self,
         at: usize,
         ended: Option<u64>,
         reset_before: impl Fn(&HashedKey) -> bool,
-        mut fingerprint: impl FnMut(ReadStateRef<'_>) -> Fingerprint,
+        fingerprint: impl Fn(FactStateRef<'_>) -> Fingerprint,
     ) -> Vec<Fingerprint> {
         with_keys(|worker| {
-            let task = worker.task.as_ref().expect("a task records into its logs");
-            let snapshot = &worker.snapshot;
+            let WorkerContext {
+                snapshot,
+                keys,
+                queries,
+                task,
+                ..
+            } = worker;
+            let graph = &snapshot.graph;
+            let task = task.as_ref().expect("a task records into its logs");
             let reads = task.evaluations[at].0.read_slots(&task.read_pool);
-            let mut out = Vec::with_capacity(reads.len());
-            for local in reads {
-                let key = worker.keys.key(*local, &snapshot.graph);
-                let state = if ended.is_some_and(|ended| worker.keys.written_after(*local, ended))
-                    && !reset_before(&worker.keys.hashed_key(*local, &snapshot.graph))
-                {
-                    ReadStateRef::Unseen
-                } else if key.is_query_output() {
-                    ReadStateRef::Query(
-                        worker
-                            .queries
-                            .get(local)
-                            .map(|witness| witness.seen)
-                            .or_else(|| {
-                                snapshot
-                                    .queries
-                                    .get(&worker.keys.hashed_key(*local, &snapshot.graph))
-                                    .copied()
-                            })
-                            .unwrap_or(derivation::UNSEEN),
-                    )
-                } else {
-                    match worker.keys.snapshot_slot(*local) {
-                        Some(slot) if !worker.keys.written_here_local(*local) => {
-                            ReadStateRef::Snapshot(slot)
-                        }
-                        _ => ReadStateRef::Fact(key),
+            reads
+                .iter()
+                .map(|&local| {
+                    let entry = keys.entries[local as usize];
+                    if ended.is_some_and(|ended| entry.written > ended)
+                        && !reset_before(&keys.hashed_key(local, graph))
+                    {
+                        return derivation::UNSEEN;
                     }
-                };
-                out.push(fingerprint(state));
-            }
-            out
+                    if !entry.is_query() {
+                        return keys.entry_fingerprint(local, graph, &fingerprint);
+                    }
+                    queries
+                        .get(&local)
+                        .map(|witness| witness.seen)
+                        .or_else(|| {
+                            snapshot
+                                .queries
+                                .get(&keys.hashed_key(local, graph))
+                                .copied()
+                        })
+                        .unwrap_or(derivation::UNSEEN)
+                })
+                .collect()
         })
         .expect("the task recorder is installed")
     }
 
-    /// Whether the task wrote `key`, or a key it is read out of.
-    pub(crate) fn written_here(&self, key: &HashedKey) -> bool {
-        with_keys(|worker| worker.keys.written_here(key, &worker.snapshot.graph))
-            .expect("the task recorder is installed")
+    /// The reads of the evaluation the task ended at `at` that the task wrote
+    /// after stamp `since` and moved from what the evaluation `saw` of each,
+    /// with that.
+    pub(crate) fn reads_moved_since(
+        &self,
+        at: usize,
+        since: u64,
+        saw: &[Fingerprint],
+        fingerprint: impl Fn(FactStateRef<'_>) -> Fingerprint,
+    ) -> Vec<(HashedKey, Fingerprint)> {
+        with_keys(|worker| {
+            let WorkerContext {
+                snapshot,
+                keys,
+                task,
+                ..
+            } = worker;
+            let graph = &snapshot.graph;
+            let mut moved = Vec::new();
+            if keys.last_written <= since {
+                return moved;
+            }
+            let task = task.as_ref().expect("a task records into its logs");
+            let reads = task.evaluations[at].0.read_slots(&task.read_pool);
+            for (&local, &saw) in reads.iter().zip(saw) {
+                let entry = keys.entries[local as usize];
+                if entry.written > since
+                    && !entry.is_query()
+                    && !keys.key(local, graph).is_stage_rule()
+                    && keys.entry_fingerprint(local, graph, &fingerprint) != saw
+                {
+                    moved.push((keys.hashed_key(local, graph), saw));
+                }
+            }
+            moved
+        })
+        .expect("the task recorder is installed")
+    }
+
+    /// The fingerprint of `key` as the task holds it.
+    pub(crate) fn fingerprint(
+        &self,
+        key: &HashedKey,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        with_keys(|worker| {
+            worker
+                .keys
+                .key_fingerprint(key, &worker.snapshot.graph, fingerprint)
+        })
+        .expect("the task recorder is installed")
+    }
+
+    /// [`Self::fingerprint`] of the key in the snapshot's `slot`.
+    pub(crate) fn slot_fingerprint(
+        &self,
+        slot: KeyIdx,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        with_keys(|worker| {
+            worker
+                .keys
+                .slot_fingerprint(slot, &worker.snapshot.graph, fingerprint)
+        })
+        .expect("the task recorder is installed")
     }
 
     /// Stops recording and hands back what the task recorded.
     pub(crate) fn finish(mut self) -> TaskRecording {
-        let mut worker = WORKER
-            .with(|worker| worker.borrow_mut().take())
+        let mut worker = derivation::RECORDER
+            .with(|r| r.set_worker(None))
             .expect("the task recorder is installed");
         if crate::profile::profiling() {
             worker.replay_counts.publish();
         }
-        let task = worker.task.expect("a task records into its logs");
+        let mut task = worker.task.expect("a task records into its logs");
+        worker.replayed.clear();
+        for (ended, _) in &mut task.evaluations {
+            drop_unshared_log(ended);
+        }
         #[cfg(test)]
         let written = worker.keys.written_keys(&worker.snapshot.graph).collect();
-        worker.keys.release_slot_cache();
+        let keys = worker.keys.seal();
+        worker.keys.recycle();
         self.query_scope.take();
         self.saved.take();
         TaskRecording {
-            keys: worker.keys,
-            evaluations: task.evaluations,
-            read_pool: task.read_pool,
+            keys,
+            evaluations: without_spare(task.evaluations),
+            read_pool: without_spare(task.read_pool),
             #[cfg(test)]
             written,
             stamp: self.stamp,
@@ -1065,19 +1331,42 @@ impl TaskRecorder {
 impl Drop for TaskRecorder {
     fn drop(&mut self) {
         if self.saved.is_some() {
-            WORKER.with(|worker| {
-                if let Some(mut worker) = worker.borrow_mut().take() {
-                    worker.keys.release_slot_cache();
+            derivation::RECORDER.with(|r| {
+                if let Some(worker) = r.set_worker(None) {
+                    worker.keys.recycle();
                 }
             });
         }
     }
 }
 
+/// Drops the log `ended` kept for its memos when none is left.
+fn drop_unshared_log(ended: &mut EndedEvaluation) {
+    if ended
+        .log_handle
+        .as_ref()
+        .is_some_and(|handle| Arc::strong_count(handle) == 1)
+    {
+        ended.log = Vec::new();
+        ended.log_handle = None;
+    }
+}
+
+/// `items` moved to an allocation of their exact size, when growing them left
+/// a notable part of theirs unused: allocators shrink in place, keeping it.
+fn without_spare<T>(items: Vec<T>) -> Vec<T> {
+    if items.capacity() - items.len() <= items.len() / 8 {
+        return items;
+    }
+    let mut exact = Vec::with_capacity(items.len());
+    exact.extend(items);
+    exact
+}
+
 /// What a task recorded: its evaluations, in the order they ended, with the
 /// entries their logs name, and every key it wrote.
 pub(crate) struct TaskRecording {
-    keys: WorkerKeys,
+    keys: SealedKeys,
     evaluations: Vec<(EndedEvaluation, bool)>,
     read_pool: Vec<KeyIdx>,
     #[cfg(test)]
@@ -1105,8 +1394,15 @@ impl TaskRecording {
 
     /// Interns the keys new to `table` in the order the task first read
     /// them: the part of [`Self::canonicalise`] that changes the table.
+    #[cfg(test)]
     pub(crate) fn intern(&mut self, table: &mut KeyTable) -> Vec<KeyIdx> {
         self.keys.intern_new(table, self.stamp)
+    }
+
+    /// Takes the keys new to `table`, in the order the task first read them,
+    /// for [`KeyTable::intern_worker_reads`].
+    pub(crate) fn take_new_keys(&mut self, table: &KeyTable) -> Vec<NewKey> {
+        self.keys.take_new(table, self.stamp)
     }
 
     /// [`Self::canonicalise`] once [`Self::intern`] put the new keys at
@@ -1117,23 +1413,20 @@ impl TaskRecording {
         new_slots: &[KeyIdx],
         table: &KeyTable,
     ) -> Option<Vec<(Evaluation, bool)>> {
-        use rayon::prelude::*;
         if !self.keys.known_live(table) {
             return None;
         }
-        let slots = self.keys.slots(new_slots);
+        let slots = self.keys.into_slots(new_slots);
         let read_pool = self.read_pool;
-        Some(
-            self.evaluations
-                .into_par_iter()
-                .map(|(ended, requires_canonical)| {
-                    let mut evaluation = ended.into_evaluation(&read_pool);
-                    super::remap(&mut evaluation, &slots);
-                    evaluation.log_handle.freeze(&evaluation.log);
-                    (evaluation, requires_canonical)
-                })
-                .collect(),
-        )
+        Some(crate::par::map(
+            self.evaluations,
+            |(ended, requires_canonical)| {
+                let mut evaluation = ended.into_evaluation(&read_pool);
+                super::remap(&mut evaluation, &slots);
+                evaluation.log_handle.freeze(&evaluation.log);
+                (evaluation, requires_canonical)
+            },
+        ))
     }
 
     pub(crate) fn canonicalise_ended(
@@ -1145,23 +1438,20 @@ impl TaskRecording {
         Vec<KeyIdx>,
         Vec<KeyIdx>,
     )> {
-        use rayon::prelude::*;
         if !self.keys.known_live(table) {
             return None;
         }
-        let slots = self.keys.slots(new_slots);
-        let written_slots = self.keys.written_slots(&slots, table);
+        let written = self.keys.take_written();
+        let slots = self.keys.into_slots(new_slots);
+        let written_slots = written.slots(&slots, table);
         for slot in &mut self.read_pool {
             *slot = slots[*slot as usize];
         }
         let evaluations = if self.evaluations.len() >= 128 {
-            self.evaluations
-                .into_par_iter()
-                .map(|(mut ended, requires_canonical)| {
-                    super::remap_ended(&mut ended, &slots);
-                    Some((ended, requires_canonical))
-                })
-                .collect()
+            crate::par::map(self.evaluations, |(mut ended, requires_canonical)| {
+                super::remap_ended(&mut ended, &slots);
+                Some((ended, requires_canonical))
+            })
         } else {
             let mut out = Vec::with_capacity(self.evaluations.len());
             for (mut ended, requires_canonical) in self.evaluations {
@@ -1859,15 +2149,13 @@ mod tests {
             |_| 17,
         );
         assert_eq!(result.evaluation.evaluation.log, vec![0, 1, 1]);
-        assert_eq!(result.evaluation.evaluation.named_reads.len(), 1);
+        assert_eq!(result.evaluation.keys.named_reads.len(), 1);
         let mut graph = recover(snapshot);
         let mut table = graph.lend_keys();
         assert!(result.evaluation.validate_table(&table, |_, _| Some(17)));
         let evaluation = result.evaluation.canonicalise(&mut table).unwrap();
-        assert_eq!(
-            evaluation.named_reads.iter().next().unwrap().slot,
-            evaluation.log[1]
-        );
+        assert_eq!(evaluation.log[1], evaluation.log[2]);
+        assert_ne!(evaluation.log[0], evaluation.log[1]);
         derivation::lend_keys(table);
         let _recording = derivation::resume(evaluation);
         derivation::end();

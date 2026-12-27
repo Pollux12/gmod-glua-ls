@@ -38,16 +38,22 @@ pub(crate) fn evaluate_call_roles(db: &mut DbIndex) {
     db.update_gmod_call_roles(Arc::new(roles), &changes.keys);
 }
 
-/// The functions that can produce a net operation, directly or through other
-/// such functions.
+/// The names a call has to be written with for it to expand into a net
+/// operation: the operations' own, and those of the functions that can produce
+/// one, directly or through other such functions. Resolution matches
+/// declarations by written name.
 pub(crate) fn evaluate_net_helper_names(db: &mut DbIndex) {
     if !db.get_emmyrc().gmod.enabled {
         return;
     }
-    let op_names = db.get_gmod_network_index().op_names();
-    let mut names = net_producing_function_names(db, &op_names);
-    names.extend(op_names.iter().cloned());
-    db.get_gmod_network_index_mut().set_helper_names(names);
+    let network = db.get_gmod_network_index();
+    let op_names = network.op_names();
+    let mut names = network.helper_names().clone();
+    let changed = db
+        .get_reference_index()
+        .refresh_names_reaching(&mut names, op_names);
+    db.get_gmod_network_index_mut()
+        .set_helper_names(names, &changed);
 }
 
 /// One file's annotated `load`-style call sites (`include`, `AddCSLuaFile`).
@@ -87,7 +93,6 @@ pub(crate) fn apply_pre(
 ) {
     let Some(GmodFileMetadataResult {
         hook_metadata,
-        member_ranges,
         branch_ranges,
         annotation_realm,
         file_params,
@@ -162,8 +167,6 @@ pub(crate) fn apply_pre(
         },
         is_meta,
     );
-    db.get_gmod_infer_index_mut()
-        .set_member_realm_ranges(file_id, member_ranges);
     if let Some(file_params) = file_params
         && !file_params.is_empty()
     {

@@ -28,12 +28,13 @@ use crate::{
     db_index::{
         DbIndex, LuaGenericType, LuaIntersectionType, LuaMember, LuaMemberIndexItem, LuaMemberKey,
         LuaMergedTableType, LuaObjectType, LuaOperatorMetaMethod, LuaTupleType, LuaType,
-        LuaTypeDeclId, LuaUnionType, derivation,
+        LuaTypeDeclId, LuaUnionType, derivation, intern_smol_str,
     },
     enum_variable_is_param, get_keyof_members, get_tpl_ref_extend_type,
     semantic::{
         InferGuard,
         cache::FlowOrigin,
+        cached_visible_super_types,
         generic::{TypeSubstitutor, instantiate_type_generic},
         infer::{
             VarRefId, VarRefRootId,
@@ -46,6 +47,7 @@ use crate::{
             },
         },
         is_doc_tag_table_const,
+        member::MatchedSlots,
         member::MemberReadSite,
         member::cached_local_class_table_member_ids,
         member::find_members_with_key,
@@ -60,16 +62,16 @@ use crate::{
         member::resolve_dynamic_field_member,
         member::resolve_inherited_dynamic_field_member,
         member::resolve_installed_dynamic_field_member_as,
+        member::resolve_member_item_type,
         member::resolve_member_item_with_realm,
         member::source_survives_table_generation_cutoff,
         type_check::{self, check_type_compact},
-        visible_super_types_in_workspace_for_file_at_offset,
     },
 };
 
 use super::{
     InferFailReason, InferResult, infer_expr,
-    infer_name::{contains_self_infer, infer_global_type},
+    infer_name::{contains_self_infer, infer_global_type_cached},
 };
 
 /// The tables a member lookup is walking, the per-call table whose base
@@ -723,25 +725,6 @@ pub(crate) fn substitute_member_self_type(
     instantiate_type_generic(db, &member_type, &substitutor)
 }
 
-fn visible_super_types_for_index(
-    db: &DbIndex,
-    cache: &LuaInferCache,
-    type_decl_id: &LuaTypeDeclId,
-    index_expr: &LuaIndexMemberExpr,
-) -> Option<Vec<LuaType>> {
-    if let Some(workspace_id) = db.get_module_index().get_workspace_id(cache.get_file_id()) {
-        visible_super_types_in_workspace_for_file_at_offset(
-            db,
-            type_decl_id,
-            workspace_id,
-            cache.get_file_id(),
-            index_expr.get_position(),
-        )
-    } else {
-        db.get_type_index().get_super_types(type_decl_id)
-    }
-}
-
 pub fn infer_index_expr(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1227,7 +1210,7 @@ fn interned_access_path(
     let build = || {
         index_expr
             .get_access_path()
-            .map(|path| crate::db_index::intern_smol_str(&path))
+            .map(|path| intern_smol_str(&path))
     };
     ACCESS_PATHS.with(|paths| match paths.borrow_mut().as_mut() {
         Some(kept) => {
@@ -1250,21 +1233,13 @@ pub fn get_index_expr_var_ref_id(
     if let Some(var_ref_id) =
         cache.tracked_get(|cache| &mut cache.expr_var_ref_id_cache, &syntax_id)
     {
-        return Some(var_ref_id);
+        return var_ref_id;
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let Some(var_ref_id) = index_expr_var_ref_id_uncached(db, cache, index_expr) else {
-        cache.close_frame(frame);
-        return None;
-    };
-    cache.tracked_insert(
-        |cache| &mut cache.expr_var_ref_id_cache,
-        syntax_id,
-        var_ref_id.clone(),
-        frame,
-    );
-    Some(var_ref_id)
+    let var_ref_id = index_expr_var_ref_id_uncached(db, cache, index_expr);
+    cache.insert_expr_var_ref(syntax_id, var_ref_id.clone(), frame);
+    var_ref_id
 }
 
 fn index_expr_var_ref_id_uncached(
@@ -1274,10 +1249,7 @@ fn index_expr_var_ref_id_uncached(
 ) -> Option<VarRefId> {
     let syntax_id = index_expr.get_syntax_id();
     // Resolve the prefix first: it is usually cached, while the access path
-    // below allocates a string and hits the global interner. Building the
-    // path first would pay both on every miss that bails out here — and
-    // misses that bail out here never populate the cache above, so they pay
-    // it on every repeated query.
+    // below allocates a string and hits the global interner.
     let mut prefix_expr = index_expr.get_prefix_expr()?;
     while let LuaExpr::IndexExpr(nested) = prefix_expr {
         prefix_expr = nested.get_prefix_expr()?;
@@ -1290,7 +1262,7 @@ fn index_expr_var_ref_id_uncached(
             return None;
         };
         let path = super::narrow::getter_access_path(&LuaExpr::IndexExpr(index_expr.clone()))?;
-        let path = crate::db_index::intern_smol_str(&path);
+        let path = intern_smol_str(&path);
         return Some(match root {
             VarRefRootId::Decl(decl_id) => decl_rooted_index_ref(db, decl_id, path),
             root => VarRefId::IndexRef(root, path),
@@ -1326,7 +1298,7 @@ pub(crate) fn decl_rooted_index_ref(
         .get_decl_index()
         .get_decl(&root_decl_id)
         .and_then(|root_decl| super::narrow::respell_path_root(&path, root_decl.get_name()))
-        .map(|respelled| crate::db_index::intern_smol_str(&respelled))
+        .map(|respelled| intern_smol_str(&respelled))
         .unwrap_or(path);
     VarRefId::IndexRef(VarRefRootId::Decl(root_decl_id), path)
 }
@@ -1337,24 +1309,25 @@ pub fn infer_member_by_member_key(
     prefix_type: &LuaType,
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
-    let syntax_id = index_expr.get_syntax_id();
+    let query = (index_expr.get_syntax_id(), prefix_type.clone());
     let local_context = cache.member_query_local_context();
-    if let Some((realm, gates)) = local_context
-        && let Some(value) = cache.get_member_query_local(syntax_id, prefix_type, realm, gates)
-    {
-        crate::db_index::derivation::taint();
-        return value;
-    }
-    if cache
-        .member_query_in_progress
-        .iter()
-        .any(|(id, ty)| *id == syntax_id && ty == prefix_type)
-    {
+    let query = match local_context {
+        Some((realm, gates)) => {
+            let local_query = (query, realm, gates);
+            if let Some(value) = cache.member_query_local_cache.get(&local_query) {
+                crate::db_index::derivation::taint();
+                return value.clone();
+            }
+            local_query.0
+        }
+        None => query,
+    };
+    if cache.member_query_in_progress.contains(&query) {
         return infer_member_query_uncached(db, cache, prefix_type, index_expr);
     }
     cache.watch_reuse();
-    if let Some(value) = cache.get_member_query_cache(syntax_id, prefix_type) {
-        cache.check_reuse((syntax_id, prefix_type), &value, |fresh| {
+    if let Some(value) = cache.tracked_get(|cache| &mut cache.member_query_cache, &query) {
+        cache.check_reuse(&query, &value, |fresh| {
             Some(infer_member_query_uncached(
                 db,
                 fresh,
@@ -1364,52 +1337,34 @@ pub fn infer_member_by_member_key(
         });
         return value;
     }
-    cache
-        .member_query_in_progress
-        .push((syntax_id, prefix_type.clone()));
-    let frame = crate::db_index::derivation::open_frame_viewed();
+    let nested_context = if local_context.is_none() {
+        cache.member_query_nested_context()
+    } else {
+        None
+    };
+    cache.member_query_in_progress.push(query);
+    let recursion_cuts = cache.recursion_cuts();
+    let frame = crate::db_index::derivation::open_frame();
     let result = infer_member_query_uncached(db, cache, prefix_type, index_expr);
-    let (_, prefix_owned) = cache
+    let query = cache
         .member_query_in_progress
         .pop()
         .expect("member query in progress");
     let provenance = cache.close_frame(frame);
-    if !matches!(result, Err(InferFailReason::RecursiveInfer)) {
-        match (local_context, provenance) {
-            (Some((realm, gates)), Some(provenance)) => {
-                cache.insert_member_query_local(
-                    syntax_id,
-                    prefix_owned.clone(),
-                    realm,
-                    gates,
-                    result.clone(),
-                );
-                cache.insert_member_query_cache(
-                    syntax_id,
-                    prefix_owned,
-                    result.clone(),
-                    provenance,
-                );
-            }
-            (Some((realm, gates)), None) => {
-                cache.insert_member_query_local(
-                    syntax_id,
-                    prefix_owned,
-                    realm,
-                    gates,
-                    result.clone(),
-                );
-            }
-            (None, Some(provenance)) => {
-                cache.insert_member_query_cache(
-                    syntax_id,
-                    prefix_owned,
-                    result.clone(),
-                    provenance,
-                );
-            }
-            (None, None) => {}
-        }
+    if matches!(result, Err(InferFailReason::RecursiveInfer)) {
+        return result;
+    }
+    let local_context = local_context
+        .or_else(|| nested_context.filter(|_| cache.recursion_cuts() == recursion_cuts));
+    if let Some((realm, gates)) = local_context {
+        cache
+            .member_query_local_cache
+            .insert((query.clone(), realm, gates), result.clone());
+    }
+    if provenance.is_some() {
+        cache
+            .member_query_cache
+            .insert(query, result.clone(), provenance);
     }
     result
 }
@@ -1997,7 +1952,7 @@ struct InstalledFieldTypes {
     slot_absent_without_runtime: bool,
 }
 
-fn member_owner_for_prefix(prefix_type: &LuaType) -> Option<LuaMemberOwner> {
+pub(crate) fn member_owner_for_prefix(prefix_type: &LuaType) -> Option<LuaMemberOwner> {
     match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) => {
             Some(LuaMemberOwner::Type(type_id.clone()))
@@ -2230,7 +2185,7 @@ fn infer_table_member_owner(
             cache.get_file_id(),
             index_expr.get_position(),
             source_min_position.as_ref(),
-        )
+        )?
     {
         let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
         return join_installed_field_type(
@@ -2355,7 +2310,7 @@ fn infer_table_member_owner(
         // A write through an integer-typed key (`t[i] = v`) may have replaced
         // any element, so an element read by its index sees those values too.
         let member_type = match (&key, crate::db_index::is_informative_type(&member_type)) {
-            (LuaMemberKey::Integer(_), true) => infer_table_dynamic_key_member_type(
+            (LuaMemberKey::Integer(_), true) => match infer_table_dynamic_key_member_type(
                 db,
                 &owner,
                 &key,
@@ -2363,12 +2318,17 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
                 source_min_position.as_ref(),
                 true,
-            )
-            .filter(crate::db_index::is_informative_type)
-            .map_or(member_type.clone(), |written| {
-                let written = TypeOps::Remove.apply(db, &written, &LuaType::Nil);
-                TypeOps::Union.apply(db, &member_type, &written)
-            }),
+            ) {
+                Ok(Some(written)) if crate::db_index::is_informative_type(&written) => {
+                    let written = TypeOps::Remove.apply(db, &written, &LuaType::Nil);
+                    TypeOps::Union.apply(db, &member_type, &written)
+                }
+                Ok(_) => member_type,
+                Err(reason) => {
+                    cache.close_frame(frame);
+                    return Err(reason);
+                }
+            },
             _ => member_type,
         };
         let finite_named_dynamic = is_literal_table_field_access(&index_key)
@@ -2434,7 +2394,7 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
                 source_min_position.as_ref(),
                 true,
-            )
+            )?
             && crate::db_index::is_informative_type(&dynamic_member_type)
         {
             let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
@@ -2488,7 +2448,7 @@ fn infer_table_member_owner(
             cache.get_file_id(),
             index_expr.get_position(),
             source_min_position.as_ref(),
-        )
+        )?
     {
         let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
         return join_installed_field_type(
@@ -2541,7 +2501,13 @@ fn infer_table_member_owner(
     );
     match raw_member_type {
         Ok(typ) => {
+            // A named key written with a value of its own keeps that value;
+            // only a cleared slot reads the values the table holds under
+            // computed keys.
             if !crate::db_index::is_informative_type(&typ)
+                && (!literal_key
+                    || type_is_nil_placeholder(&typ)
+                    || member_index.get_member_item(&owner, &key).is_none())
                 && let Some(dynamic_member_type) = infer_table_dynamic_key_member_type(
                     db,
                     &owner,
@@ -2550,7 +2516,7 @@ fn infer_table_member_owner(
                     Some(index_expr.get_position()),
                     source_min_position.as_ref(),
                     true,
-                )
+                )?
                 && crate::db_index::is_informative_type(&dynamic_member_type)
             {
                 let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
@@ -2615,7 +2581,7 @@ fn infer_table_member_owner(
                     Some(index_expr.get_position()),
                     source_min_position.as_ref(),
                     true,
-                ) && crate::db_index::is_informative_type(&dynamic_member_type)
+                )? && crate::db_index::is_informative_type(&dynamic_member_type)
                 {
                     return Ok(dynamic_member_type);
                 }
@@ -2630,7 +2596,7 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
                 source_min_position.as_ref(),
                 false,
-            ) && crate::db_index::is_informative_type(&dynamic_member_type)
+            )? && crate::db_index::is_informative_type(&dynamic_member_type)
             {
                 return Ok(dynamic_member_type);
             }
@@ -2831,7 +2797,7 @@ fn infer_table_dynamic_key_member_type(
     caller_position: Option<TextSize>,
     source_min_position: Option<&InFiled<TextSize>>,
     allow_unobserved_named_access: bool,
-) -> Option<LuaType> {
+) -> Result<Option<LuaType>, InferFailReason> {
     // Apply a table's dynamic-key value type to named fields only after the
     // caller proves this is not an arbitrary typo, or when the value type is a
     // precise class-like dynamic map where GMod addons commonly omit every
@@ -2844,7 +2810,7 @@ fn infer_table_dynamic_key_member_type(
     // sinks with arbitrary dynamic value unions.
     if !allow_unobserved_named_access {
         let LuaMemberOwner::Element(inst) = owner else {
-            return None;
+            return Ok(None);
         };
         let table_type = LuaType::TableConst(inst.clone());
         if find_members_with_key(db, &table_type, key.clone(), true)
@@ -2857,13 +2823,17 @@ fn infer_table_dynamic_key_member_type(
                 source_min_position,
             )
         {
-            return None;
+            return Ok(None);
         }
     }
 
-    let access_key_type = member_key_as_type(key)?;
-    let members = db.get_member_index().get_expr_key_members(owner)?;
-    let mut member_types = Vec::with_capacity(members.len());
+    let Some(access_key_type) = member_key_as_type(key) else {
+        return Ok(None);
+    };
+    let Some(members) = db.get_member_index().get_expr_key_members(owner) else {
+        return Ok(None);
+    };
+    let mut slots = MatchedSlots::default();
 
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
     for member in members {
@@ -2884,25 +2854,23 @@ fn infer_table_dynamic_key_member_type(
         }
 
         let member_item = LuaMemberIndexItem::One(member.get_id());
-        if let Ok(member_type) = resolve_member_item_with_realm(
+        slots.add(resolve_member_item_with_realm(
             db,
             &member_item,
             caller_file_id,
             caller_position,
             source_min_position,
-        ) {
-            member_types.push(member_type);
-        }
+        ));
     }
 
-    let result_type = TypeOps::union_all(db, member_types);
-    if result_type.is_never() {
+    let result_type = TypeOps::union_all(db, slots.types(db)?);
+    Ok(if result_type.is_never() {
         None
     } else if access_key_type.is_number() {
         Some(nullable_if_needed(db, result_type))
     } else {
         Some(result_type)
-    }
+    })
 }
 
 fn owner_has_precise_dynamic_value(
@@ -2929,9 +2897,11 @@ fn owner_has_precise_dynamic_value(
     })
 }
 
+/// Whether every write to a slot clears it. A slot no writer of which has a
+/// type yet reads as `never`, which clears nothing.
 fn type_is_nil_placeholder(typ: &LuaType) -> bool {
     match typ {
-        LuaType::Nil | LuaType::Never => true,
+        LuaType::Nil => true,
         LuaType::Union(union) => union.types().all(type_is_nil_placeholder),
         LuaType::MultiLineUnion(union) => union
             .get_unions()
@@ -2954,25 +2924,26 @@ fn infer_gmod_same_file_expr_key_member_type(
     access_file_id: FileId,
     access_position: TextSize,
     source_min_position: Option<&InFiled<TextSize>>,
-) -> Option<LuaType> {
+) -> Result<Option<LuaType>, InferFailReason> {
     let gmod = &db.get_file_emmyrc(access_file_id).gmod;
     if !gmod.enabled || !gmod.infer_dynamic_fields {
-        return None;
+        return Ok(None);
     }
 
-    let access_key_type = crate::semantic::member::member_key_as_type(key)?;
-    let members = db.get_member_index().get_members(owner)?;
-    let mut member_types = Vec::with_capacity(members.len());
-    // Track matches independently of the accumulated type: a matched member
-    // whose type is (still) Unknown must not read as "no member matched".
-    let mut saw_match = false;
+    let Some(access_key_type) = crate::semantic::member::member_key_as_type(key) else {
+        return Ok(None);
+    };
+    let Some(members) = db
+        .get_member_index()
+        .get_members_in_file(owner, access_file_id)
+    else {
+        return Ok(None);
+    };
+    let mut slots = MatchedSlots::default();
 
     let mut matched_covered_numeric_for_write = false;
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
     for member in members {
-        if member.get_file_id() != access_file_id {
-            continue;
-        }
         if is_literal_member_key(key)
             && member_is_finite_named_dynamic_assignment(db, access_file_id, owner, member)
         {
@@ -2993,29 +2964,29 @@ fn infer_gmod_same_file_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        let Ok(member_type) = resolve_member_item_with_realm(
+        slots.add(resolve_member_item_with_realm(
             db,
             &member_item,
             access_file_id,
             Some(access_position),
             source_min_position,
-        ) else {
-            continue;
-        };
-        saw_match = true;
-        member_types.push(member_type);
+        ));
     }
 
-    let result = TypeOps::union_all(db, member_types);
-    if !saw_match {
-        None
-    } else if matched_covered_numeric_for_write
-        || has_definite_numeric_loop_value(db, access_file_id, owner, site, &result)
-    {
-        Some(result)
-    } else {
-        Some(nullable_if_needed(db, result))
+    let member_types = slots.types(db)?;
+    if member_types.is_empty() {
+        return Ok(None);
     }
+    let result = TypeOps::union_all(db, member_types);
+    Ok(
+        if matched_covered_numeric_for_write
+            || has_definite_numeric_loop_value(db, access_file_id, owner, site, &result)
+        {
+            Some(result)
+        } else {
+            Some(nullable_if_needed(db, result))
+        },
+    )
 }
 
 // This proof just avoids the additional absent-key nil. Uncertain or
@@ -3212,11 +3183,7 @@ fn infer_owner_expr_key_member_type(
     let Some(members) = db.get_member_index().get_expr_key_members(owner) else {
         return Ok(None);
     };
-    let mut member_types = Vec::with_capacity(members.len());
-    // A matched member that still resolves to nothing must not read as "no
-    // member matched" — the write is there even if its type is not yet.
-    let mut saw_match = false;
-    let mut pending_reason = None;
+    let mut slots = MatchedSlots::default();
 
     let matcher = crate::semantic::member::AccessKeyMatcher::new(&access_key_type);
     for member in members {
@@ -3231,34 +3198,17 @@ fn infer_owner_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        match resolve_member_item_with_realm(
+        slots.add(resolve_member_item_with_realm(
             db,
             &member_item,
             access_file_id,
             Some(access_position),
             source_min_position,
-        ) {
-            Ok(member_type) => {
-                saw_match = true;
-                member_types.push(member_type);
-            }
-            // Same pending-read rule as the raw member scan: a key-matched
-            // member whose type is still resolving is a dependency, not an
-            // absence.
-            Err(reason) if reason.is_need_resolve() => {
-                pending_reason.get_or_insert(reason);
-            }
-            Err(_) => {}
-        }
+        ));
     }
 
-    if !saw_match {
-        return match pending_reason {
-            Some(reason) => Err(reason),
-            None => Ok(None),
-        };
-    }
-    Ok(Some(TypeOps::union_all(db, member_types)))
+    let member_types = slots.types(db)?;
+    Ok((!member_types.is_empty()).then(|| TypeOps::union_all(db, member_types)))
 }
 
 fn expr_dynamic_access_matches_unknown_member(access_key_type: &LuaType) -> bool {
@@ -3315,11 +3265,7 @@ fn infer_cross_file_matching_expr_key_member_type(
     let Some(members) = db.get_member_index().get_expr_key_members(owner) else {
         return Ok(None);
     };
-    let mut member_types = Vec::with_capacity(members.len());
-    // See `infer_gmod_same_file_expr_key_member_type`: matching is tracked
-    // separately so an Unknown member type does not read as "no match".
-    let mut saw_match = false;
-    let mut pending_reason = None;
+    let mut slots = MatchedSlots::default();
 
     for member in members {
         if member.get_file_id() == access_file_id
@@ -3339,49 +3285,30 @@ fn infer_cross_file_matching_expr_key_member_type(
         }
 
         let member_item = crate::db_index::LuaMemberIndexItem::One(member.get_id());
-        let member_type = match member_item.resolve_type_with_realm_at_offset(
-            db,
-            &access_file_id,
-            access_position,
-        ) {
-            Ok(member_type) => member_type,
-            // A member this reader can see whose type is still resolving
-            // is a pending read, not an absent member: the read must retry
-            // rather than fall through to the no-data fallback.
-            Err(reason) if reason.is_need_resolve() => {
-                pending_reason.get_or_insert(reason);
-                continue;
-            }
-            Err(_) => continue,
-        };
+        let read =
+            member_item.resolve_type_with_realm_at_offset(db, &access_file_id, access_position);
 
         let key_match = if is_literal_member_key(key)
             && member_key_is_unknown_expr(member.get_key())
         {
             allow_wildcard_expr_literal_match
-                || is_precise_unknown_wildcard_value_type(&member_type)
+                || read
+                    .as_ref()
+                    .is_ok_and(is_precise_unknown_wildcard_value_type)
+                || read.as_ref().is_err_and(|reason| reason.is_need_resolve())
         } else if is_literal_member_key(key) && member_key_is_broad_wildcard_expr(member.get_key())
         {
             allow_wildcard_expr_literal_match
         } else {
             member_key_matches_type(db, &access_key_type, member.get_key())
         };
-        if !key_match {
-            continue;
-        }
-
-        saw_match = true;
-        member_types.push(member_type);
-    }
-
-    if saw_match {
-        Ok(Some(TypeOps::union_all(db, member_types)))
-    } else {
-        match pending_reason {
-            Some(reason) => Err(reason),
-            None => Ok(None),
+        if key_match {
+            slots.add(read);
         }
     }
+
+    let member_types = slots.types(db)?;
+    Ok((!member_types.is_empty()).then(|| TypeOps::union_all(db, member_types)))
 }
 
 fn table_has_cross_file_matching_expr_key_member(
@@ -4005,7 +3932,7 @@ fn infer_custom_type_member(
                 [member_id] => LuaMemberIndexItem::One(*member_id),
                 _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
             };
-            let mut own = visible_item.resolve_type(db)?;
+            let mut own = resolve_member_item_type(db, cache, &visible_item)?;
             if matches!(
                 own,
                 LuaType::StringConst(_)
@@ -4073,14 +4000,7 @@ fn infer_custom_type_member(
                 member_type,
             );
         }
-        match resolve_global_path_member(
-            db,
-            &global_owner,
-            &key,
-            cache.get_file_id(),
-            access_position,
-            None,
-        ) {
+        match resolve_global_path_member(db, cache, &global_owner, &key, access_position, None) {
             Err(InferFailReason::FieldNotFound) => {}
             Ok(member_type) => {
                 return join_installed_field_type_as(
@@ -4113,7 +4033,7 @@ fn infer_custom_type_member(
                 [member_id] => LuaMemberIndexItem::One(*member_id),
                 _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
             };
-            let member_type = visible_item.resolve_type(db)?;
+            let member_type = resolve_member_item_type(db, cache, &visible_item)?;
             return join_installed_field_type_as(
                 db,
                 cache,
@@ -4154,13 +4074,13 @@ fn infer_custom_type_member(
     {
         if type_decl.is_class()
             && let Some(super_types) =
-                visible_super_types_for_index(db, cache, &prefix_type_id, &index_expr)
+                cached_visible_super_types(db, cache, &prefix_type_id, index_expr.get_position())
         {
-            for super_type in super_types {
+            for super_type in super_types.iter() {
                 let result = infer_inherited_member(
                     db,
                     cache,
-                    &super_type,
+                    super_type,
                     &index_expr,
                     infer_guard,
                     table_member_lookup_guard,
@@ -4242,13 +4162,13 @@ fn infer_custom_type_member(
 
     if type_decl.is_class()
         && let Some(super_types) =
-            visible_super_types_for_index(db, cache, &prefix_type_id, &index_expr)
+            cached_visible_super_types(db, cache, &prefix_type_id, index_expr.get_position())
     {
-        for super_type in super_types {
+        for super_type in super_types.iter() {
             let result = infer_inherited_member(
                 db,
                 cache,
-                &super_type,
+                super_type,
                 &index_expr,
                 infer_guard,
                 table_member_lookup_guard,
@@ -4267,7 +4187,6 @@ fn infer_custom_type_member(
         }
     }
 
-    cache.record_missed_member_read(db, owner, key);
     Err(InferFailReason::FieldNotFound)
 }
 
@@ -4592,10 +4511,8 @@ fn index_key_access_type(
     index_key: &LuaIndexKey,
 ) -> InferResult {
     match index_key {
-        LuaIndexKey::Name(name) => Ok(LuaType::StringConst(
-            SmolStr::new(name.get_name_text()).into(),
-        )),
-        LuaIndexKey::String(s) => Ok(LuaType::StringConst(SmolStr::new(s.get_value()).into())),
+        LuaIndexKey::Name(name) => Ok(LuaType::StringConst(intern_smol_str(name.get_name_text()))),
+        LuaIndexKey::String(s) => Ok(LuaType::StringConst(intern_smol_str(&s.get_value()))),
         LuaIndexKey::Integer(i) => {
             if let NumberResult::Int(index_value) = i.get_number_value() {
                 Ok(LuaType::IntegerConst(index_value))
@@ -4821,7 +4738,8 @@ fn infer_generic_members_from_super_generics(
     };
 
     let type_decl_id = type_decl.get_id();
-    if let Some(super_types) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr)
+    if let Some(super_types) =
+        cached_visible_super_types(db, cache, &type_decl_id, index_expr.get_position())
     {
         super_types.iter().find_map(|super_type| {
             let super_type = instantiate_type_generic(db, super_type, substitutor);
@@ -5444,9 +5362,9 @@ fn infer_global_path_member(
     let position = index_expr.get_position();
     let exact = resolve_global_path_member(
         db,
+        cache,
         &owner,
         &member_key,
-        file_id,
         position,
         source_min_position.as_ref(),
     );
@@ -5468,12 +5386,13 @@ fn infer_global_path_member(
 
 fn resolve_global_path_member(
     db: &DbIndex,
+    cache: &mut LuaInferCache,
     owner: &LuaMemberOwner,
     member_key: &LuaMemberKey,
-    file_id: FileId,
     access_position: TextSize,
     source_min_position: Option<&InFiled<TextSize>>,
 ) -> InferResult {
+    let file_id = cache.get_file_id();
     let Some(member_item) = db.get_member_index().get_member_item(owner, member_key) else {
         return Err(InferFailReason::FieldNotFound);
     };
@@ -5495,30 +5414,18 @@ fn resolve_global_path_member(
         [member_id] => LuaMemberIndexItem::One(*member_id),
         _ => LuaMemberIndexItem::Many(visible_member_ids.into_boxed_slice()),
     };
-    let resolved = visible_item.resolve_type(db);
-    let decl_backed_type = resolve_decl_backed_global_path_member_type(
+    let resolved = resolve_member_item_type(db, cache, &visible_item);
+    if resolved.as_ref().is_ok_and(|typ| !typ.is_table()) {
+        return resolved;
+    }
+    resolve_decl_backed_global_path_member_type(
         db,
         &visible_item,
         &file_id,
         member_key.clone(),
         Some(access_position),
-    );
-
-    if let Some(module_decl_type) = decl_backed_type.clone()
-        && resolved
-            .as_ref()
-            .is_ok_and(|resolved_type| resolved_type.is_table())
-    {
-        return Ok(module_decl_type);
-    }
-    if resolved.is_ok() {
-        return resolved;
-    }
-    if let Some(module_decl_type) = decl_backed_type {
-        return Ok(module_decl_type);
-    }
-
-    resolved
+    )
+    .map_or(resolved, Ok)
 }
 
 pub(crate) fn global_expr_access_path(
@@ -5674,36 +5581,30 @@ fn infer_member_by_index_table(
                 if members.len() > 1 {
                     members.sort_by(|a, b| a.get_key().cmp(b.get_key()));
                 }
-                let mut member_types = Vec::with_capacity(members.len());
+                let mut slots = MatchedSlots::default();
                 let mut matched_inferred_index_key = false;
-                let mut saw_match = false;
                 let matcher = crate::semantic::member::AccessKeyMatcher::new(key_type);
                 for member in members {
                     if !matcher.matches(db, member.get_key()) {
                         continue;
                     }
-                    let Some(member_type) = db
-                        .get_member_index()
-                        .get_member_item(&owner, member.get_key())
-                        .and_then(|item| {
-                            resolve_member_item_with_realm(
-                                db,
-                                item,
-                                cache.get_file_id(),
-                                Some(index_expr.get_position()),
-                                source_min_position.as_ref(),
-                            )
-                            .ok()
-                        })
-                    else {
+                    let Some(item) = member_index.get_member_item(&owner, member.get_key()) else {
                         continue;
                     };
-                    saw_match = true;
-                    matched_inferred_index_key |= is_inferred_index_member_key(member.get_key());
-                    member_types.push(member_type);
+                    let read = resolve_member_item_with_realm(
+                        db,
+                        item,
+                        cache.get_file_id(),
+                        Some(index_expr.get_position()),
+                        source_min_position.as_ref(),
+                    );
+                    matched_inferred_index_key |=
+                        read.is_ok() && is_inferred_index_member_key(member.get_key());
+                    slots.add(read);
                 }
 
-                if saw_match {
+                let member_types = slots.types(db)?;
+                if !member_types.is_empty() {
                     let mut result_type = TypeOps::union_all(db, member_types);
                     if table_index_result_may_be_nil(
                         db,
@@ -6016,13 +5917,13 @@ fn infer_member_by_index_custom_type_uncached(
 
     if type_decl.is_class()
         && let Some(super_types) =
-            visible_super_types_for_index(db, cache, prefix_type_id, &index_expr)
+            cached_visible_super_types(db, cache, prefix_type_id, index_expr.get_position())
     {
-        for super_type in super_types {
+        for super_type in super_types.iter() {
             let result = infer_member_by_operator_with_ctx(
                 db,
                 cache,
-                &super_type,
+                super_type,
                 index_expr.clone(),
                 &infer_guard.fork(),
                 ctx,
@@ -6298,12 +6199,14 @@ fn infer_member_by_index_generic(
         }
     }
 
-    if let Some(supers) = visible_super_types_for_index(db, cache, &type_decl_id, &index_expr) {
-        for super_type in supers {
+    if let Some(supers) =
+        cached_visible_super_types(db, cache, &type_decl_id, index_expr.get_position())
+    {
+        for super_type in supers.iter() {
             let result = infer_member_by_operator_with_ctx(
                 db,
                 cache,
-                &instantiate_type_generic(db, &super_type, &substitutor),
+                &instantiate_type_generic(db, super_type, &substitutor),
                 index_expr.clone(),
                 &infer_guard.fork(),
                 ctx,
@@ -6341,7 +6244,7 @@ fn infer_member_by_index_table_generic(
 
 fn infer_global_field_member(
     db: &DbIndex,
-    cache: &LuaInferCache,
+    cache: &mut LuaInferCache,
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
     let member_key = index_expr.get_index_key().ok_or(InferFailReason::None)?;
@@ -6350,12 +6253,7 @@ fn infer_global_field_member(
         LuaIndexKey::String(string) => Cow::Owned(string.get_value()),
         _ => return Err(InferFailReason::None),
     };
-    infer_global_type(
-        db,
-        Some(cache.get_file_id()),
-        Some(index_expr.get_position()),
-        &name,
-    )
+    infer_global_type_cached(db, cache, Some(index_expr.get_position()), &name)
 }
 
 fn infer_namespace_member(
@@ -6783,7 +6681,8 @@ mod member_query_memo_tests {
         );
         assert!(
             cache
-                .member_query_cache_provenance(expr.get_syntax_id(), &prefix)
+                .member_query_cache
+                .provenance(&(expr.get_syntax_id(), prefix.clone()))
                 .is_some()
         );
         derivation::end();
@@ -6875,7 +6774,8 @@ mod member_query_memo_tests {
         );
         assert!(
             cache
-                .member_query_cache_peek(expr.get_syntax_id(), &LuaType::ModuleRef(module))
+                .member_query_cache
+                .peek(&(expr.get_syntax_id(), LuaType::ModuleRef(module)))
                 .is_none()
         );
         assert!(cache.member_query_in_progress.is_empty());
@@ -6966,14 +6866,14 @@ mod member_query_memo_tests {
         cache.expr_in_progress.clear();
         let previous = cache.set_query_realm(Some(crate::GmodRealm::Server));
         let (realm, gates) = cache.member_query_local_context().unwrap();
-        assert!(
-            cache
-                .get_member_query_local(syntax, &prefix, realm, gates)
-                .is_none()
-        );
+        assert!(!cache.member_query_local_cache.contains_key(&(
+            (syntax, prefix.clone()),
+            realm,
+            gates
+        )));
         cache.restore_query_realm(previous);
         drop(view);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
         let _recording = derivation::begin(DerivationId::diagnostics(file));
         let view = derivation::view_graph(graph.clone());
@@ -6984,8 +6884,39 @@ mod member_query_memo_tests {
             expected
         );
         drop(view);
-        let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+        let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
         assert_eq!(reads.keys(&graph).count(), 1);
+    }
+
+    #[test]
+    fn member_query_inside_an_expression_answers_the_next_root_query() {
+        let db = DbIndex::new();
+        let file = FileId::new(1);
+        let options = CacheOptions {
+            analysis_phase: crate::LuaAnalysisPhase::Diagnostics,
+            ..Default::default()
+        };
+        let mut cache = LuaInferCache::new(file, options);
+        let expr = expression();
+        let syntax = expr.get_syntax_id();
+        let prefix = LuaType::ModuleRef(FileId::new(2));
+        let graph = std::sync::Arc::new(derivation::ReaderGraph::default());
+        let _recording = derivation::begin(DerivationId::diagnostics(file));
+        let view = derivation::view_graph(graph);
+        cache
+            .expr_in_progress
+            .insert(syntax, derivation::scope_mark());
+        let nested = infer_member_by_member_key(&db, &mut cache, &prefix, expr);
+        cache.expr_in_progress.clear();
+        let (realm, gates) = cache.member_query_local_context().unwrap();
+        assert_eq!(
+            cache
+                .member_query_local_cache
+                .get(&((syntax, prefix.clone()), realm, gates)),
+            Some(&nested)
+        );
+        drop(view);
+        derivation::end();
     }
 
     #[test]
@@ -7015,7 +6946,8 @@ mod member_query_memo_tests {
             );
             assert!(
                 cache
-                    .member_query_cache_provenance(syntax, &prefix)
+                    .member_query_cache
+                    .provenance(&(syntax, prefix.clone()))
                     .is_some()
             );
             assert_eq!(
@@ -7024,7 +6956,7 @@ mod member_query_memo_tests {
             );
             cache.expr_in_progress.clear();
             drop(view);
-            let reads = derivation::end().into_viewed_reads(&graph, |_| 1);
+            let reads = derivation::end().into_diagnostic_reads(&graph, Default::default(), |_| 1);
             assert_eq!(reads.keys(&graph).count(), 1);
         }
     }

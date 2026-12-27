@@ -5,7 +5,7 @@ mod infer_raw_member;
 
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::{
     DbIndex, FileId, GmodStateMask, InFiled, LuaDecl, LuaInstanceKind, LuaMemberFeature,
@@ -15,13 +15,14 @@ use crate::{
 };
 pub use find_index::find_index_operations;
 pub(crate) use find_index::{MetatableIndexField, find_metatable_index_field};
+pub(crate) use find_members::{
+    cached_visible_super_types, find_structural_members,
+    visible_super_types_in_workspace_for_file_at_offset,
+};
 pub use find_members::{
     find_members, find_members_in_workspace_for_file, find_members_in_workspace_for_file_at_offset,
     find_members_with_key, find_members_with_key_in_workspace_for_file,
     find_members_with_key_in_workspace_for_file_at_offset,
-};
-pub(crate) use find_members::{
-    find_structural_members, visible_super_types_in_workspace_for_file_at_offset,
 };
 pub use get_member_map::{
     get_member_map, get_member_map_in_workspace_for_file,
@@ -32,12 +33,13 @@ use glua_parser::{
 };
 use glua_parser::{LuaAstNode, LuaIndexExpr};
 pub(crate) use infer_raw_member::{
-    MemberReadSite, has_owner_raw_member_with_realm, infer_owner_raw_member_type_with_realm,
-    infer_owner_raw_member_type_with_realm_cached, resolve_member_item_with_realm,
-    source_survives_table_generation_cutoff,
+    MatchedSlots, MemberReadSite, has_owner_raw_member_with_realm,
+    infer_owner_raw_member_type_with_realm, infer_owner_raw_member_type_with_realm_cached,
+    resolve_member_item_with_realm, source_survives_table_generation_cutoff,
 };
 pub use infer_raw_member::{infer_raw_member_type, infer_raw_member_type_with_cache};
 use rowan::{TextRange, TextSize};
+use smol_str::SmolStr;
 
 #[cfg(test)]
 thread_local! {
@@ -46,8 +48,9 @@ thread_local! {
 }
 
 use super::{
-    DynamicFieldDefinitionSyntax, InferFailReason, LuaInferCache, SemanticDeclLevel, infer_expr,
-    infer_expr_list_value_type_at, infer_node_semantic_decl, infer_table_should_be,
+    InferFailReason, LuaInferCache, SemanticDeclLevel, infer::indexed_table,
+    infer::member_owner_for_prefix, infer_expr, infer_expr_list_value_type_at,
+    infer_node_semantic_decl, infer_table_should_be,
 };
 
 pub fn get_buildin_type_map_type_id(type_: &LuaType) -> Option<LuaTypeDeclId> {
@@ -68,6 +71,19 @@ pub struct LuaMemberInfo {
     pub typ: LuaType,
     pub feature: Option<LuaMemberFeature>,
     pub overload_index: Option<usize>,
+}
+
+impl LuaMemberInfo {
+    /// What this member of a value of type `typ` belongs to.
+    pub(crate) fn owner(&self, db: &DbIndex, typ: &LuaType) -> Option<LuaMemberOwner> {
+        let index = db.get_member_index();
+        if let Some(LuaSemanticDeclId::Member(id)) = &self.property_owner_id
+            && let Some(owner) = index.get_current_owner(id)
+        {
+            return Some(owner.clone());
+        }
+        member_owner_for_prefix(typ).map(|owner| index.canonical_owner(owner))
+    }
 }
 
 type FindMembersResult = Option<Vec<LuaMemberInfo>>;
@@ -140,6 +156,12 @@ pub(crate) fn local_class_table_member_ids(
     type_id: &LuaTypeDeclId,
     member_key: &LuaMemberKey,
 ) -> Vec<LuaMemberId> {
+    table_member_ids(db, &local_class_tables(db, type_id), member_key)
+}
+
+/// The table literals that back the class `type_id`: what the local
+/// declarations bound to it were initialised with.
+fn local_class_tables(db: &DbIndex, type_id: &LuaTypeDeclId) -> Vec<LuaMemberOwner> {
     let Some(type_decl) = db.get_type_index().get_type_decl(type_id) else {
         return Vec::new();
     };
@@ -158,51 +180,40 @@ pub(crate) fn local_class_table_member_ids(
         .get_location_flags()
         .map(|(file_id, _)| file_id)
         .collect();
-    let bound_decls: Vec<crate::LuaDeclId> = db
+    let mut bound_decls: Vec<crate::LuaDeclId> = db
         .get_type_index()
         .decls_bound_to_type(type_id, &class_files)
         .collect();
-    if bound_decls.is_empty() {
-        return Vec::new();
-    }
+    bound_decls.sort_by_key(|decl_id| (decl_id.file_id.id, decl_id.position));
+    bound_decls
+        .iter()
+        .filter_map(|decl_id| db.get_decl_index().get_decl(decl_id))
+        .filter_map(local_table_decl_member_owner)
+        .collect()
+}
 
-    let mut decls_by_file: FxHashMap<FileId, Vec<crate::LuaDeclId>> = FxHashMap::default();
-    for decl_id in bound_decls {
-        decls_by_file
-            .entry(decl_id.file_id)
-            .or_default()
-            .push(decl_id);
-    }
-    let mut files: Vec<FileId> = decls_by_file.keys().copied().collect();
-    files.sort_by_key(|file_id| file_id.id);
-
+fn table_member_ids(
+    db: &DbIndex,
+    tables: &[LuaMemberOwner],
+    member_key: &LuaMemberKey,
+) -> Vec<LuaMemberId> {
     let member_index = db.get_member_index();
     let mut member_ids = Vec::new();
-    for file_id in files {
-        let Some(decl_ids) = decls_by_file.get(&file_id) else {
+    for owner in tables {
+        let Some(member_item) = member_index.get_member_item(owner, member_key) else {
             continue;
         };
-        for decl_id in decl_ids {
-            let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
-                continue;
-            };
-            let Some(owner) = local_table_decl_member_owner(decl) else {
-                continue;
-            };
-            let Some(member_item) = member_index.get_member_item(&owner, member_key) else {
-                continue;
-            };
-            member_ids.extend(
-                member_item
-                    .get_member_ids()
-                    .into_iter()
-                    .filter(|member_id| {
-                        member_index
-                            .get_member(member_id)
-                            .is_some_and(|member| member.get_key() == member_key)
-                    }),
-            );
-        }
+        member_ids.extend(
+            member_item
+                .member_ids_slice()
+                .iter()
+                .copied()
+                .filter(|member_id| {
+                    member_index
+                        .get_member(member_id)
+                        .is_some_and(|member| member.get_key() == member_key)
+                }),
+        );
     }
 
     member_ids.sort_by_key(|member_id| {
@@ -218,11 +229,40 @@ pub(crate) fn local_class_table_member_ids(
     member_ids
 }
 
-/// Revision-gated memo for [`local_class_table_member_ids`].
+/// [`local_class_tables`], or `None` when no table backs the class, looked up
+/// once for every key read from it.
+fn cached_local_class_tables(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    type_id: &LuaTypeDeclId,
+) -> Option<Arc<[LuaMemberOwner]>> {
+    let revision = db.type_structure_revision();
+    if let Some((cached_revision, tables)) =
+        cache.tracked_get(|cache| &mut cache.local_class_tables_cache, type_id)
+        && cached_revision.is_none_or(|cached| cached == revision)
+    {
+        return tables;
+    }
+
+    let frame = crate::db_index::derivation::open_frame();
+    let tables = local_class_tables(db, type_id);
+    let tables: Option<Arc<[LuaMemberOwner]>> = (!tables.is_empty()).then(|| tables.into());
+    let provenance = cache.close_frame(frame);
+    cache.local_class_tables_cache.insert(
+        type_id.clone(),
+        (provenance.is_none().then_some(revision), tables.clone()),
+        provenance,
+    );
+    tables
+}
+
+/// Memo for [`local_class_table_member_ids`], checked against the tables it
+/// was read from and its recorded reads, or against the revision where nothing
+/// recorded them.
 ///
 /// The answer derives from the type-bound-decl map plus the live member
-/// slots, both covered by `DbIndex::type_structure_revision`. A hit is
-/// returned only when the entry's revision still matches; any mutable
+/// slots, both covered by `DbIndex::type_structure_revision`. An entry without
+/// provenance is returned only when its revision still matches; any mutable
 /// type/member/signature/module write, remove or clear bumps the revision
 /// and forces a recompute, so mutable analysis never observes a stale hit.
 /// Within the immutable diagnostics phase the revision is fixed and repeated
@@ -233,25 +273,62 @@ pub(crate) fn cached_local_class_table_member_ids(
     type_id: &LuaTypeDeclId,
     member_key: &LuaMemberKey,
 ) -> Arc<Vec<LuaMemberId>> {
+    let Some(tables) = cached_local_class_tables(db, cache, type_id) else {
+        return Arc::default();
+    };
     let revision = db.type_structure_revision();
     let cache_key = (type_id.clone(), member_key.clone());
-    if let Some((cached_revision, member_ids)) = cache.tracked_get(
+    if let Some((cached_revision, cached_tables, member_ids)) = cache.tracked_get(
         |cache| &mut cache.local_class_table_member_ids_cache,
         &cache_key,
-    ) && cached_revision == revision
+    ) && cached_revision.is_none_or(|cached| cached == revision)
+        && cached_tables == tables
     {
         return member_ids;
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let member_ids = Arc::new(local_class_table_member_ids(db, type_id, member_key));
-    cache.tracked_insert(
-        |cache| &mut cache.local_class_table_member_ids_cache,
+    let member_ids = Arc::new(table_member_ids(db, &tables, member_key));
+    let provenance = cache.close_frame(frame);
+    cache.local_class_table_member_ids_cache.insert(
         cache_key,
-        (revision, Arc::clone(&member_ids)),
-        frame,
+        (
+            provenance.is_none().then_some(revision),
+            tables,
+            Arc::clone(&member_ids),
+        ),
+        provenance,
     );
     member_ids
+}
+
+/// What `item` holds, merging several writers once for every read that sees
+/// the same ones.
+pub(crate) fn resolve_member_item_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    item: &crate::LuaMemberIndexItem,
+) -> Result<LuaType, InferFailReason> {
+    if item.is_one() {
+        return item.resolve_type(db);
+    }
+    if let Some(typ) = cache.tracked_get(|cache| &mut cache.merged_member_type_cache, item) {
+        return Ok(typ);
+    }
+    let frame = crate::db_index::derivation::open_frame();
+    let result = item.resolve_type(db);
+    match &result {
+        Ok(typ) if crate::db_index::is_informative_type(typ) => cache.tracked_insert(
+            |cache| &mut cache.merged_member_type_cache,
+            item.clone(),
+            typ.clone(),
+            frame,
+        ),
+        _ => {
+            cache.close_frame(frame);
+        }
+    }
+    result
 }
 
 fn local_table_decl_member_owner(decl: &LuaDecl) -> Option<LuaMemberOwner> {
@@ -303,9 +380,9 @@ mod tests {
     use crate::{FileId, InFiled, LuaMemberOwner};
 
     use super::{
-        cached_local_class_table_member_ids, infer_owner_raw_member_type_with_realm_cached,
-        local_class_table_member_ids, member_key_as_type, member_key_matches_type,
-        merge_open_table_types,
+        AccessKeyMatcher, cached_local_class_table_member_ids,
+        infer_owner_raw_member_type_with_realm_cached, local_class_table_member_ids,
+        member_key_as_type, member_key_matches_type, merge_open_table_types,
     };
 
     fn table_owner(file_id: FileId, content: &str) -> LuaMemberOwner {
@@ -448,6 +525,26 @@ mod tests {
                     checked,
                     "{access:?} against {key:?}",
                 );
+            }
+        }
+    }
+
+    /// A matcher shares the keys the previous one prepared only for the same
+    /// union.
+    #[test]
+    fn matchers_probing_unions_in_turn_keep_their_own_keys() {
+        let db = DbIndex::new();
+        let union = |from: i64| {
+            LuaType::from_vec((from..from + 20).map(LuaType::DocIntegerConst).collect())
+        };
+        let (low, high) = (union(0), union(100));
+        for _ in 0..3 {
+            for (access, own, other) in [(&low, 5, 105), (&high, 105, 5)] {
+                let matcher = AccessKeyMatcher::new(access);
+                for _ in 0..10 {
+                    assert!(matcher.matches(&db, &LuaMemberKey::Integer(own)));
+                    assert!(!matcher.matches(&db, &LuaMemberKey::Integer(other)));
+                }
             }
         }
     }
@@ -1060,6 +1157,46 @@ struct VisibleDynamicFieldDefinition {
     installed: Option<InstalledFieldSource>,
 }
 
+/// Where in the caller file the answer of a dynamic field read holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DynamicFieldSite {
+    /// Anywhere: the read named no offset.
+    File,
+    /// Wherever these states run: no writer in the file was consulted.
+    States(GmodStateMask),
+    /// Wherever these states run in one function, or outside all of them.
+    Function(GmodStateMask, Option<TextRange>),
+    /// Only at this offset.
+    At(TextSize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccessNeed {
+    States,
+    Function,
+    Position,
+}
+
+/// Where a dynamic field is read from, noting how much of that its visible
+/// writers depend on.
+struct DynamicFieldAccess {
+    position: Option<TextSize>,
+    need: std::cell::Cell<AccessNeed>,
+}
+
+impl DynamicFieldAccess {
+    fn new(position: Option<TextSize>) -> Self {
+        Self {
+            position,
+            need: std::cell::Cell::new(AccessNeed::States),
+        }
+    }
+
+    fn needs(&self, need: AccessNeed) {
+        self.need.set(self.need.get().max(need));
+    }
+}
+
 pub(crate) fn resolve_dynamic_field_member(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1148,47 +1285,78 @@ fn resolve_dynamic_field_member_mode(
         return Ok(None);
     }
 
-    let cache_key = (
+    let caller_file_id = cache.get_file_id();
+    let mut cache_key = (
         prefix_type.clone(),
         member_key.clone(),
-        access_position,
+        DynamicFieldSite::File,
         inherited,
         installed_only,
     );
+    let mut shared_sites = None;
+    if let Some(position) = access_position {
+        let states = effective_dynamic_field_state_mask(db, caller_file_id, access_position);
+        let function = db
+            .get_member_index()
+            .enclosing_function_scope_range(caller_file_id, position);
+        let sites = [
+            DynamicFieldSite::States(states),
+            DynamicFieldSite::Function(states, function),
+        ];
+        for site in sites {
+            cache_key.2 = site;
+            if let Some(cached) = cache.tracked_get(
+                |cache| &mut cache.dynamic_field_resolution_cache,
+                &cache_key,
+            ) {
+                return Ok(cached_dynamic_field_resolution(db, cached));
+            }
+        }
+        shared_sites = Some(sites);
+        cache_key.2 = DynamicFieldSite::At(position);
+    }
     if let Some(cached) = cache.tracked_get(
         |cache| &mut cache.dynamic_field_resolution_cache,
         &cache_key,
     ) {
-        return Ok(cached.map(
-            |(base_typ, semantic_decl, installed_present, slot_absent)| {
-                make_dynamic_field_resolution(
-                    db,
-                    base_typ,
-                    semantic_decl,
-                    installed_present,
-                    slot_absent,
-                )
-            },
-        ));
+        return Ok(cached_dynamic_field_resolution(db, cached));
     }
 
     let frame = crate::db_index::derivation::open_frame();
+    let access = DynamicFieldAccess::new(access_position);
     let resolved = resolve_dynamic_field_uncached(
         db,
         cache,
         prefix_type,
         field_name,
-        access_position,
+        &access,
         inherited,
         installed_only,
     );
-    cache.tracked_insert(
-        |cache| &mut cache.dynamic_field_resolution_cache,
-        cache_key,
-        resolved.clone(),
-        frame,
-    );
-    Ok(resolved.map(
+    let provenance = cache.close_frame(frame);
+    // An answer the frame does not vouch for may have been cut short by the
+    // evaluation around this read, so it stays with the read. That no writer
+    // is visible is read off the index alone.
+    if let Some([states, function]) = shared_sites
+        && (provenance.is_some() || resolved.is_none())
+    {
+        match access.need.get() {
+            AccessNeed::States => cache_key.2 = states,
+            AccessNeed::Function => cache_key.2 = function,
+            AccessNeed::Position => {}
+        }
+    }
+    cache
+        .dynamic_field_resolution_cache
+        .insert(cache_key, resolved.clone(), provenance);
+    Ok(cached_dynamic_field_resolution(db, resolved))
+}
+
+fn cached_dynamic_field_resolution(
+    db: &DbIndex,
+    cached: Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
+) -> Option<DynamicFieldResolution> {
+    cached.map(
         |(base_typ, semantic_decl, installed_present, slot_absent)| {
             make_dynamic_field_resolution(
                 db,
@@ -1198,7 +1366,7 @@ fn resolve_dynamic_field_member_mode(
                 slot_absent,
             )
         },
-    ))
+    )
 }
 
 fn make_dynamic_field_resolution(
@@ -1225,10 +1393,7 @@ fn make_dynamic_field_resolution(
 fn has_installed_binding(db: &DbIndex, prefix_type: &LuaType, name: &str) -> bool {
     use crate::DynamicFieldOwner;
     let has = |owner: DynamicFieldOwner| {
-        if db
-            .dynamic_field_index_for_field(&owner, name, false)
-            .has_installed_binding(&owner, name)
-        {
+        if db.has_installed_binding(&owner, name) {
             return true;
         }
         crate::db_index::derivation::note_installed_field_read(&owner, name);
@@ -1256,7 +1421,7 @@ fn resolve_dynamic_field_uncached(
     cache: &mut LuaInferCache,
     prefix_type: &LuaType,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     inherited: bool,
     installed_only: bool,
 ) -> Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)> {
@@ -1265,11 +1430,10 @@ fn resolve_dynamic_field_uncached(
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
             dynamic_field_definitions_for_owner(
                 db,
-                cache,
                 caller_file_id,
                 &crate::DynamicFieldOwner::Type(type_id.clone()),
                 field_name,
-                access_position,
+                access,
                 None,
                 true,
                 installed_only,
@@ -1277,11 +1441,10 @@ fn resolve_dynamic_field_uncached(
         }
         _ => dynamic_field_definitions_of(
             db,
-            cache,
             caller_file_id,
             prefix_type,
             field_name,
-            access_position,
+            access,
             false,
             installed_only,
         ),
@@ -1322,7 +1485,6 @@ pub(crate) fn dynamic_field_type_without(
     let mut kept = Vec::new();
     for definition in dynamic_field_definitions(
         db,
-        cache,
         caller_file_id,
         prefix_type,
         field_name,
@@ -1770,17 +1932,14 @@ fn give_constructed_rhs_call_identity(
             if shared_call_owner {
                 return snapshot_unowned_installed_table(db, &LuaType::Instance(instance));
             }
-            let new_instance = match instance.get_kind() {
-                crate::LuaInstanceKind::Shared => crate::LuaInstanceType::with_kind(
-                    LuaType::Instance(instance.clone()),
+            match instance.get_kind() {
+                crate::LuaInstanceKind::Shared => indexed_table(
+                    LuaType::Instance(instance),
                     site_range,
                     crate::LuaInstanceKind::Made,
                 ),
-                kind => {
-                    crate::LuaInstanceType::with_kind(instance.get_base().clone(), site_range, kind)
-                }
-            };
-            LuaType::Instance(new_instance.into())
+                kind => indexed_table(instance.get_base().clone(), site_range, kind),
+            }
         }
         LuaType::Union(union_type) => {
             let arms = union_type
@@ -1991,7 +2150,6 @@ fn installed_key_may_match_type(typ: &LuaType, key: &crate::InstalledKeyLiteral)
 
 fn dynamic_field_definitions(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     prefix_type: &LuaType,
     field_name: &str,
@@ -1999,11 +2157,10 @@ fn dynamic_field_definitions(
 ) -> Vec<VisibleDynamicFieldDefinition> {
     dynamic_field_definitions_of(
         db,
-        cache,
         caller_file_id,
         prefix_type,
         field_name,
-        access_position,
+        &DynamicFieldAccess::new(access_position),
         false,
         false,
     )
@@ -2015,54 +2172,49 @@ fn dynamic_field_definitions(
 /// table, not those into the tables other calls made.
 fn dynamic_field_definitions_of(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     prefix_type: &LuaType,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     direct_only: bool,
     installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
     match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) => dynamic_field_definitions_for_owner(
             db,
-            cache,
             caller_file_id,
             &crate::DynamicFieldOwner::Type(type_id.clone()),
             field_name,
-            access_position,
+            access,
             None,
             false,
             installed_only,
         ),
         LuaType::TableConst(table_range) => dynamic_field_definitions_for_table(
             db,
-            cache,
             caller_file_id,
             table_range,
             field_name,
-            access_position,
+            access,
             direct_only,
             installed_only,
         ),
         LuaType::Instance(instance) if instance.get_kind() != LuaInstanceKind::Shared => {
             let mut definitions = dynamic_field_definitions_for_table(
                 db,
-                cache,
                 caller_file_id,
                 instance.get_range(),
                 field_name,
-                access_position,
+                access,
                 false,
                 installed_only,
             );
             definitions.extend(dynamic_field_definitions_of(
                 db,
-                cache,
                 caller_file_id,
                 instance.get_base(),
                 field_name,
-                access_position,
+                access,
                 true,
                 installed_only,
             ));
@@ -2070,11 +2222,10 @@ fn dynamic_field_definitions_of(
         }
         LuaType::Instance(instance) => dynamic_field_definitions_of(
             db,
-            cache,
             caller_file_id,
             instance.get_base(),
             field_name,
-            access_position,
+            access,
             direct_only,
             installed_only,
         ),
@@ -2084,11 +2235,10 @@ fn dynamic_field_definitions_of(
 
 fn dynamic_field_definitions_for_table(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     table_range: &InFiled<TextRange>,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     direct_only: bool,
     installed_only: bool,
 ) -> Vec<VisibleDynamicFieldDefinition> {
@@ -2098,11 +2248,10 @@ fn dynamic_field_definitions_for_table(
         .then(|| InFiled::new(table_range.file_id, table_range.value.start()));
     dynamic_field_definitions_for_owner(
         db,
-        cache,
         caller_file_id,
         &owner,
         field_name,
-        access_position,
+        access,
         source_min_position.as_ref(),
         direct_only,
         installed_only,
@@ -2170,11 +2319,10 @@ fn record_dynamic_field_read_for_prefix(db: &DbIndex, prefix_type: &LuaType, fie
 
 fn dynamic_field_definitions_for_owner(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
     caller_file_id: FileId,
     owner: &crate::DynamicFieldOwner,
     field_name: &str,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     source_min_position: Option<&InFiled<TextSize>>,
     direct_only: bool,
     installed_only: bool,
@@ -2183,8 +2331,8 @@ fn dynamic_field_definitions_for_owner(
         .get_file_emmyrc(caller_file_id)
         .gmod
         .dynamic_fields_global;
-    let caller_mask = effective_dynamic_field_state_mask(db, caller_file_id, access_position);
-    let access_function = access_position.and_then(|position| {
+    let caller_mask = effective_dynamic_field_state_mask(db, caller_file_id, access.position);
+    let access_function = access.position.and_then(|position| {
         db.get_member_index()
             .enclosing_function_scope_range(caller_file_id, position)
     });
@@ -2232,13 +2380,13 @@ fn dynamic_field_definitions_for_owner(
             if !is_dynamic_field_realm_compatible(db, caller_mask, definition) {
                 continue;
             }
-            let syntax = dynamic_field_definition_syntax(db, cache, definition);
+            let syntax = db.get_vfs().field_definition_syntax(definition);
             if let Some(visibility) = dynamic_field_definition_visibility_at(
                 db,
                 caller_file_id,
                 definition,
                 syntax.enclosing_assign_range,
-                access_position,
+                access,
                 access_function,
             ) {
                 visible.push(VisibleDynamicFieldDefinition {
@@ -2277,6 +2425,9 @@ fn dynamic_field_definitions_for_owner(
         {
             continue;
         }
+        if binding.definition.file_id == caller_file_id {
+            access.needs(AccessNeed::Function);
+        }
         if binding.definition.file_id == caller_file_id
             && access_function
                 == db.get_member_index().enclosing_function_scope_range(
@@ -2296,7 +2447,7 @@ fn dynamic_field_definitions_for_owner(
             caller_file_id,
             visibility_definition,
             None,
-            access_position,
+            access,
             access_function,
         );
         if let Some(mut visibility) = visibility {
@@ -2309,7 +2460,7 @@ fn dynamic_field_definitions_for_owner(
             {
                 visibility = DynamicFieldDefinitionVisibility::Runtime;
             }
-            let syntax = dynamic_field_definition_syntax(db, cache, &binding.definition);
+            let syntax = db.get_vfs().field_definition_syntax(&binding.definition);
             let installed_definition = VisibleDynamicFieldDefinition {
                 member_id: syntax.member_id,
                 visibility,
@@ -2403,24 +2554,39 @@ fn dynamic_field_definition_visibility_at(
     caller_file_id: FileId,
     definition: &crate::InFiled<TextRange>,
     enclosing_assign_range: Option<TextRange>,
-    access_position: Option<TextSize>,
+    access: &DynamicFieldAccess,
     access_function: Option<TextRange>,
 ) -> Option<DynamicFieldDefinitionVisibility> {
-    let Some(access_position) = access_position else {
+    let Some(access_position) = access.position else {
         return Some(DynamicFieldDefinitionVisibility::Runtime);
     };
     if definition.file_id != caller_file_id {
         return Some(DynamicFieldDefinitionVisibility::Runtime);
     }
-    if enclosing_assign_range
-        .is_some_and(|range| range.contains(access_position) && range != definition.value)
-    {
+    let enclosing_assign_range = enclosing_assign_range.filter(|range| *range != definition.value);
+    let definition_function = db
+        .get_member_index()
+        .enclosing_function_scope_range(definition.file_id, definition.value.start());
+    // Functions nest, so a writer in another function is before, after or
+    // around all of the reading one alike.
+    let function_decides = definition_function != access_function
+        && enclosing_assign_range.is_none_or(|assign| {
+            definition_function.is_some_and(|function| function.contains_range(assign))
+                || access_function.is_some_and(|function| {
+                    assign.contains_range(function)
+                        || assign
+                            .intersect(function)
+                            .is_none_or(|shared| shared.is_empty())
+                })
+        });
+    access.needs(if function_decides {
+        AccessNeed::Function
+    } else {
+        AccessNeed::Position
+    });
+    if enclosing_assign_range.is_some_and(|range| range.contains(access_position)) {
         return None;
     }
-
-    let member_index = db.get_member_index();
-    let definition_function =
-        member_index.enclosing_function_scope_range(definition.file_id, definition.value.start());
 
     if definition_function != access_function
         && (definition_function.is_some() || access_function.is_some())
@@ -2444,6 +2610,7 @@ fn dynamic_field_definition_visibility_at(
 
 fn member_assignment_guaranteed_at(
     db: &DbIndex,
+    caller_file_id: FileId,
     member_id: LuaMemberId,
     access_position: TextSize,
 ) -> bool {
@@ -2478,7 +2645,8 @@ fn member_assignment_guaranteed_at(
                 | LuaSyntaxKind::RepeatStat
                 | LuaSyntaxKind::ForStat
                 | LuaSyntaxKind::ForRangeStat
-        ) && !child.text_range().contains(access_position)
+        ) && !(member_id.file_id == caller_file_id
+            && child.text_range().contains(access_position))
         {
             return false;
         }
@@ -2504,13 +2672,13 @@ fn member_writer_guarantees_present_at(
         caller_file_id,
         &definition,
         None,
-        Some(access_position),
+        &DynamicFieldAccess::new(Some(access_position)),
         access_function,
     ) != Some(DynamicFieldDefinitionVisibility::Runtime)
     {
         return false;
     }
-    if !member_assignment_guaranteed_at(db, member_id, access_position) {
+    if !member_assignment_guaranteed_at(db, caller_file_id, member_id, access_position) {
         return false;
     }
     dynamic_field_member_type(db, cache, &member_id)
@@ -2579,15 +2747,15 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
     let access_function = db
         .get_member_index()
         .enclosing_function_scope_range(caller_file_id, access_position);
+    let access = DynamicFieldAccess::new(Some(access_position));
     let definitions = match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
             dynamic_field_definitions_for_owner(
                 db,
-                cache,
                 caller_file_id,
                 &crate::DynamicFieldOwner::Type(type_id.clone()),
                 field_name,
-                Some(access_position),
+                &access,
                 None,
                 true,
                 false,
@@ -2595,11 +2763,10 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
         }
         _ => dynamic_field_definitions_of(
             db,
-            cache,
             caller_file_id,
             prefix_type,
             field_name,
-            Some(access_position),
+            &access,
             false,
             false,
         ),
@@ -2628,82 +2795,6 @@ pub(crate) fn legacy_field_guarantees_present_for_prefix(
         }
     }
     !saw_legacy
-}
-
-/// The definition site's member id and enclosing assignment range.
-///
-/// Both are read off the definition file's tree alone, so they are memoised
-/// per definition rather than re-walked from the root for every access
-/// position that consults the same definition.
-fn dynamic_field_definition_syntax(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    definition: &crate::InFiled<TextRange>,
-) -> DynamicFieldDefinitionSyntax {
-    if let Some(cached) = cache.tracked_get(
-        |cache| &mut cache.dynamic_field_definition_syntax_cache,
-        definition,
-    ) {
-        return cached;
-    }
-    let frame = crate::db_index::derivation::open_frame();
-    let syntax = dynamic_field_definition_syntax_uncached(db, definition);
-    cache.tracked_insert(
-        |cache| &mut cache.dynamic_field_definition_syntax_cache,
-        definition.clone(),
-        syntax,
-        frame,
-    );
-    syntax
-}
-
-fn dynamic_field_definition_syntax_uncached(
-    db: &DbIndex,
-    definition: &crate::InFiled<TextRange>,
-) -> DynamicFieldDefinitionSyntax {
-    let mut syntax = DynamicFieldDefinitionSyntax::default();
-    let file_id = definition.file_id;
-    let range = definition.value;
-    let Some(tree) = db.get_vfs().syntax_tree_at_statement(&file_id, range) else {
-        return syntax;
-    };
-    let root = tree.get_red_root();
-    let Some(token) = root.token_at_offset(range.start()).right_biased() else {
-        return syntax;
-    };
-
-    let mut current = token.parent();
-    while let Some(node) = current {
-        if syntax.member_id.is_none() {
-            if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
-                // Legacy: range matches the full index expression. New: range
-                // matches the index key (field name) within it.
-                if index_expr.get_range() == range
-                    || index_expr.get_index_key().and_then(|key| key.get_range()) == Some(range)
-                {
-                    syntax.member_id = Some(LuaMemberId::new(index_expr.get_syntax_id(), file_id));
-                }
-            }
-            if syntax.member_id.is_none()
-                && let Some(table_field) = LuaTableField::cast(node.clone())
-                && (table_field.get_range() == range
-                    || table_field.get_field_key().and_then(|key| key.get_range()) == Some(range))
-            {
-                syntax.member_id = Some(LuaMemberId::new(table_field.get_syntax_id(), file_id));
-            }
-        }
-        if syntax.enclosing_assign_range.is_none()
-            && let Some(assign_stat) = LuaAssignStat::cast(node.clone())
-        {
-            syntax.enclosing_assign_range = Some(assign_stat.get_range());
-        }
-        if syntax.member_id.is_some() && syntax.enclosing_assign_range.is_some() {
-            break;
-        }
-        current = node.parent();
-    }
-
-    syntax
 }
 
 fn effective_dynamic_field_state_mask(
@@ -2802,27 +2893,76 @@ pub(crate) fn member_key_matches_type(
     member_key_types_overlap(db, access_key_type, &member_key_type)
 }
 
-struct LiteralKeySet<'a> {
-    names: FxHashSet<&'a str>,
+struct LiteralKeySet {
+    names: FxHashSet<SmolStr>,
     integers: FxHashSet<i64>,
+}
+
+/// The literal keys of one union, prepared once it has been probed enough to
+/// repay it.
+struct LiteralUnionKeys {
+    union: Arc<crate::LuaUnionType>,
+    probes: std::cell::Cell<u8>,
+    keys: std::cell::OnceCell<Option<LiteralKeySet>>,
+}
+
+thread_local! {
+    static LAST_LITERAL_UNION: std::cell::RefCell<Option<std::rc::Rc<LiteralUnionKeys>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl LiteralUnionKeys {
+    const BUILD_SET_AFTER_PROBES: u8 = 8;
+
+    /// The keys of `union`, shared with the thread's previous matcher when that
+    /// one probed the same union: a key is matched against the members of one
+    /// table after another.
+    fn of(union: &Arc<crate::LuaUnionType>) -> std::rc::Rc<Self> {
+        LAST_LITERAL_UNION.with(|last| {
+            let mut last = last.borrow_mut();
+            if let Some(keys) = last.as_ref()
+                && Arc::ptr_eq(&keys.union, union)
+            {
+                return keys.clone();
+            }
+            let keys = std::rc::Rc::new(Self {
+                union: union.clone(),
+                probes: std::cell::Cell::new(0),
+                keys: std::cell::OnceCell::new(),
+            });
+            *last = Some(keys.clone());
+            keys
+        })
+    }
+
+    fn probe(&self) -> Option<&LiteralKeySet> {
+        if let Some(keys) = self.keys.get() {
+            return keys.as_ref();
+        }
+        let probes = self.probes.get().saturating_add(1);
+        self.probes.set(probes);
+        if probes < Self::BUILD_SET_AFTER_PROBES {
+            return None;
+        }
+        self.keys
+            .get_or_init(|| build_literal_key_set(&self.union))
+            .as_ref()
+    }
 }
 
 /// An access key prepared once for matching against many member keys.
 pub(crate) struct AccessKeyMatcher<'a> {
     access_key_type: &'a LuaType,
-    probes: std::cell::Cell<u8>,
-    literal_keys: std::cell::OnceCell<Option<LiteralKeySet<'a>>>,
+    literal_union: std::cell::OnceCell<std::rc::Rc<LiteralUnionKeys>>,
 }
 
 impl<'a> AccessKeyMatcher<'a> {
     const LITERAL_SET_THRESHOLD: usize = 12;
-    const BUILD_SET_AFTER_PROBES: u8 = 8;
 
     pub(crate) fn new(access_key_type: &'a LuaType) -> Self {
         Self {
             access_key_type,
-            probes: std::cell::Cell::new(0),
-            literal_keys: std::cell::OnceCell::new(),
+            literal_union: std::cell::OnceCell::new(),
         }
     }
 
@@ -2834,18 +2974,10 @@ impl<'a> AccessKeyMatcher<'a> {
         }
 
         if let LuaType::Union(union) = self.access_key_type {
-            let set = if let Some(cached) = self.literal_keys.get() {
-                cached.as_ref()
-            } else if union.len() >= Self::LITERAL_SET_THRESHOLD {
-                let probes = self.probes.get().saturating_add(1);
-                self.probes.set(probes);
-                if probes >= Self::BUILD_SET_AFTER_PROBES {
-                    self.literal_keys
-                        .get_or_init(|| build_literal_key_set(union))
-                        .as_ref()
-                } else {
-                    None
-                }
+            let set = if union.len() >= Self::LITERAL_SET_THRESHOLD {
+                self.literal_union
+                    .get_or_init(|| LiteralUnionKeys::of(union))
+                    .probe()
             } else {
                 None
             };
@@ -2877,13 +3009,13 @@ impl<'a> AccessKeyMatcher<'a> {
     }
 }
 
-fn build_literal_key_set<'a>(union: &'a crate::LuaUnionType) -> Option<LiteralKeySet<'a>> {
+fn build_literal_key_set(union: &crate::LuaUnionType) -> Option<LiteralKeySet> {
     let mut names = FxHashSet::default();
     let mut integers = FxHashSet::default();
     for arm in union.types() {
         match arm {
             LuaType::StringConst(name) | LuaType::DocStringConst(name) => {
-                names.insert(name.as_str());
+                names.insert((**name).clone());
             }
             LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
                 integers.insert(*value);

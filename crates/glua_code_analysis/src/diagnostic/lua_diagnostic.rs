@@ -1,4 +1,5 @@
 use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,12 +7,13 @@ use std::time::Instant;
 use log::info;
 
 pub use super::checker::DiagnosticContext;
-use super::checker::SharedDiagnosticData;
-use super::shared_data_cache::SharedDiagnosticComponentCache;
+use super::checker::{CheckedParts, SharedDiagnosticData};
+use super::shared_data_cache::{SharedDiagnosticComponentCache, shared_data_once};
 use super::{checker::check_file, lua_diagnostic_config::LuaDiagnosticConfig};
+use crate::db_index::derivation::Parts;
 use crate::semantic::LuaAnalysisPhase;
 use crate::{DiagnosticCode, Emmyrc, FileId, LuaCompilation, WorkspaceId};
-use lsp_types::Diagnostic;
+use lsp_types::{Diagnostic, DiagnosticSeverity};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -76,32 +78,13 @@ impl LuaDiagnostic {
         self.config.clone()
     }
 
-    pub fn diagnose_file(
-        &self,
-        compilation: &LuaCompilation,
-        file_id: FileId,
-        cancel_token: CancellationToken,
-    ) -> Option<Vec<Diagnostic>> {
-        self.diagnose_file_inner(compilation, file_id, cancel_token, None)
-    }
-
-    pub fn diagnose_file_with_shared(
-        &self,
-        compilation: &LuaCompilation,
-        file_id: FileId,
-        cancel_token: CancellationToken,
-        shared_data: Arc<SharedDiagnosticData>,
-    ) -> Option<Vec<Diagnostic>> {
-        self.diagnose_file_inner(compilation, file_id, cancel_token, Some(shared_data))
-    }
-
     /// Precompute shared diagnostic data once for use across all files.
     /// This avoids per-file recomputation of workspace-wide annotations.
     pub fn precompute_shared_data(
         &self,
         compilation: &LuaCompilation,
     ) -> Arc<SharedDiagnosticData> {
-        self.precompute_shared_data_with_cache(compilation, &SharedDiagnosticComponentCache::new())
+        shared_data_once(compilation)
     }
 
     /// [`precompute_shared_data`](Self::precompute_shared_data) reusing what
@@ -115,31 +98,44 @@ impl LuaDiagnostic {
         cache.shared_data(compilation)
     }
 
-    fn diagnose_file_inner(
+    /// What [`Self::check_parts`] checks `file_id` with, or `None` if it does
+    /// not check it at all.
+    pub(crate) fn config_to_check(
         &self,
         compilation: &LuaCompilation,
         file_id: FileId,
-        cancel_token: CancellationToken,
-        shared_data: Option<Arc<SharedDiagnosticData>>,
-    ) -> Option<Vec<Diagnostic>> {
+    ) -> Option<Arc<LuaDiagnosticConfig>> {
         if !self.enable {
             return None;
         }
 
+        let module_index = compilation.get_db().get_module_index();
+        if let Some(workspace_id) = module_index.get_workspace_id(file_id)
+            && !module_index.is_main_workspace_id(workspace_id)
+        {
+            return None;
+        }
+        Some(self.get_config_for_file(compilation, file_id))
+    }
+
+    /// What `parts` of `file_id`'s diagnostics find, or `None` if it was
+    /// cancelled or is not to be checked.
+    pub(crate) fn check_parts(
+        &self,
+        compilation: &LuaCompilation,
+        file_id: FileId,
+        parts: Parts,
+        cancel_token: CancellationToken,
+        shared_data: Option<Arc<SharedDiagnosticData>>,
+    ) -> Option<CheckedParts> {
         if cancel_token.is_cancelled() {
             return None;
         }
 
+        let config = self.config_to_check(compilation, file_id)?;
         let db = compilation.get_db();
-        if let Some(workspace_id) = db.get_module_index().get_workspace_id(file_id)
-            && !db.get_module_index().is_main_workspace_id(workspace_id)
-        {
-            return None;
-        }
         let profile_start = crate::profile::phase_enabled()
             .then(|| (Instant::now(), crate::profile::cpu::thread_cpu_time()));
-
-        let config = self.get_config_for_file(compilation, file_id);
 
         let slow_log_enabled = log::log_enabled!(log::Level::Info);
         let sem_start = slow_log_enabled.then(Instant::now);
@@ -158,11 +154,14 @@ impl LuaDiagnostic {
             }
         }
 
-        let mut context = if let Some(shared) = shared_data {
-            DiagnosticContext::new_with_shared(file_id, db, config, cancel_token.clone(), shared)
-        } else {
-            DiagnosticContext::new(file_id, db, config, cancel_token.clone())
-        };
+        let mut context = DiagnosticContext::new(
+            file_id,
+            db,
+            config,
+            cancel_token.clone(),
+            shared_data,
+            parts,
+        );
 
         check_file(&mut context, &semantic_model, &cancel_token);
 
@@ -170,15 +169,7 @@ impl LuaDiagnostic {
             return None;
         }
 
-        let mut diagnostics = context.get_diagnostics();
-        diagnostics.sort_by(|a, b| {
-            (a.range.start, a.range.end, code_order(&a.code), &a.message).cmp(&(
-                b.range.start,
-                b.range.end,
-                code_order(&b.code),
-                &b.message,
-            ))
-        });
+        let checked = context.into_checked();
         if let Some((wall_start, cpu_start)) = profile_start {
             drop(semantic_model);
             let path = db
@@ -191,7 +182,32 @@ impl LuaDiagnostic {
                 .map(|(start, end)| end.saturating_sub(start));
             super::checker::report_file_profile(&path, wall_start.elapsed(), cpu);
         }
-        Some(diagnostics)
+        Some(checked)
+    }
+}
+
+/// The order a file's diagnostics are reported in, whichever parts found them
+/// first.
+pub(crate) fn report_order(a: &Diagnostic, b: &Diagnostic) -> Ordering {
+    let place = |it: &Diagnostic| (it.range.start, it.range.end);
+    place(a)
+        .cmp(&place(b))
+        .then_with(|| code_order(&a.code).cmp(&code_order(&b.code)))
+        .then_with(|| a.message.cmp(&b.message))
+        .then_with(|| severity_order(a).cmp(&severity_order(b)))
+        .then_with(|| match (&a.data, &b.data) {
+            (Some(a), Some(b)) if a != b => a.to_string().cmp(&b.to_string()),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        })
+}
+
+fn severity_order(diagnostic: &Diagnostic) -> u8 {
+    match diagnostic.severity {
+        Some(DiagnosticSeverity::ERROR) => 0,
+        Some(DiagnosticSeverity::WARNING) => 1,
+        Some(DiagnosticSeverity::INFORMATION) => 2,
+        Some(DiagnosticSeverity::HINT) => 3,
+        _ => 4,
     }
 }
 

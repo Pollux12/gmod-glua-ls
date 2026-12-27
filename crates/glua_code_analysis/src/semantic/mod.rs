@@ -29,8 +29,8 @@ pub(crate) use member::INSTALLED_DEFINITION_RHS_INFERENCES;
 pub(crate) use cache::MemoFootprint;
 pub(crate) use cache::detach_transaction;
 pub use cache::{
-    CacheEntry, CacheOptions, DynamicFieldDefinitionSyntax, LuaAnalysisPhase, LuaInferCache,
-    ScriptedSingletons, VarRefCacheKey, VarRefCacheRootKey,
+    CacheEntry, CacheOptions, LuaAnalysisPhase, LuaInferCache, ScriptedSingletons, VarRefCacheKey,
+    VarRefCacheRootKey,
 };
 pub(crate) use decl::value::{
     decl_value_expr, known_signature_id, local_initializer_expr, local_name_closure_signature_id,
@@ -72,8 +72,8 @@ pub(crate) use infer::presence_guard_target;
 pub(crate) use infer::resolve_decl_backed_global_path_member_type;
 pub(crate) use infer::resolve_type_text;
 pub(crate) use infer::setmetatable_target_of_literal;
+pub(crate) use infer::stands_in_bind_context;
 pub(crate) use infer::table_backing_range_from_expr;
-pub(crate) use infer::type_guard_target_expr;
 pub(crate) use infer::{
     AccessPaths, keep_access_paths, restore_access_path_snapshot, stop_keeping_access_paths,
     take_access_path_snapshot, with_access_paths,
@@ -81,6 +81,7 @@ pub(crate) use infer::{
 pub(crate) use infer::{code_index_function, index_function_is_open};
 pub(crate) use infer::{declaring_for_range, try_infer_enclosing_for_range_iter_type};
 pub use infer::{infer_table_field_value_should_be, infer_table_should_be};
+pub(crate) use infer::{type_guard_target_expr, type_returns_never};
 use lsp_types::Uri;
 pub use member::LuaMemberInfo;
 pub use member::find_index_operations;
@@ -91,9 +92,11 @@ pub use member::get_member_map;
 pub use member::get_member_value_expr;
 pub(crate) use member::infer_raw_member_type_with_cache;
 pub(crate) use member::merge_open_table_types;
-pub(crate) use member::visible_super_types_in_workspace_for_file_at_offset;
 pub(crate) use member::{AccessKeyMatcher, member_key_matches_type};
 pub(crate) use member::{MetatableIndexField, find_metatable_index_field};
+pub(crate) use member::{
+    cached_visible_super_types, visible_super_types_in_workspace_for_file_at_offset,
+};
 pub(crate) use member::{dynamic_field_type_without, resolve_dynamic_field_member};
 pub(crate) use member::{has_owner_raw_member_with_realm, infer_owner_raw_member_type_with_realm};
 pub(crate) use nullable::is_nullable;
@@ -146,11 +149,12 @@ pub(crate) use infer::is_authoritative_self_receiver_type;
 pub(crate) use infer::is_concrete_self_receiver_type;
 pub(crate) use infer::remove_false_or_nil;
 pub(crate) use infer::type_decl_is_vgui_panel;
+pub(crate) use infer::{CalledFunction, infer_called_function};
 pub(crate) use infer::{ParamInferenceSource, infer_param_is_weak, infer_param_source};
 pub use infer::{SelfRefId, VarRefId, VarRefRootId};
 pub(crate) use infer::{
     condition_has_concrete_type_evidence, condition_nominal_type, contains_gmod_null_type,
-    get_var_expr_var_ref_id, getter_access_path, is_gmod_null_entity_candidate,
+    get_var_expr_var_ref_id, getter_access_path, gmod_null_type, is_gmod_null_entity_candidate,
     narrowing_root_decl, raw_get_access_path, respell_path_root,
 };
 pub(crate) use infer::{infer_expr, infer_literal_expr};
@@ -246,10 +250,9 @@ fn declared_call_contract_authority(
         LuaType::DocFunction(_) => true,
         LuaType::Signature(signature_id) => {
             db.get_signature_index()
-                .get(signature_id)
+                .get_called(signature_id)
                 .is_some_and(|signature| {
-                    signature.resolve_return == crate::SignatureReturnStatus::DocResolve
-                        && !signature.return_docs.is_empty()
+                    signature.has_documented_return() && !signature.return_docs().is_empty()
                 })
                 || infer::signature_call_selects_declared_overload(
                     db,
@@ -369,10 +372,11 @@ impl<'a> SemanticModel<'a> {
     pub fn new(
         file_id: FileId,
         db: &'a DbIndex,
-        infer_config: LuaInferCache,
+        mut infer_config: LuaInferCache,
         emmyrc: Arc<Emmyrc>,
         root: LuaChunk,
     ) -> Self {
+        infer_config.mark_model_root();
         Self {
             file_id,
             db,
@@ -380,6 +384,12 @@ impl<'a> SemanticModel<'a> {
             emmyrc,
             root,
         }
+    }
+
+    /// Forgets every inferred value whose reads do not vouch for it: it may
+    /// depend on what was asked before it.
+    pub(crate) fn forget_local_memos(&self) {
+        self.infer_cache.borrow_mut().clear();
     }
 
     pub fn set_analysis_phase(&self, phase: LuaAnalysisPhase) {
@@ -665,6 +675,17 @@ impl<'a> SemanticModel<'a> {
             arg_count,
         )
         .ok()
+    }
+
+    /// [`Self::infer_call_expr_func`] for a reader that knows the type
+    /// `callee` of what is called and may not need every param.
+    pub(crate) fn infer_called_function(
+        &self,
+        call_expr: LuaCallExpr,
+        callee: LuaType,
+    ) -> Option<CalledFunction> {
+        let mut cache = self.infer_cache.borrow_mut();
+        infer_called_function(self.db, &mut cache, call_expr, callee).ok()
     }
 
     /// Infers the types of an expression list; the last expression triggers multi-value inference

@@ -2294,19 +2294,12 @@ fn captured_receiver_read_is_closed(
         return false;
     }
     let mut top = index_expr.syntax().clone();
-    loop {
-        let Some(parent) = top.parent() else {
-            break;
-        };
-        if let Some(parent_index) = LuaIndexExpr::cast(parent.clone())
-            && parent_index
-                .get_prefix_expr()
-                .is_some_and(|prefix| prefix.get_range() == top.text_range())
-        {
-            top = parent;
-            continue;
-        }
-        break;
+    while let Some(parent) = top.parent().filter(|parent| {
+        LuaIndexExpr::cast(parent.clone())
+            .and_then(|index| index.get_prefix_expr())
+            .is_some_and(|prefix| prefix.get_range() == top.text_range())
+    }) {
+        top = parent;
     }
     let Some(top_index) = LuaIndexExpr::cast(top) else {
         return false;

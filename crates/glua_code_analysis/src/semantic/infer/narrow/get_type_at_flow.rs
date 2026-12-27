@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -9,9 +9,9 @@ use rustc_hash::FxHashSet as HashSet;
 use smol_str::SmolStr;
 
 use glua_parser::{
-    BinaryOperator, LuaAssignStat, LuaAstNode, LuaBlock, LuaCallExpr, LuaChunk, LuaClosureExpr,
-    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaStat,
-    LuaVarExpr, NumberResult, PathTrait, UnaryOperator,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstPtr, LuaBlock, LuaCallExpr, LuaChunk,
+    LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken,
+    LuaLocalFuncStat, LuaStat, LuaVarExpr, NumberResult, PathTrait, UnaryOperator,
 };
 use rowan::{TextRange, TextSize};
 
@@ -26,7 +26,7 @@ use crate::{
     semantic::gmod_call_effect::{GmodCallWriteEffect, gmod_call_write_effect},
     semantic::infer::{
         InferResult, VarRefId, infer_expr_list_value_type_at,
-        infer_name::infer_global_type,
+        infer_name::infer_global_type_cached,
         infer_param_with_cache,
         narrow::{
             ResultTypeOrContinue,
@@ -34,6 +34,7 @@ use crate::{
                 InferConditionFlow, asserted_call_type, get_type_after_asserting_call,
                 get_type_at_condition_flow,
             },
+            flow_skip::{FlowSkip, condition_reaches_var_ref},
             get_single_antecedent,
             get_type_at_cast_flow::get_type_at_cast_flow,
             get_var_ref_type, narrow_direct_name_false_or_nil, narrow_down_type,
@@ -191,6 +192,7 @@ pub fn get_type_at_flow_with_origin(
     });
     // Build once per query: the walk below touches the cache at every node.
     let cache_key = VarRefCacheKey::from(var_ref_id);
+    let flow_id = FlowSkip::new(db, cache.get_file_id(), tree, root, var_ref_id).next_stop(flow_id);
     cache.watch_reuse();
     // Check cache for both success and error results. The shared entries
     // only bump a refcount here; the owned type is cloned once on return.
@@ -259,7 +261,7 @@ pub fn get_type_at_flow_with_origin(
         true,
     );
     if policy.is_normal() {
-        cache.end_normal_flow_walk();
+        cache.end_normal_flow_walk(&visited_flow_ids);
     }
     let provenance = cache.close_frame(frame);
     // RecursiveInfer errors are transient (cycle detection) and must NOT be
@@ -302,6 +304,8 @@ pub fn get_type_at_flow_with_origin(
 
 #[cfg(test)]
 thread_local! {
+    /// Flow nodes evaluated one by one, on this thread.
+    pub(crate) static FLOW_NODES_EVALUATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Closure-baseline walks that missed the memo, on this thread.
     ///
     /// The memo turns a per-path derivation into a per-merge-point one, and the
@@ -540,11 +544,19 @@ fn get_type_at_flow_walk(
     initial_missed: bool,
 ) -> InferResult {
     let mut antecedent_flow_id = initial_flow_id;
+    // A missed start is a stop already.
     let mut skip_lookup = initial_missed;
     let numeric_index_query = OnceCell::new();
     let has_special_call_effect = OnceCell::new();
     let passed_to_call = OnceCell::new();
+    let skip = FlowSkip::new(db, cache.get_file_id(), tree, root, var_ref_id);
     loop {
+        let calls_passed = !skip_lookup;
+        if calls_passed {
+            antecedent_flow_id = skip.next_stop_past_calls(cache, antecedent_flow_id);
+        }
+        #[cfg(test)]
+        FLOW_NODES_EVALUATED.with(|nodes| nodes.set(nodes.get() + 1));
         // Check cache for intermediate flow nodes (both success and error).
         // This is critical for performance in large files where many walks
         // share overlapping flow chains. The caller has already missed on the
@@ -649,7 +661,10 @@ fn get_type_at_flow_walk(
                 );
             }
             FlowNodeKind::DeclPosition(position) => {
-                if *position <= var_ref_id.get_position() {
+                if var_ref_id
+                    .position_in(cache.get_file_id())
+                    .is_some_and(|own| *position <= own)
+                {
                     if var_ref_id.is_self_ref()
                         && cache
                             .self_base_seed
@@ -799,7 +814,9 @@ fn get_type_at_flow_walk(
                     continue;
                 }
 
-                let assign_stat = assign_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let assign_stat = tree
+                    .node_for_ptr(antecedent_flow_id, assign_ptr, root)
+                    .ok_or(InferFailReason::None)?;
                 let result_or_continue = get_type_at_assign_stat(
                     db,
                     tree,
@@ -839,10 +856,19 @@ fn get_type_at_flow_walk(
                 }
             }
             FlowNodeKind::Call(call_ptr) => {
-                let call_expr = call_ptr.to_node(root).ok_or(InferFailReason::None)?;
-                if call_expr_returns_never(db, cache, call_expr.clone()) {
+                if !calls_passed {
+                    let next = skip.next_stop_past_calls(cache, antecedent_flow_id);
+                    if next != antecedent_flow_id {
+                        antecedent_flow_id = next;
+                        continue;
+                    }
+                }
+                if call_returns_never(db, tree, cache, root, antecedent_flow_id, call_ptr) {
                     return Ok(LuaType::Never);
                 }
+                let call_expr = tree
+                    .node_for_ptr(antecedent_flow_id, call_ptr, root)
+                    .ok_or(InferFailReason::None)?;
 
                 // Statement form only: a `setmetatable` in value position
                 // (`return setmetatable(t, mt), t.field`) binds through the
@@ -978,7 +1004,9 @@ fn get_type_at_flow_walk(
                 antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
             }
             FlowNodeKind::ImplFunc(func_ptr) => {
-                let func_stat = func_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let func_stat = tree
+                    .node_for_ptr(antecedent_flow_id, func_ptr, root)
+                    .ok_or(InferFailReason::None)?;
                 let Some(func_name) = func_stat.get_func_name() else {
                     if let Some(merged_type) = try_get_multi_antecedent_type(
                         db,
@@ -1083,7 +1111,7 @@ fn get_type_at_flow_walk(
                     antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
                     continue;
                 }
-                let condition = condition_ptr.to_node(root);
+                let condition = tree.node_for_ptr(antecedent_flow_id, condition_ptr, root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
                     tree,
@@ -1206,7 +1234,7 @@ fn get_type_at_flow_walk(
                     antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
                     continue;
                 }
-                let condition = condition_ptr.to_node(root);
+                let condition = tree.node_for_ptr(antecedent_flow_id, condition_ptr, root);
                 if let Some(realm_type) = get_type_under_condition_realm(
                     db,
                     tree,
@@ -1322,7 +1350,9 @@ fn get_type_at_flow_walk(
                 antecedent_flow_id = get_single_antecedent(tree, flow_node)?;
             }
             FlowNodeKind::TagCast(cast_ast_ptr) => {
-                let tag_cast = cast_ast_ptr.to_node(root).ok_or(InferFailReason::None)?;
+                let tag_cast = tree
+                    .node_for_ptr(antecedent_flow_id, cast_ast_ptr, root)
+                    .ok_or(InferFailReason::None)?;
                 let cast_or_continue = get_type_at_cast_flow(
                     db, tree, cache, root, var_ref_id, flow_node, tag_cast, policy,
                 )?;
@@ -1602,7 +1632,7 @@ fn merge_antecedent_types(
         if matches!(
             antecedent_node.kind,
             FlowNodeKind::Unreachable | FlowNodeKind::Return | FlowNodeKind::Break
-        ) || call_flow_node_returns_never(db, cache, root, antecedent_node)
+        ) || call_flow_node_returns_never(db, tree, cache, root, flow_id, antecedent_node)
         {
             continue;
         }
@@ -1610,8 +1640,7 @@ fn merge_antecedent_types(
         // A shared or unknown target accepts every realm. Do not create
         // per-antecedent realm queries whose results cannot alter that join.
         if filter_realm {
-            let antecedent_realm =
-                get_or_compute_flow_node_realm(db, cache, root, flow_id, antecedent_node);
+            let antecedent_realm = get_flow_node_realm(db, cache.get_file_id(), antecedent_node);
             if !realms_can_reach(target_realm, antecedent_realm) {
                 continue;
             }
@@ -1633,7 +1662,7 @@ fn merge_antecedent_types(
             if matches!(
                 antecedent_node.kind,
                 FlowNodeKind::Unreachable | FlowNodeKind::Return | FlowNodeKind::Break
-            ) || call_flow_node_returns_never(db, cache, root, antecedent_node)
+            ) || call_flow_node_returns_never(db, tree, cache, root, flow_id, antecedent_node)
             {
                 continue;
             }
@@ -1686,33 +1715,38 @@ fn split_entry(
 
 fn call_flow_node_returns_never(
     db: &DbIndex,
+    tree: &FlowTree,
     cache: &mut LuaInferCache,
     root: &LuaChunk,
+    flow_id: FlowId,
     flow_node: &FlowNode,
 ) -> bool {
     let FlowNodeKind::Call(call_ptr) = &flow_node.kind else {
         return false;
     };
-    let Some(call_expr) = call_ptr.to_node(root) else {
-        return false;
-    };
-    call_expr_returns_never(db, cache, call_expr)
+    call_returns_never(db, tree, cache, root, flow_id, call_ptr)
 }
 
 /// The flow walk asks this of every call node it reaches, and the same call is
 /// reached again by every later query that walks through it, so the answer is
 /// memoised for as long as the types it reads hold still.
-fn call_expr_returns_never(
+pub(super) fn call_returns_never(
     db: &DbIndex,
+    tree: &FlowTree,
     cache: &mut LuaInferCache,
-    call_expr: glua_parser::LuaCallExpr,
+    root: &LuaChunk,
+    flow_id: FlowId,
+    call_ptr: &LuaAstPtr<LuaCallExpr>,
 ) -> bool {
-    let syntax_id = call_expr.get_syntax_id();
+    let syntax_id = call_ptr.get_syntax_id();
     if let Some(returns_never) =
         cache.tracked_get(|cache| &mut cache.call_returns_never_cache, &syntax_id)
     {
         return returns_never;
     }
+    let Some(call_expr) = tree.node_for_ptr(flow_id, call_ptr, root) else {
+        return false;
+    };
 
     let frame = crate::db_index::derivation::open_frame();
     let returns_never = call_expr_returns_never_uncached(db, cache, call_expr);
@@ -1754,16 +1788,6 @@ fn index_call_prefix_returns_never(
     cache: &mut LuaInferCache,
     index_expr: LuaIndexExpr,
 ) -> bool {
-    if semantic_decl_returns_never(
-        db,
-        LuaSemanticDeclId::Member(LuaMemberId::new(
-            index_expr.get_syntax_id(),
-            cache.get_file_id(),
-        )),
-    ) {
-        return true;
-    }
-
     let Some(LuaExpr::NameExpr(prefix_name)) = index_expr.get_prefix_expr() else {
         return false;
     };
@@ -1834,7 +1858,7 @@ fn signature_returns_never(db: &DbIndex, signature_id: LuaSignatureId) -> bool {
     db.get_signature_index().returns_never(&signature_id)
 }
 
-fn type_returns_never(db: &DbIndex, typ: &LuaType) -> bool {
+pub(crate) fn type_returns_never(db: &DbIndex, typ: &LuaType) -> bool {
     match typ {
         LuaType::Signature(signature_id) => signature_returns_never(db, *signature_id),
         LuaType::DocFunction(func) => func.get_ret().is_never(),
@@ -1992,66 +2016,27 @@ fn get_merged_flow_type_or_nil(
     }
 }
 
-fn get_flow_node_realm(
-    db: &DbIndex,
-    file_id: crate::FileId,
-    root: &LuaChunk,
-    flow_node: &FlowNode,
-) -> GmodRealm {
-    let gmod_infer = db.get_gmod_infer_index();
-    let file_realm = gmod_infer.get_realm_at_offset(&file_id, TextSize::new(0));
-
-    let offset = match &flow_node.kind {
-        FlowNodeKind::DeclPosition(position) | FlowNodeKind::ClosureEntry(position) => {
-            Some(*position)
+fn get_flow_node_realm(db: &DbIndex, file_id: FileId, flow_node: &FlowNode) -> GmodRealm {
+    let position = match &flow_node.kind {
+        FlowNodeKind::DeclPosition(position) | FlowNodeKind::ClosureEntry(position) => *position,
+        FlowNodeKind::Assignment(ptr, _) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::Call(ptr) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
+            ptr.get_syntax_id().get_range().start()
         }
-        FlowNodeKind::Assignment(assign_ptr, _) => {
-            assign_ptr.to_node(root).map(|node| node.get_position())
-        }
-        FlowNodeKind::Call(call_ptr) => call_ptr.to_node(root).map(|node| node.get_position()),
-        FlowNodeKind::TrueCondition(condition_ptr)
-        | FlowNodeKind::FalseCondition(condition_ptr) => {
-            condition_ptr.to_node(root).map(|node| node.get_position())
-        }
-        FlowNodeKind::ImplFunc(func_ptr) => func_ptr.to_node(root).map(|node| node.get_position()),
-        FlowNodeKind::ForIStat(for_stat_ptr) => {
-            for_stat_ptr.to_node(root).map(|node| node.get_position())
-        }
-        FlowNodeKind::TagCast(cast_ptr) => cast_ptr.to_node(root).map(|node| node.get_position()),
+        FlowNodeKind::ImplFunc(ptr) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::ForIStat(ptr) => ptr.get_syntax_id().get_range().start(),
+        FlowNodeKind::TagCast(ptr) => ptr.get_syntax_id().get_range().start(),
         FlowNodeKind::Start
         | FlowNodeKind::Unreachable
         | FlowNodeKind::BranchLabel
         | FlowNodeKind::LoopLabel
         | FlowNodeKind::NamedLabel
         | FlowNodeKind::Break
-        | FlowNodeKind::Return => None,
+        | FlowNodeKind::Return => TextSize::new(0),
     };
-
-    offset.map_or(file_realm, |position| {
-        gmod_infer.get_realm_at_offset(&file_id, position)
-    })
-}
-
-fn get_or_compute_flow_node_realm(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    root: &LuaChunk,
-    flow_id: FlowId,
-    flow_node: &FlowNode,
-) -> GmodRealm {
-    if let Some(realm) = cache.tracked_get(|cache| &mut cache.flow_node_realm_cache, &flow_id) {
-        return realm;
-    }
-
-    let frame = crate::db_index::derivation::open_frame();
-    let realm = get_flow_node_realm(db, cache.get_file_id(), root, flow_node);
-    cache.tracked_insert(
-        |cache| &mut cache.flow_node_realm_cache,
-        flow_id,
-        realm,
-        frame,
-    );
-    realm
+    db.get_gmod_infer_index()
+        .get_realm_at_offset(&file_id, position)
 }
 
 /// Walks on from a condition outcome that proves which realm runs the code.
@@ -2170,6 +2155,7 @@ fn branch_has_relevant_special_call_effects(
         indexed: db
             .get_flow_index()
             .has_special_call_effect_for(&cache.get_file_id(), var_ref_id),
+        began: crate::db_index::derivation::scope_mark(),
     };
     if !effects.asserted && !effects.indexed {
         return false;
@@ -2200,7 +2186,30 @@ fn branch_can_narrow_var_ref(
     info: &crate::BranchLabelInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
-    branch_capability_reaches_var_ref(db, info, &info.narrowing_capability, var_ref_id)
+    if let VarRefId::IndexRef(root, path) = var_ref_id
+        && !info.has_casts_or_implfunc
+        && !info
+            .narrowing_capability
+            .places
+            .index_path_can_be_narrowed(path)
+    {
+        return root
+            .as_decl_id()
+            .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
+            .is_some_and(|decl| {
+                let name = decl.get_name();
+                info.narrowing_capability.places.has_opaque_name_target
+                    || (info
+                        .narrowing_capability
+                        .places
+                        .name_str_can_be_narrowed(name)
+                        && (info.field_root_names.contains_str(name)
+                            || info.split_has_opaque_index
+                            || info.split_index_paths.contains(path)
+                            || info.written_places.references_prefix_of(path)))
+            });
+    }
+    branch_places_reach_var_ref(db, info, &info.narrowing_capability.places, var_ref_id)
 }
 
 fn condition_can_narrow_var_ref(
@@ -2208,33 +2217,16 @@ fn condition_can_narrow_var_ref(
     info: &crate::ConditionNarrowingInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
-    match var_ref_id {
-        VarRefId::VarRef(decl_id) => {
-            let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
-                return true;
-            };
-            info.capability.name_str_can_be_narrowed(decl.get_name())
-        }
-        VarRefId::SelfRef(_) => info.capability.name_str_can_be_narrowed("self"),
-        VarRefId::GlobalName(name, _) => info.capability.name_can_be_narrowed(name),
-        VarRefId::IndexRef(root, path) => {
-            info.capability.index_path_can_be_narrowed(path)
-                || match root {
-                    crate::VarRefRootId::Decl(decl_id) => {
-                        db.get_decl_index().get_decl(decl_id).is_none_or(|decl| {
-                            info.capability.name_str_can_be_narrowed(decl.get_name())
-                        })
-                    }
-                    crate::VarRefRootId::SelfRef(_) => {
-                        info.capability.name_str_can_be_narrowed("self")
-                    }
-                    crate::VarRefRootId::Member(_) => path
-                        .split('.')
-                        .next()
-                        .is_none_or(|head| info.capability.name_str_can_be_narrowed(head)),
-                }
-        }
-    }
+    condition_reaches_var_ref(info, var_ref_id, || {
+        let decl_id = match var_ref_id {
+            VarRefId::VarRef(decl_id)
+            | VarRefId::IndexRef(crate::VarRefRootId::Decl(decl_id), _) => decl_id,
+            _ => return None,
+        };
+        db.get_decl_index()
+            .get_decl(decl_id)
+            .map(|decl| decl.get_name())
+    })
 }
 
 fn branch_can_write_var_ref(
@@ -2242,13 +2234,13 @@ fn branch_can_write_var_ref(
     info: &crate::BranchLabelInfo,
     var_ref_id: &VarRefId,
 ) -> bool {
-    branch_capability_reaches_var_ref(db, info, &info.written_capability, var_ref_id)
+    branch_places_reach_var_ref(db, info, &info.written_places, var_ref_id)
 }
 
-fn branch_capability_reaches_var_ref(
+fn branch_places_reach_var_ref(
     db: &DbIndex,
     info: &crate::BranchLabelInfo,
-    capability: &crate::FileNarrowingCapability,
+    places: &crate::NarrowedPlaces,
     var_ref_id: &VarRefId,
 ) -> bool {
     if info.has_casts_or_implfunc {
@@ -2260,28 +2252,27 @@ fn branch_capability_reaches_var_ref(
             let Some(decl) = db.get_decl_index().get_decl(decl_id) else {
                 return info.has_name_assigns;
             };
-            capability_reaches_name(capability, decl.get_name())
+            places.name_str_can_be_narrowed(decl.get_name())
         }
-        VarRefId::SelfRef(_) => capability_reaches_name(capability, "self"),
-        VarRefId::GlobalName(name, _) => capability.name_can_be_narrowed(name),
+        VarRefId::SelfRef(_) => places.name_str_can_be_narrowed("self"),
+        VarRefId::GlobalName(name, _) => places.name_can_be_narrowed(name),
         VarRefId::IndexRef(root, path) => {
-            capability.index_path_can_be_narrowed(path)
+            places.index_path_can_be_narrowed(path)
                 || root
                     .as_decl_id()
                     .and_then(|decl_id| db.get_decl_index().get_decl(&decl_id))
-                    .is_some_and(|decl| capability_reaches_name(capability, decl.get_name()))
+                    .is_some_and(|decl| places.name_str_can_be_narrowed(decl.get_name()))
         }
     }
-}
-
-fn capability_reaches_name(capability: &crate::FileNarrowingCapability, name: &str) -> bool {
-    capability.name_str_can_be_narrowed(name)
 }
 
 #[derive(Clone, Copy)]
 struct SpecialCallSearch {
     asserted: bool,
     indexed: bool,
+    /// Where the search began. It reads every node it cuts back to, so a cut
+    /// leaves only the frames inside the search incomplete.
+    began: crate::db_index::derivation::ScopeMark,
 }
 
 impl SpecialCallSearch {
@@ -2315,6 +2306,14 @@ fn antecedent_has_relevant_special_call_effect(
     // here: `true` short-circuits every `.any` above it, so no sibling is
     // ever explored afterwards.)
     let memo_key = (flow_id, stop_at, var_key.clone(), effects.key());
+    let memo = &cache.branch_special_call_effect_cache;
+    if visited.contains(&flow_id)
+        && memo.provenance(&memo_key).is_none()
+        && memo.peek(&memo_key) != Some(&true)
+    {
+        crate::db_index::derivation::consult_scope(effects.began);
+        return false;
+    }
     if let Some(cached) = cache.tracked_get(
         |cache| &mut cache.branch_special_call_effect_cache,
         &memo_key,
@@ -2323,7 +2322,7 @@ fn antecedent_has_relevant_special_call_effect(
     }
     if !visited.insert(flow_id) {
         // A cut: what lies past it was not read here.
-        crate::db_index::derivation::taint();
+        crate::db_index::derivation::consult_scope(effects.began);
         return false;
     }
 
@@ -2375,14 +2374,14 @@ fn branch_special_call_effect_uncached(
             break;
         }
         if !visited.insert(prev) {
-            crate::db_index::derivation::taint();
+            crate::db_index::derivation::consult_scope(effects.began);
             return false;
         }
         flow_node = next;
     }
 
     if let FlowNodeKind::Call(call_ptr) = &flow_node.kind
-        && let Some(call_expr) = call_ptr.to_node(root)
+        && let Some(call_expr) = tree.node_for_ptr(flow_id, call_ptr, root)
         && ((effects.indexed
             && db
                 .get_flow_index()
@@ -2601,6 +2600,14 @@ fn get_type_at_assign_stat(
     policy: FlowWalkPolicy,
 ) -> Result<ResultTypeOrContinue, InferFailReason> {
     let (vars, exprs) = assign_stat.get_var_and_expr_list();
+    let file_id = cache.get_file_id();
+    let key_name = LazyCell::new(|| {
+        numeric_table_index_query_key_name(var_ref_id)
+            .map(smol_str::SmolStr::new)
+            .or_else(|| {
+                numeric_table_index_query_key_name_from_initializer(db, file_id, root, var_ref_id)
+            })
+    });
     for (i, var) in vars.iter().cloned().enumerate() {
         if let Some(prefix_collection_type) = maybe_get_collection_append_assignment_type(
             db, tree, cache, root, var_ref_id, flow_id, flow_node, &var, &exprs, i, policy,
@@ -2612,10 +2619,9 @@ fn get_type_at_assign_stat(
             continue;
         };
 
-        if numeric_table_index_query_key_name(var_ref_id)
-            .map(smol_str::SmolStr::new)
-            .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id))
-            .is_some_and(|key_name| var_ref_is_name(db, &maybe_ref_id, &key_name))
+        if key_name
+            .as_ref()
+            .is_some_and(|key_name| var_ref_is_name(db, &maybe_ref_id, key_name))
         {
             return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
         }
@@ -2643,15 +2649,9 @@ fn get_type_at_assign_stat(
                     db, cache, var_ref_id,
                 )?));
             }
-            if numeric_table_index_query_key_name(var_ref_id)
-                .map(smol_str::SmolStr::new)
-                .or_else(|| {
-                    numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id)
-                })
-                .is_some_and(|key_name| {
-                    assignment_vars_write_dynamic_key_name(db, cache, &vars, &key_name)
-                })
-            {
+            if key_name.as_ref().is_some_and(|key_name| {
+                assignment_vars_write_dynamic_key_name(db, cache, &vars, key_name)
+            }) {
                 return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
             }
             let Some(expr_type) = infer_assigned_value_type_at(db, cache, &exprs, i)? else {
@@ -2668,8 +2668,8 @@ fn get_type_at_assign_stat(
                         db,
                         cache,
                         var_ref_id,
-                        &maybe_ref_id,
                         &expr_type,
+                        var.get_position(),
                     )?
                 {
                     return Ok(ResultTypeOrContinue::Result(member_type));
@@ -2682,13 +2682,9 @@ fn get_type_at_assign_stat(
             continue;
         }
 
-        if numeric_table_index_query_key_name(var_ref_id)
-            .map(smol_str::SmolStr::new)
-            .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id))
-            .is_some_and(|key_name| {
-                assignment_vars_write_dynamic_key_name(db, cache, &vars, &key_name)
-            })
-        {
+        if key_name.as_ref().is_some_and(|key_name| {
+            assignment_vars_write_dynamic_key_name(db, cache, &vars, key_name)
+        }) {
             return Ok(ResultTypeOrContinue::Result(LuaType::Nil));
         }
 
@@ -2844,9 +2840,12 @@ fn try_get_numeric_range_table_arg_population_type(
     let Some((query_root, access_index)) = numeric_index_query else {
         return Ok(None);
     };
+    let file_id = cache.get_file_id();
     let key_name = numeric_table_index_query_key_name(var_ref_id)
         .map(smol_str::SmolStr::new)
-        .or_else(|| numeric_table_index_query_key_name_from_initializer(db, root, var_ref_id));
+        .or_else(|| {
+            numeric_table_index_query_key_name_from_initializer(db, file_id, root, var_ref_id)
+        });
 
     let args = call_expr
         .get_args_list()
@@ -3538,8 +3537,12 @@ fn numeric_table_index_query_uncached(
 )> {
     if let VarRefId::IndexRef(query_root, query_path) = var_ref_id
         && let Some(index_name) = dynamic_bracket_index_name(query_path.deref())
-        && let Some(index) =
-            unambiguous_integer_const_name_value(db, cache, index_name, var_ref_id.get_position())
+        && let Some(index) = unambiguous_integer_const_name_value(
+            db,
+            cache,
+            index_name,
+            var_ref_id.position_in(cache.get_file_id()),
+        )
     {
         return Some((query_root.clone(), index));
     }
@@ -3565,18 +3568,7 @@ fn numeric_table_index_query_from_decl_initializer(
     crate::semantic::infer::narrow::var_ref_id::VarRefRootId,
     i64,
 )> {
-    let decl = db.get_decl_index().get_decl(&decl_id)?;
-    let initializer = decl.get_initializer()?;
-    if initializer.get_ret_idx() != 0 {
-        return None;
-    }
-    let expr_id = initializer.get_expr_syntax_id();
-    if !LuaIndexExpr::can_cast(expr_id.get_kind()) {
-        return None;
-    }
-    let index_expr = expr_id
-        .to_node_from_root(root.syntax())
-        .and_then(LuaIndexExpr::cast)?;
+    let index_expr = own_index_initializer(db, cache.get_file_id(), root, decl_id)?;
     let access_index = index_expr_numeric_key_value(db, cache, &index_expr)?;
     let prefix_expr = index_expr.get_prefix_expr()?;
     let query_root = index_expr_root_id(db, cache, prefix_expr)?;
@@ -3733,6 +3725,7 @@ fn numeric_table_index_query_key_name(var_ref_id: &VarRefId) -> Option<&str> {
 
 fn numeric_table_index_query_key_name_from_initializer(
     db: &DbIndex,
+    file_id: FileId,
     root: &LuaChunk,
     var_ref_id: &VarRefId,
 ) -> Option<smol_str::SmolStr> {
@@ -3740,18 +3733,7 @@ fn numeric_table_index_query_key_name_from_initializer(
         VarRefId::IndexRef(query_root, _) => query_root.as_decl_id(),
         _ => var_ref_id.get_decl_id_ref(),
     }?;
-    let decl = db.get_decl_index().get_decl(&decl_id)?;
-    let initializer = decl.get_initializer()?;
-    if initializer.get_ret_idx() != 0 {
-        return None;
-    }
-    let expr_id = initializer.get_expr_syntax_id();
-    if !LuaIndexExpr::can_cast(expr_id.get_kind()) {
-        return None;
-    }
-    let index_expr = expr_id
-        .to_node_from_root(root.syntax())
-        .and_then(LuaIndexExpr::cast)?;
+    let index_expr = own_index_initializer(db, file_id, root, decl_id)?;
     let LuaIndexKey::Expr(LuaExpr::NameExpr(name_expr)) = index_expr.get_index_key()? else {
         return None;
     };
@@ -3769,7 +3751,7 @@ fn unambiguous_integer_const_name_value(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     name: &str,
-    before: TextSize,
+    before: Option<TextSize>,
 ) -> Option<i64> {
     // The scan below walks the whole decl tree; each distinct (name,
     // position) pays it at most once per inference wave.
@@ -3812,12 +3794,12 @@ fn unambiguous_integer_const_name_value_uncached(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     name: &str,
-    before: TextSize,
+    before: Option<TextSize>,
 ) -> Option<i64> {
     let decl_ids = file_decl_name_index(db, cache)?.get(&SmolStr::new(name))?;
     let mut value = None;
     for decl_id in decl_ids {
-        if decl_id.position > before {
+        if before.is_some_and(|before| decl_id.position > before) {
             continue;
         }
         let type_cache = db.get_type_index().get_type_cache(&(*decl_id).into())?;
@@ -3912,8 +3894,8 @@ fn assigned_prefix_member_type(
     db: &DbIndex,
     cache: &LuaInferCache,
     query_ref_id: &VarRefId,
-    assigned_ref_id: &VarRefId,
     assigned_type: &LuaType,
+    assigned_at: TextSize,
 ) -> Result<Option<LuaType>, InferFailReason> {
     let VarRefId::IndexRef(_, path) = query_ref_id else {
         return Ok(None);
@@ -3928,8 +3910,7 @@ fn assigned_prefix_member_type(
         return Ok(None);
     };
 
-    resolve_assigned_type_member(db, cache, &type_id, &key, assigned_ref_id.get_position())
-        .map(Some)
+    resolve_assigned_type_member(db, cache, &type_id, &key, assigned_at).map(Some)
 }
 
 fn assigned_member_type_id(assigned_type: &LuaType) -> Option<LuaTypeDeclId> {
@@ -4028,6 +4009,7 @@ fn antecedent_has_relevant_special_call_effect_before_node(
         indexed: db
             .get_flow_index()
             .has_special_call_effect_for(&cache.get_file_id(), var_ref_id),
+        began: crate::db_index::derivation::scope_mark(),
     };
     if !effects.asserted && !effects.indexed {
         return false;
@@ -4076,12 +4058,11 @@ fn typed_global_nil_placeholder_type(
 ) -> Option<LuaType> {
     let declared_type = match var_ref_id {
         VarRefId::GlobalName(name, position) => {
-            infer_global_type(db, Some(cache.get_file_id()), Some(*position), name).ok()
+            infer_global_type_cached(db, cache, Some(*position), name).ok()
         }
         VarRefId::VarRef(decl_id) => db.get_decl_index().get_decl(decl_id).and_then(|decl| {
-            decl.is_global().then(|| {
-                infer_global_type(db, Some(cache.get_file_id()), None, decl.get_name()).ok()
-            })?
+            decl.is_global()
+                .then(|| infer_global_type_cached(db, cache, None, decl.get_name()).ok())?
         }),
         _ => None,
     };
@@ -4186,11 +4167,19 @@ fn assignment_flow_info_cannot_match(
     flow_id: FlowId,
     var_ref_id: &VarRefId,
 ) -> bool {
-    let VarRefId::IndexRef(root, query_path) = var_ref_id else {
-        return false;
-    };
+    matches!(var_ref_id, VarRefId::IndexRef(..))
+        && tree
+            .get_assignment_flow_info(flow_id)
+            .is_some_and(|info| assignment_cannot_match(info, var_ref_id))
+}
 
-    let Some(info) = tree.get_assignment_flow_info(flow_id) else {
+/// Whether no target of the assignment `info` describes writes the index
+/// reference `var_ref_id` or a table it is read through.
+pub(super) fn assignment_cannot_match(
+    info: &crate::AssignmentFlowInfo,
+    var_ref_id: &VarRefId,
+) -> bool {
+    let VarRefId::IndexRef(root, query_path) = var_ref_id else {
         return false;
     };
     if info.is_empty() {
@@ -4438,6 +4427,30 @@ fn is_literal_integer_one(expr: &LuaExpr) -> bool {
     )
 }
 
+/// The index expression `decl_id` takes its value from, when `file_id`, which
+/// `root` parses, declares it.
+fn own_index_initializer(
+    db: &DbIndex,
+    file_id: FileId,
+    root: &LuaChunk,
+    decl_id: LuaDeclId,
+) -> Option<LuaIndexExpr> {
+    if decl_id.file_id != file_id {
+        return None;
+    }
+    let initializer = db.get_decl_index().get_decl(&decl_id)?.get_initializer()?;
+    if initializer.get_ret_idx() != 0 {
+        return None;
+    }
+    let expr_id = initializer.get_expr_syntax_id();
+    if !LuaIndexExpr::can_cast(expr_id.get_kind()) {
+        return None;
+    }
+    expr_id
+        .to_node_from_root(root.syntax())
+        .and_then(LuaIndexExpr::cast)
+}
+
 fn try_infer_decl_initializer_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -4656,7 +4669,7 @@ fn explicit_default_reaches_inner(
         // Reached the declaration origin for our target variable —
         // explicit default is proven valid.
         FlowNodeKind::DeclPosition(position) => {
-            if matches!(var_ref_id.get_decl_id_ref(), Some(decl_id) if decl_id.position == *position)
+            if var_ref_id.get_decl_id_ref() == Some(LuaDeclId::new(cache.get_file_id(), *position))
             {
                 true
             } else {
@@ -4751,8 +4764,7 @@ fn walk_antecedents_for_explicit_default(
                         continue;
                     }
 
-                    let ante_realm =
-                        get_or_compute_flow_node_realm(db, cache, root, antecedent_id, ante_node);
+                    let ante_realm = get_flow_node_realm(db, cache.get_file_id(), ante_node);
                     if !realms_can_reach(target_realm, ante_realm) {
                         continue;
                     }
@@ -4964,8 +4976,7 @@ fn walk_antecedents_for_default(
                         continue;
                     }
 
-                    let ante_realm =
-                        get_or_compute_flow_node_realm(db, cache, root, antecedent_id, ante_node);
+                    let ante_realm = get_flow_node_realm(db, cache.get_file_id(), ante_node);
                     if !realms_can_reach(target_realm, ante_realm) {
                         continue;
                     }
@@ -5280,6 +5291,48 @@ mod tests {
         };
 
         assert_eq!(infer_at_depth(1), infer_at_depth(0));
+    }
+
+    /// A walk passes the statements that leave its variable alone without
+    /// evaluating each, and a later read near an earlier one stops at its memo.
+    #[test]
+    fn a_walk_does_not_evaluate_the_statements_that_leave_its_variable_alone() {
+        const STATEMENTS: u64 = 3 * 300;
+        let mut body = String::from(
+            "local function Touch(x) end\nlocal state = {}\nlocal other = 0\nlocal value = 1\nvalue = \"text\"\n",
+        );
+        for i in 0..STATEMENTS / 3 {
+            body.push_str(&format!("other = {i}\nstate.count = {i}\nTouch(other)\n"));
+        }
+        body.push_str("local first = value\nother = 0\nlocal second = value\n");
+        let mut ws = crate::VirtualWorkspace::new();
+        let file_id = ws.def(&body);
+        let db = ws.analysis.compilation.get_db();
+        let reads = db
+            .get_vfs()
+            .get_syntax_tree(&file_id)
+            .expect("syntax tree")
+            .get_chunk_node()
+            .descendants::<LuaNameExpr>()
+            .filter(|name| name.get_name_text().as_deref() == Some("value"))
+            .map(LuaExpr::NameExpr)
+            .collect::<Vec<_>>();
+        let [_, first, second] = &reads[..] else {
+            panic!("one write and two reads of the variable");
+        };
+        let mut cache = LuaInferCache::new(file_id, Default::default());
+        let mut evaluated = |expr: &LuaExpr| {
+            FLOW_NODES_EVALUATED.with(|nodes| nodes.set(0));
+            let typ = crate::semantic::infer_expr(db, &mut cache, expr.clone());
+            assert!(matches!(typ, Ok(LuaType::StringConst(_))), "{typ:?}");
+            FLOW_NODES_EVALUATED.with(|nodes| nodes.get())
+        };
+
+        let far = evaluated(first);
+        let near = evaluated(second);
+
+        assert!(far > 0 && far < STATEMENTS / 8, "evaluated {far} nodes");
+        assert!(near <= 2, "evaluated {near} nodes after the first read");
     }
 
     /// C3-remnant guard: the `ClosureEntry` arm must route through

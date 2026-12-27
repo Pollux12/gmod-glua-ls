@@ -1,19 +1,17 @@
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::hash_map;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use glua_parser::{LuaAstNode, LuaClosureExpr, LuaDocFuncType};
 use rowan::{TextRange, TextSize};
-use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
 use crate::db_index::signature::async_state::AsyncState;
 use crate::{DbIndex, LuaAttributeUse, SemanticModel, VariadicType, first_param_may_not_self};
 use crate::{
-    FileId,
+    FileId, InFiled,
     db_index::{LuaFunctionType, LuaMemberKey, LuaType},
 };
 
@@ -31,6 +29,9 @@ pub struct LuaSignature {
     pub return_docs: Vec<LuaDocReturnInfo>,
     pub resolve_return: SignatureReturnStatus,
     pub is_colon_define: bool,
+    /// Whether a function statement declares it under an indexed name
+    /// (`function a.b()`, `function a:b()`).
+    pub is_member_define: bool,
     pub async_state: AsyncState,
     pub is_vararg: bool,
     /// Whether `param_docs` was filled in from the slot this closure was assigned
@@ -46,6 +47,9 @@ pub struct LuaSignature {
     /// returns may be refreshed when the inherited contract settles; explicit
     /// doc-tag returns may not.
     pub return_filled_from_slot: bool,
+    /// Whether `return_docs` came from a body that returns a value whose type is
+    /// still `never`.
+    pub hands_out_untyped: bool,
     /// Whether syntax suggests a direct or protected call to a formal parameter.
     /// Skips `CallbackParamsQuery` for functions that never invoke a callback.
     pub calls_param: bool,
@@ -58,6 +62,14 @@ pub struct LuaSignature {
 }
 
 const _: () = assert!(std::mem::size_of::<LuaSignature>() <= 96);
+
+/// What the returns in a function's body say it returns.
+#[derive(Debug, Clone)]
+pub struct BodyReturns {
+    pub docs: Vec<LuaDocReturnInfo>,
+    /// See [`LuaSignature::hands_out_untyped`].
+    pub hands_out_untyped: bool,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SignatureDocExtras {
@@ -76,24 +88,45 @@ impl SignatureDocExtras {
     }
 }
 
+/// The documented params in index order, shared by the clones of a signature.
 #[derive(Clone, Default, PartialEq)]
-pub struct ParamDocs(Option<Box<FxHashMap<usize, LuaDocParamInfo>>>);
+pub struct ParamDocs(Option<Arc<Vec<(usize, LuaDocParamInfo)>>>);
 
 impl ParamDocs {
+    fn as_slice(&self) -> &[(usize, LuaDocParamInfo)] {
+        self.0.as_deref().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn find(&self, index: usize) -> Result<usize, usize> {
+        self.as_slice()
+            .binary_search_by_key(&index, |(idx, _)| *idx)
+    }
+
     pub fn get(&self, index: &usize) -> Option<&LuaDocParamInfo> {
-        self.0.as_deref()?.get(index)
+        let at = self.find(*index).ok()?;
+        Some(&self.as_slice()[at].1)
     }
 
     pub fn get_mut(&mut self, index: &usize) -> Option<&mut LuaDocParamInfo> {
-        self.0.as_deref_mut()?.get_mut(index)
+        let at = self.find(*index).ok()?;
+        Some(&mut Arc::make_mut(self.0.as_mut()?)[at].1)
     }
 
     pub fn insert(&mut self, index: usize, info: LuaDocParamInfo) -> Option<LuaDocParamInfo> {
-        self.0.get_or_insert_default().insert(index, info)
+        let found = self.find(index);
+        let docs = Arc::make_mut(self.0.get_or_insert_default());
+        match found {
+            Ok(at) => Some(std::mem::replace(&mut docs[at].1, info)),
+            Err(at) => {
+                docs.reserve_exact(1);
+                docs.insert(at, (index, info));
+                None
+            }
+        }
     }
 
     pub fn contains_key(&self, index: &usize) -> bool {
-        self.get(index).is_some()
+        self.find(*index).is_ok()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -101,15 +134,15 @@ impl ParamDocs {
     }
 
     pub fn len(&self) -> usize {
-        self.0.as_deref().map_or(0, FxHashMap::len)
+        self.as_slice().len()
     }
 
-    pub fn iter(&self) -> hash_map::Iter<'_, usize, LuaDocParamInfo> {
-        self.0.as_deref().map(FxHashMap::iter).unwrap_or_default()
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&usize, &LuaDocParamInfo)> {
+        self.as_slice().iter().map(|(idx, info)| (idx, info))
     }
 
-    pub fn values(&self) -> hash_map::Values<'_, usize, LuaDocParamInfo> {
-        self.0.as_deref().map(FxHashMap::values).unwrap_or_default()
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &LuaDocParamInfo> {
+        self.as_slice().iter().map(|(_, info)| info)
     }
 }
 
@@ -120,7 +153,7 @@ impl fmt::Debug for ParamDocs {
 }
 
 /// Parameter/return relations inferred from a function body.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct SignatureFacts {
     require_guard_param: Option<usize>,
     nil_return_guard_params: Vec<usize>,
@@ -137,6 +170,36 @@ struct SignatureFacts {
     /// which each call of it evaluates anew, relative to the function's start
     /// so a shift of its file leaves the fact unchanged.
     fresh_returned_values: Vec<TextRange>,
+}
+
+impl SignatureFacts {
+    /// The facts a call of the signature `id` observes. The table its instance
+    /// is made of is a value the call yields, so it is named by where it
+    /// stands, as the types of the return name theirs. The values the return
+    /// names are left to [`LuaSignature::returned_freshness`].
+    fn of_result(&self, id: LuaSignatureId) -> impl Hash + '_ {
+        (
+            (
+                self.require_guard_param,
+                &self.nil_return_guard_params,
+                self.direct_param_return_alias,
+                &self.class_name_param_return_alias,
+                self.returns_receiver,
+            ),
+            self.instance_return_alias.as_ref().map(|alias| {
+                (
+                    &alias.metatable,
+                    alias.index_is_metatable_field,
+                    alias
+                        .table
+                        .map(|table| InFiled::new(id.get_file_id(), table + id.get_position())),
+                    &alias.field_params,
+                )
+            }),
+            &self.falsy_param_nil_free_return_slots,
+            &self.falsy_param_return_aliases,
+        )
+    }
 }
 
 /// A function whose every return is a table given the metatable `metatable`
@@ -269,19 +332,44 @@ impl LuaSignature {
     /// What a read of the signature as declared observes; see
     /// [`crate::db_index::derivation::FactKey::SignatureDecl`].
     pub(crate) fn declaration(&self) -> impl Hash + '_ {
-        let mut param_docs: Vec<_> = self.param_docs.iter().collect();
-        param_docs.sort_unstable_by_key(|(idx, _)| **idx);
         (
             self.generic_params(),
             self.overloads(),
-            param_docs,
+            self.param_docs.as_slice(),
             self.out_params(),
             &self.params,
             self.is_colon_define,
+            self.is_member_define,
             self.is_vararg,
             self.params_filled_from_slot,
             self.receiver_filled_from_slot,
             self.calls_param,
+        )
+    }
+
+    /// What a read of what calling the signature yields observes; see
+    /// [`crate::db_index::derivation::FactKey::SignatureCall`].
+    pub(crate) fn outcome(&self, id: LuaSignatureId) -> impl Hash + '_ {
+        (
+            self.doc_extras.is_some().then(|| {
+                (
+                    self.generic_params(),
+                    self.overloads(),
+                    self.out_params(),
+                    self.nodiscard(),
+                )
+            }),
+            &self.return_docs,
+            &self.resolve_return,
+            self.is_colon_define,
+            self.is_member_define,
+            self.async_state,
+            self.return_filled_from_slot,
+            self.hands_out_untyped,
+            self.facts.as_deref().map(|facts| facts.of_result(id)),
+            self.returned_freshness(id),
+            &self.return_cast,
+            self.params_decide_result(),
         )
     }
 }
@@ -291,20 +379,20 @@ impl Hash for LuaSignature {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.generic_params().hash(state);
         self.overloads().hash(state);
-        let mut param_docs: Vec<_> = self.param_docs.iter().collect();
-        param_docs.sort_unstable_by_key(|(idx, _)| **idx);
-        param_docs.hash(state);
+        self.param_docs.as_slice().hash(state);
         self.out_params().hash(state);
         self.params.hash(state);
         self.return_docs.hash(state);
         self.resolve_return.hash(state);
         self.is_colon_define.hash(state);
+        self.is_member_define.hash(state);
         self.async_state.hash(state);
         self.nodiscard().hash(state);
         self.is_vararg.hash(state);
         self.params_filled_from_slot.hash(state);
         self.receiver_filled_from_slot.hash(state);
         self.return_filled_from_slot.hash(state);
+        self.hands_out_untyped.hash(state);
         self.calls_param.hash(state);
         self.require_guard_param().hash(state);
         self.nil_return_guard_params().hash(state);
@@ -335,11 +423,13 @@ impl LuaSignature {
             return_docs: Vec::new(),
             resolve_return: SignatureReturnStatus::UnResolve,
             is_colon_define: false,
+            is_member_define: false,
             async_state: AsyncState::None,
             is_vararg: false,
             params_filled_from_slot: false,
             receiver_filled_from_slot: false,
             return_filled_from_slot: false,
+            hands_out_untyped: false,
             calls_param: false,
             doc_extras: None,
             facts: None,
@@ -680,16 +770,17 @@ impl LuaSignature {
     }
 
     pub fn get_type_params(&self) -> Vec<(String, Option<LuaType>)> {
-        let mut type_params = Vec::new();
-        for (idx, param_name) in self.params.iter().enumerate() {
-            if let Some(param_info) = self.param_docs.get(&idx) {
-                type_params.push((param_name.to_string(), Some(param_info.type_ref.clone())));
-            } else {
-                type_params.push((param_name.to_string(), None));
-            }
-        }
-
-        type_params
+        self.params
+            .iter()
+            .enumerate()
+            .map(|(idx, param_name)| {
+                let type_ref = self
+                    .param_docs
+                    .get(&idx)
+                    .map(|param_info| param_info.type_ref.clone());
+                (param_name.as_str().to_owned(), type_ref)
+            })
+            .collect()
     }
 
     pub fn get_param_optional_flags(&self) -> Vec<bool> {
@@ -752,21 +843,21 @@ impl LuaSignature {
         type_contains_str_tpl_ref(type_ref).then_some(type_ref)
     }
 
-    /// Whether [`Self::get_return_type`] is `never`.
+    /// Whether a call never returns: [`Self::get_return_type`] is `never`, and
+    /// not because the value handed out has no type yet.
     pub fn returns_never(&self) -> bool {
-        Self::docs_return_never(&self.return_docs)
+        !self.hands_out_untyped
+            && matches!(self.return_docs.as_slice(), [only] if only.type_ref.is_never())
     }
 
-    pub(crate) fn set_body_returns(&mut self, id: LuaSignatureId, docs: Vec<LuaDocReturnInfo>) {
+    pub(crate) fn set_body_returns(&mut self, id: LuaSignatureId, returns: BodyReturns) {
         use crate::db_index::derivation::{self, FactKey};
-        if self.returns_never() || Self::docs_return_never(&docs) {
+        let returned_never = self.returns_never();
+        self.return_docs = returns.docs;
+        self.hands_out_untyped = returns.hands_out_untyped;
+        if returned_never || self.returns_never() {
             derivation::note_write(|| FactKey::SignatureReturnsNever(id));
         }
-        self.return_docs = docs;
-    }
-
-    fn docs_return_never(docs: &[LuaDocReturnInfo]) -> bool {
-        matches!(docs, [only] if only.type_ref.is_never())
     }
 
     pub fn get_return_type(&self) -> LuaType {
@@ -1260,110 +1351,6 @@ impl LuaDocParamInfo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{CALL_ARG_ATTRIBUTE, LuaDocParamInfo, LuaSignature};
-    use crate::{LuaAttributeUse, LuaType, LuaTypeDeclId};
-    use smol_str::SmolStr;
-
-    fn call_arg_attribute(domain: &str, role: &str) -> LuaAttributeUse {
-        LuaAttributeUse::new(
-            LuaTypeDeclId::global(CALL_ARG_ATTRIBUTE),
-            vec![
-                (
-                    "domain".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
-                ),
-                (
-                    "role".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
-                ),
-            ],
-        )
-    }
-
-    fn call_arg_field_attribute(domain: &str, role: &str, field_path: &str) -> LuaAttributeUse {
-        LuaAttributeUse::new(
-            LuaTypeDeclId::global(super::CALL_ARG_FIELD_ATTRIBUTE),
-            vec![
-                (
-                    "domain".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
-                ),
-                (
-                    "role".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
-                ),
-                (
-                    "field_path".to_string(),
-                    Some(LuaType::DocStringConst(SmolStr::new(field_path).into())),
-                ),
-            ],
-        )
-    }
-
-    #[test]
-    fn call_arg_roles_for_param_keeps_multiple_attributes() {
-        let mut signature = LuaSignature::new();
-        signature.params.push("name".into());
-        signature.param_docs.insert(
-            0,
-            LuaDocParamInfo {
-                name: "name".to_string(),
-                type_ref: LuaType::String,
-                default_value: None,
-                nullable: false,
-                description: None,
-                attributes: Some(vec![
-                    call_arg_attribute("gmod.vgui_panel", "define"),
-                    call_arg_attribute("gmod.derma_skin", "reference"),
-                ]),
-            },
-        );
-
-        let roles = signature.call_arg_roles_for_param(0);
-
-        assert_eq!(roles.len(), 2);
-        assert_eq!(roles[0].domain, "gmod.vgui_panel");
-        assert_eq!(roles[0].role, "define");
-        assert_eq!(roles[0].param_idx, 0);
-        assert!(roles[0].field_path.is_empty());
-        assert_eq!(roles[1].domain, "gmod.derma_skin");
-        assert_eq!(roles[1].role, "reference");
-        assert_eq!(roles[1].param_idx, 0);
-        assert!(roles[1].field_path.is_empty());
-    }
-
-    #[test]
-    fn call_arg_roles_for_param_keeps_field_path_attributes() {
-        let mut signature = LuaSignature::new();
-        signature.params.push("panel".into());
-        signature.param_docs.insert(
-            0,
-            LuaDocParamInfo {
-                name: "panel".to_string(),
-                type_ref: LuaType::Table,
-                default_value: None,
-                nullable: false,
-                description: None,
-                attributes: Some(vec![call_arg_field_attribute(
-                    "gmod.vgui_panel",
-                    "base",
-                    "Base.Name",
-                )]),
-            },
-        );
-
-        let roles = signature.call_arg_roles_for_param(0);
-
-        assert_eq!(roles.len(), 1);
-        assert_eq!(roles[0].domain, "gmod.vgui_panel");
-        assert_eq!(roles[0].role, "base");
-        assert_eq!(roles[0].param_idx, 0);
-        assert_eq!(roles[0].field_path, vec!["Base", "Name"]);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LuaOutParamRoot {
     Param(usize),
@@ -1515,5 +1502,109 @@ impl LuaGenericParamInfo {
             constraint,
             attributes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CALL_ARG_ATTRIBUTE, LuaDocParamInfo, LuaSignature};
+    use crate::{LuaAttributeUse, LuaType, LuaTypeDeclId};
+    use smol_str::SmolStr;
+
+    fn call_arg_attribute(domain: &str, role: &str) -> LuaAttributeUse {
+        LuaAttributeUse::new(
+            LuaTypeDeclId::global(CALL_ARG_ATTRIBUTE),
+            vec![
+                (
+                    "domain".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
+                ),
+                (
+                    "role".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
+                ),
+            ],
+        )
+    }
+
+    fn call_arg_field_attribute(domain: &str, role: &str, field_path: &str) -> LuaAttributeUse {
+        LuaAttributeUse::new(
+            LuaTypeDeclId::global(super::CALL_ARG_FIELD_ATTRIBUTE),
+            vec![
+                (
+                    "domain".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(domain).into())),
+                ),
+                (
+                    "role".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(role).into())),
+                ),
+                (
+                    "field_path".to_string(),
+                    Some(LuaType::DocStringConst(SmolStr::new(field_path).into())),
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn call_arg_roles_for_param_keeps_multiple_attributes() {
+        let mut signature = LuaSignature::new();
+        signature.params.push("name".into());
+        signature.param_docs.insert(
+            0,
+            LuaDocParamInfo {
+                name: "name".to_string(),
+                type_ref: LuaType::String,
+                default_value: None,
+                nullable: false,
+                description: None,
+                attributes: Some(vec![
+                    call_arg_attribute("gmod.vgui_panel", "define"),
+                    call_arg_attribute("gmod.derma_skin", "reference"),
+                ]),
+            },
+        );
+
+        let roles = signature.call_arg_roles_for_param(0);
+
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].domain, "gmod.vgui_panel");
+        assert_eq!(roles[0].role, "define");
+        assert_eq!(roles[0].param_idx, 0);
+        assert!(roles[0].field_path.is_empty());
+        assert_eq!(roles[1].domain, "gmod.derma_skin");
+        assert_eq!(roles[1].role, "reference");
+        assert_eq!(roles[1].param_idx, 0);
+        assert!(roles[1].field_path.is_empty());
+    }
+
+    #[test]
+    fn call_arg_roles_for_param_keeps_field_path_attributes() {
+        let mut signature = LuaSignature::new();
+        signature.params.push("panel".into());
+        signature.param_docs.insert(
+            0,
+            LuaDocParamInfo {
+                name: "panel".to_string(),
+                type_ref: LuaType::Table,
+                default_value: None,
+                nullable: false,
+                description: None,
+                attributes: Some(vec![call_arg_field_attribute(
+                    "gmod.vgui_panel",
+                    "base",
+                    "Base.Name",
+                )]),
+            },
+        );
+
+        let roles = signature.call_arg_roles_for_param(0);
+
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].domain, "gmod.vgui_panel");
+        assert_eq!(roles[0].role, "base");
+        assert_eq!(roles[0].param_idx, 0);
+        assert_eq!(roles[0].field_path, vec!["Base", "Name"]);
     }
 }

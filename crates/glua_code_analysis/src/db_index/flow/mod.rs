@@ -19,7 +19,7 @@ use crate::{
 pub use flow_node::*;
 pub use flow_tree::{
     AssignmentFlowInfo, AssignmentNameTarget, BranchLabelInfo, CompactNameSet,
-    ConditionNarrowingInfo, FileNarrowingCapability, FlowTree,
+    ConditionNarrowingInfo, FileNarrowingCapability, FlowTree, NarrowedPlaces,
 };
 
 use super::traits::LuaIndex;
@@ -1195,4 +1195,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaFlowIndex {
     special_call_effects,
     settled_special_calls,
     special_call_holders => crate::db_index::cow_shards::merge_set,
-});
+} by_field);

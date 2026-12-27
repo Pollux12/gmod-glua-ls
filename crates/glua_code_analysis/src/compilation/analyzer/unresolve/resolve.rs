@@ -146,6 +146,7 @@ fn create_deferred_index_expr_member(
     )?;
     let index_key = index_expr.get_index_key()?;
     let member_key = LuaMemberKey::from_index_key_or_unknown(db, cache, &index_key).ok()?;
+    let key_untyped = LuaMemberKey::is_index_key_untyped(db, cache, &index_key);
     // An unknown key cannot pick between candidate tables, so pinning the member
     // to one of them would be a guess. Same skip as the Lua pass.
     if matches!(member_key, LuaMemberKey::ExprType(ref typ) if typ.is_unknown())
@@ -165,6 +166,7 @@ fn create_deferred_index_expr_member(
     {
         let member_index = db.get_member_index_mut();
         member_index.add_member_with_owner_only(owner.clone(), member, set_owner_only);
+        member_index.set_key_untyped_mark(member_id, key_untyped);
         // The same alias provenance the immediate path records: a write
         // through an alias of a global path must follow the path's
         // `---@class` flips even though its first home came from a prefix
@@ -617,11 +619,11 @@ pub fn try_resolve_return_point(
         }
     }
 
-    let (return_correlations, return_docs) =
+    let (return_correlations, returns) =
         derive_inferred_return_with_reads(db, cache, &return_.return_points);
-    let return_docs = return_docs?;
+    let returns = returns?;
 
-    let inferred_return = return_docs_to_type(&return_docs);
+    let inferred_return = return_docs_to_type(&returns.docs);
     let inherited_tail = db
         .get_signature_index()
         .get(&return_.signature_id)
@@ -651,7 +653,8 @@ pub fn try_resolve_return_point(
     // it lands, so the deferred closure replays the whole decision verbatim —
     // the same state the serial attempt would have mutated in place.
     writes.push(move |db, _| {
-        let Some(signature) = db.get_signature_index_mut().get_mut_for_body(&signature_id) else {
+        let Some(mut signature) = db.get_signature_index_mut().get_mut_for_body(&signature_id)
+        else {
             return;
         };
 
@@ -672,22 +675,24 @@ pub fn try_resolve_return_point(
                     return_kind: ReturnTypeKind::default(),
                 }));
             signature.set_return_correlations(return_correlations);
+            drop(signature);
             db.get_signature_index_mut().note_return_write(signature_id);
             return;
         }
 
-        if should_apply_resolved_return_docs(signature, &return_docs) {
+        if should_apply_resolved_return_docs(&signature, &returns.docs) {
             let moved = signature
                 .return_docs
                 .iter()
                 .map(|doc| &doc.type_ref)
-                .ne(return_docs.iter().map(|doc| &doc.type_ref));
+                .ne(returns.docs.iter().map(|doc| &doc.type_ref));
             let correlations_moved =
                 signature.return_correlations() != return_correlations.as_slice();
             signature.resolve_return = SignatureReturnStatus::InferResolve;
             signature.return_filled_from_slot = false;
-            signature.set_body_returns(signature_id, return_docs);
+            signature.set_body_returns(signature_id, returns);
             signature.set_return_correlations(return_correlations);
+            drop(signature);
             if moved || correlations_moved {
                 db.get_signature_index_mut().note_return_write(signature_id);
             }

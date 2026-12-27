@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use crate::{
     AnalyzeError, AssignVarHint, AssignmentFlowInfo, BranchLabelInfo, CompactNameSet,
     ConditionNarrowingInfo, DbIndex, FileId, FileNarrowingCapability, FlowAntecedent, FlowId,
-    FlowNode, FlowNodeKind, FlowTree, LuaDeclId,
+    FlowNode, FlowNodeKind, FlowTree, LuaDeclId, NarrowedPlaces,
 };
 
 /// Snapshot of the modification counters, used to detect what was created
@@ -38,6 +38,9 @@ struct NarrowingEvent {
     /// Recorded from a condition, which narrows its references without
     /// writing them.
     from_condition: bool,
+    /// Recorded from a condition that tests no equality, which tells nothing
+    /// of the fields of the names it reads.
+    spares_fields: bool,
 }
 
 #[derive(Debug)]
@@ -72,6 +75,7 @@ pub struct FlowBinder<'a> {
     /// which cover every operand an `and`/`or` binds as a condition of its own.
     pub condition_refs_recorded: bool,
     flow_nodes: Vec<FlowNode>,
+    syntax_slots: Vec<u32>,
     multiple_antecedents: Vec<Vec<FlowId>>,
     /// Each block's labels by name, with where each is written.
     labels: FxHashMap<LuaSyntaxId, FxHashMap<SmolStr, (FlowId, TextSize)>>,
@@ -106,6 +110,7 @@ impl<'a> FlowBinder<'a> {
             file_id,
             errors: Vec::new(),
             flow_nodes: Vec::new(),
+            syntax_slots: Vec::new(),
             multiple_antecedents: Vec::new(),
             decl_bind_expr_ref: FxHashMap::default(),
             decl_bind_expr_nodes: FxHashMap::default(),
@@ -155,6 +160,10 @@ impl<'a> FlowBinder<'a> {
     }
 
     pub fn create_node(&mut self, kind: FlowNodeKind) -> FlowId {
+        self.create_node_with_slot(kind, u32::MAX)
+    }
+
+    pub fn create_node_with_slot(&mut self, kind: FlowNodeKind, syntax_slot: u32) -> FlowId {
         // Track modifications for the BranchLabel merge-skip optimisation.
         match &kind {
             FlowNodeKind::Assignment(_, hint) => match hint {
@@ -180,6 +189,7 @@ impl<'a> FlowBinder<'a> {
             antecedent: None,
         };
         self.flow_nodes.push(flow_node);
+        self.syntax_slots.push(syntax_slot);
         self.assignment_flow_info
             .push(AssignmentFlowInfo::default());
         id
@@ -323,30 +333,63 @@ impl<'a> FlowBinder<'a> {
         )
     }
 
+    /// What can be narrowed since `snap`, with what call statements pass.
     pub fn narrowing_capability_since(
         &self,
         snap: ModificationSnapshot,
     ) -> FileNarrowingCapability {
-        self.capability_since(snap, true)
+        let mut call_argument_names = Vec::new();
+        let mut call_argument_paths = Vec::new();
+        for event in self
+            .narrowing_events
+            .iter()
+            .skip(snap.narrowing_event_count)
+        {
+            match &event.target {
+                NarrowingTarget::CallArgumentName(name) => call_argument_names.push(name.clone()),
+                NarrowingTarget::CallArgumentPath(path) => call_argument_paths.push(path.clone()),
+                _ => {}
+            }
+        }
+        FileNarrowingCapability {
+            places: self.narrowed_places_since(snap),
+            call_argument_names: call_argument_names_with_aliases(
+                &self.name_aliases,
+                call_argument_names,
+            ),
+            call_argument_paths: CompactNameSet::from_vec(call_argument_paths),
+        }
+    }
+
+    /// Names and index paths written or tested by a condition since `snap`.
+    pub fn narrowed_places_since(&self, snap: ModificationSnapshot) -> NarrowedPlaces {
+        self.places_since(snap, true)
     }
 
     /// Names and index paths written (assigned, cast, or defined as a
     /// function) since `snap`, leaving out the ones conditions only narrow.
-    pub fn written_capability_since(&self, snap: ModificationSnapshot) -> FileNarrowingCapability {
-        self.capability_since(snap, false)
+    pub fn written_places_since(&self, snap: ModificationSnapshot) -> NarrowedPlaces {
+        self.places_since(snap, false)
     }
 
-    fn capability_since(
-        &self,
-        snap: ModificationSnapshot,
-        include_conditions: bool,
-    ) -> FileNarrowingCapability {
+    /// The names whose fields can change since `snap`.
+    pub fn field_root_names_since(&self, snap: ModificationSnapshot) -> CompactNameSet {
+        self.narrowing_events
+            .iter()
+            .skip(snap.narrowing_event_count)
+            .filter(|event| !event.spares_fields)
+            .filter_map(|event| match &event.target {
+                NarrowingTarget::Name(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn places_since(&self, snap: ModificationSnapshot, include_conditions: bool) -> NarrowedPlaces {
         let mut names = Vec::new();
         let mut index_paths = Vec::new();
         let mut has_opaque_name = false;
         let mut has_opaque_index = false;
-        let mut call_argument_names = Vec::new();
-        let mut call_argument_paths = Vec::new();
         for event in self
             .narrowing_events
             .iter()
@@ -358,19 +401,14 @@ impl<'a> FlowBinder<'a> {
                 NarrowingTarget::IndexPath(path) => index_paths.push(path.clone()),
                 NarrowingTarget::OpaqueName => has_opaque_name = true,
                 NarrowingTarget::OpaqueIndex => has_opaque_index = true,
-                NarrowingTarget::CallArgumentName(name) => call_argument_names.push(name.clone()),
-                NarrowingTarget::CallArgumentPath(path) => call_argument_paths.push(path.clone()),
+                NarrowingTarget::CallArgumentName(_) | NarrowingTarget::CallArgumentPath(_) => {}
             }
         }
-        FileNarrowingCapability::from_parts(
-            crate::db_index::CompactNameSet::from_vec(names),
-            crate::db_index::CompactNameSet::from_vec(index_paths),
+        NarrowedPlaces::from_parts(
+            CompactNameSet::from_vec(names),
+            CompactNameSet::from_vec(index_paths),
             has_opaque_name,
             has_opaque_index,
-        )
-        .with_call_arguments(
-            call_argument_names_with_aliases(&self.name_aliases, call_argument_names),
-            crate::db_index::CompactNameSet::from_vec(call_argument_paths),
         )
     }
 
@@ -522,9 +560,12 @@ impl<'a> FlowBinder<'a> {
     /// with what the call each local the condition reads was declared with can
     /// narrow: its arguments and the receiver of a method call.
     pub fn record_condition_refs_in_expr(&mut self, expr: &LuaExpr) {
+        let first_event = self.narrowing_events.len();
+        let mut tests_equality = false;
         let mut pending = vec![expr.clone()];
         let mut expanded = FxHashSet::default();
         while let Some(expr) = pending.pop() {
+            tests_equality = tests_equality || expr_tests_equality(&expr);
             for decl_id in self.record_narrowable_refs(&expr, true) {
                 if !expanded.insert(decl_id) {
                     continue;
@@ -544,6 +585,9 @@ impl<'a> FlowBinder<'a> {
                     pending.push(receiver);
                 }
             }
+        }
+        for event in &mut self.narrowing_events[first_event..] {
+            event.spares_fields = !tests_equality;
         }
     }
 
@@ -573,6 +617,7 @@ impl<'a> FlowBinder<'a> {
         self.narrowing_events.push(NarrowingEvent {
             target,
             from_condition,
+            spares_fields: false,
         });
     }
 
@@ -586,7 +631,9 @@ impl<'a> FlowBinder<'a> {
         for node in expr.syntax().descendants() {
             if let Some(name_expr) = LuaNameExpr::cast(node.clone()) {
                 if let Some(name) = name_expr.get_name_text() {
-                    self.record_name(&name, from_condition);
+                    if !(from_condition && is_callee(&name_expr)) {
+                        self.record_name(&name, from_condition);
+                    }
                 } else {
                     self.record_opaque_name(from_condition);
                 }
@@ -713,6 +760,7 @@ impl<'a> FlowBinder<'a> {
         let mut has_opaque_index = false;
         let mut may_narrow_realm = false;
         let mut may_narrow_never = false;
+        let mut tests_equality = false;
         let mut pending = vec![condition_expr.clone()];
         let mut expanded = FxHashSet::default();
 
@@ -723,6 +771,7 @@ impl<'a> FlowBinder<'a> {
             if !may_narrow_never && expr_may_narrow_never(&expr) {
                 may_narrow_never = true;
             }
+            tests_equality = tests_equality || expr_tests_equality(&expr);
             for node in expr.syntax().descendants() {
                 if let Some(name_expr) = LuaNameExpr::cast(node.clone()) {
                     if let Some(name) = name_expr.get_name_text() {
@@ -780,13 +829,22 @@ impl<'a> FlowBinder<'a> {
                     }
                 } else if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
                     let dynamic = matches!(index_expr.get_index_key(), Some(LuaIndexKey::Expr(_)));
+                    let access_path = index_expr.get_access_path();
                     match crate::semantic::getter_access_path(&LuaExpr::IndexExpr(
                         index_expr.clone(),
                     ))
                     .map(SmolStr::new)
-                    .or_else(|| index_expr.get_access_path())
+                    .or_else(|| access_path.clone())
                     {
                         Some(path) if !dynamic => {
+                            if let Some(spelled) = access_path.filter(|spelled| *spelled != path) {
+                                if let Some(aliased) =
+                                    self.aliased_index_path(&index_expr, &spelled)
+                                {
+                                    index_paths.push(crate::db_index::intern_smol_str(&aliased));
+                                }
+                                index_paths.push(crate::db_index::intern_smol_str(&spelled));
+                            }
                             if let Some(aliased) = self.aliased_index_path(&index_expr, &path) {
                                 index_paths.push(crate::db_index::intern_smol_str(&aliased));
                             }
@@ -837,7 +895,7 @@ impl<'a> FlowBinder<'a> {
 
         let info_idx = self.condition_infos.len() as u32;
         self.condition_infos.push(ConditionNarrowingInfo {
-            capability: FileNarrowingCapability::from_parts(
+            places: NarrowedPlaces::from_parts(
                 crate::db_index::CompactNameSet::from_vec(names),
                 crate::db_index::CompactNameSet::from_vec(index_paths),
                 has_opaque_name,
@@ -845,22 +903,26 @@ impl<'a> FlowBinder<'a> {
             ),
             may_narrow_realm,
             may_narrow_never,
+            tests_equality,
         });
         self.condition_info_index.push((true_id, info_idx));
         self.condition_info_index.push((false_id, info_idx));
     }
 
     pub fn finish(self) -> (FlowTree, Vec<AnalyzeError>) {
-        let narrowing_capability = FileNarrowingCapability::from_parts(
-            crate::db_index::CompactNameSet::from_iter(self.narrowing_names),
-            crate::db_index::CompactNameSet::from_iter(self.narrowing_index_paths),
-            self.has_opaque_name_target,
-            self.has_opaque_index_target,
-        )
-        .with_call_arguments(
-            call_argument_names_with_aliases(&self.name_aliases, self.call_argument_names),
-            crate::db_index::CompactNameSet::from_iter(self.call_argument_paths),
-        );
+        let narrowing_capability = FileNarrowingCapability {
+            places: NarrowedPlaces::from_parts(
+                CompactNameSet::from_iter(self.narrowing_names),
+                CompactNameSet::from_iter(self.narrowing_index_paths),
+                self.has_opaque_name_target,
+                self.has_opaque_index_target,
+            ),
+            call_argument_names: call_argument_names_with_aliases(
+                &self.name_aliases,
+                self.call_argument_names,
+            ),
+            call_argument_paths: CompactNameSet::from_iter(self.call_argument_paths),
+        };
         let flow_tree = FlowTree::new(
             self.decl_bind_expr_ref,
             self.flow_nodes,
@@ -871,6 +933,7 @@ impl<'a> FlowBinder<'a> {
             self.assignment_flow_info,
             narrowing_capability,
         )
+        .with_syntax_slots(self.syntax_slots)
         .with_condition_info(self.condition_infos, self.condition_info_index);
         (flow_tree, self.errors)
     }
@@ -893,6 +956,25 @@ fn call_argument_names_with_aliases(
             std::iter::once(name).chain(aliases)
         })
         .collect()
+}
+
+/// Whether `name_expr` names the function a call reaches, which no outcome of
+/// the call narrows.
+fn is_callee(name_expr: &glua_parser::LuaNameExpr) -> bool {
+    name_expr
+        .get_parent::<glua_parser::LuaCallExpr>()
+        .and_then(|call| call.get_prefix_expr())
+        .is_some_and(|prefix| prefix.syntax() == name_expr.syntax())
+}
+
+fn expr_tests_equality(expr: &LuaExpr) -> bool {
+    use glua_parser::{BinaryOperator, LuaBinaryExpr};
+
+    expr.syntax()
+        .descendants()
+        .filter_map(LuaBinaryExpr::cast)
+        .filter_map(|binary| binary.get_op_token())
+        .any(|op| matches!(op.get_op(), BinaryOperator::OpEq | BinaryOperator::OpNe))
 }
 
 fn expr_may_narrow_realm(expr: &LuaExpr) -> bool {

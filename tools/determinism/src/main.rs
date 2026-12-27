@@ -104,7 +104,6 @@ use glua_code_analysis::{
 use glua_parser::{LineIndex, LuaParser};
 use lsp_types::{DiagnosticSeverity, NumberOrString};
 use rayon::prelude::*;
-use rowan::NodeCache;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -888,7 +887,7 @@ fn collect_index(analysis: &EmmyLuaAnalysis, label: &str) -> IndexSnapshot {
             }
         }
         if let Some(reference) = db.get_reference_index().get_local_reference(&file_id) {
-            for (decl_id, decl_reference) in reference.get_decl_references_map() {
+            for (decl_id, decl_reference) in reference.all_decl_references() {
                 decl_references
                     .insert(format!("{file}|{decl_id:?}"), format!("{decl_reference:?}"));
             }
@@ -1986,10 +1985,9 @@ fn apply_text(
     text: String,
     version: i32,
 ) {
-    let mut cache = NodeCache::default();
     let config = analysis.get_emmyrc();
     let line_index = LineIndex::parse(&text);
-    let tree = LuaParser::parse(&text, config.get_parse_config(&mut cache));
+    let tree = LuaParser::parse(&text, config.get_parse_config());
     let (updated, old) = analysis
         .update_file_preparsed_deferred(uri.clone(), Some(text), tree, line_index, Some(version))
         .expect("document update must apply");

@@ -1914,6 +1914,29 @@ parser:parse()",
         assert_that!(ws.humanize_type(alpha), eq("1"));
     }
 
+    /// What the table holds under computed keys is no value of a named field
+    /// that is written.
+    #[gtest]
+    fn a_named_field_stored_back_into_itself_takes_no_value_of_a_computed_key() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def_file(
+            "lua/autorun/relay.lua",
+            r#"
+            local Relay = {}
+            function Relay:Open()
+                local data = self.data or {}
+                self.data = data
+            end
+            function Relay:Name(slot)
+                self[slot] = "unnamed"
+            end
+            "#,
+        );
+
+        let data = ws.local_ty(file, "data");
+        assert_that!(ws.humanize_type(data), eq("table"));
+    }
+
     /// A field only ever written with what is read back from it holds the
     /// values that enter from outside the cycle: the `0` default.
     #[gtest]

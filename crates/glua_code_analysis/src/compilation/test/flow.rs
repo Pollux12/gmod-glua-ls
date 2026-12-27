@@ -3536,6 +3536,25 @@ _2 = a[1]
     }
 
     #[gtest]
+    fn a_value_known_to_be_null_is_never_valid() {
+        let mut ws = VirtualWorkspace::new();
+        set_gmod_enabled(&mut ws);
+        def_isvalid_guard(&mut ws);
+
+        ws.def(
+            r#"
+            ---@type NULL
+            local ent
+            if IsValid(ent) then
+                accepted = ent
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("accepted"), LuaType::Never);
+    }
+
+    #[gtest]
     fn test_isvalid_guard_reassignment_join_does_not_need_check_nil() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);
@@ -4403,8 +4422,8 @@ _2 = a[1]
             .get_narrowing_capability()
             .clone();
         assert!(capability.name_is_passed_to_call("archive"));
-        assert!(!capability.name_str_can_be_narrowed("archive"));
-        assert!(capability.name_str_can_be_narrowed("value"));
+        assert!(!capability.places.name_str_can_be_narrowed("archive"));
+        assert!(capability.places.name_str_can_be_narrowed("value"));
     }
 
     #[gtest]
@@ -10910,5 +10929,98 @@ _2 = a[1]
         let at_label = local_in_function(goto_loop, "seen");
         expect_that!(at_label, not(eq("unknown")));
         expect_that!(at_label, eq(&local_in_function(while_loop, "seen")));
+    }
+
+    #[gtest]
+    fn a_field_written_before_a_branch_testing_its_root_sees_the_table_it_assigns() {
+        let before = r#"
+            local root = {}
+            root.data = { x = 1 }"#;
+        let read = "local seen = root.data.x";
+        let unbranched = local_in_function(&format!("{before}\n{read}"), "seen");
+        let branched = local_in_function(
+            &format!("{before}\nif root then root.data = {{ x = \"text\" }} end\n{read}"),
+            "seen",
+        );
+        expect_that!(unbranched, not(contains_substring("text")));
+        expect_that!(unbranched, not(contains_substring("string")));
+        expect_that!(
+            branched,
+            any!(contains_substring("text"), contains_substring("string"))
+        );
+    }
+
+    #[gtest]
+    fn a_field_an_if_compares_keeps_both_outcomes_when_its_body_tests_the_root() {
+        let body = r#"
+            local root = {}
+            root.saved = "text"
+            root.part = 1
+            if root.part ~= root.saved then
+                if root.open then end
+            end
+            local seen = root.part"#;
+        expect_that!(
+            local_in_function(body, "seen"),
+            any!(contains_substring("text"), contains_substring("string"))
+        );
+    }
+
+    #[gtest]
+    fn a_global_another_file_declares_holds_nothing_of_what_sits_at_its_offsets() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_files(vec![
+            (
+                "lua/autorun/types.lua",
+                "---@type { first: unknown, count: integer }\nRecord = {}",
+            ),
+            (
+                "lua/autorun/declares.lua",
+                "local one = 1 Mixed = Record.first",
+            ),
+            (
+                "lua/autorun/reads.lua",
+                "local one = 1 Other = Record.count\nSeen = Mixed",
+            ),
+        ]);
+        expect_that!(ws.expr_ty("Seen"), eq(&LuaType::Unknown));
+    }
+
+    #[gtest]
+    fn a_guard_on_another_files_global_holds_wherever_that_file_declares_it() {
+        for lines_above in [0, 100] {
+            let mut ws = VirtualWorkspace::new();
+            let declares = format!("{}---@type string?\nFound = nil", "\n".repeat(lines_above));
+            ws.def_files(vec![
+                ("lua/autorun/declares.lua", declares.as_str()),
+                (
+                    "lua/autorun/reads.lua",
+                    "if not Found then return end\nlocal one = 1\nSeen = Found",
+                ),
+            ]);
+            expect_that!(
+                ws.expr_ty("Seen"),
+                eq(&LuaType::String),
+                "{lines_above} lines above"
+            );
+        }
+    }
+
+    #[gtest]
+    fn code_after_a_lookup_in_a_table_filled_elsewhere_is_reached() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_files(vec![
+            ("lua/autorun/count.lua", "---@type integer\nCount = 1"),
+            (
+                "lua/autorun/reads.lua",
+                r#"
+                local poses = {}
+                local function FindPose() return poses[1][2] end
+                local pose = FindPose()
+                Seen = Count
+                "#,
+            ),
+        ]);
+        expect_that!(ws.expr_ty("Seen"), eq(&LuaType::Integer));
     }
 }

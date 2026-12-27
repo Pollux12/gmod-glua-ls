@@ -9,7 +9,7 @@ use rowan::TextSize;
 use smol_str::SmolStr;
 
 use crate::{
-    DbIndex, LuaAliasCallKind, LuaDeclExtra, LuaDeclId, LuaDeclOrMemberId, LuaInferCache,
+    DbIndex, FileId, LuaAliasCallKind, LuaDeclExtra, LuaDeclId, LuaDeclOrMemberId, LuaInferCache,
     LuaMemberId, LuaType, infer_expr,
     semantic::infer::{
         infer_index::{decl_rooted_index_ref, get_index_expr_var_ref_id},
@@ -237,6 +237,15 @@ impl VarRefRootId {
         }
     }
 
+    /// The file [`Self::get_position`] is in.
+    fn get_file_id(&self) -> FileId {
+        match self {
+            Self::Decl(d) => d.file_id,
+            Self::Member(m) => m.file_id,
+            Self::SelfRef(s) => s.self_decl_id.file_id,
+        }
+    }
+
     /// Returns true when this root represents the same *receiver object* as the
     /// given [`LuaDeclOrMemberId`].
     ///
@@ -332,6 +341,18 @@ impl VarRefId {
         }
     }
 
+    /// [`Self::get_position`] when that position is in `file_id`: nothing in
+    /// the file comes before or after a variable another file declares.
+    pub fn position_in(&self, file_id: FileId) -> Option<TextSize> {
+        let declared_in = match self {
+            VarRefId::VarRef(decl_id) => decl_id.file_id,
+            VarRefId::SelfRef(self_ref_id) => self_ref_id.self_decl_id.file_id,
+            VarRefId::IndexRef(root, _) => root.get_file_id(),
+            VarRefId::GlobalName(..) => file_id,
+        };
+        (declared_in == file_id).then(|| self.get_position())
+    }
+
     pub fn start_with(&self, prefix: &VarRefId) -> bool {
         let (root, path) = match self {
             VarRefId::IndexRef(root, path) => (root, path.clone()),
@@ -407,14 +428,14 @@ fn get_call_expr_var_ref_id(
     }
 
     let ret = match maybe_func {
-        LuaType::DocFunction(f) => f.get_ret().clone(),
+        LuaType::DocFunction(f) => Some(f.get_ret().clone()),
         LuaType::Signature(signature_id) => db
             .get_signature_index()
-            .get(&signature_id)?
-            .get_return_type(),
+            .narrowing(&signature_id)?
+            .guard_return(),
         _ => return None,
     };
-    let LuaType::Call(alias_call_type) = ret else {
+    let Some(LuaType::Call(alias_call_type)) = ret else {
         return None;
     };
 
@@ -464,31 +485,23 @@ pub fn get_var_expr_var_ref_id(
     cache: &mut LuaInferCache,
     var_expr: LuaExpr,
 ) -> Option<VarRefId> {
-    let syntax_id = var_expr.get_syntax_id();
+    let call_expr = match &var_expr {
+        LuaExpr::NameExpr(name_expr) => return get_name_expr_var_ref_id(db, cache, name_expr),
+        LuaExpr::IndexExpr(index_expr) => return get_index_expr_var_ref_id(db, cache, index_expr),
+        LuaExpr::CallExpr(call_expr) => call_expr,
+        _ => return None,
+    };
+    let syntax_id = call_expr.get_syntax_id();
     if let Some(var_ref_id) =
         cache.tracked_get(|cache| &mut cache.expr_var_ref_id_cache, &syntax_id)
     {
-        return Some(var_ref_id);
+        return var_ref_id;
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let ref_id = match &var_expr {
-        LuaExpr::NameExpr(name_expr) => get_name_expr_var_ref_id(db, cache, name_expr),
-        LuaExpr::IndexExpr(index_expr) => get_index_expr_var_ref_id(db, cache, index_expr),
-        LuaExpr::CallExpr(call_expr) => get_call_expr_var_ref_id(db, cache, call_expr),
-        _ => None,
-    };
-    let Some(ref_id) = ref_id else {
-        cache.close_frame(frame);
-        return None;
-    };
-    cache.tracked_insert(
-        |cache| &mut cache.expr_var_ref_id_cache,
-        syntax_id,
-        ref_id.clone(),
-        frame,
-    );
-    Some(ref_id)
+    let var_ref_id = get_call_expr_var_ref_id(db, cache, call_expr);
+    cache.insert_expr_var_ref(syntax_id, var_ref_id.clone(), frame);
+    var_ref_id
 }
 
 pub(crate) fn getter_access_path(expr: &LuaExpr) -> Option<String> {

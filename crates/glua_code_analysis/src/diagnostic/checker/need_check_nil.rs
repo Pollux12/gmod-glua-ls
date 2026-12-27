@@ -35,6 +35,7 @@ impl Checker for NeedCheckNilChecker {
         DiagnosticCode::UncheckedNilAccess,
         DiagnosticCode::GmodNullCheck,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let root = semantic_model.get_root().clone();
@@ -42,7 +43,7 @@ impl Checker for NeedCheckNilChecker {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for expr in buckets.exprs.iter().cloned() {
+        for expr in context.by_part(semantic_model, &buckets.exprs) {
             match expr {
                 LuaExpr::CallExpr(call_expr) => {
                     check_call_expr(context, semantic_model, call_expr);
@@ -57,7 +58,7 @@ impl Checker for NeedCheckNilChecker {
             }
         }
 
-        for node in buckets.all_nodes.iter().cloned() {
+        for node in context.by_part(semantic_model, &buckets.all_nodes) {
             match node {
                 LuaAst::LuaIfStat(if_stat) => {
                     if let Some(condition) = if_stat.get_condition_expr() {
@@ -92,21 +93,14 @@ fn check_call_expr(
 ) -> Option<()> {
     let prefix = call_expr.get_prefix_expr()?;
 
-    let is_receiver_guarded_by_type_guard = if let LuaExpr::IndexExpr(index_expr) = &prefix
-        && let Some(receiver) = index_expr.get_prefix_expr()
-    {
-        is_short_circuit_type_guard_for_receiver(semantic_model, &call_expr, &receiver)
-            || is_non_nullable_receiver_self_type_guard(semantic_model, &call_expr, &receiver)
-    } else {
-        false
-    };
-
-    let is_receiver_known_non_nullable = is_receiver_guarded_by_type_guard;
-
     if let LuaExpr::IndexExpr(index_expr) = &prefix {
         let receiver = index_expr.get_prefix_expr()?;
-        if !is_receiver_known_non_nullable
-            && expr_has_invalidated_prior_nil_early_return(semantic_model, &receiver)
+        let is_guarded_by_type_guard = || {
+            is_short_circuit_type_guard_for_receiver(semantic_model, &call_expr, &receiver)
+                || is_non_nullable_receiver_self_type_guard(semantic_model, &call_expr, &receiver)
+        };
+        if expr_has_invalidated_prior_nil_early_return(semantic_model, &receiver)
+            && !is_guarded_by_type_guard()
         {
             let receiver_type = semantic_model.infer_expr(receiver.clone()).ok();
             let has_gmod_null = receiver_type
@@ -121,9 +115,7 @@ fn check_call_expr(
             );
             return Some(());
         }
-        if !is_receiver_known_non_nullable
-            && report_unsafe_receiver(context, semantic_model, &receiver)
-        {
+        if report_unsafe_receiver(context, semantic_model, &receiver, is_guarded_by_type_guard) {
             return Some(());
         }
     }
@@ -288,6 +280,7 @@ fn report_unsafe_receiver(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,
     receiver: &LuaExpr,
+    is_guarded_by_type_guard: impl FnOnce() -> bool,
 ) -> bool {
     let receiver_type = match semantic_model.infer_expr(receiver.clone()) {
         Ok(receiver_type) => receiver_type,
@@ -300,7 +293,12 @@ fn report_unsafe_receiver(
         Err(_) => return false,
     };
     let has_gmod_null = contains_gmod_null_type(semantic_model.get_db(), &receiver_type);
-    if receiver_type.is_nullable() {
+    let is_nullable = receiver_type.is_nullable();
+    if !(is_nullable || has_gmod_null) || is_guarded_by_type_guard() {
+        return false;
+    }
+
+    if is_nullable {
         if is_result_of_unguarded_child_call(semantic_model, receiver) {
             return false;
         }
@@ -343,10 +341,6 @@ fn report_unsafe_receiver(
 
         add_unsafe_receiver_diagnostic(context, receiver, diagnostic_code, has_gmod_null, true);
         return true;
-    }
-
-    if !has_gmod_null {
-        return false;
     }
 
     // NULL is truthy in GLua, so `not ent` does NOT prove entity validity.
@@ -1884,7 +1878,7 @@ fn is_expr_proven_by_falsy_param_nil_free_return_slot(
     let Some(signature) = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)
+        .get_called(&signature_id)
     else {
         return false;
     };
@@ -1902,13 +1896,18 @@ fn is_expr_proven_by_falsy_param_nil_free_return_slot(
         .unwrap_or_default();
 
     facts.into_iter().any(|fact| {
-        mapped_call_arg_for_param(&call_expr, signature.is_colon_define, &args, fact.param_idx)
-            .map(|arg| {
-                semantic_model
-                    .infer_expr(arg)
-                    .is_ok_and(|typ| typ.is_always_falsy())
-            })
-            .unwrap_or(true)
+        mapped_call_arg_for_param(
+            &call_expr,
+            signature.is_colon_define(),
+            &args,
+            fact.param_idx,
+        )
+        .map(|arg| {
+            semantic_model
+                .infer_expr(arg)
+                .is_ok_and(|typ| typ.is_always_falsy())
+        })
+        .unwrap_or(true)
     })
 }
 
@@ -3078,15 +3077,11 @@ fn is_non_nullable_receiver_self_type_guard(
     call_expr: &LuaCallExpr,
     receiver: &LuaExpr,
 ) -> bool {
-    if !call_expr.is_colon_call()
-        || !is_type_guard_call_guarding_expr(semantic_model, call_expr, receiver)
-    {
-        return false;
-    }
-
-    semantic_model
-        .infer_expr(receiver.clone())
-        .is_ok_and(|receiver_type| !receiver_type.is_nullable())
+    call_expr.is_colon_call()
+        && semantic_model
+            .infer_expr(receiver.clone())
+            .is_ok_and(|receiver_type| !receiver_type.is_nullable())
+        && is_type_guard_call_guarding_expr(semantic_model, call_expr, receiver)
 }
 
 fn short_circuit_left_call_for_right_call(call_expr: &LuaCallExpr) -> Option<LuaCallExpr> {
@@ -3117,18 +3112,18 @@ fn is_type_guard_call_guarding_expr(
         return true;
     }
 
-    if !call_returns_non_nullable_type_guard(semantic_model, guard_call) {
-        return false;
-    };
-
     if guard_call.is_colon_call()
         && let Some(LuaExpr::IndexExpr(index_expr)) = guard_call.get_prefix_expr()
         && let Some(self_expr) = index_expr.get_prefix_expr()
     {
-        if !is_stable_guard_expr(&self_expr) || !is_stable_guard_expr(receiver) {
-            return false;
-        }
-        return exprs_reference_same_var_or_text(semantic_model, &self_expr, receiver);
+        return is_stable_guard_expr(&self_expr)
+            && is_stable_guard_expr(receiver)
+            && exprs_reference_same_var_or_text(semantic_model, &self_expr, receiver)
+            && call_returns_non_nullable_type_guard(semantic_model, guard_call);
+    }
+
+    if !call_returns_non_nullable_type_guard(semantic_model, guard_call) {
+        return false;
     }
 
     let Some(first_arg) = guard_call
@@ -3357,9 +3352,8 @@ fn call_signature_cast<'a>(
     let signature_cast = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)?
-        .return_cast
-        .as_ref()?;
+        .get_called(&signature_id)?
+        .return_cast()?;
     Some((signature_id, signature_cast))
 }
 
@@ -3500,16 +3494,33 @@ fn indexed_member_key_returns_non_nullable_type_guard(
     semantic_model: &SemanticModel,
     member_key: &crate::LuaMemberKey,
 ) -> bool {
+    let cached = semantic_model
+        .get_cache()
+        .borrow_mut()
+        .tracked_get(|cache| &mut cache.guard_member_key_cache, member_key);
+    if let Some(guards) = cached {
+        return guards;
+    }
+    let frame = crate::db_index::derivation::open_frame();
     let db = semantic_model.get_db();
-    db.get_member_index()
+    let guards = db
+        .get_member_index()
         .get_current_members_for_key(member_key)
         .into_iter()
-        .filter_map(|member| {
+        .any(|member| {
             db.get_type_index()
                 .get_type_cache(&member.get_id().into())
-                .map(|type_cache| type_cache.as_type().clone())
-        })
-        .any(|typ| type_returns_non_nullable_type_guard(semantic_model, &typ))
+                .is_some_and(|type_cache| {
+                    type_returns_non_nullable_type_guard(semantic_model, type_cache.as_type())
+                })
+        });
+    semantic_model.get_cache().borrow_mut().tracked_insert(
+        |cache| &mut cache.guard_member_key_cache,
+        member_key.clone(),
+        guards,
+        frame,
+    );
+    guards
 }
 
 fn type_returns_non_nullable_type_guard(semantic_model: &SemanticModel, typ: &LuaType) -> bool {
@@ -3522,7 +3533,7 @@ fn type_returns_non_nullable_type_guard(semantic_model: &SemanticModel, typ: &Lu
             // Check TypeGuard<T> return type first.
             if db
                 .get_signature_index()
-                .get(signature_id)
+                .get_called(signature_id)
                 .is_some_and(|sig| return_type_is_non_nullable_type_guard(&sig.get_return_type()))
             {
                 return true;
@@ -3535,8 +3546,8 @@ fn type_returns_non_nullable_type_guard(semantic_model: &SemanticModel, typ: &Lu
             // A `return_cast self` annotation explicitly casts the receiver after the call.
             if db
                 .get_signature_index()
-                .get(signature_id)
-                .and_then(|signature| signature.return_cast.as_ref())
+                .get_called(signature_id)
+                .and_then(|signature| signature.return_cast())
                 .is_some_and(|cast| cast.name == "self")
             {
                 return true;

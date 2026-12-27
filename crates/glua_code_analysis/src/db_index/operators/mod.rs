@@ -455,4 +455,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaOperatorIndex {
     file_order,
     holders,
     derived,
-});
+} by_field);

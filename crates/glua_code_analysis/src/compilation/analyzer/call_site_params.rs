@@ -16,18 +16,18 @@ use crate::{
 };
 use glua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaCallExprStat, LuaClosureExpr,
-    LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr, LuaForStat, LuaFuncStat, LuaIfStat,
-    LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaLocalStat, LuaNameExpr, LuaReturnStat,
-    LuaStat, LuaTableExpr, LuaTableField, LuaVarExpr, LuaWhileStat, PathTrait,
+    LuaExpr, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat,
+    LuaLocalStat, LuaNameExpr, LuaReturnStat, LuaStat, LuaTableExpr, LuaTableField, LuaVarExpr,
+    PathTrait,
 };
 use rowan::{TextRange, TextSize};
 
 use crate::db_index::derivation::{DerivationKind, FactKey};
-use crate::db_index::{CallSiteParamRole, QueryFamily};
+use crate::db_index::{CallSiteParamRole, QueryFamily, copy_member};
 use glua_parser::LuaSyntaxId;
 
 use super::{
-    common::static_truthiness,
+    common::in_dead_code,
     function_summary::{self, function_summaries},
     gmod::{is_vgui_register_table_call, vgui_register_table_type_decl_id},
 };
@@ -727,7 +727,18 @@ fn collect_ordinary_params(
     let Some(signature) = db.get_signature_index().get_declared(&id) else {
         return;
     };
-    if signature.params.is_empty() || db.get_signature_index().local_func_decl_for(&id).is_some() {
+    let is_receiver_or_documented = |idx: usize, name: &str| {
+        name == "..."
+            || (idx == 0 && !signature.is_colon_define && (name == "self" || call.is_colon_call()))
+            || signature.param_docs.contains_key(&idx)
+    };
+    if signature
+        .params
+        .iter()
+        .enumerate()
+        .all(|(idx, name)| is_receiver_or_documented(idx, name))
+        || db.get_signature_index().local_func_decl_for(&id).is_some()
+    {
         return;
     }
     let realms = db.get_gmod_infer_index();
@@ -796,9 +807,7 @@ fn collect_ordinary_params(
                 )
             })
         });
-        if name == "..."
-            || (idx == 0 && !signature.is_colon_define && (name == "self" || call.is_colon_call()))
-            || signature.param_docs.contains_key(&idx)
+        if is_receiver_or_documented(idx, name)
             || has_gmod_param_name_hint(db, id.get_file_id(), name)
             || feeds_installed_value
             || is_installer_param(db, id, idx)
@@ -1702,48 +1711,6 @@ fn installer_concat_capacity(
     let bytes_from_suffixes = bytes(suffixes)?.checked_mul(prefixes.len())?;
     (bytes_from_prefixes.checked_add(bytes_from_suffixes)? <= MAX_INSTALLER_CONCAT_BYTES)
         .then_some(count)
-}
-
-#[cfg(test)]
-mod installer_concat_tests {
-    use super::*;
-
-    #[test]
-    fn ordinary_concatenation_retains_all_keys() {
-        let keys = |part: &[&str]| {
-            InstallerKeyEval::values(
-                part.iter()
-                    .map(|word| InstallerKeyValue::String((*word).into()))
-                    .collect(),
-            )
-        };
-        let result = concat_installer_keys([keys(&["CAR_", "BUS_"]), keys(&["red", "blue"])]);
-        assert!(!result.open);
-        assert_eq!(
-            result.values,
-            ["BUS_blue", "BUS_red", "CAR_blue", "CAR_red"]
-                .map(|key| InstallerKeyValue::String(key.into()))
-        );
-    }
-
-    #[test]
-    fn concats_over_the_key_budget_remain_open_without_partial_keys() {
-        let mut prefixes = vec!["prefix".into(); MAX_INSTALLER_CONCAT_KEYS];
-        let suffixes = vec!["suffix".into()];
-        assert_eq!(
-            installer_concat_capacity(&prefixes, &suffixes),
-            Some(MAX_INSTALLER_CONCAT_KEYS)
-        );
-        prefixes.push("extra".into());
-        assert!(installer_concat_capacity(&prefixes, &suffixes).is_none());
-        let alternatives = InstallerKeyEval::values(
-            (0..=MAX_INSTALLER_CONCAT_KEYS)
-                .map(|key| InstallerKeyValue::Integer(key as i64))
-                .collect(),
-        );
-        let result = concat_installer_keys([alternatives]);
-        assert!(result.open && result.values.is_empty());
-    }
 }
 
 fn installer_key_eval_for_source(
@@ -2922,43 +2889,7 @@ fn call_is_unreachable(
     // Statement calls bind their callee, not necessarily the call node itself.
     flow.and_then(|flow| flow.get_flow_node(flow.get_flow_id(callee)?))
         .is_some_and(|node| node.kind.is_unreachable())
-        || call_in_dead_block(call)
-}
-
-fn call_in_dead_block(call: &LuaCallExpr) -> bool {
-    let truth = |cond: Option<LuaExpr>| cond.as_ref().and_then(static_truthiness);
-    for block in call.ancestors::<LuaBlock>() {
-        let Some(parent) = block.syntax().parent() else {
-            break;
-        };
-        if let Some(stat) = LuaIfStat::cast(parent.clone()) {
-            if truth(stat.get_condition_expr()) == Some(false) {
-                return true;
-            }
-        } else if let Some(stat) = LuaWhileStat::cast(parent.clone()) {
-            if truth(stat.get_condition_expr()) == Some(false) {
-                return true;
-            }
-        } else if LuaElseIfClauseStat::can_cast(parent.kind().into())
-            || LuaElseClauseStat::can_cast(parent.kind().into())
-        {
-            if LuaElseIfClauseStat::cast(parent.clone())
-                .is_some_and(|clause| truth(clause.get_condition_expr()) == Some(false))
-            {
-                return true;
-            }
-            if let Some(stat) = parent.parent().and_then(LuaIfStat::cast)
-                && (truth(stat.get_condition_expr()) == Some(true)
-                    || stat
-                        .get_else_if_clause_list()
-                        .take_while(|branch| branch.get_position() < parent.text_range().start())
-                        .any(|branch| truth(branch.get_condition_expr()) == Some(true)))
-            {
-                return true;
-            }
-        }
-    }
-    false
+        || in_dead_code(call.syntax())
 }
 
 /// The table snapshots and concrete scalar arguments a helper passes to
@@ -3158,19 +3089,24 @@ fn snapshot_callback_table_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> 
     if !matches!(typ, LuaType::TableConst(_)) {
         return None;
     }
+    let mut holders = Vec::new();
     let fields = get_member_map(db, typ)?
         .into_iter()
         .filter_map(|(key, members)| {
             let member_type = LuaType::from_inferred_vec(
                 members
                     .into_iter()
-                    .map(|member| member.typ)
+                    .map(|member| copy_member(db, typ, &member, &mut holders).into_owned())
                     .collect::<Vec<_>>(),
             );
             (!member_type.is_never()).then_some((key, member_type))
         })
         .collect();
-    Some(LuaObjectType::new_with_fields(fields, Vec::new()).into())
+    Some(
+        LuaObjectType::new_with_fields(fields, Vec::new())
+            .with_holders(holders)
+            .into(),
+    )
 }
 
 fn call_arg_to_param_index(
@@ -3414,12 +3350,8 @@ fn exact_signature_closure(db: &DbIndex, signature_id: LuaSignatureId) -> Option
         .syntax_tree_around(
             &signature_id.get_file_id(),
             rowan::TextRange::empty(signature_id.get_position()),
-        )
-        .map(|tree| tree.get_red_root())
-        .filter(|root| {
-            root.text_range()
-                .contains_inclusive(signature_id.get_position())
-        })?;
+        )?
+        .get_red_root();
     root.token_at_offset(signature_id.get_position())
         .right_biased()
         .and_then(|token| token.parent_ancestors().find_map(LuaClosureExpr::cast))
@@ -5433,4 +5365,46 @@ fn is_zero_arg_call(call_expr: &LuaCallExpr) -> bool {
     call_expr
         .get_args_list()
         .is_none_or(|args| args.get_args().next().is_none())
+}
+
+#[cfg(test)]
+mod installer_concat_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_concatenation_retains_all_keys() {
+        let keys = |part: &[&str]| {
+            InstallerKeyEval::values(
+                part.iter()
+                    .map(|word| InstallerKeyValue::String((*word).into()))
+                    .collect(),
+            )
+        };
+        let result = concat_installer_keys([keys(&["CAR_", "BUS_"]), keys(&["red", "blue"])]);
+        assert!(!result.open);
+        assert_eq!(
+            result.values,
+            ["BUS_blue", "BUS_red", "CAR_blue", "CAR_red"]
+                .map(|key| InstallerKeyValue::String(key.into()))
+        );
+    }
+
+    #[test]
+    fn concats_over_the_key_budget_remain_open_without_partial_keys() {
+        let mut prefixes = vec!["prefix".into(); MAX_INSTALLER_CONCAT_KEYS];
+        let suffixes = vec!["suffix".into()];
+        assert_eq!(
+            installer_concat_capacity(&prefixes, &suffixes),
+            Some(MAX_INSTALLER_CONCAT_KEYS)
+        );
+        prefixes.push("extra".into());
+        assert!(installer_concat_capacity(&prefixes, &suffixes).is_none());
+        let alternatives = InstallerKeyEval::values(
+            (0..=MAX_INSTALLER_CONCAT_KEYS)
+                .map(|key| InstallerKeyValue::Integer(key as i64))
+                .collect(),
+        );
+        let result = concat_installer_keys([alternatives]);
+        assert!(result.open && result.values.is_empty());
+    }
 }

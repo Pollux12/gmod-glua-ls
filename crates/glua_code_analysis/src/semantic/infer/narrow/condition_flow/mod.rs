@@ -46,7 +46,7 @@ pub(crate) fn condition_has_concrete_type_evidence(
             (condition, InferConditionFlow::FalseCondition)
         }
         crate::FlowNodeKind::Call(call) => {
-            return call.to_node(root).is_some_and(|call| {
+            return tree.node_for_ptr(flow_id, call, root).is_some_and(|call| {
                 asserted_call_type(db, cache, root, var_ref_id, &call).is_some_and(|typ| {
                     let nominal = condition_nominal_type(db, typ);
                     !nominal.is_never() && !nominal.is_unknown() && !nominal.is_any()
@@ -55,7 +55,7 @@ pub(crate) fn condition_has_concrete_type_evidence(
         }
         _ => return false,
     };
-    let Some(condition) = condition.to_node(root) else {
+    let Some(condition) = tree.node_for_ptr(flow_id, condition, root) else {
         return false;
     };
     if condition_is_valid_guard(db, cache, condition.clone()) {
@@ -769,7 +769,7 @@ mod memo_tests {
         let mut cache = LuaInferCache::new(file, Default::default());
         cache
             .expr_var_ref_id_cache
-            .insert(condition.get_syntax_id(), var.clone(), None);
+            .insert(condition.get_syntax_id(), Some(var.clone()), None);
         derivation::lend_keys(db.reader_graph_mut().lend_keys());
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::Diagnostics));
         CONDITION_COMPUTATIONS.with(|count| count.set(0));

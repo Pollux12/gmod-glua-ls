@@ -11,13 +11,13 @@ use glua_parser::{
     BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaBlock,
     LuaCallExpr, LuaChunk, LuaClosureExpr, LuaComment, LuaCommentOwner, LuaDocDescriptionOwner,
     LuaDocTag, LuaDocTagFileparam, LuaDocTagRealm, LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr,
-    LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexKey, LuaLiteralToken,
-    LuaLocalFuncStat, LuaLocalName, LuaLocalStat, LuaNameExpr, LuaParamName, LuaRepeatStat,
-    LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr,
+    LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat, LuaIndexExpr, LuaIndexKey,
+    LuaLiteralToken, LuaLocalFuncStat, LuaLocalName, LuaLocalStat, LuaNameExpr, LuaParamName,
+    LuaRepeatStat, LuaStat, LuaSyntaxId, LuaSyntaxNode, LuaTableExpr, LuaTableField, LuaVarExpr,
     LuaWhileStat, NumberResult, PathTrait,
 };
 
-use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id};
+use crate::semantic::{local_initializer_expr, semantic_decl_closure_signature_id, without_parens};
 use crate::{
     EmmyrcGmodRealm, FileId, GlobalId, GmodClassCallArg, GmodClassCallArgSource,
     GmodClassCallLiteral, GmodDermaSkinCallRoles, GmodNamedStringCallRoles,
@@ -42,8 +42,8 @@ use crate::{
         GmodNetReceiveSiteMetadata, GmodRealm, GmodRealmFileMetadata, GmodRealmRange,
         GmodScopedClassInfo, GmodStateMask, GmodSystemFileMetadata, GmodTimerKind,
         GmodTimerSiteMetadata, LoaderClassBinding, LoaderClassContribution, LoaderClassShape,
-        LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NetFlowFrame, NetFlowKind,
-        NetNameExpansion, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow, NetSendFlow,
+        LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NamedFunction, NetFlowFrame,
+        NetFlowKind, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow, NetSendFlow,
         NetSendKind, TableNumericRangePopulation, WorkspaceKind,
     },
     infer_expr,
@@ -75,10 +75,6 @@ struct GmodKeywords {
     has_hook: bool,
     /// timer/concommand/ConVar/AddNetworkString — system call metadata
     has_system_call: bool,
-    /// Annotated scripted-class wrappers (VGUI, Derma, NetworkVar, inheritance)
-    has_scripted_class_call: bool,
-    /// Annotated load wrappers (`include`, `AddCSLuaFile`, `IncludeCS`, `require`)
-    has_load_call: bool,
     /// "GM:" or "GAMEMODE:" — GM/GAMEMODE method sites
     has_gm_func: bool,
     /// "CLIENT", "SERVER", or "MENU_DLL" — branch realm ranges.
@@ -129,12 +125,6 @@ fn scan_gmod_keywords(
     let has_system_annotation = content.contains("gmod.concommand")
         || content.contains("gmod.convar")
         || content.contains("gmod.timer");
-    let has_scripted_class_annotation = content.contains("gmod.vgui_panel")
-        || content.contains("gmod.derma_skin")
-        || content.contains("gmod.network_var")
-        || content.contains("gmod.class_base")
-        || content.contains("gmod.gamemode");
-    let has_load_annotation = content.contains("gmod.load");
     let annotated_candidates = annotated_global_call_roles.candidate_presence(db, file_id);
     let calls_configured_emitter = db
         .get_file_emmyrc(file_id)
@@ -154,15 +144,29 @@ fn scan_gmod_keywords(
             || content.contains("AddNetworkString")
             || has_system_annotation
             || annotated_candidates.has_system,
-        has_scripted_class_call: has_scripted_class_annotation
-            || annotated_candidates.has_scripted_class,
-        has_load_call: has_load_annotation || annotated_candidates.has_load,
         has_gm_func,
         has_realm_branch: content.contains("CLIENT")
             || content.contains("SERVER")
             || content.contains("MENU_DLL"),
         has_realm_anno: content.contains("@realm"),
     }
+}
+
+fn has_load_call(content: &str, annotated: AnnotatedGmodCandidatePresence) -> bool {
+    annotated.has_load || content.contains("gmod.load")
+}
+
+fn has_scripted_class_call(content: &str, annotated: AnnotatedGmodCandidatePresence) -> bool {
+    annotated.has_scripted_class
+        || [
+            "gmod.vgui_panel",
+            "gmod.derma_skin",
+            "gmod.network_var",
+            "gmod.class_base",
+            "gmod.gamemode",
+        ]
+        .iter()
+        .any(|annotation| content.contains(annotation))
 }
 
 fn collect_numeric_range_table_populations(db: &mut DbIndex, context: &AnalyzeContext) {
@@ -292,7 +296,6 @@ fn file_annotated_call_sites(
     include_class_calls: bool,
 ) -> PendingAnnotatedCallSites {
     let annotated_global_call_roles = &roles.roles;
-    let formatted_hook_prefixes = &formatted_hook_prefixes(db, file_id);
     let mut pending = PendingAnnotatedCallSites::new(include_load);
     if include_load {
         pending
@@ -310,21 +313,13 @@ fn file_annotated_call_sites(
                 ),
             }));
     }
-    let keywords = db
-        .get_vfs()
-        .get_file_content(&file_id)
-        .map(|content| {
-            scan_gmod_keywords(
-                db,
-                file_id,
-                content,
-                formatted_hook_prefixes,
-                annotated_global_call_roles,
-            )
-        })
-        .unwrap_or_default();
-    let scan_load = include_load && keywords.has_load_call;
-    let scan_class_calls = include_class_calls && keywords.has_scripted_class_call;
+    let Some(content) = db.get_vfs().get_file_content(&file_id) else {
+        return pending;
+    };
+    let annotated_candidates = annotated_global_call_roles.candidate_presence(db, file_id);
+    let scan_load = include_load && has_load_call(content, annotated_candidates);
+    let scan_class_calls =
+        include_class_calls && has_scripted_class_call(content, annotated_candidates);
     if !scan_class_calls && !scan_load {
         return pending;
     }
@@ -347,12 +342,20 @@ fn file_annotated_call_sites(
         realms: std::cell::OnceCell::new(),
     };
     for call_expr in root.descendants::<LuaCallExpr>() {
+        let Some(call_path) = call_expr.get_access_path() else {
+            continue;
+        };
+        let Some(call_roles) =
+            annotated_call_roles.roles_for_call(db, file_id, &call_expr, &call_path)
+        else {
+            continue;
+        };
         if scan_class_calls {
             collect_annotated_scripted_class_call_metadata(
                 db,
                 file_id,
-                &annotated_call_roles,
-                call_expr.clone(),
+                &call_roles,
+                &call_expr,
                 &mut pending.sites,
             );
         }
@@ -360,12 +363,12 @@ fn file_annotated_call_sites(
             collect_annotated_load_dependency_site(
                 db,
                 file_id,
-                &annotated_call_roles,
-                call_expr,
+                &call_roles,
+                &call_expr,
                 &mut pending.sites,
-                |call, path, load, target| {
+                |load, target| {
                     if let Some(contribution) =
-                        class_load_source.contribution(call, path, load, target)
+                        class_load_source.contribution(&call_expr, &call_path, load, target)
                     {
                         classes.push(contribution);
                     }
@@ -411,18 +414,12 @@ pub(crate) fn apply_annotated_call_sites(
 fn collect_annotated_load_dependency_site(
     db: &DbIndex,
     file_id: FileId,
-    annotated_roles: &AnnotatedGmodCallRoleMap,
-    call_expr: LuaCallExpr,
+    call_roles: &AnnotatedGmodCallRoles,
+    call_expr: &LuaCallExpr,
     pending: &mut Vec<PendingCallSite>,
-    mut record_load: impl FnMut(&LuaCallExpr, &str, LoadCall, FileId),
-) -> Option<()> {
-    let call_path = call_expr.get_access_path()?;
-    let loads = annotated_roles.load_calls(db, file_id, &call_expr, &call_path);
-    if loads.is_empty() {
-        return None;
-    }
-    let mut emitted = false;
-    for load in loads {
+    mut record_load: impl FnMut(LoadCall, FileId),
+) {
+    for load in call_roles.load_calls(call_expr.is_colon_call()) {
         let Some(arg_expr) = call_expr
             .get_args_list()
             .and_then(|args| args.get_args().nth(load.path_arg_idx))
@@ -440,7 +437,7 @@ fn collect_annotated_load_dependency_site(
             .unwrap_or_default();
 
         if let Some(target) = target_file_id {
-            record_load(&call_expr, &call_path, load, target);
+            record_load(load, target);
         }
 
         pending.push(PendingCallSite::Dependency(LuaDependencySite {
@@ -456,9 +453,7 @@ fn collect_annotated_load_dependency_site(
             call_range: call_expr.get_range(),
             range: arg_expr.get_range(),
         }));
-        emitted = true;
     }
-    emitted.then_some(())
 }
 
 struct ClassLoadSourceRealm {
@@ -694,7 +689,7 @@ impl ClassLoadSource<'_> {
 /// `(FileId, LuaSyntaxId)` rather than live red-tree nodes so the registry is
 /// `Send + Sync` and can be shared across the parallel per-file collection
 /// workers. Each entry is resolved back to a `(LuaBlock, LuaChunk)` on demand by
-/// rebuilding the owning file's red tree from the (Send) green tree in the VFS.
+/// rebuilding the owning file's nodes from the (Send) tree in the VFS.
 #[derive(Default, Clone)]
 pub(crate) struct HelperRegistry {
     /// Function bodies keyed by the language server's canonical global symbol
@@ -785,10 +780,10 @@ impl FileScopedClassLoaderSpec {
 /// One file's contribution to the gmod call roles and net-helper registry.
 pub(crate) struct FileHelperScan {
     role_map: AnnotatedGmodGlobalCallRoleMap,
-    definitions: Vec<IndexedHelperDefinition>,
-    forwarded_calls: Vec<ForwardedCall>,
-    class_loader_specs: Vec<FileScopedClassLoaderSpec>,
-    slot_getters: Vec<(String, SmolStr)>,
+    definitions: Box<[IndexedHelperDefinition]>,
+    forwarded_calls: Box<[ForwardedCall]>,
+    class_loader_specs: Box<[FileScopedClassLoaderSpec]>,
+    slot_getters: Box<[(String, SmolStr)]>,
 }
 
 impl crate::db_index::derivation::DerivedFact for FileHelperScan {
@@ -1539,8 +1534,9 @@ fn file_scoped_loader_class(
 
     let (class_name, name_range, literal_range) = class_name?;
     let runtime_class = LuaTypeDeclId::global(&class_name);
+    let replaced_at = loader_slot_replaced_at(db, target_file_id, &block, &spec.slot);
     let (getter_calls, immutable_getters) =
-        collect_file_scoped_getters(db, target_file_id, &chunk, spec);
+        collect_file_scoped_getters(db, target_file_id, &chunk, spec, replaced_at);
     let class_decl_id = if base_name.is_none() {
         authored_loader_class_alias(db, target_file_id, &runtime_class, &immutable_getters)
             .filter(|_| {
@@ -1626,6 +1622,7 @@ fn file_scoped_loader_class(
         &class_decl_id,
         &block,
         spec.slot.as_str(),
+        replaced_at,
         &getter_locals,
     );
 
@@ -1634,8 +1631,42 @@ fn file_scoped_loader_class(
     Some(LoaderClassBinding {
         class: class_decl_id,
         slot: spec.slot.clone(),
+        replaced_at,
         getter_calls,
         prototype_locals,
+    })
+}
+
+/// Where the loaded file has put a value of its own in the loader's slot: past
+/// the first statement of the chunk that assigns the slot a table, function or
+/// literal written there. Any other value may be what the slot held.
+fn loader_slot_replaced_at(
+    db: &DbIndex,
+    file: FileId,
+    block: &LuaBlock,
+    slot: &str,
+) -> Option<TextSize> {
+    let names_slot = |var: &LuaVarExpr| {
+        matches!(var, LuaVarExpr::NameExpr(name)
+            if name.get_name_text().as_deref() == Some(slot)
+                && !name_expr_resolves_to_local(db, file, name))
+    };
+    let written_there = |value: &LuaExpr| match without_parens(value.clone()) {
+        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => true,
+        LuaExpr::LiteralExpr(literal) => {
+            !matches!(literal.get_literal(), Some(LuaLiteralToken::Dots(_)))
+        }
+        _ => false,
+    };
+    block.get_stats().find_map(|stat| {
+        let LuaStat::AssignStat(assign) = stat else {
+            return None;
+        };
+        let (vars, values) = assign.get_var_and_expr_list();
+        vars.iter()
+            .zip(&values)
+            .any(|(var, value)| names_slot(var) && written_there(value))
+            .then(|| assign.get_range().end())
     })
 }
 
@@ -1644,6 +1675,7 @@ fn collect_file_scoped_getters(
     file: FileId,
     chunk: &LuaChunk,
     spec: &LoaderClassShape,
+    replaced_at: Option<TextSize>,
 ) -> (Vec<LuaSyntaxId>, Vec<(LuaDeclId, LuaSyntaxId)>) {
     let mut calls = Vec::new();
     let mut immutable = Vec::new();
@@ -1660,6 +1692,7 @@ fn collect_file_scoped_getters(
                 .is_some_and(|args| args.get_args().next().is_none())
             || call_expr_local_root_decl_id(db, file, &call).is_some()
             || call.ancestors::<LuaClosureExpr>().next().is_some()
+            || replaced_at.is_some_and(|end| call.get_position() >= end)
         {
             continue;
         }
@@ -1789,6 +1822,7 @@ fn install_file_scoped_class_call_operator(
     class_decl_id: &LuaTypeDeclId,
     block: &LuaBlock,
     slot: &str,
+    replaced_at: Option<TextSize>,
     getter_locals: &HashSet<LuaDeclId>,
 ) {
     for stat in block.get_stats() {
@@ -1815,7 +1849,10 @@ fn install_file_scoped_class_call_operator(
         };
         let prefix_names_class_table = match name_expr_local_decl_id(db, target_file_id, &prefix) {
             Some(declaration) => getter_locals.contains(&declaration),
-            None => prefix.get_name_text().as_deref() == Some(slot),
+            None => {
+                prefix.get_name_text().as_deref() == Some(slot)
+                    && replaced_at.is_none_or(|end| prefix.get_position() < end)
+            }
         };
         if !prefix_names_class_table {
             continue;
@@ -2092,171 +2129,23 @@ fn var_expr_written_name(var_expr: &LuaVarExpr) -> Option<SmolStr> {
     }
 }
 
-/// The names a call has to be written with for it to expand into a net helper.
-///
-/// The helpers that can answer yes are a small fixed set, and resolution
-/// matches declarations by written name, so a call written with a name no such
-/// helper carries cannot expand into one.
-///
-/// Seeded from the net operations' own references, then grown outward: each
-/// site is walked *up* to the function containing it, and that function's own
-/// call sites come from the reference index, whose enclosing functions are the
-/// next level. The set settles when a round adds no new site.
-///
-/// Nothing is scanned. The cost is proportional to how much net code the
-/// workspace actually has, not to its size.
-pub(super) fn net_producing_function_names(
-    db: &DbIndex,
-    op_names: &HashSet<SmolStr>,
-) -> HashSet<SmolStr> {
-    let reference_index = db.get_reference_index();
-    let mut names: HashSet<SmolStr> = HashSet::default();
-    let mut visited_decls: HashSet<LuaDeclId> = HashSet::default();
-    // Seeded from the net operations' own references rather than from the
-    // pre-pass's recorded call sites: that record is only written for files
-    // that also need hook metadata, so it is not a complete list of net ops.
-    // The reference index records every reference unconditionally.
-    let mut expanded_names: HashSet<SmolStr> = op_names.clone();
-    let mut pending_names: Vec<SmolStr> = op_names.iter().cloned().collect();
-    let mut pending_decls: Vec<LuaDeclId> = Vec::new();
-
-    while !pending_names.is_empty() || !pending_decls.is_empty() {
-        // Every pending name and declaration is one level of the closure; the
-        // set it settles on does not depend on the order they are expanded in.
-        pending_names.sort_unstable();
-        pending_decls
-            .sort_unstable_by_key(|decl_id| (decl_id.file_id.id, u32::from(decl_id.position)));
-        // Group all sites for this BFS level by file so each file's syntax
-        // tree is resolved once per level instead of once per pending name.
-        let mut by_file: std::collections::BTreeMap<FileId, Vec<LuaSyntaxId>> =
-            std::collections::BTreeMap::new();
-        for name in pending_names.drain(..) {
-            let mut files = reference_index
-                .files_referencing_name(&name)
-                .into_iter()
-                .collect::<Vec<_>>();
-            files.sort_unstable();
-            for file_id in files {
-                by_file
-                    .entry(file_id)
-                    .or_default()
-                    .extend(reference_index.name_references_in_file(&name, file_id));
-            }
-        }
-        for decl_id in pending_decls.drain(..) {
-            by_file
-                .entry(decl_id.file_id)
-                .or_default()
-                .extend(decl_read_sites(db, decl_id));
-        }
-        let sites: Vec<(FileId, Vec<LuaSyntaxId>)> = by_file
-            .into_iter()
-            .map(|(file_id, mut file_sites)| {
-                file_sites.sort_unstable();
-                file_sites.dedup();
-                (file_id, file_sites)
-            })
-            .collect();
-        let expansions = super::parallel::map_items_recorded(&sites, |(file_id, sites)| {
-            expand_sites(db, *file_id, sites)
-        });
-
-        for expansion in expansions {
-            // A local enters neither name-keyed reference table, so a chain
-            // through local wrappers only continues if the next level comes
-            // from the declaration's own references.
-            for decl_id in expansion.locals {
-                if visited_decls.insert(decl_id) {
-                    pending_decls.push(decl_id);
-                }
-            }
-            // A newly named function's callers are the next level, and the
-            // reference index already knows where they are.
-            for name in expansion.names {
-                names.insert(name.clone());
-                if expanded_names.insert(name.clone()) {
-                    pending_names.push(name);
-                }
-            }
-        }
-    }
-
-    names
-}
-
-/// One file's contribution for a set of reference sites: the written name of
-/// each site's innermost named enclosing closure, past the callbacks it
-/// defines, and that closure's local binding when it has one.
-///
-fn expand_sites(db: &DbIndex, file_id: FileId, sites: &[LuaSyntaxId]) -> NetNameExpansion {
-    let mut expansion = NetNameExpansion::default();
-    let vfs = db.get_vfs();
-    let mut root: Option<LuaSyntaxNode> = None;
-    let mut last_top_range: Option<TextRange> = None;
-    for syntax_id in sites {
-        let range = syntax_id.get_range();
-        // The site's closure and the statement naming it lie within the
-        // top-level statement around the site. Reuse the recorded top-level
-        // statement and red root when consecutive sites share the same one.
-        if last_top_range.is_none_or(|top| !top.contains_range(range)) {
-            let Some(tree) = vfs.syntax_tree_around(&file_id, range) else {
-                continue;
-            };
-            if root.is_none() {
-                root = Some(tree.get_red_root());
-            }
-            last_top_range = None;
-        }
-        let Some(root_ref) = root.as_ref() else {
-            continue;
-        };
-        let Some(node) = syntax_id.to_node_from_root(root_ref) else {
-            continue;
-        };
-        if last_top_range.is_none() {
-            last_top_range = node
-                .ancestors()
-                .find(|ancestor| {
-                    ancestor
-                        .parent()
-                        .and_then(|block| block.parent())
-                        .is_some_and(|chunk| chunk == *root_ref)
-                })
-                .map(|stmt| stmt.text_range());
-        }
-        let Some((closure, name)) = node
-            .ancestors()
-            .filter_map(LuaClosureExpr::cast)
-            .find_map(|closure| closure_declared_name(&closure).map(|name| (closure, name)))
-        else {
-            continue;
-        };
-        if let Some(decl_id) = closure_local_decl_id(file_id, &closure) {
-            expansion.locals.push(decl_id);
-        }
-        expansion.names.push(name);
-    }
-    expansion
-}
-
-/// Every place a local declaration is read, from the reference index.
-fn decl_read_sites(db: &DbIndex, decl_id: LuaDeclId) -> Vec<LuaSyntaxId> {
-    let Some(references) = db.get_reference_index().decl_references(&decl_id) else {
-        return Vec::new();
-    };
-    references
-        .cells
-        .iter()
-        .filter(|cell| !cell.is_write)
-        .map(|cell| LuaSyntaxId::new(glua_parser::LuaSyntaxKind::NameExpr.into(), cell.range))
-        .collect()
+/// `closure` with the name it is written under, if it is written under one.
+pub(super) fn named_function(file_id: FileId, closure: &LuaClosureExpr) -> Option<NamedFunction> {
+    Some(NamedFunction {
+        range: closure.get_range(),
+        name: closure_declared_name(closure)?,
+        local: closure_local_decl_id(file_id, closure),
+    })
 }
 
 /// The declaration a closure is bound to, when that binding is a local.
 ///
 /// A declaration is identified by the position of its declared name, so the two
 /// local binding forms yield it without a lookup.
-fn closure_local_decl_id(file_id: FileId, closure: &LuaClosureExpr) -> Option<LuaDeclId> {
+pub(super) fn closure_local_decl_id(
+    file_id: FileId,
+    closure: &LuaClosureExpr,
+) -> Option<LuaDeclId> {
     if let Some(local_func_stat) = closure.get_parent::<LuaLocalFuncStat>() {
         return Some(LuaDeclId::new(
             file_id,
@@ -2420,8 +2309,6 @@ pub(crate) struct GmodFileMetadataResult {
         GmodSystemFileMetadata,
         Vec<(String, GmodRealm)>,
     )>,
-    /// `---@realm` member ranges (only populated when `keywords.has_realm_anno`).
-    member_ranges: Vec<GmodRealmRange>,
     /// Branch realm ranges (only populated when `keywords.has_realm_branch`).
     branch_ranges: Vec<GmodRealmRange>,
     /// File-level realm annotation (only when `keywords.has_realm_anno`).
@@ -2480,7 +2367,7 @@ fn collect_file_gmod_metadata(
         })
         .unwrap_or_default();
 
-    // Rebuild the red tree locally from the (Send) green tree so no non-Send
+    // Take the root locally from the (Send) tree so no non-Send
     // rowan node crosses the thread boundary.
     let Some(root) = db
         .get_vfs()
@@ -2489,7 +2376,6 @@ fn collect_file_gmod_metadata(
     else {
         return GmodFileMetadataResult {
             hook_metadata: None,
-            member_ranges: Vec::new(),
             branch_ranges: Vec::new(),
             annotation_realm: None,
             file_params: None,
@@ -2510,14 +2396,10 @@ fn collect_file_gmod_metadata(
         Vec::new()
     };
 
-    let (annotation_realm, member_ranges) = if keywords.has_realm_anno {
-        (
-            collect_realm_annotation(&root),
-            collect_member_realm_ranges(&root),
-        )
-    } else {
-        (None, Vec::new())
-    };
+    let annotation_realm = keywords
+        .has_realm_anno
+        .then(|| collect_realm_annotation(&root))
+        .flatten();
 
     // @fileparam is extremely rare; only scan if file content contains it.
     let file_params = if content.is_some_and(|c| c.contains("@fileparam")) {
@@ -2528,7 +2410,6 @@ fn collect_file_gmod_metadata(
 
     GmodFileMetadataResult {
         hook_metadata,
-        member_ranges,
         branch_ranges,
         annotation_realm,
         file_params,
@@ -3578,7 +3459,7 @@ fn resolve_vgui_parent_calls(
 
 /// Folds every file's resolved vgui parent calls, and the calls that forward
 /// to a parent the files agree on, into the workspace parent chains.
-fn resolve_vgui_parent_relations(db: &mut DbIndex, context: &mut AnalyzeContext) {
+fn resolve_vgui_parent_relations(db: &mut DbIndex, _context: &mut AnalyzeContext) {
     let file_ids = db.get_gmod_class_metadata_index().vgui_parent_call_files();
     let mut forwarding_parent_candidates =
         HashMap::<(LuaTypeDeclId, String), ForwardingParentCandidate>::default();
@@ -3607,19 +3488,10 @@ fn resolve_vgui_parent_relations(db: &mut DbIndex, context: &mut AnalyzeContext)
     }
     let forwarding_parents =
         finalize_vgui_forwarding_parent_candidates(forwarding_parent_candidates);
-    for (file_id, forwarded) in
-        collect_vgui_forwarding_parent_calls(db, context, &forwarding_parents)
-    {
-        let Some(root) = db
-            .get_vfs()
-            .get_syntax_tree(&file_id)
-            .map(|tree| tree.get_red_root())
-        else {
-            continue;
-        };
-        let cache = context.infer_manager.get_infer_cache(file_id);
-        relations_by_file.push(resolve_vgui_parent_calls(db, cache, &root, &forwarded));
-    }
+    relations_by_file.extend(collect_vgui_forwarding_parent_relations(
+        db,
+        &forwarding_parents,
+    ));
 
     let mut direct_parents_by_child = HashMap::<LuaTypeDeclId, Vec<Vec<LuaTypeDeclId>>>::default();
     let mut relations_by_child = HashMap::<LuaTypeDeclId, Vec<ResolvedVguiParentSource>>::default();
@@ -3783,69 +3655,61 @@ fn finalize_vgui_forwarding_parent_candidates(
         .collect()
 }
 
-fn collect_vgui_forwarding_parent_calls(
-    db: &mut DbIndex,
-    context: &mut AnalyzeContext,
+fn collect_vgui_forwarding_parent_relations(
+    db: &DbIndex,
     forwarding_parents: &HashMap<(LuaTypeDeclId, String), Vec<LuaTypeDeclId>>,
-) -> Vec<(FileId, Vec<GmodVguiParentCallMetadata>)> {
+) -> Vec<Vec<ResolvedVguiParentRelation>> {
     if forwarding_parents.is_empty() {
         return Vec::new();
     }
-    let forwarding_method_names = forwarding_parents
+    let mut forwarding_method_names = forwarding_parents
         .keys()
         .map(|(_, method_name)| method_name.as_str())
-        .collect::<HashSet<_>>();
-    let mut file_ids = HashSet::default();
-    for method_name in &forwarding_method_names {
-        // Coupled to the scan's own condition below: an edge needs a colon
-        // call, whose IndexExpr site text contains the colon, so this drops
-        // only files the scan would discard anyway.
-        let candidates = db.get_reference_index().files_with_index_references(
-            &SmolStr::new(method_name),
-            |file_id, sites| {
-                let Some(text) = db.get_vfs().get_file_content(&file_id) else {
-                    return true;
-                };
-                sites.iter().any(|site| {
-                    site.get_kind() == LuaSyntaxKind::IndexExpr
-                        && text
-                            .get(std::ops::Range::<usize>::from(site.get_range()))
-                            .is_none_or(|source| source.contains(':'))
-                })
-            },
-        );
-        file_ids.extend(candidates);
-    }
-    let mut file_ids = file_ids.into_iter().collect::<Vec<_>>();
-    file_ids.sort_unstable();
-    let files = file_ids
-        .into_iter()
-        .filter_map(|file_id| {
-            db.get_vfs()
-                .get_syntax_tree(&file_id)
-                .map(|tree| (file_id, tree.get_red_root()))
-        })
         .collect::<Vec<_>>();
-    let mut forwarded = Vec::new();
-    for (file_id, root) in files {
-        let existing_call_syntax_ids = db
-            .get_gmod_class_metadata_index()
-            .get_vgui_parent_calls(&file_id)
-            .iter()
-            .map(|call| call.syntax_id)
-            .collect::<HashSet<_>>();
-        let cache = context.infer_manager.get_infer_cache(file_id);
-        let mut calls = Vec::new();
-        for call_expr in root.descendants_of::<LuaCallExpr>() {
-            if existing_call_syntax_ids.contains(&call_expr.get_syntax_id()) {
+    forwarding_method_names.sort_unstable();
+    forwarding_method_names.dedup();
+    let mut sites_by_file: std::collections::BTreeMap<FileId, Vec<LuaSyntaxId>> =
+        std::collections::BTreeMap::new();
+    for method_name in &forwarding_method_names {
+        for (file_id, sites) in db
+            .get_reference_index()
+            .colon_call_sites_for_name(method_name)
+        {
+            sites_by_file.entry(file_id).or_default().extend(sites);
+        }
+    }
+    let candidates: Vec<(FileId, Vec<LuaSyntaxId>)> = sites_by_file
+        .into_iter()
+        .map(|(file_id, mut sites)| {
+            sites.sort_unstable_by_key(|site| (site.get_range().start(), site.get_range().end()));
+            sites.dedup();
+            (file_id, sites)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let cache_options = crate::CacheOptions {
+        analysis_phase: crate::LuaAnalysisPhase::Force,
+        dynamic_fields_visible: true,
+        call_site_params_visible: true,
+    };
+    let per_file = super::parallel::map_items_recorded(&candidates, |(file_id, sites)| {
+        let mut cache = LuaInferCache::new(*file_id, cache_options.clone());
+        let mut existing_call_syntax_ids: Option<HashSet<LuaSyntaxId>> = None;
+        let mut relations = Vec::new();
+        let root = db.get_vfs().get_syntax_tree(file_id)?.get_red_root();
+        for site in sites {
+            let Some(method_index) = site.to_node_from_root(&root).and_then(LuaIndexExpr::cast)
+            else {
                 continue;
-            }
+            };
+            let Some(call_expr) = method_index.syntax().parent().and_then(LuaCallExpr::cast) else {
+                continue;
+            };
             if !call_expr.is_colon_call() {
                 continue;
             }
-            let Some(LuaExpr::IndexExpr(method_index)) = call_expr.get_prefix_expr() else {
-                continue;
-            };
             let Some(receiver) = method_index.get_prefix_expr() else {
                 continue;
             };
@@ -3853,10 +3717,7 @@ fn collect_vgui_forwarding_parent_calls(
             else {
                 continue;
             };
-            if !forwarding_method_names.contains(method_name.as_str()) {
-                continue;
-            }
-            let receiver_type_ids = resolve_vgui_parent_expr_type_ids(db, cache, receiver);
+            let receiver_type_ids = resolve_vgui_parent_expr_type_ids(db, &mut cache, receiver);
             let [receiver_type_id] = receiver_type_ids.as_slice() else {
                 continue;
             };
@@ -3868,23 +3729,41 @@ fn collect_vgui_forwarding_parent_calls(
             let [parent_type_id] = parent_type_ids.as_slice() else {
                 continue;
             };
+            let existing = existing_call_syntax_ids.get_or_insert_with(|| {
+                db.get_gmod_class_metadata_index()
+                    .get_vgui_parent_calls(file_id)
+                    .iter()
+                    .map(|call| call.syntax_id)
+                    .collect()
+            });
+            if existing.contains(&call_expr.get_syntax_id()) {
+                continue;
+            }
             let Some(child) = call_expr
                 .get_args_list()
                 .and_then(|args| args.get_args().next())
             else {
                 continue;
             };
-            calls.push(GmodVguiParentCallMetadata {
-                syntax_id: call_expr.get_syntax_id(),
-                child: GmodVguiParentSource::Expr(child.get_syntax_id()),
-                parent: GmodVguiParentSource::LiteralName(parent_type_id.get_name().to_string()),
+            let child_type_ids = resolve_vgui_parent_expr_type_ids(db, &mut cache, child);
+            let mut resolved_parent_ids = Vec::new();
+            if db.get_type_index().get_type_decl(parent_type_id).is_some() {
+                collect_panel_type_ids(
+                    db,
+                    &LuaType::Ref(parent_type_id.clone()),
+                    &mut resolved_parent_ids,
+                );
+                resolved_parent_ids.sort_by(|left, right| left.get_name().cmp(right.get_name()));
+                resolved_parent_ids.dedup();
+            }
+            relations.push(ResolvedVguiParentRelation {
+                child_type_ids,
+                parent: ResolvedVguiParentSource::Direct(resolved_parent_ids),
             });
         }
-        if !calls.is_empty() {
-            forwarded.push((file_id, calls));
-        }
-    }
-    forwarded
+        (!relations.is_empty()).then_some(relations)
+    });
+    per_file.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -9999,10 +9878,10 @@ impl AnnotatedGmodGlobalCallRoleMap {
 
         FileHelperScan {
             role_map,
-            definitions: builder.definitions,
-            forwarded_calls: builder.forwarded_calls,
-            class_loader_specs: builder.class_loader_specs,
-            slot_getters: builder.slot_getters,
+            definitions: builder.definitions.into(),
+            forwarded_calls: builder.forwarded_calls.into(),
+            class_loader_specs: builder.class_loader_specs.into(),
+            slot_getters: builder.slot_getters.into(),
         }
     }
 
@@ -10280,18 +10159,6 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
             })
     }
 
-    fn load_calls(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Vec<LoadCall> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .map(|roles| roles.load_calls(call_expr.is_colon_call()))
-            .unwrap_or_default()
-    }
-
     fn compilefile_call(
         &self,
         db: &DbIndex,
@@ -10371,72 +10238,6 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
     ) -> Option<(usize, usize)> {
         self.roles_for_call(db, file_id, call_expr, call_path)
             .and_then(|roles| roles.file_find_call(call_expr.is_colon_call()))
-    }
-
-    fn vgui_panel_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodVguiPanelCallRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.vgui_panel_call(call_expr.is_colon_call()))
-    }
-
-    fn vgui_parent_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<AnnotatedVguiParentCallRoles> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.vgui_parent_call(call_expr.is_colon_call()))
-    }
-
-    fn inheritance_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodNamedStringCallRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.inheritance_call(call_expr.is_colon_call()))
-    }
-
-    fn network_var_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodNetworkVarCallRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.network_var_call(call_expr.is_colon_call()))
-    }
-
-    fn scripted_class_register_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<(GmodScriptedClassCallKind, GmodScriptedClassRegisterRoles)> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.scripted_class_register_call(call_expr.is_colon_call()))
-    }
-
-    fn derma_skin_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<GmodDermaSkinCallRoles> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.derma_skin_call_roles(call_expr.is_colon_call()))
     }
 
     fn roles_for_call(
@@ -10922,29 +10723,24 @@ fn collect_system_call_metadata_into(
 fn collect_annotated_scripted_class_call_metadata(
     db: &DbIndex,
     file_id: FileId,
-    annotated_roles: &AnnotatedGmodCallRoleMap,
-    call_expr: LuaCallExpr,
+    call_roles: &AnnotatedGmodCallRoles,
+    call_expr: &LuaCallExpr,
     pending: &mut Vec<PendingCallSite>,
-) -> Option<()> {
-    let call_path = call_expr.get_access_path()?;
-
-    if let Some(roles) = annotated_roles.vgui_parent_call(db, file_id, &call_expr, &call_path) {
+) {
+    let is_colon_call = call_expr.is_colon_call();
+    if let Some(roles) = call_roles.vgui_parent_call(is_colon_call) {
         let field_sources = vgui_parent_field_sources(&roles);
         let (_, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &field_sources);
-        let child =
-            vgui_parent_call_source(&roles.child, call_expr.is_colon_call(), &args, &field_args);
-        let parent =
-            vgui_parent_call_source(&roles.parent, call_expr.is_colon_call(), &args, &field_args)
-                .or_else(|| {
-                    matches!(
-                        child,
-                        Some(
-                            GmodVguiParentSource::Receiver | GmodVguiParentSource::ReceiverField(_)
-                        )
-                    )
-                    .then_some(GmodVguiParentSource::Unknown)
-                });
+            extract_gmod_class_call_args(db, file_id, call_expr, &field_sources);
+        let child = vgui_parent_call_source(&roles.child, is_colon_call, &args, &field_args);
+        let parent = vgui_parent_call_source(&roles.parent, is_colon_call, &args, &field_args)
+            .or_else(|| {
+                matches!(
+                    child,
+                    Some(GmodVguiParentSource::Receiver | GmodVguiParentSource::ReceiverField(_))
+                )
+                .then_some(GmodVguiParentSource::Unknown)
+            });
         if let (Some(child), Some(parent)) = (child, parent) {
             pending.push(PendingCallSite::VguiParent(GmodVguiParentCallMetadata {
                 syntax_id: call_expr.get_syntax_id(),
@@ -10954,11 +10750,9 @@ fn collect_annotated_scripted_class_call_metadata(
         }
     }
 
-    if let Some((kind, inheritance_roles)) =
-        annotated_roles.inheritance_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, inheritance_roles)) = call_roles.inheritance_call(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10973,14 +10767,12 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some((kind, network_var_roles)) =
-        annotated_roles.network_var_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, network_var_roles)) = call_roles.network_var_call(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -10995,15 +10787,13 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some((kind, vgui_panel_roles)) =
-        annotated_roles.vgui_panel_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, vgui_panel_roles)) = call_roles.vgui_panel_call(is_colon_call) {
         let field_sources = vgui_panel_field_sources(&vgui_panel_roles);
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &field_sources);
+            extract_gmod_class_call_args(db, file_id, call_expr, &field_sources);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -11018,14 +10808,12 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some((kind, register_roles)) =
-        annotated_roles.scripted_class_register_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some((kind, register_roles)) = call_roles.scripted_class_register_call(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             kind,
             Box::new(GmodScriptedClassCallMetadata {
@@ -11040,14 +10828,12 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: Some(register_roles),
             }),
         ));
-        return Some(());
+        return;
     }
 
-    if let Some(derma_skin_roles) =
-        annotated_roles.derma_skin_call(db, file_id, &call_expr, &call_path)
-    {
+    if let Some(derma_skin_roles) = call_roles.derma_skin_call_roles(is_colon_call) {
         let (literal_args, args, field_args) =
-            extract_gmod_class_call_args(db, file_id, &call_expr, &[]);
+            extract_gmod_class_call_args(db, file_id, call_expr, &[]);
         pending.push(PendingCallSite::ScriptedClass(
             GmodScriptedClassCallKind::DermaDefineSkin,
             Box::new(GmodScriptedClassCallMetadata {
@@ -11062,10 +10848,7 @@ fn collect_annotated_scripted_class_call_metadata(
                 register_roles: None,
             }),
         ));
-        return Some(());
     }
-
-    None
 }
 
 fn vgui_parent_field_sources(roles: &AnnotatedVguiParentCallRoles) -> Vec<GmodClassCallArgSource> {
@@ -11972,9 +11755,24 @@ fn realm_from_doc_tag(tag: &LuaDocTagRealm) -> Option<GmodRealm> {
     }
 }
 
-/// Collect `---@realm` ranges from func/local-func decls in `root`.
-fn collect_member_realm_ranges(root: &LuaChunk) -> Vec<GmodRealmRange> {
+/// The `---@realm` ranges of `file_id`'s function declarations, or `None`
+/// with gmod disabled.
+pub(crate) fn collect_member_realm_ranges(
+    db: &DbIndex,
+    file_id: FileId,
+    root: &LuaChunk,
+) -> Option<Vec<GmodRealmRange>> {
+    if !db.get_emmyrc().gmod.enabled {
+        return None;
+    }
     let mut ranges = Vec::new();
+    if db
+        .get_vfs()
+        .get_file_content(&file_id)
+        .is_none_or(|content| !content.contains("@realm"))
+    {
+        return Some(ranges);
+    }
     // Single descendants walk: FuncStat and LocalFuncStat both contribute.
     for node in root.syntax().descendants() {
         if let Some(func_stat) = LuaFuncStat::cast(node.clone()) {
@@ -11999,7 +11797,7 @@ fn collect_member_realm_ranges(root: &LuaChunk) -> Vec<GmodRealmRange> {
             }
         }
     }
-    ranges
+    Some(ranges)
 }
 
 /// Extract realm narrowing from a single if-statement, handling if/elseif/else clauses.

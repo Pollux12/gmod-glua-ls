@@ -205,7 +205,7 @@ async function main() {
     console.error(`Targets (${targets.length}): ${targets.map((t) => `${t.rel} (${(t.size / 1024).toFixed(1)} KB)`).join(', ')}`);
     console.error(`Cycles: ${opts.cycles}, Idle: ${opts.idleSec}s, Sample: ${opts.sampleMs}ms\n`);
 
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const { proc, client, loadMs, incremental } = await startServer(server, workspace, annotations);
     const pid = proc.pid;
 
@@ -235,7 +235,7 @@ async function main() {
         const rec = {
             cycle,
             label,
-            elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(1)),
+            elapsedSec: Number(((performance.now() - startedAt) / 1000).toFixed(1)),
             rss: m.rss ?? null,
             privateMb: m.privateMb ?? null,
             pss: m.pss ?? null,
@@ -299,8 +299,8 @@ async function main() {
     const triggerSample = async (label) => {
         if (!triggerFile) return;
         fs.writeFileSync(triggerFile, label);
-        const deadline = Date.now() + 15000;
-        while (fs.existsSync(triggerFile) && Date.now() < deadline) {
+        const deadline = performance.now() + 15000;
+        while (fs.existsSync(triggerFile) && performance.now() < deadline) {
             await sleep(50);
         }
         await sleep(150);
@@ -312,7 +312,7 @@ async function main() {
         if (!client.statusAt.has('startupComplete')) {
             await client.waitForStatus('startupComplete', 300000);
         }
-        await client.waitForPublishQuiet(opts.quietMs, Date.now());
+        await client.waitForPublishQuiet(opts.quietMs, performance.now());
         recordPoint('startupSettled', 0);
         await triggerSample('startup');
 
@@ -406,7 +406,7 @@ async function main() {
 
             // 7. Settle & record memory.
             if (cycle === 1 || cycle === opts.cycles || (opts.settleEvery > 0 && cycle % opts.settleEvery === 0)) {
-                await client.waitForPublishQuiet(opts.quietMs, Date.now());
+                await client.waitForPublishQuiet(opts.quietMs, performance.now());
                 recordPoint(`cycle-${cycle}-settled`, cycle);
                 if (cycle === 5 || cycle === opts.cycles) {
                     await triggerSample(`cycle-${cycle}`);
@@ -415,7 +415,7 @@ async function main() {
         }
 
         for (const t of targets) closeFile(t);
-        await client.waitForPublishQuiet(opts.quietMs, Date.now());
+        await client.waitForPublishQuiet(opts.quietMs, performance.now());
         recordPoint('allClosed', opts.cycles);
 
         // Idle time soak (check for time-based leaks or allocator decay).
@@ -454,7 +454,7 @@ async function main() {
             console.log(JSON.stringify(summary, null, 2));
         } else {
             console.error('\n=== Summary ===');
-            console.error(`Load time:              ${loadMs} ms`);
+            console.error(`Load time:              ${Math.round(loadMs)} ms`);
             console.error(`Global peak RSS:        ${fmt(globalPeakRss)}`);
             console.error(`Global peak Private:    ${fmt(globalPeakPriv)}`);
             if (growthMb != null) {

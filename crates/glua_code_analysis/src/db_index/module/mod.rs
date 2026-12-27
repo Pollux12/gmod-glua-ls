@@ -1403,30 +1403,18 @@ impl LuaModuleIndex {
     }
 
     pub fn is_main(&self, file_id: &FileId) -> bool {
-        derivation::note_file_fact_read(derivation::FileFact::ModuleMeta, *file_id);
-        if let Some(module_info) = self.file_module_map.get(file_id) {
-            return self.is_main_workspace_id(module_info.workspace_id);
-        }
-
-        false
+        self.get_workspace_id(*file_id)
+            .is_some_and(|workspace_id| self.is_main_workspace_id(workspace_id))
     }
 
     pub fn is_std(&self, file_id: &FileId) -> bool {
-        derivation::note_file_fact_read(derivation::FileFact::ModuleMeta, *file_id);
-        if let Some(module_info) = self.file_module_map.get(file_id) {
-            return self.is_std_workspace_id(module_info.workspace_id);
-        }
-
-        false
+        self.get_workspace_id(*file_id)
+            .is_some_and(|workspace_id| self.is_std_workspace_id(workspace_id))
     }
 
     pub fn is_library(&self, file_id: &FileId) -> bool {
-        derivation::note_file_fact_read(derivation::FileFact::ModuleMeta, *file_id);
-        if let Some(module_info) = self.file_module_map.get(file_id) {
-            return self.is_library_workspace_id(module_info.workspace_id);
-        }
-
-        false
+        self.get_workspace_id(*file_id)
+            .is_some_and(|workspace_id| self.is_library_workspace_id(workspace_id))
     }
 
     pub fn get_main_workspace_file_ids(&self) -> Vec<FileId> {
@@ -1471,13 +1459,17 @@ impl LuaModuleIndex {
         false
     }
 
+    /// The workspace `file_id` belongs to.
+    ///
+    /// A file keeps its workspace for as long as it is indexed, and whatever
+    /// named the file moves when the file goes, so only finding no file is
+    /// recorded as a read.
     pub fn get_workspace_id(&self, file_id: FileId) -> Option<WorkspaceId> {
-        derivation::note_file_fact_read(derivation::FileFact::ModuleMeta, file_id);
-        if let Some(module_info) = self.file_module_map.get(&file_id) {
-            return Some(module_info.workspace_id);
+        let workspace_id = self.get_untracked_workspace_id(file_id);
+        if workspace_id.is_none() {
+            derivation::note_file_fact_read(derivation::FileFact::ModuleMeta, file_id);
         }
-
-        None
+        workspace_id
     }
 
     /// [`Self::get_workspace_id`] without recording a read: for what a

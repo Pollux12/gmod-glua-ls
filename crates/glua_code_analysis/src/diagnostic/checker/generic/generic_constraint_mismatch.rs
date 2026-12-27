@@ -7,9 +7,9 @@ use crate::semantic::{
     CallConstraintContext, build_call_constraint_context, normalize_constraint_type,
 };
 use crate::{
-    DiagnosticCode, DocTypeInferContext, LuaStringTplType, LuaType, RenderLevel, SemanticModel,
-    TypeCheckFailReason, TypeCheckResult, TypeSubstitutor, VariadicType, humanize_type,
-    infer_doc_type, instantiate_type_generic,
+    DiagnosticCode, DocTypeInferContext, LuaFunctionType, LuaStringTplType, LuaType, RenderLevel,
+    SemanticModel, TypeCheckFailReason, TypeCheckResult, TypeSubstitutor, VariadicType,
+    humanize_type, infer_doc_type, instantiate_type_generic,
 };
 
 pub struct GenericConstraintMismatchChecker;
@@ -111,6 +111,9 @@ fn check_call_expr(
     semantic_model: &SemanticModel,
     call_expr: LuaCallExpr,
 ) -> Option<()> {
+    if !callee_constrains_params(semantic_model, &call_expr) {
+        return Some(());
+    }
     let Some((
         CallConstraintContext {
             params,
@@ -161,6 +164,49 @@ fn check_call_expr(
     }
 
     Some(())
+}
+
+/// Whether any signature the call may select has a parameter for [`check_param`] to judge.
+fn callee_constrains_params(semantic_model: &SemanticModel, call_expr: &LuaCallExpr) -> bool {
+    let Some(prefix_expr) = call_expr.get_prefix_expr() else {
+        return false;
+    };
+    let func_constrains_params = |func: &LuaFunctionType| {
+        func.get_params()
+            .iter()
+            .any(|(_, param_type)| param_type.as_ref().is_some_and(is_constrained_param))
+    };
+    match semantic_model.infer_expr(prefix_expr) {
+        Ok(LuaType::DocFunction(func)) => func_constrains_params(&func),
+        Ok(LuaType::Signature(signature_id)) => semantic_model
+            .get_db()
+            .get_signature_index()
+            .get_called(&signature_id)
+            .is_some_and(|signature| {
+                signature.params_decide_result()
+                    && signature
+                        .with_params()
+                        .param_docs
+                        .values()
+                        .any(|param_info| is_constrained_param(&param_info.type_ref))
+                    || signature
+                        .overloads()
+                        .iter()
+                        .any(|overload| func_constrains_params(overload))
+            }),
+        _ => false,
+    }
+}
+
+fn is_constrained_param(param_type: &LuaType) -> bool {
+    match param_type {
+        LuaType::StrTplRef(_) => true,
+        LuaType::TplRef(tpl_ref) | LuaType::ConstTplRef(tpl_ref) => {
+            tpl_ref.get_constraint().is_some()
+        }
+        LuaType::Union(union_type) => union_type.types().any(is_constrained_param),
+        _ => false,
+    }
 }
 
 fn collect_arg_ranges(semantic_model: &SemanticModel, call_expr: &LuaCallExpr) -> Vec<TextRange> {

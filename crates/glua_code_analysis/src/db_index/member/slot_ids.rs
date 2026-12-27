@@ -1,6 +1,7 @@
 use std::ops::Deref;
 
 use super::{LuaMemberId, member_id_sort_key};
+use crate::db_index::reserve_tight;
 
 /// The ids filed under one owner-key slot, in the slot's sort order. Most
 /// slots hold one id, which then lives inline, without a list.
@@ -29,14 +30,6 @@ impl Deref for SlotIds {
 }
 
 impl SlotIds {
-    pub(super) fn from_vec(ids: Vec<LuaMemberId>) -> Self {
-        match ids.len() {
-            0 => Self::Empty,
-            1 => Self::One(ids[0]),
-            _ => Self::Many(Box::new(ids)),
-        }
-    }
-
     pub(super) fn as_slice(&self) -> &[LuaMemberId] {
         self
     }
@@ -55,6 +48,7 @@ impl SlotIds {
                 *self = Self::Many(Box::new(pair));
             }
             Self::Many(ids) => {
+                reserve_tight(ids);
                 ids.insert(at, id);
             }
         }
@@ -72,6 +66,14 @@ impl SlotIds {
                 true
             }
         }
+    }
+
+    /// Whether a slot kept in [`member_id_sort_key`] order holds `id`.
+    pub(super) fn holds_sorted(&self, id: LuaMemberId) -> bool {
+        self.binary_search_by_key(&member_id_sort_key(id), |existing| {
+            member_id_sort_key(*existing)
+        })
+        .is_ok()
     }
 
     /// Drops `id` from a slot kept in [`member_id_sort_key`] order. Returns
@@ -113,6 +115,16 @@ impl SlotIds {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+impl From<Vec<LuaMemberId>> for SlotIds {
+    fn from(ids: Vec<LuaMemberId>) -> Self {
+        match ids.as_slice() {
+            [] => Self::Empty,
+            [id] => Self::One(*id),
+            _ => Self::Many(Box::new(ids)),
         }
     }
 }

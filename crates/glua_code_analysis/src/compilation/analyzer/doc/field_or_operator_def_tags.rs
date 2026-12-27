@@ -75,9 +75,7 @@ pub fn analyze_field(analyzer: &mut DocAnalyzer, tag: LuaDocTagField) -> Option<
 
     let field_key = tag.get_field_key()?;
     let key = match field_key {
-        LuaDocFieldKey::Name(name_token) => {
-            LuaMemberKey::name(name_token.get_name_text().to_string())
-        }
+        LuaDocFieldKey::Name(name_token) => LuaMemberKey::name(name_token.get_name_text()),
         LuaDocFieldKey::String(string_token) => LuaMemberKey::name(string_token.get_value()),
         LuaDocFieldKey::Integer(int_token) => {
             if let NumberResult::Int(idx) = int_token.get_number_value() {

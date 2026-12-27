@@ -1,3 +1,8 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{Fingerprint, UNSEEN};
+
 /// A vector in fixed-size pages: it grows a page at a time, never copying what
 /// it holds and never reserving more than one page beyond its length.
 #[derive(Debug, Clone)]
@@ -73,7 +78,7 @@ impl<T> std::ops::IndexMut<usize> for Paged<T> {
     }
 }
 
-/// Page size for sparse per-slot tables (`1024 * 16 B = 16 KiB` for `SlotStamps`).
+/// Page size for sparse per-slot tables.
 pub(super) const SPARSE_PAGE: usize = 1 << 10;
 
 /// A sparse vector in fixed-size pages: pages are allocated lazily on first
@@ -109,6 +114,11 @@ impl<T> SparsePaged<T> {
     pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         let page = self.pages.get_mut(index / SPARSE_PAGE)?;
         page.get_mut(index % SPARSE_PAGE)
+    }
+
+    /// The slots of every page there is.
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.pages.iter_mut().flat_map(|page| page.iter_mut())
     }
 
     #[inline]
@@ -185,46 +195,62 @@ impl<T> SparsePaged<T> {
     }
 }
 
-/// A thread-safe sparse vector in fixed-size pages (`SPARSE_PAGE` slots per
-/// page): pages are initialized lazily on first access through `&self` via
+/// A slot with no fingerprint cached holds [`UNSEEN`], which no value
+/// fingerprints to.
+#[derive(Debug)]
+struct FingerprintPage([AtomicU64; SPARSE_PAGE]);
+
+impl FingerprintPage {
+    fn boxed() -> Box<Self> {
+        Box::new(Self([const { AtomicU64::new(UNSEEN) }; SPARSE_PAGE]))
+    }
+
+    fn slot(&self, index: usize) -> CachedFingerprint<'_> {
+        CachedFingerprint(&self.0[index % SPARSE_PAGE])
+    }
+}
+
+impl Clone for FingerprintPage {
+    fn clone(&self) -> Self {
+        Self(std::array::from_fn(|at| {
+            AtomicU64::new(self.0[at].load(Ordering::Relaxed))
+        }))
+    }
+}
+
+/// One slot of [`FingerprintPages`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedFingerprint<'a>(&'a AtomicU64);
+
+impl CachedFingerprint<'_> {
+    #[inline]
+    pub(super) fn get(self) -> Option<Fingerprint> {
+        let cached = self.0.load(Ordering::Relaxed);
+        (cached != UNSEEN).then_some(cached)
+    }
+
+    #[inline]
+    pub(super) fn set(self, fingerprint: Fingerprint) {
+        self.0.store(fingerprint, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn forget(self) {
+        self.0.store(UNSEEN, Ordering::Relaxed);
+    }
+}
+
+/// Cached fingerprints in fixed-size pages (`SPARSE_PAGE` slots per page):
+/// pages are initialized lazily on first access through `&self` via
 /// `OnceLock`, so incremental edits touching a small set of slots only
 /// materialize the few pages they hit instead of the entire workspace table.
-#[derive(Debug)]
-pub(super) struct AtomicSparsePaged<T> {
-    pages: Vec<std::sync::OnceLock<Box<[T]>>>,
+#[derive(Debug, Clone, Default)]
+pub(super) struct FingerprintPages {
+    pages: Vec<OnceLock<Box<FingerprintPage>>>,
     len: usize,
 }
 
-impl<T> Default for AtomicSparsePaged<T> {
-    fn default() -> Self {
-        Self {
-            pages: Vec::new(),
-            len: 0,
-        }
-    }
-}
-
-impl<T: Clone> Clone for AtomicSparsePaged<T> {
-    fn clone(&self) -> Self {
-        let pages = self
-            .pages
-            .iter()
-            .map(|cell| {
-                let next = std::sync::OnceLock::new();
-                if let Some(page) = cell.get() {
-                    let _ = next.set(page.clone());
-                }
-                next
-            })
-            .collect();
-        Self {
-            pages,
-            len: self.len,
-        }
-    }
-}
-
-impl<T> AtomicSparsePaged<T> {
+impl FingerprintPages {
     pub(super) fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
@@ -233,7 +259,7 @@ impl<T> AtomicSparsePaged<T> {
         self.len = self.len.max(len);
         let needed = self.len.div_ceil(SPARSE_PAGE);
         if self.pages.len() < needed {
-            self.pages.resize_with(needed, std::sync::OnceLock::new);
+            self.pages.resize_with(needed, OnceLock::new);
         }
     }
 
@@ -243,47 +269,38 @@ impl<T> AtomicSparsePaged<T> {
     }
 
     #[inline]
-    pub(super) fn get_existing(&self, index: usize) -> Option<&T> {
+    pub(super) fn get_existing(&self, index: usize) -> Option<CachedFingerprint<'_>> {
         let page = self.pages.get(index / SPARSE_PAGE)?.get()?;
-        page.get(index % SPARSE_PAGE)
+        Some(page.slot(index))
     }
 
     #[inline]
-    pub(super) fn get_or_init(&self, index: usize) -> Option<&T>
-    where
-        T: Default + Clone,
-    {
+    pub(super) fn get_or_init(&self, index: usize) -> Option<CachedFingerprint<'_>> {
         if index >= self.len {
             return None;
         }
         let cell = self.pages.get(index / SPARSE_PAGE)?;
-        let page = cell.get_or_init(|| vec![T::default(); SPARSE_PAGE].into_boxed_slice());
-        page.get(index % SPARSE_PAGE)
+        Some(cell.get_or_init(FingerprintPage::boxed).slot(index))
     }
 
-    pub(super) fn iter_existing(&self) -> impl Iterator<Item = (usize, &T)> {
+    pub(super) fn iter_existing(&self) -> impl Iterator<Item = (usize, CachedFingerprint<'_>)> {
         let len = self.len;
         self.pages
             .iter()
             .enumerate()
-            .filter_map(|(page_idx, cell)| Some((page_idx, cell.get()?)))
-            .flat_map(move |(page_idx, page)| {
-                let base = page_idx * SPARSE_PAGE;
-                let take = (len.saturating_sub(base)).min(page.len());
-                page[..take]
-                    .iter()
-                    .enumerate()
-                    .map(move |(offset, item)| (base + offset, item))
+            .filter_map(|(page_idx, cell)| Some((page_idx * SPARSE_PAGE, cell.get()?)))
+            .flat_map(move |(base, page)| {
+                (base..len.min(base + SPARSE_PAGE)).map(move |index| (index, page.slot(index)))
             })
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.pages.capacity() * std::mem::size_of::<std::sync::OnceLock<Box<[T]>>>()
+        self.pages.capacity() * size_of::<OnceLock<Box<FingerprintPage>>>()
             + self
                 .pages
                 .iter()
-                .filter_map(|cell| cell.get())
-                .map(|page| page.len() * std::mem::size_of::<T>())
-                .sum::<usize>()
+                .filter(|cell| cell.get().is_some())
+                .count()
+                * size_of::<FingerprintPage>()
     }
 }

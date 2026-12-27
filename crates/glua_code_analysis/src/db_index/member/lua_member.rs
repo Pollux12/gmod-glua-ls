@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use super::lua_member_feature::LuaMemberFeature;
-use crate::{DbIndex, FileId, GlobalId, InferFailReason, LuaInferCache, LuaType, infer_expr};
+use crate::{
+    DbIndex, FileId, GlobalId, InferFailReason, LuaInferCache, LuaType, db_index::intern_smol_str,
+    infer_expr, semantic::floors_unsettled,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LuaMemberSyntaxFlags(u8);
@@ -20,6 +23,7 @@ impl LuaMemberSyntaxFlags {
     const KEY_WRITTEN_LITERALLY: u8 = 1 << 0;
     const IN_FOR_RANGE_INDEX_WRITE: u8 = 1 << 1;
     const LOADER_DEFAULT: u8 = 1 << 2;
+    const KEY_UNTYPED: u8 = 1 << 3;
 
     pub const DEFAULT: Self = Self(Self::KEY_WRITTEN_LITERALLY);
 
@@ -104,6 +108,20 @@ impl LuaMember {
             self.syntax_flags.0 |= LuaMemberSyntaxFlags::LOADER_DEFAULT;
         } else {
             self.syntax_flags.0 &= !LuaMemberSyntaxFlags::LOADER_DEFAULT;
+        }
+    }
+
+    /// Whether the key expression has no type yet, so that the member stands
+    /// under `unknown` until it has.
+    pub(crate) fn is_key_untyped(&self) -> bool {
+        self.syntax_flags.0 & LuaMemberSyntaxFlags::KEY_UNTYPED != 0
+    }
+
+    pub(crate) fn set_key_untyped(&mut self, is_untyped: bool) {
+        if is_untyped {
+            self.syntax_flags.0 |= LuaMemberSyntaxFlags::KEY_UNTYPED;
+        } else {
+            self.syntax_flags.0 &= !LuaMemberSyntaxFlags::KEY_UNTYPED;
         }
     }
 
@@ -247,8 +265,8 @@ impl Hash for LuaMemberKey {
 }
 
 impl LuaMemberKey {
-    pub fn name(name: impl Into<SmolStr>) -> Self {
-        Self::Name(ArcIntern::new(name.into()))
+    pub fn name(name: impl AsRef<str>) -> Self {
+        Self::Name(intern_smol_str(name.as_ref()))
     }
 
     /// The hot metatable lookup key is fixed. Clone its interned handle
@@ -296,6 +314,20 @@ impl LuaMemberKey {
             },
             _ => Self::from_index_key(db, cache, key),
         }
+    }
+
+    /// Whether [`Self::from_index_key_or_unknown`] answers `unknown` for want
+    /// of a type `key` may still get.
+    pub(crate) fn is_index_key_untyped(
+        db: &DbIndex,
+        cache: &mut LuaInferCache,
+        key: &LuaIndexKey,
+    ) -> bool {
+        let LuaIndexKey::Expr(expr) = key else {
+            return false;
+        };
+        infer_expr(db, cache, expr.clone()).is_err_and(|reason| reason.is_need_resolve())
+            && !floors_unsettled(db, cache)
     }
 
     pub(crate) fn from_expr_type(expr_type: LuaType) -> Self {

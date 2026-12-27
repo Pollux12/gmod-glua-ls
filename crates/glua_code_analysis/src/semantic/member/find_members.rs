@@ -1,15 +1,17 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use std::sync::Arc;
+
 use rowan::TextSize;
 use smol_str::SmolStr;
 
-use crate::db_index::derivation;
+use crate::db_index::{LuaSuperType, derivation};
 use crate::{
-    DbIndex, FileId, GlobalId, InferGuardRef, LuaGenericType, LuaInstanceType, LuaIntersectionType,
-    LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType, LuaSemanticDeclId,
-    LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
+    DbIndex, FileId, GlobalId, InFiled, InferGuardRef, LuaGenericType, LuaInstanceType,
+    LuaIntersectionType, LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType,
+    LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
     semantic::{
-        InferGuard,
+        InferGuard, LuaInferCache,
         generic::{TypeSubstitutor, instantiate_type_generic},
     },
 };
@@ -154,6 +156,50 @@ pub(crate) fn visible_super_types_in_workspace_for_file_at_offset(
     );
     super_types_for_context(db, type_decl_id, &ctx)
         .map(|super_types| super_types.into_iter().cloned().collect())
+}
+
+/// The supertypes of `type_decl_id` a read at `caller_position` in the cache's
+/// file sees, found once for every read of the file in the same realm.
+pub(crate) fn cached_visible_super_types(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    type_decl_id: &LuaTypeDeclId,
+    caller_position: TextSize,
+) -> Option<Arc<[LuaType]>> {
+    let file_id = cache.get_file_id();
+    let caller_realm = db
+        .get_gmod_infer_index()
+        .get_realm_at_offset(&file_id, caller_position);
+    let key = (type_decl_id.clone(), caller_realm);
+    if let Some(super_types) = cache.tracked_get(|cache| &mut cache.visible_super_types_cache, &key)
+    {
+        return super_types;
+    }
+
+    let frame = derivation::open_frame();
+    let super_types: Option<Arc<[LuaType]>> = match db.get_module_index().get_workspace_id(file_id)
+    {
+        Some(workspace_id) => db
+            .get_type_index()
+            .get_super_type_entries(type_decl_id)
+            .map(|entries| {
+                visible_super_types(db, type_decl_id, entries, workspace_id, caller_realm)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            }),
+        None => db
+            .get_type_index()
+            .get_super_types(type_decl_id)
+            .map(Into::into),
+    };
+    cache.tracked_insert(
+        |cache| &mut cache.visible_super_types_cache,
+        key,
+        super_types.clone(),
+        frame,
+    );
+    super_types
 }
 
 #[derive(Clone)]
@@ -609,48 +655,72 @@ fn super_types_for_context<'a>(
         },
         |position| infer_index.get_realm_at_offset(&caller_file_id, position),
     );
+    Some(visible_super_types(
+        db,
+        type_decl_id,
+        entries,
+        caller_workspace_id,
+        caller_realm,
+    ))
+}
+
+/// The distinct types of `entries`, the super edges of `type_decl_id`, that a
+/// caller in `caller_workspace_id` and `caller_realm` sees, nearest workspace
+/// first.
+fn visible_super_types<'a>(
+    db: &DbIndex,
+    type_decl_id: &LuaTypeDeclId,
+    entries: &'a [InFiled<LuaSuperType>],
+    caller_workspace_id: WorkspaceId,
+    caller_realm: crate::GmodRealm,
+) -> Vec<&'a LuaType> {
+    let infer_index = db.get_gmod_infer_index();
     let module_index = db.get_module_index();
     let gmod_enabled = db.get_emmyrc().gmod.enabled;
-    let mut visible = entries
-        .iter()
-        .filter_map(|entry| {
-            if gmod_enabled {
-                derivation::note_type_super_realms_read(type_decl_id, entry.file_id);
-                let entry_realm = derivation::untracked(|| {
-                    infer_index
-                        .get_realm_at_offset(&entry.file_id, entry.value.source_range.start())
-                });
-                if !caller_realm.is_compatible_with(entry_realm) {
-                    return None;
-                }
+    let visible_edge = |entry: &'a InFiled<LuaSuperType>| {
+        if gmod_enabled {
+            derivation::note_type_super_realms_read(type_decl_id, entry.file_id);
+            let entry_realm = derivation::untracked(|| {
+                infer_index.get_realm_at_offset(&entry.file_id, entry.value.source_range.start())
+            });
+            if !caller_realm.is_compatible_with(entry_realm) {
+                return None;
             }
+        }
 
-            let candidate_workspace_id = module_index
-                .get_workspace_id(entry.file_id)
-                .unwrap_or(crate::WorkspaceId::MAIN);
-            let workspace_key = module_index
-                .workspace_resolution_key(caller_workspace_id, candidate_workspace_id)?;
-            Some((
-                workspace_key,
-                candidate_workspace_id != caller_workspace_id,
-                entry.file_id,
-                &entry.value.typ,
-            ))
-        })
-        .collect::<Vec<_>>();
-    // The sort is stable, so a file's edges stay in position order.
-    visible.sort_by_key(|(workspace_key, is_other_workspace, file_id, _)| {
-        (*workspace_key, *is_other_workspace, file_id.id)
-    });
-    let mut seen_super_types = HashSet::default();
-    visible.retain(|(_, _, _, super_type)| seen_super_types.insert(*super_type));
+        let candidate_workspace_id = module_index
+            .get_workspace_id(entry.file_id)
+            .unwrap_or(crate::WorkspaceId::MAIN);
+        let workspace_key =
+            module_index.workspace_resolution_key(caller_workspace_id, candidate_workspace_id)?;
+        Some((
+            workspace_key,
+            candidate_workspace_id != caller_workspace_id,
+            entry.file_id,
+            &entry.value.typ,
+        ))
+    };
+    if let [first, rest @ ..] = entries
+        && rest.iter().all(|entry| entry.value.typ == first.value.typ)
+    {
+        let super_type = entries.iter().find_map(visible_edge);
+        return super_type.map(|edge| edge.3).into_iter().collect();
+    }
 
-    Some(
-        visible
-            .into_iter()
-            .map(|(_, _, _, super_type)| super_type)
-            .collect(),
-    )
+    let mut visible = entries.iter().filter_map(visible_edge).collect::<Vec<_>>();
+    if visible.len() > 1 {
+        // The sort is stable, so a file's edges stay in position order.
+        visible.sort_by_key(|(workspace_key, is_other_workspace, file_id, _)| {
+            (*workspace_key, *is_other_workspace, file_id.id)
+        });
+        let mut seen_super_types = HashSet::default();
+        visible.retain(|(_, _, _, super_type)| seen_super_types.insert(*super_type));
+    }
+
+    visible
+        .into_iter()
+        .map(|(_, _, _, super_type)| super_type)
+        .collect()
 }
 
 fn find_owner_members(

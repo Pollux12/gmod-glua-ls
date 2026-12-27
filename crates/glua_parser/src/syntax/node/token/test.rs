@@ -7,12 +7,12 @@ mod tests {
     };
 
     fn get_token(text: &str, kind: LuaTokenKind) -> LuaSyntaxToken {
-        let mut builder = rowan::GreenNodeBuilder::new();
+        let mut builder = rowan::TreeBuilder::default();
         builder.start_node(LuaSyntaxKind::Chunk.into());
-        builder.token(kind.into(), text);
+        builder.token(kind.into(), rowan::TextSize::of(text));
         builder.finish_node();
-        let green = builder.finish();
-        let root = LuaSyntaxNode::new_root(green);
+        let tree = builder.finish(std::sync::Arc::new(text.to_owned()));
+        let root = LuaSyntaxNode::new_root(tree);
         root.first_token().unwrap()
     }
 

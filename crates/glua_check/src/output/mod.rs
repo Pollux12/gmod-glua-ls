@@ -184,7 +184,7 @@ pub async fn output_result(
     }
 
     // The channel closes early only when worker tasks died before sending
-    // (see the `drop(sender)` above the spawn loop): a partial file set is an
+    // (their sender goes with them): a partial file set is an
     // error, never a complete result that passes CI on partial diagnostics.
     if count != total_count {
         eprintln!(

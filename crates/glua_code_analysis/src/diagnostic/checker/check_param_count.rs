@@ -1,3 +1,5 @@
+use std::cell::LazyCell;
+
 use glua_parser::{
     LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaForRangeStat,
     LuaGeneralToken, LuaIndexKey, LuaLiteralToken,
@@ -6,7 +8,7 @@ use glua_parser::{
 use crate::semantic::{local_name_closure_signature_id, semantic_decl_closure_signature_id};
 use crate::{
     DbIndex, DiagnosticCode, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaType, LuaTypeDeclId, SemanticDeclLevel, SemanticModel,
+    LuaType, LuaTypeDeclId, PassedArgs, SemanticDeclLevel, SemanticModel,
 };
 
 use super::{Checker, DiagnosticContext};
@@ -20,12 +22,13 @@ impl Checker for CheckParamCountChecker {
         DiagnosticCode::MissingParameter,
         DiagnosticCode::RedundantParameter,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for node in buckets.all_nodes.iter().cloned() {
+        for node in context.by_part(semantic_model, &buckets.all_nodes) {
             match node {
                 LuaAst::LuaCallExpr(call_expr) => {
                     check_call_expr(context, semantic_model, call_expr);
@@ -112,41 +115,34 @@ fn check_call_expr(
     semantic_model: &SemanticModel,
     call_expr: LuaCallExpr,
 ) -> Option<()> {
-    let func = semantic_model.infer_call_expr_func(call_expr.clone(), None)?;
-    let mut fake_params = func.get_params().to_vec();
-    let mut fake_param_optional = func.get_optional_params().to_vec();
-    let prefix_signature_id = get_prefix_expr_signature_id(context.db, semantic_model, &call_expr);
-    if let Some(signature_id) = prefix_signature_id
-        && let Some(signature) = context.db.get_signature_index().get(&signature_id)
-        && !signature.param_docs.is_empty()
-    {
-        let signature_optional = signature.get_param_optional_flags();
-        if fake_param_optional.len() < signature_optional.len() {
-            fake_param_optional.resize(signature_optional.len(), false);
-        }
-        for (idx, is_optional) in signature_optional.into_iter().enumerate() {
-            if is_optional {
-                fake_param_optional[idx] = true;
-            }
-        }
-    }
     let call_args = call_expr.get_args_list()?.get_args().collect::<Vec<_>>();
     let mut call_args_count = call_args.len();
     let last_arg_is_dots = call_args.last().is_some_and(is_dots_expr);
+    let callee = semantic_model
+        .infer_expr(call_expr.get_prefix_expr()?)
+        .ok()?;
+    let certain_args = PassedArgs::new(
+        call_args_count - usize::from(last_arg_is_dots),
+        call_expr.is_colon_call(),
+    );
+    if let LuaType::Signature(signature_id) = &callee
+        && context
+            .db
+            .get_signature_index()
+            .accepts(signature_id, certain_args)
+    {
+        return Some(());
+    }
+    let func = semantic_model.infer_call_expr_func(call_expr.clone(), None)?;
     let colon_call = call_expr.is_colon_call();
     let colon_define = func.is_colon_define();
-    match (colon_call, colon_define) {
-        (true, true) | (false, false) => {}
-        (false, true) => {
-            fake_params.insert(0, ("self".to_string(), Some(LuaType::SelfInfer)));
-            fake_param_optional.insert(0, false);
-        }
-        (true, false) => {
-            call_args_count += 1;
-        }
+    let implicit_self = !colon_call && colon_define;
+    if colon_call && !colon_define {
+        call_args_count += 1;
     }
+    let params_len = func.get_params().len() + usize::from(implicit_self);
 
-    if call_args_count < fake_params.len() {
+    if call_args_count < params_len {
         for arg in call_args.iter() {
             if let LuaExpr::LiteralExpr(literal_expr) = arg
                 && let Some(LuaLiteralToken::Dots(_)) = literal_expr.get_literal()
@@ -165,26 +161,36 @@ fn check_call_expr(
                 }
             };
             call_args_count = call_args_count + len - 1;
-            if call_args_count >= fake_params.len() {
+            if call_args_count >= params_len {
                 return Some(());
             }
         }
 
+        let db = context.db;
+        let prefix_signature_id =
+            LazyCell::new(|| get_prefix_expr_signature_id(db, semantic_model, &call_expr));
         let mut miss_parameter_info = Vec::new();
 
-        for i in call_args_count..fake_params.len() {
-            let param_info = fake_params.get(i)?;
-            if param_info.0 == "..." {
+        for i in call_args_count..params_len {
+            let Some(param_idx) = i.checked_sub(usize::from(implicit_self)) else {
+                miss_parameter_info.push("missing parameter: self".to_string());
+                continue;
+            };
+            let (name, typ) = &func.get_params()[param_idx];
+            if name == "..." {
                 break;
             }
 
-            let typ = param_info.1.clone();
-            if let Some(typ) = typ
-                && !is_nullable(context.db, &typ)
-                && !fake_param_optional.get(i).copied().unwrap_or(false)
+            if typ.as_ref().is_some_and(|typ| !is_nullable(db, typ))
+                && !func
+                    .get_optional_params()
+                    .get(param_idx)
+                    .copied()
+                    .unwrap_or(false)
+                && !prefix_signature_id
+                    .is_some_and(|signature_id| has_default_value(db, signature_id, param_idx))
             {
-                miss_parameter_info
-                    .push(format!("missing parameter: {name}", name = param_info.0,));
+                miss_parameter_info.push(format!("missing parameter: {name}"));
             }
         }
 
@@ -194,11 +200,10 @@ fn check_call_expr(
             }
             // A hook's receiver is the one argument the engine passes that a Lua
             // call must supply too.
-            let omits_receiver = !colon_call && colon_define && call_args.is_empty();
+            let omits_receiver = implicit_self && call_args.is_empty();
             if !omits_receiver
-                && prefix_signature_id.is_some_and(|signature_id| {
-                    is_hook_signature(context.db, semantic_model, signature_id)
-                })
+                && prefix_signature_id
+                    .is_some_and(|signature_id| is_hook_signature(db, semantic_model, signature_id))
             {
                 return Some(());
             }
@@ -212,7 +217,7 @@ fn check_call_expr(
                 right_paren.get_range(),
                 format!(
                     "expected {num} parameters but found {found_num}. {infos}",
-                    num = fake_params.len(),
+                    num = params_len,
                     found_num = call_args_count,
                     infos = miss_parameter_info.join(" \n ")
                 )
@@ -226,7 +231,7 @@ fn check_call_expr(
             min_call_args_count = min_call_args_count.saturating_sub(1);
         }
 
-        if min_call_args_count <= fake_params.len() {
+        if min_call_args_count <= params_len {
             return Some(());
         }
 
@@ -244,7 +249,7 @@ fn check_call_expr(
             return Some(());
         }
 
-        if fake_params.last().is_some_and(|(name, typ)| {
+        if func.get_params().last().is_some_and(|(name, typ)| {
             name == "..." || typ.as_ref().is_some_and(|typ| typ.is_variadic())
         }) {
             return Some(());
@@ -252,7 +257,7 @@ fn check_call_expr(
 
         let mut adjusted_index = 0;
         if colon_call != colon_define {
-            adjusted_index = if colon_define && !colon_call { -1 } else { 1 };
+            adjusted_index = if implicit_self { -1 } else { 1 };
         }
 
         for (i, arg) in call_args.iter().enumerate() {
@@ -262,7 +267,7 @@ fn check_call_expr(
 
             let param_index = i as isize + adjusted_index;
 
-            if param_index < 0 || param_index < fake_params.len() as isize {
+            if param_index < 0 || param_index < params_len as isize {
                 continue;
             }
 
@@ -271,7 +276,7 @@ fn check_call_expr(
                 arg.get_range(),
                 format!(
                     "expected {num} parameters but found {found_num}",
-                    num = fake_params.len(),
+                    num = params_len,
                     found_num = min_call_args_count,
                 )
                 .to_string(),
@@ -327,6 +332,14 @@ fn is_dots_expr(expr: &LuaExpr) -> bool {
         return true;
     }
     false
+}
+
+fn has_default_value(db: &DbIndex, signature_id: LuaSignatureId, param_idx: usize) -> bool {
+    db.get_signature_index()
+        .get(&signature_id)
+        .filter(|signature| param_idx < signature.params.len())
+        .and_then(|signature| signature.param_docs.get(&param_idx))
+        .is_some_and(|param_info| param_info.default_value.is_some())
 }
 
 fn get_prefix_expr_signature_id(

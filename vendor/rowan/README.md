@@ -1,22 +1,12 @@
-# Rowan
+# glua_rowan
 
-[![Crates.io](https://img.shields.io/crates/v/rowan.svg)](https://crates.io/crates/rowan)
-[![Crates.io](https://img.shields.io/crates/d/rowan.svg)](https://crates.io/crates/rowan)
+Lossless syntax trees for GLuaLS, with the API of
+[rowan](https://github.com/rust-analyzer/rowan) for immutable trees.
 
-Rowan is a library for lossless syntax trees, inspired in part by
-Swift's [libsyntax](https://github.com/apple/swift/tree/5e2c815edfd758f9b1309ce07bfc01c4bc20ec23/lib/Syntax).
-
-A conceptual overview is available in the [rust-analyzer repo](https://github.com/rust-analyzer/rust-analyzer/blob/master/docs/dev/syntax.md).
-
-See `examples/s_expressions` for a tutorial, and [rust-analyzer](https://github.com/rust-analyzer/rust-analyzer/) for real-world usage.
-
-## Testing
-
-This crate is primarily tested by various integration tests in rust-analyzer.
+A tree is one flat array of its nodes and tokens in preorder, so walking it
+allocates nothing and dropping it frees one block.
 
 ## License
 
-Rowan is primarily distributed under the terms of both the MIT
-license and the Apache License (Version 2.0).
-
-See LICENSE-APACHE and LICENSE-MIT for details.
+Distributed, like rowan, under the terms of both the MIT license and the Apache
+License (Version 2.0). See LICENSE-APACHE and LICENSE-MIT for details.

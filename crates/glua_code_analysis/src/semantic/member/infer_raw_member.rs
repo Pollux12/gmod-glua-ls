@@ -6,6 +6,7 @@ use crate::{
     CallerSite, DbIndex, FileId, GmodRealm, InFiled, InferFailReason, InferGuard, InferGuardRef,
     LuaGenericType, LuaMemberIndexItem, LuaMemberKey, LuaMemberOwner, LuaMergedTableType,
     LuaObjectType, LuaTupleType, LuaType, LuaTypeDeclId, TypeOps, check_type_compact,
+    db_index::derivation::StageRule,
     semantic::{
         LuaInferCache,
         generic::{TypeSubstitutor, instantiate_type_generic},
@@ -65,7 +66,7 @@ fn infer_raw_member_type_guard(
         LuaType::Unknown => Err(InferFailReason::FieldNotFound),
         LuaType::TableConst(id) => {
             let owner = LuaMemberOwner::Element(id.clone());
-            infer_owner_raw_member_type(db, owner, member_key)
+            infer_owner_raw_member_type(db, cache, owner, member_key)
         }
         LuaType::String
         | LuaType::Io
@@ -88,7 +89,7 @@ fn infer_raw_member_type_guard(
             }
             let decl_id = get_buildin_type_map_type_id(prefix_type).ok_or(InferFailReason::None)?;
             let owner = LuaMemberOwner::Type(decl_id);
-            infer_owner_raw_member_type(db, owner, member_key)
+            infer_owner_raw_member_type(db, cache, owner, member_key)
         }
         LuaType::Ref(type_id) => infer_custom_type_raw_member_type(
             db,
@@ -172,8 +173,20 @@ fn infer_merged_table_raw_member_type(
     Ok(merge_open_table_types(db, member_types))
 }
 
+fn resolve_raw_member_item(
+    db: &DbIndex,
+    cache: Option<&mut LuaInferCache>,
+    item: &LuaMemberIndexItem,
+) -> RawGetMemberTypeResult {
+    match cache {
+        Some(cache) => super::resolve_member_item_type(db, cache, item),
+        None => item.resolve_type(db),
+    }
+}
+
 fn infer_owner_raw_member_type(
     db: &DbIndex,
+    cache: Option<&mut LuaInferCache>,
     member_owner: LuaMemberOwner,
     member_key: &LuaMemberKey,
 ) -> RawGetMemberTypeResult {
@@ -181,7 +194,7 @@ fn infer_owner_raw_member_type(
         .get_member_index()
         .get_member_item(&member_owner, member_key)
     {
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, member_item);
     }
 
     let Some(access_key_type) = member_key_as_type(member_key) else {
@@ -402,18 +415,21 @@ fn infer_owner_raw_member_type_with_realm_uncached(
             .filter(|key| matches!(key, LuaMemberKey::Integer(_)) && matcher.matches(db, key))
             .collect::<Vec<_>>();
         integer_keys.sort();
-        let mut member_types = Vec::with_capacity(1 + integer_keys.len());
-        member_types.push(exact_type);
-        member_types.extend(
-            integer_keys
-                .into_iter()
-                .filter_map(|key| member_index.get_member_item(member_owner, key))
-                .filter_map(|item| {
-                    resolve_member_item_at(db, item, caller_file_id, site, source_min_position).ok()
-                }),
-        );
-        let result_type = TypeOps::union_all(db, member_types);
-        return Ok(result_type);
+        let mut slots = MatchedSlots::default();
+        slots.add(Ok(exact_type));
+        for item in integer_keys
+            .into_iter()
+            .filter_map(|key| member_index.get_member_item(member_owner, key))
+        {
+            slots.add(resolve_member_item_at(
+                db,
+                item,
+                caller_file_id,
+                site,
+                source_min_position,
+            ));
+        }
+        return Ok(TypeOps::union_all(db, slots.types(db)?));
     }
 
     let Some(access_key_type) = member_key_as_type(member_key) else {
@@ -432,39 +448,23 @@ fn infer_owner_raw_member_type_with_realm_uncached(
         return Err(InferFailReason::FieldNotFound);
     };
 
-    let mut member_types = Vec::new();
-    // A member that resolves to Unknown is still a resolved member, so "did
-    // anything match" is tracked separately from the accumulated type.
-    let mut saw_match = false;
-    let mut pending_reason = None;
+    let mut slots = MatchedSlots::default();
     let matcher = super::AccessKeyMatcher::new(&access_key_type);
     for member in owner_members {
-        if !matcher.matches(db, member.get_key()) {
-            continue;
-        }
-
-        let member_item = LuaMemberIndexItem::One(member.get_id());
-        match resolve_member_item_at(db, &member_item, caller_file_id, site, source_min_position) {
-            Ok(member_type) => {
-                saw_match = true;
-                member_types.push(member_type);
-            }
-            // A member whose key matched but whose value type is still being
-            // resolved is a pending read, not an absent one: reporting
-            // FieldNotFound lets the caller's no-data fallback answer
-            // `any|nil`, a top-of-band commit the member's settled type can
-            // never displace. Defer on the member's own dependency instead so
-            // the read retries when its type lands — or when the reason floor
-            // fills the member's cache with `unknown`.
-            Err(reason) if reason.is_need_resolve() => {
-                pending_reason.get_or_insert(reason);
-            }
-            Err(_) => {}
+        if matcher.matches(db, member.get_key()) {
+            slots.add(resolve_member_item_at(
+                db,
+                &LuaMemberIndexItem::One(member.get_id()),
+                caller_file_id,
+                site,
+                source_min_position,
+            ));
         }
     }
 
-    if !saw_match {
-        return Err(pending_reason.unwrap_or(InferFailReason::FieldNotFound));
+    let member_types = slots.types(db)?;
+    if member_types.is_empty() {
+        return Err(InferFailReason::FieldNotFound);
     }
 
     let mut result_type = TypeOps::union_all(db, member_types);
@@ -477,6 +477,45 @@ fn infer_owner_raw_member_type_with_realm_uncached(
     }
 
     Ok(result_type)
+}
+
+/// What the slots of a table that a computed key may name hold, one of them
+/// or several.
+///
+/// As among the writers of one slot, a slot whose writer the analysis has not
+/// typed yet holds the read until the run skips untyped writers; from then on
+/// it is left out while another has a type. A slot no writer of which the read
+/// sees is absent.
+#[derive(Default)]
+pub(crate) struct MatchedSlots {
+    types: Vec<LuaType>,
+    untyped: Option<InferFailReason>,
+}
+
+impl MatchedSlots {
+    /// Adds a slot the key may name, with what reading it answered.
+    pub(crate) fn add(&mut self, read: RawGetMemberTypeResult) {
+        match read {
+            Ok(typ) => self.types.push(typ),
+            Err(InferFailReason::FieldNotFound) => {}
+            Err(reason) if reason.is_need_resolve() => {
+                self.untyped.get_or_insert(reason);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The type of each slot that has one: none if the key names no slot.
+    pub(crate) fn types(self, db: &DbIndex) -> Result<Vec<LuaType>, InferFailReason> {
+        match self.untyped {
+            Some(reason)
+                if self.types.is_empty() || !db.stage_rule_holds(StageRule::SkipUntypedWriters) =>
+            {
+                Err(reason)
+            }
+            _ => Ok(self.types),
+        }
+    }
 }
 
 pub(crate) fn resolve_member_item_with_realm(
@@ -606,14 +645,14 @@ fn infer_custom_type_raw_member_type(
 
     let owner = LuaMemberOwner::Type(type_id.clone());
     if let Some(member_item) = db.get_member_index().get_member_item(&owner, member_key) {
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, member_item);
     }
     if let Some(global_owner) = type_id.global_member_owner(db)
         && let Some(member_item) = db
             .get_member_index()
             .get_member_item(&global_owner, member_key)
     {
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, member_item);
     }
     let local_class_member_ids = match cache.as_deref_mut() {
         Some(cache) => cached_local_class_table_member_ids(db, cache, type_id, member_key),
@@ -624,7 +663,7 @@ fn infer_custom_type_raw_member_type(
             [member_id] => LuaMemberIndexItem::One(*member_id),
             _ => LuaMemberIndexItem::Many(local_class_member_ids.as_slice().into()),
         };
-        return member_item.resolve_type(db);
+        return resolve_raw_member_item(db, cache, &member_item);
     }
 
     if type_decl.is_class()

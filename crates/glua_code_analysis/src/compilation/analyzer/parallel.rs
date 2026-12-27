@@ -9,18 +9,16 @@
 //!
 //! Safety model:
 //! - `&DbIndex` is shared immutably across worker threads. The diagnostics phase
-//!   already shares `&analysis` (hence `&DbIndex`) across 16 threads, so the
+//!   already shares `&analysis` (hence `&DbIndex`) across threads, so the
 //!   read paths used here are concurrency-safe.
 //! - rowan red trees are `!Send`; workers therefore never receive a red tree.
-//!   The per-file closure rebuilds the red tree locally from the (Send) green
+//!   The per-file closure takes the root locally from the (Send) syntax
 //!   tree stored in the VFS.
 //! - Results are written back to the db on the caller's thread in deterministic
 //!   file order, preserving identical behavior to the sequential version.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
-
-use rayon::prelude::*;
 
 use crate::db_index::DbIndex;
 use crate::db_index::derivation::DerivationId;
@@ -42,13 +40,26 @@ pub fn set_analysis_threads(threads: usize) {
     REQUESTED_THREADS.store(threads, Ordering::Relaxed);
 }
 
-/// The requested thread count, else the machine's parallelism capped at 16.
+/// The most threads used unless [`set_analysis_threads`] asks for more.
+/// Analysis waits on memory and on the work between supersteps, so further
+/// threads cost CPU time without finishing sooner.
+const MAX_DEFAULT_THREADS: usize = 8;
+
+/// The threads analysis and workspace diagnostics use by default: the
+/// machine's parallelism, up to [`MAX_DEFAULT_THREADS`].
+pub fn default_analysis_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_DEFAULT_THREADS)
+    })
+}
+
+/// The requested thread count, else the default.
 pub(crate) fn analysis_threads() -> usize {
     match REQUESTED_THREADS.load(Ordering::Relaxed) {
-        0 => std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 16),
+        0 => default_analysis_threads(),
         threads => threads,
     }
 }
@@ -139,6 +150,78 @@ pub(crate) fn init_pool() {
         {
             log::warn!("analysis runs on a thread pool it did not size: {error}");
         }
+    });
+}
+
+/// Runs `f` once on every analysis worker at a time, and waits for all of
+/// them. The batches `f` reaches run on its own worker.
+pub fn on_analysis_workers(f: impl Fn() + Sync) {
+    rayon::broadcast(|_| in_task(&[], &f));
+}
+
+/// Threads of the barrier pool.
+const BARRIER_THREADS: usize = 4;
+
+static BARRIER_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+
+/// The pool the work between two supersteps runs on: that work is many short
+/// parallel steps, each of which would wake every worker of the global pool
+/// for more than it hands out. `None` when the global pool is as small.
+fn barrier_pool() -> Option<&'static rayon::ThreadPool> {
+    BARRIER_POOL
+        .get_or_init(|| {
+            if analysis_threads() <= BARRIER_THREADS {
+                return None;
+            }
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(BARRIER_THREADS)
+                .stack_size(crate::ANALYSIS_STACK_SIZE)
+                .build()
+                .inspect_err(|error| log::warn!("no pool of its own for barriers: {error}"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Runs `f` once on every thread of the barrier pool, if there is one yet.
+pub(crate) fn on_barrier_threads(f: impl Fn() + Sync) {
+    if let Some(Some(pool)) = BARRIER_POOL.get() {
+        pool.broadcast(|_| f());
+    }
+}
+
+/// Runs `f`, and the parallel iterators in it, on the barrier pool.
+pub(crate) fn at_barrier<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    match barrier_pool().filter(|_| analysis_threads() > 1) {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// [`at_barrier`] for work worth handing over, else on the caller's thread.
+pub(crate) fn at_barrier_if<T: Send>(worth: bool, f: impl FnOnce() -> T + Send) -> T {
+    if worth { at_barrier(f) } else { f() }
+}
+
+/// [`rayon::in_place_scope`] whose spawns run on the barrier pool.
+pub(crate) fn barrier_scope<'scope, T>(f: impl FnOnce(&rayon::Scope<'scope>) -> T) -> T {
+    match barrier_pool().filter(|_| analysis_threads() > 1) {
+        Some(pool) => pool.in_place_scope(f),
+        None => rayon::in_place_scope(f),
+    }
+}
+
+/// Runs `f` on the caller's thread, with `other` on a pool worker meanwhile if
+/// `worth` it, else before it. Returns once both are done.
+pub(crate) fn beside(worth: bool, other: impl FnOnce() + Send, f: impl FnOnce()) {
+    if !worth {
+        other();
+        f();
+        return;
+    }
+    rayon::in_place_scope(|scope| {
+        scope.spawn(|_| other());
+        f();
     });
 }
 
@@ -254,14 +337,9 @@ where
 }
 
 /// Run `f` for every item concurrently and collect the results into a `Vec`
-/// aligned with `items`. Each rayon task builds its own scratch state with
-/// `init` and reuses it across the items it runs. `None` when the batch is
-/// better run on the caller's thread, see [`runs_inline`].
-pub fn map_items_init<T, S, R>(
-    items: &[T],
-    init: impl Fn() -> S + Sync + Send,
-    f: impl Fn(&mut S, &T) -> R + Sync + Send,
-) -> Option<Vec<R>>
+/// aligned with `items`. `None` when the batch is better run on the caller's
+/// thread, see [`runs_inline`].
+pub fn map_items<T, R>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Option<Vec<R>>
 where
     T: Sync,
     R: Send,
@@ -274,10 +352,7 @@ where
     init_pool();
     let mut results = Vec::new();
     rayon::in_place_scope(|_| {
-        results = items
-            .par_iter()
-            .map_init(&init, |state, item| f(state, item))
-            .collect();
+        results = crate::par::map_ref(items, 1, &f);
     });
     Some(results)
 }
@@ -305,14 +380,10 @@ where
     let chunk_len = items.len().div_ceil(analysis_threads() * 4);
     let mut chunks = Vec::new();
     rayon::in_place_scope(|_| {
-        chunks = items
-            .par_chunks(chunk_len)
-            .map(|chunk| {
-                crate::db_index::derivation::detached(id, || {
-                    chunk.iter().map(&f).collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>();
+        let each_chunk = items.chunks(chunk_len).collect::<Vec<_>>();
+        chunks = crate::par::map(each_chunk, |chunk| {
+            crate::db_index::derivation::detached(id, || chunk.iter().map(&f).collect::<Vec<_>>())
+        });
     });
     let mut results = Vec::with_capacity(items.len());
     for (chunk, reads) in chunks {

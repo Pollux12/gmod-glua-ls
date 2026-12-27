@@ -1,6 +1,7 @@
 use super::*;
 use crate::{FileRemap, LuaMemberKey, PositionMap};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 
 #[test]
 fn owners_referencing_file_are_unique_across_identities() {
@@ -136,7 +137,14 @@ fn identities() -> Vec<LuaType> {
     vec![
         LuaType::TableConst(range.clone()),
         LuaType::Signature(LuaSignatureId::new(range.file_id, 2.into())),
-        LuaType::Instance(Arc::new(LuaInstanceType::new(LuaType::Table, range))),
+        LuaType::Instance(Arc::new(LuaInstanceType::new(
+            LuaType::Table,
+            range.clone(),
+        ))),
+        LuaType::Object(Arc::new(
+            LuaObjectType::new_with_fields(BTreeMap::new(), vec![])
+                .with_holders(vec![range.into()]),
+        )),
     ]
 }
 
@@ -241,4 +249,23 @@ fn table_merges_preserve_precise_components() {
         assert!(merged.get_types().contains(&named));
         assert!(!merged.get_types().contains(&LuaType::Table));
     }
+}
+
+#[test]
+fn a_file_local_type_keeps_its_id_where_positions_are_set_aside() {
+    struct Naming(FileId);
+    impl Hash for Naming {
+        fn hash<H: Hasher>(&self, _: &mut H) {
+            let kept = LuaTypeDeclId::local(self.0, "Player");
+            clear_type_decl_id_intern_cache();
+            assert_eq!(LuaTypeDeclId::local(self.0, "Player"), kept);
+        }
+    }
+
+    let file_id = FileId::new(1);
+    let kept = LuaTypeDeclId::local(file_id, "Player");
+    clear_type_decl_id_intern_cache();
+    crate::db_index::derivation::hash_apart_from_positions(&Naming(file_id));
+    clear_type_decl_id_intern_cache();
+    assert_eq!(LuaTypeDeclId::local(file_id, "Player"), kept);
 }

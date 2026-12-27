@@ -1,8 +1,10 @@
 mod accessor_func;
 mod call_site_param;
 mod call_target;
-mod cow_shards;
+mod cow_map;
+pub(crate) mod cow_shards;
 mod declaration;
+mod dense_map;
 mod dependency;
 pub(crate) mod derivation;
 mod diagnostic;
@@ -28,6 +30,7 @@ mod schema;
 mod semantic_decl;
 mod signature;
 mod site_list;
+mod slot_table;
 mod traits;
 mod r#type;
 pub(crate) use intern::intern_smol_str;
@@ -40,7 +43,7 @@ pub(crate) fn clear_thread_caches() {
     intern::clear_smol_str_intern_cache();
     r#type::clear_type_decl_id_intern_cache();
     global::clear_global_id_intern_cache();
-    derivation::clear_slot_cache();
+    derivation::clear_kept_keys();
 }
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -52,6 +55,7 @@ pub use call_site_param::{CallSiteParamContribution, CallSiteParamIndex, CallSit
 pub use call_target::{LuaCallTarget, LuaCallTargetIndex};
 use cow_shards::CowShards;
 pub use declaration::*;
+pub use dense_map::DenseMap;
 pub use dependency::{
     LoadPathEdit, LuaDependencyIndex, LuaDependencyKind, LuaDependencySite, load_path_rename_edits,
 };
@@ -62,7 +66,7 @@ pub use dynamic_field::{
     is_pure_wildcard_registry,
 };
 pub(crate) use dynamic_field::{
-    InstalledKeyLiteral, decode_installed_field_name, encode_installed_boolean_key,
+    InstalledKeyLiteral, SiteFact, decode_installed_field_name, encode_installed_boolean_key,
     encode_installed_integer_key, encode_installed_string_key, installed_field_names_from_type,
     installed_key_lua_type, installed_string_key_has_sentinel, is_synthetic_installed_field_name,
 };
@@ -76,6 +80,7 @@ pub use gmod_network::*;
 pub use member::*;
 pub use metatable::{BoundMetatable, LuaMetatableIndex, SetmetatableFactoryBinding};
 pub use module::*;
+pub(crate) use net_site::TOP_LEVEL_BODY;
 pub use numeric_range_population::*;
 pub use operators::*;
 pub use property::*;
@@ -84,6 +89,7 @@ pub use schema::*;
 pub use semantic_decl::*;
 pub use signature::*;
 pub use site_list::SiteList;
+pub(crate) use site_list::reserve_tight;
 pub use traits::LuaIndex;
 pub use r#type::*;
 
@@ -468,12 +474,15 @@ impl DbIndex {
             self.get_type_index_mut().reset_type_cache(&owner);
             return;
         }
+        if let Some(owner) = key.as_fallback_owner() {
+            self.get_type_index_mut().retract_fallback(&owner);
+            return;
+        }
         match key {
-            K::TypeFallbacks(file_id) => self.get_type_index_mut().retract_fallbacks(*file_id),
             K::HelperScan(file_id) => self.remove_helper_scan(*file_id),
             K::RoleMentions(file_id) => self.remove_role_mentions(*file_id),
             K::LoadScan(file_id) => self.remove_load_scan(*file_id),
-            K::NetCall(file_id) => self.reset_file_net_calls(*file_id),
+            K::NetCall(site) => self.reset_net_site(net_site::NetSiteKind::Calls, site),
             K::NetHelper(site) => self.reset_net_site(net_site::NetSiteKind::Helper, site),
             K::NetFlows(file_id) => self
                 .get_gmod_network_index_mut()
@@ -687,7 +696,11 @@ impl DbIndex {
             K::TypeCacheDecl(_)
             | K::TypeCacheMember(_)
             | K::TypeCacheSyntax(_)
-            | K::TypeFallbacks(_)
+            | K::CallTypes(_)
+            | K::TypeFallbackDecl(_)
+            | K::TypeFallbackMember(_)
+            | K::TypeFallbackSyntax(_)
+            | K::InferenceEvents(_)
             | K::DefinitionFact(_)
             | K::TypeDecl(_)
             | K::TypeDeclNonAuto(_)
@@ -726,8 +739,18 @@ impl DbIndex {
             K::Decl(_) | K::DeclTree(_) | K::DeclContrib(_) => {
                 self.decl_index.fact_fingerprint(key)
             }
+            K::MemberObject(id) => {
+                let id = id.to_id();
+                match self.members_index.fact_fingerprint(key) {
+                    derivation::ABSENT => derivation::ABSENT,
+                    object => derivation::fingerprint_of(&(
+                        object,
+                        self.property_index.member_docs(id),
+                        self.gmod_infer_index.annotated_member_realm(id),
+                    )),
+                }
+            }
             K::Member(_)
-            | K::MemberObject(_)
             | K::MemberHome(_)
             | K::MemberTransfer(_)
             | K::MemberMarks(_)
@@ -747,11 +770,18 @@ impl DbIndex {
             K::Signature(_)
             | K::SignatureDecl(_)
             | K::SignatureReturnsNever(_)
-            | K::SpecialCallSignature(_)
+            | K::SignatureTraits(_)
+            | K::SignaturePerCall(_)
+            | K::SignatureCall(_)
+            | K::SignatureTypedParams(_)
+            | K::SignatureNarrowing(_)
+            | K::SignatureAccepts(..)
             | K::ValidGuard(_)
             | K::ValidGuardFile(_)
             | K::ValidGuardFiles
             | K::ValidGuardName(_)
+            | K::GlobalValidGuard(..)
+            | K::GlobalValidGuardNull(..)
             | K::AssertingCalleeName(_)
             | K::InferredGuard(_)
             | K::SignatureFile(_)
@@ -812,6 +842,7 @@ impl DbIndex {
             | K::NetReceives(_)
             | K::NetReadSite(_)
             | K::NetDynamicClientSend
+            | K::NetDynamicClientSendIn(_)
             | K::NetPrimitiveRead(_)
             | K::NetOperationName(_)
             | K::NetDefinitionUses(_)
@@ -849,12 +880,7 @@ impl DbIndex {
                 .get(file_id)
                 .map_or(derivation::ABSENT, stored_fact_fingerprint),
             K::LoadScanFiles => self.load_scan_files.get(),
-            K::NetCall(file_id) => self
-                .net_sites
-                .get(file_id)
-                .map_or(derivation::ABSENT, |sites| {
-                    sites.calls_fingerprint(*file_id)
-                }),
+            K::NetCall(site) => self.net_site_fingerprint(net_site::NetSiteKind::Calls, site),
             K::NetHelper(site) => self.net_site_fingerprint(net_site::NetSiteKind::Helper, site),
             K::FunctionSummaries(file_id) => self
                 .function_summaries
@@ -873,6 +899,7 @@ impl DbIndex {
             K::PropertyTypeDecl(_)
             | K::PropertyMember(_)
             | K::PropertyDecl(_)
+            | K::PropertyDeclMarks(_)
             | K::PropertySignature(_)
             | K::DeclDefault(_) => self.property_index.fact_fingerprint(key),
             K::Global(_) | K::GlobalScan => self.global_index.fact_fingerprint(key),
@@ -880,6 +907,7 @@ impl DbIndex {
             | K::DeclReferences(_)
             | K::ReferencesByName(_)
             | K::IndexReferenceFiles(_)
+            | K::NamedCallers
             | K::DerivedReferences(_)
             | K::ReferenceContrib(_) => self.references_index.fact_fingerprint(key),
             K::NumericPopulation(_) => self.numeric_range_population_index.fact_fingerprint(key),
@@ -1017,15 +1045,19 @@ impl DbIndex {
         scans
     }
 
-    /// The net fact of the call at `range` of `file_id`, read under the file's
-    /// net-call fact.
+    /// The net fact of the call at `range`, directly in the body at `body`,
+    /// read under the net facts of that body's calls.
     pub(crate) fn get_net_call<T: derivation::DerivedFact>(
         &self,
-        file_id: FileId,
+        body: &crate::InFiled<rowan::TextRange>,
         range: rowan::TextRange,
     ) -> Option<NetCallLookup<T>> {
-        derivation::note_read(|| derivation::FactKey::NetCall(file_id));
-        match self.net_sites.get(&file_id)?.get_call(range)? {
+        derivation::note_read(|| derivation::FactKey::NetCall(body.clone()));
+        match self
+            .net_sites
+            .get(&body.file_id)?
+            .get_call(body.value, range)?
+        {
             net_site::StoredNetCall::TargetOnly(target) => {
                 Some(NetCallLookup::TargetOnly(target.clone()))
             }
@@ -1057,24 +1089,24 @@ impl DbIndex {
             .unwrap_or(derivation::ABSENT)
     }
 
-    /// Replaces every net call fact of `file_id` in one write.
-    pub(crate) fn set_file_net_calls<T: derivation::DerivedFact>(
+    /// Replaces the net facts of the calls directly in the body at `body`.
+    pub(crate) fn set_net_calls<T: derivation::DerivedFact>(
         &mut self,
-        file_id: FileId,
+        body: &crate::InFiled<rowan::TextRange>,
         calls: Vec<(rowan::TextRange, NetCallLookup<T>)>,
     ) {
         if calls.is_empty() {
+            let kind = net_site::NetSiteKind::Calls;
             if self
                 .net_sites
-                .get(&file_id)
-                .is_some_and(|sites| sites.has_calls())
+                .get(&body.file_id)
+                .is_some_and(|sites| sites.contains(kind, body.value))
             {
-                self.reset_file_net_calls(file_id);
+                self.reset_net_site(kind, body);
             }
             return;
         }
-        derivation::note_write(|| derivation::FactKey::NetCall(file_id));
-        let stored: Vec<(rowan::TextRange, net_site::StoredNetCall)> = calls
+        let calls = calls
             .into_iter()
             .map(|(range, entry)| {
                 let stored = match entry {
@@ -1083,55 +1115,25 @@ impl DbIndex {
                     }
                     NetCallLookup::Full(fact) => {
                         let fact: Arc<dyn derivation::DerivedFact> = fact;
-                        let fingerprint =
-                            derivation::in_file(Some(file_id), || fact.fingerprint()).max(1);
-                        net_site::StoredNetCall::Full(Box::new((fact, fingerprint)))
+                        net_site::StoredNetCall::full(body.file_id, fact)
                     }
                 };
                 (range, stored)
             })
             .collect();
-        let sites = Arc::make_mut(self.net_sites.entry(file_id).or_default());
-        let (mut linked, mut unlinked) = (Vec::new(), Vec::new());
-        sites.replace_calls(file_id, stored, &mut linked, &mut unlinked);
-        self.relink_net_sites(file_id, linked, unlinked);
+        self.store_net_calls(body.file_id, body.value, calls);
     }
 
-    fn reset_file_net_calls(&mut self, file_id: FileId) {
-        derivation::note_write(|| derivation::FactKey::NetCall(file_id));
-        let Some(sites) = self.net_sites.get_mut(&file_id) else {
-            return;
-        };
-        if !sites.has_calls() {
-            return;
-        }
-        let mut unlinked = Vec::new();
-        let sites = Arc::make_mut(sites);
-        sites.clear_calls(file_id, &mut unlinked);
-        if sites.is_empty() {
-            self.net_sites.remove(&file_id);
-        }
-        self.relink_net_sites(file_id, Vec::new(), unlinked);
-    }
-
-    /// Stores the net fact of a target-only call (no net role, not a helper
-    /// candidate) inline with no heap allocation.
-    pub(crate) fn set_net_call_target_only(
+    fn store_net_calls(
         &mut self,
         file_id: FileId,
-        range: rowan::TextRange,
-        target: crate::InFiled<rowan::TextRange>,
+        body: rowan::TextRange,
+        calls: Vec<(rowan::TextRange, net_site::StoredNetCall)>,
     ) {
-        derivation::note_write(|| net_site::NetSiteKind::Call.key(file_id, range));
+        derivation::note_write(|| net_site::NetSiteKind::Calls.key(file_id, body));
         let sites = Arc::make_mut(self.net_sites.entry(file_id).or_default());
         let (mut linked, mut unlinked) = (Vec::new(), Vec::new());
-        sites.insert_call(
-            file_id,
-            range,
-            net_site::StoredNetCall::TargetOnly(target),
-            &mut linked,
-            &mut unlinked,
-        );
+        sites.insert_calls(file_id, body, calls, &mut linked, &mut unlinked);
         self.relink_net_sites(file_id, linked, unlinked);
     }
 
@@ -1143,26 +1145,6 @@ impl DbIndex {
         summary: Arc<T>,
     ) {
         self.store_net_helper(file_id, range, summary);
-    }
-
-    fn store_net_call(
-        &mut self,
-        file_id: FileId,
-        range: rowan::TextRange,
-        fact: Arc<dyn derivation::DerivedFact>,
-    ) {
-        derivation::note_write(|| net_site::NetSiteKind::Call.key(file_id, range));
-        let fingerprint = derivation::in_file(Some(file_id), || fact.fingerprint()).max(1);
-        let sites = Arc::make_mut(self.net_sites.entry(file_id).or_default());
-        let (mut linked, mut unlinked) = (Vec::new(), Vec::new());
-        sites.insert_call(
-            file_id,
-            range,
-            net_site::StoredNetCall::Full(Box::new((fact, fingerprint))),
-            &mut linked,
-            &mut unlinked,
-        );
-        self.relink_net_sites(file_id, linked, unlinked);
     }
 
     fn store_net_helper(
@@ -1212,8 +1194,8 @@ impl DbIndex {
             return;
         };
         if derivation::recording() {
-            if sites.has_calls() {
-                derivation::note_write(|| derivation::FactKey::NetCall(file_id));
+            for (body, _) in sites.sorted_calls() {
+                derivation::note_write(|| net_site::NetSiteKind::Calls.key(file_id, body));
             }
             for (range, _) in sites.sorted_helpers() {
                 derivation::note_write(|| net_site::NetSiteKind::Helper.key(file_id, range));
@@ -1258,19 +1240,15 @@ impl DbIndex {
             };
             let mut moved_calls = Vec::new();
             let mut moved_helpers = Vec::new();
-            let mut call_lost = false;
-            for (range, call) in sites.sorted_calls() {
-                match call.remap(remap) {
-                    crate::Remap::Moved(call) => moved_calls.push((range, call)),
-                    crate::Remap::Lost => call_lost = true,
-                    crate::Remap::Unrelated => {}
+            for (body, calls) in sites.sorted_calls() {
+                let (moved, call_lost) = net_site::remap_calls(calls, remap);
+                moved_calls.extend(moved.map(|calls| (body, calls)));
+                if call_lost {
+                    lost.push(crate::LostFact::new(
+                        holder,
+                        net_site::NetSiteKind::Calls.key(holder, body),
+                    ));
                 }
-            }
-            if call_lost {
-                lost.push(crate::LostFact::new(
-                    holder,
-                    derivation::FactKey::NetCall(holder),
-                ));
             }
             for (range, (fact, _)) in sites.sorted_helpers() {
                 match fact.remap(remap) {
@@ -1282,15 +1260,8 @@ impl DbIndex {
                     crate::Remap::Unrelated => {}
                 }
             }
-            for (range, call) in moved_calls {
-                match call {
-                    net_site::StoredNetCall::TargetOnly(target) => {
-                        self.set_net_call_target_only(holder, range, target);
-                    }
-                    net_site::StoredNetCall::Full(site) => {
-                        self.store_net_call(holder, range, site.0);
-                    }
-                }
+            for (body, calls) in moved_calls {
+                self.store_net_calls(holder, body, calls);
             }
             for (range, fact) in moved_helpers {
                 self.store_net_helper(holder, range, fact);
@@ -1425,14 +1396,6 @@ impl DbIndex {
         domain_mut!(self, references_index)
     }
 
-    /// Rebuilds the inference-derived state left stale by a batch of fact
-    /// bindings. See [`LuaTypeIndex::flush_inference_derived_state`].
-    pub fn flush_inference_derived_state(&mut self) {
-        if self.types_index.inference_derived_state_is_stale() {
-            domain_mut!(self, types_index).flush_inference_derived_state();
-        }
-    }
-
     pub fn get_type_index_mut(&mut self) -> &mut LuaTypeIndex {
         self.type_structure_revision = next_type_structure_revision();
         domain_mut!(self, types_index)
@@ -1505,7 +1468,7 @@ impl DbIndex {
 
             match node {
                 LuaInferenceNodeId::TypeOwner(owner) => {
-                    let file_id = domain_mut!(self, types_index).force_bind_type_fact_unchecked(
+                    let file_id = domain_mut!(self, types_index).force_bind_type_fact(
                         owner,
                         LuaTypeCache::InferType(fact.typ().clone()),
                         LuaTypeFactMetadata::from_fact(&fact),
@@ -1513,7 +1476,7 @@ impl DbIndex {
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::Definition(LuaDefinitionId::Declaration(decl_id)) => {
-                    let file_id = domain_mut!(self, types_index).force_bind_type_fact_unchecked(
+                    let file_id = domain_mut!(self, types_index).force_bind_type_fact(
                         LuaTypeOwner::Decl(decl_id),
                         LuaTypeCache::InferType(fact.typ().clone()),
                         LuaTypeFactMetadata::from_fact(&fact),
@@ -1521,8 +1484,8 @@ impl DbIndex {
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::Definition(definition) => {
-                    let file_id = domain_mut!(self, types_index)
-                        .bind_definition_fact_unchecked(definition, fact);
+                    let file_id =
+                        domain_mut!(self, types_index).bind_definition_fact(definition, fact);
                     changed_files.insert(file_id);
                 }
                 LuaInferenceNodeId::SignatureParam { .. } => {}
@@ -1532,7 +1495,6 @@ impl DbIndex {
         if !changed_files.is_empty() {
             // The writes above go direct rather than through `get_type_index_mut`.
             self.type_structure_revision = next_type_structure_revision();
-            domain_mut!(self, types_index).mark_inference_derived_state_dirty();
         }
         changed_files
     }
@@ -1731,6 +1693,20 @@ impl DbIndex {
             return &UNFILED;
         }
         self.dynamic_field_index.as_ref()
+    }
+
+    /// Whether an installer binds `field_name` on `owner`. A slot nothing binds
+    /// is unbound whatever stage the index is in.
+    pub(crate) fn has_installed_binding(
+        &self,
+        owner: &DynamicFieldOwner,
+        field_name: &str,
+    ) -> bool {
+        self.dynamic_field_index
+            .has_installed_binding(owner, field_name)
+            && self
+                .dynamic_field_index_for_field(owner, field_name, false)
+                .has_installed_binding(owner, field_name)
     }
 
     pub(crate) fn dynamic_field_index_for_owner(
@@ -1995,25 +1971,24 @@ impl DbIndex {
                         if any_touched & $bit != 0 {
                             let target = &mut self.$domain;
                             let base = &frozen.$domain;
-                            let installed = $forks
-                                .iter_mut()
-                                .enumerate()
-                                .filter_map(|(at, fork)| {
-                                    (fork.task_fork_pending & $bit == 0).then(|| {
-                                        (at, std::mem::replace(&mut fork.$domain, Arc::clone(base)))
-                                    })
-                                })
-                                .collect::<Vec<_>>();
-                            scope.spawn(move |_| {
-                                let wrote = installed
-                                    .into_iter()
-                                    .filter(|(_, fork)| cow_shards::TaskFork::wrote(&**fork, base))
-                                    .map(|(at, fork)| (at, Arc::unwrap_or_clone(fork)))
-                                    .collect::<Vec<_>>();
+                            let mut installed = Vec::new();
+                            for (at, fork) in $forks.iter_mut().enumerate() {
+                                if fork.task_fork_pending & $bit == 0 {
+                                    let fork = std::mem::replace(&mut fork.$domain, Arc::clone(base));
+                                    installed.push((at, fork));
+                                }
+                            }
+                            crate::par::spawn(scope, Box::new(move || {
+                                let mut wrote = Vec::new();
+                                for (at, fork) in installed {
+                                    if cow_shards::TaskFork::wrote(&*fork, base) {
+                                        wrote.push((at, Arc::unwrap_or_clone(fork)));
+                                    }
+                                }
                                 if !wrote.is_empty() {
                                     Arc::make_mut(target).install_tasks_reporting(base, wrote, out);
                                 }
-                            });
+                            }));
                         }
                     })*
                 });
@@ -2039,7 +2014,7 @@ impl DbIndex {
             ($($domain:ident),*; $($field:ident),*) => {
                 rayon::scope(|scope| {
                     $(if let Some(domain) = Arc::get_mut(&mut self.$domain) {
-                        scope.spawn(move |_| cow_shards::TaskFork::flatten(domain));
+                        crate::par::spawn(scope, Box::new(|| cow_shards::TaskFork::flatten(domain)));
                     })*
                 });
                 $(cow_shards::TaskFork::flatten(&mut self.$field);)*

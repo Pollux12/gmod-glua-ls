@@ -5,7 +5,7 @@ use crate::{
     SemanticModel, flows_can_match, is_opposite_strict_realm_pair, is_strict_realm,
 };
 
-use super::{Checker, DiagnosticContext};
+use super::{Checker, DiagnosticContext, SharedRead};
 
 pub struct GmodNetworkChecker;
 
@@ -34,7 +34,7 @@ impl Checker for GmodNetworkChecker {
         // Use precomputed sorted send flows from shared diagnostic data.
         // Built once per batch run instead of per-file for each message name.
         let sorted_send_flows: Arc<SortedSendFlowCache> = context
-            .get_shared_data_arc()
+            .shared_data(SharedRead::SendFlows)
             .map(|shared| shared.sorted_send_flows.clone())
             .unwrap_or_else(|| Arc::new(precompute_sorted_send_flows(network_index, db.get_vfs())));
 

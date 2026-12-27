@@ -27,8 +27,8 @@ use crate::{
     db_index::{DbIndex, LuaType},
     semantic::type_check::type_check_context::TypeCheckContext,
 };
-pub(crate) use sub_type::get_base_type_id;
 pub use sub_type::is_sub_type_of;
+pub(crate) use sub_type::{SuperTypeWalk, get_base_type_id};
 pub type TypeCheckResult = Result<(), TypeCheckFailReason>;
 pub use type_check_context::TypeCheckCheckLevel;
 
@@ -72,8 +72,8 @@ fn member_has_documented_default(
 ) -> bool {
     if property_owner_id.is_some_and(|owner_id| {
         db.get_property_index()
-            .get_property(owner_id)
-            .is_some_and(|property| property.default_value().is_some())
+            .get_default_value(owner_id)
+            .is_some()
     }) {
         return true;
     }
@@ -81,8 +81,8 @@ fn member_has_documented_default(
     match member_type {
         Some(LuaType::Signature(signature_id)) => db
             .get_property_index()
-            .get_property(&LuaSemanticDeclId::Signature(signature_id.clone()))
-            .is_some_and(|property| property.default_value().is_some()),
+            .get_default_value(&LuaSemanticDeclId::Signature(signature_id.clone()))
+            .is_some(),
         _ => false,
     }
 }

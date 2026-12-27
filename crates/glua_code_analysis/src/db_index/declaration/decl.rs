@@ -34,15 +34,24 @@ impl Hash for LuaDecl {
         self.initializer.is_some().hash(state);
         if let Some(initializer) = &self.initializer {
             initializer.expr_id.hash_in_file(self.file_id, state);
-            (initializer.ret_idx as usize).hash(state);
+            initializer.get_ret_idx().hash(state);
+            initializer.is_computed_index_key().hash(state);
         }
         self.extra.hash(state);
     }
 }
 
+const RET_IDX_MASK: u32 = (1 << 30) - 1;
+const COMPUTED_INDEX_SHIFT: u32 = 30;
+const COMPUTED_INDEX_UNKNOWN: u32 = 0;
+const COMPUTED_INDEX_FALSE: u32 = 1;
+const COMPUTED_INDEX_TRUE: u32 = 2;
+
 #[derive(Eq, PartialEq, Hash, Debug, Clone, Copy)]
 pub struct LuaDeclInitializer {
     expr_id: LuaSyntaxId,
+    /// Low 30 bits store `ret_idx`; top 2 bits cache whether `expr_id` is a
+    /// computed index expression (0 = unknown, 1 = false, 2 = true).
     ret_idx: u32,
 }
 
@@ -50,16 +59,40 @@ impl LuaDeclInitializer {
     pub fn new(expr_id: LuaSyntaxId, ret_idx: usize) -> Self {
         Self {
             expr_id,
-            ret_idx: ret_idx as u32,
+            ret_idx: (ret_idx as u32) & RET_IDX_MASK,
         }
     }
 
+    pub fn with_computed_index_key(expr_id: LuaSyntaxId, ret_idx: usize, computed: bool) -> Self {
+        let tag = if computed {
+            COMPUTED_INDEX_TRUE
+        } else {
+            COMPUTED_INDEX_FALSE
+        };
+        Self {
+            expr_id,
+            ret_idx: ((ret_idx as u32) & RET_IDX_MASK) | (tag << COMPUTED_INDEX_SHIFT),
+        }
+    }
+
+    #[inline]
     pub fn get_expr_syntax_id(&self) -> LuaSyntaxId {
         self.expr_id
     }
 
+    #[inline]
     pub fn get_ret_idx(&self) -> usize {
-        self.ret_idx as usize
+        (self.ret_idx & RET_IDX_MASK) as usize
+    }
+
+    #[inline]
+    pub fn is_computed_index_key(&self) -> Option<bool> {
+        match self.ret_idx >> COMPUTED_INDEX_SHIFT {
+            COMPUTED_INDEX_FALSE => Some(false),
+            COMPUTED_INDEX_TRUE => Some(true),
+            COMPUTED_INDEX_UNKNOWN => None,
+            _ => None,
+        }
     }
 }
 
@@ -142,7 +175,7 @@ impl LuaDecl {
 
     pub fn get_value_syntax_id(&self) -> Option<LuaSyntaxId> {
         self.initializer
-            .filter(|init| init.ret_idx == 0)
+            .filter(|init| init.get_ret_idx() == 0)
             .map(|init| init.expr_id)
     }
 
@@ -157,7 +190,7 @@ impl LuaDecl {
     /// The table literal the declaration takes as its first value, if any.
     pub fn table_literal_initializer(&self) -> Option<LuaSyntaxId> {
         let initializer = self.initializer?;
-        (initializer.ret_idx == 0 && LuaTableExpr::can_cast(initializer.expr_id.get_kind()))
+        (initializer.get_ret_idx() == 0 && LuaTableExpr::can_cast(initializer.expr_id.get_kind()))
             .then_some(initializer.expr_id)
     }
 

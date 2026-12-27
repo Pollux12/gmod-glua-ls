@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod test {
-    use crate::db_index::derivation::{self, AnalysisStage};
+    use crate::db_index::derivation::{self, AnalysisStage, DerivationKind};
     use crate::{FileId, Slice, UpdateProgress, VirtualWorkspace};
+    use glua_parser::{LuaSyntaxId, LuaSyntaxKind};
+    use rowan::{TextRange, TextSize};
 
     const CONFIG: &str = "lua/autorun/sh_config.lua";
     const SHOP: &str = "lua/autorun/server/sv_shop.lua";
@@ -158,7 +160,6 @@ local recorded = Ledger.back
                 db.analysis_stage(),
                 derivation::recording(),
                 derivation::keys_lent(),
-                db.get_type_index().inference_derived_state_is_stale(),
             ));
         });
 
@@ -166,7 +167,7 @@ local recorded = Ledger.back
         assert!(
             boundaries
                 .iter()
-                .all(|boundary| *boundary == (AnalysisStage::Closed, false, false, false)),
+                .all(|boundary| *boundary == (AnalysisStage::Closed, false, false)),
             "{boundaries:?}"
         );
     }
@@ -536,6 +537,34 @@ local directional = state.directional
         }
     }
 
+    /// The first edit re-records what the load graph read of the file's realm
+    /// branches where it moved them, and the second moves them again.
+    #[test]
+    fn a_second_comment_typed_before_the_first_settles_leaves_the_load_graph_alone() {
+        const STOCK: &str = "lua/autorun/sh_stock.lua";
+        let text = |comments: usize| {
+            let comments = "-- typed\n".repeat(comments);
+            format!("{comments}if SERVER then\n    Stock = Config.Money\nend\n")
+        };
+        let mut ws = workspace();
+        ws.def_file(STOCK, &text(0));
+        let stock = stage_text(&mut ws, STOCK, &text(1));
+        ws.analysis.begin_reindex(vec![stock]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let progress = ws.analysis.advance_reindex(Slice::Until(deadline));
+        assert!(matches!(progress, UpdateProgress::Settling));
+
+        stage_text(&mut ws, STOCK, &text(2));
+        ws.analysis.begin_reindex(vec![stock]);
+        settle(&mut ws, 1, |_| {});
+
+        let stats = ws.analysis.compilation.last_stats();
+        assert_eq!(stats.evaluations(DerivationKind::GmodLoad), 0);
+        let mut cold = workspace();
+        cold.def_file(STOCK, &text(2));
+        assert_settled(&ws, &cold.settled_digest(), "typed twice");
+    }
+
     #[test]
     fn prioritising_a_different_file_each_slice_matches_a_cold_build() {
         let mut ws = workspace();
@@ -667,11 +696,15 @@ local directional = state.directional
         text
     }
 
+    fn file_at(ws: &VirtualWorkspace, path: &str) -> FileId {
+        let uri = ws.virtual_url_generator.new_uri(path);
+        ws.analysis.get_file_id(&uri).expect("a workspace file")
+    }
+
     /// The signature of the first closure in `path`.
     fn first_closure_signature(ws: &VirtualWorkspace, path: &str) -> crate::LuaSignatureId {
         use glua_parser::{LuaAstNode, LuaClosureExpr};
-        let uri = ws.virtual_url_generator.new_uri(path);
-        let file_id = ws.analysis.get_file_id(&uri).expect("a workspace file");
+        let file_id = file_at(ws, path);
         let closure = ws
             .analysis
             .compilation
@@ -743,6 +776,45 @@ local directional = state.directional
         settle(&mut ws, 1, |_| {});
 
         assert_settled(&ws, &cold_foo(short), "method cut");
+    }
+
+    /// A query answered between two re-analyses, or while one settles, read the
+    /// index as it stood before the edit taken in next.
+    #[test]
+    fn a_query_answered_before_an_edit_saw_what_stood_before_it() {
+        let mut ws = foo_workspace();
+        let user = file_at(&ws, FOO_USER);
+        let read = derivation::HashedKey::new(derivation::FactKey::DeclTree(file_at(&ws, FOO)));
+        for edits in 0..2 {
+            let db = ws.analysis.compilation.get_db();
+            let held = db.fact_fingerprint(&read);
+            assert_ne!(held, derivation::ABSENT);
+            let query = derivation::DerivationId::new(
+                DerivationKind::ReceiverAuthority,
+                user,
+                LuaSyntaxId::new(
+                    LuaSyntaxKind::ClosureExpr.into(),
+                    TextRange::empty(TextSize::new(edits)),
+                ),
+            );
+            db.queries()
+                .receiver_authority
+                .queue_filing(query, vec![(read.clone(), held)]);
+
+            let foo = stage_text(&mut ws, FOO, &foo_text(20 - 10 * edits as usize));
+            ws.analysis.begin_reindex(vec![foo]);
+
+            let graph = ws.analysis.compilation.get_db().reader_graph();
+            let seen = graph
+                .recorded_slots(query)
+                .into_iter()
+                .map(|(_, seen)| seen);
+            assert_eq!(
+                seen.collect::<Vec<_>>(),
+                [derivation::seen_after(edits, held)],
+                "after {edits} edit(s)"
+            );
+        }
     }
 
     /// `Foo:Bar` far down a file that does not declare `Foo`, called with an

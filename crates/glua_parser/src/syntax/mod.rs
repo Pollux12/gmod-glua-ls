@@ -5,7 +5,6 @@ mod tree;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::iter::successors;
 use std::marker::PhantomData;
 
 use rowan::{Language, TextRange, TextSize};
@@ -20,10 +19,12 @@ pub struct LuaLanguage;
 impl Language for LuaLanguage {
     type Kind = LuaKind;
 
+    #[inline]
     fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
         LuaKind::from_raw(raw.0)
     }
 
+    #[inline]
     fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
         rowan::SyntaxKind(kind.get_raw())
     }
@@ -34,7 +35,6 @@ pub type LuaSyntaxToken = rowan::SyntaxToken<LuaLanguage>;
 pub type LuaSyntaxElement = rowan::NodeOrToken<LuaSyntaxNode, LuaSyntaxToken>;
 pub type LuaSyntaxElementChildren = rowan::SyntaxElementChildren<LuaLanguage>;
 pub type LuaSyntaxNodeChildren = rowan::SyntaxNodeChildren<LuaLanguage>;
-pub type LuaSyntaxNodePtr = rowan::ast::SyntaxNodePtr<LuaLanguage>;
 
 impl From<LuaSyntaxKind> for rowan::SyntaxKind {
     fn from(kind: LuaSyntaxKind) -> Self {
@@ -62,309 +62,6 @@ impl From<rowan::SyntaxKind> for LuaTokenKind {
     }
 }
 
-/// A resolver for one red syntax root. Keeping the root alongside its
-/// nodes makes identity comparison sound for the resolver's lifetime.
-#[derive(Debug)]
-pub struct LuaSyntaxResolver {
-    pub(crate) root: LuaSyntaxNode,
-    pub(crate) entries: rustc_hash::FxHashMap<LuaSyntaxId, Option<LuaSyntaxNode>>,
-}
-
-impl LuaSyntaxResolver {
-    /// Creates a resolver whose cache is released when the resolver is dropped.
-    pub fn new(root: LuaSyntaxNode) -> Self {
-        Self {
-            root,
-            entries: rustc_hash::FxHashMap::default(),
-        }
-    }
-
-    /// Rebinds this resolver to `root`, clearing old entries while retaining
-    /// moderate table capacity so LRU eviction avoids repeated capacity-0 rehashes.
-    fn reset(&mut self, root: LuaSyntaxNode) {
-        self.root = root;
-        self.entries.clear();
-        if self.entries.capacity() > 2048 {
-            self.entries.shrink_to(2048);
-        }
-    }
-
-    /// Resolves an id against this resolver's root, retaining the result.
-    pub fn resolve(&mut self, id: LuaSyntaxId) -> Option<LuaSyntaxNode> {
-        if let Some(hit) = self.entries.get(&id) {
-            return hit.clone();
-        }
-
-        let resolved = if id.range.is_empty() {
-            id.walk_from_root(&self.root)
-        } else {
-            self.walk(id)
-        };
-        self.entries.insert(id, resolved.clone());
-        resolved
-    }
-
-    /// [`LuaSyntaxId::walk_from_root`], taking each node on the way down that
-    /// this resolver already holds and keeping each one it creates: nodes
-    /// resolved under one parent share it rather than each creating a copy.
-    fn walk(&mut self, id: LuaSyntaxId) -> Option<LuaSyntaxNode> {
-        let mut node = self.root.clone();
-        loop {
-            if node.text_range() == id.range && node.kind() == id.kind {
-                return Some(node);
-            }
-            let (kind, range, child, created) =
-                node.child_node_at_range_cached(id.range, |kind, range| {
-                    let child_id = LuaSyntaxId { kind, range };
-                    self.entries.get(&child_id).and_then(|entry| entry.clone())
-                })?;
-            if created {
-                self.entries
-                    .insert(LuaSyntaxId { kind, range }, Some(child.clone()));
-            }
-            node = child;
-        }
-    }
-}
-
-/// Per-thread memo for [`LuaSyntaxId::to_node_from_root`], keyed by root
-/// (MRU, bounded number of roots kept). Holding each root alive keeps its
-/// green tree alive, which is what makes identity comparison sound.
-///
-/// This is the only resolution store: it serves both the ad-hoc lookups and
-/// the long analysis passes that used to keep a per-scope cache. A per-scope
-/// cache rebuilt and then dropped every resolved id at each boundary — on a
-/// workspace pass that meant re-walking the same nodes every file and every
-/// wave — while a plain unbounded cache would retain every tree's resolved
-/// set for the thread's life. The MRU bound keeps the working set (the roots
-/// a pass is actually cycling) resident and lets colder roots rebuild their
-/// handful of re-requested entries instead.
-mod node_memo {
-    use super::{LuaSyntaxId, LuaSyntaxNode, LuaSyntaxResolver};
-
-    pub(super) const MAX_ROOTS: usize = 48;
-
-    #[derive(Default)]
-    pub(super) struct NodeMemo {
-        pub(super) roots: Vec<LuaSyntaxResolver>,
-    }
-
-    impl NodeMemo {
-        pub(super) fn resolve(
-            &mut self,
-            id: LuaSyntaxId,
-            root: &LuaSyntaxNode,
-        ) -> Option<LuaSyntaxNode> {
-            self.touch(root);
-            self.roots[0].resolve(id)
-        }
-
-        /// Marks `root` most-recently-used, installing its resolver on miss.
-        /// Returns after guaranteeing `roots[0]` resolves against `root`.
-        pub(super) fn touch(&mut self, root: &LuaSyntaxNode) {
-            let found = self.roots.iter().position(|cached| cached.root == *root);
-            match found {
-                Some(0) => {}
-                Some(index) => self.roots[..=index].rotate_right(1),
-                None => {
-                    let resolver = if self.roots.len() == MAX_ROOTS {
-                        let mut recycled = self.roots.pop().expect("MAX_ROOTS > 0");
-                        recycled.reset(root.clone());
-                        recycled
-                    } else {
-                        LuaSyntaxResolver::new(root.clone())
-                    };
-                    self.roots.insert(0, resolver);
-                }
-            }
-        }
-
-        pub(super) fn clear(&mut self) {
-            self.roots.clear();
-            self.roots.shrink_to_fit();
-        }
-    }
-}
-
-thread_local! {
-    static NODE_MEMO: std::cell::RefCell<node_memo::NodeMemo> =
-        std::cell::RefCell::new(node_memo::NodeMemo::default());
-}
-
-/// Runs `f` with `root` the most recently used root of the current thread's
-/// bounded resolver memo, so resolved nodes stay warm across files and passes.
-pub fn with_syntax_resolver<R>(root: &LuaSyntaxNode, f: impl FnOnce() -> R) -> R {
-    NODE_MEMO.with(|memo| memo.borrow_mut().touch(root));
-    f()
-}
-
-/// Drops every cached syntax root and resolved node on the calling thread so
-/// idle worker threads do not retain dead syntax trees across passes or edits.
-pub fn clear_syntax_resolver_memo() {
-    NODE_MEMO.with(|memo| memo.borrow_mut().clear());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{LuaParser, ParserConfig};
-
-    fn parsed_root(source: &str) -> LuaSyntaxNode {
-        LuaParser::parse(source, ParserConfig::default()).get_red_root()
-    }
-
-    fn memo_roots_len() -> usize {
-        NODE_MEMO.with(|memo| memo.borrow().roots.len())
-    }
-
-    fn memo_has_root(root: &LuaSyntaxNode) -> bool {
-        NODE_MEMO.with(|memo| memo.borrow().roots.iter().any(|r| r.root == *root))
-    }
-
-    fn memo_entries(root: &LuaSyntaxNode) -> Option<usize> {
-        NODE_MEMO.with(|memo| {
-            memo.borrow()
-                .roots
-                .iter()
-                .find(|r| r.root == *root)
-                .map(|r| r.entries.len())
-        })
-    }
-
-    #[test]
-    fn resolver_memo_caches_resolved_nodes() {
-        let root = parsed_root("local value = 1\n");
-        let id = LuaSyntaxId::from_node(&root.descendants().next().unwrap());
-
-        with_syntax_resolver(&root, || {
-            assert!(id.to_node_from_root(&root).is_some());
-            assert_eq!(memo_entries(&root), Some(1));
-        });
-    }
-
-    /// Every node resolves, from a fresh resolver and from one that already
-    /// holds its ancestors, to the node a walk from the root finds.
-    #[test]
-    fn a_resolver_reusing_resolved_ancestors_finds_what_a_walk_from_the_root_finds() {
-        let root = parsed_root(
-            "local shop = { items = { 1, 2 } }
-function shop:Buy(count)
-    if count > 0 then
-        return self.items[count] + helper(count, { a = 1 })
-    end
-end
-",
-        );
-        let ids = root
-            .descendants()
-            .map(|node| LuaSyntaxId::from_node(&node))
-            .collect::<Vec<_>>();
-        let mut resolver = LuaSyntaxResolver::new(root.clone());
-
-        for pass in 0..2 {
-            for id in &ids {
-                let expected = id.walk_from_root(&root);
-                assert_eq!(resolver.resolve(*id), expected, "pass {pass}, {id:?}");
-                assert_eq!(
-                    resolver.resolve(*id).and_then(|node| node.parent()),
-                    expected.and_then(|node| node.parent()),
-                    "pass {pass}, parent of {id:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn resolver_memo_supports_nested_roots_and_exact_matching() {
-        let outer_root = parsed_root("local outer = 1\n");
-        let inner_root = parsed_root("-- shift\nlocal inner = 2\n");
-        let equivalent_root = parsed_root("local outer = 1\n");
-        let outer_id = LuaSyntaxId::from_node(&outer_root.descendants().next().unwrap());
-        let inner_id = LuaSyntaxId::from_node(&inner_root.descendants().next().unwrap());
-
-        with_syntax_resolver(&outer_root, || {
-            assert!(outer_id.to_node_from_root(&outer_root).is_some());
-            with_syntax_resolver(&inner_root, || {
-                assert!(inner_id.to_node_from_root(&inner_root).is_some());
-                assert!(outer_id.to_node_from_root(&outer_root).is_some());
-                assert!(memo_has_root(&outer_root));
-                assert!(memo_has_root(&inner_root));
-                assert!(!memo_has_root(&equivalent_root));
-            });
-        });
-    }
-
-    #[test]
-    fn resolver_memo_survives_panic() {
-        let root = parsed_root("local value = 1\n");
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_syntax_resolver(&root, || panic!("test resolver scope"));
-        }));
-
-        assert!(result.is_err());
-        let id = LuaSyntaxId::from_node(&root.descendants().next().unwrap());
-        assert!(id.to_node_from_root(&root).is_some());
-    }
-
-    #[test]
-    fn resolver_memo_handles_roots_rebuilt_from_one_tree() {
-        let tree = LuaParser::parse("local value = 1\n", ParserConfig::default());
-        let first_root = tree.get_red_root();
-        let second_root = tree.get_red_root();
-        let id = LuaSyntaxId::from_node(&first_root.descendants().next().unwrap());
-
-        assert!(id.to_node_from_root(&first_root).is_some());
-        assert!(id.to_node_from_root(&second_root).is_some());
-    }
-
-    #[test]
-    fn resolver_memo_retains_roots_within_bound() {
-        let roots = (0..8)
-            .map(|index| parsed_root(&format!("local value{index} = {index}\n")))
-            .collect::<Vec<_>>();
-        for root in roots.iter().chain(roots.iter().rev()) {
-            let id = LuaSyntaxId::from_node(&root.descendants().next().unwrap());
-            assert!(id.to_node_from_root(root).is_some());
-        }
-        for root in &roots {
-            assert_eq!(memo_entries(root), Some(1));
-        }
-        assert!(memo_roots_len() <= roots.len());
-    }
-
-    #[test]
-    fn clear_syntax_resolver_memo_drops_cached_roots() {
-        let root = parsed_root("local value = 1\n");
-        let id = LuaSyntaxId::from_node(&root.descendants().next().unwrap());
-        assert!(id.to_node_from_root(&root).is_some());
-        assert!(memo_has_root(&root));
-
-        clear_syntax_resolver_memo();
-        assert_eq!(memo_roots_len(), 0);
-        assert!(!memo_has_root(&root));
-    }
-
-    #[test]
-    fn resolver_memo_recycles_evicted_table_and_clears_old_entries() {
-        clear_syntax_resolver_memo();
-        let total = node_memo::MAX_ROOTS + 4;
-        let roots = (0..total)
-            .map(|index| parsed_root(&format!("local v{index} = {index} + 1\n")))
-            .collect::<Vec<_>>();
-        for root in &roots {
-            for node in root.descendants() {
-                let id = LuaSyntaxId::from_node(&node);
-                assert_eq!(id.to_node_from_root(root), Some(node));
-            }
-        }
-        assert_eq!(memo_roots_len(), node_memo::MAX_ROOTS);
-        assert!(!memo_has_root(&roots[0]));
-        assert!(memo_has_root(&roots[total - 1]));
-        let cap = NODE_MEMO.with(|memo| memo.borrow().roots[0].entries.capacity());
-        assert!(cap > 0);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LuaSyntaxId {
     kind: LuaKind,
@@ -389,17 +86,12 @@ impl PartialOrd for LuaSyntaxId {
 }
 
 impl LuaSyntaxId {
+    #[inline]
     pub fn new(kind: LuaKind, range: TextRange) -> Self {
         LuaSyntaxId { kind, range }
     }
 
-    pub fn from_ptr(ptr: LuaSyntaxNodePtr) -> Self {
-        LuaSyntaxId {
-            kind: ptr.kind(),
-            range: ptr.text_range(),
-        }
-    }
-
+    #[inline]
     pub fn from_node(node: &LuaSyntaxNode) -> Self {
         LuaSyntaxId {
             kind: node.kind(),
@@ -407,6 +99,7 @@ impl LuaSyntaxId {
         }
     }
 
+    #[inline]
     pub fn from_token(token: &LuaSyntaxToken) -> Self {
         LuaSyntaxId {
             kind: token.kind(),
@@ -414,26 +107,32 @@ impl LuaSyntaxId {
         }
     }
 
+    #[inline]
     pub fn get_kind(&self) -> LuaSyntaxKind {
         self.kind.into()
     }
 
+    #[inline]
     pub fn raw_kind(&self) -> LuaKind {
         self.kind
     }
 
+    #[inline]
     pub fn get_token_kind(&self) -> LuaTokenKind {
         self.kind.into()
     }
 
+    #[inline]
     pub fn is_token(&self) -> bool {
         self.kind.is_token()
     }
 
+    #[inline]
     pub fn is_node(&self) -> bool {
         self.kind.is_syntax()
     }
 
+    #[inline]
     pub fn get_range(&self) -> TextRange {
         self.range
     }
@@ -447,58 +146,30 @@ impl LuaSyntaxId {
     }
 
     pub fn to_node(&self, tree: &LuaSyntaxTree) -> Option<LuaSyntaxNode> {
-        let root = tree.get_red_root();
-        if root.parent().is_some() {
-            return None;
-        }
-        self.to_node_from_root(&root)
+        self.to_node_from_root(&tree.get_red_root())
     }
 
-    /// Resolve this id to its node, memoized per thread: an uncached walk
-    /// allocates a red node per nesting level.
+    /// The node this id names, found by one search of the tree's positions.
+    #[inline]
     pub fn to_node_from_root(&self, root: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
-        NODE_MEMO.with(|memo| memo.borrow_mut().resolve(*self, root))
-    }
-
-    fn walk_from_root(&self, root: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
-        successors(Some(root.clone()), |node| {
-            node.child_or_token_at_range(self.range)?.into_node()
-        })
-        .find(|it| it.text_range() == self.range && it.kind() == self.kind)
+        root.node_at_range(self.range, |kind| kind == self.kind)
     }
 
     pub fn to_token(&self, tree: &LuaSyntaxTree) -> Option<LuaSyntaxToken> {
-        let root = tree.get_red_root();
-        if root.parent().is_some() {
-            return None;
-        }
-        self.to_token_from_root(&root)
+        self.to_token_from_root(&tree.get_red_root())
     }
 
     pub fn to_token_from_root(&self, root: &LuaSyntaxNode) -> Option<LuaSyntaxToken> {
-        let mut current_node = Some(root.clone());
-        while let Some(node) = current_node {
-            let node_or_token = node.child_or_token_at_range(self.range)?;
-            match node_or_token {
-                rowan::NodeOrToken::Node(node) => {
-                    current_node = Some(node);
-                }
-                rowan::NodeOrToken::Token(token) => {
-                    if token.text_range() == self.range && token.kind() == self.kind {
-                        return Some(token);
-                    }
-                    return None;
-                }
-            }
+        if !root.text_range().contains_range(self.range) {
+            return None;
         }
-        None
+        root.covering_element(self.range)
+            .into_token()
+            .filter(|token| token.text_range() == self.range && token.kind() == self.kind)
     }
 
     pub fn to_node_at_range(root: &LuaSyntaxNode, range: TextRange) -> Option<LuaSyntaxNode> {
-        successors(Some(root.clone()), |node| {
-            node.child_or_token_at_range(range)?.into_node()
-        })
-        .find(|it| it.text_range() == range)
+        root.node_at_range(range, |_| true)
     }
 }
 

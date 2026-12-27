@@ -4,18 +4,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 
-use super::graph::Freshness;
-use super::{Evaluation, HashedKey, KeyIdx, KeyTable, ReaderGraph, frames};
+use super::graph::{Freshness, NewKey};
+use super::{Evaluation, Fingerprint, HashedKey, KeyIdx, KeyTable, NamedRead, ReaderGraph, frames};
 
 mod worker;
 pub(crate) use worker::{
-    ReadStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_slot_cache,
+    FactStateRef, RecordingSnapshot, TaskRecorder, TaskRecording, clear_kept_keys,
     compute_recorded, note_observed_query_read, query_requires_canonical, require_canonical_query,
     worker_query_readiness,
 };
-pub(super) use worker::{
-    SavedRecording, TaskLogReuse, WorkerContext, active, report_worker_replays, with_keys,
-};
+pub(super) use worker::{SavedRecording, TaskLogReuse, WorkerContext, report_worker_replays};
 
 #[must_use]
 pub(crate) struct ReleaseQuarantine {
@@ -53,17 +51,17 @@ const FLAG_TAINTS: u8 = 1 << 0;
 const FLAG_QUERY: u8 = 1 << 1;
 const FLAG_WINDOWED: u8 = 1 << 2;
 const FLAG_NEW: u8 = 1 << 3;
+const FLAG_SEEN: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WorkerEntry {
     hash: u64,
-    visitation: u64,
     written: u64,
     index: u32,
     flags: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<WorkerEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<WorkerEntry>() == 24);
 
 impl WorkerEntry {
     #[inline]
@@ -98,57 +96,227 @@ impl WorkerEntry {
             self.flags &= !FLAG_WINDOWED;
         }
     }
+
+    #[inline]
+    fn is_seen(self) -> bool {
+        self.flags & FLAG_SEEN != 0
+    }
+
+    /// Marks the entry written at stamp `now`: its value may have moved.
+    #[inline]
+    fn write(&mut self, now: u64) {
+        self.written = now;
+        self.flags &= !FLAG_SEEN;
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct WorkerKeys {
     entries: Vec<WorkerEntry>,
+    /// Per-entry visitation stamp kept in a dense array (8 per cache line) so
+    /// hot read/replay loops avoid pulling 24-byte `WorkerEntry` records.
+    visitation: Vec<u64>,
+    /// The fingerprint of each entry marked as having one, taken since the
+    /// latest write of it here.
+    seen: Vec<Fingerprint>,
     new_keys: Vec<HashedKey>,
     known: FxHashMap<KeyIdx, u32>,
     /// `WorkerKey::New` entries by their key's hash, as `entries[i].hash` holds them.
     lookup: HashTable<u32>,
-    /// Per-worker 2-way front cache for `ReaderGraph::find_slot`.
+    /// The slots and entries of the keys looked up last.
     slot_cache: worker::SlotCache,
+    /// Persistent 2-way cache of `(tag, identity) -> (slot, local)` across
+    /// tasks and supersteps.
+    identity_cache: worker::IdentityCache,
+    /// Persistent 2-way cache of `(tag, owner, name) -> (slot, local)` across
+    /// tasks and supersteps.
+    named_cache: worker::NamedCache,
     /// The entries an evaluation here computes again, each with the stamp it
     /// was written at before; see [`KeyTable::open_window`].
     windows: FxHashMap<u32, u64>,
-    /// The entries of the keys read out of each entry's key, and those whose
-    /// base has no entry yet, by the base.
-    derived: FxHashMap<u32, Vec<u32>>,
-    awaiting_base: FxHashMap<HashedKey, Vec<u32>>,
+    /// Whether a window is open on a key others are read out of.
+    base_windowed: bool,
+    /// Whether any entry pushed into this task has `FLAG_TAINTS` set.
+    any_tainted: bool,
+    /// Whether any entry pushed into this task has `FLAG_QUERY` set.
+    any_query: bool,
+    /// The new entries of keys read out of another ([`FactKey::base`]), each
+    /// of the first [`Self::derived`] of them filed there under its base's
+    /// hash: a write of a base files the rest.
+    ///
+    /// [`FactKey::base`]: super::FactKey::base
+    new_based: Vec<u32>,
+    derived: HashTable<(u64, u32)>,
     /// The stamp of the latest write here.
     last_written: u64,
     /// Keys written here that nothing had read, here or in the snapshot: a
     /// task that read one meanwhile has it stamped at the barrier.
     unread_writes: rustc_hash::FxHashSet<HashedKey>,
+    /// The entries of the keys read by identity, see
+    /// [`super::note_read_by`]. A key's entry keeps what its identity names
+    /// alive, so an identity names one key as long as `self` lives.
+    identified_reads: HashTable<IdentifiedRead>,
+    /// The entries of the keys read by owner and name, see
+    /// [`super::note_named_read`].
+    named_reads: HashTable<NamedRead>,
 }
 
-impl WorkerKeys {
-    pub(super) fn for_snapshot(epoch: u64) -> Self {
+#[derive(Debug, Clone, Copy)]
+struct IdentifiedRead {
+    identity: [u64; 2],
+    local: u32,
+    tag: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<IdentifiedRead>() == 24);
+
+impl IdentifiedRead {
+    fn new((tag, identity): (u8, u128), local: u32) -> Self {
         Self {
-            slot_cache: worker::SlotCache::take(epoch),
-            ..Self::default()
+            identity: [identity as u64, (identity >> 64) as u64],
+            local,
+            tag,
         }
     }
 
+    fn hash(&self) -> u64 {
+        use std::hash::BuildHasher;
+        rustc_hash::FxBuildHasher.hash_one((self.identity, self.tag))
+    }
+
+    fn names_same(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.tag == other.tag
+    }
+}
+
+/// What the barrier needs of a task's [`WorkerKeys`].
+#[derive(Debug, Default)]
+pub(crate) struct SealedKeys {
+    /// Each entry's snapshot slot, or [`KeyIdx::MAX`] for a new key: the new
+    /// keys stand in the order of their entries.
+    entries: Vec<KeyIdx>,
+    new_keys: Vec<HashedKey>,
+    written: WrittenKeys,
+}
+
+/// The entries a task wrote, and the keys it wrote that nothing had read.
+#[derive(Debug, Default)]
+pub(crate) struct WrittenKeys {
+    entries: Vec<u32>,
+    unread: rustc_hash::FxHashSet<HashedKey>,
+}
+
+impl WrittenKeys {
+    /// The slots written, each entry's own at `slots`.
+    pub(crate) fn slots(&self, slots: &[KeyIdx], table: &KeyTable) -> Vec<KeyIdx> {
+        let entries = self.entries.iter().map(|local| slots[*local as usize]);
+        entries
+            .chain(self.unread.iter().filter_map(|key| table.find(key)))
+            .collect()
+    }
+}
+
+impl SealedKeys {
+    /// Whether every snapshot slot named here is still live in `table`.
+    pub(crate) fn known_live(&self, table: &KeyTable) -> bool {
+        self.entries
+            .iter()
+            .all(|slot| *slot == KeyIdx::MAX || table.live_key(*slot).is_some())
+    }
+
+    /// Takes the keys new here, in the order they were first read, with what
+    /// interning them in `table` needs looked up.
+    pub(crate) fn take_new(&mut self, table: &KeyTable, stamp: u64) -> Vec<NewKey> {
+        assert!(
+            table.quarantines(stamp),
+            "worker publication outside its release epoch"
+        );
+        std::mem::take(&mut self.new_keys)
+            .into_iter()
+            .map(|key| table.new_key(key))
+            .collect()
+    }
+
+    /// Interns the keys new here in `table`, in the order they were first
+    /// read, and returns their slots.
+    pub(crate) fn intern_new(&mut self, table: &mut KeyTable, stamp: u64) -> Vec<KeyIdx> {
+        let new_keys = self.take_new(table, stamp);
+        table.intern_worker_reads(new_keys)
+    }
+
+    pub(crate) fn take_written(&mut self) -> WrittenKeys {
+        std::mem::take(&mut self.written)
+    }
+
+    /// Each entry's slot, the new keys at `new_slots`.
+    pub(crate) fn into_slots(self, new_slots: &[KeyIdx]) -> Vec<KeyIdx> {
+        let mut slots = self.entries;
+        let new = slots.iter_mut().filter(|slot| **slot == KeyIdx::MAX);
+        for (slot, new_slot) in new.zip(new_slots) {
+            *slot = *new_slot;
+        }
+        slots
+    }
+}
+
+impl WorkerKeys {
+    /// The keys of a new task, in what this thread kept of an earlier one's.
+    pub(super) fn for_snapshot() -> Self {
+        let mut keys = worker::take_kept_keys();
+        keys.slot_cache.start_task();
+        keys.identity_cache.start_task();
+        keys.named_cache.start_task();
+        keys
+    }
+
+    /// Leaves the slot caches to the next task of this thread.
     pub(super) fn release_slot_cache(&mut self) {
-        self.slot_cache.release();
+        worker::keep_keys(Self {
+            slot_cache: std::mem::take(&mut self.slot_cache),
+            identity_cache: std::mem::take(&mut self.identity_cache),
+            named_cache: std::mem::take(&mut self.named_cache),
+            ..Self::default()
+        });
     }
 
-    pub(super) fn find_slot_mut(
-        &mut self,
-        snapshot: &ReaderGraph,
-        key: &HashedKey,
-    ) -> Option<KeyIdx> {
-        self.slot_cache.find_or_insert(snapshot, key)
+    /// Leaves the slot cache and every buffer, emptied, to the next task of
+    /// this thread.
+    pub(super) fn recycle(mut self) {
+        macro_rules! empty {
+            ($($field:ident),*) => {$(
+                if self.$field.capacity() > super::SPARE_ROOM {
+                    self.$field = Default::default();
+                }
+                self.$field.clear();
+            )*};
+        }
+        empty!(
+            entries,
+            visitation,
+            seen,
+            new_keys,
+            known,
+            lookup,
+            windows,
+            new_based,
+            derived,
+            unread_writes,
+            identified_reads,
+            named_reads
+        );
+        self.base_windowed = false;
+        self.any_tainted = false;
+        self.any_query = false;
+        self.last_written = 0;
+        worker::keep_keys(self);
     }
 
-    pub(super) fn find_slot_readonly(
-        &self,
-        snapshot: &ReaderGraph,
-        key: &HashedKey,
-    ) -> Option<KeyIdx> {
-        self.slot_cache.find_readonly(snapshot, key)
+    /// The slot `snapshot` has for `key`.
+    pub(super) fn find_slot(&self, snapshot: &ReaderGraph, key: &HashedKey) -> Option<KeyIdx> {
+        match self.slot_cache.find(snapshot, key) {
+            Some(held) => Some(held.slot),
+            None => snapshot.find_slot(key),
+        }
     }
 
     fn push(&mut self, key: WorkerKey, hash: u64, snapshot: &ReaderGraph) -> u32 {
@@ -158,57 +326,47 @@ impl WorkerKeys {
             WorkerKey::New(index) => (index, true, self.new_keys[index as usize].key()),
         };
         let query = stored.is_query_output();
-        let is_base = stored.is_base();
-        let base_key = stored.base();
+        let has_base = stored.has_base();
         let taints = self.snapshot_taints(key, stored, snapshot);
+        let windowed = self.base_windowed
+            && stored
+                .base()
+                .and_then(|base| self.find(&HashedKey::new(base), snapshot))
+                .is_some_and(|base| self.entries[base as usize].is_windowed());
+        self.any_tainted |= taints;
+        self.any_query |= query;
         let flags = (u8::from(taints) * FLAG_TAINTS)
             | (u8::from(query) * FLAG_QUERY)
+            | (u8::from(windowed) * FLAG_WINDOWED)
             | (u8::from(is_new) * FLAG_NEW);
         self.entries.push(WorkerEntry {
             hash,
-            visitation: 0,
             written: 0,
             index,
             flags,
         });
+        self.visitation.push(0);
         if is_new {
             let entries = &self.entries;
             self.lookup
                 .insert_unique(hash, local, |local| entries[*local as usize].hash);
         }
-        if !self.awaiting_base.is_empty() && is_base {
-            let stored = match key {
-                WorkerKey::Known(slot) => snapshot.key(slot),
-                WorkerKey::New(index) => self.new_keys[index as usize].key(),
-            };
-            if let Some(children) = self.awaiting_base.remove(&HashedKey {
-                hash,
-                key: stored.clone(),
-            }) {
-                self.derived.entry(local).or_default().extend(children);
-            }
+        if is_new && has_base {
+            self.new_based.push(local);
         }
-        if let Some(base) = base_key {
-            let base = HashedKey::new(base);
-            match self.find_mut(&base, snapshot) {
-                Some(base) => {
-                    self.derived.entry(base).or_default().push(local);
-                    if self.entries[base as usize].is_windowed() {
-                        self.entries[local as usize].set_windowed(true);
-                        self.windows.entry(local).or_insert(0);
-                    }
-                }
-                None => self.awaiting_base.entry(base).or_default().push(local),
-            }
+        if windowed {
+            self.windows.insert(local, 0);
         }
         local
     }
 
-    fn known(&mut self, slot: KeyIdx, hash: u64, snapshot: &ReaderGraph) -> u32 {
+    /// The entry of the snapshot's `slot`, whose key's hash is `hash` if the
+    /// caller has it.
+    fn known(&mut self, slot: KeyIdx, hash: Option<u64>, snapshot: &ReaderGraph) -> u32 {
         if let Some(local) = self.known.get(&slot) {
             return *local;
         }
-        let local = self.push(WorkerKey::Known(slot), hash, snapshot);
+        let local = self.push(WorkerKey::Known(slot), hash.unwrap_or(0), snapshot);
         self.known.insert(slot, local);
         local
     }
@@ -226,12 +384,29 @@ impl WorkerKeys {
     }
 
     fn intern(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
-        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, &key) {
-            return self.known(slot, key.hash, snapshot);
-        }
-        if let Some(local) = self.find_new(&key) {
-            return local;
-        }
+        let slot = match self.slot_cache.find(snapshot, &key) {
+            Some(held) => {
+                if let Some(local) = self.slot_cache.entry_of(held) {
+                    return local;
+                }
+                held.slot
+            }
+            None => {
+                if let Some(local) = self.find_new(&key) {
+                    return local;
+                }
+                match snapshot.find_slot(&key) {
+                    Some(slot) => slot,
+                    None => return self.push_new(key, snapshot),
+                }
+            }
+        };
+        let local = self.known(slot, Some(key.hash), snapshot);
+        self.slot_cache.keep(key.hash, slot, local);
+        local
+    }
+
+    fn push_new(&mut self, key: HashedKey, snapshot: &ReaderGraph) -> u32 {
         let index = u32::try_from(self.new_keys.len()).expect("fewer than 2^32 fact keys");
         let hash = key.hash;
         self.new_keys.push(key);
@@ -240,46 +415,88 @@ impl WorkerKeys {
 
     /// The entry `key` has here, without adding one.
     fn find(&self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        if let Some(slot) = self.slot_cache.find_readonly(snapshot, key) {
-            return self.known.get(&slot).copied();
-        }
-        self.find_new(key)
-    }
-
-    fn find_mut(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, key) {
-            return self.known.get(&slot).copied();
-        }
-        self.find_new(key)
-    }
-
-    /// The entry a write of `key` marks: one if anything read the key, here
-    /// or in the snapshot, as [`KeyTable::mark_written`] marks only slots.
-    /// Its derived keys the snapshot has slots for get entries too, so they
-    /// are marked with it.
-    fn written_entry(&mut self, key: &HashedKey, snapshot: &ReaderGraph) -> Option<u32> {
-        if let Some(slot) = self.slot_cache.find_or_insert(snapshot, key) {
-            let local = self.known(slot, key.hash, snapshot);
-            for derived in snapshot.keys().derived_slots(slot) {
-                self.known(
-                    *derived,
-                    HashedKey::hash_fact(snapshot.key(*derived)),
-                    snapshot,
-                );
+        let slot = match self.slot_cache.find(snapshot, key) {
+            Some(held) => {
+                if let Some(local) = self.slot_cache.entry_of(held) {
+                    return Some(local);
+                }
+                Some(held.slot)
             }
-            return Some(local);
-        }
-        self.find_new(key)
+            None => {
+                if let Some(local) = self.find_new(key) {
+                    return Some(local);
+                }
+                snapshot.find_slot(key)
+            }
+        };
+        self.known.get(&slot?).copied()
     }
 
-    fn stamp(&mut self, local: u32, now: u64) {
-        self.last_written = self.last_written.max(now);
-        self.entries[local as usize].written = now;
-        if let Some(derived) = self.derived.get(&local) {
-            for &d in derived {
-                self.entries[d as usize].written = now;
+    /// The entries a write of `key` marks, its own first: one if anything
+    /// read the key, here or in the snapshot, as [`KeyTable::mark_written`]
+    /// marks only slots, and those of the keys read out of it. The ones the
+    /// snapshot has slots for get entries, so they are marked with it.
+    fn written_entries(
+        &mut self,
+        key: &HashedKey,
+        snapshot: &ReaderGraph,
+    ) -> (Option<u32>, Vec<u32>) {
+        let mut derived = Vec::new();
+        let local = match self.find_slot(snapshot, key) {
+            Some(slot) => {
+                let local = self.known(slot, Some(key.hash), snapshot);
+                self.slot_cache.keep(key.hash, slot, local);
+                for derived_slot in snapshot.keys().derived_slots_of(slot, key) {
+                    derived.push(self.known(*derived_slot, None, snapshot));
+                }
+                Some(local)
             }
+            None => self.find_new(key),
+        };
+        if !self.new_based.is_empty() && key.is_base() {
+            self.file_derived();
+            derived.extend(
+                self.derived
+                    .iter_hash(key.hash)
+                    .filter(|(hash, local)| {
+                        *hash == key.hash && self.new_key(*local).base().as_ref() == Some(key.key())
+                    })
+                    .map(|(_, local)| *local),
+            );
         }
+        (local, derived)
+    }
+
+    /// The key of `local`, an entry new here.
+    fn new_key(&self, local: u32) -> &super::FactKey {
+        self.new_keys[self.entries[local as usize].index as usize].key()
+    }
+
+    /// Files the entries of [`Self::new_based`] not in [`Self::derived`] yet.
+    fn file_derived(&mut self) {
+        for at in self.derived.len()..self.new_based.len() {
+            let local = self.new_based[at];
+            let base = self
+                .new_key(local)
+                .base()
+                .expect("an entry filed as read out of a base has one");
+            let hash = HashedKey::hash_fact(&base);
+            self.derived
+                .insert_unique(hash, (hash, local), |(hash, _)| *hash);
+        }
+    }
+
+    /// Stamps the entries a write of `key` marks; the key's own, if any.
+    fn stamp(&mut self, key: &HashedKey, now: u64, snapshot: &ReaderGraph) -> Option<u32> {
+        let (local, derived) = self.written_entries(key, snapshot);
+        for marked in local.iter().chain(&derived) {
+            self.last_written = self.last_written.max(now);
+            self.entries[*marked as usize].write(now);
+        }
+        if local.is_none() {
+            self.unread_writes.insert(key.clone());
+        }
+        local
     }
 
     /// Marks `key` written at stamp `now`; whether an evaluation that began
@@ -291,43 +508,29 @@ impl WorkerKeys {
         now: u64,
         snapshot: &ReaderGraph,
     ) -> bool {
-        let Some(local) = self.written_entry(key, snapshot) else {
-            self.unread_writes.insert(key.clone());
-            return false;
-        };
-        self.stamp(local, now);
-        self.entries[local as usize].visitation >= since
+        self.stamp(key, now, snapshot)
+            .is_some_and(|local| self.visitation[local as usize] >= since)
     }
 
     /// Marks `key` written at stamp `now`, as [`KeyTable::mark_written`].
     pub(crate) fn mark_written(&mut self, key: &HashedKey, now: u64, snapshot: &ReaderGraph) {
-        match self.written_entry(key, snapshot) {
-            Some(local) => self.stamp(local, now),
-            None => {
-                self.unread_writes.insert(key.clone());
-            }
-        }
+        self.stamp(key, now, snapshot);
     }
 
     /// Marks `key` written at `now` by an evaluation that computes it again,
     /// as [`KeyTable::open_window`].
     pub(crate) fn open_window(&mut self, key: &HashedKey, now: u64, snapshot: &ReaderGraph) {
-        let Some(local) = self.written_entry(key, snapshot) else {
+        let (local, derived) = self.written_entries(key, snapshot);
+        if local.is_none() {
             self.unread_writes.insert(key.clone());
-            return;
-        };
-        self.last_written = self.last_written.max(now);
-        let entry = &mut self.entries[local as usize];
-        self.windows.entry(local).or_insert(entry.written);
-        entry.written = now;
-        entry.set_windowed(true);
-        if let Some(derived) = self.derived.get(&local) {
-            for &d in derived {
-                let entry = &mut self.entries[d as usize];
-                self.windows.entry(d).or_insert(entry.written);
-                entry.written = now;
-                entry.set_windowed(true);
-            }
+        }
+        self.base_windowed |= key.is_base();
+        for marked in local.iter().chain(&derived) {
+            self.last_written = self.last_written.max(now);
+            let entry = &mut self.entries[*marked as usize];
+            self.windows.entry(*marked).or_insert(entry.written);
+            entry.write(now);
+            entry.set_windowed(true);
         }
     }
 
@@ -340,16 +543,23 @@ impl WorkerKeys {
         unchanged: impl Fn(&HashedKey) -> bool,
     ) {
         let windows = std::mem::take(&mut self.windows);
+        self.base_windowed = false;
         for (local, before) in &windows {
             self.entries[*local as usize].set_windowed(false);
-            let key = self.key(*local, snapshot);
-            if key.has_base() || !unchanged(&self.hashed_key(*local, snapshot)) {
+            if self.key(*local, snapshot).has_base() {
+                continue;
+            }
+            let key = self.hashed_key(*local, snapshot);
+            if !unchanged(&key) {
                 continue;
             }
             self.entries[*local as usize].written = *before;
-            for derived in self.derived.get(local).into_iter().flatten() {
-                if let Some(before) = windows.get(derived) {
-                    self.entries[*derived as usize].written = *before;
+            if !key.is_base() {
+                continue;
+            }
+            for derived in self.written_entries(&key, snapshot).1 {
+                if let Some(before) = windows.get(&derived) {
+                    self.entries[derived as usize].written = *before;
                 }
             }
         }
@@ -400,12 +610,61 @@ impl WorkerKeys {
         )
     }
 
-    /// Whether `key` was written here.
-    pub(crate) fn written_here(&self, key: &HashedKey, snapshot: &ReaderGraph) -> bool {
-        self.last_written != 0
-            && self
-                .find(key, snapshot)
-                .is_some_and(|local| self.entries[local as usize].written != 0)
+    /// The fingerprint of the entry `local` as it stands here, taken by
+    /// `fingerprint` once until the entry is written again. A query output is
+    /// fingerprinted each time: no write tells that its answer moved.
+    fn entry_fingerprint(
+        &mut self,
+        local: u32,
+        snapshot: &ReaderGraph,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        let at = local as usize;
+        let entry = self.entries[at];
+        if entry.is_seen() {
+            return self.seen[at];
+        }
+        let seen = fingerprint(match entry.key() {
+            WorkerKey::Known(slot) if entry.written == 0 => FactStateRef::Snapshot(slot),
+            _ => FactStateRef::Written(self.key(local, snapshot)),
+        });
+        if !entry.is_query() {
+            if self.seen.len() <= at {
+                self.seen.resize(self.entries.len(), 0);
+            }
+            self.seen[at] = seen;
+            self.entries[at].flags |= FLAG_SEEN;
+        }
+        seen
+    }
+
+    /// [`Self::entry_fingerprint`] of the key in the snapshot's `slot`.
+    fn slot_fingerprint(
+        &mut self,
+        slot: KeyIdx,
+        snapshot: &ReaderGraph,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        match self.known.get(&slot).copied() {
+            Some(local) => self.entry_fingerprint(local, snapshot, fingerprint),
+            None => fingerprint(FactStateRef::Snapshot(slot)),
+        }
+    }
+
+    /// [`Self::entry_fingerprint`] of `key`, whether or not it has an entry.
+    fn key_fingerprint(
+        &mut self,
+        key: &HashedKey,
+        snapshot: &ReaderGraph,
+        fingerprint: impl FnOnce(FactStateRef<'_>) -> Fingerprint,
+    ) -> Fingerprint {
+        if let Some(slot) = self.find_slot(snapshot, key) {
+            return self.slot_fingerprint(slot, snapshot, fingerprint);
+        }
+        match self.find_new(key) {
+            Some(local) => self.entry_fingerprint(local, snapshot, fingerprint),
+            None => fingerprint(FactStateRef::Written(key.key())),
+        }
     }
 
     /// The snapshot slot of the entry `local`, unless its key is new here.
@@ -419,11 +678,6 @@ impl WorkerKeys {
     /// Whether the entry `local` was written here.
     pub(crate) fn written_here_local(&self, local: u32) -> bool {
         self.entries[local as usize].written != 0
-    }
-
-    /// Whether the entry `local` was written here after stamp `stamp`.
-    pub(crate) fn written_after(&self, local: u32, stamp: u64) -> bool {
-        self.entries[local as usize].written > stamp
     }
 
     /// Every key written here.
@@ -443,23 +697,6 @@ impl WorkerKeys {
             .chain(self.unread_writes.iter().cloned())
     }
 
-    pub(crate) fn written_slots(&self, slots: &[KeyIdx], table: &KeyTable) -> Vec<KeyIdx> {
-        let mut out = Vec::new();
-        if self.last_written != 0 {
-            for (local, entry) in self.entries.iter().enumerate() {
-                if entry.written != 0 {
-                    out.push(slots[local]);
-                }
-            }
-        }
-        for key in &self.unread_writes {
-            if let Some(slot) = table.find(key) {
-                out.push(slot);
-            }
-        }
-        out
-    }
-
     pub(crate) fn key<'a>(&'a self, local: u32, snapshot: &'a ReaderGraph) -> &'a super::FactKey {
         match self.entries[local as usize].key() {
             WorkerKey::Known(slot) => snapshot.key(slot),
@@ -468,9 +705,15 @@ impl WorkerKeys {
     }
 
     fn hashed_key(&self, local: u32, snapshot: &ReaderGraph) -> HashedKey {
+        let key = self.key(local, snapshot);
+        let stored = self.entries[local as usize].hash;
         HashedKey {
-            hash: self.entries[local as usize].hash,
-            key: self.key(local, snapshot).clone(),
+            hash: if stored != 0 {
+                stored
+            } else {
+                HashedKey::hash_fact(key)
+            },
+            key: key.clone(),
         }
     }
 
@@ -492,8 +735,7 @@ impl WorkerKeys {
         while let Some(key) = base {
             let key = HashedKey::new(key);
             if self
-                .slot_cache
-                .find_readonly(snapshot, &key)
+                .find_slot(snapshot, &key)
                 .is_some_and(|slot| snapshot.keys().taints(slot))
             {
                 return true;
@@ -504,22 +746,27 @@ impl WorkerKeys {
     }
 
     fn log(&mut self, evaluation: &mut Evaluation, local: u32, _snapshot: &ReaderGraph) {
-        let entry = &mut self.entries[local as usize];
-        if entry.is_query()
-            && let Some(frame) = evaluation.frames.last_mut()
-        {
-            frame.has_query = true;
-        }
-        if entry.visitation < evaluation.frame_stamp() {
-            let first = entry.visitation < evaluation.stamp;
-            entry.visitation = evaluation.frame_stamp();
+        let idx = local as usize;
+        let frame_stamp = evaluation.frame_stamp();
+        let vis = &mut self.visitation[idx];
+        if *vis < frame_stamp {
+            let first = *vis < evaluation.stamp;
+            *vis = frame_stamp;
             evaluation.log.push(local);
             if first {
                 evaluation.read.push(local);
             }
         }
-        if entry.is_tainted() || entry.is_windowed() {
-            frames::taint_evaluation(evaluation);
+        if self.any_query || self.any_tainted || !self.windows.is_empty() {
+            let entry = self.entries[idx];
+            if entry.is_query()
+                && let Some(frame) = evaluation.frames.last_mut()
+            {
+                frame.has_query = true;
+            }
+            if entry.is_tainted() || entry.is_windowed() {
+                frames::taint_evaluation(evaluation);
+            }
         }
     }
 
@@ -532,17 +779,66 @@ impl WorkerKeys {
         frame_stamp: u64,
         eval_stamp: u64,
     ) -> (bool, bool) {
-        let entry = &mut self.entries[local as usize];
-        let is_query = entry.is_query();
-        if entry.visitation < frame_stamp {
-            let first = entry.visitation < eval_stamp;
-            entry.visitation = frame_stamp;
+        let idx = local as usize;
+        let vis = &mut self.visitation[idx];
+        if *vis < frame_stamp {
+            let first = *vis < eval_stamp;
+            *vis = frame_stamp;
             evaluation.log.push(local);
             if first {
                 evaluation.read.push(local);
             }
         }
-        (is_query, entry.is_tainted() || entry.is_windowed())
+        let entry = self.entries[idx];
+        (entry.is_query(), entry.is_tainted() || entry.is_windowed())
+    }
+
+    /// Replays a non-query slice of `evaluation`'s own log into it. Every
+    /// local in `range` was already logged by this evaluation, so
+    /// `visitation >= evaluation.stamp` and `evaluation.read` already
+    /// contains it.
+    pub(super) fn replay_own_log_range_no_query(
+        &mut self,
+        evaluation: &mut Evaluation,
+        range: std::ops::Range<usize>,
+        frame_stamp: u64,
+    ) {
+        let visitation = self.visitation.as_mut_slice();
+        if !self.any_tainted && self.windows.is_empty() {
+            for at in range {
+                let local = evaluation.log[at];
+                let vis = &mut visitation[local as usize];
+                debug_assert!(!self.entries[local as usize].is_query());
+                debug_assert!(*vis >= evaluation.stamp);
+                if *vis < frame_stamp {
+                    *vis = frame_stamp;
+                    evaluation.log.push(local);
+                }
+            }
+            return;
+        }
+        let entries = self.entries.as_slice();
+        let mut tainted = false;
+        for at in range {
+            let local = evaluation.log[at];
+            let idx = local as usize;
+            let vis = &mut visitation[idx];
+            debug_assert!(!entries[idx].is_query());
+            debug_assert!(*vis >= evaluation.stamp);
+            if *vis < frame_stamp {
+                *vis = frame_stamp;
+                evaluation.log.push(local);
+            }
+            if !tainted {
+                let entry = entries[idx];
+                if entry.is_tainted() || entry.is_windowed() {
+                    tainted = true;
+                }
+            }
+        }
+        if tainted {
+            frames::taint_evaluation(evaluation);
+        }
     }
 
     /// Replays a slice of non-query reads into `evaluation`, hoisting stamps
@@ -550,21 +846,41 @@ impl WorkerKeys {
     fn replay_reads_no_query(&mut self, evaluation: &mut Evaluation, reads: &[u32]) {
         let frame_stamp = evaluation.frame_stamp();
         let eval_stamp = evaluation.stamp;
-        let entries = self.entries.as_mut_slice();
+        let visitation = self.visitation.as_mut_slice();
+        if !self.any_tainted && self.windows.is_empty() {
+            for &local in reads {
+                let vis = &mut visitation[local as usize];
+                debug_assert!(!self.entries[local as usize].is_query());
+                if *vis < frame_stamp {
+                    let first = *vis < eval_stamp;
+                    *vis = frame_stamp;
+                    evaluation.log.push(local);
+                    if first {
+                        evaluation.read.push(local);
+                    }
+                }
+            }
+            return;
+        }
+        let entries = self.entries.as_slice();
         let mut tainted = false;
         for &local in reads {
-            let entry = &mut entries[local as usize];
-            debug_assert!(!entry.is_query());
-            if entry.visitation < frame_stamp {
-                let first = entry.visitation < eval_stamp;
-                entry.visitation = frame_stamp;
+            let idx = local as usize;
+            let vis = &mut visitation[idx];
+            debug_assert!(!entries[idx].is_query());
+            if *vis < frame_stamp {
+                let first = *vis < eval_stamp;
+                *vis = frame_stamp;
                 evaluation.log.push(local);
                 if first {
                     evaluation.read.push(local);
                 }
             }
-            if !tainted && (entry.is_tainted() || entry.is_windowed()) {
-                tainted = true;
+            if !tainted {
+                let entry = entries[idx];
+                if entry.is_tainted() || entry.is_windowed() {
+                    tainted = true;
+                }
             }
         }
         if tainted {
@@ -587,16 +903,129 @@ impl WorkerKeys {
         local
     }
 
+    pub(crate) fn record_identity(
+        &mut self,
+        evaluation: &mut Evaluation,
+        identity: (u8, u128),
+        key: impl FnOnce() -> super::FactKey,
+        snapshot: &ReaderGraph,
+    ) {
+        let read = IdentifiedRead::new(identity, 0);
+        let hash = read.hash();
+        match self.identity_cache.probe(hash, read.tag, read.identity) {
+            worker::IdentityHit::Local(local) => {
+                self.log(evaluation, local, snapshot);
+                return;
+            }
+            worker::IdentityHit::Slot(slot) => {
+                if snapshot
+                    .live_key(slot)
+                    .is_some_and(|k| k.matches_identity(identity.0, identity.1))
+                {
+                    let local = self.known(slot, None, snapshot);
+                    self.identity_cache
+                        .keep(hash, read.tag, read.identity, slot, local);
+                    self.log(evaluation, local, snapshot);
+                    return;
+                }
+            }
+            worker::IdentityHit::Miss => {}
+        }
+        let found = self
+            .identified_reads
+            .find(hash, |known| known.names_same(&read))
+            .map(|known| known.local);
+        let local = found.unwrap_or_else(|| {
+            let local = self.intern(HashedKey::new(key()), snapshot);
+            let read = IdentifiedRead { local, ..read };
+            self.identified_reads
+                .insert_unique(hash, read, IdentifiedRead::hash);
+            if let Some(slot) = self.snapshot_slot(local) {
+                self.identity_cache
+                    .keep(hash, read.tag, read.identity, slot, local);
+            }
+            local
+        });
+        self.log(evaluation, local, snapshot);
+    }
+
+    pub(crate) fn record_named(
+        &mut self,
+        evaluation: &mut Evaluation,
+        (tag, owner, name): (u8, u128, Option<&str>),
+        key: impl FnOnce() -> super::FactKey,
+        snapshot: &ReaderGraph,
+    ) {
+        let hash = super::named_read_hash(tag, owner, name);
+        match self.named_cache.probe(snapshot, hash, tag, owner, name) {
+            worker::IdentityHit::Local(local) => {
+                self.log(evaluation, local, snapshot);
+                return;
+            }
+            worker::IdentityHit::Slot(slot) => {
+                let local = self.known(slot, None, snapshot);
+                self.named_cache.keep(hash, slot, local);
+                self.log(evaluation, local, snapshot);
+                return;
+            }
+            worker::IdentityHit::Miss => {}
+        }
+        let found = self
+            .named_reads
+            .find(hash, |read| read.names(tag, owner, name))
+            .map(|read| read.slot);
+        let local = found.unwrap_or_else(|| {
+            let local = self.intern(HashedKey::new(key()), snapshot);
+            let read = NamedRead::new(tag, owner, name, local);
+            self.named_reads.insert_unique(hash, read, NamedRead::hash);
+            if let Some(slot) = self.snapshot_slot(local) {
+                self.named_cache.keep(hash, slot, local);
+            }
+            local
+        });
+        self.log(evaluation, local, snapshot);
+    }
+
     pub(crate) fn record_known(
         &mut self,
         evaluation: &mut Evaluation,
         slot: KeyIdx,
         snapshot: &ReaderGraph,
     ) -> Option<u32> {
-        let key = snapshot.keys().live_key(slot)?;
-        let local = self.known(slot, HashedKey::hash_fact(key), snapshot);
+        let local = match self.known.get(&slot) {
+            Some(local) => *local,
+            None => {
+                snapshot.live_key(slot)?;
+                self.known(slot, None, snapshot)
+            }
+        };
         self.log(evaluation, local, snapshot);
         Some(local)
+    }
+
+    /// Takes what the barrier needs, without the lookups `self` needed only
+    /// while it recorded.
+    pub(crate) fn seal(&mut self) -> SealedKeys {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        entries.extend(self.entries.iter().map(|entry| match entry.key() {
+            WorkerKey::Known(slot) => slot,
+            WorkerKey::New(_) => KeyIdx::MAX,
+        }));
+        let written = if self.last_written == 0 {
+            Vec::new()
+        } else {
+            (0..self.entries.len() as u32)
+                .filter(|local| self.written_here_local(*local))
+                .collect()
+        };
+        SealedKeys {
+            entries,
+            new_keys: std::mem::take(&mut self.new_keys),
+            written: WrittenKeys {
+                entries: written,
+                unread: std::mem::take(&mut self.unread_writes),
+            },
+        }
     }
 
     pub(crate) fn canonical_slots(
@@ -604,42 +1033,12 @@ impl WorkerKeys {
         table: &mut KeyTable,
         stamp: u64,
     ) -> Option<Vec<KeyIdx>> {
-        if !self.known_live(table) {
+        let mut sealed = self.seal();
+        if !sealed.known_live(table) {
             return None;
         }
-        let new_slots = self.intern_new(table, stamp);
-        Some(self.slots(&new_slots))
-    }
-
-    /// Whether every snapshot slot named here is still live in `table`.
-    pub(crate) fn known_live(&self, table: &KeyTable) -> bool {
-        self.entries
-            .iter()
-            .all(|entry| !matches!(entry.key(), WorkerKey::Known(slot) if table.live_key(slot).is_none()))
-    }
-
-    /// Interns the keys new here in `table`, in the order they were first
-    /// read, and returns their slots.
-    pub(crate) fn intern_new(&mut self, table: &mut KeyTable, stamp: u64) -> Vec<KeyIdx> {
-        assert!(
-            table.quarantines(stamp),
-            "worker publication outside its release epoch"
-        );
-        std::mem::take(&mut self.new_keys)
-            .into_iter()
-            .map(|key| table.intern_worker_read(key))
-            .collect()
-    }
-
-    /// Each entry's slot, the new keys at `new_slots`.
-    pub(crate) fn slots(&self, new_slots: &[KeyIdx]) -> Vec<KeyIdx> {
-        self.entries
-            .iter()
-            .map(|entry| match entry.key() {
-                WorkerKey::Known(slot) => slot,
-                WorkerKey::New(index) => new_slots[index as usize],
-            })
-            .collect()
+        let new_slots = sealed.intern_new(table, stamp);
+        Some(sealed.into_slots(&new_slots))
     }
 
     pub(crate) fn canonicalise(
@@ -657,20 +1056,21 @@ impl WorkerKeys {
 /// to.
 fn remap_ended(ended: &mut super::EndedEvaluation, slots: &[KeyIdx]) {
     debug_assert!(
-        ended
-            .rare
-            .as_ref()
-            .is_none_or(|rare| rare.reads.is_empty() && rare.viewed.is_empty()),
+        ended.rare.as_ref().is_none_or(|rare| rare.reads.is_empty()),
         "worker reads bypassed its registry"
     );
+    for guess in ended.rare.iter_mut().flat_map(|rare| &mut rare.guesses) {
+        for slot in &mut guess.reads {
+            *slot = slots[*slot as usize];
+        }
+    }
     if let Some(log_handle) = &ended.log_handle
         && Arc::strong_count(log_handle) > 1
     {
-        let (start, end) = log_handle.window_bounds(ended.log.len());
-        for slot in &mut ended.log[start..end] {
+        for slot in &mut ended.log {
             *slot = slots[*slot as usize];
         }
-        log_handle.freeze_owned(std::mem::take(&mut ended.log));
+        log_handle.freeze_window(std::mem::take(&mut ended.log), ended.log_len);
     } else {
         ended.log = Vec::new();
     }
@@ -682,7 +1082,7 @@ fn remap(evaluation: &mut Evaluation, slots: &[KeyIdx]) {
         "worker publication with open frames"
     );
     assert!(
-        evaluation.reads.is_empty() && evaluation.viewed.is_empty(),
+        evaluation.reads.is_empty() && evaluation.viewed.is_none(),
         "worker reads bypassed its registry"
     );
     for slot in &mut evaluation.log {
@@ -692,10 +1092,14 @@ fn remap(evaluation: &mut Evaluation, slots: &[KeyIdx]) {
         *slot = slots[*slot as usize];
     }
     for slot in evaluation.read_identities.values_mut() {
-        *slot = slots[*slot as usize];
+        if *slot != KeyIdx::MAX {
+            *slot = slots[*slot as usize];
+        }
     }
     for read in evaluation.named_reads.iter_mut() {
-        read.slot = slots[read.slot as usize];
+        if read.slot != KeyIdx::MAX {
+            read.slot = slots[read.slot as usize];
+        }
     }
 }
 
@@ -728,8 +1132,8 @@ mod tests {
         derivation::lend_keys(KeyTable::default());
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
         let mut read = |file| {
-            derivation::CURRENT.with(|current| {
-                let mut current = current.borrow_mut();
+            derivation::RECORDER.with(|r| {
+                let mut current = r.current.borrow_mut();
                 let evaluation = current.as_mut().unwrap();
                 let local = keys.record(evaluation, key(file), &graph);
                 let slot = reference.find(&key(file)).unwrap();
@@ -895,9 +1299,9 @@ mod tests {
                         derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
                     let mut keys = WorkerKeys::default();
                     let frame = derivation::open_frame().unwrap();
-                    let local = derivation::CURRENT.with(|current| {
+                    let local = derivation::RECORDER.with(|r| {
                         keys.record(
-                            current.borrow_mut().as_mut().unwrap(),
+                            r.current.borrow_mut().as_mut().unwrap(),
                             child.clone(),
                             &graph,
                         )
@@ -905,8 +1309,8 @@ mod tests {
                     assert!(keys.entries[local as usize].is_tainted());
                     assert!(derivation::close_frame(frame, 0).is_none());
                     let frame = derivation::open_frame().unwrap();
-                    derivation::CURRENT.with(|current| {
-                        let mut current = current.borrow_mut();
+                    derivation::RECORDER.with(|r| {
+                        let mut current = r.current.borrow_mut();
                         let evaluation = current.as_mut().unwrap();
                         keys.log(evaluation, local, &graph);
                         assert_eq!(keys.record(evaluation, child.clone(), &graph), local);
@@ -942,11 +1346,11 @@ mod tests {
         let _recording = derivation::begin(DerivationId::workspace(DerivationKind::ValidGuards));
         let outer = derivation::open_frame().unwrap();
         let mut keys = WorkerKeys::default();
-        let known = derivation::CURRENT
-            .with(|current| keys.record(current.borrow_mut().as_mut().unwrap(), key(1), &graph));
+        let known = derivation::RECORDER
+            .with(|r| keys.record(r.current.borrow_mut().as_mut().unwrap(), key(1), &graph));
         let inner = derivation::open_frame().unwrap();
-        let new = derivation::CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
+        let new = derivation::RECORDER.with(|r| {
+            let mut current = r.current.borrow_mut();
             let evaluation = current.as_mut().unwrap();
             keys.record_known(evaluation, global, &graph).unwrap();
             keys.record(evaluation, key(2), &graph)
@@ -1002,5 +1406,24 @@ mod tests {
         assert_eq!(reads, vec![global, new_global, late_global]);
         guard.finish(&mut table);
         graph.restore_keys(table);
+    }
+
+    #[test]
+    fn remap_preserves_absent_read_sentinels() {
+        let mut eval = evaluation();
+        eval.read_identities.insert((2, 99), KeyIdx::MAX);
+        eval.named_reads.insert_unique(
+            0,
+            derivation::NamedRead {
+                tag: 2,
+                owner: 99,
+                name: None,
+                slot: KeyIdx::MAX,
+            },
+            |_| 0,
+        );
+        remap(&mut eval, &[0, 1]);
+        assert_eq!(eval.read_identities[&(2, 99)], KeyIdx::MAX);
+        assert_eq!(eval.named_reads.iter().next().unwrap().slot, KeyIdx::MAX);
     }
 }

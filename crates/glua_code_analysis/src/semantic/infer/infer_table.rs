@@ -1,9 +1,9 @@
 use std::{ops::Deref, sync::Arc};
 
 use glua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaChunk, LuaExpr,
-    LuaIndexExpr, LuaIndexMemberExpr, LuaLiteralToken, LuaLocalStat, LuaReturnStat, LuaTableExpr,
-    LuaTableField, LuaVarExpr,
+    LuaAssignStat, LuaAst, LuaAstNode, LuaCallArgList, LuaCallExpr, LuaExpr, LuaIndexExpr,
+    LuaIndexMemberExpr, LuaLiteralToken, LuaLocalStat, LuaReturnStat, LuaTableExpr, LuaTableField,
+    LuaVarExpr,
 };
 use rowan::TextRange;
 
@@ -553,7 +553,11 @@ pub(crate) fn local_call_reference_expectations(
             continue;
         }
 
-        let Some(reference_expr) = find_reference_expr_on_range_spine(&root, cell.range) else {
+        let Some(reference_expr) = root
+            .syntax()
+            .node_at_range(cell.range, |kind| LuaExpr::can_cast(kind.into()))
+            .and_then(LuaExpr::cast)
+        else {
             continue;
         };
 
@@ -580,26 +584,6 @@ pub(crate) fn local_call_reference_expectations(
         expectations.push((cell.range, call_arg_type));
     }
     Ok(expectations)
-}
-
-fn find_reference_expr_on_range_spine(root: &LuaChunk, range: TextRange) -> Option<LuaExpr> {
-    let mut current_node = Some(root.syntax().clone());
-
-    while let Some(node) = current_node {
-        if node.text_range() == range {
-            if let Some(expr) = LuaExpr::cast(node.clone()) {
-                return Some(expr);
-            }
-        }
-
-        let node_or_token = node.child_or_token_at_range(range)?;
-        current_node = match node_or_token {
-            rowan::NodeOrToken::Node(child_node) => Some(child_node),
-            rowan::NodeOrToken::Token(_) => None,
-        };
-    }
-
-    None
 }
 
 fn infer_table_type_by_assign_stat(

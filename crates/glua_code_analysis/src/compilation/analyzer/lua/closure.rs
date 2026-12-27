@@ -18,11 +18,12 @@ use crate::{
         UnResolveParentClosureParams, UnResolveReturn,
     },
     db_index::{
-        IndexFunctionSummary, IndexLookupSource, IndexParentWalk, IndexSourceRoot,
+        BodyReturns, IndexFunctionSummary, IndexLookupSource, IndexParentWalk, IndexSourceRoot,
         LuaClassNameReturnAlias, LuaDocReturnInfo, LuaInstanceMetatable, LuaInstanceReturnAlias,
         LuaMemberKey, LuaMemberOwner, LuaReturnCorrelation, LuaSignatureId,
     },
     infer_expr,
+    semantic::type_returns_never,
 };
 
 use super::{LuaAnalyzer, LuaReturnPoint, func_body::analyze_func_body_returns};
@@ -3128,16 +3129,17 @@ fn analyze_return(
     );
     let returns = match returns {
         Ok(returns) => returns,
-        Err(InferFailReason::None) => {
-            vec![LuaDocReturnInfo {
+        Err(InferFailReason::None) => BodyReturns {
+            docs: vec![LuaDocReturnInfo {
                 type_ref: LuaType::Unknown,
                 default_value: None,
                 description: None,
                 name: None,
                 attributes: None,
                 return_kind: ReturnTypeKind::default(),
-            }]
-        }
+            }],
+            hands_out_untyped: false,
+        },
         Err(_) => {
             let unresolve = UnResolveReturn {
                 file_id: analyzer.file_id,
@@ -3166,11 +3168,66 @@ pub fn derive_inferred_return_with_reads(
     return_points: &Vec<LuaReturnPoint>,
 ) -> (
     Vec<LuaReturnCorrelation>,
-    Result<Vec<LuaDocReturnInfo>, InferFailReason>,
+    Result<BodyReturns, InferFailReason>,
 ) {
     let correlations = analyze_return_correlations(db, cache, return_points);
-    let returns = analyze_return_point(db, cache, return_points);
+    let returns = analyze_return_point(db, cache, return_points).map(|docs| {
+        let hands_out_untyped = matches!(docs.as_slice(), [only] if only.type_ref.is_never())
+            && return_points.iter().any(|point| {
+                matches!(point, LuaReturnPoint::Expr(expr) if !never_yields(db, cache, expr))
+            });
+        BodyReturns {
+            docs,
+            hands_out_untyped,
+        }
+    });
     (correlations, returns)
+}
+
+/// Whether evaluating `expr` never comes to an end: some call it always makes
+/// never returns. That its type is `never` does not say so, as a value no
+/// writer of which has a type yet reads as that too.
+fn never_yields(db: &DbIndex, cache: &mut LuaInferCache, expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::ParenExpr(paren) => paren
+            .get_expr()
+            .is_some_and(|inner| never_yields(db, cache, &inner)),
+        LuaExpr::CallExpr(call) => {
+            crate::calls_intrinsic_error(db, cache.get_file_id(), call)
+                || call.get_prefix_expr().is_some_and(|callee| {
+                    match infer_expr(db, cache, callee) {
+                        Ok(LuaType::Union(callees)) => callees
+                            .types()
+                            .filter(|callee| !callee.is_nil())
+                            .all(|callee| type_returns_never(db, callee)),
+                        Ok(callee) => type_returns_never(db, &callee),
+                        Err(_) => false,
+                    }
+                })
+        }
+        LuaExpr::IndexExpr(index) => index
+            .get_prefix_expr()
+            .is_some_and(|prefix| never_yields(db, cache, &prefix)),
+        LuaExpr::BinaryExpr(binary) => {
+            let Some((left, right)) = binary.get_exprs() else {
+                return false;
+            };
+            if never_yields(db, cache, &left) {
+                return true;
+            }
+            let evaluates_right = match binary.get_op_token().map(|token| token.get_op()) {
+                Some(BinaryOperator::OpOr) => {
+                    infer_expr(db, cache, left).is_ok_and(|left| left.is_always_falsy())
+                }
+                Some(BinaryOperator::OpAnd) => {
+                    infer_expr(db, cache, left).is_ok_and(|left| left.is_always_truthy())
+                }
+                _ => true,
+            };
+            evaluates_right && never_yields(db, cache, &right)
+        }
+        _ => false,
+    }
 }
 
 fn signature_has_uninformative_return(signature: &crate::LuaSignature) -> bool {
@@ -3280,14 +3337,50 @@ pub fn analyze_return_point(
         }
     }
 
+    let return_type = match return_type.unwrap_or(LuaType::Never) {
+        LuaType::Never
+            if return_points.iter().any(|point| {
+                matches!(point, LuaReturnPoint::Expr(expr) if reads_member_of_nil(db, cache, expr))
+            }) =>
+        {
+            LuaType::Unknown
+        }
+        return_type => return_type,
+    };
+
     Ok(vec![LuaDocReturnInfo {
-        type_ref: return_type.unwrap_or(LuaType::Never),
+        type_ref: return_type,
         default_value: None,
         description: None,
         name: None,
         attributes: None,
         return_kind: ReturnTypeKind::default(),
     }])
+}
+
+/// Whether `expr` reads a member of what holds only `nil` as far as inference
+/// sees, such as an entry of a table filled from elsewhere. The type of such a
+/// read is `never`, which says nothing about whether the read returns.
+fn reads_member_of_nil(db: &DbIndex, cache: &mut LuaInferCache, expr: &LuaExpr) -> bool {
+    let mut expr = expr.clone();
+    loop {
+        expr = match expr {
+            LuaExpr::ParenExpr(paren) => match paren.get_expr() {
+                Some(inner) => inner,
+                None => return false,
+            },
+            LuaExpr::IndexExpr(index) => {
+                let Some(prefix) = index.get_prefix_expr() else {
+                    return false;
+                };
+                match infer_expr(db, cache, prefix.clone()) {
+                    Ok(LuaType::Never) => prefix,
+                    prefix_type => return matches!(prefix_type, Ok(LuaType::Nil)),
+                }
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// Whether `expr`, returned from its function, is a guard call testing the

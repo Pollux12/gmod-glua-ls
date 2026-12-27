@@ -2341,7 +2341,7 @@ mod test {
     }
 
     #[test]
-    fn review121_based_enums_and_shared_aliases_keep_proven_truthiness() {
+    fn review121_enums_and_shared_aliases_keep_proven_truthiness() {
         let mut ws = VirtualWorkspace::new();
         let file = ws.def(
             r#"
@@ -2349,6 +2349,10 @@ mod test {
             Mask = { Zero = 0, One = 1 }
             ---@enum Toggle : boolean
             Toggle = { Off = false, On = true }
+            ---@enum Listed
+            Listed = { Zero = 0, One = 1 }
+            ---@enum ListedToggle
+            ListedToggle = { Off = false, On = 1 }
             ---@alias TruthA Mask | string
             ---@alias TruthB TruthA | number
             ---@alias TruthC TruthA | TruthB
@@ -2361,20 +2365,23 @@ mod test {
             ---@param bool Toggle
             ---@param aliases TruthC
             ---@param optional MaybeTruth
-            local function check(numeric, bool, aliases, optional)
+            ---@param listed Listed
+            ---@param listed_bool ListedToggle
+            local function check(numeric, bool, aliases, optional, listed, listed_bool)
                 local numeric_result = wrap(numeric)
                 local bool_result = wrap(bool)
                 local shared_result = wrap(aliases)
                 local optional_result = wrap(optional)
-                return numeric_result, bool_result, shared_result, optional_result
+                local listed_result = wrap(listed)
+                local listed_bool_result = wrap(listed_bool)
             end
         "#,
         );
-        for name in ["numeric_result", "shared_result"] {
+        for name in ["numeric_result", "shared_result", "listed_result"] {
             let typ = ws.local_ty(file, name);
             assert!(!typ.is_nullable() && !typ.is_unknown(), "{name}: {typ:?}");
         }
-        for name in ["bool_result", "optional_result"] {
+        for name in ["bool_result", "optional_result", "listed_bool_result"] {
             let typ = ws.local_ty(file, name);
             assert!(typ.is_nullable(), "{name}: {typ:?}");
         }
@@ -2729,6 +2736,50 @@ mod test {
         ws.def_file(caller, source);
         assert_eq!(ws.local_ty(targets, "accepted"), LuaType::Integer);
         assert_eq!(ws.local_ty(targets, "handled"), LuaType::String);
+    }
+
+    #[test]
+    fn a_local_functions_dead_calls_type_it_only_when_it_is_dead_too() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/sh_local_dead_calls.lua";
+        let source = r#"
+            ---@param callback fun(payload: string)
+            local function Register(callback) end
+            local function Handle(payload) local handled = payload end
+            Register(Handle)
+            if false then Handle(42) end
+
+            local function Accept(value) local accepted = value end
+            Accept(1)
+            local skipped = false and Accept("and")
+            local taken = true or Accept("or")
+            local reached = true and false or Accept(true)
+
+            if false then
+                local function Disabled(value) local disabled = value end
+                Disabled("kept")
+            end
+        "#;
+        let file = ws.def_file(path, source);
+        assert_eq!(ws.local_ty(file, "handled"), LuaType::String);
+        assert_eq!(
+            ws.local_ty(file, "accepted"),
+            LuaType::from_inferred_vec(vec![LuaType::IntegerConst(1), LuaType::BooleanConst(true)])
+        );
+        assert_eq!(
+            ws.local_ty(file, "disabled"),
+            LuaType::StringConst(smol_str::SmolStr::new("kept").into())
+        );
+        ws.def_file(
+            path,
+            &source.replace("if false then Handle", "if true then Handle"),
+        );
+        assert_eq!(
+            ws.local_ty(file, "handled"),
+            LuaType::from_inferred_vec(vec![LuaType::IntegerConst(42), LuaType::String])
+        );
+        ws.def_file(path, source);
+        assert_eq!(ws.local_ty(file, "handled"), LuaType::String);
     }
 
     #[test]

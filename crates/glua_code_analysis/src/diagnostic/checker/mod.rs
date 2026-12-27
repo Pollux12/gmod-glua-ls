@@ -3,6 +3,7 @@ mod analyze_error;
 mod assign_type_mismatch;
 mod attribute_check;
 mod await_in_sync;
+mod by_part;
 mod call_non_callable;
 mod cast_type_mismatch;
 mod check_export;
@@ -36,6 +37,7 @@ mod readonly_check;
 mod redefined_local;
 mod require_module_visibility;
 mod return_type_mismatch;
+mod shared_reads;
 mod syntax_error;
 mod unbalanced_assignments;
 mod undefined_doc_param;
@@ -56,13 +58,19 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString};
 use rowan::{TextRange, TextSize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     FileId, LuaSemanticDeclId, LuaType, LuaTypeDeclId, RenderLevel, SemanticDeclLevel, WorkspaceId,
-    db_index::DbIndex, humanize_type, semantic::SemanticModel,
+    db_index::{DbIndex, derivation::Parts},
+    humanize_type,
+    semantic::SemanticModel,
 };
+use by_part::{CurrentPart, NodesByPart};
+use shared_reads::SharedRead;
+pub(crate) use shared_reads::{SharedReads, SharedVersion, WholeVersions};
 
 use super::{
     DiagnosticCode,
@@ -74,8 +82,8 @@ pub use gmod_network::SortedSendFlowCache;
 pub use gmod_network::precompute_sorted_send_flows;
 pub use gmod_realm_misuse::{
     FileCalleeRealms, FileRealmAccessPaths, GmMethodRealmMap, PrecomputedCalleeRealmMap,
-    PrecomputedRealmCallCandidates, fold_gm_method_realms, gm_method_realm_annotations,
-    resolve_file_callee_realms,
+    PrecomputedRealmCallCandidates, fold_gm_method_realms, gm_method_access_paths,
+    gm_method_realm_annotations, resolve_file_callee_realms,
 };
 pub use missing_fields::{
     OwnFieldRequirements, fold_required_fields, own_field_requirements, own_fields_owner,
@@ -319,6 +327,10 @@ fn push_file_node(buckets: &mut FileNodeBuckets, node: &LuaAst) {
 
 pub trait Checker {
     const CODES: &[DiagnosticCode];
+    /// Whether it reports only on the nodes [`DiagnosticContext::by_part`]
+    /// gives it, so that a few stretches of the file can be checked alone. Any
+    /// other checker checks the file in one go, and as a whole again.
+    const BY_PART: bool = false;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel);
 }
@@ -374,51 +386,85 @@ fn run_check<T: Checker>(
     semantic_model: &SemanticModel,
     cancel_token: &CancellationToken,
 ) {
-    if cancel_token.is_cancelled() {
-        return;
-    }
+    let checker = RunnableChecker {
+        name: std::any::type_name::<T>(),
+        codes: T::CODES,
+        by_part: T::BY_PART,
+        check: T::check,
+    };
+    checker.run(context, semantic_model, cancel_token);
+}
 
-    if T::CODES
-        .iter()
-        .any(|code| context.is_checker_enable_by_code(code))
-    {
-        // Named on entry: `checker slow` only reports on completion.
-        if log::log_enabled!(log::Level::Trace) {
-            log::trace!(
-                "checker start: {} for {}",
-                std::any::type_name::<T>(),
-                checker_file_label(context, semantic_model)
-            );
-        }
+/// A [`Checker`] as a value.
+struct RunnableChecker {
+    name: &'static str,
+    codes: &'static [DiagnosticCode],
+    by_part: bool,
+    check: fn(&mut DiagnosticContext, &SemanticModel),
+}
 
-        let profiling = crate::profile::phase_enabled();
-        if !profiling && !log::log_enabled!(log::Level::Info) {
-            T::check(context, semantic_model);
+impl RunnableChecker {
+    fn run(
+        &self,
+        context: &mut DiagnosticContext,
+        semantic_model: &SemanticModel,
+        cancel_token: &CancellationToken,
+    ) {
+        if cancel_token.is_cancelled() {
             return;
         }
 
-        let start = std::time::Instant::now();
-        T::check(context, semantic_model);
-        let elapsed = start.elapsed();
-        if profiling {
-            FILE_CHECKER_TIMES.with_borrow_mut(|times| {
-                times.push((std::any::type_name::<T>(), elapsed));
-            });
+        let parts = context.next_checker(self.by_part);
+        if !context.checked_parts.intersects(parts) {
+            return;
         }
-        if log::log_enabled!(log::Level::Info) && elapsed.as_millis() > 5 {
-            let name = T::CODES
-                .iter()
-                .map(|c| c.get_name())
-                .collect::<Vec<_>>()
-                .join(",");
-            let path = checker_file_label(context, semantic_model);
-            log::info!(
-                "checker slow: {}({}) cost {:?} for {}",
-                std::any::type_name::<T>(),
-                name,
-                elapsed,
-                path
-            );
+
+        if self
+            .codes
+            .iter()
+            .any(|code| context.is_checker_enable_by_code(code))
+        {
+            context.current_part.enter(semantic_model, parts);
+
+            // Named on entry: `checker slow` only reports on completion.
+            if log::log_enabled!(log::Level::Trace) {
+                log::trace!(
+                    "checker start: {} for {}",
+                    self.name,
+                    checker_file_label(context, semantic_model)
+                );
+            }
+
+            let profiling = crate::profile::phase_enabled();
+            if !profiling && !log::log_enabled!(log::Level::Info) {
+                (self.check)(context, semantic_model);
+                return;
+            }
+
+            let start = std::time::Instant::now();
+            (self.check)(context, semantic_model);
+            let elapsed = start.elapsed();
+            if profiling {
+                FILE_CHECKER_TIMES.with_borrow_mut(|times| {
+                    times.push((self.name, elapsed));
+                });
+            }
+            if log::log_enabled!(log::Level::Info) && elapsed.as_millis() > 5 {
+                let name = self
+                    .codes
+                    .iter()
+                    .map(|c| c.get_name())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let path = checker_file_label(context, semantic_model);
+                log::info!(
+                    "checker slow: {}({}) cost {:?} for {}",
+                    self.name,
+                    name,
+                    elapsed,
+                    path
+                );
+            }
         }
     }
 }
@@ -553,62 +599,97 @@ pub struct SharedDiagnosticData {
     /// Precomputed sorted send flows by message name. Built once per batch
     /// run instead of per-file, avoiding repeated VFS path lookups and sorts.
     pub sorted_send_flows: Arc<SortedSendFlowCache>,
+    pub(crate) version: SharedVersion,
+    pub(crate) whole_versions: WholeVersions,
+}
+
+/// What a check of some parts of a file found and read of the shared data.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct CheckedParts {
+    pub(crate) found: Vec<PartDiagnostic>,
+    pub(crate) shared: SharedReads,
 }
 
 pub struct DiagnosticContext<'a> {
     file_id: FileId,
     db: &'a DbIndex,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<PartDiagnostic>,
     pub config: Arc<LuaDiagnosticConfig>,
     cancel_token: CancellationToken,
     shared_data: Option<Arc<SharedDiagnosticData>>,
     assignment_prefix_events: Option<Arc<AssignmentPrefixEvents>>,
     file_buckets: Option<Arc<FileNodeBuckets>>,
     enable_cache: RefCell<HashMap<DiagnosticCode, bool>>,
+    /// The parts of the file to check.
+    checked_parts: Parts,
+    current_part: Rc<CurrentPart>,
+    /// How many checkers there were that check the file in one go, and that
+    /// check it by part.
+    checkers: [u32; 2],
+}
+
+/// A diagnostic and the part of the file's diagnostics that found it.
+#[derive(Debug, Clone)]
+pub(crate) struct PartDiagnostic {
+    pub(crate) part: Parts,
+    pub(crate) diagnostic: Diagnostic,
 }
 
 impl<'a> DiagnosticContext<'a> {
-    pub fn new(
+    /// A context to check `checked_parts` of `file_id`'s diagnostics.
+    pub(super) fn new(
         file_id: FileId,
         db: &'a DbIndex,
         config: Arc<LuaDiagnosticConfig>,
         cancel_token: CancellationToken,
+        shared_data: Option<Arc<SharedDiagnosticData>>,
+        checked_parts: Parts,
     ) -> Self {
-        Self {
+        let context = Self {
             file_id,
             db,
             diagnostics: Vec::new(),
             config,
             cancel_token,
-            shared_data: None,
+            shared_data,
             assignment_prefix_events: None,
             file_buckets: None,
             enable_cache: RefCell::new(HashMap::new()),
+            checked_parts,
+            current_part: Rc::default(),
+            checkers: [0; 2],
+        };
+        // Every part depends on which codes are on.
+        for code in DiagnosticCode::all() {
+            context.is_checker_enable_by_code(&code);
+        }
+        context
+    }
+
+    /// The parts the next checker checks.
+    fn next_checker(&mut self, by_part: bool) -> Parts {
+        let count = &mut self.checkers[usize::from(by_part)];
+        let index = *count;
+        *count += 1;
+        if by_part {
+            Parts::by_stretch(index)
+        } else {
+            Parts::whole(index)
         }
     }
 
-    pub fn new_with_shared(
-        file_id: FileId,
-        db: &'a DbIndex,
-        config: Arc<LuaDiagnosticConfig>,
-        cancel_token: CancellationToken,
-        shared_data: Arc<SharedDiagnosticData>,
-    ) -> Self {
-        Self {
-            file_id,
-            db,
-            diagnostics: Vec::new(),
-            config,
-            cancel_token,
-            shared_data: Some(shared_data),
-            assignment_prefix_events: None,
-            file_buckets: None,
-            enable_cache: RefCell::new(HashMap::new()),
-        }
-    }
-
-    pub fn get_shared_data_arc(&self) -> Option<Arc<SharedDiagnosticData>> {
+    /// The shared data, for making `read` of it.
+    fn shared_data(&self, read: SharedRead) -> Option<Arc<SharedDiagnosticData>> {
+        self.current_part.read_shared(read);
         self.shared_data.clone()
+    }
+
+    fn workspace_id(&self) -> WorkspaceId {
+        self.db
+            .get_module_index()
+            .get_workspace_id(self.file_id)
+            .unwrap_or(WorkspaceId::MAIN)
     }
 
     pub fn get_db(&self) -> &DbIndex {
@@ -617,6 +698,22 @@ impl<'a> DiagnosticContext<'a> {
 
     pub fn get_file_id(&self) -> FileId {
         self.file_id
+    }
+
+    /// Whether code gives `class` an `__index` function that may provide any member.
+    fn class_index_is_open(&self, class: &LuaType) -> bool {
+        if let Some(is_open) = self.current_part.open_class_index.borrow().get(class) {
+            return *is_open;
+        }
+        let is_open =
+            crate::semantic::code_index_function(self.db, class).is_some_and(|index_function| {
+                crate::semantic::index_function_is_open(self.db, Some(class), &index_function)
+            });
+        self.current_part
+            .open_class_index
+            .borrow_mut()
+            .insert(class.clone(), is_open);
+        is_open
     }
 
     pub fn get_assignment_prefix_events(&mut self, root: &LuaChunk) -> Arc<AssignmentPrefixEvents> {
@@ -650,6 +747,21 @@ impl<'a> DiagnosticContext<'a> {
         let buckets = Arc::new(build_file_node_buckets(&tree.get_chunk_node()));
         self.file_buckets = Some(buckets.clone());
         Some(buckets)
+    }
+
+    /// The nodes to check of `nodes`, one kind of the file's nodes in source
+    /// order; see [`NodesByPart`].
+    fn by_part<'n, T: LuaAstNode + Clone>(
+        &self,
+        semantic_model: &'n SemanticModel<'n>,
+        nodes: &'n [T],
+    ) -> NodesByPart<'n, T> {
+        NodesByPart::new(
+            nodes,
+            semantic_model,
+            self.checked_parts,
+            Rc::clone(&self.current_part),
+        )
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -706,7 +818,9 @@ impl<'a> DiagnosticContext<'a> {
             ..Default::default()
         };
 
-        self.diagnostics.push(diagnostic);
+        let part = self.current_part.parts();
+        debug_assert_ne!(part, Parts::ALL, "{code:?} reported outside any part");
+        self.diagnostics.push(PartDiagnostic { part, diagnostic });
     }
 
     fn should_report_diagnostic(&self, code: &DiagnosticCode, range: &TextRange) -> bool {
@@ -750,8 +864,13 @@ impl<'a> DiagnosticContext<'a> {
         })
     }
 
-    pub fn get_diagnostics(self) -> Vec<Diagnostic> {
-        self.diagnostics
+    pub(super) fn into_checked(self) -> CheckedParts {
+        let reads = self.current_part.take_shared_reads();
+        let shared = self.shared_data.as_deref();
+        CheckedParts {
+            shared: SharedReads::new(self.workspace_id(), shared, reads),
+            found: self.diagnostics,
+        }
     }
 
     pub fn is_checker_enable_by_code(&self, code: &DiagnosticCode) -> bool {
@@ -1234,12 +1353,12 @@ fn reads_guessed_param(semantic_model: &SemanticModel, expr: &LuaExpr) -> bool {
         return false;
     };
     decl.is_param()
-        && inference_trust::param_read_rests_on_declaration(semantic_model, expr, decl)
         && crate::semantic::infer_param_is_weak(
             semantic_model.get_db(),
             &mut semantic_model.get_cache().borrow_mut(),
             decl,
         )
+        && inference_trust::param_read_rests_on_declaration(semantic_model, expr, decl)
 }
 
 pub fn should_suppress_inferred_value_mismatch(

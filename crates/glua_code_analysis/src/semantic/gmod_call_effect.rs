@@ -73,9 +73,9 @@ fn semantic_decl_writes_global_roots(
     db: &DbIndex,
     semantic_decl: crate::LuaSemanticDeclId,
 ) -> Option<Vec<String>> {
-    let property = db.get_property_index().get_property(&semantic_decl)?;
+    let attribute_uses = db.get_property_index().get_attribute_uses(&semantic_decl)?;
     let mut roots = Vec::new();
-    for attribute_use in property.attribute_uses()?.iter() {
+    for attribute_use in attribute_uses.iter() {
         if attribute_use.id.get_name() != GMOD_ATTR_WRITES_GLOBAL {
             continue;
         }

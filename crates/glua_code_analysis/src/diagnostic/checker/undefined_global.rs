@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use glua_parser::{
@@ -27,30 +29,62 @@ impl Checker for UndefinedGlobalChecker {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        let mut use_range_set = HashSet::default();
-        let guarded_range_set = calc_guarded_name_expr_ranges(semantic_model, &buckets);
-        // Positions where an undefined-global read is "silent" (the read itself
-        // can't crash; the resulting nil just propagates). We demote these from
-        // `UndefinedGlobal` (Error) to `UndefinedGlobalAssignment` (Warning):
-        //   * direct argument of a call:  `f(UNDEF)`
-        //   * RHS of an assignment:        `x = UNDEF`, `local x = UNDEF`,
-        //                                   `t.x = UNDEF`, `{ k = UNDEF }`
-        //   * names reached through `or`/`and`/parens in those positions
-        let silent_use_ranges = calc_silent_use_name_expr_ranges(&buckets);
-        calc_name_expr_ref(semantic_model, &mut use_range_set);
-        let tested_names =
-            calc_presence_tested_global_names(semantic_model, &buckets, &use_range_set);
+        let name_uses = FileNameUses::new(semantic_model, &buckets);
         for name_expr in buckets.name_exprs.iter().cloned() {
-            check_name_expr(
-                context,
-                semantic_model,
-                &mut use_range_set,
-                &guarded_range_set,
-                &tested_names,
-                &silent_use_ranges,
-                name_expr,
-            );
+            check_name_expr(context, semantic_model, &name_uses, name_expr);
         }
+    }
+}
+
+/// How one file uses the names it reads. Only names that resolve to no declaration
+/// ask for more than `local_ranges`, so the rest is collected on demand.
+struct FileNameUses<'a> {
+    semantic_model: &'a SemanticModel<'a>,
+    buckets: &'a FileNodeBuckets,
+    local_ranges: HashSet<TextRange>,
+    guarded_ranges: OnceCell<HashSet<TextRange>>,
+    tested_names: OnceCell<HashSet<String>>,
+    silent_ranges: OnceCell<HashSet<TextRange>>,
+}
+
+impl<'a> FileNameUses<'a> {
+    fn new(semantic_model: &'a SemanticModel<'a>, buckets: &'a FileNodeBuckets) -> Self {
+        Self {
+            semantic_model,
+            buckets,
+            local_ranges: calc_local_name_ranges(semantic_model),
+            guarded_ranges: OnceCell::new(),
+            tested_names: OnceCell::new(),
+            silent_ranges: OnceCell::new(),
+        }
+    }
+
+    fn is_guarded(&self, range: TextRange) -> bool {
+        self.guarded_ranges
+            .get_or_init(|| calc_guarded_name_expr_ranges(self.semantic_model, self.buckets))
+            .contains(&range)
+    }
+
+    fn is_presence_tested(&self, name: &str) -> bool {
+        self.tested_names
+            .get_or_init(|| {
+                calc_presence_tested_global_names(
+                    self.semantic_model,
+                    self.buckets,
+                    &self.local_ranges,
+                )
+            })
+            .contains(name)
+    }
+
+    /// The code for an undefined name read at `range`. A read whose nil only propagates,
+    /// as a call argument (`f(UNDEF)`) or an assigned value (`x = UNDEF`), cannot crash by
+    /// itself and is a warning, also when reached through `or`, `and` or parentheses.
+    fn undefined_code(&self, range: TextRange) -> DiagnosticCode {
+        let silent_ranges = self
+            .silent_ranges
+            .get_or_init(|| calc_silent_use_name_expr_ranges(self.buckets));
+        undefined_global_diagnostic_code(range, silent_ranges)
     }
 }
 
@@ -594,7 +628,7 @@ fn guarded_call_require_target_name(
     let signature = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)?;
+        .get_called(&signature_id)?;
 
     let guard_arg_idx = signature.require_guard_param()?;
 
@@ -768,7 +802,7 @@ fn call_prefix_returns_type_guard(semantic_model: &SemanticModel, prefix: &LuaEx
         Ok(LuaType::Signature(signature_id)) => semantic_model
             .get_db()
             .get_signature_index()
-            .get(&signature_id)
+            .get_called(&signature_id)
             .is_some_and(|signature| matches!(signature.get_return_type(), LuaType::TypeGuard(_))),
         _ => false,
     }
@@ -837,13 +871,12 @@ fn type_has_self_guard_metadata(semantic_model: &SemanticModel, typ: &LuaType) -
             if find_signature_attribute_use(db, *signature_id, GMOD_ATTR_SELF_GUARD).is_some() {
                 return true;
             }
-            if let Some(signature) = db.get_signature_index().get(signature_id) {
+            if let Some(signature) = db.get_signature_index().get_called(signature_id) {
                 if matches!(signature.get_return_type(), LuaType::TypeGuard(_)) {
                     return true;
                 }
                 if signature
-                    .return_cast
-                    .as_ref()
+                    .return_cast()
                     .is_some_and(|cast| cast.name == "self")
                 {
                     return true;
@@ -964,33 +997,29 @@ fn calc_presence_tested_global_names(
         .collect()
 }
 
-fn calc_name_expr_ref(
-    semantic_model: &SemanticModel,
-    use_range_set: &mut HashSet<TextRange>,
-) -> Option<()> {
-    let file_id = semantic_model.get_file_id();
-    let db = semantic_model.get_db();
-    let refs_index = db.get_reference_index().get_local_reference(&file_id)?;
-    for decl_refs in refs_index.get_decl_references_map().values() {
-        for decl_ref in &decl_refs.cells {
-            use_range_set.insert(decl_ref.range);
-        }
-    }
-
-    None
+fn calc_local_name_ranges(semantic_model: &SemanticModel) -> HashSet<TextRange> {
+    semantic_model
+        .get_db()
+        .get_reference_index()
+        .get_local_reference(&semantic_model.get_file_id())
+        .map(|refs_index| {
+            refs_index
+                .all_decl_references()
+                .iter()
+                .flat_map(|(_, decl_refs)| decl_refs.cells.iter().map(|decl_ref| decl_ref.range))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn check_name_expr(
     context: &mut DiagnosticContext,
     semantic_model: &SemanticModel,
-    use_range_set: &mut HashSet<TextRange>,
-    guarded_range_set: &HashSet<TextRange>,
-    tested_names: &HashSet<String>,
-    silent_use_ranges: &HashSet<TextRange>,
+    name_uses: &FileNameUses,
     name_expr: LuaNameExpr,
 ) -> Option<()> {
     let name_range = name_expr.get_range();
-    if use_range_set.contains(&name_range) || guarded_range_set.contains(&name_range) {
+    if name_uses.local_ranges.contains(&name_range) {
         return Some(());
     }
 
@@ -1030,8 +1059,11 @@ fn check_name_expr(
     }
 
     if is_legacy_module_without_seeall_after_activation(semantic_model, &name_expr) {
+        if name_uses.is_guarded(name_range) {
+            return Some(());
+        }
         context.add_diagnostic(
-            undefined_global_diagnostic_code(name_range, silent_use_ranges),
+            name_uses.undefined_code(name_range),
             name_range,
             format!("undefined global variable: {name_text}"),
             None,
@@ -1052,7 +1084,7 @@ fn check_name_expr(
         db.get_global_index().is_exist_global_decl(&name_text)
     };
 
-    if is_valid_global || tested_names.contains(name_text.as_str()) {
+    if is_valid_global {
         return Some(());
     }
 
@@ -1066,6 +1098,10 @@ fn check_name_expr(
             .get_scoped_class_info(&semantic_model.get_file_id())
             .is_some_and(|info| info.global_name == name_text.as_str())
     {
+        return Some(());
+    }
+
+    if name_uses.is_guarded(name_range) || name_uses.is_presence_tested(&name_text) {
         return Some(());
     }
 
@@ -1093,7 +1129,7 @@ fn check_name_expr(
         return Some(());
     }
 
-    let mut diag_code = undefined_global_diagnostic_code(name_range, silent_use_ranges);
+    let mut diag_code = name_uses.undefined_code(name_range);
     if is_self_shadow {
         diag_code = DiagnosticCode::UndefinedGlobalAssignment;
     }

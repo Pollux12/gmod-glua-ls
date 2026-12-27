@@ -3,7 +3,8 @@ mod decl_feature;
 mod property;
 
 use crate::db_index::cow_shards::{CowFileMap, CowShards};
-use std::collections::{BTreeMap, hash_map::Entry};
+use crate::db_index::dense_map::Entry;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet as HashSet;
@@ -18,7 +19,7 @@ use smol_str::SmolStr;
 use crate::LuaDocDefaultValue;
 use crate::db_index::derivation::{self, FactKey, Fingerprint};
 pub use crate::db_index::property::property::LuaAttributeUse;
-use crate::{DbIndex, FileId, LuaDeclId, LuaMember, LuaSignatureId};
+use crate::{DbIndex, FileId, LuaDeclId, LuaMember, LuaMemberId, LuaSignatureId};
 
 use super::{LuaSemanticDeclId, traits::LuaIndex};
 
@@ -110,6 +111,45 @@ pub struct LuaPropertyIndex {
     /// multiple self-coalescing assignments in different scopes of the same
     /// function).  File ownership is tracked for cleanup on reindex.
     inferred_string_defaults: CowShards<LuaDeclId, Vec<LuaInferredStringDefault>>,
+}
+
+/// Whether `owner_id` is a symbol of the file whose derivation is recording.
+/// That file's source layer alone documents it, so its derivations read the
+/// docs without a record.
+fn documented_by_evaluated_file(owner_id: &LuaSemanticDeclId) -> bool {
+    match owner_id {
+        LuaSemanticDeclId::Member(id) => derivation::evaluates_file(id.file_id),
+        LuaSemanticDeclId::LuaDecl(id) => derivation::evaluates_file(id.file_id),
+        LuaSemanticDeclId::Signature(id) => derivation::evaluates_file(id.get_file_id()),
+        LuaSemanticDeclId::TypeDecl(_) => false,
+    }
+}
+
+/// What of `property` lets a use of its owner be reported.
+fn use_marks(property: Option<&LuaCommonProperty>) -> impl std::hash::Hash + '_ {
+    (
+        property.and_then(LuaCommonProperty::deprecated),
+        property.and_then(LuaCommonProperty::attribute_uses),
+        property.and_then(LuaCommonProperty::version_conds),
+        property.map_or(VisibilityKind::Public, |property| property.visibility),
+        property.is_some_and(|property| {
+            property
+                .decl_features
+                .has_feature(PropertyDeclFeature::ReadOnly)
+        }),
+    )
+}
+
+/// Records a read of what the docs of `owner_id` tell inference: for a
+/// member, part of the member object, which whoever asks has read.
+fn note_inferred_docs_read(owner_id: &LuaSemanticDeclId) {
+    if documented_by_evaluated_file(owner_id) {
+        return;
+    }
+    match owner_id {
+        LuaSemanticDeclId::Member(id) => derivation::note_member_object_read(*id),
+        _ => derivation::note_read(|| FactKey::property(owner_id.clone())),
+    }
 }
 
 impl Default for LuaPropertyIndex {
@@ -450,17 +490,70 @@ impl LuaPropertyIndex {
     }
 
     pub fn get_property(&self, owner_id: &LuaSemanticDeclId) -> Option<&LuaCommonProperty> {
-        derivation::note_read(|| FactKey::property(owner_id.clone()));
+        if !documented_by_evaluated_file(owner_id) {
+            derivation::note_read(|| FactKey::property(owner_id.clone()));
+        }
+        self.property_of(owner_id)
+    }
+
+    /// Records a read of whether a use of `decl_id` can be reported.
+    pub(crate) fn note_use_marks_read(&self, decl_id: LuaDeclId) {
+        if !derivation::evaluates_file(decl_id.file_id) {
+            derivation::note_read(|| FactKey::PropertyDeclMarks(decl_id));
+        }
+    }
+
+    fn property_of(&self, owner_id: &LuaSemanticDeclId) -> Option<&LuaCommonProperty> {
         self.property_owners_map
             .get(owner_id)
             .and_then(|id| self.properties.get(id))
     }
 
+    /// The Lua versions `owner_id` is limited to; see
+    /// [`note_inferred_docs_read`].
+    pub fn get_version_conds(
+        &self,
+        owner_id: &LuaSemanticDeclId,
+    ) -> Option<&Vec<LuaVersionCondition>> {
+        note_inferred_docs_read(owner_id);
+        self.property_of(owner_id)?.version_conds()
+    }
+
+    /// The attributes on `owner_id`; see [`note_inferred_docs_read`].
+    pub fn get_attribute_uses(
+        &self,
+        owner_id: &LuaSemanticDeclId,
+    ) -> Option<&Arc<Vec<LuaAttributeUse>>> {
+        note_inferred_docs_read(owner_id);
+        self.property_of(owner_id)?.attribute_uses()
+    }
+
+    /// The documented default of `owner_id`; see [`note_inferred_docs_read`].
+    pub fn get_default_value(&self, owner_id: &LuaSemanticDeclId) -> Option<&LuaDocDefaultValue> {
+        note_inferred_docs_read(owner_id);
+        self.property_of(owner_id)?.default_value()
+    }
+
+    /// What the docs of the member `id` tell inference, the part of its
+    /// [`FactKey::MemberObject`] that [`note_inferred_docs_read`] reads, and
+    /// whether a use of it can be reported.
+    pub(crate) fn member_docs(&self, id: LuaMemberId) -> impl std::hash::Hash + '_ {
+        let property_id = self.property_owners_map.get(&LuaSemanticDeclId::Member(id));
+        let property = property_id.and_then(|id| self.properties.get(id));
+        (
+            property_id.and_then(|id| self.signature_owner_by_property.get(id)),
+            property.and_then(LuaCommonProperty::default_value),
+            use_marks(property),
+        )
+    }
+
+    /// The signature `owner_id` is defined with; see
+    /// [`note_inferred_docs_read`].
     pub fn get_signature_owner(
         &self,
         owner_id: &LuaSemanticDeclId,
     ) -> Option<crate::LuaSignatureId> {
-        derivation::note_read(|| FactKey::property(owner_id.clone()));
+        note_inferred_docs_read(owner_id);
         let property_id = self.property_owners_map.get(owner_id)?;
         self.signature_owner_by_property.get(property_id).copied()
     }
@@ -637,6 +730,10 @@ impl LuaPropertyIndex {
             ));
         }
         match key {
+            FactKey::PropertyDeclMarks(decl_id) => {
+                let property = self.property_of(&LuaSemanticDeclId::LuaDecl(*decl_id));
+                derivation::fingerprint_of(&use_marks(property))
+            }
             FactKey::DeclDefault(decl_id) => {
                 derivation::fingerprint_opt(self.inferred_string_defaults.get(decl_id))
             }
@@ -831,4 +928,4 @@ crate::db_index::cow_shards::task_fork_fields!(LuaPropertyIndex {
     id_count,
     in_filed_owner,
     inferred_string_defaults,
-});
+} by_field);

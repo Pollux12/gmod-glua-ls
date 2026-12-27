@@ -19,8 +19,7 @@ pub use description_trait::*;
 
 /// Typed walks from a syntax node.
 pub trait LuaSyntaxNodeExt {
-    /// The descendants of type `N`, this node included, in preorder. Only
-    /// they and their ancestors get syntax nodes of their own.
+    /// The descendants of type `N`, this node included, in preorder.
     fn descendants_of<N: LuaAstNode>(&self) -> impl Iterator<Item = N>;
 }
 
@@ -42,23 +41,24 @@ pub trait LuaAstNode {
     where
         Self: Sized;
 
+    #[inline]
     fn child<N: LuaAstNode>(&self) -> Option<N> {
-        self.syntax().children().find_map(N::cast)
+        self.syntax()
+            .find_child_matching(|kind| N::can_cast(kind.into()))
+            .and_then(N::cast)
     }
 
+    #[inline]
     fn token<N: LuaAstToken>(&self) -> Option<N> {
         self.syntax()
-            .children_with_tokens()
-            .find_map(|it| it.into_token().and_then(N::cast))
+            .find_token_matching(|kind| N::can_cast(kind.into()))
+            .and_then(N::cast)
     }
 
+    #[inline]
     fn token_by_kind(&self, kind: LuaTokenKind) -> Option<LuaGeneralToken> {
-        let token = self
-            .syntax()
-            .children_with_tokens()
-            .filter_map(|it| it.into_token())
-            .find(|it| it.kind() == kind.into())?;
-
+        let target: crate::LuaKind = kind.into();
+        let token = self.syntax().find_token_matching(|k| k == target)?;
         LuaGeneralToken::cast(token)
     }
 
@@ -85,34 +85,34 @@ pub trait LuaAstNode {
         self.syntax().ancestors().filter_map(N::cast)
     }
 
+    #[inline]
     fn get_root(&self) -> LuaSyntaxNode {
-        let syntax = self.syntax();
-        if syntax.kind() == LuaSyntaxKind::Chunk.into() {
-            syntax.clone()
-        } else {
-            syntax.ancestors().last().unwrap()
-        }
+        self.syntax().root()
     }
 
+    #[inline]
     fn get_parent<N: LuaAstNode>(&self) -> Option<N> {
         self.syntax().parent().and_then(N::cast)
     }
 
+    #[inline]
     fn get_position(&self) -> TextSize {
         let range = self.syntax().text_range();
         range.start()
     }
 
+    #[inline]
     fn get_range(&self) -> TextRange {
         self.syntax().text_range()
     }
 
+    #[inline]
     fn get_syntax_id(&self) -> LuaSyntaxId {
         LuaSyntaxId::from_node(self.syntax())
     }
 
     fn get_text(&self) -> String {
-        format!("{}", self.syntax().text())
+        self.syntax().text().to_owned()
     }
 
     fn dump(&self) -> String {
@@ -266,7 +266,7 @@ Config.Money = helper(1, "text") .. tostring(nil)
 "#;
 
     /// The nodes of type `N` under `node`, as the plain preorder walk and the
-    /// green-guided walk each find them.
+    /// walk that matches kinds each find them.
     fn both<N: LuaAstNode>(node: &LuaSyntaxNode) -> (Vec<LuaSyntaxNode>, Vec<LuaSyntaxNode>) {
         let plain = node
             .descendants()
@@ -291,14 +291,14 @@ Config.Money = helper(1, "text") .. tostring(nil)
         assert_eq!(guided, plain, "{}", std::any::type_name::<N>());
         for (guided, plain) in guided.iter().zip(&plain) {
             assert_eq!(
-                (guided.parent(), guided.index(), guided.text_range()),
-                (plain.parent(), plain.index(), plain.text_range())
+                (guided.parent(), guided.text_range()),
+                (plain.parent(), plain.text_range())
             );
         }
     }
 
     #[test]
-    fn the_green_guided_walk_finds_what_the_preorder_walk_finds() {
+    fn the_matching_walk_finds_what_the_preorder_walk_finds() {
         let root = LuaParser::parse(SAMPLE, ParserConfig::default()).get_red_root();
         assert_same::<LuaAst>(&root);
         assert_same::<LuaStat>(&root);
@@ -317,7 +317,7 @@ Config.Money = helper(1, "text") .. tostring(nil)
     }
 
     #[test]
-    fn the_green_guided_walk_starts_at_an_inner_node() {
+    fn the_matching_walk_starts_at_an_inner_node() {
         let root = LuaParser::parse(SAMPLE, ParserConfig::default()).get_red_root();
         let func_stat = root
             .descendants()

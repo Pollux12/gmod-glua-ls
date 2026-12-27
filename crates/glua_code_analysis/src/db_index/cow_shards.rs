@@ -4,17 +4,18 @@
 //! A [`CowShards`] keeps a file-owned key in its file's shard and a
 //! workspace-owned key in one of [`PAGES`] hash pages. Shards sit behind
 //! `Arc`s, so a clone or a [`CowShards::fork`] costs reference-count bumps,
-//! and a write copies only the one shard it touches. A [`CowCell`] holds a
+//! and a fork copies only the entries it writes. A [`CowCell`] holds a
 //! whole value behind one `Arc`, for state small enough to copy whole or
 //! written only outside the tasks that fork the index.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::Entry;
+use std::collections::hash_map;
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
+use crate::db_index::dense_map::{self, DenseMap, Entry};
 use crate::db_index::derivation::DerivationId;
 use crate::{
     DynamicFieldOwner, FileId, GlobalId, InFiled, LuaDeclId, LuaDefinitionId, LuaMemberId,
@@ -136,6 +137,7 @@ file_keys! {
     LuaDeclId => |key| key.file_id;
     LuaSignatureId => |key| key.get_file_id();
     LuaOperatorId => |key| key.file_id;
+    crate::db_index::signature::LuaInferredGuardOwner => |key| key.source_file_id();
     LuaDefinitionId => |key| key.file_id();
     DerivationId => |key| key.file_id;
     (LuaSignatureId, super::call_site_param::ParamKey) => |key| key.0.get_file_id();
@@ -207,29 +209,782 @@ fn file_slot<K: ShardKey + ?Sized>(file_id: FileId) -> usize {
     pages + file_id.id as usize
 }
 
-fn slot_of<K: ShardKey + ?Sized>(key: &K) -> usize {
+#[inline]
+fn slot_and_hash<K: ShardKey + ?Sized>(key: &K) -> (usize, Option<u64>) {
     match key.shard_owner() {
-        ShardOwner::File(file_id) => file_slot::<K>(file_id),
+        ShardOwner::File(file_id) => (file_slot::<K>(file_id), None),
         // The low bits pick the bucket inside a shard's table and the top
         // seven its control byte, so the page comes from bits in between.
-        ShardOwner::Workspace => (FxBuildHasher.hash_one(key) >> 40) as usize % PAGES,
+        ShardOwner::Workspace => {
+            let hash = FxBuildHasher.hash_one(key);
+            ((hash >> 40) as usize % PAGES, Some(hash))
+        }
     }
 }
 
-type Shard<K, V> = FxHashMap<K, V>;
+#[inline]
+fn slot_of<K: ShardKey + ?Sized>(key: &K) -> usize {
+    slot_and_hash(key).0
+}
+
+/// Sparse per-slot override map optimized for 0 or 1 dirty slots (the common
+/// case on worker task forks for file-owned maps).
+#[derive(Clone, Default)]
+enum DirtyMap<V> {
+    #[default]
+    Empty,
+    One(u32, V),
+    Many(Box<FxHashMap<u32, V>>),
+}
+
+impl<V> DirtyMap<V> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &u32) -> Option<&V> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => (*k == *key).then_some(v),
+            Self::Many(map) => map.get(key),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &u32) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    fn insert(&mut self, key: u32, value: V) -> Option<V> {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key, value);
+                None
+            }
+            Self::One(k, v) => {
+                if *k == key {
+                    Some(std::mem::replace(v, value))
+                } else {
+                    let Self::One(old_k, old_v) = std::mem::replace(self, Self::Empty) else {
+                        unreachable!()
+                    };
+                    let mut map = FxHashMap::with_capacity_and_hasher(4, Default::default());
+                    map.insert(old_k, old_v);
+                    map.insert(key, value);
+                    *self = Self::Many(Box::new(map));
+                    None
+                }
+            }
+            Self::Many(map) => map.insert(key, value),
+        }
+    }
+
+    fn remove(&mut self, key: &u32) -> Option<V> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, _) if *k == *key => match std::mem::replace(self, Self::Empty) {
+                Self::One(_, v) => Some(v),
+                _ => unreachable!(),
+            },
+            Self::One(..) => None,
+            Self::Many(map) => {
+                let removed = map.remove(key);
+                if map.is_empty() {
+                    *self = Self::Empty;
+                }
+                removed
+            }
+        }
+    }
+
+    fn get_or_insert_with(&mut self, key: u32, f: impl FnOnce() -> V) -> &mut V {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key, f());
+                let Self::One(_, v) = self else {
+                    unreachable!()
+                };
+                v
+            }
+            Self::One(k, _) if *k == key => {
+                let Self::One(_, v) = self else {
+                    unreachable!()
+                };
+                v
+            }
+            Self::One(..) => {
+                let Self::One(old_k, old_v) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let mut map = FxHashMap::with_capacity_and_hasher(4, Default::default());
+                map.insert(old_k, old_v);
+                *self = Self::Many(Box::new(map));
+                let Self::Many(map) = self else {
+                    unreachable!()
+                };
+                map.entry(key).or_insert_with(f)
+            }
+            Self::Many(map) => map.entry(key).or_insert_with(f),
+        }
+    }
+
+    fn get_or_insert_default(&mut self, key: u32) -> &mut V
+    where
+        V: Default,
+    {
+        self.get_or_insert_with(key, V::default)
+    }
+
+    fn iter(&self) -> DirtyIter<'_, V> {
+        match self {
+            Self::Empty => DirtyIter::One(None),
+            Self::One(k, v) => DirtyIter::One(Some((k, v))),
+            Self::Many(map) => DirtyIter::Many(map.iter()),
+        }
+    }
+
+    fn iter_mut(&mut self) -> DirtyIterMut<'_, V> {
+        match self {
+            Self::Empty => DirtyIterMut::One(None),
+            Self::One(k, v) => DirtyIterMut::One(Some((k, v))),
+            Self::Many(map) => DirtyIterMut::Many(map.iter_mut()),
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.iter().map(|(k, _)| k)
+    }
+}
+
+enum DirtyIter<'a, V> {
+    One(Option<(&'a u32, &'a V)>),
+    Many(hash_map::Iter<'a, u32, V>),
+}
+
+impl<'a, V> Iterator for DirtyIter<'a, V> {
+    type Item = (&'a u32, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+enum DirtyIterMut<'a, V> {
+    One(Option<(&'a u32, &'a mut V)>),
+    Many(hash_map::IterMut<'a, u32, V>),
+}
+
+impl<'a, V> Iterator for DirtyIterMut<'a, V> {
+    type Item = (&'a u32, &'a mut V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+enum DirtyIntoIter<V> {
+    One(Option<(u32, V)>),
+    Many(hash_map::IntoIter<u32, V>),
+}
+
+impl<V> Iterator for DirtyIntoIter<V> {
+    type Item = (u32, V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl<V> IntoIterator for DirtyMap<V> {
+    type Item = (u32, V);
+    type IntoIter = DirtyIntoIter<V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => DirtyIntoIter::One(None),
+            Self::One(k, v) => DirtyIntoIter::One(Some((k, v))),
+            Self::Many(map) => DirtyIntoIter::Many(map.into_iter()),
+        }
+    }
+}
+
+impl<V> Extend<(u32, V)> for DirtyMap<V> {
+    fn extend<I: IntoIterator<Item = (u32, V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+type Shard<K, V> = DenseMap<K, V>;
+
+/// What a map wrote over the shard its slot table holds at one slot. A key
+/// both `written` and held by that shard is hidden too, so the shard's
+/// entries that still show and the written ones never share a key.
+#[derive(Clone)]
+struct Delta<K, V> {
+    written: Shard<K, V>,
+    hidden: Hidden<K>,
+}
+
+/// The keys of the shard under a [`Delta`] that it replaced or removed.
+#[derive(Clone)]
+enum Hidden<K> {
+    Keys(FxHashSet<K>),
+    All,
+}
+
+impl<K, V> Default for Delta<K, V> {
+    fn default() -> Self {
+        Self {
+            written: Shard::default(),
+            hidden: Hidden::Keys(FxHashSet::default()),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> Hidden<K> {
+    fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        match self {
+            Self::Keys(keys) => keys.contains(key),
+            Self::All => true,
+        }
+    }
+
+    /// Hides `key` of `base`, returning its entry if it still showed.
+    fn hide<'a, V, Q>(&mut self, base: Option<&'a Shard<K, V>>, key: &Q) -> Option<(&'a K, &'a V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let Self::Keys(keys) = self else {
+            return None;
+        };
+        let base = base?;
+        let (held, value) = base.get_key_value(key)?;
+        if keys.contains(key) {
+            return None;
+        }
+        if keys.len() + 1 == base.len() {
+            *self = Self::All;
+        } else {
+            keys.insert(held.clone());
+        }
+        Some((held, value))
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> Delta<K, V> {
+    /// Copies every entry of `base` that still shows, leaving the whole shard
+    /// in `written`.
+    fn write_whole(&mut self, base: Option<&Shard<K, V>>) -> &mut Shard<K, V> {
+        if let Hidden::Keys(hidden) = &self.hidden {
+            if let Some(base) = base {
+                if hidden.is_empty() && self.written.is_empty() {
+                    self.written = base.clone();
+                } else {
+                    let shown = base.iter().filter(|(key, _)| !hidden.contains(*key));
+                    self.written
+                        .extend(shown.map(|(key, value)| (key.clone(), value.clone())));
+                }
+            }
+            self.hidden = Hidden::All;
+        }
+        &mut self.written
+    }
+}
+
+/// The entries a map holds at one slot: its slot table's shard under what it
+/// wrote over it.
+struct ShardView<'a, K, V> {
+    base: Option<&'a Arc<Shard<K, V>>>,
+    delta: Option<&'a Arc<Delta<K, V>>>,
+}
+
+impl<K, V> Clone for ShardView<'_, K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for ShardView<'_, K, V> {}
+
+impl<'a, K, V> ShardView<'a, K, V> {
+    /// Whether both maps hold the slot in the same storage.
+    fn same(&self, other: &ShardView<'_, K, V>) -> bool {
+        fn same_arc<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        same_arc(self.base, other.base) && same_arc(self.delta, other.delta)
+    }
+
+    fn len(&self) -> usize {
+        let base = self.base.map_or(0, |base| base.len());
+        match self.delta {
+            None => base,
+            Some(delta) => {
+                delta.written.len()
+                    + match &delta.hidden {
+                        Hidden::Keys(hidden) => base - hidden.len(),
+                        Hidden::All => 0,
+                    }
+            }
+        }
+    }
+
+    fn iter(&self) -> ShardIter<'a, K, V> {
+        let written = self
+            .delta
+            .map_or_else(Default::default, |delta| delta.written.iter());
+        let hidden = self.delta.map(|delta| &delta.hidden);
+        let base = match hidden {
+            Some(Hidden::All) => None,
+            _ => self.base,
+        };
+        ShardIter {
+            base: base.map_or_else(Default::default, |base| base.iter()),
+            hidden: match hidden {
+                Some(Hidden::Keys(keys)) if !keys.is_empty() => Some(keys),
+                _ => None,
+            },
+            written,
+            left: self.len(),
+        }
+    }
+}
+
+impl<'a, K: Eq + Hash + Clone, V> ShardView<'a, K, V> {
+    #[inline]
+    fn get_with_hash<Q>(&self, key: &Q, hash: Option<u64>) -> Option<&'a V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let lookup = |shard: &'a Shard<K, V>| match hash {
+            Some(hash) => shard.get_with_hash(hash, key),
+            None => shard.get(key),
+        };
+        let Some(delta) = self.delta else {
+            return lookup(self.base?);
+        };
+        if let Some(value) = lookup(&delta.written) {
+            return Some(value);
+        }
+        if matches!(delta.hidden, Hidden::All) {
+            return None;
+        }
+        let value = lookup(self.base?)?;
+        (!delta.hidden.contains(key)).then_some(value)
+    }
+
+    #[inline]
+    fn get<Q>(&self, key: &Q) -> Option<&'a V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.get_with_hash(key, None)
+    }
+
+    #[inline]
+    fn contains_key_with_hash<Q>(&self, key: &Q, hash: Option<u64>) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.get_with_hash(key, hash).is_some()
+    }
+
+    /// Adds to `removed` the keys `self` holds that `now`, whose delta was
+    /// forked from `self`, does not.
+    fn list_removed_by(&self, now: &Delta<K, V>, removed: &mut Vec<K>) {
+        if let (Hidden::Keys(hidden), None) = (&now.hidden, self.delta) {
+            for key in hidden {
+                if !now.written.contains_key(key) {
+                    removed.push(key.clone());
+                }
+            }
+            return;
+        }
+        for (key, _) in self.iter() {
+            let kept = now.written.contains_key(key)
+                || (!now.hidden.contains(key)
+                    && self.base.is_some_and(|base| base.contains_key(key)));
+            if !kept {
+                removed.push(key.clone());
+            }
+        }
+    }
+}
+
+/// The entries of a [`ShardView`].
+pub(crate) struct ShardIter<'a, K, V> {
+    base: dense_map::Iter<'a, K, V>,
+    hidden: Option<&'a FxHashSet<K>>,
+    written: dense_map::Iter<'a, K, V>,
+    left: usize,
+}
+
+impl<K, V> Default for ShardIter<'_, K, V> {
+    fn default() -> Self {
+        Self {
+            base: Default::default(),
+            hidden: None,
+            written: Default::default(),
+            left: 0,
+        }
+    }
+}
+
+impl<'a, K: Eq + Hash, V> Iterator for ShardIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = match self.hidden {
+            None => self.base.next(),
+            Some(hidden) => self.base.find(|(key, _)| !hidden.contains(*key)),
+        }
+        .or_else(|| self.written.next())?;
+        self.left -= 1;
+        Some(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<K: Eq + Hash, V> ExactSizeIterator for ShardIter<'_, K, V> {}
+
+/// The entries of one slot for writing: the slot table's own shard, or what
+/// the map writes over it.
+enum ShardMut<'a, K, V> {
+    Held(&'a mut Shard<K, V>),
+    Over(Option<&'a Shard<K, V>>, &'a mut Delta<K, V>),
+}
+
+impl<'a, K: Eq + Hash + Clone, V: Clone> ShardMut<'a, K, V> {
+    fn get(&self, key: &K) -> Option<&V> {
+        match self {
+            Self::Held(shard) => shard.get(key),
+            Self::Over(base, delta) => delta.written.get(key).or_else(|| {
+                let value = base.as_ref()?.get(key)?;
+                (!delta.hidden.contains(key)).then_some(value)
+            }),
+        }
+    }
+
+    fn insert(self, key: K, value: V) -> Option<V> {
+        match self {
+            Self::Held(shard) => shard.insert(key, value),
+            Self::Over(base, Delta { written, hidden }) => match written.entry(key) {
+                Entry::Occupied(mut entry) => Some(entry.insert(value)),
+                Entry::Vacant(entry) => {
+                    let was = hidden.hide(base, entry.key()).map(|(_, was)| was.clone());
+                    entry.insert(value);
+                    was
+                }
+            },
+        }
+    }
+
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        match self {
+            Self::Held(shard) => shard.remove(key),
+            Self::Over(base, delta) => delta
+                .written
+                .remove(key)
+                .or_else(|| delta.hidden.hide(*base, key).map(|(_, was)| was.clone())),
+        }
+    }
+
+    /// Stores `value` at `key`, or removes the key.
+    fn set(&mut self, key: K, value: Option<V>) {
+        match (self, value) {
+            (Self::Held(shard), Some(value)) => {
+                shard.insert(key, value);
+            }
+            (Self::Held(shard), None) => {
+                shard.remove(&key);
+            }
+            (Self::Over(base, delta), value) => {
+                delta.hidden.hide(*base, &key);
+                match value {
+                    Some(value) => delta.written.insert(key, value),
+                    None => delta.written.remove(&key),
+                };
+            }
+        }
+    }
+
+    fn into_mut<Q>(self, key: &Q) -> Option<&'a mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        match self {
+            Self::Held(shard) => shard.get_mut(key),
+            Self::Over(base, Delta { written, hidden }) => {
+                if !written.contains_key(key) {
+                    let (key, value) = hidden.hide(base, key)?;
+                    written.insert(key.clone(), value.clone());
+                }
+                written.get_mut(key)
+            }
+        }
+    }
+
+    fn into_entry(self, key: K) -> Entry<'a, K, V> {
+        match self {
+            Self::Held(shard) => shard.entry(key),
+            Self::Over(base, Delta { written, hidden }) => match written.entry(key) {
+                Entry::Vacant(entry) => match hidden.hide(base, entry.key()) {
+                    Some((_, value)) => Entry::Occupied(entry.insert_entry(value.clone())),
+                    None => Entry::Vacant(entry),
+                },
+                occupied => occupied,
+            },
+        }
+    }
+
+    /// Every entry of the slot, writable.
+    fn into_whole(self) -> &'a mut Shard<K, V> {
+        match self {
+            Self::Held(shard) => shard,
+            Self::Over(base, delta) => delta.write_whole(base),
+        }
+    }
+
+    /// Takes in what `fork`, forked from `was`, changed, merging with `merge`
+    /// each key both sides changed. Returns whether a key both changed, to
+    /// other values, was refused or had no merge; the fork's value replaces
+    /// it. Every key both changed, to other values, goes to `both`.
+    fn take_in(
+        &mut self,
+        was: ShardView<'_, K, V>,
+        fork: Arc<Delta<K, V>>,
+        merge: Option<Merge<V>>,
+        mut both: Option<&mut Vec<K>>,
+    ) -> bool
+    where
+        V: PartialEq,
+    {
+        let mut removed = Vec::new();
+        was.list_removed_by(&fork, &mut removed);
+        let mut conflicted = false;
+        for (key, value) in owned(fork).written {
+            conflicted |= self.take_change(was, key, Some(value), merge, both.as_deref_mut());
+        }
+        for key in removed {
+            conflicted |= self.take_change(was, key, None, merge, both.as_deref_mut());
+        }
+        conflicted
+    }
+
+    /// Takes in `value`, what a fork of `was` left at `key`, as
+    /// [`Self::take_in`] does. Returns whether it conflicted.
+    fn take_change(
+        &mut self,
+        was: ShardView<'_, K, V>,
+        key: K,
+        value: Option<V>,
+        merge: Option<Merge<V>>,
+        both: Option<&mut Vec<K>>,
+    ) -> bool
+    where
+        V: PartialEq,
+    {
+        let before = was.get(&key);
+        if before == value.as_ref() {
+            return false;
+        }
+        let now = self.get(&key);
+        let identical = now == value.as_ref();
+        if now == before {
+            self.set(key, value);
+            return false;
+        }
+        if !identical && let Some(both) = both {
+            both.push(key.clone());
+        }
+        let Some(merge) = merge else {
+            if !identical {
+                self.set(key, value);
+            }
+            return !identical;
+        };
+        // Merged even when both wrote the same value: two tasks' equal
+        // sums are two changes.
+        let mut merged = self.remove(&key);
+        match merge(&mut merged, before, value.as_ref()) {
+            Ok(()) => {
+                self.set(key, merged);
+                false
+            }
+            Err(Conflict) => {
+                self.set(key, value);
+                !identical
+            }
+        }
+    }
+}
+
+/// The value `shared` holds, moved out when nothing else shares it.
+fn owned<T: Clone + Default>(mut shared: Arc<T>) -> T {
+    std::mem::take(Arc::make_mut(&mut shared))
+}
+
+/// What a fork wrote at one slot, as its place among the forks installed
+/// together and among everything they wrote.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Arrival {
+    slot: u32,
+    place: usize,
+    index: usize,
+}
+
+/// Sorts `arrivals` by slot, each slot's in fork order.
+fn sort_arrivals(arrivals: &mut [Arrival]) {
+    arrivals.sort_unstable();
+}
+
+/// How many of the first `arrivals` are at the slot of the first.
+fn at_one_slot(arrivals: &[Arrival]) -> usize {
+    arrivals
+        .iter()
+        .take_while(|arrival| arrival.slot == arrivals[0].slot)
+        .count()
+}
+
+/// Sorts `places` and drops the repeated ones.
+fn sort_places(places: &mut Vec<usize>) {
+    places.sort_unstable();
+    places.dedup();
+}
+
+/// How long a slot table that holds `at` is.
+fn table_len(at: usize) -> usize {
+    (at + 1).next_multiple_of(SLOT_CHUNK)
+}
+
+/// What an install finds at a slot several changes meet in, and what it
+/// leaves there.
+struct Meeting<K, V> {
+    slot: u32,
+    /// What the installing map holds written over its shard.
+    held: Option<Arc<Delta<K, V>>>,
+    /// What the forks wrote there, in fork order.
+    arrived: Vec<Option<Arc<Delta<K, V>>>>,
+    /// The places of those forks, then of the ones that conflicted.
+    places: Vec<usize>,
+    both: Vec<K>,
+}
+
+/// A slot whose shard takes in what was written over it.
+struct Folding<K, V> {
+    slot: usize,
+    shard: Option<Arc<Shard<K, V>>>,
+    delta: Option<Arc<Delta<K, V>>>,
+    /// The shard replaced whole.
+    replaced: Option<Arc<Shard<K, V>>>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> Folding<K, V> {
+    /// Takes `delta` into `shard`, in place when nothing else shares it. No
+    /// shard is left without an entry.
+    fn fold(&mut self) {
+        let Some(delta) = self.delta.take() else {
+            return;
+        };
+        let Delta { written, hidden } = owned(delta);
+        match (&mut self.shard, hidden) {
+            (Some(base), Hidden::Keys(hidden)) => {
+                let shard = Arc::make_mut(base);
+                for key in &hidden {
+                    if !written.contains_key(key) {
+                        shard.remove(key);
+                    }
+                }
+                for (key, value) in written {
+                    shard.insert(key, value);
+                }
+            }
+            (shard, _) => self.replaced = shard.replace(Arc::new(written)),
+        }
+        if self.shard.as_ref().is_some_and(|shard| shard.is_empty()) {
+            self.shard = None;
+        }
+    }
+
+    fn fold_here(folding: &mut [Self]) {
+        for slot in folding {
+            slot.fold();
+        }
+    }
+
+    /// [`Self::fold_here`], spread over worker threads when the `writes` to
+    /// fold are many.
+    fn fold_apart(folding: &mut [Self], writes: usize)
+    where
+        K: Send + Sync,
+        V: Send + Sync,
+    {
+        if writes < FOLDED_APART {
+            Self::fold_here(folding);
+        } else {
+            crate::par::for_each_mut(folding, Self::fold);
+        }
+    }
+}
 
 /// A map split into copy-on-write shards.
 ///
 /// Iteration visits shards in slot order (hash pages, then files by id) and
 /// each shard in its own table order; callers that need a stable order sort.
 ///
-/// A fork records each shard it writes in `dirty`, so [`Self::install`] takes
-/// its writes back in time proportional to the shards it touched. An install
-/// into a map whose slot table is shared keeps its shards in `dirty` too,
-/// until [`TaskFork::flatten`] folds them into the table.
+/// A fork keeps what it writes in `dirty`, as the entries it changed over
+/// the shard its slot table holds, so [`Self::install`] takes its writes back
+/// in time proportional to them. An install keeps what it takes in in `dirty`
+/// too, until [`TaskFork::flatten`] folds it into the slot table's shards.
 pub(crate) struct CowShards<K, V> {
     slots: Arc<[Option<Arc<Shard<K, V>>>]>,
-    dirty: FxHashMap<u32, Arc<Shard<K, V>>>,
+    dirty: DirtyMap<Arc<Delta<K, V>>>,
     forked: bool,
 }
 
@@ -237,7 +992,7 @@ impl<K, V> Default for CowShards<K, V> {
     fn default() -> Self {
         Self {
             slots: Arc::from(Vec::new()),
-            dirty: FxHashMap::default(),
+            dirty: DirtyMap::Empty,
             forked: false,
         }
     }
@@ -253,11 +1008,9 @@ impl<K, V> Clone for CowShards<K, V> {
     }
 }
 
-impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for CowShards<K, V> {
+impl<K: Eq + Hash + std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for CowShards<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_map()
-            .entries(self.shards().flat_map(|shard| shard.iter()))
-            .finish()
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 
@@ -271,24 +1024,15 @@ impl<K: ShardKey + Clone, V: Clone + PartialEq> PartialEq for CowShards<K, V> {
 }
 
 impl<K, V> CowShards<K, V> {
-    fn shard(&self, at: usize) -> Option<&Shard<K, V>> {
-        if !self.dirty.is_empty()
-            && let Some(shard) = self.dirty.get(&(at as u32))
-        {
-            return Some(shard);
+    fn shard(&self, at: usize) -> ShardView<'_, K, V> {
+        ShardView {
+            base: self.slots.get(at).and_then(Option::as_ref),
+            delta: if self.dirty.is_empty() {
+                None
+            } else {
+                self.dirty.get(&(at as u32))
+            },
         }
-        self.slots.get(at)?.as_deref()
-    }
-
-    fn shards(&self) -> impl Iterator<Item = &Shard<K, V>> {
-        (0..self.end()).filter_map(|at| self.shard(at))
-    }
-
-    /// Takes the shard at `at` out of a fork that is being installed.
-    fn take_held_shard(&mut self, at: usize) -> Option<Arc<Shard<K, V>>> {
-        self.dirty
-            .remove(&(at as u32))
-            .or_else(|| self.take_slot(at))
     }
 
     /// Takes the shard the slot table holds at `at`: moved out when the table
@@ -300,41 +1044,30 @@ impl<K, V> CowShards<K, V> {
         }
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.shards().flat_map(|shard| shard.iter())
-    }
-
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
-        self.iter().map(|(key, _)| key)
-    }
-
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, value)| value)
-    }
-
     fn end(&self) -> usize {
-        self.dirty
-            .keys()
-            .map(|slot| *slot as usize + 1)
-            .fold(self.slots.len(), usize::max)
+        let mut end = self.slots.len();
+        for (at, _) in self.dirty.iter() {
+            end = end.max(*at as usize + 1);
+        }
+        end
     }
 
     /// Whether no shard holds an entry; stops at the first that does.
     pub(crate) fn is_empty(&self) -> bool {
-        self.shards().all(|shard| shard.is_empty())
+        for at in 0..self.end() {
+            if self.shard(at).len() > 0 {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.shards().map(|shard| shard.len()).sum()
-    }
-
-    /// The entries held in `file_id`'s shard: every file-owned key of the file.
-    pub(crate) fn file_entries(&self, file_id: FileId) -> std::collections::hash_map::Iter<'_, K, V>
-    where
-        K: ShardKey,
-    {
-        self.shard(file_slot::<K>(file_id))
-            .map_or_else(Default::default, |shard| shard.iter())
+        let mut len = 0;
+        for at in 0..self.end() {
+            len += self.shard(at).len();
+        }
+        len
     }
 
     pub(crate) fn clear(&mut self) {
@@ -351,47 +1084,67 @@ impl<K, V> CowShards<K, V> {
         }
     }
 
-    /// The shard at `at` as it is held, behind its `Arc`.
-    fn held_shard(&self, at: usize) -> Option<&Arc<Shard<K, V>>> {
-        self.dirty
-            .get(&(at as u32))
-            .or_else(|| self.slots.get(at)?.as_ref())
-    }
-
     /// The slot table, grown to hold `at` and owned by this map alone.
     fn slots_mut(&mut self, at: usize) -> &mut [Option<Arc<Shard<K, V>>>] {
         if at >= self.slots.len() {
-            let len = (at + 1).next_multiple_of(SLOT_CHUNK);
+            let len = table_len(at);
             let mut grown = Vec::with_capacity(len);
-            grown.extend(self.slots.iter().cloned());
-            grown.resize(len, None);
+            grown.extend_from_slice(&self.slots);
+            grown.resize_with(len, Option::default);
             self.slots = Arc::from(grown);
         }
         Arc::make_mut(&mut self.slots)
     }
 }
 
-/// What an install replaced or left over: the shards and values a superstep
-/// no longer holds, freed on the drop thread.
-struct Replaced<K, V> {
-    shards: Vec<Arc<Shard<K, V>>>,
-    left: Vec<Shard<K, V>>,
-    values: Vec<V>,
-}
+impl<K: Eq + Hash, V> CowShards<K, V> {
+    pub(crate) fn iter(&self) -> Entries<'_, K, V> {
+        Entries {
+            map: self,
+            shards: 0..self.end(),
+            shard: ShardIter::default(),
+        }
+    }
 
-impl<K, V> Replaced<K, V> {
-    fn is_empty(&self) -> bool {
-        self.shards.is_empty() && self.left.is_empty() && self.values.is_empty()
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.iter().map(|(key, _)| key)
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+
+    /// The entries held in `file_id`'s shard: every file-owned key of the file.
+    pub(crate) fn file_entries(&self, file_id: FileId) -> ShardIter<'_, K, V>
+    where
+        K: ShardKey,
+    {
+        self.shard(file_slot::<K>(file_id)).iter()
     }
 }
 
-impl<K, V> Default for Replaced<K, V> {
-    fn default() -> Self {
-        Self {
-            shards: Vec::new(),
-            left: Vec::new(),
-            values: Vec::new(),
+/// The entries of a [`CowShards`], shard by shard.
+pub(crate) struct Entries<'a, K, V> {
+    map: &'a CowShards<K, V>,
+    /// The slots after `shard`'s.
+    shards: std::ops::Range<usize>,
+    shard: ShardIter<'a, K, V>,
+}
+
+impl<'a, K: Eq + Hash, V> Iterator for Entries<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(entry) = self.shard.next() {
+                return Some(entry);
+            }
+            self.shard = self.map.shard(self.shards.next()?).iter();
         }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.shard.left, None)
     }
 }
 
@@ -399,12 +1152,15 @@ impl<K, V> Default for Replaced<K, V> {
 /// that let go of it. Bounded so a burst of edits cannot pile up unbounded
 /// replaced shards in memory; overflow drops inline on the caller.
 pub(crate) fn drop_apart<T: Send + 'static>(garbage: T) {
-    type Garbage = Box<dyn Send>;
+    drop_boxed_apart(Box::new(garbage));
+}
+
+fn drop_boxed_apart(garbage: Box<dyn Send>) {
     const DROP_QUEUE_CAP: usize = 64;
-    static DROPS: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Garbage>>> =
+    static DROPS: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Box<dyn Send>>>> =
         std::sync::OnceLock::new();
     let drops = DROPS.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Garbage>(DROP_QUEUE_CAP);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Box<dyn Send>>(DROP_QUEUE_CAP);
         std::thread::Builder::new()
             .name("index-drops".into())
             .spawn(move || receiver.into_iter().for_each(drop))
@@ -412,125 +1168,59 @@ pub(crate) fn drop_apart<T: Send + 'static>(garbage: T) {
             .map(|_| sender)
     });
     if let Some(drops) = drops {
-        let _ = drops.try_send(Box::new(garbage));
+        let _ = drops.try_send(garbage);
     }
 }
 
 impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + Sync + 'static>
     CowShards<K, V>
 {
-    /// The slots `fork`, a fork of `frozen`, may have changed: the shards it
-    /// wrote, or every slot when it was replaced or cleared whole.
-    fn forked_slots(frozen: &Self, fork: &Self) -> Vec<usize> {
+    /// What `fork`, a fork of `frozen`, wrote, by slot. A fork that was
+    /// replaced or cleared whole wrote every slot whole.
+    fn deltas(frozen: &Self, mut fork: Self) -> Vec<(u32, Arc<Delta<K, V>>)> {
+        let mut deltas = Vec::new();
         if Arc::ptr_eq(&fork.slots, &frozen.slots) {
-            return fork.dirty.keys().map(|at| *at as usize).collect();
+            for (at, delta) in fork.dirty {
+                if !frozen.wrote_same(at, &delta) {
+                    deltas.push((at, delta));
+                }
+            }
+            return deltas;
         }
-        (0..frozen.end().max(fork.end())).collect()
+        for at in 0..frozen.end().max(fork.end()) {
+            if !frozen.shard(at).same(&fork.shard(at)) {
+                let delta = Delta {
+                    written: fork.take_shard(at).unwrap_or_default(),
+                    hidden: Hidden::All,
+                };
+                deltas.push((at as u32, Arc::new(delta)));
+            }
+        }
+        deltas
     }
 
-    /// Takes in what `fork`, a fork of `frozen`, changed: a shard nothing
-    /// else changed since is taken whole, any other key by key. Returns
-    /// whether `self` had changed a key since that `fork` changed too, to
-    /// another value; the fork's value replaces it.
+    /// Whether what this map wrote over the shard at `at` is `delta` itself.
+    fn wrote_same(&self, at: u32, delta: &Arc<Delta<K, V>>) -> bool {
+        matches!(self.dirty.get(&at), Some(held) if Arc::ptr_eq(held, delta))
+    }
+
+    /// Takes in what `fork`, a fork of `frozen`, changed: what it wrote over
+    /// a shard nothing else changed since is taken whole, any other key by
+    /// key. Returns whether `self` had changed a key since that `fork`
+    /// changed too, to another value; the fork's value replaces it.
     pub(crate) fn install(&mut self, frozen: &Self, fork: Self) -> bool {
         self.install_with(frozen, fork, None)
     }
 
     /// [`Self::install`], merging with `merge` each key both `self` and
-    /// `fork` changed; only a key `merge` refuses conflicts. The fork's
-    /// shards are taken, not copied.
-    fn install_with(&mut self, frozen: &Self, mut fork: Self, merge: Option<Merge<V>>) -> bool {
-        let mut conflicted = false;
-        let mut replaced = Replaced::default();
-        for at in Self::forked_slots(frozen, &fork) {
-            let was = frozen.held_shard(at);
-            if same_shard(was, fork.held_shard(at)) {
-                continue;
-            }
-            let forked = fork.take_held_shard(at);
-            if same_shard(was, self.held_shard(at)) {
-                replaced.shards.extend(self.place_shard(at, forked));
-                continue;
-            }
-            let was = was.map(|was| &**was);
-            let mut forked = forked.map(Arc::unwrap_or_clone).unwrap_or_default();
-            let removed = was
-                .into_iter()
-                .flat_map(|was| was.keys())
-                .filter(|key| !forked.contains_key(*key))
-                .cloned()
-                .collect::<Vec<_>>();
-            let target = self.install_shard_mut(at);
-            for (key, value) in forked.drain() {
-                let before = was.and_then(|was| was.get(&key));
-                if before == Some(&value) {
-                    continue;
-                }
-                let now = target.get(&key);
-                let identical = now == Some(&value);
-                let value = if now == before {
-                    Some(value)
-                } else if let Some(merge) = merge {
-                    // Merged even when both wrote the same value: two tasks'
-                    // equal sums are two changes.
-                    let mut merged = target.remove(&key);
-                    match merge(&mut merged, before, Some(&value)) {
-                        Ok(()) => merged,
-                        Err(Conflict) => {
-                            conflicted |= !identical;
-                            replaced.values.extend(merged);
-                            Some(value)
-                        }
-                    }
-                } else if identical {
-                    continue;
-                } else {
-                    conflicted = true;
-                    Some(value)
-                };
-                replaced.values.extend(match value {
-                    Some(value) => target.insert(key, value),
-                    None => target.remove(&key),
-                });
-            }
-            for key in removed {
-                let before = was.and_then(|was| was.get(&key));
-                let now = target.get(&key);
-                let identical = now.is_none();
-                let value = if now == before {
-                    None
-                } else if let Some(merge) = merge {
-                    let mut merged = target.remove(&key);
-                    match merge(&mut merged, before, None) {
-                        Ok(()) => merged,
-                        Err(Conflict) => {
-                            conflicted |= !identical;
-                            replaced.values.extend(merged);
-                            None
-                        }
-                    }
-                } else if identical {
-                    continue;
-                } else {
-                    conflicted = true;
-                    None
-                };
-                replaced.values.extend(match value {
-                    Some(value) => target.insert(key, value),
-                    None => target.remove(&key),
-                });
-            }
-            replaced.left.push(forked);
-        }
-        if !replaced.is_empty() {
-            drop_apart(replaced);
-        }
-        conflicted
+    /// `fork` changed; only a key `merge` refuses conflicts.
+    fn install_with(&mut self, frozen: &Self, fork: Self, merge: Option<Merge<V>>) -> bool {
+        !self.install_all(frozen, vec![(0, fork)], merge).is_empty()
     }
 
     /// [`Self::install_with`] of each of `forks`, a fork of `frozen` each
-    /// with its place, in order. While installs write apart, the shards run
-    /// on worker threads, each taking the forks that changed it in order, as
+    /// with its place, in order. The shards several changes meet in run on
+    /// worker threads, each taking the forks that changed it in order, as
     /// installing the forks one after another does: no shard's install reads
     /// another's. Returns the places of the forks that conflicted.
     fn install_all(
@@ -539,294 +1229,143 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
         forks: Vec<(usize, Self)>,
         merge: Option<Merge<V>>,
     ) -> Vec<usize> {
-        use rayon::prelude::*;
-        if forks.len() < 2 || !self.writes_apart() {
-            return forks
-                .into_iter()
-                .filter_map(|(place, fork)| self.install_with(frozen, fork, merge).then_some(place))
-                .collect();
-        }
-        let cap: usize = forks
-            .iter()
-            .map(|(_, fork)| {
-                if Arc::ptr_eq(&fork.slots, &frozen.slots) {
-                    fork.dirty.len()
-                } else {
-                    frozen.end().max(fork.end())
-                }
-            })
-            .sum();
-        let mut entries = Vec::with_capacity(cap);
-        for (place, mut fork) in forks {
-            if Arc::ptr_eq(&fork.slots, &frozen.slots) {
-                for (at, shard) in fork.dirty.drain() {
-                    let at = at as usize;
-                    if !same_shard(frozen.held_shard(at), Some(&shard)) {
-                        entries.push((at, place, Some(shard)));
-                    }
-                }
-            } else {
-                for at in 0..frozen.end().max(fork.end()) {
-                    if !same_shard(frozen.held_shard(at), fork.held_shard(at)) {
-                        entries.push((at, place, fork.take_held_shard(at)));
-                    }
-                }
-            }
-        }
-        if entries.is_empty() {
-            return Vec::new();
-        }
-        entries.sort_unstable_by_key(|(at, place, _)| (*at, *place));
-        let mut shards: Vec<(
-            usize,
-            Option<Arc<Shard<K, V>>>,
-            Vec<(usize, Option<Arc<Shard<K, V>>>)>,
-        )> = Vec::new();
-        let mut replaced = Replaced::default();
-        let mut iter = entries.into_iter().peekable();
-        while let Some((at, place, shard)) = iter.next() {
-            let next_same = iter.peek().is_some_and(|(next_at, _, _)| *next_at == at);
-            if !next_same && same_shard(frozen.held_shard(at), self.held_shard(at)) {
-                replaced.shards.extend(self.place_shard(at, shard));
-                continue;
-            }
-            let mut group = Vec::with_capacity(if next_same { 2 } else { 1 });
-            group.push((place, shard));
-            while let Some((_, place, shard)) = iter.next_if(|(next_at, _, _)| *next_at == at) {
-                group.push((place, shard));
-            }
-            shards.push((at, self.take_held_shard(at), group));
-        }
-        let mut conflicted = Vec::new();
-        if !shards.is_empty() {
-            let installed = shards
-                .into_par_iter()
-                .map(|(at, held, forked)| {
-                    (
-                        at,
-                        Self::install_shard(frozen.held_shard(at), held, forked, merge),
-                    )
-                })
-                .collect::<Vec<_>>();
-            for (at, (shard, conflicts, shard_replaced)) in installed {
-                self.dirty.insert(at as u32, shard);
-                conflicted.extend(conflicts);
-                replaced.shards.extend(shard_replaced.shards);
-                replaced.left.extend(shard_replaced.left);
-                replaced.values.extend(shard_replaced.values);
-            }
-        }
-        if !replaced.is_empty() {
-            drop_apart(replaced);
-        }
-        if conflicted.len() > 1 {
-            conflicted.sort_unstable();
-            conflicted.dedup();
-        }
-        conflicted
+        self.install_each(frozen, forks, merge, false).0
     }
 
-    /// Installs each of `forked`, the shards forks of `frozen` left at one
-    /// slot with their places, in order, into `held`, the shard the slot
-    /// holds, as [`Self::install_with`] does while installs write apart.
-    /// Returns the shard left held, the places that conflicted and what the
-    /// installs replaced.
-    #[allow(clippy::type_complexity)]
-    fn install_shard(
-        was: Option<&Arc<Shard<K, V>>>,
-        mut held: Option<Arc<Shard<K, V>>>,
-        forked: Vec<(usize, Option<Arc<Shard<K, V>>>)>,
-        merge: Option<Merge<V>>,
-    ) -> (Arc<Shard<K, V>>, Vec<usize>, Replaced<K, V>) {
-        let mut conflicted = Vec::new();
-        let mut replaced = Replaced::default();
-        for (place, forked) in forked {
-            if same_shard(was, held.as_ref()) {
-                replaced
-                    .shards
-                    .extend(held.replace(forked.unwrap_or_default()));
-                continue;
-            }
-            let mut fork_conflicted = false;
-            if let Some(was) = was.map(|was| &**was) {
-                let target = Arc::make_mut(held.get_or_insert_with(Default::default));
-                let forked_ref = forked.as_deref();
-                let mut matched_in_was = 0usize;
-                if let Some(forked_map) = forked_ref {
-                    for (key, value) in forked_map {
-                        let before = was.get(key);
-                        if before.is_some() {
-                            matched_in_was += 1;
-                        }
-                        if before == Some(value) {
-                            continue;
-                        }
-                        let now = target.get(key);
-                        let identical = now == Some(value);
-                        let next_value = if now == before {
-                            Some(value.clone())
-                        } else if let Some(merge) = merge {
-                            // Merged even when both wrote the same value: two tasks'
-                            // equal sums are two changes.
-                            let mut merged = target.remove(key);
-                            match merge(&mut merged, before, Some(value)) {
-                                Ok(()) => merged,
-                                Err(Conflict) => {
-                                    fork_conflicted |= !identical;
-                                    replaced.values.extend(merged);
-                                    Some(value.clone())
-                                }
-                            }
-                        } else if identical {
-                            continue;
-                        } else {
-                            fork_conflicted = true;
-                            Some(value.clone())
-                        };
-                        replaced.values.extend(match next_value {
-                            Some(value) => target.insert(key.clone(), value),
-                            None => target.remove(key),
-                        });
-                    }
-                }
-                if matched_in_was < was.len() {
-                    for (key, before) in was {
-                        if forked_ref.is_some_and(|s| s.contains_key(key)) {
-                            continue;
-                        }
-                        let before = Some(before);
-                        let now = target.get(key);
-                        let identical = now.is_none();
-                        let next_value = if now == before {
-                            None
-                        } else if let Some(merge) = merge {
-                            let mut merged = target.remove(key);
-                            match merge(&mut merged, before, None) {
-                                Ok(()) => merged,
-                                Err(Conflict) => {
-                                    fork_conflicted |= !identical;
-                                    replaced.values.extend(merged);
-                                    None
-                                }
-                            }
-                        } else if identical {
-                            continue;
-                        } else {
-                            fork_conflicted = true;
-                            None
-                        };
-                        replaced.values.extend(match next_value {
-                            Some(value) => target.insert(key.clone(), value),
-                            None => target.remove(key),
-                        });
-                    }
-                }
-                replaced.shards.extend(forked);
-            } else {
-                let mut forked = forked.map(Arc::unwrap_or_clone).unwrap_or_default();
-                let target = Arc::make_mut(held.get_or_insert_with(Default::default));
-                for (key, value) in forked.drain() {
-                    let now = target.get(&key);
-                    let identical = now == Some(&value);
-                    let next_value = if now.is_none() {
-                        Some(value)
-                    } else if let Some(merge) = merge {
-                        let mut merged = target.remove(&key);
-                        match merge(&mut merged, None, Some(&value)) {
-                            Ok(()) => merged,
-                            Err(Conflict) => {
-                                fork_conflicted |= !identical;
-                                replaced.values.extend(merged);
-                                Some(value)
-                            }
-                        }
-                    } else if identical {
-                        continue;
-                    } else {
-                        fork_conflicted = true;
-                        Some(value)
-                    };
-                    replaced.values.extend(match next_value {
-                        Some(value) => target.insert(key, value),
-                        None => target.remove(&key),
-                    });
-                }
-                replaced.left.push(forked);
-            }
-            if fork_conflicted {
-                conflicted.push(place);
-            }
+    /// [`Self::install_all`] of `forks` whose changes the owner rebuilds
+    /// where they meet: keeps the first value of a key several changed, and
+    /// returns each key a fork changed that the map had changed before it, to
+    /// another value.
+    pub(crate) fn install_rebuilt(&mut self, frozen: &Self, forks: Vec<Self>) -> Vec<K> {
+        let mut placed = Vec::with_capacity(forks.len());
+        for fork in forks {
+            placed.push((placed.len(), fork));
         }
-        (held.unwrap_or_default(), conflicted, replaced)
+        let (conflicted, both) = self.install_each(frozen, placed, Some(rebuilt), true);
+        debug_assert!(conflicted.is_empty(), "a rebuilt value never conflicts");
+        both
     }
 
-    /// Whether writes go to `dirty`: a fork's always, and an installing
-    /// map's while its slot table is shared, so the table is not copied.
-    fn writes_apart(&self) -> bool {
-        self.forked || Arc::strong_count(&self.slots) > 1
-    }
-
-    /// Puts `shard` at `at` for an install, returning the shard it replaces.
-    fn place_shard(
+    /// [`Self::install_all`], and with `list_both` the keys
+    /// [`Self::install_rebuilt`] returns.
+    fn install_each(
         &mut self,
-        at: usize,
-        shard: Option<Arc<Shard<K, V>>>,
-    ) -> Option<Arc<Shard<K, V>>> {
-        if self.writes_apart() {
-            self.dirty.insert(at as u32, shard.unwrap_or_default())
-        } else {
-            let kept = self.dirty.remove(&(at as u32));
-            std::mem::replace(&mut self.slots_mut(at)[at], shard).or(kept)
+        frozen: &Self,
+        forks: Vec<(usize, Self)>,
+        merge: Option<Merge<V>>,
+        list_both: bool,
+    ) -> (Vec<usize>, Vec<K>) {
+        let mut arrivals = Vec::new();
+        let mut deltas = Vec::new();
+        for (place, fork) in forks {
+            for (slot, delta) in Self::deltas(frozen, fork) {
+                arrivals.push(Arrival {
+                    slot,
+                    place,
+                    index: deltas.len(),
+                });
+                deltas.push(Some(delta));
+            }
         }
-    }
-
-    /// The shard at `at` for an install to write.
-    fn install_shard_mut(&mut self, at: usize) -> &mut Shard<K, V> {
-        if !self.writes_apart() {
-            return self.shard_mut(at);
+        sort_arrivals(&mut arrivals);
+        let mut meetings = Vec::new();
+        let mut left = arrivals.as_slice();
+        while let Some(&Arrival { slot, index, .. }) = left.first() {
+            let (here, after) = left.split_at(at_one_slot(left));
+            left = after;
+            let at = slot as usize;
+            if here.len() == 1 && self.shard(at).same(&frozen.shard(at)) {
+                if let Some(delta) = deltas[index].take() {
+                    self.dirty.insert(slot, delta);
+                }
+                continue;
+            }
+            let mut meeting = Meeting {
+                slot,
+                held: self.dirty.remove(&slot),
+                arrived: Vec::with_capacity(here.len()),
+                places: Vec::with_capacity(here.len()),
+                both: Vec::new(),
+            };
+            for arrival in here {
+                meeting.arrived.push(deltas[arrival.index].take());
+                meeting.places.push(arrival.place);
+            }
+            meetings.push(meeting);
+        }
+        let mut conflicted = Vec::new();
+        let mut both = Vec::new();
+        if meetings.is_empty() {
+            return (conflicted, both);
         }
         let slots = &self.slots;
-        let shard = self
-            .dirty
-            .entry(at as u32)
-            .or_insert_with(|| slots.get(at).cloned().flatten().unwrap_or_default());
-        Arc::make_mut(shard)
+        crate::par::for_each_mut(&mut meetings, |meeting| {
+            let at = meeting.slot as usize;
+            let base = slots.get(at).and_then(Option::as_ref);
+            Self::install_meeting(frozen.shard(at), base, meeting, merge, list_both);
+        });
+        for meeting in meetings {
+            if let Some(delta) = meeting.held {
+                self.dirty.insert(meeting.slot, delta);
+            }
+            conflicted.extend_from_slice(&meeting.places);
+            both.extend(meeting.both);
+        }
+        sort_places(&mut conflicted);
+        (conflicted, both)
     }
-}
 
-impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + Sync + 'static>
-    CowShards<K, V>
-{
+    /// Takes what forks of `was` wrote at the slot of `meeting`, in order,
+    /// into what the installing map holds written over `base` there, leaving
+    /// the places of those that conflicted.
+    fn install_meeting(
+        was: ShardView<'_, K, V>,
+        base: Option<&Arc<Shard<K, V>>>,
+        meeting: &mut Meeting<K, V>,
+        merge: Option<Merge<V>>,
+        list_both: bool,
+    ) {
+        let Meeting {
+            held,
+            arrived,
+            places,
+            both,
+            ..
+        } = meeting;
+        let mut conflicts = 0;
+        for at in 0..arrived.len() {
+            let Some(delta) = arrived[at].take() else {
+                continue;
+            };
+            let now = ShardView {
+                base,
+                delta: held.as_ref(),
+            };
+            if was.same(&now) {
+                *held = Some(delta);
+                continue;
+            }
+            let over = Arc::make_mut(held.get_or_insert_default());
+            let mut target = ShardMut::Over(base.map(|base| &**base), over);
+            if target.take_in(was, delta, merge, list_both.then_some(&mut *both)) {
+                places[conflicts] = places[at];
+                conflicts += 1;
+            }
+        }
+        places.truncate(conflicts);
+    }
+
     /// The keys `fork`, a fork of `frozen`, changed.
     pub(crate) fn changed_keys(frozen: &Self, fork: &Self) -> Vec<K> {
         let mut keys = Vec::new();
-        for at in Self::forked_slots(frozen, fork) {
-            let f = frozen.held_shard(at);
-            let s = fork.held_shard(at);
-            if same_shard(f, s) {
-                continue;
-            }
-            let mut matched_in_frozen = 0usize;
-            if let Some(shard) = s {
-                for (key, value) in shard.iter() {
-                    let before = f.and_then(|frozen| frozen.get(key));
-                    if before.is_some() {
-                        matched_in_frozen += 1;
-                    }
-                    if before != Some(value) {
-                        keys.push(key.clone());
-                    }
+        for (at, delta) in Self::deltas(frozen, fork.clone()) {
+            let was = frozen.shard(at as usize);
+            for (key, value) in delta.written.iter() {
+                if was.get(key) != Some(value) {
+                    keys.push(key.clone());
                 }
             }
-            if let Some(frozen_shard) = f
-                && matched_in_frozen < frozen_shard.len()
-            {
-                for key in frozen_shard.keys() {
-                    if !s.is_some_and(|shard| shard.contains_key(key)) {
-                        keys.push(key.clone());
-                    }
-                }
-            }
+            was.list_removed_by(&delta, &mut keys);
         }
         keys
     }
@@ -844,70 +1383,92 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
     }
 }
 
-fn same_shard<K, V>(a: Option<&Arc<Shard<K, V>>>, b: Option<&Arc<Shard<K, V>>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
-        _ => false,
-    }
-}
+/// How many writes [`TaskFork::flatten`] folds before it spreads them over
+/// worker threads.
+const FOLDED_APART: usize = 2048;
 
-impl<K: Clone, V: Clone> CowShards<K, V> {
-    fn shard_mut(&mut self, at: usize) -> &mut Shard<K, V> {
-        if !self.forked && !self.dirty.contains_key(&(at as u32)) {
-            return Arc::make_mut(self.slots_mut(at)[at].get_or_insert_with(Default::default));
+impl<K: Eq + Hash + Clone, V: Clone> CowShards<K, V> {
+    /// Takes the entries at `at` out of the map.
+    fn take_shard(&mut self, at: usize) -> Option<Shard<K, V>> {
+        let mut shard = self.take_slot(at);
+        if let Some(delta) = self.dirty.remove(&(at as u32)) {
+            let mut folding = Folding {
+                slot: at,
+                shard,
+                delta: Some(delta),
+                replaced: None,
+            };
+            folding.fold();
+            shard = folding.shard;
         }
-        let slots = &self.slots;
-        let shard = self
-            .dirty
-            .entry(at as u32)
-            .or_insert_with(|| slots.get(at).cloned().flatten().unwrap_or_default());
-        Arc::make_mut(shard)
+        shard.map(owned)
     }
 
-    /// Folds the shards an install kept in `dirty` into the slot table,
-    /// returning the shards they replace.
-    fn fold_dirty(&mut self) -> Vec<Arc<Shard<K, V>>> {
+    fn shard_mut(&mut self, at: usize) -> ShardMut<'_, K, V> {
+        if !self.forked && !self.dirty.contains_key(&(at as u32)) {
+            let shard = self.slots_mut(at)[at].get_or_insert_with(Default::default);
+            return ShardMut::Held(Arc::make_mut(shard));
+        }
+        let base = self.slots.get(at).and_then(Option::as_deref);
+        let delta = Arc::make_mut(self.dirty.get_or_insert_default(at as u32));
+        ShardMut::Over(base, delta)
+    }
+
+    /// Folds what was written apart into the slot table with `fold_all`,
+    /// which is told how many writes it folds. Returns the shards it replaces
+    /// whole.
+    fn fold_dirty(&mut self, fold_all: fn(&mut [Folding<K, V>], usize)) -> Vec<Arc<Shard<K, V>>> {
         if self.forked || self.dirty.is_empty() {
             return Vec::new();
         }
-        let mut replaced = Vec::with_capacity(self.dirty.len());
-        for (at, shard) in std::mem::take(&mut self.dirty) {
-            let at = at as usize;
-            let shard = (!shard.is_empty()).then_some(shard);
-            replaced.extend(std::mem::replace(&mut self.slots_mut(at)[at], shard));
+        let mut end = 0;
+        let mut writes = 0;
+        for (at, delta) in self.dirty.iter() {
+            end = end.max(*at as usize);
+            writes += delta.written.len();
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let slots = self.slots_mut(end);
+        let mut folding = Vec::new();
+        for (at, delta) in dirty {
+            let slot = at as usize;
+            folding.push(Folding {
+                slot,
+                shard: slots[slot].take(),
+                delta: Some(delta),
+                replaced: None,
+            });
+        }
+        fold_all(&mut folding, writes);
+        let mut replaced = Vec::new();
+        for folded in folding {
+            slots[folded.slot] = folded.shard;
+            replaced.extend(folded.replaced);
         }
         replaced
     }
 
     /// Makes every non-empty shard writable and returns their slots in order.
     fn writable_shards(&mut self) -> Vec<&mut Shard<K, V>> {
-        drop(self.fold_dirty());
-        let populated: Vec<usize> = (0..self.end())
-            .filter(|at| self.shard(*at).is_some_and(|shard| !shard.is_empty()))
-            .collect();
-        for &at in &populated {
-            self.shard_mut(at);
+        self.fold_dirty(|folding, _| Folding::fold_here(folding));
+        let end = self.end();
+        for at in 0..end {
+            if self.shard(at).len() > 0 {
+                self.shard_mut(at).into_whole();
+            }
         }
-        let Self {
-            slots,
-            dirty,
-            forked,
-        } = self;
-        let mut shards: Vec<(usize, &mut Shard<K, V>)> = if *forked {
-            dirty
-                .iter_mut()
-                .filter_map(|(at, shard)| Some((*at as usize, Arc::get_mut(shard)?)))
-                .collect()
-        } else {
-            Arc::get_mut(slots)
-                .into_iter()
-                .flat_map(|slots| slots.iter_mut().enumerate())
-                .filter_map(|(at, shard)| Some((at, Arc::get_mut(shard.as_mut()?)?)))
-                .collect()
-        };
-        shards.sort_unstable_by_key(|(at, _)| *at);
-        shards.into_iter().map(|(_, shard)| shard).collect()
+        let mut shards = Vec::new();
+        shards.resize_with(end, || None);
+        if self.forked {
+            for (at, delta) in self.dirty.iter_mut() {
+                shards[*at as usize] = Arc::get_mut(delta).map(|delta| &mut delta.written);
+            }
+        } else if let Some(slots) = Arc::get_mut(&mut self.slots) {
+            for (at, shard) in slots.iter_mut().enumerate() {
+                shards[at] = shard.as_mut().and_then(Arc::get_mut);
+            }
+        }
+        shards.into_iter().flatten().collect()
     }
 
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
@@ -926,36 +1487,37 @@ impl<K: Clone, V: Clone> CowShards<K, V> {
 /// A borrowed form of a key must land in the key's own shard, which holds for
 /// the identity borrow and for workspace keys hashed by value.
 impl<K: ShardKey + Clone, V: Clone> CowShards<K, V> {
+    #[inline]
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        self.shard(slot_of(key))?.get(key)
+        let (at, hash) = slot_and_hash(key);
+        self.shard(at).get_with_hash(key, hash)
     }
 
+    #[inline]
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        self.shard(slot_of(key))
-            .is_some_and(|shard| shard.contains_key(key))
+        let (at, hash) = slot_and_hash(key);
+        self.shard(at).contains_key_with_hash(key, hash)
     }
 
-    /// The shard holding `key` for writing, or `None` when it cannot hold it.
-    /// A fork copies the shard only when the key is there.
-    fn holding_shard_mut<Q>(&mut self, key: &Q) -> Option<&mut Shard<K, V>>
+    /// The shard holding `key` for writing, or `None` when it is not there: a
+    /// shard shared with another index is written over only to change it.
+    fn holding_shard_mut<Q>(&mut self, key: &Q) -> Option<ShardMut<'_, K, V>>
     where
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        let at = slot_of(key);
-        let shard = self.shard(at)?;
-        if self.forked && !shard.contains_key(key) {
-            return None;
-        }
-        Some(self.shard_mut(at))
+        let (at, hash) = slot_and_hash(key);
+        self.shard(at)
+            .contains_key_with_hash(key, hash)
+            .then(|| self.shard_mut(at))
     }
 
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -963,7 +1525,7 @@ impl<K: ShardKey + Clone, V: Clone> CowShards<K, V> {
         K: Borrow<Q>,
         Q: ShardKey + ?Sized,
     {
-        self.holding_shard_mut(key)?.get_mut(key)
+        self.holding_shard_mut(key)?.into_mut(key)
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
@@ -979,7 +1541,7 @@ impl<K: ShardKey + Clone, V: Clone> CowShards<K, V> {
     }
 
     pub(crate) fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        self.shard_mut(slot_of(&key)).entry(key)
+        self.shard_mut(slot_of(&key)).into_entry(key)
     }
 }
 
@@ -1001,16 +1563,13 @@ impl<K: ShardKey + Clone, V: Clone> FromIterator<(K, V)> for CowShards<K, V> {
     }
 }
 
-impl<K: Clone, V: Clone> IntoIterator for CowShards<K, V> {
+impl<K: Eq + Hash + Clone, V: Clone> IntoIterator for CowShards<K, V> {
     type Item = (K, V);
     type IntoIter = std::iter::Flatten<std::vec::IntoIter<Shard<K, V>>>;
 
     fn into_iter(mut self) -> Self::IntoIter {
         let end = self.end();
-        let shards: Vec<Shard<K, V>> = (0..end)
-            .filter_map(|at| self.take_held_shard(at))
-            .map(Arc::unwrap_or_clone)
-            .collect();
+        let shards: Vec<Shard<K, V>> = (0..end).filter_map(|at| self.take_shard(at)).collect();
         shards.into_iter().flatten()
     }
 }
@@ -1036,7 +1595,7 @@ where
     }
 }
 
-impl<'a, K: Clone, V: Clone> IntoIterator for &'a mut CowShards<K, V> {
+impl<'a, K: Eq + Hash + Clone, V: Clone> IntoIterator for &'a mut CowShards<K, V> {
     type Item = (&'a K, &'a mut V);
     type IntoIter = Box<dyn Iterator<Item = (&'a K, &'a mut V)> + 'a>;
 
@@ -1045,7 +1604,7 @@ impl<'a, K: Clone, V: Clone> IntoIterator for &'a mut CowShards<K, V> {
     }
 }
 
-impl<'a, K, V> IntoIterator for &'a CowShards<K, V> {
+impl<'a, K: Eq + Hash, V> IntoIterator for &'a CowShards<K, V> {
     type Item = (&'a K, &'a V);
     type IntoIter = Box<dyn Iterator<Item = (&'a K, &'a V)> + 'a>;
 
@@ -1070,13 +1629,13 @@ impl<K> Default for CowShardSet<K> {
     }
 }
 
-impl<K: std::fmt::Debug> std::fmt::Debug for CowShardSet<K> {
+impl<K: Eq + Hash + std::fmt::Debug> std::fmt::Debug for CowShardSet<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_set().entries(self.iter()).finish()
     }
 }
 
-impl<K> CowShardSet<K> {
+impl<K: Eq + Hash> CowShardSet<K> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &K> {
         self.0.keys()
     }
@@ -1142,7 +1701,7 @@ impl<K: ShardKey + Clone + Send + Sync + 'static> TaskFork for CowShardSet<K> {
     }
 }
 
-impl<'a, K> IntoIterator for &'a CowShardSet<K> {
+impl<'a, K: Eq + Hash> IntoIterator for &'a CowShardSet<K> {
     type Item = &'a K;
     type IntoIter = Box<dyn Iterator<Item = &'a K> + 'a>;
 
@@ -1160,7 +1719,7 @@ impl<'a, K> IntoIterator for &'a CowShardSet<K> {
 /// file's slot in `dirty` without copying any other file's value.
 pub(crate) struct CowFileMap<V> {
     slots: Arc<Vec<Option<Arc<V>>>>,
-    dirty: FxHashMap<u32, Option<Arc<V>>>,
+    dirty: DirtyMap<Option<Arc<V>>>,
     forked: bool,
 }
 
@@ -1168,7 +1727,7 @@ impl<V> Default for CowFileMap<V> {
     fn default() -> Self {
         Self {
             slots: Arc::new(Vec::new()),
-            dirty: FxHashMap::default(),
+            dirty: DirtyMap::Empty,
             forked: false,
         }
     }
@@ -1282,13 +1841,14 @@ impl<V> CowFileMap<V> {
             let slots = Arc::get_mut(&mut self.slots)?;
             return slots.get_mut(id as usize)?.as_mut().map(Arc::make_mut);
         }
-        match self.dirty.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut().as_mut().map(Arc::make_mut),
-            Entry::Vacant(entry) => {
-                let current = self.slots.get(id as usize)?.as_ref()?.clone();
-                entry.insert(Some(current)).as_mut().map(Arc::make_mut)
-            }
+        if !self.dirty.contains_key(&id) {
+            let current = self.slots.get(id as usize)?.as_ref()?.clone();
+            self.dirty.insert(id, Some(current));
         }
+        self.dirty
+            .get_or_insert_with(id, || None)
+            .as_mut()
+            .map(Arc::make_mut)
     }
 
     pub(crate) fn get_or_insert_with(&mut self, file_id: FileId, f: impl FnOnce() -> V) -> &mut V
@@ -1305,17 +1865,10 @@ impl<V> CowFileMap<V> {
             let slot = slots[idx].get_or_insert_with(|| Arc::new(f()));
             return Arc::make_mut(slot);
         }
-        let slot = match self.dirty.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let current = self
-                    .slots
-                    .get(id as usize)
-                    .and_then(|s| s.as_ref())
-                    .cloned();
-                entry.insert(current)
-            }
-        };
+        let slots = &self.slots;
+        let slot = self.dirty.get_or_insert_with(id, || {
+            slots.get(id as usize).and_then(|s| s.as_ref()).cloned()
+        });
         Arc::make_mut(slot.get_or_insert_with(|| Arc::new(f())))
     }
 
@@ -1343,6 +1896,25 @@ impl<V> CowFileMap<V> {
             }
         }
         replaced
+    }
+}
+
+impl<V: PartialEq> PartialEq for CowFileMap<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<V: PartialEq> CowFileMap<V> {
+    /// The files whose value differs from the one `before` holds, in order.
+    pub(crate) fn changed_files(&self, before: &Self) -> Vec<FileId> {
+        (0..self.end().max(before.end()) as u32)
+            .filter(|id| {
+                let (now, was) = (self.held(*id), before.held(*id));
+                !opt_arc_ptr_eq(now, was) && now != was
+            })
+            .map(FileId::new)
+            .collect()
     }
 }
 
@@ -1525,13 +2097,15 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
     }
 
     fn wrote(&self, frozen: &Self) -> bool {
-        !Arc::ptr_eq(&self.slots, &frozen.slots)
-            || self.dirty.iter().any(|(at, shard)| {
-                !frozen
-                    .dirty
-                    .get(at)
-                    .is_some_and(|held| Arc::ptr_eq(held, shard))
-            })
+        if !Arc::ptr_eq(&self.slots, &frozen.slots) {
+            return true;
+        }
+        for (at, delta) in self.dirty.iter() {
+            if !frozen.wrote_same(*at, delta) {
+                return true;
+            }
+        }
+        false
     }
 
     fn install_task(&mut self, frozen: &Self, fork: Self) -> bool {
@@ -1543,7 +2117,7 @@ impl<K: ShardKey + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + 
     }
 
     fn flatten(&mut self) {
-        let replaced = self.fold_dirty();
+        let replaced = self.fold_dirty(Folding::fold_apart);
         if !replaced.is_empty() {
             drop_apart(replaced);
         }
@@ -1877,11 +2451,22 @@ pub(crate) fn merge_list<T: Clone + Eq + Hash>(
     frozen: Option<&Vec<T>>,
     fork: Option<&Vec<T>>,
 ) -> Merged {
-    let frozen = frozen
-        .into_iter()
-        .flatten()
-        .collect::<rustc_hash::FxHashSet<_>>();
+    let frozen_slice = frozen.map_or(&[][..], Vec::as_slice);
     let fork = fork.map_or(&[][..], Vec::as_slice);
+    if frozen_slice.len() <= 8 && fork.len() <= 8 && current.as_ref().map_or(0, Vec::len) <= 32 {
+        let merged = current.get_or_insert_with(Vec::new);
+        if !frozen_slice.is_empty() {
+            merged.retain(|element| !frozen_slice.contains(element) || fork.contains(element));
+        }
+        for element in fork {
+            if !frozen_slice.contains(element) && !merged.contains(element) {
+                merged.push(element.clone());
+            }
+        }
+        prune(current, Vec::is_empty);
+        return Ok(());
+    }
+    let frozen = frozen_slice.iter().collect::<rustc_hash::FxHashSet<_>>();
     let kept = fork.iter().collect::<rustc_hash::FxHashSet<_>>();
     let merged = current.get_or_insert_with(Vec::new);
     merged.retain(|element| !frozen.contains(element) || kept.contains(element));
@@ -1968,6 +2553,20 @@ pub(crate) fn merge_map<M: MapOf>(
     }
 
     let merged = current.get_or_insert_with(M::default);
+    M::changed(frozen, fork, |key, before, value| {
+        apply_entry(merged, key, before, value, inner)
+    })?;
+    prune(current, M::is_empty);
+    Ok(())
+}
+
+/// Visits each key whose value differs between `frozen` and `fork`, with both
+/// values, comparing every entry.
+pub(crate) fn changed_entries<M: MapOf>(
+    frozen: Option<&M>,
+    fork: Option<&M>,
+    mut visit: impl FnMut(&M::Key, Option<&M::Value>, Option<&M::Value>) -> Merged,
+) -> Merged {
     let mut matched_in_frozen = 0usize;
     if let Some(fork_map) = fork {
         for (key, value) in fork_map.iter_of() {
@@ -1975,23 +2574,20 @@ pub(crate) fn merge_map<M: MapOf>(
             if before.is_some() {
                 matched_in_frozen += 1;
             }
-            if before == Some(value) {
-                continue;
+            if before != Some(value) {
+                visit(key, before, Some(value))?;
             }
-            apply_entry(merged, key, before, Some(value), inner)?;
         }
     }
     if let Some(frozen_map) = frozen
         && matched_in_frozen < frozen_map.len_of()
     {
         for (key, before) in frozen_map.iter_of() {
-            if fork.is_some_and(|map| map.entry_of(key).is_some()) {
-                continue;
+            if fork.is_none_or(|map| map.entry_of(key).is_none()) {
+                visit(key, Some(before), None)?;
             }
-            apply_entry(merged, key, Some(before), None, inner)?;
         }
     }
-    prune(current, M::is_empty);
     Ok(())
 }
 
@@ -2006,6 +2602,16 @@ pub(crate) trait MapOf: Clone + Default {
     fn take_entry(&mut self, key: &Self::Key) -> Option<Self::Value>;
     fn drop_entry(&mut self, key: &Self::Key);
     fn is_empty(&self) -> bool;
+
+    /// [`changed_entries`], for a map that can tell what `fork`, cloned from
+    /// `frozen`, still shares with it.
+    fn changed(
+        frozen: Option<&Self>,
+        fork: Option<&Self>,
+        visit: impl FnMut(&Self::Key, Option<&Self::Value>, Option<&Self::Value>) -> Merged,
+    ) -> Merged {
+        changed_entries(frozen, fork, visit)
+    }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone + PartialEq, S: BuildHasher + Default + Clone> MapOf
@@ -2040,6 +2646,39 @@ impl<K: Eq + Hash + Clone, V: Clone + PartialEq, S: BuildHasher + Default + Clon
 
     fn is_empty(&self) -> bool {
         std::collections::HashMap::is_empty(self)
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone + PartialEq> MapOf for DenseMap<K, V> {
+    type Key = K;
+    type Value = V;
+
+    fn iter_of(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.iter()
+    }
+
+    fn len_of(&self) -> usize {
+        self.len()
+    }
+
+    fn entry_of(&self, key: &K) -> Option<&V> {
+        self.get(key)
+    }
+
+    fn put_entry(&mut self, key: K, value: V) {
+        self.insert(key, value);
+    }
+
+    fn take_entry(&mut self, key: &K) -> Option<V> {
+        self.remove(key)
+    }
+
+    fn drop_entry(&mut self, key: &K) {
+        self.remove(key);
+    }
+
+    fn is_empty(&self) -> bool {
+        DenseMap::is_empty(self)
     }
 }
 
@@ -2229,18 +2868,17 @@ macro_rules! install_tasks_body {
             $($(#[$attr])* {
                 let target = &mut $index.$field;
                 let base = &$frozen.$field;
-                let column = forks
-                    .iter_mut()
-                    .filter_map(|(at, fork)| {
-                        $crate::db_index::cow_shards::TaskFork::wrote(&fork.$field, base)
-                            .then(|| (*at, std::mem::replace(&mut fork.$field, base.clone())))
-                    })
-                    .collect::<Vec<_>>();
+                let mut column = Vec::new();
+                for (at, fork) in &mut forks {
+                    if $crate::db_index::cow_shards::TaskFork::wrote(&fork.$field, base) {
+                        column.push((*at, std::mem::replace(&mut fork.$field, base.clone())));
+                    }
+                }
                 let out = out.next().expect("a report per field");
                 if !column.is_empty() {
-                    scope.spawn(move |_| {
-                        out.extend($crate::db_index::cow_shards::install_column!(*target, *base, column $(, $merge)?));
-                    });
+                    $crate::par::spawn(scope, Box::new(move || {
+                        *out = $crate::db_index::cow_shards::install_column!(*target, *base, column $(, $merge)?);
+                    }));
                 }
             })*
         });
@@ -2293,7 +2931,9 @@ mod tests {
         LuaMemberKey::name(name)
     }
 
-    fn sorted<K: std::fmt::Debug, V: std::fmt::Debug>(map: &CowShards<K, V>) -> Vec<String> {
+    fn sorted<K: Eq + Hash + std::fmt::Debug, V: std::fmt::Debug>(
+        map: &CowShards<K, V>,
+    ) -> Vec<String> {
         let mut entries: Vec<String> = map.iter().map(|entry| format!("{entry:?}")).collect();
         entries.sort();
         entries
@@ -2713,6 +3353,126 @@ mod tests {
                 ])
             )
         );
+    }
+
+    type Model = std::collections::BTreeMap<(u32, u32), u64>;
+
+    fn entries_of(map: &CowShards<LuaTypeOwner, u64>) -> Vec<String> {
+        assert_eq!(map.iter().count(), map.len());
+        sorted(map)
+    }
+
+    fn model_entries(model: &Model) -> Vec<String> {
+        rendered(
+            model
+                .iter()
+                .map(|((file, position), value)| (owner(*file, *position), *value))
+                .collect(),
+        )
+    }
+
+    /// Applies one write picked by `pick` to a map and its model through each
+    /// way a map is written.
+    fn write_both(map: &mut CowShards<LuaTypeOwner, u64>, model: &mut Model, pick: u64) {
+        let at = ((pick % 3) as u32, (pick / 3 % 4) as u32);
+        let key = owner(at.0, at.1);
+        match pick / 12 % 6 {
+            0 => assert_eq!(map.insert(key, pick), model.insert(at, pick)),
+            1 => assert_eq!(map.remove(&key), model.remove(&at)),
+            2 => {
+                *map.entry(key).or_default() += 1;
+                *model.entry(at).or_default() += 1;
+            }
+            3 => {
+                if let Entry::Occupied(entry) = map.entry(key) {
+                    entry.remove();
+                }
+                model.remove(&at);
+            }
+            4 => {
+                let value = map.get_mut(&key).map(|value| {
+                    *value += 7;
+                    *value
+                });
+                let expected = model.get_mut(&at).map(|value| {
+                    *value += 7;
+                    *value
+                });
+                assert_eq!(value, expected);
+            }
+            _ => {
+                map.retain(|_, value| *value % 5 != 0);
+                model.retain(|_, value| *value % 5 != 0);
+            }
+        }
+    }
+
+    /// A chain of forks, installs and flattens holds what plain maps written
+    /// the same way hold, whichever of them kept its writes over a shared
+    /// shard.
+    #[test]
+    fn forks_installs_and_flattens_hold_what_plain_maps_hold() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state >> 8
+        };
+        let mut base: CowShards<LuaTypeOwner, u64> = CowShards::default();
+        let mut model = Model::new();
+        for round in 0..400 {
+            let frozen = base.clone();
+            let frozen_model = model.clone();
+            let mut fork = frozen.fork();
+            for _ in 0..next() % 5 {
+                write_both(&mut fork, &mut model, next());
+            }
+            assert_eq!(entries_of(&fork), model_entries(&model));
+            assert_eq!(entries_of(&frozen), model_entries(&frozen_model));
+            let changed: std::collections::BTreeSet<String> =
+                CowShards::changed_keys(&frozen, &fork)
+                    .iter()
+                    .map(|key| format!("{key:?}"))
+                    .collect();
+            let expected = (0..3)
+                .flat_map(|file| (0..4).map(move |position| (file, position)))
+                .filter(|at| model.get(at) != frozen_model.get(at))
+                .map(|at| format!("{:?}", owner(at.0, at.1)))
+                .collect();
+            assert_eq!(changed, expected);
+            assert!(!base.install(&frozen, fork));
+            assert_eq!(entries_of(&base), model_entries(&model));
+            drop(frozen);
+            if round % 3 == 0 {
+                TaskFork::flatten(&mut base);
+            }
+            write_both(&mut base, &mut model, next());
+            assert_eq!(entries_of(&base), model_entries(&model));
+        }
+    }
+
+    #[test]
+    fn a_fork_copies_only_the_entries_it_writes() {
+        #[derive(Debug, PartialEq)]
+        struct Tracked(u32);
+        thread_local! {
+            static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        impl Clone for Tracked {
+            fn clone(&self) -> Self {
+                COPIES.with(|copies| copies.set(copies.get() + 1));
+                Self(self.0)
+            }
+        }
+        let mut base: CowShards<LuaTypeOwner, Tracked> = CowShards::default();
+        for position in 0..64 {
+            base.insert(owner(1, position), Tracked(position));
+        }
+        let mut fork = base.fork();
+        fork.get_mut(&owner(1, 7)).expect("held").0 = 70;
+        fork.insert(owner(1, 99), Tracked(99));
+        assert_eq!(COPIES.with(std::cell::Cell::get), 1);
     }
 
     #[test]

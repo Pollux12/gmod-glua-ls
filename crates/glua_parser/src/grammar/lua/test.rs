@@ -25,7 +25,7 @@ mod tests {
 
     #[allow(unused)]
     fn print_ast_level(lua_code: &str, level: LuaLanguageLevel) {
-        let config = ParserConfig::new(level, None, Default::default(), Default::default(), false);
+        let config = ParserConfig::new(level, Default::default(), Default::default(), false);
         let tree = LuaParser::parse(lua_code, config);
         println!("{:#?}", tree.get_red_root());
     }
@@ -1329,11 +1329,7 @@ local y = 2
     }
 
     // Regression: a guard-tripped block tree must also drop safely on a
-    // production-sized (2 MB) thread. The parse bails via the reserve guard,
-    // but the resulting deep green tree previously aborted the process
-    // in recursive `GreenNode` destruction. Rowan now frees green nodes
-    // iteratively, so the ordinary drop below is O(1) stack; join-based like
-    // the existing 2 MB tests. Depth exceeds the release-frame trip point
+    // production-sized (2 MB) thread. Depth exceeds the release-frame trip point
     // (~3755 on 2 MB) with margin; debug frames are fatter and trip earlier.
     #[test]
     fn deeply_nested_blocks_drop_safely_on_small_stack() {
@@ -1380,15 +1376,8 @@ local y = 2
         );
     }
 
-    // Regression: a red root cloned from a guard-tripped tree must also drop
-    // safely on a production-sized (2 MB) thread, even when it outlives its
-    // `LuaSyntaxTree`. `get_red_root` clones the green root, so dropping the
-    // tree releases only one reference; the final release happens wherever the
-    // last red dies (memo eviction, thread-local teardown, caches) —
-    // previously a recursive `GreenNode` free that aborted small-stack threads
-    // mid-suite. Rowan now frees green nodes iteratively, so the red drop, the
-    // tree drop, and the memo teardown below are all safe on this 2 MB stack;
-    // join-based like the existing 2 MB tests.
+    // A node of a guard-tripped tree must resolve and drop on a
+    // production-sized (2 MB) thread even when it outlives its `LuaSyntaxTree`.
     #[test]
     fn deeply_nested_blocks_red_root_outlives_tree_drops_safely_on_small_stack() {
         // Depth exceeds the release-frame trip point (~3755 on 2 MB) with
@@ -1413,13 +1402,11 @@ local y = 2
                         .any(|error| error.message.contains("too deeply nested")),
                     "{depth}-deep blocks must trip the stack reserve guard"
                 );
-                // Retain a red root past the tree and soil the per-thread node
-                // memo with it; the memo pins the green until thread teardown.
                 let red = tree.get_red_root();
                 let id = crate::LuaSyntaxId::from_node(&red);
                 assert!(
                     id.to_node_from_root(&red).is_some(),
-                    "memoized resolve of the deep root must succeed"
+                    "the deep root must resolve"
                 );
                 drop(tree);
                 assert_eq!(red.text_range().len(), body.len().try_into().unwrap());

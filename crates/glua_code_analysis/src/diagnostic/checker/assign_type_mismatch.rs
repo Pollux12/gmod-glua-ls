@@ -23,6 +23,7 @@ pub struct AssignTypeMismatchChecker;
 
 impl Checker for AssignTypeMismatchChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::AssignTypeMismatch];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let root = semantic_model.get_root().clone();
@@ -31,7 +32,7 @@ impl Checker for AssignTypeMismatchChecker {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for node in buckets.all_nodes.iter().cloned() {
+        for node in context.by_part(semantic_model, &buckets.all_nodes) {
             match node {
                 LuaAst::LuaAssignStat(assign) => {
                     check_assign_stat(context, semantic_model, &assign, &assignment_prefixes);
@@ -1001,6 +1002,9 @@ pub fn check_table_expr(
     table_expr: &LuaExpr,
     table_type: Option<&LuaType>, // Recorded type
 ) -> Option<bool> {
+    let Some(table_expr) = LuaTableExpr::cast(table_expr.syntax().clone()) else {
+        return Some(false);
+    };
     if let Some(semantic_decl) = semantic_model.find_decl(decl_node, SemanticDeclLevel::default()) {
         if let Some(property) = semantic_model
             .get_db()
@@ -1019,11 +1023,7 @@ pub fn check_table_expr(
         }
     }
 
-    let table_type = table_type?;
-    if let Some(table_expr) = LuaTableExpr::cast(table_expr.syntax().clone()) {
-        return check_table_expr_content(context, semantic_model, table_type, &table_expr);
-    }
-    Some(false)
+    check_table_expr_content(context, semantic_model, table_type?, &table_expr)
 }
 
 // Handles value_expr being a TableExpr, but not `local a = { x = 1 }, local v = a`

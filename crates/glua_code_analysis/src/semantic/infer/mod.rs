@@ -12,8 +12,8 @@ mod test;
 use std::{ops::Deref, sync::Arc};
 
 use glua_parser::{
-    LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaLiteralExpr, LuaLiteralToken,
-    LuaNameExpr, LuaSyntaxKind, LuaTableExpr, LuaVarExpr, NumberResult,
+    LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaLiteralExpr,
+    LuaLiteralToken, LuaNameExpr, LuaSyntaxKind, LuaTableExpr, LuaVarExpr, NumberResult,
 };
 #[cfg(test)]
 pub(crate) use infer_binary::CONSTANT_EXPR_CLASSIFICATIONS;
@@ -22,9 +22,12 @@ pub(crate) use infer_binary::infer_binary_expr_and;
 pub(crate) use infer_call::get_prefix_expr_signature_id;
 use infer_call::infer_call_expr;
 pub use infer_call::infer_call_expr_func;
+pub(crate) use infer_call::is_get_parent_call;
 pub(crate) use infer_call::signature_call_selects_declared_overload;
+pub(crate) use infer_call::{CalledFunction, infer_called_function};
 pub(crate) use infer_call::{
-    MetatableIndexCandidate, classify_metatable_index_candidate, table_backing_range_from_expr,
+    MetatableIndexCandidate, classify_metatable_index_candidate, indexed_table,
+    table_backing_range_from_expr,
 };
 pub(crate) use infer_call::{
     infer_instance_type_doc_function, infer_table_type_doc_function,
@@ -37,6 +40,7 @@ pub(crate) use infer_index::global_expr_access_path;
 pub use infer_index::infer_index_expr;
 pub(crate) use infer_index::infer_member_by_member_key;
 pub(crate) use infer_index::instance_base_is_own_metatable;
+pub(crate) use infer_index::member_owner_for_prefix;
 pub(crate) use infer_index::pairs_iter_value_registry_path;
 pub(crate) use infer_index::resolve_decl_backed_global_path_member_type;
 pub(crate) use infer_index::{
@@ -44,6 +48,7 @@ pub(crate) use infer_index::{
     take_access_path_snapshot, with_access_paths,
 };
 pub(crate) use infer_index::{code_index_function, index_function_is_open};
+pub(crate) use infer_name::enclosing_func_stats;
 pub(crate) use infer_name::find_self_ref_id;
 pub(crate) use infer_name::infer_authoritative_method_self_type;
 pub(crate) use infer_name::infer_enclosing_self_type;
@@ -65,17 +70,18 @@ use infer_unary::infer_unary_expr;
 pub use narrow::{SelfRefId, VarRefId, VarRefRootId};
 pub(crate) use narrow::{
     condition_has_concrete_type_evidence, condition_nominal_type, contains_gmod_null_type,
-    get_var_expr_var_ref_id, getter_access_path, is_gmod_null_entity_candidate,
+    get_var_expr_var_ref_id, getter_access_path, gmod_null_type, is_gmod_null_entity_candidate,
     narrowing_root_decl, presence_guard_target, raw_get_access_path, remove_false_or_nil,
-    respell_path_root, type_guard_target_expr,
+    respell_path_root, type_guard_target_expr, type_returns_never,
 };
 
 use rowan::TextRange;
-use smol_str::SmolStr;
 
 use crate::{
     FileId, InFiled, InferGuard, LuaMemberKey, VariadicType, analysis_stack_exhausted,
-    db_index::{DbIndex, LuaOperator, LuaOperatorMetaMethod, LuaSignatureId, LuaType},
+    db_index::{
+        DbIndex, LuaOperator, LuaOperatorMetaMethod, LuaSignatureId, LuaType, intern_smol_str,
+    },
 };
 
 use super::{CacheEntry, LuaInferCache, member::infer_raw_member_type_with_cache};
@@ -96,7 +102,7 @@ pub fn infer_expr(db: &DbIndex, cache: &mut LuaInferCache, expr: LuaExpr) -> Inf
     let key = expr.get_syntax_id();
     if let Some(mark) = cache.expr_in_progress.get(&key) {
         crate::db_index::derivation::consult_cycle(*mark);
-        return Err(InferFailReason::RecursiveInfer);
+        return Err(cache.cut_recursion());
     }
     let lookup = cache.lookup();
     cache.watch_reuse();
@@ -128,7 +134,7 @@ pub fn infer_expr(db: &DbIndex, cache: &mut LuaInferCache, expr: LuaExpr) -> Inf
                     return Err(InferFailReason::clone(reason));
                 }
             }
-            CacheEntry::Ready => return Err(InferFailReason::RecursiveInfer),
+            CacheEntry::Ready => return Err(cache.cut_recursion()),
         }
     }
 
@@ -152,6 +158,14 @@ pub fn infer_expr(db: &DbIndex, cache: &mut LuaInferCache, expr: LuaExpr) -> Inf
     result
 }
 
+/// Whether `index_expr` is what another index expression indexes.
+fn is_index_prefix(index_expr: &LuaIndexExpr) -> bool {
+    index_expr
+        .get_parent::<LuaIndexExpr>()
+        .and_then(|parent| parent.get_prefix_expr())
+        .is_some_and(|prefix| prefix.syntax() == index_expr.syntax())
+}
+
 /// Infers `expr` on a memo miss. Returns the result and what to store for
 /// it: an entry, `Some(None)` to drop the key, or `None` to leave it as is.
 #[allow(clippy::option_option)]
@@ -163,10 +177,10 @@ fn infer_expr_miss(
 ) -> (InferResult, Option<Option<CacheEntry<LuaType>>>) {
     // for @as
     let file_id = cache.get_file_id();
-    let in_filed_syntax_id = InFiled::new(file_id, key);
+    let docs_alone = matches!(&expr, LuaExpr::IndexExpr(index) if !is_index_prefix(index));
     if let Some(bind_type_cache) = db
         .get_type_index()
-        .get_type_cache(&in_filed_syntax_id.into())
+        .get_expr_type_cache(InFiled::new(file_id, key), docs_alone)
     {
         let ty = bind_type_cache.as_type().clone();
         return (Ok(ty.clone()), Some(Some(CacheEntry::Cache(ty))));
@@ -176,7 +190,7 @@ fn infer_expr_miss(
     // without recursing, so they need no stack.
     if analysis_stack_exhausted() {
         crate::db_index::derivation::taint();
-        return (Err(InferFailReason::RecursiveInfer), None);
+        return (Err(cache.cut_recursion()), None);
     }
 
     cache
@@ -283,9 +297,7 @@ pub(crate) fn infer_literal_expr(
             NumberResult::Float(f) => Ok(LuaType::FloatConst(f)),
             _ => Ok(LuaType::Number),
         },
-        LuaLiteralToken::String(str) => {
-            Ok(LuaType::StringConst(SmolStr::new(str.get_value()).into()))
-        }
+        LuaLiteralToken::String(str) => Ok(LuaType::StringConst(intern_smol_str(&str.get_value()))),
         LuaLiteralToken::Dots(_) => {
             let file_id = config.get_file_id();
             let range = expr.get_range();
@@ -373,7 +385,7 @@ fn infer_metamethod_result(
     };
     match metamethod {
         LuaType::Signature(signature_id) => {
-            let signature = db.get_signature_index().get(&signature_id)?;
+            let signature = db.get_signature_index().get_called(&signature_id)?;
             Some(if signature.is_resolve_return() {
                 Ok(first_value(db, signature.get_return_type()))
             } else {
@@ -670,6 +682,20 @@ pub fn infer_bind_value_type(
     expr: LuaExpr,
 ) -> Option<LuaType> {
     infer_bind_value_type_for(db, cache, expr, BindTypePurpose::Expression)
+}
+
+/// Whether `name_expr` stands where [`infer_local_context_value_type`] may find
+/// a type for it. It finds none anywhere else, whatever the types are.
+pub(crate) fn stands_in_bind_context(name_expr: &LuaNameExpr) -> bool {
+    matches!(
+        name_expr.syntax().parent().and_then(LuaAst::cast),
+        Some(
+            LuaAst::LuaAssignStat(_)
+                | LuaAst::LuaFuncStat(_)
+                | LuaAst::LuaTableField(_)
+                | LuaAst::LuaCallArgList(_)
+        )
+    )
 }
 
 pub(crate) fn infer_local_context_value_type(

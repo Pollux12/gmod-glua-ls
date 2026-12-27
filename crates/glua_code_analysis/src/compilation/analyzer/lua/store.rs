@@ -8,9 +8,9 @@ use smol_str::SmolStr;
 
 use crate::{
     BoundMetatable, DbIndex, FileId, GlobalId, InFiled, LuaClassNameReturnAlias, LuaDeclId,
-    LuaDocReturnInfo, LuaInferenceNodeId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberKey,
-    LuaMemberOwner, LuaOperator, LuaReturnCorrelation, LuaSemanticDeclId, LuaSignatureId, LuaType,
-    LuaTypeCache, LuaTypeFact, LuaTypeOwner, SignatureReturnStatus,
+    LuaInferenceNodeId, LuaMember, LuaMemberFeature, LuaMemberId, LuaMemberKey, LuaMemberOwner,
+    LuaOperator, LuaReturnCorrelation, LuaSemanticDeclId, LuaSignatureId, LuaType, LuaTypeCache,
+    LuaTypeFact, LuaTypeOwner, SignatureReturnStatus,
     compilation::analyzer::{
         common::{
             DeclWrite, TypeCacheWriteMode, add_member, bind_decl_write, bind_type, write_type_cache,
@@ -18,8 +18,8 @@ use crate::{
         unresolve::iter_var_updates,
     },
     db_index::{
-        AccessorFuncCallMetadata, GmodScriptedClassCallKind, GmodScriptedClassCallMetadata,
-        SetmetatableFactoryBinding,
+        AccessorFuncCallMetadata, BodyReturns, GmodScriptedClassCallKind,
+        GmodScriptedClassCallMetadata, SetmetatableFactoryBinding,
     },
 };
 
@@ -44,6 +44,8 @@ pub(in crate::compilation::analyzer) struct MemberHoming {
     pub set_owner_only: bool,
     pub guarded_table_assignment: bool,
     pub loader_default: bool,
+    /// Whether `key` stands in for one its expression has no type for yet.
+    pub key_untyped: bool,
     /// The global path the owner class is an alias of, for provenance.
     pub alias_path: Option<GlobalId>,
 }
@@ -83,6 +85,7 @@ impl MemberHoming {
                 member_index.set_member_function_scope_range(member_id, function_scope);
             }
             member_index.set_loader_default_mark(member_id, self.loader_default);
+            member_index.set_key_untyped_mark(member_id, self.key_untyped);
             return;
         }
 
@@ -123,6 +126,7 @@ impl MemberHoming {
         let member_index = db.get_member_index_mut();
         member_index.set_member_function_scope_range(member_id, function_scope);
         member_index.set_loader_default_mark(member_id, self.loader_default);
+        member_index.set_key_untyped_mark(member_id, self.key_untyped);
     }
 }
 
@@ -153,14 +157,14 @@ pub(in crate::compilation::analyzer) enum SignatureChange {
     /// A closure without a body returns nothing it infers.
     BodilessReturn,
     InferredReturns {
-        returns: Vec<LuaDocReturnInfo>,
+        returns: BodyReturns,
         correlations: Vec<LuaReturnCorrelation>,
     },
 }
 
 impl SignatureChange {
     fn apply(&self, db: &mut DbIndex, signature_id: LuaSignatureId) {
-        let signature = db
+        let mut signature = db
             .get_signature_index_mut()
             .get_or_create_for_body(signature_id);
         match self {
@@ -178,6 +182,7 @@ impl SignatureChange {
             SignatureChange::ReturnsReceiver => signature.set_returns_receiver(),
             SignatureChange::InstanceReturnAlias(alias) => {
                 signature.set_instance_return_alias(alias.clone());
+                drop(signature);
                 if let Some(rel_table) = alias.table
                     && !alias.field_params.is_empty()
                 {
@@ -229,6 +234,7 @@ impl SignatureChange {
                 signature.resolve_return = SignatureReturnStatus::InferResolve;
                 signature.set_body_returns(signature_id, returns.clone());
                 signature.set_return_correlations(correlations.clone());
+                drop(signature);
                 db.get_signature_index_mut().note_return_write(signature_id);
             }
         }

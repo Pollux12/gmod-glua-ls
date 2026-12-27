@@ -13,24 +13,29 @@ use crate::{
     semantic::{MetatableIndexField, find_metatable_index_field},
 };
 
-use super::{Checker, DiagnosticContext, humanize_lint_type};
+use super::{Checker, DiagnosticContext, SharedRead, humanize_lint_type};
 use itertools::Itertools;
 
 pub struct MissingFieldsChecker;
 
 impl Checker for MissingFieldsChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::MissingFields];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let mut type_cache: HashMap<LuaType, Arc<HashSet<String>>> = HashMap::default();
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for expr in buckets.table_exprs.iter() {
+        let mut table_exprs = context.by_part(semantic_model, &buckets.table_exprs);
+        while let Some(expr) = table_exprs.next() {
             if context.is_cancelled() {
                 return;
             }
-            check_table_expr(context, semantic_model, expr, &mut type_cache);
+            if table_exprs.entered_part() {
+                type_cache.clear();
+            }
+            check_table_expr(context, semantic_model, &expr, &mut type_cache);
         }
     }
 }
@@ -616,11 +621,11 @@ fn assigned_target_path(expr: &LuaTableExpr, stat: &LuaStat) -> Option<String> {
 }
 
 fn get_precomputed_required_fields(
-    context: &DiagnosticContext,
+    context: &mut DiagnosticContext,
     type_decl_id: &LuaTypeDeclId,
 ) -> Option<Arc<HashSet<String>>> {
     context
-        .get_shared_data_arc()
+        .shared_data(SharedRead::RequiredFields)
         .and_then(|shared| shared.missing_required_fields.get(type_decl_id).cloned())
 }
 
@@ -859,7 +864,7 @@ mod tests {
 
     use super::{SpreadSlots, get_required_fields};
     use crate::{
-        DiagnosticCode, Emmyrc, LuaType, VariadicType,
+        DiagnosticCode, Emmyrc, LuaType, VariadicType, db_index::derivation::Parts,
         diagnostic::lua_diagnostic_config::LuaDiagnosticConfig, test_lib::VirtualWorkspace,
     };
 
@@ -910,6 +915,8 @@ local value = {} ---@type Child
             db,
             Arc::new(LuaDiagnosticConfig::new(&emmyrc)),
             cancel_token,
+            None,
+            Parts::ALL,
         );
         let super_types = type_decl_id.collect_super_types_with_self(db, child_type.clone());
 

@@ -220,6 +220,17 @@ impl EditMaps {
                     self.syntax_id(id.file_id, id.value)?,
                 )))
             }
+            K::TypeFallbackDecl(id) => K::TypeFallbackDecl(self.decl_id(*id)?),
+            K::TypeFallbackMember(id) => {
+                K::TypeFallbackMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
+            }
+            K::TypeFallbackSyntax(id) => {
+                let id = id.to_in_filed();
+                K::TypeFallbackSyntax(super::CompactSyntaxId::from_in_filed(InFiled::new(
+                    id.file_id,
+                    self.syntax_id(id.file_id, id.value)?,
+                )))
+            }
             K::DefinitionFact(id) => K::definition_fact(self.definition_id(id)?),
             K::DeclClaim(id) => K::DeclClaim(self.decl_id(*id)?),
             K::MemberCollection(id) => K::member_collection(self.member_id(id.to_id())?),
@@ -251,6 +262,8 @@ impl EditMaps {
             K::TableClass(site) => K::TableClass(self.site(site)?),
             K::DynamicFieldSite(site) => K::DynamicFieldSite(self.site(site)?),
             K::InstalledSite(site) => K::InstalledSite(self.site(site)?),
+            K::NetCall(site) if site.value == crate::db_index::TOP_LEVEL_BODY => key.clone(),
+            K::NetCall(site) => K::NetCall(self.site(site)?),
             K::NetHelper(site) => K::NetHelper(self.site(site)?),
             K::NetReadSite(site) => K::NetReadSite(self.site(site)?),
             K::NetDefinitionUses(site) => K::NetDefinitionUses(self.site(site)?),
@@ -262,7 +275,14 @@ impl EditMaps {
             K::Signature(id) => K::Signature(self.signature_id(*id)?),
             K::SignatureDecl(id) => K::SignatureDecl(self.signature_id(*id)?),
             K::SignatureReturnsNever(id) => K::SignatureReturnsNever(self.signature_id(*id)?),
-            K::SpecialCallSignature(id) => K::SpecialCallSignature(self.signature_id(*id)?),
+            K::SignatureTraits(id) => K::SignatureTraits(self.signature_id(*id)?),
+            K::SignaturePerCall(id) => K::SignaturePerCall(self.signature_id(*id)?),
+            K::SignatureCall(id) => K::SignatureCall(self.signature_id(*id)?),
+            K::SignatureTypedParams(id) => K::SignatureTypedParams(self.signature_id(*id)?),
+            K::SignatureNarrowing(id) => K::SignatureNarrowing(self.signature_id(*id)?),
+            K::SignatureAccepts(id, passed) => {
+                K::SignatureAccepts(self.signature_id(*id)?, *passed)
+            }
             K::ValidGuard(id) => K::ValidGuard(self.signature_id(*id)?),
             K::InferredGuard(id) => K::InferredGuard(self.signature_id(*id)?),
             K::OrdinaryParam(id, idx) => K::OrdinaryParam(self.signature_id(*id)?, *idx),
@@ -327,6 +347,7 @@ impl EditMaps {
                 K::PropertyMember(super::CompactMemberId::from_id(self.member_id(id.to_id())?))
             }
             K::PropertyDecl(id) => K::PropertyDecl(self.decl_id(*id)?),
+            K::PropertyDeclMarks(id) => K::PropertyDeclMarks(self.decl_id(*id)?),
             K::PropertySignature(id) => K::PropertySignature(self.signature_id(*id)?),
             K::PropertyTypeDecl(_) => key.clone(),
             other => other.clone(),
@@ -346,8 +367,13 @@ fn any_thread_mapping_back() -> bool {
 /// ([`hash_apart_from_positions`]): the same guard for that lookup.
 static SETTING_ASIDE: AtomicUsize = AtomicUsize::new(0);
 
+/// Combined active count of [`MAPPING_BACK`] and [`SETTING_ASIDE`] so the hot
+/// positional hash fast path performs a single relaxed atomic load.
+static ACTIVE_POSITION_MODES: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static BACK_MAPS: RefCell<Option<EditMaps>> = const { RefCell::new(None) };
+    static NAMED_EDITED: Cell<bool> = const { Cell::new(false) };
     static HASHING: Cell<bool> = const { Cell::new(false) };
     static FINGERPRINTING: Cell<bool> = const { Cell::new(false) };
     static FACT_FILE: Cell<Option<FileId>> = const { Cell::new(None) };
@@ -364,7 +390,12 @@ pub fn in_file<T>(file_id: Option<FileId>, f: impl FnOnce() -> T) -> T {
 
 /// Hashes a position that does not carry its file: one of the file whose
 /// fact is being fingerprinted ([`in_file`]).
+#[inline(always)]
 pub fn hash_local<P: FilePosition + ?Sized, H: Hasher>(position: &P, state: &mut H) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        position.hash_in_file(FileId::VIRTUAL, state);
+        return;
+    }
     let file_id = FACT_FILE.with(Cell::get).unwrap_or(FileId::VIRTUAL);
     position.hash_in_file(file_id, state);
 }
@@ -392,22 +423,50 @@ pub fn mapping_back() -> bool {
     any_thread_mapping_back() && BACK_MAPS.with(|maps| maps.borrow().is_some())
 }
 
+/// Whether fingerprints on this thread are being taken with an edit of
+/// `file_id` mapped back.
+pub fn maps_back(file_id: FileId) -> bool {
+    let maps_back = any_thread_mapping_back()
+        && BACK_MAPS.with(|maps| {
+            maps.borrow()
+                .as_ref()
+                .is_some_and(|maps| maps.edits(file_id))
+        });
+    if maps_back {
+        NAMED_EDITED.set(true);
+    }
+    maps_back
+}
+
 /// Runs `fingerprint` with the edited files' identities hashing as their
 /// positions before `edits`.
 pub fn fingerprint_before_edits(
     edits: &EditMaps,
     fingerprint: impl FnOnce() -> Fingerprint,
 ) -> Fingerprint {
+    fingerprint_naming_edited(edits, fingerprint).0
+}
+
+/// [`fingerprint_before_edits`], and whether the value names a position in a
+/// file `edits` change: one that names none fingerprints the same before any
+/// edit of those files.
+pub fn fingerprint_naming_edited(
+    edits: &EditMaps,
+    fingerprint: impl FnOnce() -> Fingerprint,
+) -> (Fingerprint, bool) {
     if edits.is_empty() {
-        return fingerprint();
+        return (fingerprint(), false);
     }
+    NAMED_EDITED.set(false);
     BACK_MAPS.with(|maps| *maps.borrow_mut() = Some(edits.inverse()));
     MAPPING_BACK.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_POSITION_MODES.fetch_add(1, Ordering::Relaxed);
     let _restore = super::OnDrop(|| {
+        ACTIVE_POSITION_MODES.fetch_sub(1, Ordering::Relaxed);
         MAPPING_BACK.fetch_sub(1, Ordering::Relaxed);
         BACK_MAPS.with(|maps| *maps.borrow_mut() = None);
     });
-    fingerprint()
+    (fingerprint(), NAMED_EDITED.get())
 }
 
 /// Runs `f` with fingerprints taken as they stand, even inside
@@ -422,28 +481,48 @@ pub fn unmapped<T>(f: impl FnOnce() -> T) -> T {
 /// identities hash as their pre-edit form. Map lookups made while computing
 /// the fingerprint happen outside this and hash normally.
 pub(super) fn hash_value<T: Hash + ?Sized, H: Hasher>(value: &T, state: &mut H) {
-    let outer = FINGERPRINTING.with(|flag| flag.replace(true));
-    let mapping = mapping_back();
-    let outer_hashing = HASHING.with(|hashing| hashing.replace(mapping || hashing.get()));
-    let _restore = super::OnDrop(|| {
-        HASHING.with(|hashing| hashing.set(outer_hashing));
-        FINGERPRINTING.with(|flag| flag.set(outer));
-    });
+    let _hashing = HashingValue::begin();
     value.hash(state);
 }
 
-/// Hashes `value` as a fingerprint does but with every position it names left
-/// out, and returns that hash with the positions, each packed file-major, in
-/// the order it named them. An edit that only moves positions leaves the hash
-/// as it is and the positions in the same order.
+/// Marks this thread as hashing a fact value, until it is dropped.
+struct HashingValue {
+    fingerprinting: bool,
+    hashing: bool,
+}
+
+impl HashingValue {
+    fn begin() -> Self {
+        let mapping = mapping_back();
+        Self {
+            fingerprinting: FINGERPRINTING.replace(true),
+            hashing: HASHING.replace(mapping || HASHING.get()),
+        }
+    }
+}
+
+impl Drop for HashingValue {
+    fn drop(&mut self) {
+        HASHING.set(self.hashing);
+        FINGERPRINTING.set(self.fingerprinting);
+    }
+}
+
+/// Hashes `value` as a fingerprint does but with every file and position it
+/// names left out, and returns that hash with those, each packed file-major,
+/// in the order it named them. An edit that only moves positions leaves the
+/// hash as it is and the positions in the same order, and the hash is the same
+/// whichever id a file was opened under.
 pub fn hash_apart_from_positions<T: Hash + ?Sized>(value: &T) -> (u64, Vec<u64>) {
     let mut outer = SET_ASIDE.with(|positions| positions.replace(Some(Vec::new())));
     let fingerprinting = FINGERPRINTING.with(|flag| flag.replace(true));
     SETTING_ASIDE.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_POSITION_MODES.fetch_add(1, Ordering::Relaxed);
     let mut state = std::collections::hash_map::DefaultHasher::new();
     let mut positions = Vec::new();
     {
         let _restore = super::OnDrop(|| {
+            ACTIVE_POSITION_MODES.fetch_sub(1, Ordering::Relaxed);
             SETTING_ASIDE.fetch_sub(1, Ordering::Relaxed);
             FINGERPRINTING.with(|flag| flag.set(fingerprinting));
             positions = SET_ASIDE
@@ -503,13 +582,32 @@ fn mapped<T>(file_id: FileId, map: impl FnOnce(&EditMaps) -> Option<T>) -> Optio
     BACK_MAPS.with(|maps| {
         let maps = maps.borrow();
         let maps = maps.as_ref()?;
-        maps.maps.contains_key(&file_id).then(|| map(maps))
+        maps.maps.contains_key(&file_id).then(|| {
+            NAMED_EDITED.set(true);
+            map(maps)
+        })
     })
 }
 
 /// Hashes a position of `file_id`, or a lost marker when it has no pre-edit
 /// image.
+#[inline(always)]
 fn hash_mapped<T: Hash + Offset, H: Hasher>(
+    file_id: FileId,
+    value: &T,
+    map: impl FnOnce(&EditMaps) -> Option<T>,
+    state: &mut H,
+) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        value.hash(state);
+        return;
+    }
+    hash_mapped_slow(file_id, value, map, state);
+}
+
+#[cold]
+#[inline(never)]
+fn hash_mapped_slow<T: Hash + Offset, H: Hasher>(
     file_id: FileId,
     value: &T,
     map: impl FnOnce(&EditMaps) -> Option<T>,
@@ -525,11 +623,59 @@ fn hash_mapped<T: Hash + Offset, H: Hasher>(
     }
 }
 
+/// Hashes a file's id, or sets it aside as [`hash_apart_from_positions`] does
+/// a position: ids number files in the order they were opened.
+#[inline(always)]
+pub fn hash_file<H: Hasher>(file_id: FileId, state: &mut H) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        file_id.hash(state);
+        return;
+    }
+    hash_file_slow(file_id, state);
+}
+
+#[cold]
+#[inline(never)]
+fn hash_file_slow<H: Hasher>(file_id: FileId, state: &mut H) {
+    if !set_aside(file_id, 0) {
+        file_id.hash(state);
+    }
+}
+
+/// Hashes `file_id` and a position in it, which name something together.
+#[inline(always)]
+fn hash_identity<T: Hash + Offset, H: Hasher>(
+    file_id: FileId,
+    value: &T,
+    map: impl FnOnce(&EditMaps) -> Option<T>,
+    state: &mut H,
+) {
+    if ACTIVE_POSITION_MODES.load(Ordering::Relaxed) == 0 {
+        file_id.hash(state);
+        value.hash(state);
+        return;
+    }
+    hash_identity_slow(file_id, value, map, state);
+}
+
+#[cold]
+#[inline(never)]
+fn hash_identity_slow<T: Hash + Offset, H: Hasher>(
+    file_id: FileId,
+    value: &T,
+    map: impl FnOnce(&EditMaps) -> Option<T>,
+    state: &mut H,
+) {
+    if !set_aside(file_id, value.offset()) {
+        file_id.hash(state);
+        hash_mapped_slow(file_id, value, map, state);
+    }
+}
+
 impl Hash for LuaSignatureId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let file_id = self.get_file_id();
-        file_id.hash(state);
-        hash_mapped(
+        hash_identity(
             file_id,
             &self.get_position(),
             |maps| maps.position(file_id, self.get_position()),
@@ -540,8 +686,7 @@ impl Hash for LuaSignatureId {
 
 impl Hash for LuaDeclId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.file_id.hash(state);
-        hash_mapped(
+        hash_identity(
             self.file_id,
             &self.position,
             |maps| maps.position(self.file_id, self.position),
@@ -552,9 +697,8 @@ impl Hash for LuaDeclId {
 
 impl Hash for LuaMemberId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.file_id.hash(state);
         let id = self.get_syntax_id();
-        hash_mapped(
+        hash_identity(
             self.file_id,
             &id,
             |maps| maps.syntax_id(self.file_id, id),
@@ -577,8 +721,7 @@ impl Hash for LuaDefinitionId {
                 target_idx,
             } => {
                 1u8.hash(state);
-                file_id.hash(state);
-                hash_mapped(
+                hash_identity(
                     *file_id,
                     assignment,
                     |maps| maps.syntax_id(*file_id, *assignment),
@@ -593,11 +736,21 @@ impl Hash for LuaDefinitionId {
 /// A value that names a position inside the file an [`InFiled`] wraps it in.
 pub trait FilePosition {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H);
+
+    /// Hashes `file_id`, then this in it.
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_file(file_id, state);
+        self.hash_in_file(file_id, state);
+    }
 }
 
 impl FilePosition for TextRange {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
         hash_mapped(file_id, self, |maps| maps.range(file_id, *self), state);
+    }
+
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_identity(file_id, self, |maps| maps.range(file_id, *self), state);
     }
 }
 
@@ -605,11 +758,19 @@ impl FilePosition for TextSize {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
         hash_mapped(file_id, self, |maps| maps.position(file_id, *self), state);
     }
+
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_identity(file_id, self, |maps| maps.position(file_id, *self), state);
+    }
 }
 
 impl FilePosition for LuaSyntaxId {
     fn hash_in_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
         hash_mapped(file_id, self, |maps| maps.syntax_id(file_id, *self), state);
+    }
+
+    fn hash_with_file<H: Hasher>(&self, file_id: FileId, state: &mut H) {
+        hash_identity(file_id, self, |maps| maps.syntax_id(file_id, *self), state);
     }
 }
 
@@ -639,7 +800,6 @@ impl<P: FilePosition> FilePosition for Vec<P> {
 
 impl<N: FilePosition> Hash for InFiled<N> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.file_id.hash(state);
-        self.value.hash_in_file(self.file_id, state);
+        self.value.hash_with_file(self.file_id, state);
     }
 }

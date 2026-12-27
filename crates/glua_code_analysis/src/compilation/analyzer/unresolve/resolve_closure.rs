@@ -52,7 +52,7 @@ pub fn try_resolve_call_closure_params(
     // deferred closure replays it verbatim against whatever the slot holds
     // then — the same state the serial attempt would have seen.
     writes.push(move |db, _| {
-        let Some(signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
+        let Some(mut signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
             return;
         };
 
@@ -88,10 +88,11 @@ pub fn try_resolve_call_closure_params(
         // Re-settling an identical contract moves nothing observable: only a
         // novel fact may bump the param epoch, or the fixpoint filter degrades
         // to a full requeue.
-        if signature.param_docs.len() != param_docs_before
+        let moved = signature.param_docs.len() != param_docs_before
             || signature.params.len() != params_before
-            || signature.async_state != async_before
-        {
+            || signature.async_state != async_before;
+        drop(signature);
+        if moved {
             db.get_signature_index_mut().note_param_write(signature_id);
         }
     });
@@ -161,7 +162,7 @@ pub fn try_resolve_closure_return(
     // The slot's `resolve_return` is read when the write lands, matching the
     // state the serial attempt would have mutated in place.
     writes.push(move |db, _| {
-        let Some(signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
+        let Some(mut signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
             return;
         };
 
@@ -169,6 +170,7 @@ pub fn try_resolve_closure_return(
             SignatureReturnStatus::UnResolve => {}
             SignatureReturnStatus::InferResolve => {
                 signature.return_docs.clear();
+                signature.hands_out_untyped = false;
             }
             _ => return,
         }
@@ -183,6 +185,7 @@ pub fn try_resolve_closure_return(
         });
 
         signature.resolve_return = SignatureReturnStatus::DocResolve;
+        drop(signature);
         // A DocResolve install is a novel return fact for the signature's
         // return readers.
         db.get_signature_index_mut().note_return_write(signature_id);
@@ -753,7 +756,7 @@ fn fill_unsettled_return(
     signature_id: LuaSignatureId,
     documented_return: LuaType,
 ) {
-    let Some(signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
+    let Some(mut signature) = db.get_signature_index_mut().get_mut(&signature_id) else {
         return;
     };
     let inferred_return = signature.get_return_type();
@@ -762,10 +765,11 @@ fn fill_unsettled_return(
             // A partial multi-return still establishes the body's return slots.
             || (!matches!(inferred_return, LuaType::Variadic(_))
                 && is_unsettled_inferred_return(&inferred_return)));
-    if !fillable || inferred_return == documented_return {
+    if !fillable || (inferred_return == documented_return && !signature.hands_out_untyped) {
         return;
     }
     signature.return_filled_from_slot = true;
+    signature.hands_out_untyped = false;
     signature.return_docs = vec![LuaDocReturnInfo {
         name: None,
         type_ref: documented_return,
@@ -774,6 +778,7 @@ fn fill_unsettled_return(
         attributes: None,
         return_kind: ReturnTypeKind::default(),
     }];
+    drop(signature);
     db.get_signature_index_mut().note_return_write(signature_id);
 }
 
@@ -999,7 +1004,7 @@ fn resolve_doc_function(
         }
     }
 
-    let signature = db
+    let mut signature = db
         .get_signature_index_mut()
         .get_mut(&signature_id)
         .ok_or(InferFailReason::None)?;
@@ -1027,11 +1032,12 @@ fn resolve_doc_function(
         let name = signature
             .params
             .get(index)
-            .map_or(param.0.as_str(), SmolStr::as_str);
+            .map_or(param.0.as_str(), SmolStr::as_str)
+            .to_string();
         signature.param_docs.insert(
             index,
             LuaDocParamInfo {
-                name: name.to_string(),
+                name,
                 type_ref: param.1.clone().unwrap_or(LuaType::Any),
                 default_value: None,
                 description: None,
@@ -1080,6 +1086,7 @@ fn resolve_doc_function(
     if let Some(inferred_tail) = inferred_tail {
         signature.resolve_return = SignatureReturnStatus::DocResolve;
         signature.return_filled_from_slot = true;
+        signature.hands_out_untyped = false;
         signature.return_docs.clear();
         signature.return_docs.push(LuaDocReturnInfo {
             name: None,
@@ -1103,6 +1110,7 @@ fn resolve_doc_function(
         let slot_refresh = signature.resolve_return == SignatureReturnStatus::DocResolve;
         signature.resolve_return = SignatureReturnStatus::DocResolve;
         signature.return_filled_from_slot = true;
+        signature.hands_out_untyped = false;
         if slot_refresh {
             if let Some(first) = signature.return_docs.first_mut() {
                 first.type_ref = doc_return.clone();
@@ -1133,6 +1141,7 @@ fn resolve_doc_function(
     let return_changed = signature.resolve_return != return_before.0
         || signature.return_docs != return_before.1
         || signature.return_filled_from_slot != return_before.2;
+    drop(signature);
     if params_changed {
         db.get_signature_index_mut().note_param_write(signature_id);
     }

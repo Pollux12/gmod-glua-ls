@@ -1,10 +1,13 @@
 pub(crate) mod analyzer;
+mod reports;
 mod test;
 
 pub use analyzer::gmod::get_scripted_class_info_for_file;
 pub(crate) use analyzer::gmod::get_scripted_class_type_decl_id;
 pub use analyzer::is_member_assignment_in_conditional_branch;
-pub use analyzer::parallel::set_analysis_threads;
+pub use analyzer::parallel::on_analysis_workers;
+pub(crate) use analyzer::parallel::on_barrier_threads;
+pub use analyzer::parallel::{default_analysis_threads, set_analysis_threads};
 pub use analyzer::unresolve::extract_hook_name;
 pub use analyzer::unresolve::resolve_gmod_hook_add_callback_doc_function;
 pub use analyzer::unresolve::resolve_gmod_hook_callback_doc_function;
@@ -30,10 +33,12 @@ pub struct LuaCompilation {
     /// Every `update_index` batch since [`Self::start_batch_log`], for the
     /// determinism harness's replay.
     batch_log: Option<Vec<Vec<FileId>>>,
-    /// What each file's diagnostics read since the reader graph last changed,
-    /// to file as their `Diagnostics` records before it next does.
     /// Diagnostics run behind a shared borrow, possibly on several threads.
-    diagnosed: Mutex<rustc_hash::FxHashMap<FileId, derivation::ViewedReads>>,
+    diagnosed: Mutex<reports::Diagnosed>,
+    /// The files whose filed diagnostics may read a fact that moved outside
+    /// the re-analysis in progress: an earlier one reported them stale, or the
+    /// index was written outside any.
+    stale_diagnostics: rustc_hash::FxHashSet<FileId>,
     /// The files the last `update_index` re-analysed, for locality checks.
     last_evaluated_files: Vec<FileId>,
     last_stats: analyzer::EngineStats,
@@ -69,55 +74,22 @@ pub(crate) struct IndexDelta {
     pub(crate) edited_files: rustc_hash::FxHashSet<FileId>,
 }
 
-impl IndexDelta {
-    pub(crate) fn may_have_moved(&self, key: &derivation::HashedKey) -> bool {
-        if self.touched_keys.contains(key) {
-            return true;
-        }
-        if let Some(base) = key.base()
-            && self
-                .touched_keys
-                .contains(&derivation::HashedKey::new(base))
-        {
-            return true;
-        }
-        match key.key() {
-            derivation::FactKey::Member(id) => {
-                if self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::MemberHome(*id),
-                )) || self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::MemberObject(*id),
-                )) || self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::MemberMarks(*id),
-                )) {
-                    return true;
-                }
-            }
-            derivation::FactKey::GmodInferFile(file_id) => {
-                if self.touched_keys.contains(&derivation::HashedKey::new(
-                    derivation::FactKey::GmodRealm(*file_id),
-                )) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        key.positional_file()
-            .is_some_and(|file_id| self.edited_files.contains(&file_id))
-            || key
-                .owning_file()
-                .is_some_and(|file_id| self.edited_files.contains(&file_id))
-    }
-}
-
 /// A contiguous chain of [`IndexDelta`] steps from some earlier revision to the
 /// compilation's current `index_revision`.
 #[derive(Clone, Copy)]
 pub(crate) struct IndexDeltaSlice<'a>(&'a [IndexDelta]);
 
-impl IndexDeltaSlice<'_> {
-    pub(crate) fn may_have_moved(&self, key: &derivation::HashedKey) -> bool {
-        self.0.iter().any(|delta| delta.may_have_moved(key))
+impl<'a> IndexDeltaSlice<'a> {
+    /// The facts that moved, each perhaps more than once. A fact of an edited
+    /// file may have moved without being named.
+    pub(crate) fn touched_keys(&self) -> impl Iterator<Item = &'a derivation::HashedKey> {
+        self.0.iter().flat_map(|delta| &delta.touched_keys)
+    }
+
+    pub(crate) fn edited_files(&self) -> impl Iterator<Item = FileId> {
+        self.0
+            .iter()
+            .flat_map(|delta| delta.edited_files.iter().copied())
     }
 }
 
@@ -144,6 +116,7 @@ impl LuaCompilation {
             emmyrc: emmyrc.clone(),
             batch_log: None,
             diagnosed: Mutex::default(),
+            stale_diagnostics: Default::default(),
             last_evaluated_files: Vec::new(),
             last_stats: analyzer::EngineStats::default(),
             schedule: Schedule::default(),
@@ -205,7 +178,8 @@ impl LuaCompilation {
         if let Some(log) = &mut self.batch_log {
             log.push(file_ids.clone());
         }
-        let edits = derivation::EditMaps::new(self.db.get_vfs_mut().take_staged(&file_ids));
+        let taken = self.db.get_vfs_mut().take_staged(&file_ids);
+        let edits = derivation::EditMaps::new(taken.maps);
         let reanalysis = self
             .reanalysis
             .get_mut()
@@ -221,6 +195,8 @@ impl LuaCompilation {
                     self.schedule,
                     std::mem::take(&mut self.scopes),
                     self.interrupt.clone(),
+                    taken.keeps_code,
+                    taken.standing,
                 );
                 if self.detach_tasks {
                     begun.detach_supersteps();
@@ -257,7 +233,9 @@ impl LuaCompilation {
             }
         }
         let reanalysis = session.take().expect("a re-analysis in progress");
-        let reanalysed = reanalysis.finish(&mut self.db);
+        let reanalysed = reanalysis.finish(&mut self.db, &self.stale_diagnostics);
+        self.stale_diagnostics
+            .extend(reanalysed.stale_diagnostics.iter().copied());
         self.scopes = reanalysed.scopes;
         let mut edited_files = std::mem::take(&mut self.update_files);
         edited_files.extend(reanalysed.evaluated_files.iter().copied());
@@ -302,8 +280,9 @@ impl LuaCompilation {
     }
 
     /// Has a re-analysis slice that ends with a worker superstep due leave its
-    /// tasks to [`Self::run_detached_tasks`], which runs them while readers
-    /// share the compilation. The next `&mut` access installs them first.
+    /// tasks, or the search for loops to clear once the rest settled, to
+    /// [`Self::run_detached_tasks`], which runs them while readers share the
+    /// compilation. The next `&mut` access installs them first.
     pub fn set_detached_tasks(&mut self, detach: bool) {
         self.detach_tasks = detach;
     }
@@ -317,27 +296,25 @@ impl LuaCompilation {
 
     /// Runs what the last slice left to run outside it while readers share
     /// the compilation: a superstep's tasks, each on its own fork of the
-    /// index, or the check of which diagnostics a settled run left stale.
-    /// The next slice installs the tasks or reports the check.
+    /// index, the search for loops to clear, or the check of which diagnostics
+    /// a settled run left stale. The next slice installs the tasks, clears the
+    /// loops or reports the check.
     pub fn run_detached_tasks(&self) {
         let detached = {
             let mut session = self.session();
             let Some(reanalysis) = session.as_mut() else {
                 return;
             };
-            if let Some(files) = reanalysis.stale_check_files() {
+            if let Some(check) = reanalysis.stale_check() {
                 // Checked off the lock, which every freshness question takes.
                 drop(session);
                 let mut stale = crate::profile::phase("reanalyze: stale diagnostics", || {
-                    analyzer::stale_among(&self.db, files)
+                    check.run(&self.db, &self.stale_diagnostics)
                 });
-                let diagnosed = self
-                    .diagnosed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let diagnosed = self.diagnosed();
                 let graph = self.db.reader_graph();
-                stale.retain(|file| {
-                    diagnosed.get(file).is_none_or(|reads| {
+                stale.retain(|(file, _)| {
+                    diagnosed.reads.get(file).is_none_or(|reads| {
                         reads.file_revision != Some(graph.file_fact_revision(*file))
                     })
                 });
@@ -349,12 +326,12 @@ impl LuaCompilation {
             }
             reanalysis.take_detached()
         };
-        let Some((mut superstep, recipes)) = detached else {
+        let Some((mut detached, recipes)) = detached else {
             return;
         };
-        superstep.run_tasks(&self.db, &*recipes);
+        detached.run(&self.db, &*recipes);
         if let Some(reanalysis) = self.session().as_mut() {
-            reanalysis.restore_detached(superstep);
+            reanalysis.restore_detached(detached);
         }
     }
 
@@ -456,61 +433,17 @@ impl LuaCompilation {
             .filter(|id| id.kind == DerivationKind::Diagnostics)
             .flat_map(|id| graph.reads_of(id).cloned())
             .collect::<Vec<_>>();
-        let diagnosed = self
-            .diagnosed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for reads in diagnosed.values() {
+        for reads in self.diagnosed().reads.values() {
             keys.extend(reads.keys(graph).cloned());
         }
         keys
-    }
-
-    /// Runs `diagnose` for `file_id`, recording what it reads. Only a report
-    /// replaces the reads of the last one: a run cancelled before it finished
-    /// leaves the last report standing, and with it what that report read.
-    pub(crate) fn record_diagnostic_reads<T>(
-        &self,
-        file_id: FileId,
-        diagnose: impl FnOnce() -> Option<T>,
-    ) -> Option<T> {
-        if derivation::recording() {
-            return diagnose();
-        }
-        if !self.db.get_vfs().has_file(&file_id) {
-            return diagnose();
-        }
-        let _recording = derivation::begin(DerivationId::diagnostics(file_id));
-        // Diagnostics are shown at the file's path, so a move makes them stale.
-        derivation::note_file_fact_read(derivation::FileFact::FilePath, file_id);
-        let viewed = derivation::view_graph(self.db.reader_graph_shared());
-        let result = diagnose();
-        drop(viewed);
-        // Fingerprints the engine took stand while nothing writes.
-        let mut recorded = derivation::end();
-        if result.is_some() {
-            let graph = self.db.reader_graph();
-            recorded.elide_diagnostic_reads(graph);
-            let mut reads = recorded.into_viewed_reads(graph, |key| self.db.fact_fingerprint(key));
-            reads.file_revision = Some(graph.file_fact_revision(file_id));
-            self.diagnosed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(file_id, reads);
-        }
-        result
     }
 
     /// Files what diagnostics read since the reader graph last changed, which
     /// names its slots as they stood, before anything changes it.
     fn file_diagnostic_reads(&mut self) {
         const DIAGNOSTIC_READS_BATCH: usize = 256;
-        if self
-            .diagnosed
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_empty()
-        {
+        if self.diagnosed_mut().reads.is_empty() {
             return;
         }
         let _filing = crate::profile::PhaseGuard::new("diagnostic reads");
@@ -522,10 +455,7 @@ impl LuaCompilation {
     /// files them a part at a time instead of the next change all at once.
     /// Returns whether any are left to file.
     pub fn file_some_diagnostic_reads(&mut self, files: usize) -> bool {
-        let diagnosed = self
-            .diagnosed
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let diagnosed = &mut self.diagnosed_mut().reads;
         let mut file_ids = diagnosed.keys().copied().collect::<Vec<_>>();
         file_ids.sort_unstable();
         let part = file_ids
@@ -536,11 +466,14 @@ impl LuaCompilation {
                 Some((DerivationId::diagnostics(*file_id), reads))
             })
             .collect::<Vec<_>>();
+        let more = !diagnosed.is_empty();
         if part.is_empty() {
             return false;
         }
+        for (id, _) in &part {
+            self.stale_diagnostics.remove(&id.file_id);
+        }
         let _filing = crate::profile::PhaseGuard::new("diagnostic reads part");
-        let more = !diagnosed.is_empty();
         let graph = self.db.reader_graph_mut();
         if let Some(reanalysis) = self
             .reanalysis
@@ -559,17 +492,14 @@ impl LuaCompilation {
 
     /// An independent copy-on-write copy; see [`DbIndex::fork_independent`].
     pub fn fork(&self) -> Self {
-        let diagnosed = self
-            .diagnosed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let diagnosed = self.diagnosed().clone();
         debug_assert!(self.session().is_none(), "forking mid re-analysis");
         Self {
             db: self.db.fork_independent(),
             emmyrc: self.emmyrc.clone(),
             batch_log: None,
             diagnosed: Mutex::new(diagnosed),
+            stale_diagnostics: self.stale_diagnostics.clone(),
             last_evaluated_files: Vec::new(),
             last_stats: analyzer::EngineStats::default(),
             schedule: self.schedule,
@@ -597,6 +527,7 @@ impl LuaCompilation {
 
     pub fn remove_index(&mut self, file_ids: Vec<FileId>) {
         self.file_diagnostic_reads();
+        self.forget_reports();
         self.install_detached();
         self.index_revision = next_index_revision();
         // The removal is not one the re-analysis in progress tracks, so
@@ -604,6 +535,8 @@ impl LuaCompilation {
         // claim to cover the transition.
         self.deltas.clear();
         self.update_start_revision = None;
+        self.stale_diagnostics
+            .extend(self.db.reader_graph().diagnosed_files());
         self.db.remove_index(file_ids);
     }
 
@@ -614,10 +547,8 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.db.clear();
-        self.diagnosed
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.stale_diagnostics.clear();
+        *self.diagnosed_mut() = Default::default();
     }
 
     /// Drops the compilation part by part, calling `dropped` with each part's
@@ -630,11 +561,7 @@ impl LuaCompilation {
                 .take(),
         );
         dropped("reanalysis");
-        drop(std::mem::take(
-            self.diagnosed
-                .get_mut()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        ));
+        drop(std::mem::take(self.diagnosed_mut()));
         dropped("diagnostic reads");
         self.scopes = analyzer::ScopesCache::default();
         dropped("scopes");
@@ -643,18 +570,16 @@ impl LuaCompilation {
 
     /// The reader graph's census, for the profile.
     pub fn memory_census(&self) -> String {
-        let diagnosed = self
-            .diagnosed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let diagnosed = self.diagnosed();
         let diagnosed_bytes = diagnosed
+            .reads
             .values()
             .map(derivation::ViewedReads::heap_bytes)
             .sum::<usize>();
         format!(
             "reader graph: {}; unfiled diagnostic reads: {} files, MB {}",
             self.db.reader_graph().census(),
-            diagnosed.len(),
+            diagnosed.reads.len(),
             crate::profile::megabytes(diagnosed_bytes)
         )
     }
@@ -698,7 +623,7 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|reanalysis| reanalysis.has_detached());
+            .is_some_and(|reanalysis| reanalysis.has_detached_superstep());
         self.install_detached();
         let prev_revision = self.index_revision;
         self.index_revision = next_index_revision();
@@ -736,15 +661,39 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|reanalysis| reanalysis.has_detached());
+            .is_some_and(|reanalysis| reanalysis.has_detached_superstep());
         if detached {
-            self.get_db_mut().get_vfs_mut()
+            self.get_vfs_mut()
         } else {
             self.db.get_vfs_mut()
         }
     }
 
+    /// Drops what the next reader brings back: the syntax tree and line index
+    /// of each file `keep` does not keep, and the fingerprints taken. No fact
+    /// moves. Returns the trees, for the caller to free once it lets go of the
+    /// compilation, and whether it dropped any fingerprint.
+    pub fn release_idle(
+        &mut self,
+        keep: impl Fn(&FileId) -> bool,
+    ) -> (crate::EvictedVfsData, bool) {
+        self.file_diagnostic_reads();
+        let evicted = self.vfs_metadata_mut().evict_cold_trees(keep);
+        (evicted, self.db.release_fingerprint_cache())
+    }
+
+    /// The index, for writing what no re-analysis tracks.
     pub fn get_db_mut(&mut self) -> &mut DbIndex {
+        self.forget_reports();
+        self.untracked_db_mut()
+    }
+
+    /// The VFS, for changing texts and paths, which the next re-analysis takes.
+    pub fn get_vfs_mut(&mut self) -> &mut crate::Vfs {
+        self.untracked_db_mut().get_vfs_mut()
+    }
+
+    fn untracked_db_mut(&mut self) -> &mut DbIndex {
         self.file_diagnostic_reads();
         self.install_detached();
         self.index_revision = next_index_revision();
@@ -785,6 +734,7 @@ impl LuaCompilation {
     /// previous one may no longer hold.
     pub fn update_config(&mut self, config: Arc<Emmyrc>, affects_index: bool) {
         self.file_diagnostic_reads();
+        self.forget_reports();
         self.install_detached();
         if affects_index {
             self.index_revision = next_index_revision();
@@ -793,6 +743,8 @@ impl LuaCompilation {
             // tracks, so the delta it would file at its end may not claim to
             // cover the transition either.
             self.update_start_revision = None;
+            self.stale_diagnostics
+                .extend(self.db.reader_graph().diagnosed_files());
             self.scopes = analyzer::ScopesCache::default();
         }
         self.emmyrc = config.clone();

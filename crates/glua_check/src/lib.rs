@@ -88,29 +88,43 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
         })
         .collect();
 
+    let need_check_files = analysis.order_for_diagnostics(need_check_files);
+    let total_files = need_check_files.len();
+
     let (sender, receiver) = tokio::sync::mpsc::channel(100);
     let analysis = Arc::new(analysis);
-    let shared_data = analysis.precompute_diagnostic_shared_data();
+    let shared_data = analysis
+        .diagnostic
+        .precompute_shared_data(&analysis.compilation);
     let db = analysis.compilation.get_db();
-    for file_id in need_check_files.clone() {
-        let sender = sender.clone();
+    {
         let analysis = analysis.clone();
         let shared_data = shared_data.clone();
-        tokio::spawn(async move {
-            let cancel_token = CancellationToken::new();
-            let diagnostics =
-                analysis.diagnose_file_with_shared(file_id, cancel_token, shared_data);
-            sender.send((file_id, diagnostics)).await.unwrap();
+        let files = Arc::new(need_check_files);
+        tokio::task::spawn_blocking(move || {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            glua_code_analysis::on_analysis_workers(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&file_id) = files.get(idx) else {
+                        break;
+                    };
+                    let diagnostics = analysis.diagnose_file_once(
+                        file_id,
+                        CancellationToken::new(),
+                        shared_data.clone(),
+                    );
+                    if sender.blocking_send((file_id, diagnostics)).is_err() {
+                        break;
+                    }
+                }
+                glua_code_analysis::release_thread_caches();
+            });
         });
     }
-    // The channel must close when the workers are done: a worker that panics
-    // before sending drops its clone, and the drain below would otherwise
-    // wait on this original sender forever instead of reporting the short
-    // count, which output_result turns into an error.
-    drop(sender);
 
     let exit_code = output_result(
-        need_check_files.len(),
+        total_files,
         db,
         main_path,
         receiver,
@@ -119,6 +133,9 @@ pub async fn run_check(cmd_args: CmdArgs) -> Result<(), Box<dyn Error + Sync + S
         cmd_args.warnings_as_errors,
     )
     .await;
+    // Freeing every index of a large workspace takes about a second the
+    // process ends right after.
+    std::mem::forget(analysis);
 
     if exit_code != 0 {
         return Err(format!("exit code: {}", exit_code).into());
@@ -146,5 +163,49 @@ mod tests {
         let path = PathBuf::from(r"C:\project\lua");
         let normalized = normalize_path_for_compare(path.as_path());
         assert_eq!(normalized, path);
+    }
+
+    /// A mismatch nested deeper than a default thread stack infers is reported
+    /// like any other.
+    #[test]
+    fn deeply_nested_argument_is_checked() {
+        let dir = std::env::temp_dir().join(format!("glua_check_deep_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lua")).expect("workspace dir");
+        let report = dir.join("report.json");
+        std::fs::write(
+            dir.join("lua/deep.lua"),
+            format!(
+                "---@param entries table<string, string>\nlocal function take(entries) return entries end\ntake({}1)\n",
+                "- ".repeat(1600)
+            ),
+        )
+        .expect("workspace file");
+        let args = crate::CmdArgs {
+            config: None,
+            workspace: vec![dir.clone()],
+            ignore: None,
+            output_format: crate::OutputFormat::Json,
+            output: crate::OutputDestination::File(report.clone()),
+            warnings_as_errors: false,
+            verbose: false,
+            gmod_annotations: None,
+        };
+        std::thread::Builder::new()
+            .stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_stack_size(glua_code_analysis::ANALYSIS_STACK_SIZE)
+                    .build()
+                    .expect("tokio runtime")
+                    .block_on(crate::run_check(args))
+                    .expect("check runs")
+            })
+            .expect("thread spawns")
+            .join()
+            .expect("check finishes");
+        let report = std::fs::read_to_string(report).expect("report");
+        std::fs::remove_dir_all(dir).expect("workspace dir removed");
+        assert!(report.contains("param-type-mismatch"), "{report}");
     }
 }

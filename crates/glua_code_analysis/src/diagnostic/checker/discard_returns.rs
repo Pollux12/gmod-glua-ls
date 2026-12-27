@@ -11,12 +11,13 @@ pub struct DiscardReturnsChecker;
 
 impl Checker for DiscardReturnsChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::DiscardReturns];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for call_expr_stat in buckets.call_expr_stats.iter().cloned() {
+        for call_expr_stat in context.by_part(semantic_model, &buckets.call_expr_stats) {
             check_call_expr(context, semantic_model, call_expr_stat);
         }
     }
@@ -73,7 +74,7 @@ fn check_call_expr(
     let signature = semantic_model
         .get_db()
         .get_signature_index()
-        .get(&signature_id)?;
+        .get_called(&signature_id)?;
     if let Some(nodiscard) = signature.nodiscard() {
         let nodiscard_message = match nodiscard {
             LuaNoDiscard::NoDiscard => "no discard".to_string(),

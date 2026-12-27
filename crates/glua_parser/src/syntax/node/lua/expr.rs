@@ -67,6 +67,7 @@ impl LuaAstNode for LuaExpr {
         )
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -116,6 +117,7 @@ impl LuaAstNode for LuaVarExpr {
         matches!(kind, LuaSyntaxKind::NameExpr | LuaSyntaxKind::IndexExpr)
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -175,6 +177,7 @@ impl LuaAstNode for LuaSingleArgExpr {
         )
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -219,6 +222,7 @@ impl LuaAstNode for LuaNameExpr {
         kind == LuaSyntaxKind::NameExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -234,6 +238,7 @@ impl LuaAstNode for LuaNameExpr {
 impl LuaCommentOwner for LuaNameExpr {}
 
 impl LuaNameExpr {
+    #[inline]
     pub fn get_name_token(&self) -> Option<LuaNameToken> {
         self.token()
     }
@@ -244,6 +249,7 @@ impl LuaNameExpr {
     /// `&str`, so building a `String` allocated for every name read. `SmolStr`
     /// stores up to 22 bytes inline, which covers essentially every Lua
     /// identifier, so the common case allocates nothing.
+    #[inline]
     pub fn get_name_text(&self) -> Option<SmolStr> {
         self.get_name_token()
             .map(|it| SmolStr::new(it.get_name_text()))
@@ -275,6 +281,7 @@ impl LuaAstNode for LuaIndexExpr {
         kind == LuaSyntaxKind::IndexExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -288,57 +295,64 @@ impl LuaAstNode for LuaIndexExpr {
 }
 
 impl LuaIndexExpr {
+    #[inline]
     pub fn get_prefix_expr(&self) -> Option<LuaExpr> {
         self.child()
     }
 
+    #[inline]
     pub fn get_index_token(&self) -> Option<LuaIndexToken> {
         self.token()
     }
 
+    #[inline]
     pub fn get_index_key(&self) -> Option<LuaIndexKey> {
         let mut meet_left_bracket = false;
-        for child in self.syntax.children_with_tokens() {
+        let found = self.syntax.find_child_element_matching(|is_node, kind| {
             if meet_left_bracket {
-                match child {
-                    rowan::NodeOrToken::Node(node) => {
-                        if LuaLiteralExpr::can_cast(node.kind().into()) {
-                            let literal_expr = LuaLiteralExpr::cast(node.clone()).unwrap();
-                            if let Some(literal_token) = literal_expr.get_literal() {
-                                match literal_token {
-                                    LuaLiteralToken::String(token) => {
-                                        return Some(LuaIndexKey::String(token.clone()));
-                                    }
-                                    LuaLiteralToken::Number(token) => {
-                                        return Some(LuaIndexKey::Integer(token.clone()));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        return Some(LuaIndexKey::Expr(LuaExpr::cast(node).unwrap()));
-                    }
-                    rowan::NodeOrToken::Token(token) => {
-                        let kind: LuaTokenKind = token.kind().into();
-                        if kind.is_trivia() {
-                            continue;
-                        }
-                        return None;
+                if is_node {
+                    std::ops::ControlFlow::Break(true)
+                } else {
+                    let token_kind: LuaTokenKind = kind.into();
+                    if token_kind.is_trivia() {
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        std::ops::ControlFlow::Break(false)
                     }
                 }
-            } else if let Some(token) = child.as_token() {
-                if token.kind() == LuaTokenKind::TkLeftBracket.into() {
+            } else if !is_node {
+                if kind == LuaTokenKind::TkLeftBracket.into() {
                     meet_left_bracket = true;
-                } else if token.kind() == LuaTokenKind::TkName.into() {
-                    return Some(LuaIndexKey::Name(
-                        LuaNameToken::cast(token.clone()).unwrap(),
-                    ));
+                } else if kind == LuaTokenKind::TkName.into() {
+                    return std::ops::ControlFlow::Break(true);
                 }
+                std::ops::ControlFlow::Continue(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })?;
+        match found {
+            rowan::NodeOrToken::Token(token) => {
+                Some(LuaIndexKey::Name(LuaNameToken::cast(token).unwrap()))
+            }
+            rowan::NodeOrToken::Node(node) => {
+                if LuaLiteralExpr::can_cast(node.kind().into()) {
+                    let literal_expr = LuaLiteralExpr::cast(node.clone()).unwrap();
+                    if let Some(literal_token) = literal_expr.get_literal() {
+                        match literal_token {
+                            LuaLiteralToken::String(token) => {
+                                return Some(LuaIndexKey::String(token));
+                            }
+                            LuaLiteralToken::Number(token) => {
+                                return Some(LuaIndexKey::Integer(token));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(LuaIndexKey::Expr(LuaExpr::cast(node).unwrap()))
             }
         }
-
-        None
     }
 
     pub fn get_index_name_token(&self) -> Option<LuaSyntaxToken> {
@@ -381,6 +395,7 @@ impl LuaAstNode for LuaCallExpr {
             || kind == LuaSyntaxKind::SetmetatableCallExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -394,10 +409,12 @@ impl LuaAstNode for LuaCallExpr {
 }
 
 impl LuaCallExpr {
+    #[inline]
     pub fn get_prefix_expr(&self) -> Option<LuaExpr> {
         self.child()
     }
 
+    #[inline]
     pub fn get_args_list(&self) -> Option<LuaCallArgList> {
         self.child()
     }
@@ -499,6 +516,7 @@ impl LuaAstNode for LuaTableExpr {
             || kind == LuaSyntaxKind::TableEmptyExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -588,6 +606,7 @@ impl LuaAstNode for LuaLiteralExpr {
         kind == LuaSyntaxKind::LiteralExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -629,6 +648,7 @@ impl LuaAstNode for LuaBinaryExpr {
         kind == LuaSyntaxKind::BinaryExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -683,6 +703,7 @@ impl LuaAstNode for LuaUnaryExpr {
         kind == LuaSyntaxKind::UnaryExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -728,6 +749,7 @@ impl LuaAstNode for LuaClosureExpr {
         kind == LuaSyntaxKind::ClosureExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,
@@ -773,6 +795,7 @@ impl LuaAstNode for LuaParenExpr {
         kind == LuaSyntaxKind::ParenExpr
     }
 
+    #[inline]
     fn cast(syntax: LuaSyntaxNode) -> Option<Self>
     where
         Self: Sized,

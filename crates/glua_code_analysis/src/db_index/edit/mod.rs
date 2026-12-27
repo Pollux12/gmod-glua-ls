@@ -32,6 +32,16 @@ impl LostFact {
 /// recorded about it. Returns the other files' facts whose reference could
 /// not be rewritten - they have to be computed again instead.
 pub fn remap_into_file(db: &mut DbIndex, remap: &FileRemap) -> Vec<LostFact> {
+    remap_into_file_with_rebuilt(db, remap, None)
+}
+
+/// [`remap_into_file`] with the type owners already rebuilt by `remap.file_id`'s
+/// source layer, which are elided from `Source`'s reader-graph outputs.
+pub fn remap_into_file_with_rebuilt(
+    db: &mut DbIndex,
+    remap: &FileRemap,
+    rebuilt_source: Option<&rustc_hash::FxHashSet<crate::LuaTypeOwner>>,
+) -> Vec<LostFact> {
     let mut lost = Vec::new();
     if remap.map.is_identity() {
         return lost;
@@ -58,12 +68,15 @@ pub fn remap_into_file(db: &mut DbIndex, remap: &FileRemap) -> Vec<LostFact> {
     lost.extend(db.get_signature_index_mut().remap_payload_types(remap));
     // The edited file's own types, written by its re-indexed source layer,
     // already name its new positions.
-    let rebuilt = db
+    let mut rebuilt = db
         .reader_graph()
         .derivations_of_file(remap.file_id)
         .flat_map(|id| db.reader_graph().outputs_of(id))
         .filter_map(FactKey::as_type_owner)
         .collect::<rustc_hash::FxHashSet<_>>();
+    if let Some(source) = rebuilt_source {
+        rebuilt.extend(source.iter().cloned());
+    }
     lost.extend(
         db.get_type_index_mut()
             .remap_file_identities(remap, &rebuilt),

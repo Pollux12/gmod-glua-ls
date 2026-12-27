@@ -44,14 +44,24 @@ pub fn analyze_local_stat(analyzer: &mut DeclAnalyzer, stat: LuaLocalStat) -> Op
         let last_value_index = value_expr_list.len().saturating_sub(1);
         let initializer = if value_expr_list.is_empty() {
             None
-        } else if index < last_value_index {
-            value_expr_list
-                .get(index)
-                .map(|expr| LuaDeclInitializer::new(expr.get_syntax_id(), 0))
         } else {
-            value_expr_list
-                .last()
-                .map(|expr| LuaDeclInitializer::new(expr.get_syntax_id(), index - last_value_index))
+            let (expr, ret_idx) = if index < last_value_index {
+                (value_expr_list.get(index), 0)
+            } else {
+                (value_expr_list.last(), index - last_value_index)
+            };
+            expr.map(|expr| {
+                let computed = ret_idx == 0
+                    && matches!(
+                        expr,
+                        LuaExpr::IndexExpr(index_expr)
+                            if !matches!(
+                                index_expr.get_index_key(),
+                                Some(LuaIndexKey::Name(_) | LuaIndexKey::String(_))
+                            )
+                    );
+                LuaDeclInitializer::with_computed_index_key(expr.get_syntax_id(), ret_idx, computed)
+            })
         };
 
         let mut decl = LuaDecl::new(

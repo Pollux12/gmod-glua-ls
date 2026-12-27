@@ -1,20 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "cli")]
-use mimalloc as _;
-
-#[cfg(feature = "cli")]
-unsafe extern "C" {
-    fn mi_collect(force: bool);
-}
-
 /// Returns freed heap pages to the OS on the calling thread when `mimalloc` is
 /// linked. `force = false` sweeps thread-local free lists cheaply; `force =
 /// true` purges abandoned segments and commits OS decommit/madvise.
 pub(crate) fn collect_thread_heap(force: bool) {
     #[cfg(feature = "cli")]
     unsafe {
-        mi_collect(force);
+        mimalloc::sys::mi_collect(force);
     }
     #[cfg(not(feature = "cli"))]
     let _ = force;

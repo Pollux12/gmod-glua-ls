@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use glua_parser::{LuaAstNode, LuaCallExpr, LuaNameExpr};
+use rowan::TextSize;
 
 use crate::{
-    DbIndex, LuaDeclId, LuaInferCache, LuaType, semantic::overload_resolve::resolve_signature,
+    DbIndex, FileId, LegacyModuleEnv, LuaDeclId, LuaInferCache, LuaType,
+    semantic::overload_resolve::resolve_signature,
 };
 
 pub fn resolve_global_decl_id(
@@ -12,15 +14,26 @@ pub fn resolve_global_decl_id(
     name: &str,
     name_expr: Option<&LuaNameExpr>,
 ) -> Option<LuaDeclId> {
-    if let Some(module_decl_id) = resolve_legacy_module_local_decl_id(db, cache, name, name_expr) {
-        return Some(module_decl_id);
-    }
-
-    if is_legacy_module_without_seeall_at_position(db, cache, name_expr) {
-        return None;
-    }
-
     let module_index = db.get_module_index();
+    if let Some(name_expr) = name_expr
+        && let Some(module_env) =
+            module_index.get_legacy_module_env_at(cache.get_file_id(), name_expr.get_position())
+    {
+        if let Some(module_decl_id) = resolve_legacy_module_local_decl_id(
+            db,
+            cache.get_file_id(),
+            name,
+            name_expr.get_position(),
+            module_env,
+        ) {
+            return Some(module_decl_id);
+        }
+
+        if hides_globals(module_env, name_expr) {
+            return None;
+        }
+    }
+
     let global_index = db.get_global_index();
     let priority_tiers = if let Some(current_workspace_id) =
         module_index.get_workspace_id(cache.get_file_id())
@@ -29,6 +42,12 @@ pub fn resolve_global_decl_id(
     } else {
         vec![(0, global_index.get_global_decl_ids(name)?.clone())]
     };
+
+    if let [(_, decl_ids)] = priority_tiers.as_slice()
+        && let [decl_id] = decl_ids.as_slice()
+    {
+        return Some(*decl_id);
+    }
 
     let mut candidate_decl_ids = Vec::new();
     for (_, tier_decl_ids) in &priority_tiers {
@@ -80,43 +99,21 @@ pub fn resolve_global_decl_id(
     last_valid_decl_id.cloned()
 }
 
-fn is_legacy_module_without_seeall_at_position(
-    db: &DbIndex,
-    cache: &LuaInferCache,
-    name_expr: Option<&LuaNameExpr>,
-) -> bool {
-    let file_id = cache.get_file_id();
-    let Some(position) = name_expr.map(|expr| expr.get_position()) else {
-        return false;
-    };
-    let Some(module_env) = db
-        .get_module_index()
-        .get_legacy_module_env_at(file_id, position)
-    else {
-        return false;
-    };
-    if module_env.seeall {
-        return false;
-    }
-
-    !matches!(
-        name_expr.and_then(|expr| expr.get_name_text()).as_deref(),
-        Some("_M" | "_NAME" | "_PACKAGE")
-    )
+fn hides_globals(module_env: &LegacyModuleEnv, name_expr: &LuaNameExpr) -> bool {
+    !module_env.seeall
+        && !matches!(
+            name_expr.get_name_text().as_deref(),
+            Some("_M" | "_NAME" | "_PACKAGE")
+        )
 }
 
 fn resolve_legacy_module_local_decl_id(
     db: &DbIndex,
-    cache: &LuaInferCache,
+    file_id: FileId,
     name: &str,
-    name_expr: Option<&LuaNameExpr>,
+    position: TextSize,
+    module_env: &LegacyModuleEnv,
 ) -> Option<LuaDeclId> {
-    let file_id = cache.get_file_id();
-    let position = name_expr.map(|expr| expr.get_position())?;
-    let module_env = db
-        .get_module_index()
-        .get_legacy_module_env_at(file_id, position)?;
-
     let decl_tree = db.get_decl_index().get_decl_tree(&file_id)?;
 
     if let Some(decl) = decl_tree.find_local_decl(name, position)

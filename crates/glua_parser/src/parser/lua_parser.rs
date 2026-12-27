@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{
     lua_doc_parser::LuaDocParser,
     marker::{MarkEvent, MarkerEventContainer},
@@ -21,7 +23,7 @@ pub struct LuaParser<'a> {
     token_index: usize,
     current_token: LuaTokenKind,
     mark_level: usize,
-    pub parse_config: ParserConfig<'a>,
+    pub parse_config: ParserConfig,
     pub(crate) errors: &'a mut Vec<LuaParseError>,
 }
 
@@ -44,7 +46,13 @@ impl MarkerEventContainer for LuaParser<'_> {
 }
 
 impl<'a> LuaParser<'a> {
-    pub fn parse(text: &'a str, config: ParserConfig) -> LuaSyntaxTree {
+    pub fn parse(text: &str, config: ParserConfig) -> LuaSyntaxTree {
+        LuaParser::parse_shared(Arc::new(text.to_owned()), config)
+    }
+
+    /// [`Self::parse`] for a tree that shares `text`.
+    pub fn parse_shared(shared_text: Arc<String>, config: ParserConfig) -> LuaSyntaxTree {
+        let text = shared_text.as_str();
         let mut errors: Vec<LuaParseError> = Vec::new();
         let tokens = {
             let mut lexer =
@@ -66,16 +74,9 @@ impl<'a> LuaParser<'a> {
 
         parse_chunk(&mut parser);
         let errors = parser.get_errors();
-        let root = {
-            let mut builder = LuaTreeBuilder::new(
-                parser.origin_text(),
-                parser.events,
-                parser.parse_config.node_cache(),
-            );
-            builder.build();
-            builder.finish()
-        };
-        LuaSyntaxTree::new(root, errors)
+        let mut builder = LuaTreeBuilder::new(parser.events);
+        builder.build();
+        LuaSyntaxTree::new(builder.finish(&shared_text), errors)
     }
 
     pub fn init(&mut self) {
@@ -359,7 +360,7 @@ mod tests {
     #[allow(unused)]
     fn new_parser<'a>(
         text: &'a str,
-        config: ParserConfig<'a>,
+        config: ParserConfig,
         errors: &'a mut Vec<LuaParseError>,
         show_tokens: bool,
     ) -> LuaParser<'a> {

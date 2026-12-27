@@ -42,7 +42,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 serde_path_to_error = "0.1.20"
 # Published fork of rowan; see `vendor/rowan/Cargo.toml` for what differs.
-rowan = { package = "glua_rowan", path = "vendor/rowan", version = "0.1.5" }
+rowan = { package = "glua_rowan", path = "vendor/rowan", version = "0.2.0" }
 notify = { version = "8.2.0", features = ["serde"] }
 lsp_types = { version = "0.1.0", package = "emmy_lsp_types" }
 schemars = "1.0.4"
@@ -76,7 +76,7 @@ itertools = "0.14.0"
 clap = { version = "4.5.51", features = ["derive", "wrap_help"] }
 ansi_term = "0.12.1"
 num-traits = { version = "0.2", features = ["std"] }
-mimalloc = { version = "0.1.48", features = ["v3"] }
+mimalloc = { version = "3.7.3", features = ["no_thp"] }
 googletest = "0.14.2"
 unicode-general-category = "1.0.0"
 luars = { version = "0.11.0", features = ["serde"] }
@@ -89,6 +89,18 @@ stacker = "0.1"
 [profile.profiling]
 inherits = "release"
 debug = 2
+strip = "none"
+
+# Release code generation with an incremental cache, for repeated optimized
+# builds while working on performance. Build with `cargo build --profile perf`,
+# and compare its numbers only with each other: without LTO, which would run
+# again over most of the crate after every change, it executes about a quarter
+# more instructions than `release`.
+[profile.perf]
+inherits = "release"
+incremental = true
+lto = "off"
+debug = false
 strip = "none"
 
 # Lint configuration for the entire workspace

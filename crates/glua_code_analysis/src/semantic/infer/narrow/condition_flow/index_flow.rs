@@ -1,10 +1,12 @@
-use rustc_hash::FxHashSet;
+use std::{borrow::Cow, cell::OnceCell};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use glua_parser::{LuaAstNode, LuaChunk, LuaExpr, LuaIndexExpr, LuaIndexMemberExpr};
 
 use crate::{
-    DbIndex, FlowNode, FlowTree, GmodRealm, InferFailReason, LuaInferCache, LuaMemberKey,
-    LuaMemberOwner, LuaType, LuaTypeDeclId,
+    DbIndex, FlowNode, FlowTree, GmodRealm, GmodStateMask, InferFailReason, LuaInferCache,
+    LuaMemberKey, LuaMemberOwner, LuaType, LuaTypeDeclId,
     semantic::{
         decl::value::local_initializer_expr,
         infer::{
@@ -22,7 +24,7 @@ use crate::{
             },
         },
         resolve_dynamic_field_member,
-        type_check::is_sub_type_of,
+        type_check::SuperTypeWalk,
     },
 };
 
@@ -146,13 +148,8 @@ fn maybe_field_exist_narrow(
     // subtypes (e.g. NetworkVar getters) can win instead.
     if let LuaType::Ref(type_id) | LuaType::Def(type_id) = &left_type
         && type_directly_owns_member(db, type_id, &member_key)
-        && type_member_usable_at_caller_realm(
-            db,
-            cache,
-            type_id,
-            &member_key,
-            index.get_range().start(),
-        )
+        && caller_state_mask(db, cache, index.get_range().start())
+            .is_none_or(|mask| type_member_usable_at_caller_mask(db, type_id, &member_key, mask))
     {
         return Ok(ResultTypeOrContinue::Result(left_type));
     }
@@ -168,9 +165,17 @@ fn maybe_field_exist_narrow(
         return Ok(ResultTypeOrContinue::Result(left_type));
     }
 
-    let Some(candidates) =
-        collect_field_exist_narrow_candidates(db, cache, &left_type, &member_key, &index)
-    else {
+    let mut walks = SubTypeWalks::new(db);
+    let field_owners = OnceCell::new();
+    let Some(candidates) = collect_field_exist_narrow_candidates(
+        db,
+        cache,
+        &mut walks,
+        &field_owners,
+        &left_type,
+        &member_key,
+        &index,
+    ) else {
         // Indexing an authoritative Unknown base implies it is non-nil/non-false.
         // Inferred unknown aliases may still carry concrete dynamic member types,
         // so the shared guard decides whether widening to Any is safe.
@@ -197,26 +202,30 @@ fn maybe_field_exist_narrow(
         }
     }
 
-    let result = drop_subtypes_of_arms_holding_the_field(db, &left_type, &member_key, result);
+    let result =
+        drop_subtypes_of_arms_holding_the_field(db, &mut walks, &left_type, &member_key, result);
 
     match condition_flow {
         InferConditionFlow::TrueCondition => {
             let direct_definers =
-                find_safe_direct_field_definers(db, cache, &candidates, &result, &index);
+                find_safe_direct_field_definers(db, &mut walks, &candidates, &result, &member_key);
             let narrowed = if !direct_definers.is_empty() {
                 direct_definers
             } else {
                 result
             };
-            let narrowed = filter_candidates_by_caller_realm(db, cache, narrowed, &index);
+            let narrowed =
+                filter_candidates_by_caller_realm(db, cache, narrowed, &member_key, &index);
             let narrowed = expand_surviving_subtypes_for_falsy_overrides(
                 db,
                 cache,
+                &mut walks,
+                &field_owners,
                 &index,
                 &member_key,
                 narrowed,
             );
-            let narrowed = collapse_to_most_generic_types(db, narrowed);
+            let narrowed = collapse_to_most_generic_types(&mut walks, narrowed);
             if !narrowed.is_empty() {
                 return Ok(ResultTypeOrContinue::Result(LuaType::from_vec(narrowed)));
             }
@@ -237,7 +246,7 @@ fn maybe_field_exist_narrow(
                         .filter(|arm| {
                             !result
                                 .iter()
-                                .any(|owner| arm == owner || is_strict_sub_type_of(db, arm, owner))
+                                .any(|owner| arm == owner || walks.is_strict_sub_type(arm, owner))
                         })
                         .collect::<Vec<_>>()
                 };
@@ -258,6 +267,7 @@ fn maybe_field_exist_narrow(
 /// present, as on an open entity, still narrows to the subtypes declaring it.
 fn drop_subtypes_of_arms_holding_the_field(
     db: &DbIndex,
+    walks: &mut SubTypeWalks,
     left_type: &LuaType,
     member_key: &LuaMemberKey,
     result: Vec<LuaType>,
@@ -280,7 +290,7 @@ fn drop_subtypes_of_arms_holding_the_field(
         .filter(|candidate| {
             !arms
                 .iter()
-                .any(|arm| is_strict_sub_type_of(db, candidate, arm))
+                .any(|arm| walks.is_strict_sub_type(candidate, arm))
         })
         .collect()
 }
@@ -402,6 +412,8 @@ pub(super) fn infer_field_guard_member(
 fn collect_field_exist_narrow_candidates(
     db: &DbIndex,
     cache: &LuaInferCache,
+    walks: &mut SubTypeWalks,
+    field_owners: &OnceCell<Vec<LuaType>>,
     left_type: &LuaType,
     member_key: &LuaMemberKey,
     index: &LuaIndexMemberExpr,
@@ -414,32 +426,32 @@ fn collect_field_exist_narrow_candidates(
     // Prefer reverse member-owner lookup over get_all_sub_types(Entity). Owners of
     // the key that are subtypes of an antecedent arm are the only useful candidates;
     // open bases must not fan out into every scripted subclass.
-    let reverse_owners = match antecedent_arms.as_slice() {
+    let reverse_owners: &[LuaType] = match antecedent_arms.as_slice() {
         // The antecedent loop already provides this exact Ref. There can be
         // no strict candidate from another owner if the nominal type is a leaf.
-        [LuaType::Ref(id)] if db.get_type_index().is_nominal_leaf(id) => Vec::new(),
-        _ => collect_reverse_member_owner_types(db, member_key),
+        [LuaType::Ref(id)] if db.get_type_index().is_nominal_leaf(id) => &[],
+        _ => field_owners.get_or_init(|| collect_reverse_member_owner_types(db, member_key)),
+    };
+    let caller_mask = OnceCell::new();
+    let usable_at_caller = |type_id: &LuaTypeDeclId| {
+        caller_mask
+            .get_or_init(|| caller_state_mask(db, cache, index.get_range().start()))
+            .is_none_or(|mask| type_member_usable_at_caller_mask(db, type_id, member_key, mask))
     };
     let mut candidates = Vec::new();
     let mut seen = FxHashSet::default();
 
     for owner in reverse_owners {
-        if !owner_fits_antecedent(db, &owner, &antecedent_arms) {
+        if !owner_fits_antecedent(walks, owner, &antecedent_arms) {
             continue;
         }
-        if let LuaType::Ref(type_id) | LuaType::Def(type_id) = &owner
-            && !type_member_usable_at_caller_realm(
-                db,
-                cache,
-                type_id,
-                member_key,
-                index.get_range().start(),
-            )
+        if let LuaType::Ref(type_id) | LuaType::Def(type_id) = owner
+            && !usable_at_caller(type_id)
         {
             continue;
         }
         if seen.insert(owner.clone()) {
-            candidates.push(owner);
+            candidates.push(owner.clone());
         }
     }
 
@@ -450,13 +462,7 @@ fn collect_field_exist_narrow_candidates(
             continue;
         }
         if let LuaType::Ref(type_id) | LuaType::Def(type_id) = arm
-            && !type_member_usable_at_caller_realm(
-                db,
-                cache,
-                type_id,
-                member_key,
-                index.get_range().start(),
-            )
+            && !usable_at_caller(type_id)
         {
             continue;
         }
@@ -550,15 +556,18 @@ fn collect_reverse_member_owner_types(db: &DbIndex, member_key: &LuaMemberKey) -
             LuaMemberOwner::GlobalPath(path) => LuaTypeDeclId::global(path.get_name()),
             _ => continue,
         };
-        let ty = LuaType::Ref(type_id);
-        if seen.insert(ty.clone()) {
-            owners.push(ty);
+        if seen.insert(type_id.interned_address()) {
+            owners.push(LuaType::Ref(type_id));
         }
     }
     owners
 }
 
-fn owner_fits_antecedent(db: &DbIndex, owner: &LuaType, antecedent_arms: &[LuaType]) -> bool {
+fn owner_fits_antecedent(
+    walks: &mut SubTypeWalks,
+    owner: &LuaType,
+    antecedent_arms: &[LuaType],
+) -> bool {
     let (LuaType::Ref(owner_id) | LuaType::Def(owner_id)) = owner else {
         return false;
     };
@@ -566,7 +575,7 @@ fn owner_fits_antecedent(db: &DbIndex, owner: &LuaType, antecedent_arms: &[LuaTy
         let (LuaType::Ref(arm_id) | LuaType::Def(arm_id)) = arm else {
             return false;
         };
-        owner_id == arm_id || is_sub_type_of(db, owner_id, arm_id)
+        owner_id == arm_id || walks.is_strict_sub_type(owner, arm)
     })
 }
 
@@ -589,7 +598,10 @@ fn is_open_base_type(type_id: &LuaTypeDeclId) -> bool {
 
 /// Prefer the most generic type that still satisfies field-exist: drop every
 /// candidate that is a strict subtype of another surviving candidate.
-fn collapse_to_most_generic_types(db: &DbIndex, candidates: Vec<LuaType>) -> Vec<LuaType> {
+fn collapse_to_most_generic_types(
+    walks: &mut SubTypeWalks,
+    candidates: Vec<LuaType>,
+) -> Vec<LuaType> {
     if candidates.len() <= 1 {
         return candidates;
     }
@@ -598,7 +610,7 @@ fn collapse_to_most_generic_types(db: &DbIndex, candidates: Vec<LuaType>) -> Vec
         .filter(|candidate| {
             !candidates
                 .iter()
-                .any(|other| other != *candidate && is_strict_sub_type_of(db, candidate, other))
+                .any(|other| walks.is_strict_sub_type(candidate, other))
         })
         .cloned()
         .collect()
@@ -611,6 +623,8 @@ fn collapse_to_most_generic_types(db: &DbIndex, candidates: Vec<LuaType>) -> Vec
 fn expand_surviving_subtypes_for_falsy_overrides(
     db: &DbIndex,
     cache: &mut LuaInferCache,
+    walks: &mut SubTypeWalks,
+    field_owners: &OnceCell<Vec<LuaType>>,
     index: &LuaIndexMemberExpr,
     member_key: &LuaMemberKey,
     candidates: Vec<LuaType>,
@@ -620,7 +634,8 @@ fn expand_surviving_subtypes_for_falsy_overrides(
     {
         return candidates;
     }
-    let reverse_owners = collect_reverse_member_owner_types(db, member_key);
+    let reverse_owners =
+        field_owners.get_or_init(|| collect_reverse_member_owner_types(db, member_key));
     if reverse_owners.is_empty() {
         return candidates;
     }
@@ -631,7 +646,7 @@ fn expand_surviving_subtypes_for_falsy_overrides(
             continue;
         };
         let has_falsy_override = reverse_owners.iter().any(|owner| {
-            if !is_strict_sub_type_of(db, owner, candidate) {
+            if !walks.is_strict_sub_type(owner, candidate) {
                 return false;
             }
             match infer_member_by_member_key(db, cache, owner, index.clone()) {
@@ -698,78 +713,75 @@ fn expand_surviving_subtypes_for_falsy_overrides(
 /// For example, if `base_glide` defines `IsGlideVehicle` and `base_glide_car` inherits it,
 /// this returns only `[base_glide]`.
 /// Falls back to the full candidate set if no direct definers can be identified.
+/// `candidates` are distinct and in the order `all_candidates` holds them.
 fn find_safe_direct_field_definers(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
-    _all_candidates: &[LuaType],
+    walks: &mut SubTypeWalks,
+    all_candidates: &[LuaType],
     candidates: &[LuaType],
-    index: &LuaIndexMemberExpr,
+    key: &LuaMemberKey,
 ) -> Vec<LuaType> {
-    let index_key = match index.get_index_key() {
-        Some(key) => key,
-        None => return candidates.to_vec(),
-    };
-    let key = match LuaMemberKey::from_index_key(db, cache, &index_key) {
-        Ok(key) => key,
-        Err(_) => return candidates.to_vec(),
-    };
-
-    let member_index = db.get_member_index();
     let direct: Vec<LuaType> = candidates
         .iter()
-        .filter(|t| {
-            let type_id = match t {
-                LuaType::Ref(id) | LuaType::Def(id) => id,
-                _ => return true,
-            };
-            let owner = LuaMemberOwner::Type(type_id.clone());
-            if member_index.get_member_item(&owner, &key).is_some() {
-                return true;
-            }
-            // Also check GlobalPath ownership (for patterns like ENTITY.foo)
-            let global_owner = LuaMemberOwner::GlobalPath(crate::GlobalId::new(type_id.get_name()));
-            member_index.get_member_item(&global_owner, &key).is_some()
+        .filter(|candidate| match candidate {
+            LuaType::Ref(id) | LuaType::Def(id) => type_directly_owns_member(db, id, key),
+            _ => true,
         })
         .cloned()
         .collect();
-
     if direct.is_empty() {
-        candidates.to_vec()
-    } else {
-        let direct_snapshot = direct.clone();
-        if direct_snapshot.iter().any(|direct_type| {
-            _all_candidates.iter().any(|candidate| {
-                !candidates.contains(candidate) && is_strict_sub_type_of(db, candidate, direct_type)
-            })
-        }) {
-            return candidates.to_vec();
-        }
-
-        // Prefer the most generic direct definer (drop strict subtypes of another
-        // direct definer). Subclass overrides of the same field must not win over
-        // the root that already defines it.
-        direct
-            .into_iter()
-            .filter(|direct_type| {
-                !direct_snapshot.iter().any(|other_direct| {
-                    other_direct != direct_type
-                        && is_strict_sub_type_of(db, direct_type, other_direct)
-                })
-            })
-            .collect()
+        return candidates.to_vec();
     }
+
+    let mut kept = candidates.iter().peekable();
+    let rejected: Vec<&LuaType> = all_candidates
+        .iter()
+        .filter(|candidate| kept.next_if(|kept| kept == candidate).is_none())
+        .collect();
+    if direct.iter().any(|direct_type| {
+        rejected
+            .iter()
+            .any(|candidate| walks.is_strict_sub_type(candidate, direct_type))
+    }) {
+        return candidates.to_vec();
+    }
+
+    // Prefer the most generic direct definer (drop strict subtypes of another
+    // direct definer). Subclass overrides of the same field must not win over
+    // the root that already defines it.
+    collapse_to_most_generic_types(walks, direct)
 }
 
-fn is_strict_sub_type_of(db: &DbIndex, candidate: &LuaType, possible_base: &LuaType) -> bool {
-    let (LuaType::Ref(candidate_id) | LuaType::Def(candidate_id)) = candidate else {
-        return false;
-    };
-    let (LuaType::Ref(base_id) | LuaType::Def(base_id)) = possible_base else {
-        return false;
-    };
+/// Subtype questions about the types one guard considers, walking the
+/// supertypes of each type once.
+struct SubTypeWalks<'a> {
+    db: &'a DbIndex,
+    walks: FxHashMap<u64, SuperTypeWalk<'a>>,
+}
 
-    candidate_id != base_id
-        && crate::semantic::type_check::is_sub_type_of(db, &candidate_id.clone(), base_id)
+impl<'a> SubTypeWalks<'a> {
+    fn new(db: &'a DbIndex) -> Self {
+        Self {
+            db,
+            walks: FxHashMap::default(),
+        }
+    }
+
+    fn is_strict_sub_type(&mut self, candidate: &LuaType, possible_base: &LuaType) -> bool {
+        let (LuaType::Ref(candidate_id) | LuaType::Def(candidate_id)) = candidate else {
+            return false;
+        };
+        let (LuaType::Ref(base_id) | LuaType::Def(base_id)) = possible_base else {
+            return false;
+        };
+
+        candidate_id != base_id
+            && self
+                .walks
+                .entry(candidate_id.interned_address())
+                .or_insert_with(|| SuperTypeWalk::new(Cow::Owned(candidate_id.clone())))
+                .reaches(self.db, base_id)
+    }
 }
 
 /// Drop candidates whose direct member decls are all realm-incompatible with the caller.
@@ -779,131 +791,83 @@ fn is_strict_sub_type_of(db: &DbIndex, candidate: &LuaType, possible_base: &LuaT
 /// invalid type rather than falling back to the incompatible set.
 fn filter_candidates_by_caller_realm(
     db: &DbIndex,
-    cache: &mut LuaInferCache,
+    cache: &LuaInferCache,
     candidates: Vec<LuaType>,
+    member_key: &LuaMemberKey,
     index: &LuaIndexMemberExpr,
 ) -> Vec<LuaType> {
-    if candidates.is_empty() || !db.get_emmyrc().gmod.enabled {
+    if candidates.is_empty() {
         return candidates;
     }
-    let caller_file_id = cache.get_file_id();
-    let caller_offset = index.get_range().start();
-    let gmod_infer = db.get_gmod_infer_index();
-    let caller_mask = gmod_infer.get_state_mask_at_offset(&caller_file_id, caller_offset);
-    if caller_mask.is_empty() {
-        return candidates;
-    }
-    let Some(index_key) = index.get_index_key() else {
+    let Some(caller_mask) = caller_state_mask(db, cache, index.get_range().start()) else {
         return candidates;
     };
-    let Ok(key) = LuaMemberKey::from_index_key(db, cache, &index_key) else {
-        return candidates;
-    };
-
-    let filtered: Vec<LuaType> = candidates
-        .iter()
-        .filter(|t| {
-            let type_id = match t {
-                LuaType::Ref(id) | LuaType::Def(id) => id,
-                _ => return true,
-            };
-            type_member_usable_at_caller_mask(db, type_id, &key, caller_mask)
-        })
-        .cloned()
-        .collect();
-
-    // Prefer realm-valid candidates. If every candidate was stripped for realm
-    // incompatibility, return empty so the guard does not narrow to a dead type.
-    if filtered.is_empty() {
-        let had_direct_incompatible = candidates.iter().any(|t| {
-            let type_id = match t {
-                LuaType::Ref(id) | LuaType::Def(id) => id,
-                _ => return false,
-            };
-            let owner = LuaMemberOwner::Type(type_id.clone());
-            let global_owner = LuaMemberOwner::GlobalPath(crate::GlobalId::new(type_id.get_name()));
-            let mut decls = direct_members_for_owner_key(db, &owner, &key);
-            decls.extend(direct_members_for_owner_key(db, &global_owner, &key));
-            !decls.is_empty() && !type_member_usable_at_caller_mask(db, type_id, &key, caller_mask)
-        });
-        if had_direct_incompatible {
-            Vec::new()
-        } else {
-            candidates
-        }
-    } else {
-        filtered
-    }
-}
-
-fn type_member_usable_at_caller_realm(
-    db: &DbIndex,
-    cache: &LuaInferCache,
-    type_id: &crate::LuaTypeDeclId,
-    member_key: &LuaMemberKey,
-    caller_offset: rowan::TextSize,
-) -> bool {
-    if !db.get_emmyrc().gmod.enabled {
-        return true;
-    }
-    let caller_file_id = cache.get_file_id();
-    let caller_mask = db
-        .get_gmod_infer_index()
-        .get_state_mask_at_offset(&caller_file_id, caller_offset);
-    if caller_mask.is_empty() {
-        return true;
-    }
-    type_member_usable_at_caller_mask(db, type_id, member_key, caller_mask)
-}
-
-fn type_member_usable_at_caller_mask(
-    db: &DbIndex,
-    type_id: &crate::LuaTypeDeclId,
-    member_key: &LuaMemberKey,
-    caller_mask: crate::GmodStateMask,
-) -> bool {
-    let owner = LuaMemberOwner::Type(type_id.clone());
-    let global_owner = LuaMemberOwner::GlobalPath(crate::GlobalId::new(type_id.get_name()));
-    let mut decls = direct_members_for_owner_key(db, &owner, member_key);
-    decls.extend(direct_members_for_owner_key(db, &global_owner, member_key));
-    if decls.is_empty() {
-        // Inherited / no direct decl — can't decide from this type alone.
-        return true;
-    }
-    let gmod_infer = db.get_gmod_infer_index();
-    decls.iter().any(|member| {
-        let member_realm = gmod_infer
-            .get_member_annotation_realm_at_offset(
-                &member.get_file_id(),
-                member.get_range().start(),
-            )
-            .unwrap_or_else(|| {
-                gmod_infer.get_realm_at_offset(&member.get_file_id(), member.get_range().start())
-            });
-        match member_realm {
-            GmodRealm::Unknown => true,
-            realm => caller_mask.is_compatible_with(realm.state_mask()),
-        }
-    })
-}
-
-fn direct_members_for_owner_key<'db>(
-    db: &'db DbIndex,
-    owner: &LuaMemberOwner,
-    key: &LuaMemberKey,
-) -> Vec<&'db crate::LuaMember> {
-    let Some(member_item) = db.get_member_index().get_member_item(owner, key) else {
-        return Vec::new();
-    };
-
-    member_item
-        .get_member_ids()
+    candidates
         .into_iter()
-        .filter_map(|member_id| {
-            let member = db.get_member_index().get_member(&member_id)?;
-            (member.get_key() == key).then_some(member)
+        .filter(|candidate| match candidate {
+            LuaType::Ref(id) | LuaType::Def(id) => {
+                type_member_usable_at_caller_mask(db, id, member_key, caller_mask)
+            }
+            _ => true,
         })
         .collect()
+}
+
+/// The states the caller runs in, or `None` when they rule nothing out.
+fn caller_state_mask(
+    db: &DbIndex,
+    cache: &LuaInferCache,
+    caller_offset: rowan::TextSize,
+) -> Option<GmodStateMask> {
+    if !db.get_emmyrc().gmod.enabled {
+        return None;
+    }
+    let caller_mask = db
+        .get_gmod_infer_index()
+        .get_state_mask_at_offset(&cache.get_file_id(), caller_offset);
+    (!caller_mask.is_empty()).then_some(caller_mask)
+}
+
+/// Whether some direct declaration of the member runs where the caller does.
+/// A type that only inherits the member rules nothing out.
+fn type_member_usable_at_caller_mask(
+    db: &DbIndex,
+    type_id: &LuaTypeDeclId,
+    member_key: &LuaMemberKey,
+    caller_mask: GmodStateMask,
+) -> bool {
+    let member_index = db.get_member_index();
+    let gmod_infer = db.get_gmod_infer_index();
+    let mut declared = false;
+    for owner in [
+        LuaMemberOwner::Type(type_id.clone()),
+        LuaMemberOwner::GlobalPath(crate::GlobalId::new(type_id.get_name())),
+    ] {
+        let Some(member_item) = member_index.get_member_item(&owner, member_key) else {
+            continue;
+        };
+        for member_id in member_item.member_ids_slice() {
+            let Some(member) = member_index
+                .get_member(member_id)
+                .filter(|member| member.get_key() == member_key)
+            else {
+                continue;
+            };
+            declared = true;
+            let member_realm = gmod_infer
+                .get_member_annotation_realm(member.get_id())
+                .unwrap_or_else(|| {
+                    gmod_infer
+                        .get_realm_at_offset(&member.get_file_id(), member.get_range().start())
+                });
+            if matches!(member_realm, GmodRealm::Unknown)
+                || caller_mask.is_compatible_with(member_realm.state_mask())
+            {
+                return true;
+            }
+        }
+    }
+    !declared
 }
 
 /// Walk up an index chain looking for the leftmost prefix that resolves to the

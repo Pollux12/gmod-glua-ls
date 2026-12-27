@@ -5,12 +5,17 @@ use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
-    DeclReferenceCell, FileReference, StringReference, decl_reference_fingerprint,
-    global_reference_fingerprint, index_reference_fingerprint, string_reference_fingerprint,
+    DeclReferenceCell, FileCallers, FileReference, StringReference, colon_call_fingerprint,
+    decl_reference_fingerprint, global_reference_fingerprint, index_reference_fingerprint,
+    member_key_name, string_reference_fingerprint,
 };
 use crate::{
     FileId,
-    db_index::{LuaDeclId, LuaMemberKey, derivation::Fingerprint, intern::InternedName},
+    db_index::{
+        LuaDeclId, LuaMemberKey, SiteList,
+        derivation::{FactKey, Fingerprint, HashedKey},
+        intern::InternedName,
+    },
 };
 
 /// The sites under one name and their fingerprints' sum.
@@ -58,21 +63,76 @@ impl<K: Clone + Eq + Hash> OrderedNameSites<K> {
         }
         inserted
     }
+
+    fn into_filed(self) -> Vec<FiledName<K>> {
+        self.entries
+            .into_iter()
+            .map(|entry| {
+                let mut sites = entry.sites.into_iter().collect::<Vec<_>>();
+                sites.sort_unstable();
+                FiledName {
+                    name: entry.name,
+                    sites: sites.into(),
+                    fingerprint: entry.fingerprint,
+                }
+            })
+            .collect()
+    }
+}
+
+/// One file's sites under one name, in source order, and their fingerprints'
+/// sum.
+pub(super) struct FiledName<K> {
+    pub(super) name: K,
+    pub(super) sites: SiteList<LuaSyntaxId>,
+    pub(super) fingerprint: Fingerprint,
+}
+
+/// What a [`FileReferenceBatch`] adds to the entries other files share, filed
+/// by [`NameReferences::file`](super::NameReferences::file).
+#[derive(Default)]
+pub(crate) struct FileNameReferences {
+    pub(super) globals: Vec<FiledName<InternedName>>,
+    pub(super) indexes: Vec<FiledName<LuaMemberKey>>,
+    pub(super) colon_calls: Vec<FiledName<InternedName>>,
+    pub(super) strings: Vec<(InternedName, Fingerprint)>,
+}
+
+impl FileNameReferences {
+    /// The facts filing these writes, for the file's source evaluation to
+    /// record.
+    pub(crate) fn written_keys(&self) -> Vec<HashedKey> {
+        let key = |name: &str| HashedKey::new(FactKey::ReferencesByName(name.into()));
+        self.globals
+            .iter()
+            .chain(&self.colon_calls)
+            .map(|entry| key(entry.name.as_str()))
+            .chain(
+                self.indexes
+                    .iter()
+                    .map(|entry| key(member_key_name(&entry.name).as_str())),
+            )
+            .chain(self.strings.iter().map(|(string, _)| key(string.as_str())))
+            .collect()
+    }
 }
 
 /// The references one file's source layer indexes, collected without touching
-/// the workspace-wide index and filed by `LuaReferenceIndex::file_batch` in
-/// one step. Filing it leaves the index exactly as the same calls to
-/// `add_decl_reference`, `add_global_reference`, `add_index_reference` and
-/// `add_string_reference` would, made in order on a file with no references.
+/// the workspace-wide index. `LuaReferenceIndex::file_batch` files the file's
+/// own entries and `NameReferences::file` those under names. Together they
+/// leave the index exactly as the same calls to `add_decl_reference`,
+/// `add_global_reference`, `add_index_reference` and `add_string_reference`
+/// would, made in order on a file with no references.
 pub struct FileReferenceBatch {
     file_id: FileId,
-    decl_references: HashMap<LuaDeclId, (Vec<DeclReferenceCell>, bool)>,
+    pub(super) decl_references: HashMap<LuaDeclId, (Vec<DeclReferenceCell>, bool)>,
     references_to_decl: HashMap<TextRange, LuaDeclId>,
     pub(super) globals: OrderedNameSites<InternedName>,
     pub(super) indexes: OrderedNameSites<LuaMemberKey>,
+    colon_calls: OrderedNameSites<InternedName>,
     strings: HashMap<InternedName, Vec<TextRange>>,
-    pub(super) string_fingerprints: HashMap<InternedName, Fingerprint>,
+    string_fingerprints: HashMap<InternedName, Fingerprint>,
+    pub(super) callers: FileCallers,
     pub(super) fingerprint: Fingerprint,
     pub(super) fingerprinted: bool,
     pub(super) revisions: u64,
@@ -86,8 +146,10 @@ impl FileReferenceBatch {
             references_to_decl: HashMap::default(),
             globals: OrderedNameSites::default(),
             indexes: OrderedNameSites::default(),
+            colon_calls: OrderedNameSites::default(),
             strings: HashMap::default(),
             string_fingerprints: HashMap::default(),
+            callers: FileCallers::default(),
             fingerprint: 0,
             fingerprinted: false,
             revisions: 0,
@@ -102,16 +164,30 @@ impl FileReferenceBatch {
         self.references_to_decl.get(range).copied()
     }
 
-    pub(crate) fn has_decl_write_before(&self, decl: LuaDeclId, position: TextSize) -> bool {
+    /// The references to `decl` collected so far that start before `position`.
+    pub(crate) fn decl_references_before(
+        &self,
+        decl: LuaDeclId,
+        position: TextSize,
+    ) -> impl Iterator<Item = &DeclReferenceCell> {
         self.decl_references
             .get(&decl)
-            .is_some_and(|(cells, mutable)| {
-                *mutable
-                    && cells.iter().any(|cell| {
-                        let start = cell.range.start();
-                        cell.is_write && decl.position < start && start < position
-                    })
-            })
+            .into_iter()
+            .flat_map(|(cells, _)| cells)
+            .filter(move |cell| cell.range.start() < position)
+    }
+
+    /// Takes out what the batch files under names. Runs once the file's
+    /// references are all collected and its named functions set.
+    pub(crate) fn take_names(&mut self) -> FileNameReferences {
+        FileNameReferences {
+            globals: std::mem::take(&mut self.globals).into_filed(),
+            indexes: std::mem::take(&mut self.indexes).into_filed(),
+            colon_calls: std::mem::take(&mut self.colon_calls).into_filed(),
+            strings: std::mem::take(&mut self.string_fingerprints)
+                .into_iter()
+                .collect(),
+        }
     }
 
     pub(super) fn take_file_reference_and_strings(&mut self) -> (FileReference, StringReference) {
@@ -164,6 +240,12 @@ impl FileReferenceBatch {
             self.add_fingerprint(fingerprint);
         }
         self.revisions += 1;
+    }
+
+    pub fn add_colon_call_reference(&mut self, name: &str, syntax_id: LuaSyntaxId) {
+        let name = InternedName::new(name);
+        let fingerprint = colon_call_fingerprint(self.file_id, &name, &syntax_id);
+        self.colon_calls.insert(name, syntax_id, fingerprint);
     }
 
     pub fn add_string_reference(&mut self, string: &str, range: TextRange) {

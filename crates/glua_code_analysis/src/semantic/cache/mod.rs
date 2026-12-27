@@ -7,7 +7,9 @@ pub(crate) use footprint::MemoFootprint;
 pub(crate) use transaction::detach_transaction;
 
 pub use cache_options::{CacheOptions, LuaAnalysisPhase};
-use glua_parser::LuaSyntaxId;
+use glua_parser::{
+    LuaAssignStat, LuaAstNode, LuaChunk, LuaClosureExpr, LuaGotoStat, LuaSyntaxId, LuaSyntaxNode,
+};
 use internment::ArcIntern;
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -29,70 +31,11 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
-pub enum SmallBucket<T> {
-    One(T),
-    Many(Vec<T>),
-}
+/// A member query: the expression reading the member, and the type it reads it
+/// from.
+pub type MemberQueryKey = (LuaSyntaxId, LuaType);
 
-impl<T> SmallBucket<T> {
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        match self {
-            Self::One(item) => std::slice::from_ref(item),
-            Self::Many(items) => items.as_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        match self {
-            Self::One(item) => std::slice::from_mut(item),
-            Self::Many(items) => items.as_mut_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::One(_) => 1,
-            Self::Many(items) => items.len(),
-        }
-    }
-
-    #[inline]
-    pub fn heap_bytes(&self) -> usize {
-        match self {
-            Self::One(_) => 0,
-            Self::Many(items) => items.capacity() * std::mem::size_of::<T>(),
-        }
-    }
-
-    #[inline]
-    pub fn push(&mut self, value: T) {
-        match self {
-            Self::One(_) => {
-                let mut vec = Vec::with_capacity(2);
-                let prev = std::mem::replace(self, Self::Many(Vec::new()));
-                if let Self::One(first) = prev {
-                    vec.push(first);
-                }
-                vec.push(value);
-                *self = Self::Many(vec);
-            }
-            Self::Many(items) => items.push(value),
-        }
-    }
-}
-
-pub type MemberQueryMemo = (LuaType, Result<LuaType, InferFailReason>, Provenance);
-
-pub type MemberQueryLocalEntry = (
-    LuaType,
-    Option<GmodRealm>,
-    Gates,
-    Result<LuaType, InferFailReason>,
-);
+pub type MemberQueryLocalKey = (MemberQueryKey, Option<GmodRealm>, Gates);
 
 pub type FlowCacheInnerKey = (FlowId, GmodRealm, FlowOrigin);
 
@@ -107,17 +50,6 @@ pub struct ScriptedSingletons {
     /// The names a file inside a gamemode folder binds to its gamemode class
     /// instead.
     pub gamemode_names: FxHashSet<String>,
-}
-
-/// The syntax-derived facts about one dynamic-field definition site.
-///
-/// Both are a pure function of the definition's file tree, so they are read
-/// once per definition instead of re-walking from the root on every access
-/// position that consults it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DynamicFieldDefinitionSyntax {
-    pub member_id: Option<LuaMemberId>,
-    pub enclosing_assign_range: Option<TextRange>,
 }
 
 /// One installed binding at its call site, the identity of a bound value
@@ -146,12 +78,37 @@ pub enum VarRefCacheRootKey {
     SelfRef(LuaDeclId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VarRefCacheKey {
     VarRef(LuaDeclId),
     SelfRef(LuaDeclId),
     IndexRef(VarRefCacheRootKey, ArcIntern<SmolStr>),
     GlobalName(ArcIntern<SmolStr>),
+}
+
+impl std::hash::Hash for VarRefCacheKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::VarRef(id) => {
+                0u8.hash(state);
+                id.hash(state);
+            }
+            Self::SelfRef(id) => {
+                1u8.hash(state);
+                id.hash(state);
+            }
+            Self::IndexRef(root, path) => {
+                2u8.hash(state);
+                root.hash(state);
+                (std::ptr::from_ref(path.as_ref()) as usize).hash(state);
+            }
+            Self::GlobalName(name) => {
+                3u8.hash(state);
+                (std::ptr::from_ref(name.as_ref()) as usize).hash(state);
+            }
+        }
+    }
 }
 
 impl From<&VarRefRootId> for VarRefCacheRootKey {
@@ -247,6 +204,49 @@ pub(crate) struct ActiveFlowWalk {
     realm: GmodRealm,
     origin: FlowOrigin,
     nodes: FxHashSet<FlowId>,
+    /// The outermost walk of the same variable, whose `nodes` hold this walk's.
+    outermost: Option<usize>,
+}
+
+/// Where a file assigns and jumps, for asking what a stretch of it may write.
+#[derive(Debug, Default)]
+pub(crate) struct FileWrites {
+    /// The assignment statements, in position order.
+    assigns: Vec<LuaSyntaxId>,
+    /// The function bodies, or the chunk, that hold a `goto` of their own.
+    goto_bodies: Vec<LuaSyntaxId>,
+}
+
+impl FileWrites {
+    fn new(root: &LuaChunk) -> Self {
+        let mut writes = Self::default();
+        for node in root.syntax().descendants() {
+            if LuaAssignStat::can_cast(node.kind().into()) {
+                writes.assigns.push(LuaSyntaxId::from_node(&node));
+            } else if LuaGotoStat::can_cast(node.kind().into())
+                && let Some(body) = node.ancestors().find(|ancestor| {
+                    let kind = ancestor.kind().into();
+                    LuaClosureExpr::can_cast(kind) || LuaChunk::can_cast(kind)
+                })
+            {
+                writes.goto_bodies.push(LuaSyntaxId::from_node(&body));
+            }
+        }
+        writes
+    }
+
+    /// The assignment statements that start strictly between `start` and `end`.
+    pub(crate) fn assigns_between(&self, start: TextSize, end: TextSize) -> &[LuaSyntaxId] {
+        let from = self
+            .assigns
+            .partition_point(|assign| assign.get_range().start() <= start);
+        let assigns = &self.assigns[from..];
+        &assigns[..assigns.partition_point(|assign| assign.get_range().start() < end)]
+    }
+
+    pub(crate) fn jumps_within(&self, body: &LuaSyntaxNode) -> bool {
+        !self.goto_bodies.is_empty() && self.goto_bodies.contains(&LuaSyntaxId::from_node(body))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -255,13 +255,19 @@ pub struct LuaInferCache {
     config: CacheOptions,
     transaction: Option<Box<transaction::CacheUndo>>,
     pub expr_cache: TrackedMap<LuaSyntaxId, CacheEntry<LuaType>>,
-    pub member_query_cache: FxHashMap<LuaSyntaxId, SmallBucket<MemberQueryMemo>>,
-    pub member_query_in_progress: Vec<(LuaSyntaxId, LuaType)>,
-    pub member_query_local_cache: FxHashMap<LuaSyntaxId, SmallBucket<MemberQueryLocalEntry>>,
+    pub member_query_cache: TrackedMap<MemberQueryKey, Result<LuaType, InferFailReason>>,
+    pub member_query_in_progress: Vec<MemberQueryKey>,
+    pub member_query_local_cache: FxHashMap<MemberQueryLocalKey, Result<LuaType, InferFailReason>>,
     member_query_local_scope: derivation::ScopeMark,
     /// Expressions being inferred, and where each began: reaching one again
     /// is a recursion cut.
     pub(crate) expr_in_progress: FxHashMap<LuaSyntaxId, derivation::ScopeMark>,
+    /// How often inference stopped at an expression, call, param or loop
+    /// variable already being inferred.
+    recursion_cuts: u64,
+    /// Whether a semantic model infers through this cache itself. The index
+    /// a model borrows stays as it is while the model lives.
+    is_model_root: bool,
     /// Call-site function resolution, keyed by the cheap syntax identity.
     ///
     /// The previous key hashed the whole prefix `LuaType` on every call, even
@@ -309,7 +315,6 @@ pub struct LuaInferCache {
     pub(crate) baseline_root: Option<VarRefCacheKey>,
     /// Where the outermost closure-baseline query began.
     pub(crate) baseline_scope: derivation::ScopeMark,
-    pub flow_node_realm_cache: TrackedMap<FlowId, GmodRealm>,
     /// Whether the numeric-index fast path applies to a var ref, keyed by the
     /// var ref plus the realm the query runs under (the index-key probe goes
     /// through `infer_expr`, which is realm sensitive).
@@ -322,7 +327,7 @@ pub struct LuaInferCache {
     /// read position. The scan walks the whole decl tree, so each distinct
     /// (name, position) pays it at most once per inference wave. Dropped
     /// wherever `expr_cache` is dropped: the scanned types settle over waves.
-    pub unambiguous_int_const_cache: Untracked<FxHashMap<(SmolStr, TextSize), Option<i64>>>,
+    pub unambiguous_int_const_cache: Untracked<FxHashMap<(SmolStr, Option<TextSize>), Option<i64>>>,
     /// Lazily built per-file `name -> decls` lookup feeding the scan above.
     /// One decl-tree walk per wave instead of one per distinct (name,
     /// position) query. Derives only from the immutable decl tree, so it is
@@ -335,6 +340,9 @@ pub struct LuaInferCache {
     /// Pure syntax plus the immutable flow index, so it survives deferred and
     /// unresolve clearing like the other structural caches.
     pub branch_special_call_effect_cache: TrackedMap<(FlowId, FlowId, VarRefCacheKey, u8), bool>,
+    /// Whether the calls from a flow node back to the next one every walk stops
+    /// at leave all variables they are not passed as they were.
+    pub(crate) passable_calls_cache: TrackedMap<FlowId, bool>,
     /// Whether an expression folds to a constant, keyed by the expression.
     /// A local read shares its initializer's answer, so a chain of locals
     /// built from earlier ones is classified once per local.
@@ -355,10 +363,12 @@ pub struct LuaInferCache {
     /// origin now: index refs with an origin, and a seeded `self` by
     /// reference and by declaration.
     pub(crate) keyed: Vec<u64>,
-    pub param_type_cache: Untracked<FxHashMap<LuaDeclId, CacheEntry<LuaType>>>,
-    pub(crate) param_type_source_cache:
-        Untracked<FxHashMap<LuaDeclId, CacheEntry<ParamInferenceSource>>>,
-    pub expr_var_ref_id_cache: TrackedMap<LuaSyntaxId, VarRefId>,
+    /// Each parameter's type and where it came from.
+    pub(crate) param_type_cache: TrackedMap<LuaDeclId, CacheEntry<(LuaType, ParamInferenceSource)>>,
+    /// The parameters being inferred, and where each began.
+    pub(crate) param_in_progress: FxHashMap<LuaDeclId, derivation::ScopeMark>,
+    /// The variable each expression names, if any.
+    pub expr_var_ref_id_cache: TrackedMap<LuaSyntaxId, Option<VarRefId>>,
     /// Field comparisons with a literal whose owner is being narrowed by them,
     /// and where each narrowing began: a walk of a path under the owner stops
     /// there.
@@ -366,6 +376,7 @@ pub struct LuaInferCache {
     pub scripted_global_singleton_type_cache: Option<ScriptedSingletons>,
     /// The class of the gamemode the file belongs to.
     pub gamemode_class_cache: TrackedMap<(), Option<LuaTypeDeclId>>,
+    pub(crate) file_writes_cache: TrackedMap<(), Arc<FileWrites>>,
     /// Cache for `self` type per enclosing method (keyed by LuaFuncStat syntax_id).
     /// Avoids repeated ancestor walks and type resolution for each `self` reference
     /// within the same method body.
@@ -399,9 +410,16 @@ pub struct LuaInferCache {
     /// declaration's block each time.
     pub in_place_ipairs_transform_cache:
         Untracked<FxHashMap<LuaDeclId, Option<(TextSize, LuaType)>>>,
-    /// Keyed by whether the lookup reached the type from a subclass.
+    /// Keyed by where in the caller file the answer holds and whether the
+    /// lookup reached the type from a subclass.
     pub dynamic_field_resolution_cache: TrackedMap<
-        (LuaType, LuaMemberKey, Option<TextSize>, bool, bool),
+        (
+            LuaType,
+            LuaMemberKey,
+            crate::semantic::member::DynamicFieldSite,
+            bool,
+            bool,
+        ),
         Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
     >,
     /// A table literal's own informative answer for a literal key, by where
@@ -435,23 +453,42 @@ pub struct LuaInferCache {
         ),
         Result<LuaType, InferFailReason>,
     >,
-    /// Memo for `local_class_table_member_ids`, keyed by class and member key.
-    /// Each entry carries the `DbIndex::type_structure_revision` it was built
-    /// against; a hit is valid only when the revision still matches. The
-    /// revision bumps on every mutable type/member/signature/module access
-    /// and on remove/clear, which covers the type-bound-decl and member-slot
-    /// writes this query reads, so mutable analysis never sees a stale hit.
-    /// Decl initializers and VFS syntax are fixed within a batch, and a
-    /// synthetic decl only becomes relevant after a type-index bind that
-    /// bumps the revision.
-    pub local_class_table_member_ids_cache:
-        TrackedMap<(LuaTypeDeclId, LuaMemberKey), (u64, Arc<Vec<LuaMemberId>>)>,
+    /// What a member's writers hold together, by the writers visible to a read.
+    pub(crate) merged_member_type_cache: TrackedMap<crate::LuaMemberIndexItem, LuaType>,
+    /// Whether some member of the name returns a type guard or guards its
+    /// receiver.
+    pub(crate) guard_member_key_cache: TrackedMap<crate::LuaMemberKey, bool>,
+    /// What each global name holds where the given states run, outside a
+    /// legacy module.
+    pub(crate) global_type_cache: TrackedMap<
+        (smol_str::SmolStr, Option<crate::GmodStateMask>),
+        Result<LuaType, InferFailReason>,
+    >,
+    /// The supertypes of each class a read of the file in each realm sees.
+    pub(crate) visible_super_types_cache:
+        TrackedMap<(LuaTypeDeclId, GmodRealm), Option<Arc<[LuaType]>>>,
+    /// The table literals backing each class. An entry without provenance
+    /// carries the `DbIndex::type_structure_revision` it was found under and
+    /// holds only while that revision does.
+    #[allow(clippy::type_complexity)]
+    pub(crate) local_class_tables_cache:
+        TrackedMap<LuaTypeDeclId, (Option<u64>, Option<Arc<[crate::LuaMemberOwner]>>)>,
+    /// Memo for `local_class_table_member_ids`, keyed by class and member key,
+    /// with the revision of [`Self::local_class_tables_cache`] and the tables
+    /// it was read from.
+    #[allow(clippy::type_complexity)]
+    pub local_class_table_member_ids_cache: TrackedMap<
+        (LuaTypeDeclId, LuaMemberKey),
+        (
+            Option<u64>,
+            Arc<[crate::LuaMemberOwner]>,
+            Arc<Vec<LuaMemberId>>,
+        ),
+    >,
     pub dynamic_field_type_cache: TrackedMap<LuaMemberId, Option<LuaType>>,
     pub installed_binding_type_cache: TrackedMap<InstalledBindingCacheKey, Option<LuaType>>,
     pub installed_definition_rhs_cache:
         TrackedMap<(InFiled<TextRange>, GmodRealm), Option<LuaType>>,
-    pub dynamic_field_definition_syntax_cache:
-        TrackedMap<InFiled<TextRange>, DynamicFieldDefinitionSyntax>,
     pub dynamic_field_shared_prefix_cache:
         TrackedMap<(u32, usize, VarRefCacheKey), (usize, Option<LuaType>)>,
     /// Dynamic fields being resolved, and where each began: a read of one is a
@@ -497,6 +534,8 @@ impl LuaInferCache {
             member_query_local_cache: Default::default(),
             member_query_local_scope: Default::default(),
             expr_in_progress: Default::default(),
+            recursion_cuts: 0,
+            is_model_root: false,
             call_cache: Default::default(),
             call_cache_local: Default::default(),
             call_arg_types_cache: Default::default(),
@@ -510,21 +549,22 @@ impl LuaInferCache {
             baseline_flow_depth: 0,
             baseline_root: None,
             baseline_scope: derivation::ScopeMark::default(),
-            flow_node_realm_cache: Default::default(),
             numeric_table_index_query_cache: Default::default(),
             unambiguous_int_const_cache: Default::default(),
             decl_name_index: None,
             branch_special_call_effect_cache: Default::default(),
+            passable_calls_cache: Default::default(),
             constant_expr_cache: Default::default(),
             flow_walk_scratch: Vec::new(),
             index_ref_origin_type_cache: Default::default(),
             keyed: Vec::new(),
             param_type_cache: Default::default(),
-            param_type_source_cache: Default::default(),
+            param_in_progress: Default::default(),
             expr_var_ref_id_cache: Default::default(),
             field_literal_narrowing: Default::default(),
             scripted_global_singleton_type_cache: None,
             gamemode_class_cache: Default::default(),
+            file_writes_cache: Default::default(),
             self_type_cache: Default::default(),
             self_base_seed: None,
             self_base_seed_mark: derivation::ScopeMark::default(),
@@ -536,11 +576,15 @@ impl LuaInferCache {
             dynamic_field_resolution_cache: Default::default(),
             exact_table_member_cache: Default::default(),
             owner_raw_member_type_cache: Default::default(),
+            merged_member_type_cache: Default::default(),
+            guard_member_key_cache: Default::default(),
+            global_type_cache: Default::default(),
+            visible_super_types_cache: Default::default(),
+            local_class_tables_cache: Default::default(),
             local_class_table_member_ids_cache: Default::default(),
             dynamic_field_type_cache: Default::default(),
             installed_binding_type_cache: Default::default(),
             installed_definition_rhs_cache: Default::default(),
-            dynamic_field_definition_syntax_cache: Default::default(),
             dynamic_field_shared_prefix_cache: Default::default(),
             dynamic_field_resolving: Default::default(),
             installed_binding_resolving: Default::default(),
@@ -554,10 +598,54 @@ impl LuaInferCache {
         }
     }
 
+    pub(super) fn mark_model_root(&mut self) {
+        self.is_model_root = true;
+    }
+
+    /// Stops inference at something already being inferred. What asked depends
+    /// on where inference began, see [`Self::recursion_cuts`].
+    pub(crate) fn cut_recursion(&mut self) -> InferFailReason {
+        self.recursion_cuts += 1;
+        InferFailReason::RecursiveInfer
+    }
+
+    pub(crate) fn recursion_cuts(&self) -> u64 {
+        self.recursion_cuts
+    }
+
     pub fn member_query_local_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
+        if !self.expr_in_progress.is_empty() {
+            return None;
+        }
+        self.member_query_evaluation_context()
+    }
+
+    /// The context a member query made while expressions are being inferred
+    /// shares with later ones. Its answer holds for them if computing it cut
+    /// no recursion.
+    pub(crate) fn member_query_nested_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
+        if !self.normal_flow_in_progress.is_empty()
+            || !self.field_literal_narrowing.is_empty()
+            || !self.dynamic_field_resolving.is_empty()
+            || !self.installed_binding_resolving.is_empty()
+        {
+            return None;
+        }
+        self.member_query_evaluation_context()
+    }
+
+    /// Whether what this cache computes for its file's diagnostics holds until
+    /// they are done: nothing writes to the index before then.
+    fn diagnoses_settled_file(&self) -> bool {
+        match derivation::current() {
+            Some(id) => id == derivation::DerivationId::diagnostics(self.file_id),
+            None => self.is_model_root,
+        }
+    }
+
+    fn member_query_evaluation_context(&mut self) -> Option<(Option<GmodRealm>, Gates)> {
         if !self.config.analysis_phase.is_diagnostics()
-            || derivation::current() != Some(derivation::DerivationId::diagnostics(self.file_id))
-            || !self.expr_in_progress.is_empty()
+            || !self.diagnoses_settled_file()
             || !self.member_query_in_progress.is_empty()
             || !self.keyed.is_empty()
             || self.self_base_seed.is_some()
@@ -574,142 +662,6 @@ impl LuaInferCache {
             self.flow_query_realm.map(|(realm, _)| realm),
             self.view_gates(),
         ))
-    }
-
-    pub fn get_member_query_local(
-        &self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-        realm: Option<GmodRealm>,
-        gates: Gates,
-    ) -> Option<Result<LuaType, InferFailReason>> {
-        self.member_query_local_cache
-            .get(&syntax_id)
-            .and_then(|bucket| {
-                bucket
-                    .as_slice()
-                    .iter()
-                    .find(|(ty, r, g, _)| *r == realm && *g == gates && ty == prefix_type)
-            })
-            .map(|(_, _, _, value)| value.clone())
-    }
-
-    pub fn insert_member_query_local(
-        &mut self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: LuaType,
-        realm: Option<GmodRealm>,
-        gates: Gates,
-        value: Result<LuaType, InferFailReason>,
-    ) {
-        match self.member_query_local_cache.get_mut(&syntax_id) {
-            Some(bucket) => {
-                match bucket
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|(ty, r, g, _)| *r == realm && *g == gates && *ty == prefix_type)
-                {
-                    Some(slot) => slot.3 = value,
-                    None => bucket.push((prefix_type, realm, gates, value)),
-                }
-            }
-            None => {
-                self.member_query_local_cache.insert(
-                    syntax_id,
-                    SmallBucket::One((prefix_type, realm, gates, value)),
-                );
-            }
-        }
-    }
-
-    #[track_caller]
-    pub fn get_member_query_cache(
-        &mut self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-    ) -> Option<Result<LuaType, InferFailReason>> {
-        let lookup = self.lookup();
-        let bucket = self.member_query_cache.get(&syntax_id)?;
-        let at = bucket
-            .as_slice()
-            .iter()
-            .position(|(ty, _, _)| ty == prefix_type)?;
-        let entry = &bucket.as_slice()[at];
-        match derivation::reuse(&entry.2, lookup.gates, &self.keyed, lookup.realm) {
-            Reuse::Held => Some(entry.1.clone()),
-            Reuse::Stale => {
-                self.capture_member_query(&syntax_id);
-                let remove_key = match self.member_query_cache.get_mut(&syntax_id) {
-                    Some(SmallBucket::One(_)) => true,
-                    Some(SmallBucket::Many(items)) => {
-                        let _ = items.swap_remove(at);
-                        items.is_empty()
-                    }
-                    None => false,
-                };
-                if remove_key {
-                    self.member_query_cache.remove(&syntax_id);
-                }
-                None
-            }
-            Reuse::Elsewhere => None,
-        }
-    }
-
-    pub fn insert_member_query_cache(
-        &mut self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: LuaType,
-        value: Result<LuaType, InferFailReason>,
-        provenance: Provenance,
-    ) {
-        self.capture_member_query(&syntax_id);
-        match self.member_query_cache.get_mut(&syntax_id) {
-            Some(bucket) => {
-                match bucket
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|(ty, _, _)| *ty == prefix_type)
-                {
-                    Some(slot) => *slot = (prefix_type, value, provenance),
-                    None => bucket.push((prefix_type, value, provenance)),
-                }
-            }
-            None => {
-                self.member_query_cache.insert(
-                    syntax_id,
-                    SmallBucket::One((prefix_type, value, provenance)),
-                );
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn member_query_cache_provenance(
-        &self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-    ) -> Option<&Provenance> {
-        self.member_query_cache
-            .get(&syntax_id)?
-            .as_slice()
-            .iter()
-            .find(|(ty, _, _)| ty == prefix_type)
-            .map(|(_, _, provenance)| provenance)
-    }
-
-    #[cfg(test)]
-    pub fn member_query_cache_peek(
-        &self,
-        syntax_id: LuaSyntaxId,
-        prefix_type: &LuaType,
-    ) -> Option<&Result<LuaType, InferFailReason>> {
-        self.member_query_cache
-            .get(&syntax_id)?
-            .as_slice()
-            .iter()
-            .find(|(ty, _, _)| ty == prefix_type)
-            .map(|(_, value, _)| value)
     }
 
     pub fn get_config(&self) -> &CacheOptions {
@@ -981,6 +933,39 @@ impl LuaInferCache {
         value
     }
 
+    /// [`FileWrites`] of this cache's file, whose chunk is `root`.
+    pub(crate) fn file_writes(&mut self, root: &LuaChunk) -> Arc<FileWrites> {
+        if let Some(writes) = self.tracked_get(|cache| &mut cache.file_writes_cache, &()) {
+            return writes;
+        }
+        let frame = derivation::open_frame();
+        let writes = Arc::new(FileWrites::new(root));
+        self.tracked_insert(
+            |cache| &mut cache.file_writes_cache,
+            (),
+            Arc::clone(&writes),
+            frame,
+        );
+        writes
+    }
+
+    /// Closes `frame` and stores which variable the expression `syntax_id`
+    /// names. That it names none is kept only when `frame` vouches for it: cut
+    /// short by a recursion, a later lookup may still find one.
+    #[track_caller]
+    pub(crate) fn insert_expr_var_ref(
+        &mut self,
+        syntax_id: LuaSyntaxId,
+        var_ref_id: Option<VarRefId>,
+        frame: Option<OpenFrame>,
+    ) {
+        let provenance = self.close_frame(frame);
+        if var_ref_id.is_some() || provenance.is_some() {
+            self.expr_var_ref_id_cache
+                .insert(syntax_id, var_ref_id, provenance);
+        }
+    }
+
     /// Closes `frame` and stores the value computed in it.
     #[track_caller]
     pub fn tracked_insert<K: std::hash::Hash + Eq + Clone, V>(
@@ -1060,12 +1045,14 @@ impl LuaInferCache {
         self.expr_var_ref_id_cache.clear_local();
         self.call_returns_never_cache.clear_local();
         self.asserting_callees_cache.clear_local();
+        self.visible_super_types_cache.clear_local();
+        self.local_class_tables_cache.clear_local();
         self.local_class_table_member_ids_cache.clear_local();
         self.dynamic_field_resolution_cache.clear_local();
         self.exact_table_member_cache.clear_local();
-        self.flow_node_realm_cache.clear_local();
         self.numeric_table_index_query_cache.clear_local();
         self.branch_special_call_effect_cache.clear_local();
+        self.passable_calls_cache.clear_local();
         self.constant_expr_cache.clear_local();
         for key in self.flow_local_keys.drain(..) {
             if let Some(entries) = self.flow_node_cache.get_mut(&key) {
@@ -1083,21 +1070,24 @@ impl LuaInferCache {
         self.unambiguous_int_const_cache.0.clear();
         self.index_ref_origin_type_cache.clear();
         self.keyed.clear();
-        self.param_type_cache.0.clear();
-        self.param_type_source_cache.0.clear();
+        self.param_type_cache.clear_local();
+        self.param_in_progress.clear();
         self.field_literal_narrowing.clear();
         self.self_type_cache.clear_local();
         self.self_base_seed = None;
         self.gamemode_class_cache.clear_local();
+        self.file_writes_cache.clear_local();
 
         self.decl_cache.0.clear();
         self.for_range_iter_var_type_cache.0.clear();
         self.in_place_ipairs_transform_cache.0.clear();
         self.owner_raw_member_type_cache.clear_local();
+        self.merged_member_type_cache.clear_local();
+        self.guard_member_key_cache.clear_local();
+        self.global_type_cache.clear_local();
         self.dynamic_field_type_cache.clear_local();
         self.installed_binding_type_cache.clear_local();
         self.installed_definition_rhs_cache.clear_local();
-        self.dynamic_field_definition_syntax_cache.clear_local();
         self.dynamic_field_shared_prefix_cache.clear_local();
         self.dynamic_field_resolving.clear();
         self.installed_binding_resolving.clear();
@@ -1141,8 +1131,7 @@ impl LuaInferCache {
         release_map(&mut self.baseline_flow_memo);
         release_map(&mut self.unambiguous_int_const_cache.0);
         release_map(&mut self.index_ref_origin_type_cache);
-        release_map(&mut self.param_type_cache.0);
-        release_map(&mut self.param_type_source_cache.0);
+        release_map(&mut self.param_in_progress);
         release_map(&mut self.field_literal_narrowing);
         release_map(&mut self.decl_cache.0);
         release_map(&mut self.for_range_iter_var_type_cache.0);
@@ -1172,24 +1161,30 @@ impl LuaInferCache {
             expr_cache,
             call_arg_types_cache,
             condition_flow_cache,
-            flow_node_realm_cache,
             numeric_table_index_query_cache,
             branch_special_call_effect_cache,
+            passable_calls_cache,
             constant_expr_cache,
             expr_var_ref_id_cache,
             self_type_cache,
+            param_type_cache,
             dynamic_field_resolution_cache,
             exact_table_member_cache,
+            visible_super_types_cache,
+            local_class_tables_cache,
             local_class_table_member_ids_cache,
             dynamic_field_type_cache,
             installed_binding_type_cache,
             installed_definition_rhs_cache,
-            dynamic_field_definition_syntax_cache,
             dynamic_field_shared_prefix_cache,
             call_returns_never_cache,
             asserting_callees_cache,
             owner_raw_member_type_cache,
+            merged_member_type_cache,
+            guard_member_key_cache,
+            global_type_cache,
             gamemode_class_cache,
+            file_writes_cache,
         );
     }
 
@@ -1343,44 +1338,52 @@ impl LuaInferCache {
     ) {
         use std::hash::BuildHasher;
         let key_hash = rustc_hash::FxBuildHasher.hash_one(&key);
-        let nodes = self.normal_flow_set_pool.pop().unwrap_or_default();
+        let outermost = self.normal_flow_in_progress.iter().position(|walk| {
+            walk.key_hash == key_hash
+                && walk.realm == realm
+                && walk.origin == origin
+                && walk.key == key
+        });
+        let nodes = match outermost {
+            Some(_) => FxHashSet::default(),
+            None => self.normal_flow_set_pool.pop().unwrap_or_default(),
+        };
         self.normal_flow_in_progress.push(ActiveFlowWalk {
             key,
             key_hash,
             realm,
             origin,
             nodes,
+            outermost,
         });
     }
 
+    /// Marks `flow_id` as reached by the innermost walk, or answers `false`
+    /// when a walk of the same variable in progress already reached it.
     pub(crate) fn mark_normal_flow_visited(&mut self, flow_id: FlowId) -> bool {
         let len = self.normal_flow_in_progress.len();
         debug_assert!(len > 0);
-        let (earlier, current) = self.normal_flow_in_progress.split_at_mut(len - 1);
-        let current = &mut current[0];
-        if current.nodes.contains(&flow_id) {
-            return false;
-        }
-        for walk in earlier.iter() {
-            if walk.key_hash == current.key_hash
-                && walk.realm == current.realm
-                && walk.origin == current.origin
-                && walk.key == current.key
-                && walk.nodes.contains(&flow_id)
-            {
-                return false;
-            }
-        }
-        current.nodes.insert(flow_id);
-        true
+        let holder = self.normal_flow_in_progress[len - 1]
+            .outermost
+            .unwrap_or(len - 1);
+        self.normal_flow_in_progress[holder].nodes.insert(flow_id)
     }
 
-    pub(crate) fn end_normal_flow_walk(&mut self) {
-        if let Some(mut walk) = self.normal_flow_in_progress.pop() {
-            walk.nodes.clear();
-            if walk.nodes.capacity() <= 256 && self.normal_flow_set_pool.len() < 8 {
-                self.normal_flow_set_pool.push(walk.nodes);
+    /// Ends the innermost walk, which marked `visited`.
+    pub(crate) fn end_normal_flow_walk(&mut self, visited: &[FlowId]) {
+        let Some(mut walk) = self.normal_flow_in_progress.pop() else {
+            return;
+        };
+        if let Some(outermost) = walk.outermost {
+            let nodes = &mut self.normal_flow_in_progress[outermost].nodes;
+            for flow_id in visited {
+                nodes.remove(flow_id);
             }
+            return;
+        }
+        walk.nodes.clear();
+        if walk.nodes.capacity() <= 256 && self.normal_flow_set_pool.len() < 8 {
+            self.normal_flow_set_pool.push(walk.nodes);
         }
     }
 

@@ -26,8 +26,11 @@ pub(super) fn infer_net_read_call(
     }
 
     let network = db.get_gmod_network_index();
+    if network.has_dynamic_client_send() {
+        return None;
+    }
     let reads = network.receive_flows_reading(&InFiled::new(file_id, call.get_range()));
-    if reads.is_empty() || network.has_dynamic_client_send() {
+    if reads.is_empty() {
         return None;
     }
 

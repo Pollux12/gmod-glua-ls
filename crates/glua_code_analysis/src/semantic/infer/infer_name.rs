@@ -21,7 +21,7 @@ use crate::{
             detect_file_gamemode_scope, get_scripted_class_type_decl_id,
             name_expr_resolves_to_scoped_authoring_table,
         },
-        infer_for_range_iter_expr_func, is_bound_setmetatable_call,
+        in_dead_code, infer_for_range_iter_expr_func, is_bound_setmetatable_call,
     },
     db_index::{DbIndex, LuaDeclOrMemberId, LuaSignature, LuaSignatureId},
     infer_node_semantic_decl,
@@ -61,18 +61,15 @@ pub fn infer_name_expr(
         .get_local_reference(&file_id)
         .and_then(|file_ref| file_ref.get_decl_id(&range));
 
-    let reads_local = decl_id.is_some_and(|id| {
-        db.get_decl_index()
-            .get_decl(&id)
-            .is_some_and(|decl| decl.is_local())
-    });
+    let decl = decl_id.and_then(|id| db.get_decl_index().get_decl(&id));
+    let reads_local = decl.is_some_and(LuaDecl::is_local);
     // A loader-created scratch slot is local to the loaded file's
     // execution context. A same-spelled lexical local still takes precedence.
     if !reads_local
         && db.get_emmyrc().gmod.enabled
-        && let Some(class) = db
-            .get_gmod_infer_index()
-            .loader_binding_for_slot(file_id, name)
+        && let Some(class) =
+            db.get_gmod_infer_index()
+                .loader_binding_for_slot(file_id, name, range.start())
         && name_expr.ancestors::<LuaClosureExpr>().next().is_none()
     {
         return Ok(LuaType::Def(class.clone()));
@@ -89,10 +86,7 @@ pub fn infer_name_expr(
     });
 
     let result = if let Some(decl_id) = decl_id {
-        if db
-            .get_decl_index()
-            .get_decl(&decl_id)
-            .is_some_and(LuaDecl::is_global)
+        if decl.is_some_and(LuaDecl::is_global)
             && let Some(class_decl_id) =
                 resolve_global_singleton_scripted_type_decl_id(db, cache, name)
         {
@@ -142,15 +136,15 @@ pub fn infer_name_expr(
                     if decl_id.is_none()
                         && let Ok(typ) = &narrow_res
                         && let Some(global_type) =
-                            positional_global_table_fallback(db, file_id, &name_expr, typ)
+                            positional_global_table_fallback(db, cache, &name_expr, typ)
                     {
                         return Ok(global_type);
                     }
                     narrow_res.or_else(|_| {
-                        infer_global_type(db, Some(file_id), Some(name_expr.get_position()), name)
+                        infer_global_type_cached(db, cache, Some(name_expr.get_position()), name)
                     })
                 }
-                None => infer_global_type(db, Some(file_id), Some(name_expr.get_position()), name),
+                None => infer_global_type_cached(db, cache, Some(name_expr.get_position()), name),
             }
         }
     };
@@ -278,7 +272,6 @@ fn infer_local_decl_name_type(
     let result =
         infer_expr_narrow_type(db, cache, LuaExpr::NameExpr(name_expr.clone()), var_ref_id);
 
-    let file_id = cache.get_file_id();
     let is_global = db
         .get_decl_index()
         .get_decl(&decl_id)
@@ -286,7 +279,7 @@ fn infer_local_decl_name_type(
 
     if is_global
         && let Ok(typ) = &result
-        && let Some(global_type) = positional_global_table_fallback(db, file_id, name_expr, typ)
+        && let Some(global_type) = positional_global_table_fallback(db, cache, name_expr, typ)
     {
         return Ok(global_type);
     }
@@ -302,7 +295,7 @@ fn infer_local_decl_name_type(
     {
         if is_global
             && let Some(global_type) =
-                positional_global_table_fallback(db, file_id, name_expr, &initializer_type)
+                positional_global_table_fallback(db, cache, name_expr, &initializer_type)
         {
             return Ok(global_type);
         }
@@ -321,7 +314,7 @@ fn infer_local_decl_name_type(
 
 fn positional_global_table_fallback(
     db: &DbIndex,
-    file_id: FileId,
+    cache: &mut LuaInferCache,
     name_expr: &LuaNameExpr,
     typ: &LuaType,
 ) -> Option<LuaType> {
@@ -331,7 +324,7 @@ fn positional_global_table_fallback(
     let name_token = name_expr.get_name_token()?;
     let name = name_token.get_name_text();
     let global_type =
-        infer_global_type(db, Some(file_id), Some(name_expr.get_position()), name).ok()?;
+        infer_global_type_cached(db, cache, Some(name_expr.get_position()), name).ok()?;
     (global_type.is_custom_type()
         || (!global_type.is_nil()
             && !global_type.is_nullable()
@@ -614,7 +607,11 @@ pub(crate) fn try_infer_enclosing_for_range_iter_type(
     if let Some(cached) = cache.for_range_iter_var_type_cache.get(&decl_id).cloned() {
         return match cached {
             CacheEntry::Cache(typ) => Some(typ),
-            CacheEntry::Ready | CacheEntry::Error(_) => None,
+            CacheEntry::Ready => {
+                cache.cut_recursion();
+                None
+            }
+            CacheEntry::Error(_) => None,
         };
     }
 
@@ -860,7 +857,7 @@ fn infer_implicit_method_self_type(
         return None;
     }
 
-    let func_stat = name_expr.ancestors::<LuaFuncStat>().next()?;
+    let func_stat = enclosing_func_stats(name_expr).next()?;
     let func_syntax_id = func_stat.get_syntax_id();
 
     // Cache the unified result (including a negative result) for subsequent
@@ -1001,21 +998,13 @@ pub fn get_name_expr_var_ref_id(
     if let Some(var_ref_id) =
         cache.tracked_get(|cache| &mut cache.expr_var_ref_id_cache, &syntax_id)
     {
-        return Some(var_ref_id);
+        return var_ref_id;
     }
 
     let frame = crate::db_index::derivation::open_frame();
-    let Some(var_ref_id) = name_expr_var_ref_id_uncached(db, cache, name_expr) else {
-        cache.close_frame(frame);
-        return None;
-    };
-    cache.tracked_insert(
-        |cache| &mut cache.expr_var_ref_id_cache,
-        syntax_id,
-        var_ref_id.clone(),
-        frame,
-    );
-    Some(var_ref_id)
+    let var_ref_id = name_expr_var_ref_id_uncached(db, cache, name_expr);
+    cache.insert_expr_var_ref(syntax_id, var_ref_id.clone(), frame);
+    var_ref_id
 }
 
 fn name_expr_var_ref_id_uncached(
@@ -1814,19 +1803,27 @@ fn find_local_function_call_sites(
     let mut cells = decl_refs.cells.clone();
     cells.sort_by_key(|cell| cell.range.start());
 
+    let element_at = |range| {
+        let tree = db.get_vfs().syntax_tree_around(&file_id, range)?;
+        Some(tree.get_red_root().covering_element(range))
+    };
+    // A function that never runs either is still typed by its callers.
+    let in_dead_function = std::cell::LazyCell::new(|| {
+        element_at(TextRange::empty(target_decl_id.position))
+            .and_then(|name| name.parent())
+            .is_some_and(|name| in_dead_code(&name))
+    });
     cells
         .into_iter()
         .filter_map(|cell| {
-            db.get_vfs()
-                .syntax_tree_around(&file_id, cell.range)?
-                .get_red_root()
-                .covering_element(cell.range)
+            element_at(cell.range)?
                 .ancestors()
                 .find_map(LuaNameExpr::cast)
                 .filter(|name_expr| name_expr.get_range() == cell.range)
         })
         .filter_map(|name_expr| name_expr.get_parent::<LuaCallExpr>())
         .filter(|call_expr| matches!(call_expr.get_prefix_expr(), Some(LuaExpr::NameExpr(_))))
+        .filter(|call_expr| !in_dead_code(call_expr.syntax()) || *in_dead_function)
         .map(|call_expr| call_expr.get_syntax_id())
         .collect()
 }
@@ -2352,41 +2349,49 @@ pub fn infer_param_with_cache(
     cache: &mut LuaInferCache,
     decl: &LuaDecl,
 ) -> InferResult {
+    infer_param_entry(db, cache, decl).map(|(typ, _)| typ)
+}
+
+/// The type of the param `decl` and where it came from.
+fn infer_param_entry(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    decl: &LuaDecl,
+) -> Result<(LuaType, ParamInferenceSource), InferFailReason> {
     let decl_id = decl.get_id();
-    if let Some(cache_entry) = cache.param_type_cache.get(&decl_id) {
-        return match cache_entry {
-            CacheEntry::Cache(typ) => Ok(typ.clone()),
-            CacheEntry::Error(reason) => Err(InferFailReason::clone(reason)),
-            CacheEntry::Ready => Err(InferFailReason::RecursiveInfer),
-        };
+    if let Some(mark) = cache.param_in_progress.get(&decl_id) {
+        crate::db_index::derivation::consult_cycle(*mark);
+        return Err(cache.cut_recursion());
+    }
+    match cache.tracked_get(|cache| &mut cache.param_type_cache, &decl_id) {
+        Some(CacheEntry::Cache(entry)) => return Ok(entry),
+        Some(CacheEntry::Error(reason)) => return Err(InferFailReason::clone(&reason)),
+        Some(CacheEntry::Ready) | None => {}
     }
 
-    cache.param_type_cache.insert(decl_id, CacheEntry::Ready);
+    let frame = crate::db_index::derivation::open_frame();
+    cache
+        .param_in_progress
+        .insert(decl_id, crate::db_index::derivation::scope_mark());
     let result = infer_param_inner(db, Some(cache), decl, true);
+    cache.param_in_progress.remove(&decl_id);
+    let provenance = cache.close_frame(frame);
     match &result {
-        Ok((typ, source)) => {
+        Ok(entry) => {
             cache
                 .param_type_cache
-                .insert(decl_id, CacheEntry::Cache(typ.clone()));
-            cache
-                .param_type_source_cache
-                .insert(decl_id, CacheEntry::Cache(*source));
+                .insert(decl_id, CacheEntry::Cache(entry.clone()), provenance);
         }
-        Err(reason) if cache.get_config().analysis_phase.is_diagnostics() => {
+        Err(reason)
+            if provenance.is_some() || cache.get_config().analysis_phase.is_diagnostics() =>
+        {
             cache
                 .param_type_cache
-                .insert(decl_id, CacheEntry::error(reason.clone()));
-            cache
-                .param_type_source_cache
-                .insert(decl_id, CacheEntry::error(reason.clone()));
+                .insert(decl_id, CacheEntry::error(reason.clone()), provenance);
         }
-        Err(_) => {
-            cache.param_type_cache.remove(&decl_id);
-            cache.param_type_source_cache.remove(&decl_id);
-        }
+        Err(_) => cache.param_type_cache.remove(&decl_id),
     }
-
-    result.map(|(typ, _)| typ)
+    result
 }
 
 pub(crate) fn infer_param_is_weak(db: &DbIndex, cache: &mut LuaInferCache, decl: &LuaDecl) -> bool {
@@ -2399,11 +2404,9 @@ pub(crate) fn infer_param_source(
     cache: &mut LuaInferCache,
     decl: &LuaDecl,
 ) -> Option<ParamInferenceSource> {
-    let _ = infer_param_with_cache(db, cache, decl);
-    match cache.param_type_source_cache.get(&decl.get_id()) {
-        Some(CacheEntry::Cache(source)) => Some(*source),
-        _ => None,
-    }
+    infer_param_entry(db, cache, decl)
+        .ok()
+        .map(|(_, source)| source)
 }
 
 fn direct_table_field_from_member_id(
@@ -2887,6 +2890,43 @@ pub fn infer_global_type(
     infer_global_type_impl(db, current_file_id, call_offset, name, false)
 }
 
+/// [`infer_global_type`] for a read in the cache's file. Outside a legacy
+/// module it takes the offset only for the states that run there.
+pub(crate) fn infer_global_type_cached(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    call_offset: Option<TextSize>,
+    name: &str,
+) -> InferResult {
+    let file_id = cache.get_file_id();
+    if call_offset.is_some_and(|offset| {
+        db.get_module_index()
+            .get_legacy_module_env_at(file_id, offset)
+            .is_some()
+    }) {
+        return infer_global_type(db, Some(file_id), call_offset, name);
+    }
+    let states = call_offset
+        .filter(|_| db.get_emmyrc().gmod.enabled)
+        .map(|offset| {
+            db.get_gmod_infer_index()
+                .get_state_mask_at_offset(&file_id, offset)
+        });
+    let cache_key = (smol_str::SmolStr::new(name), states);
+    if let Some(cached) = cache.tracked_get(|cache| &mut cache.global_type_cache, &cache_key) {
+        return cached;
+    }
+    let frame = crate::db_index::derivation::open_frame();
+    let result = infer_global_type(db, Some(file_id), call_offset, name);
+    cache.tracked_insert(
+        |cache| &mut cache.global_type_cache,
+        cache_key,
+        result.clone(),
+        frame,
+    );
+    result
+}
+
 fn record_missing_global_read(db: &DbIndex, name: &str) {
     let owner = LuaMemberOwner::GlobalPath(crate::GlobalId::new(name));
     let key = LuaMemberKey::name(name);
@@ -3105,64 +3145,6 @@ fn infer_global_type_from_decl_ids(db: &DbIndex, decl_ids: Vec<LuaDeclId>) -> In
     let mut sorted_decl_ids = decl_ids;
     sorted_decl_ids.sort_by_key(|decl_id| !db.get_module_index().is_std(&decl_id.file_id));
 
-    let mut callable_type: Option<LuaType> = None;
-    let mut def_or_ref_type: Option<LuaType> = None;
-    let mut table_types = Vec::new();
-    let mut last_resolve_reason = InferFailReason::None;
-    let mut saw_resolved_decl_type = false;
-    let mut saw_nil = false;
-    let mut saw_unhandled_non_nil = false;
-    for decl_id in sorted_decl_ids {
-        let decl_type_cache = db.get_type_index().get_type_cache(&decl_id.into());
-        match decl_type_cache {
-            Some(type_cache) => {
-                saw_resolved_decl_type = true;
-                let typ = type_cache.as_type();
-
-                if typ.contain_tpl() {
-                    // This decl is located in a generic function,
-                    // and is type contains references to generic variables
-                    // of this function.
-                    continue;
-                }
-
-                if typ.is_nil() {
-                    saw_nil = true;
-                    continue;
-                }
-
-                if matches!(typ, LuaType::Signature(_) | LuaType::DocFunction(_))
-                    || typ.is_function()
-                {
-                    callable_type = Some(match callable_type {
-                        Some(existing) => TypeOps::Union.apply(db, &existing, typ),
-                        None => typ.clone(),
-                    });
-                    continue;
-                }
-
-                if (typ.is_def() || typ.is_ref() || matches!(typ, LuaType::Instance(_)))
-                    && def_or_ref_type.is_none()
-                {
-                    def_or_ref_type = Some(typ.clone());
-                    continue;
-                }
-
-                if collect_global_table_merge_candidates(typ, &mut table_types) {
-                    continue;
-                }
-
-                // The type was resolved but did not match any collection
-                // branch (e.g. Integer, String, Boolean). Mark it so the
-                // all-nil fallback below does not fire incorrectly.
-                saw_unhandled_non_nil = true;
-            }
-            None => {
-                last_resolve_reason = InferFailReason::UnResolveDeclType(decl_id);
-            }
-        }
-    }
-
     // A global's type is the merge of every declaration of it, so a declaration
     // whose type cache is missing is a writer this merge cannot see. Answering
     // anyway makes the result depend on how far the batch has run rather than on
@@ -3175,13 +3157,67 @@ fn infer_global_type_from_decl_ids(db: &DbIndex, decl_ids: Vec<LuaDeclId>) -> In
     // Defer instead, until the run skips untyped writers: from then on the
     // merge is of the declarations that carry a type, and with none it reads as
     // a global nothing declares yet. Each declaration landing only adds to it.
-    if !matches!(last_resolve_reason, InferFailReason::None) {
-        if !db.stage_rule_holds(crate::db_index::derivation::StageRule::SkipUntypedWriters) {
-            return Err(last_resolve_reason);
+    // The last missing one names the failure, and those before it do not affect
+    // it, so they are not consulted.
+    let mut decl_type_caches = Vec::with_capacity(sorted_decl_ids.len());
+    let mut misses_decl_type = false;
+    for decl_id in sorted_decl_ids.into_iter().rev() {
+        let type_cache = db.get_type_index().get_type_cache(&decl_id.into());
+        if type_cache.is_none() && !misses_decl_type {
+            misses_decl_type = true;
+            if !db.stage_rule_holds(crate::db_index::derivation::StageRule::SkipUntypedWriters) {
+                return Err(InferFailReason::UnResolveDeclType(decl_id));
+            }
         }
-        if !saw_resolved_decl_type {
-            return Err(InferFailReason::None);
+        decl_type_caches.extend(type_cache);
+    }
+    if decl_type_caches.is_empty() {
+        return Err(InferFailReason::None);
+    }
+
+    let mut callable_type: Option<LuaType> = None;
+    let mut def_or_ref_type: Option<LuaType> = None;
+    let mut table_types = Vec::new();
+    let mut saw_nil = false;
+    let mut saw_unhandled_non_nil = false;
+    for type_cache in decl_type_caches.into_iter().rev() {
+        let typ = type_cache.as_type();
+
+        if typ.contain_tpl() {
+            // This decl is located in a generic function,
+            // and is type contains references to generic variables
+            // of this function.
+            continue;
         }
+
+        if typ.is_nil() {
+            saw_nil = true;
+            continue;
+        }
+
+        if matches!(typ, LuaType::Signature(_) | LuaType::DocFunction(_)) || typ.is_function() {
+            callable_type = Some(match callable_type {
+                Some(existing) => TypeOps::Union.apply(db, &existing, typ),
+                None => typ.clone(),
+            });
+            continue;
+        }
+
+        if (typ.is_def() || typ.is_ref() || matches!(typ, LuaType::Instance(_)))
+            && def_or_ref_type.is_none()
+        {
+            def_or_ref_type = Some(typ.clone());
+            continue;
+        }
+
+        if collect_global_table_merge_candidates(typ, &mut table_types) {
+            continue;
+        }
+
+        // The type was resolved but did not match any collection
+        // branch (e.g. Integer, String, Boolean). Mark it so the
+        // all-nil fallback below does not fire incorrectly.
+        saw_unhandled_non_nil = true;
     }
 
     if let Some(callable_type) = callable_type {
@@ -3203,11 +3239,7 @@ fn infer_global_type_from_decl_ids(db: &DbIndex, decl_ids: Vec<LuaDeclId>) -> In
         return Ok(LuaType::Nil);
     }
 
-    if saw_resolved_decl_type {
-        Err(InferFailReason::None)
-    } else {
-        Err(last_resolve_reason)
-    }
+    Err(InferFailReason::None)
 }
 
 fn collect_global_table_merge_candidates(typ: &LuaType, table_types: &mut Vec<LuaType>) -> bool {
@@ -3466,8 +3498,30 @@ pub(crate) fn infer_enclosing_self_type(
     infer_method_prefix_type(db, cache, &func_stat)
 }
 
+/// The function statements whose `self` the name `name_expr` may be, innermost
+/// first. The `self` in the name of `function self.button:DoClick()` is the
+/// outer method's; the one of `function self:DoClick()` is the same in both.
+pub(crate) fn enclosing_func_stats(
+    name_expr: &LuaNameExpr,
+) -> impl Iterator<Item = LuaFuncStat> + '_ {
+    let range = name_expr.get_range();
+    name_expr
+        .ancestors::<LuaFuncStat>()
+        .filter(move |func_stat| {
+            !func_stat
+                .get_func_name()
+                .and_then(|name| match name {
+                    LuaVarExpr::IndexExpr(name) => name.get_prefix_expr(),
+                    LuaVarExpr::NameExpr(_) => None,
+                })
+                .is_some_and(|receiver| {
+                    receiver.get_range() != range && receiver.get_range().contains_range(range)
+                })
+        })
+}
+
 fn enclosing_colon_func_stat(name_expr: &LuaNameExpr) -> Option<LuaFuncStat> {
-    name_expr.ancestors::<LuaFuncStat>().find(|func_stat| {
+    enclosing_func_stats(name_expr).find(|func_stat| {
         matches!(
             func_stat.get_func_name(),
             Some(LuaVarExpr::IndexExpr(index_expr))
@@ -3505,7 +3559,7 @@ mod test {
         Emmyrc, FileId, LuaInferCache, LuaMemberId, LuaSignatureId, LuaType, VirtualWorkspace,
     };
     use glua_parser::{
-        LuaAstNode, LuaAstToken, LuaClosureExpr, LuaIndexKey, LuaLocalName, LuaNameExpr,
+        LuaAstNode, LuaAstToken, LuaClosureExpr, LuaExpr, LuaIndexKey, LuaLocalName, LuaNameExpr,
         LuaParamName, LuaTableExpr, LuaTableField,
     };
     use googletest::prelude::*;
@@ -4163,5 +4217,65 @@ end
         assert!(ws.check_type(&param_types[1], &LuaType::Number));
 
         Ok(())
+    }
+    /// The `self` naming the receiver of a nested method is the outer
+    /// method's, the one in its body the receiver, whichever is asked first.
+    #[test]
+    fn self_in_the_name_of_a_nested_method_is_the_outer_methods() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        let file_id = ws.def(
+            r#"
+            ---@class Inner
+            local Inner = {}
+            ---@class Outer
+            ---@field button Inner
+            local Outer = {}
+            function Outer:Init()
+                function self.button:DoClick()
+                    return self
+                end
+            end
+            "#,
+        );
+        let outer = ws.ty("Outer");
+        let inner = ws.ty("Inner");
+        let self_types = |body_first: bool| {
+            let semantic_model = ws
+                .analysis
+                .compilation
+                .get_semantic_model(file_id)
+                .expect("semantic model must exist");
+            let mut names = semantic_model
+                .get_root()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_name_text().as_deref() == Some("self"))
+                .collect::<Vec<_>>();
+            if body_first {
+                names.reverse();
+            }
+            let mut types = names
+                .into_iter()
+                .map(|name| {
+                    semantic_model
+                        .infer_expr(LuaExpr::NameExpr(name))
+                        .expect("a type")
+                })
+                .collect::<Vec<_>>();
+            if body_first {
+                types.reverse();
+            }
+            types
+        };
+
+        for body_first in [false, true] {
+            let types = self_types(body_first);
+            assert_eq!(types.len(), 2);
+            assert!(ws.check_type(&types[0], &outer), "{:?}", types[0]);
+            assert!(ws.check_type(&types[1], &inner), "{:?}", types[1]);
+            assert!(!ws.check_type(&types[0], &inner), "{:?}", types[0]);
+        }
     }
 }

@@ -8,13 +8,16 @@
 
 mod frames;
 mod graph;
+mod guesses;
+mod key_index;
+mod parts;
 mod positions;
 mod transport;
 
 pub(crate) use transport::query_requires_canonical as worker_requires_canonical;
 pub(crate) use transport::{
-    ReadStateRef, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording,
-    clear_slot_cache, compute_recorded, note_observed_query_read, require_canonical_query,
+    FactStateRef, RecordingSnapshot, ReleaseQuarantine, TaskRecorder, TaskRecording,
+    clear_kept_keys, compute_recorded, note_observed_query_read, require_canonical_query,
     worker_query_readiness,
 };
 
@@ -29,8 +32,7 @@ pub use frames::{
     ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, ScopeMark, check_cache, close_frame,
     consult_absorbed, consult_cycle, consult_gates, consult_realm, consult_scope, consult_unkeyed,
     frame_depth, new_stamp, note_recomputed, note_recomputing, note_written, open_frame,
-    open_frame_absorbing, open_frame_viewed, report_frames, reuse, scope_mark, taint,
-    take_reused_across,
+    open_frame_absorbing, report_frames, reuse, scope_mark, taint, take_reused_across,
 };
 
 /// A value an analyzer derivation stores on the index without the index
@@ -79,10 +81,16 @@ impl std::fmt::Debug for dyn DerivedFact {
         f.write_str("DerivedFact")
     }
 }
-pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph};
+pub(crate) use graph::KeySlots;
+pub(crate) use graph::SourceRecord;
+pub use graph::{KeptRecord, KeyIdx, KeyTable, ReaderGraph, Stop};
+pub use guesses::{claim_guess, guess_scope};
+pub(crate) use parts::{KeptReads, ReadParts};
+pub use parts::{Parts, charge_parts};
 pub use positions::{
-    EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprinting,
-    hash_apart_from_positions, hash_local, in_file, mapping_back, unmapped,
+    EditMaps, FilePosition, Local, fingerprint_before_edits, fingerprint_naming_edited,
+    fingerprinting, hash_apart_from_positions, hash_file, hash_local, in_file, mapping_back,
+    maps_back, unmapped,
 };
 
 use glua_parser::{LuaSyntaxId, LuaSyntaxKind};
@@ -91,7 +99,7 @@ use smol_str::SmolStr;
 use crate::{
     DynamicFieldOwner, FileId, GlobalId, InFiled, LuaDeclId, LuaDefinitionId, LuaMemberId,
     LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaTypeDeclId, LuaTypeOwner,
+    LuaTypeDeclId, LuaTypeOwner, PassedArgs, WorkspaceId,
 };
 
 /// How far an engine run has settled. A read whose answer only holds once no
@@ -456,9 +464,19 @@ pub enum FactKey {
     TypeCacheMember(CompactMemberId),
     /// A stored syntax-id type and its fact metadata.
     TypeCacheSyntax(CompactSyntaxId),
-    /// The types a file's local fallbacks published over what its statements
-    /// left (see [`writes_fallback_of`]).
-    TypeFallbacks(FileId),
+    /// Which of a file's calls hold a type its source layer did not write:
+    /// what a derivation of the file itself reads for a call that holds none.
+    CallTypes(FileId),
+    /// The type its file's local fallbacks published for a declaration over
+    /// what its statements left (see [`writes_fallback_of`]).
+    TypeFallbackDecl(LuaDeclId),
+    /// [`Self::TypeFallbackDecl`] for a member.
+    TypeFallbackMember(CompactMemberId),
+    /// [`Self::TypeFallbackDecl`] for a syntax id.
+    TypeFallbackSyntax(CompactSyntaxId),
+    /// The inference events reported in a file, whichever file holds the type
+    /// that carries each.
+    InferenceEvents(FileId),
     /// A definition-anchored inferred fact.
     DefinitionFact(Box<LuaDefinitionId>),
     /// A `---` type declaration: its object, alias origin included, and the
@@ -581,6 +599,11 @@ pub enum FactKey {
     ValidGuardFiles,
     /// Whether a definition of this name is marked `valid_guard`.
     ValidGuardName(FactName),
+    /// What a call of the global of this name proves for a reader in this
+    /// workspace, when it is a valid guard.
+    GlobalValidGuard(FactName, WorkspaceId),
+    /// Whether that guard's falsy answer says its argument may be NULL.
+    GlobalValidGuardNull(FactName, WorkspaceId),
     /// Whether a definition of this name has a body that asserts some of its
     /// arguments, so a call through the name narrows them.
     AssertingCalleeName(FactName),
@@ -681,12 +704,30 @@ pub enum FactKey {
     /// overloads, generic params and colon and vararg flags, and the local
     /// function declaration it is bound to.
     SignatureDecl(LuaSignatureId),
-    /// Whether a signature returns `never`.
+    /// Whether a call of a signature never returns.
     SignatureReturnsNever(LuaSignatureId),
-    /// Whether a signature takes special-call params (string-template or
-    /// constructor params, out-params, return aliases). Read out of its
+    /// What a signature's declaration says short of naming a parameter (see
+    /// [`crate::SignatureTraits`]). A write of the signature that leaves them
+    /// as they are is not a write of this.
+    SignatureTraits(LuaSignatureId),
+    /// How far each call decides what a signature takes and returns (see
+    /// [`crate::PerCallTraits`]), written as [`FactKey::SignatureTraits`] is.
+    SignaturePerCall(LuaSignatureId),
+    /// What calling a signature yields: all of it but its parameter list (see
+    /// [`crate::CalledSignature`]). Read out of its [`FactKey::Signature`].
+    SignatureCall(LuaSignatureId),
+    /// The params of a signature whose type tells values apart (see
+    /// [`crate::LuaSignatureIndex::typed_params`]). Read out of its
     /// [`FactKey::Signature`].
-    SpecialCallSignature(LuaSignatureId),
+    SignatureTypedParams(LuaSignatureId),
+    /// What a signature lets a condition that calls it prove by its return
+    /// (see [`crate::LuaSignatureIndex::narrowing`]). Read out of its
+    /// [`FactKey::Signature`].
+    SignatureNarrowing(LuaSignatureId),
+    /// Whether a call may pass a signature these arguments (see
+    /// [`crate::LuaSignatureIndex::accepts`]). Read out of its
+    /// [`FactKey::Signature`].
+    SignatureAccepts(LuaSignatureId, PassedArgs),
     /// The `---@realm` annotation covering one offset of a file, read out of
     /// its [`FactKey::GmodInferFile`].
     GmodMemberRealmAt(FileId, TextSize),
@@ -719,8 +760,11 @@ pub enum FactKey {
     NetReceives(FactName),
     /// The receive flows that consume the call at this read site.
     NetReadSite(InFiled<TextRange>),
-    /// Whether a client-reaching transaction has an unknown message name.
+    /// Whether a client-reaching transaction in some file has an unknown
+    /// message name.
     NetDynamicClientSend,
+    /// [`FactKey::NetDynamicClientSend`] of one file.
+    NetDynamicClientSendIn(FileId),
     /// Whether a wire format's canonical reader returns a primitive.
     NetPrimitiveRead(FactName),
     /// Whether a member name belongs to an annotated net operation.
@@ -742,9 +786,11 @@ pub enum FactKey {
     NetHelperName(FactName),
     /// The names the net operations are declared under.
     NetOperationNames,
-    /// A file's net call facts: each call's role, the function body it expands
-    /// into, and whether it can expand into a helper.
-    NetCall(FileId),
+    /// The net facts of the calls directly in one function body, by the body's
+    /// block, or in none, by [`crate::db_index::TOP_LEVEL_BODY`]: each call's
+    /// role, the function body it expands into, and whether it can expand into
+    /// a helper.
+    NetCall(InFiled<TextRange>),
     /// One function body's net summary, by the body's block.
     NetHelper(InFiled<TextRange>),
     /// The net flows a file's calls start, receive or materialize.
@@ -760,6 +806,9 @@ pub enum FactKey {
     PropertyMember(CompactMemberId),
     /// A property (docs, attributes, visibility) of a declaration.
     PropertyDecl(LuaDeclId),
+    /// Whether a use of a declaration can be reported, read out of its
+    /// [`FactKey::PropertyDecl`].
+    PropertyDeclMarks(LuaDeclId),
     /// A property (docs, attributes, visibility) of a signature.
     PropertySignature(LuaSignatureId),
     /// A declaration's inferred string default.
@@ -776,6 +825,8 @@ pub enum FactKey {
     /// Name-keyed references across files.
     ReferencesByName(FactName),
     IndexReferenceFiles(FactName),
+    /// Which names every file's named functions refer to.
+    NamedCallers,
     /// The member-key references derivations resolved in one file.
     DerivedReferences(FileId),
     /// Numeric-range populations of one global table.
@@ -837,6 +888,27 @@ impl FactKey {
             Self::TypeCacheDecl(id) => Some(LuaTypeOwner::Decl(*id)),
             Self::TypeCacheMember(id) => Some(LuaTypeOwner::Member(id.to_id())),
             Self::TypeCacheSyntax(id) => Some(LuaTypeOwner::SyntaxId(id.to_in_filed())),
+            _ => None,
+        }
+    }
+
+    /// The type a local fallback published for `owner`.
+    pub fn type_fallback(owner: &LuaTypeOwner) -> Self {
+        match owner {
+            LuaTypeOwner::Decl(id) => Self::TypeFallbackDecl(*id),
+            LuaTypeOwner::Member(id) => Self::TypeFallbackMember(CompactMemberId::from_id(*id)),
+            LuaTypeOwner::SyntaxId(id) => {
+                Self::TypeFallbackSyntax(CompactSyntaxId::from_in_filed(id.clone()))
+            }
+        }
+    }
+
+    /// The owner a [`Self::type_fallback`] key names.
+    pub fn as_fallback_owner(&self) -> Option<LuaTypeOwner> {
+        match self {
+            Self::TypeFallbackDecl(id) => Some(LuaTypeOwner::Decl(*id)),
+            Self::TypeFallbackMember(id) => Some(LuaTypeOwner::Member(id.to_id())),
+            Self::TypeFallbackSyntax(id) => Some(LuaTypeOwner::SyntaxId(id.to_in_filed())),
             _ => None,
         }
     }
@@ -1043,6 +1115,14 @@ impl HashedKey {
     pub fn key(&self) -> &FactKey {
         &self.key
     }
+
+    pub(crate) fn into_key(self) -> FactKey {
+        self.key
+    }
+
+    pub(crate) fn hash(&self) -> u64 {
+        self.hash
+    }
 }
 
 /// Sorts `keys` by their stored hashes on worker threads and drops repeats.
@@ -1081,6 +1161,17 @@ pub const ABSENT: Fingerprint = 0;
 /// What a read is recorded as having seen when the value it saw is not
 /// known: no value fingerprints to it, so the read never holds.
 pub const UNSEEN: Fingerprint = Fingerprint::MAX;
+
+/// What a read that saw a value fingerprinting to `held` is told to have seen,
+/// if `edits` of those a re-analysis took in came before it. A fingerprint
+/// alone does not tell a value naming a position before an edit from one that
+/// names what the edit put there.
+pub fn seen_after(edits: u32, held: Fingerprint) -> Fingerprint {
+    if edits == 0 || held == ABSENT || held == UNSEEN {
+        return held;
+    }
+    fingerprint_of(&(held, edits))
+}
 
 /// The fingerprint of a present value; never [`ABSENT`]. Fx hashes are
 /// nearly linear in their input words, so the hash is mixed before use: a
@@ -1187,6 +1278,12 @@ impl FactKey {
         matches!(self, Self::ReceiverAuthority(_) | Self::CallbackParams(_))
     }
 
+    /// Whether the key holds the type a local fallback published for `owner`.
+    #[inline]
+    pub fn matches_fallback_owner(&self, owner: &LuaTypeOwner) -> bool {
+        self.as_fallback_owner().as_ref() == Some(owner)
+    }
+
     /// Whether the key holds one value that writes overwrite, as opposed to a
     /// view other keys determine (a member slot is the members filed under
     /// it; a scan is every entry) or a set that writers add to independently
@@ -1200,7 +1297,9 @@ impl FactKey {
             K::TypeCacheDecl(_)
                 | K::TypeCacheMember(_)
                 | K::TypeCacheSyntax(_)
-                | K::TypeFallbacks(_)
+                | K::TypeFallbackDecl(_)
+                | K::TypeFallbackMember(_)
+                | K::TypeFallbackSyntax(_)
                 | K::DefinitionFact(_)
                 | K::DeclClaim(_)
                 | K::MemberCollection(_)
@@ -1293,12 +1392,20 @@ impl FactKey {
                 | K::TypeCacheDecl(_)
                 | K::TypeCacheMember(_)
                 | K::TypeCacheSyntax(_)
-                | K::TypeFallbacks(_)
+                | K::TypeFallbackDecl(_)
+                | K::TypeFallbackMember(_)
+                | K::TypeFallbackSyntax(_)
+                | K::InferenceEvents(_)
                 | K::DefinitionFact(_)
                 | K::Signature(_)
                 | K::SignatureDecl(_)
                 | K::SignatureReturnsNever(_)
-                | K::SpecialCallSignature(_)
+                | K::SignatureTraits(_)
+                | K::SignaturePerCall(_)
+                | K::SignatureCall(_)
+                | K::SignatureTypedParams(_)
+                | K::SignatureNarrowing(_)
+                | K::SignatureAccepts(..)
                 | K::DynamicField(..)
                 | K::DynamicFieldWildcards(_)
                 | K::DynamicFieldFinite(_)
@@ -1332,6 +1439,7 @@ impl FactKey {
                 | K::NetReceives(_)
                 | K::NetReadSite(_)
                 | K::NetDynamicClientSend
+                | K::NetDynamicClientSendIn(_)
                 | K::NetPrimitiveRead(_)
                 | K::NetOperationName(_)
                 | K::NetDefinitionUses(_)
@@ -1408,7 +1516,7 @@ impl FactKey {
     pub fn positional_file(&self) -> Option<FileId> {
         match self {
             FactKey::PropertyMember(id) => Some(id.file_id()),
-            FactKey::PropertyDecl(id) => Some(id.file_id),
+            FactKey::PropertyDecl(id) | FactKey::PropertyDeclMarks(id) => Some(id.file_id),
             FactKey::PropertySignature(id) => Some(id.get_file_id()),
             FactKey::PropertyTypeDecl(_) => None,
             FactKey::NetDefinitionUses(site) | FactKey::NetReadSite(site) => Some(site.file_id),
@@ -1438,6 +1546,7 @@ impl FactKey {
             self,
             FactKey::GmodRealm(_)
                 | FactKey::GmodInferFile(_)
+                | FactKey::DeclTree(_)
                 | FactKey::Member(_)
                 | FactKey::Signature(_)
                 | FactKey::ReferencesByName(_)
@@ -1448,6 +1557,7 @@ impl FactKey {
                 | FactKey::TypeDeclLocations(_)
                 | FactKey::TypeSupers(_)
                 | FactKey::FunctionSummaries(_)
+                | FactKey::PropertyDecl(_)
         )
     }
 
@@ -1460,11 +1570,15 @@ impl FactKey {
                 | FactKey::GmodMemberRealmAt(_, _)
                 | FactKey::GmodRealmInputs(_)
                 | FactKey::GmodHookEmits(_)
-                | FactKey::SpecialCallSignature(_)
+                | FactKey::SignatureCall(_)
+                | FactKey::SignatureTypedParams(_)
+                | FactKey::SignatureNarrowing(_)
+                | FactKey::SignatureAccepts(..)
                 | FactKey::MemberObject(_)
                 | FactKey::MemberMarks(_)
                 | FactKey::IndexReferenceFiles(_)
                 | FactKey::DeclReferences(_)
+                | FactKey::PropertyDeclMarks(_)
                 | FactKey::SpecialCallForDecl(_, _)
                 | FactKey::SpecialCallFor(_, _)
                 | FactKey::CallTargetRole(_)
@@ -1483,13 +1597,18 @@ impl FactKey {
     pub fn base(&self) -> Option<FactKey> {
         match self {
             FactKey::GmodRealmAt(file_id, _) => Some(FactKey::GmodRealm(*file_id)),
-            FactKey::GmodMemberRealmAt(file_id, _)
-            | FactKey::GmodRealmInputs(file_id)
-            | FactKey::GmodHookEmits(file_id) => Some(FactKey::GmodInferFile(*file_id)),
-            FactKey::SpecialCallSignature(signature_id) => Some(FactKey::Signature(*signature_id)),
+            FactKey::GmodMemberRealmAt(file_id, _) => Some(FactKey::DeclTree(*file_id)),
+            FactKey::GmodRealmInputs(file_id) | FactKey::GmodHookEmits(file_id) => {
+                Some(FactKey::GmodInferFile(*file_id))
+            }
+            FactKey::SignatureCall(signature_id)
+            | FactKey::SignatureTypedParams(signature_id)
+            | FactKey::SignatureNarrowing(signature_id)
+            | FactKey::SignatureAccepts(signature_id, _) => Some(FactKey::Signature(*signature_id)),
             FactKey::MemberObject(member_id) | FactKey::MemberMarks(member_id) => {
                 Some(FactKey::Member(*member_id))
             }
+            FactKey::PropertyDeclMarks(decl_id) => Some(FactKey::PropertyDecl(*decl_id)),
             FactKey::IndexReferenceFiles(name) => Some(FactKey::ReferencesByName(name.clone())),
             FactKey::DeclReferences(decl_id) => Some(FactKey::References(decl_id.file_id)),
             FactKey::SpecialCallForDecl(file_id, _) | FactKey::SpecialCallFor(file_id, _) => {
@@ -1509,15 +1628,25 @@ impl FactKey {
         }
     }
 
+    /// One key for every key whose values can move together: a key, those read
+    /// out of it ([`Self::base`]), and the parts its value is made of.
+    pub(crate) fn moves_with(&self) -> FactKey {
+        match self.base().unwrap_or_else(|| self.clone()) {
+            FactKey::MemberHome(member_id) => FactKey::Member(member_id),
+            FactKey::GmodRealm(file_id) => FactKey::GmodInferFile(file_id),
+            key => key,
+        }
+    }
+
     /// The file whose slot the key names, or `None` for a workspace-wide key.
     /// Removing that file's facts removes whatever any derivation stored under
     /// the key.
     pub fn owning_file(&self) -> Option<FileId> {
         use FactKey as K;
         match self {
-            K::TypeCacheDecl(id) => Some(id.file_id),
-            K::TypeCacheMember(id) => Some(id.file_id()),
-            K::TypeCacheSyntax(id) => Some(id.file_id()),
+            K::TypeCacheDecl(id) | K::TypeFallbackDecl(id) => Some(id.file_id),
+            K::TypeCacheMember(id) | K::TypeFallbackMember(id) => Some(id.file_id()),
+            K::TypeCacheSyntax(id) | K::TypeFallbackSyntax(id) => Some(id.file_id()),
             K::DefinitionFact(id) => Some(id.file_id()),
             K::BoundDecls(_, file_id) => Some(*file_id),
             K::DeclClaim(decl_id) | K::Decl(decl_id) | K::DeclDefault(decl_id) => {
@@ -1529,8 +1658,8 @@ impl FactKey {
             | K::MemberHome(member_id)
             | K::MemberTransfer(member_id)
             | K::MemberMarks(member_id) => Some(member_id.file_id()),
-            K::NetHelper(site) => Some(site.file_id),
-            K::NetCall(file_id) | K::NetFlows(file_id) => Some(*file_id),
+            K::NetCall(site) | K::NetHelper(site) => Some(site.file_id),
+            K::NetFlows(file_id) => Some(*file_id),
             K::GmodRealmAt(file_id, _)
             | K::GmodMemberRealmAt(file_id, _)
             | K::GmodRealmInputs(file_id)
@@ -1559,7 +1688,12 @@ impl FactKey {
             K::Signature(signature_id)
             | K::SignatureDecl(signature_id)
             | K::SignatureReturnsNever(signature_id)
-            | K::SpecialCallSignature(signature_id)
+            | K::SignatureTraits(signature_id)
+            | K::SignaturePerCall(signature_id)
+            | K::SignatureCall(signature_id)
+            | K::SignatureTypedParams(signature_id)
+            | K::SignatureNarrowing(signature_id)
+            | K::SignatureAccepts(signature_id, _)
             | K::ValidGuard(signature_id)
             | K::InferredGuard(signature_id)
             | K::Contrib(signature_id, _)
@@ -1600,6 +1734,7 @@ impl FactKey {
             | K::GmodLoadFile(file_id)
             | K::LoadScan(file_id)
             | K::NetworkFile(file_id)
+            | K::NetDynamicClientSendIn(file_id)
             | K::HelperScan(file_id)
             | K::RoleMentions(file_id)
             | K::FunctionSummaries(file_id)
@@ -1612,7 +1747,8 @@ impl FactKey {
             | K::DiagnosticFile(file_id)
             | K::CallSiteFile(file_id)
             | K::CallSiteCallbacks(file_id)
-            | K::TypeFallbacks(file_id)
+            | K::InferenceEvents(file_id)
+            | K::CallTypes(file_id)
             | K::DerivedReferences(file_id)
             | K::FileText(file_id)
             | K::FilePath(file_id) => Some(*file_id),
@@ -1680,17 +1816,21 @@ impl FactKey {
             | K::StageRule(_)
             | K::ValidGuardFiles
             | K::ValidGuardName(_)
+            | K::GlobalValidGuard(..)
+            | K::GlobalValidGuardNull(..)
             | K::AssertingCalleeName(_)
             | K::NetHelperName(_)
             | K::NetOperationNames
             | K::PropertyTypeDecl(_)
             | K::PropertyMember(_)
             | K::PropertyDecl(_)
+            | K::PropertyDeclMarks(_)
             | K::PropertySignature(_)
             | K::Global(_)
             | K::GlobalScan
             | K::ReferencesByName(_)
             | K::IndexReferenceFiles(_)
+            | K::NamedCallers
             | K::NumericPopulation(_)
             | K::AccessorFunc(_)
             | K::TypeContrib(_)
@@ -1772,7 +1912,8 @@ pub enum DerivationKind {
     /// A file's callback receiver contributions: what its named vgui
     /// callbacks receive.
     CallSiteParams,
-    /// What one call is in the net subsystem.
+    /// What the calls directly in one function body, or in none, are in the
+    /// net subsystem.
     NetCall,
     /// One function body's net summary.
     NetHelper,
@@ -1782,6 +1923,9 @@ pub enum DerivationKind {
     /// closed-stage passes so dynamic fields, call-site params, and net flows
     /// have settled first.
     LocalFallbacks,
+    /// What a file's local fallbacks guessed for one declaration: filed by the
+    /// run of them that guessed it, never evaluated by itself.
+    LocalGuess,
     /// A file's diagnostics: reads only, never evaluated by the engine.
     Diagnostics,
 }
@@ -1825,7 +1969,8 @@ impl DerivationKind {
             33 => Self::NetHelper,
             34 => Self::NetFlows,
             35 => Self::LocalFallbacks,
-            36 => Self::Diagnostics,
+            36 => Self::LocalGuess,
+            37 => Self::Diagnostics,
             other => unreachable!("invalid DerivationKind discriminant {other}"),
         }
     }
@@ -1851,7 +1996,7 @@ impl DerivationKind {
     pub fn first_stage(self) -> AnalysisStage {
         match self {
             // Locals are guessed only once unsettled reads floor.
-            Self::LocalFallbacks => StageRule::FloorUnsettled.holds_from(),
+            Self::LocalFallbacks | Self::LocalGuess => StageRule::FloorUnsettled.holds_from(),
             // The passes that infer across a whole file, and the per-site
             // dynamic-field writes, call targets and net derivations, run once
             // the statements settled: run earlier, each runs again for every
@@ -1877,9 +2022,25 @@ impl DerivationKind {
     /// Whether a loop of statements can close through derivations of this
     /// kind: statements, and the passes that run once the statements settle,
     /// which read what statements settled to and write facts statements read
-    /// back. A cold build settles such a loop from the statements alone.
+    /// back. A cold build settles such a loop from the statements alone. A
+    /// file's local fallbacks close one through the guess it rests on, not as
+    /// a whole.
     pub fn closes_loops(self) -> bool {
-        self.is_statement() || (self.first_stage() == AnalysisStage::Closed && !self.is_query())
+        self != Self::LocalFallbacks
+            && (self.is_statement()
+                || (self.first_stage() == AnalysisStage::Closed && !self.is_query()))
+    }
+
+    /// Whether running a derivation of this kind settles one loops close
+    /// through: itself, or the guesses local fallbacks make.
+    pub fn settles_loops(self) -> bool {
+        self == Self::LocalFallbacks || (self.closes_loops() && self != Self::LocalGuess)
+    }
+
+    /// Whether derivations of this kind write fields of the tables the types
+    /// they read lead to.
+    pub fn writes_found_fields(self) -> bool {
+        matches!(self, Self::DynamicFieldWrite | Self::Setmetatable)
     }
 
     /// Whether derivations of this kind are queries: computed when first
@@ -1924,25 +2085,81 @@ impl DerivationId {
         }
     }
 
-    /// The derivation every other one orders at or after.
-    pub(crate) fn floor() -> Self {
+    /// `file_id`'s diagnostics, whatever its text.
+    pub fn diagnostics(file_id: FileId) -> Self {
+        Self::of_file(DerivationKind::Diagnostics, file_id)
+    }
+
+    /// `file_id`'s local fallbacks, whatever its text.
+    pub fn local_fallbacks(file_id: FileId) -> Self {
+        Self::of_file(DerivationKind::LocalFallbacks, file_id)
+    }
+
+    /// The derivations of the statement or call this one derives, itself among
+    /// them.
+    pub(crate) fn same_statement(self) -> impl Iterator<Item = Self> {
+        use DerivationKind as K;
+        [
+            K::AssignStat,
+            K::FuncStat,
+            K::Call,
+            K::DynamicFieldWrite,
+            K::Setmetatable,
+        ]
+        .into_iter()
+        .map(move |kind| Self { kind, ..self })
+    }
+
+    fn of_file(kind: DerivationKind, file_id: FileId) -> Self {
         Self {
-            kind: DerivationKind::Source,
-            file_id: FileId::new(0),
+            kind,
+            file_id,
             syntax_kind: LuaSyntaxKind::None,
             start: 0,
             end: 0,
         }
     }
 
-    /// `file_id`'s diagnostics, whatever its text.
-    pub fn diagnostics(file_id: FileId) -> Self {
+    /// What `decl_id`'s file's local fallbacks guess for it.
+    pub fn guess(decl_id: LuaDeclId) -> Self {
+        let position = decl_id.position.into();
         Self {
-            kind: DerivationKind::Diagnostics,
-            file_id,
-            syntax_kind: LuaSyntaxKind::None,
-            start: 0,
-            end: 0,
+            start: position,
+            end: position,
+            ..Self::of_file(DerivationKind::LocalGuess, decl_id.file_id)
+        }
+    }
+
+    /// What `file_id`'s local fallbacks write for no one declaration.
+    fn unclaimed_guess(file_id: FileId) -> Self {
+        Self {
+            end: u32::MAX,
+            ..Self::of_file(DerivationKind::LocalGuess, file_id)
+        }
+    }
+
+    /// This derivation once what `from` holds of its file stands at `to`, if
+    /// that holds the syntax it is applied at.
+    pub(crate) fn moved_with(self, from: TextRange, to: TextRange) -> Option<Self> {
+        let applied_at_syntax =
+            self.syntax_kind != LuaSyntaxKind::None || self.kind == DerivationKind::LocalGuess;
+        let range = TextRange::new(self.start.into(), self.end.into());
+        (applied_at_syntax && from.contains_range(range)).then(|| {
+            let moved = range - from.start() + to.start();
+            Self {
+                start: moved.start().into(),
+                end: moved.end().into(),
+                ..self
+            }
+        })
+    }
+
+    /// The derivation whose evaluation computes this one: a guess's file's
+    /// local fallbacks, and any other itself.
+    pub fn evaluator(self) -> Self {
+        match self.kind {
+            DerivationKind::LocalGuess => Self::local_fallbacks(self.file_id),
+            _ => self,
         }
     }
 
@@ -1996,13 +2213,15 @@ pub struct Evaluation {
     checks: FxHashSet<u64>,
     /// The log as memos outliving the evaluation see it.
     log_handle: std::sync::Arc<frames::LogHandle>,
+    /// What it read for each declaration it guesses, of local fallbacks.
+    guesses: Option<Box<guesses::GuessLog>>,
     /// The stamp the evaluation began under.
     stamp: u64,
     /// Reads made while no key table is lent, of keys the viewed graph (see
     /// [`view_graph`]) has no slot for.
     reads: FxHashSet<HashedKey>,
-    /// Reads made while viewing a graph, of keys it has a slot for.
-    viewed: FxHashSet<KeyIdx>,
+    /// The reads made while viewing a graph, if one was viewed.
+    viewed: Option<Box<parts::PartLog>>,
     /// Keys already read that an owner identity and a name name, see
     /// [`note_named_read`].
     named_reads: hashbrown::HashTable<NamedRead>,
@@ -2040,7 +2259,14 @@ struct SharedTable {
 /// sets a task's evaluation rarely fills boxed apart.
 pub(crate) struct EndedEvaluation {
     pub id: DerivationId,
+    /// The part of the read log its memos point into.
     log: Vec<KeyIdx>,
+    /// Where that part starts in the log.
+    log_start: u32,
+    /// The length of the whole log.
+    log_len: u32,
+    #[cfg(test)]
+    whole_log: Vec<KeyIdx>,
     read_start: u32,
     read_len: u32,
     log_handle: Option<std::sync::Arc<frames::LogHandle>>,
@@ -2053,17 +2279,17 @@ pub(crate) struct EndedEvaluation {
 /// The results of an [`EndedEvaluation`] that are empty for most.
 #[derive(Default)]
 struct RareResults {
+    guesses: Vec<guesses::Guess>,
     #[cfg(test)]
     checks: FxHashSet<u64>,
     reads: FxHashSet<HashedKey>,
-    viewed: FxHashSet<KeyIdx>,
     moved: FxHashSet<HashedKey>,
     #[cfg(test)]
     staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
 }
 
 impl EndedEvaluation {
-    /// The keys the evaluation wrote, once per write.
+    /// The keys the evaluation wrote, each once.
     pub fn outputs(&self) -> impl Iterator<Item = &HashedKey> {
         self.outputs.iter()
     }
@@ -2071,6 +2297,16 @@ impl EndedEvaluation {
     /// The keys the evaluation re-filed without producing them.
     pub fn moved(&self) -> impl Iterator<Item = &HashedKey> {
         self.rare.iter().flat_map(|rare| rare.moved.iter())
+    }
+
+    /// The reads `range` of the whole log, where the kept part holds them.
+    pub(crate) fn logged(&self, range: std::ops::Range<usize>) -> Option<&[KeyIdx]> {
+        let kept_from = self.log_start as usize;
+        let (start, end) = (
+            range.start.checked_sub(kept_from)?,
+            range.end.checked_sub(kept_from)?,
+        );
+        self.log.get(start..end)
     }
 
     pub(crate) fn read_range(&self) -> std::ops::Range<usize> {
@@ -2082,15 +2318,17 @@ impl EndedEvaluation {
         &read_pool[self.read_range()]
     }
 
-    pub(crate) fn into_recorded_raw(
-        mut self,
-    ) -> (DerivationId, std::ops::Range<usize>, Vec<HashedKey>) {
+    fn into_recorded_raw(
+        self,
+    ) -> (
+        DerivationId,
+        std::ops::Range<usize>,
+        Vec<HashedKey>,
+        Vec<guesses::Guess>,
+    ) {
         let read_range = self.read_range();
-        if self.outputs.len() > 1 {
-            self.outputs.sort_unstable_by_key(|key| key.hash);
-            self.outputs.dedup();
-        }
-        (self.id, read_range, self.outputs)
+        let guesses = self.rare.map(|rare| rare.guesses).unwrap_or_default();
+        (self.id, read_range, self.outputs, guesses)
     }
 
     /// The evaluation as it ended, to file.
@@ -2100,7 +2338,7 @@ impl EndedEvaluation {
         let rare = self.rare.map(|rare| *rare).unwrap_or_default();
         Evaluation {
             id: self.id,
-            log: self.log,
+            log: self.whole_log,
             read,
             frames: Vec::new(),
             unkeyed: Vec::new(),
@@ -2110,7 +2348,7 @@ impl EndedEvaluation {
                 .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
             stamp: self.stamp,
             reads: rare.reads,
-            viewed: rare.viewed,
+            viewed: None,
             named_reads: hashbrown::HashTable::new(),
             read_identities: rustc_hash::FxHashMap::default(),
             seen_slots: hashbrown::HashTable::new(),
@@ -2118,72 +2356,65 @@ impl EndedEvaluation {
             moved: rare.moved,
             staged: rare.staged,
             shared: None,
+            guesses: None,
         }
     }
 }
 
 impl Evaluation {
-    /// The evaluation as a task keeps it once it ended: the lookups
-    /// [`end_unfrozen`] took are empty, and buffers not kept are parked on
-    /// this thread for the next evaluation.
+    /// The evaluation as a task keeps it once it ended: its buffers and
+    /// lookups are left to the next evaluation on this thread.
     pub(crate) fn into_ended(
-        mut self,
+        mut self: Box<Self>,
         read_start: u32,
         read_len: u32,
         keep_log: bool,
     ) -> EndedEvaluation {
-        let (log, log_handle, recycled_log_handle) = if keep_log {
-            (self.log.clone(), Some(self.log_handle), None)
+        self.outputs.sort_unstable_by_key(|key| key.hash);
+        self.outputs.dedup();
+        let log_len = u32::try_from(self.log.len()).expect("fewer than 2^32 reads");
+        let mut log_start = 0;
+        let (log, log_handle) = if keep_log {
+            let (start, end) = self.log_handle.window_bounds(self.log.len());
+            log_start = start as u32;
+            let handle = std::sync::Arc::clone(&self.log_handle);
+            (self.log[start..end].to_vec(), Some(handle))
         } else {
-            let mut handle = self.log_handle;
-            let recycled = frames::LogHandle::try_reset(&mut handle).then_some(handle);
-            (Vec::new(), None, recycled)
+            (Vec::new(), None)
         };
-        let outputs = if self.outputs.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.outputs)
-        };
+        let guesses = self.take_guesses();
         let has_rare = !self.reads.is_empty()
-            || !self.viewed.is_empty()
             || !self.moved.is_empty()
+            || !guesses.is_empty()
             || cfg!(test) && (!self.checks.is_empty() || !self.staged.is_empty());
         let rare = has_rare.then(|| {
             Box::new(RareResults {
+                guesses,
                 #[cfg(test)]
                 checks: std::mem::take(&mut self.checks),
                 reads: std::mem::take(&mut self.reads),
-                viewed: std::mem::take(&mut self.viewed),
                 moved: std::mem::take(&mut self.moved),
                 #[cfg(test)]
                 staged: std::mem::take(&mut self.staged),
             })
         });
-        let id = self.id;
-        #[cfg(test)]
-        let stamp = self.stamp;
-        Spare::park_parts(
-            self.checks,
-            self.log,
-            self.read,
-            self.reads,
-            self.viewed,
-            self.outputs,
-            self.moved,
-            self.staged,
-            recycled_log_handle,
-        );
-        EndedEvaluation {
-            id,
+        let ended = EndedEvaluation {
+            id: self.id,
             log,
+            log_start,
+            log_len,
+            #[cfg(test)]
+            whole_log: self.log.clone(),
             read_start,
             read_len,
             log_handle,
             #[cfg(test)]
-            stamp,
-            outputs,
+            stamp: self.stamp,
+            outputs: self.outputs.split_off(0),
             rare,
-        }
+        };
+        self.park();
+        ended
     }
 
     /// The keys the evaluation wrote, once per write.
@@ -2229,6 +2460,12 @@ impl Evaluation {
         let id = self.id;
         self.outputs.sort_unstable_by_key(|key| key.hash);
         self.outputs.dedup();
+        self.outputs.shrink_to_fit();
+        if id.kind == DerivationKind::Source {
+            self.reads
+                .retain(|key| key.owning_file() != Some(id.file_id));
+            self.reads.shrink_to_fit();
+        }
         for key in &self.reads {
             if self.staged.contains_key(key) {
                 continue;
@@ -2238,6 +2475,23 @@ impl Evaluation {
             }
             self.staged.insert(key.clone(), fingerprint(key));
         }
+    }
+
+    /// Takes the outputs [`is_own_source_output`] keeps out of the record, as
+    /// the hashes [`ReaderGraph::replace_batch`] files them by.
+    pub(crate) fn take_own_source_outputs(&mut self) -> Vec<u32> {
+        let id = self.id;
+        let mut own = Vec::with_capacity(self.outputs.len());
+        self.outputs.retain(|key| {
+            let is_own = is_own_source_output(id, key);
+            if is_own {
+                own.push(key.hash as u32);
+            }
+            !is_own
+        });
+        self.outputs.shrink_to_fit();
+        own.shrink_to_fit();
+        own
     }
 
     /// The evaluation's reads, fingerprinted by `fingerprint` as they stand
@@ -2282,57 +2536,101 @@ impl Evaluation {
         let id = self.id;
         let reads = self.reads.drain().collect();
         let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
+        Box::new(self).park();
         (id, slots, reads, outputs)
     }
 
-    pub(crate) fn elide_diagnostic_reads(&mut self, graph: &ReaderGraph) {
-        let file_id = self.id.file_id;
-        let retain = |key: &FactKey| {
-            key.owning_file() != Some(file_id) || matches!(key, FactKey::FilePath(_))
-        };
-        self.reads.retain(|key| retain(key));
-        self.viewed.retain(|slot| retain(graph.key(*slot)));
-    }
-
-    /// The reads of an evaluation that viewed `graph` (see [`view_graph`]),
-    /// each fingerprinted as it stands.
-    pub fn into_viewed_reads(
-        mut self,
+    /// The reads of the evaluation of a file's diagnostics, which viewed
+    /// `graph` (see [`view_graph`]), each fingerprinted as it stands, with the
+    /// parts that made it, added to what the parts left unchecked read when
+    /// they last were. The reads of the file's own facts are only named: what
+    /// moves one tells the parts that read it (see
+    /// [`ReaderGraph::own_facts_moved`]).
+    pub(crate) fn into_diagnostic_reads(
+        self,
         graph: &ReaderGraph,
+        kept: KeptReads,
         fingerprint: impl Fn(&FactKey) -> Fingerprint,
     ) -> ViewedReads {
-        let id = self.id;
-        // A key read before the graph was viewed is a slot read if it has one.
-        let mut keys = Vec::new();
-        for key in self.reads.drain() {
-            match graph.find_slot(&key) {
-                Some(slot) => {
-                    self.viewed.insert(slot);
+        let (id, viewed) = self.into_part_log(graph);
+        let KeptReads {
+            mut slots,
+            mut keys,
+            mut own,
+        } = kept;
+        let merges = !slots.is_empty() || !keys.is_empty();
+        let mut own_read = |key: &FactKey, hash: u64, parts| {
+            if !is_own_fact(id.file_id, key) {
+                return false;
+            }
+            own.push((parts::own_hash(hash), parts));
+            // A write of the base moves what is read out of it.
+            if let Some(base) = key.base() {
+                own.push((parts::own_hash(HashedKey::hash_fact(&base)), parts));
+            }
+            true
+        };
+        for (read, parts) in viewed.into_readers() {
+            match read {
+                parts::Read::Slot(slot) => {
+                    let key = graph.key(slot);
+                    if !own_read(key, HashedKey::hash_fact(key), parts)
+                        && records_read(id, key, |_| false)
+                    {
+                        slots.push((slot, graph.slot_fingerprint(slot, &fingerprint), parts));
+                    }
                 }
-                None if records_read(id, &key, |_| false) => {
-                    let seen = fingerprint(&key);
-                    keys.push((key, seen));
+                parts::Read::Absent(key) => {
+                    if !own_read(&key, key.hash, parts) && records_read(id, &key, |_| false) {
+                        let seen = fingerprint(&key);
+                        keys.push((key, seen, parts));
+                    }
                 }
-                None => {}
             }
         }
-        let mut slots = Vec::with_capacity(self.viewed.len());
-        for slot in self.viewed.drain() {
-            if records_read(id, graph.key(slot), |_| false) {
-                slots.push((slot, graph.slot_fingerprint(slot, &fingerprint)));
-            }
+        slots.sort_unstable_by_key(|(slot, ..)| *slot);
+        if merges {
+            slots.dedup_by(|next, kept| {
+                let same = next.0 == kept.0;
+                if same {
+                    kept.2 |= next.2;
+                }
+                same
+            });
+            keys.sort_unstable_by_key(|(key, ..)| key.hash);
+            keys.dedup_by(|next, kept| {
+                let same = next.0 == kept.0;
+                if same {
+                    kept.2 |= next.2;
+                }
+                same
+            });
         }
-        slots.sort_unstable_by_key(|(slot, _)| *slot);
-        let seen = slots.iter().map(|(_, seen)| *seen).collect();
-        let slots = slots.iter().map(|(slot, _)| *slot).collect();
-        Spare::park(&mut self);
+        let mut names = parts::PartSets::default();
+        let reads = slots
+            .iter()
+            .map(|(.., parts)| *parts)
+            .chain(keys.iter().map(|(.., parts)| *parts))
+            .map(|parts| names.name(parts))
+            .collect();
         ViewedReads {
-            slots,
-            seen,
-            keys: keys.into_boxed_slice(),
+            seen: slots.iter().map(|(_, seen, _)| *seen).collect(),
+            slots: slots.iter().map(|(slot, ..)| *slot).collect(),
+            keys: keys.into_iter().map(|(key, seen, _)| (key, seen)).collect(),
+            parts: Some(ReadParts::new(names, reads, own)),
             file_revision: None,
         }
+    }
+
+    fn into_part_log(mut self, graph: &ReaderGraph) -> (DerivationId, Box<parts::PartLog>) {
+        let id = self.id;
+        let mut viewed = self.viewed.take().unwrap_or_default();
+        viewed.charge(Parts::ALL);
+        for key in self.reads.drain() {
+            viewed.log_key(graph.find_slot(&key), key, 0);
+        }
+        Box::new(self).park();
+        (id, viewed)
     }
 
     /// [`Self::into_parts`] with each read's fingerprint left to the caller,
@@ -2361,7 +2659,7 @@ impl Evaluation {
             }
         }
         let outputs = std::mem::take(&mut self.outputs);
-        Spare::park(&mut self);
+        Box::new(self).park();
         (id, reads, outputs)
     }
 
@@ -2385,7 +2683,7 @@ impl Evaluation {
                 reads.push(key);
             }
         }
-        Spare::park(&mut self);
+        Box::new(self).park();
         reads
     }
 }
@@ -2399,6 +2697,9 @@ pub struct ViewedReads {
     slots: Box<[KeyIdx]>,
     seen: Box<[Fingerprint]>,
     keys: Box<[(HashedKey, Fingerprint)]>,
+    /// For a file's diagnostics, the parts that made each read of `slots` and
+    /// then of `keys`.
+    parts: Option<ReadParts>,
     pub(crate) file_revision: Option<u64>,
 }
 
@@ -2409,20 +2710,82 @@ impl ViewedReads {
             slots: Box::default(),
             seen: Box::default(),
             keys: keys.into_boxed_slice(),
+            parts: None,
             file_revision: None,
         }
     }
 
-    /// The slot reads, each with the fingerprint it saw, and the key reads.
+    fn part_reads(&self) -> Option<impl Iterator<Item = (Read<'_>, Fingerprint, Parts)>> {
+        let parts = self.parts.as_ref()?;
+        let slots = self.slots.iter().map(|slot| Read::Slot(*slot));
+        let slots = slots.zip(self.seen.iter().copied());
+        let keys = self.keys.iter().map(|(key, seen)| (Read::Key(key), *seen));
+        Some(
+            slots
+                .chain(keys)
+                .zip(parts.reads())
+                .map(|((read, seen), parts)| (read, seen, parts)),
+        )
+    }
+
+    /// The parts that read a fact of another file that holds another value
+    /// now, or `None` if the reads were not told apart by part.
+    pub(crate) fn moved_parts(
+        &self,
+        graph: &ReaderGraph,
+        fingerprint: impl Fn(&FactKey) -> Fingerprint,
+    ) -> Option<Parts> {
+        let mut moved = Parts::NONE;
+        for (read, seen, parts) in self.part_reads()? {
+            if parts.without(moved).is_empty() {
+                continue;
+            }
+            let now = match read {
+                Read::Slot(slot) => graph.slot_fingerprint(slot, &fingerprint),
+                Read::Key(key) => fingerprint(key),
+            };
+            if now != seen {
+                moved |= parts;
+            }
+        }
+        Some(moved)
+    }
+
+    /// What the parts other than `checked` read.
+    pub(crate) fn kept(&self, checked: Parts) -> KeptReads {
+        let mut kept = KeptReads::default();
+        let Some(reads) = self.part_reads() else {
+            return kept;
+        };
+        for (read, seen, parts) in reads {
+            let parts = parts.without(checked);
+            match read {
+                _ if parts.is_empty() => {}
+                Read::Slot(slot) => kept.slots.push((slot, seen, parts)),
+                Read::Key(key) => kept.keys.push((key.clone(), seen, parts)),
+            }
+        }
+        kept.keep_own(self.parts.as_ref(), checked);
+        kept
+    }
+
+    /// The slot reads, each with the fingerprint it saw, the key reads, and
+    /// the parts that made both.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn into_parts(self) -> (Vec<(KeyIdx, Fingerprint)>, Vec<(HashedKey, Fingerprint)>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<(KeyIdx, Fingerprint)>,
+        Vec<(HashedKey, Fingerprint)>,
+        Option<ReadParts>,
+    ) {
         let slots = self
             .slots
             .iter()
             .copied()
             .zip(self.seen.iter().copied())
             .collect();
-        (slots, self.keys.into_vec())
+        (slots, self.keys.into_vec(), self.parts)
     }
 
     /// The heap bytes the reads hold, their keys' own heap aside.
@@ -2431,6 +2794,7 @@ impl ViewedReads {
         self.slots.len() * size_of::<KeyIdx>()
             + self.seen.len() * size_of::<Fingerprint>()
             + self.keys.len() * size_of::<(HashedKey, Fingerprint)>()
+            + self.parts.as_ref().map_or(0, ReadParts::heap_bytes)
     }
 
     /// Every key read, for tests.
@@ -2443,18 +2807,51 @@ impl ViewedReads {
     }
 }
 
+/// What a read of [`ViewedReads`] names.
+enum Read<'a> {
+    Slot(KeyIdx),
+    Key(&'a HashedKey),
+}
+
+/// Whether `key` names a fact only `file_id`'s own text and derivations place:
+/// no edit of another file renames it, and what it is read out of is the
+/// file's too.
+fn is_own_fact(file_id: FileId, key: &FactKey) -> bool {
+    key.owning_file() == Some(file_id)
+        && !matches!(key, FactKey::FilePath(_))
+        && key
+            .base()
+            .is_none_or(|base| base.owning_file() == Some(file_id))
+        && graph::positional_files(key).all(|named| named == file_id)
+}
+
 /// Whether evaluation `id` records its read of `key`. A primary fact it
 /// produced itself is not a read, nor is a source fact of its own file: a
 /// change replaces all of that file's derivations, and a source layer runs
 /// before any of its file's derivations.
+#[inline]
 pub(crate) fn records_read(
     id: DerivationId,
     key: &FactKey,
     is_output: impl Fn(&FactKey) -> bool,
 ) -> bool {
-    let own = key.owning_file() == Some(id.file_id);
-    !(key.is_primary() && is_output(key))
-        && !(own && (key.is_file_source() || id.kind == DerivationKind::Source))
+    if is_output(key) && key.is_primary() {
+        return false;
+    }
+    if (id.kind == DerivationKind::Source || key.is_file_source())
+        && key.owning_file() == Some(id.file_id)
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether `key` is an output of source layer `id` in its own file that the
+/// reader graph files by hash alone, not in the source layer's record.
+fn is_own_source_output(id: DerivationId, key: &FactKey) -> bool {
+    id.kind == DerivationKind::Source
+        && key.owning_file() == Some(id.file_id)
+        && !key.is_file_source()
 }
 
 /// Whether `key` is one of `sorted`, a vec sorted by [`HashedKey`]'s stored
@@ -2471,51 +2868,116 @@ fn contains_fact(sorted: &[HashedKey], key: &FactKey, hash: u64) -> bool {
         .any(|probe| probe.key() == key)
 }
 
+const FLAG_CURRENT: u8 = 1 << 0;
+const FLAG_WORKER: u8 = 1 << 1;
+const FLAG_KEYS: u8 = 1 << 2;
+const FLAG_VIEW: u8 = 1 << 3;
+const FLAG_CAPTURED: u8 = 1 << 4;
+
+/// Hot thread-local recording state consolidated into a single TLS slot so
+/// read/frame hooks perform one TLS lookup and fast bit-flag checks instead
+/// of querying 3-5 separate `LocalKey`s.
+struct RecordingTls {
+    untracked: std::cell::Cell<u32>,
+    rehoming: std::cell::Cell<u32>,
+    write_generation: std::cell::Cell<u64>,
+    noted_reads: std::cell::Cell<u64>,
+    rhs_read_fallback: std::cell::Cell<Option<bool>>,
+    flags: std::cell::Cell<u8>,
+    current: RefCell<Option<Box<Evaluation>>>,
+    worker: RefCell<Option<transport::WorkerContext>>,
+    keys: RefCell<Option<KeyTable>>,
+    view: RefCell<Option<std::sync::Arc<ReaderGraph>>>,
+}
+
+impl RecordingTls {
+    const fn new() -> Self {
+        Self {
+            untracked: std::cell::Cell::new(0),
+            rehoming: std::cell::Cell::new(0),
+            write_generation: std::cell::Cell::new(0),
+            noted_reads: std::cell::Cell::new(0),
+            rhs_read_fallback: std::cell::Cell::new(None),
+            flags: std::cell::Cell::new(0),
+            current: RefCell::new(None),
+            worker: RefCell::new(None),
+            keys: RefCell::new(None),
+            view: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    fn set_flag(&self, bit: u8, on: bool) {
+        let flags = self.flags.get();
+        self.flags.set(if on { flags | bit } else { flags & !bit });
+    }
+
+    #[inline]
+    fn set_current(&self, value: Option<Box<Evaluation>>) -> Option<Box<Evaluation>> {
+        self.set_flag(FLAG_CURRENT, value.is_some());
+        self.current.replace(value)
+    }
+
+    #[inline]
+    fn set_worker(
+        &self,
+        value: Option<transport::WorkerContext>,
+    ) -> Option<transport::WorkerContext> {
+        self.set_flag(FLAG_WORKER, value.is_some());
+        self.worker.replace(value)
+    }
+
+    #[inline]
+    fn set_keys(&self, value: Option<KeyTable>) -> Option<KeyTable> {
+        self.set_flag(FLAG_KEYS, value.is_some());
+        self.keys.replace(value)
+    }
+
+    #[inline]
+    fn set_view(
+        &self,
+        value: Option<std::sync::Arc<ReaderGraph>>,
+    ) -> Option<std::sync::Arc<ReaderGraph>> {
+        self.set_flag(FLAG_VIEW, value.is_some());
+        self.view.replace(value)
+    }
+}
+
 thread_local! {
-    static KEYS: RefCell<Option<KeyTable>> = const { RefCell::new(None) };
-    static CURRENT: RefCell<Option<Evaluation>> = const { RefCell::new(None) };
+    static RECORDER: RecordingTls = const { RecordingTls::new() };
     /// Evaluations suspended on this thread by one begun inside them.
-    static SUSPENDED: RefCell<Vec<Evaluation>> = const { RefCell::new(Vec::new()) };
-    static UNTRACKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static REHOMING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static WRITE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[expect(clippy::vec_box, reason = "a box moves in from `RECORDER.current` and back uncopied")]
+    static SUSPENDED: RefCell<Vec<Box<Evaluation>>> = const { RefCell::new(Vec::new()) };
     static CAPTURED: RefCell<Option<FxHashSet<HashedKey>>> = const { RefCell::new(None) };
     /// The positions among the current evaluation's outputs of the writes
     /// noted since [`noting_writes_once`] began, with the evaluation's stamp.
     static NOTED_ONCE: RefCell<Option<(u64, Vec<usize>)>> = const { RefCell::new(None) };
-    static NOTED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The reader graph evaluations on this thread read without a lent table.
-    static VIEW: RefCell<Option<std::sync::Arc<ReaderGraph>>> = const { RefCell::new(None) };
-    /// The lookups of evaluations that ended, for the next ones to begin with.
-    static SPARE: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
+    /// An evaluation that ended, emptied, for the next one to record in.
+    static SPARE: RefCell<Option<Box<Evaluation>>> = const { RefCell::new(None) };
     /// The evaluations to run again; see [`rerun_current`].
     static RERUNS: RefCell<Vec<DerivationId>> = const { RefCell::new(Vec::new()) };
-    /// Whether the right-hand side being evaluated read a local fallback.
-    static RHS_READ_FALLBACK: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
 }
 
 /// Starts tracking fallback reads for one right-hand side.
 pub fn set_rhs_read_fallback() -> RhsReadFallbackGuard {
-    RhsReadFallbackGuard(RHS_READ_FALLBACK.with(|flag| flag.replace(Some(false))))
+    RhsReadFallbackGuard(RECORDER.with(|r| r.rhs_read_fallback.replace(Some(false))))
 }
 
 /// Whether a fallback read has a consumer on this thread.
 #[inline]
 pub(super) fn tracks_fallback_reads() -> bool {
-    RHS_READ_FALLBACK.with(|flag| flag.get().is_some())
-        || CURRENT.with(|current| current.borrow().is_some())
+    RECORDER.with(|r| r.rhs_read_fallback.get().is_some() || (r.flags.get() & FLAG_CURRENT) != 0)
 }
 
 /// Notes that the right-hand side being evaluated read a local fallback.
 pub fn note_fallback_read() {
-    RHS_READ_FALLBACK.with(|flag| {
-        if flag.get().is_some() {
-            flag.set(Some(true));
+    RECORDER.with(|r| {
+        if r.rhs_read_fallback.get().is_some() {
+            r.rhs_read_fallback.set(Some(true));
         }
-    });
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
+        if (r.flags.get() & FLAG_CURRENT) != 0
+            && let Some(evaluation) = r.current.borrow_mut().as_mut()
+        {
             frames::note_fallback_read(evaluation);
         }
     });
@@ -2523,7 +2985,7 @@ pub fn note_fallback_read() {
 
 /// Whether the right-hand side being evaluated read a local fallback.
 pub fn rhs_read_fallback() -> bool {
-    RHS_READ_FALLBACK.with(|flag| flag.get().unwrap_or(false))
+    RECORDER.with(|r| r.rhs_read_fallback.get().unwrap_or(false))
 }
 
 /// Restores the previous right-hand-side fallback-read state on drop.
@@ -2531,14 +2993,19 @@ pub struct RhsReadFallbackGuard(Option<bool>);
 
 impl Drop for RhsReadFallbackGuard {
     fn drop(&mut self) {
-        RHS_READ_FALLBACK.with(|flag| flag.set(self.0));
+        RECORDER.with(|r| r.rhs_read_fallback.set(self.0));
     }
 }
 
 /// Lets evaluations on this thread reuse memoised values against `graph`
 /// without a lent table, until the returned guard drops.
 pub fn view_graph(graph: std::sync::Arc<ReaderGraph>) -> ViewedGraph {
-    VIEW.with(|view| *view.borrow_mut() = Some(graph));
+    RECORDER.with(|r| {
+        r.set_view(Some(graph));
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
+            evaluation.viewed = Some(Box::default());
+        }
+    });
     ViewedGraph
 }
 
@@ -2548,30 +3015,25 @@ pub struct ViewedGraph;
 
 impl Drop for ViewedGraph {
     fn drop(&mut self) {
-        VIEW.with(|view| view.borrow_mut().take());
+        RECORDER.with(|r| {
+            r.set_view(None);
+        });
     }
-}
-
-/// Runs `f` on the evaluation recording on this thread and the graph it
-/// views, if there are both.
-fn with_viewed<T>(f: impl FnOnce(&mut Evaluation, &ReaderGraph) -> T) -> Option<T> {
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
-        let evaluation = current.as_mut()?;
-        VIEW.with(|view| view.borrow().as_deref().map(|graph| f(evaluation, graph)))
-    })
 }
 
 /// Runs `f` outside any evaluation and returns every key it wrote: a reset
 /// moves facts other derivations produced, whose readers must be re-checked.
 pub fn capture_writes(f: impl FnOnce()) -> FxHashSet<HashedKey> {
     debug_assert!(
-        CURRENT.with(|current| current.borrow().is_none()),
+        RECORDER.with(|r| (r.flags.get() & FLAG_CURRENT) == 0),
         "writes captured inside an evaluation"
     );
     let mut previous = Some(CAPTURED.with(|captured| captured.replace(Some(FxHashSet::default()))));
+    RECORDER.with(|r| r.set_flag(FLAG_CAPTURED, true));
     let _restore = OnDrop(move || {
-        CAPTURED.with(|captured| *captured.borrow_mut() = previous.take().flatten())
+        let prev = previous.take().flatten();
+        RECORDER.with(|r| r.set_flag(FLAG_CAPTURED, prev.is_some()));
+        CAPTURED.with(|captured| *captured.borrow_mut() = prev);
     });
     f();
     CAPTURED
@@ -2581,14 +3043,16 @@ pub fn capture_writes(f: impl FnOnce()) -> FxHashSet<HashedKey> {
 
 /// Advances whenever an evaluation writes a fact, so inference memoised
 /// before the write can tell it is stale.
+#[inline]
 pub fn write_generation() -> u64 {
-    WRITE_GENERATION.with(std::cell::Cell::get)
+    RECORDER.with(|r| r.write_generation.get())
 }
 
 /// Advances the write generation for a change of the index made outside an
 /// evaluation, such as a switch to another view of it.
+#[inline]
 pub(crate) fn advance_write_generation() {
-    WRITE_GENERATION.with(|generation| generation.set(generation.get() + 1));
+    RECORDER.with(|r| r.write_generation.set(r.write_generation.get() + 1));
 }
 
 /// Runs its function when dropped, unwinding included.
@@ -2603,9 +3067,10 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 /// Runs `f` without recording its reads. For an index's own bookkeeping: a
 /// lookup that only decides where a write is stored, when the index keeps
 /// that placement consistent itself whatever the order of writes.
+#[inline]
 pub fn untracked<T>(f: impl FnOnce() -> T) -> T {
-    UNTRACKED.with(|depth| depth.set(depth.get() + 1));
-    let _depth = OnDrop(|| UNTRACKED.with(|depth| depth.set(depth.get() - 1)));
+    RECORDER.with(|r| r.untracked.set(r.untracked.get() + 1));
+    let _depth = OnDrop(|| RECORDER.with(|r| r.untracked.set(r.untracked.get() - 1)));
     f()
 }
 
@@ -2622,8 +3087,15 @@ pub fn noting_writes_once<T>(f: impl FnOnce() -> T) -> T {
     if NOTED_ONCE.with(|noted| noted.borrow().is_some()) {
         return f();
     }
-    let stamp =
-        CURRENT.with(|current| current.borrow().as_ref().map(|evaluation| evaluation.stamp));
+    let stamp = RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return None;
+        }
+        r.current
+            .borrow()
+            .as_ref()
+            .map(|evaluation| evaluation.stamp)
+    });
     let Some(stamp) = stamp else {
         return f();
     };
@@ -2638,27 +3110,32 @@ pub fn noting_writes_once<T>(f: impl FnOnce() -> T) -> T {
 /// readers are re-checked, but the current derivation does not become one of
 /// their producers.
 pub fn rehoming<T>(f: impl FnOnce() -> T) -> T {
-    REHOMING.with(|depth| depth.set(depth.get() + 1));
-    let _depth = OnDrop(|| REHOMING.with(|depth| depth.set(depth.get() - 1)));
+    RECORDER.with(|r| r.rehoming.set(r.rehoming.get() + 1));
+    let _depth = OnDrop(|| RECORDER.with(|r| r.rehoming.set(r.rehoming.get() - 1)));
     f()
 }
 
 /// Lends `table` to this thread: evaluations begun until [`take_keys`]
 /// intern their reads as they make them.
 pub fn lend_keys(table: KeyTable) {
-    KEYS.with(|keys| *keys.borrow_mut() = Some(table));
+    RECORDER.with(|r| {
+        r.set_keys(Some(table));
+    });
 }
 
 /// Takes back the table [`lend_keys`] lent.
 pub fn take_keys() -> KeyTable {
-    KEYS.with(|keys| keys.borrow_mut().take())
+    RECORDER
+        .with(|r| r.set_keys(None))
         .expect("take_keys without lend_keys")
 }
 
 /// Drops a lent table left behind by an evaluation that unwound, so later
 /// evaluations on this thread do not intern into it.
 pub fn forget_lent_keys() {
-    KEYS.with(|keys| keys.borrow_mut().take());
+    RECORDER.with(|r| {
+        r.set_keys(None);
+    });
 }
 
 /// An evaluation [`begin`] or [`resume`] started on this thread. Dropped while
@@ -2680,144 +3157,103 @@ impl Drop for Recording {
             return;
         }
         let started = |evaluation: &Evaluation| evaluation.stamp == self.stamp;
-        let live = CURRENT.with(|current| current.borrow().as_ref().is_some_and(started))
+        let live = RECORDER.with(|r| r.current.borrow().as_deref().is_some_and(started))
             || SUSPENDED.with(|suspended| {
                 suspended
                     .borrow()
                     .get(self.suspended..)
-                    .is_some_and(|above| above.iter().any(started))
+                    .is_some_and(|above| above.iter().any(|evaluation| started(evaluation)))
             });
         if !live {
             return;
         }
         let above = SUSPENDED.with(|suspended| suspended.borrow_mut().split_off(self.suspended));
         let previous = self.suspends.then(|| above.into_iter().next()).flatten();
-        let discarded = CURRENT.with(|current| current.replace(previous));
+        let discarded = RECORDER.with(|r| r.set_current(previous));
         drop(discarded);
     }
 }
 
 /// Starts recording the evaluation of `id` on this thread.
 pub fn begin(id: DerivationId) -> Recording {
-    let stamp = next_stamp();
-    let spare = SPARE
-        .with(|spare| spare.borrow_mut().pop())
+    let mut evaluation = SPARE
+        .with(|spare| spare.borrow_mut().take())
         .unwrap_or_default();
-    start(Evaluation {
-        id,
-        log: spare.log,
-        read: spare.read,
-        frames: spare.frames,
-        unkeyed: spare.unkeyed,
-        checks: spare.checks,
-        log_handle: spare
-            .log_handle
-            .unwrap_or_else(|| std::sync::Arc::new(frames::LogHandle::default())),
-        stamp,
-        reads: spare.reads,
-        viewed: spare.viewed,
-        read_identities: spare.read_identities,
-        named_reads: spare.named_reads,
-        seen_slots: spare.seen_slots,
-        outputs: spare.outputs,
-        moved: spare.moved,
-        staged: spare.staged,
-        shared: None,
-    })
-}
-
-/// The lookups an evaluation needs only while it records, and the buffers it
-/// collects its results in, kept emptied for the next evaluation on the
-/// thread to begin with.
-#[derive(Default)]
-struct Spare {
-    read_identities: rustc_hash::FxHashMap<(u8, u128), KeyIdx>,
-    named_reads: hashbrown::HashTable<NamedRead>,
-    seen_slots: hashbrown::HashTable<(u64, KeyIdx)>,
-    frames: Vec<frames::Frame>,
-    unkeyed: Vec<u64>,
-    checks: FxHashSet<u64>,
-    log: Vec<KeyIdx>,
-    read: Vec<KeyIdx>,
-    reads: FxHashSet<HashedKey>,
-    viewed: FxHashSet<KeyIdx>,
-    outputs: Vec<HashedKey>,
-    moved: FxHashSet<HashedKey>,
-    staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
-    log_handle: Option<std::sync::Arc<frames::LogHandle>>,
+    evaluation.id = id;
+    evaluation.stamp = next_stamp();
+    start(evaluation)
 }
 
 /// The most entries a kept buffer may have room for: emptying one costs its
 /// room, which a rare large evaluation must not make every later one pay.
 const SPARE_ROOM: usize = 1 << 12;
 
-impl Spare {
-    /// Takes the lookups `evaluation` needed only while it recorded.
-    fn take(evaluation: &mut Evaluation) -> Self {
-        let mut spare = Self {
-            read_identities: std::mem::take(&mut evaluation.read_identities),
-            named_reads: std::mem::take(&mut evaluation.named_reads),
-            seen_slots: std::mem::take(&mut evaluation.seen_slots),
-            frames: std::mem::take(&mut evaluation.frames),
-            unkeyed: std::mem::take(&mut evaluation.unkeyed),
-            ..Self::default()
-        };
-        spare.settle();
-        spare
+impl Default for Evaluation {
+    /// An evaluation to [`begin`].
+    fn default() -> Self {
+        Self {
+            id: DerivationId::workspace(DerivationKind::Source),
+            log: Vec::new(),
+            read: Vec::new(),
+            frames: Vec::new(),
+            unkeyed: Vec::new(),
+            checks: FxHashSet::default(),
+            log_handle: std::sync::Arc::default(),
+            stamp: 0,
+            reads: FxHashSet::default(),
+            viewed: None,
+            named_reads: hashbrown::HashTable::new(),
+            read_identities: rustc_hash::FxHashMap::default(),
+            seen_slots: hashbrown::HashTable::new(),
+            outputs: Vec::new(),
+            moved: FxHashSet::default(),
+            staged: rustc_hash::FxHashMap::default(),
+            shared: None,
+            guesses: None,
+        }
+    }
+}
+
+impl Evaluation {
+    /// Takes what the evaluation recorded, leaving the lookups it needed only
+    /// while it did.
+    fn take_recorded(&mut self) -> Self {
+        Self {
+            id: self.id,
+            log: std::mem::take(&mut self.log),
+            read: std::mem::take(&mut self.read),
+            frames: Vec::new(),
+            unkeyed: Vec::new(),
+            checks: std::mem::take(&mut self.checks),
+            log_handle: std::mem::take(&mut self.log_handle),
+            stamp: self.stamp,
+            reads: std::mem::take(&mut self.reads),
+            viewed: self.viewed.take(),
+            named_reads: hashbrown::HashTable::new(),
+            read_identities: rustc_hash::FxHashMap::default(),
+            seen_slots: hashbrown::HashTable::new(),
+            outputs: std::mem::take(&mut self.outputs),
+            moved: std::mem::take(&mut self.moved),
+            staged: std::mem::take(&mut self.staged),
+            shared: self.shared.take(),
+            guesses: self.guesses.take(),
+        }
     }
 
-    /// Takes `evaluation`'s spent result buffers and keeps them like its
-    /// lookups.
-    fn park(evaluation: &mut Evaluation) {
-        Self::park_parts(
-            std::mem::take(&mut evaluation.checks),
-            std::mem::take(&mut evaluation.log),
-            std::mem::take(&mut evaluation.read),
-            std::mem::take(&mut evaluation.reads),
-            std::mem::take(&mut evaluation.viewed),
-            std::mem::take(&mut evaluation.outputs),
-            std::mem::take(&mut evaluation.moved),
-            std::mem::take(&mut evaluation.staged),
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn park_parts(
-        checks: FxHashSet<u64>,
-        log: Vec<KeyIdx>,
-        read: Vec<KeyIdx>,
-        reads: FxHashSet<HashedKey>,
-        viewed: FxHashSet<KeyIdx>,
-        outputs: Vec<HashedKey>,
-        moved: FxHashSet<HashedKey>,
-        staged: rustc_hash::FxHashMap<HashedKey, Fingerprint>,
-        log_handle: Option<std::sync::Arc<frames::LogHandle>>,
-    ) {
-        let mut spare = Self {
-            checks,
-            log,
-            read,
-            reads,
-            viewed,
-            outputs,
-            moved,
-            staged,
-            log_handle,
-            ..Self::default()
-        };
-        spare.settle();
+    /// Keeps the evaluation, emptied, for the next one on this thread to
+    /// record in; beside one kept already, only the roomier of each buffer.
+    fn park(mut self: Box<Self>) {
+        self.settle();
         SPARE.with(|kept| {
             let mut kept = kept.borrow_mut();
-            match kept.last_mut() {
-                Some(last) => last.absorb(spare),
-                None => kept.push(spare),
+            match kept.as_mut() {
+                Some(kept) => kept.absorb(&mut self),
+                None => *kept = Some(self),
             }
         });
     }
 
-    /// Empties every kept buffer, dropping the ones that outgrew
-    /// [`SPARE_ROOM`].
+    /// Empties every buffer, dropping the ones that outgrew [`SPARE_ROOM`].
     fn settle(&mut self) {
         macro_rules! settle {
             ($($field:ident),*) => {$(
@@ -2837,19 +3273,24 @@ impl Spare {
             log,
             read,
             reads,
-            viewed,
             outputs,
             moved,
             staged
         );
+        if !frames::LogHandle::try_reset(&mut self.log_handle) {
+            self.log_handle = Default::default();
+        }
+        self.shared = None;
+        self.viewed = None;
+        self.guesses = None;
     }
 
-    /// Keeps the roomier of each buffer.
-    fn absorb(&mut self, other: Self) {
+    /// Takes each buffer of `other` that is the roomier.
+    fn absorb(&mut self, other: &mut Self) {
         macro_rules! absorb {
             ($($field:ident),*) => {$(
                 if other.$field.capacity() > self.$field.capacity() {
-                    self.$field = other.$field;
+                    std::mem::swap(&mut self.$field, &mut other.$field);
                 }
             )*};
         }
@@ -2863,35 +3304,34 @@ impl Spare {
             log,
             read,
             reads,
-            viewed,
             outputs,
             moved,
             staged
         );
-        if self.log_handle.is_none() {
-            self.log_handle = other.log_handle;
-        }
     }
 }
 
 /// Makes `evaluation` the one recording on this thread. One already recording
 /// is suspended until `evaluation` ends: a thread waiting in the pool runs
 /// other work, which may record its own evaluation.
-fn start(mut evaluation: Evaluation) -> Recording {
+fn start(mut evaluation: Box<Evaluation>) -> Recording {
     let stamp = evaluation.stamp;
     let suspended = SUSPENDED.with(|suspended| suspended.borrow().len());
-    let previous = CURRENT.with(|current| current.borrow_mut().take());
-    evaluation.shared = previous
-        .as_ref()
-        .filter(|_| KEYS.with(|keys| keys.borrow().is_some()))
-        .map(|previous| SharedTable {
-            since: previous
-                .shared
-                .as_ref()
-                .map_or(previous.stamp, |shared| shared.since),
-            overwritten: Vec::new(),
-        });
-    CURRENT.with(|current| *current.borrow_mut() = Some(evaluation));
+    let previous = RECORDER.with(|r| {
+        let previous = r.set_current(None);
+        evaluation.shared = previous
+            .as_ref()
+            .filter(|_| (r.flags.get() & FLAG_KEYS) != 0)
+            .map(|previous| SharedTable {
+                since: previous
+                    .shared
+                    .as_ref()
+                    .map_or(previous.stamp, |shared| shared.since),
+                overwritten: Vec::new(),
+            });
+        r.set_current(Some(evaluation));
+        previous
+    });
     let suspends = previous.is_some();
     if let Some(previous) = previous {
         SUSPENDED.with(|suspended| suspended.borrow_mut().push(previous));
@@ -2926,75 +3366,73 @@ pub fn resume(mut evaluation: Evaluation) -> Recording {
     evaluation.read_identities.clear();
     evaluation.named_reads.clear();
     evaluation.seen_slots.clear();
-    start(evaluation)
+    start(Box::new(evaluation))
 }
 
 /// Stops recording and hands back what the evaluation read and wrote.
 pub fn suspend() -> Evaluation {
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
-        let mut evaluation = current.take().expect("derivation::suspend without begin");
-        if let Some(shared) = evaluation.shared.take() {
-            KEYS.with(|keys| {
-                if let Some(table) = keys.borrow_mut().as_mut() {
-                    for (slot, stamp) in shared.overwritten.into_iter().rev() {
-                        table.restore_log_stamp(slot, stamp);
-                    }
-                }
-            });
+    *take_current()
+}
+
+/// Takes the evaluation recording on this thread off it, and has the one it
+/// suspended record again.
+fn take_current() -> Box<Evaluation> {
+    RECORDER.with(|r| {
+        let mut evaluation = r
+            .set_current(None)
+            .expect("derivation::suspend without begin");
+        if let Some(shared) = evaluation.shared.take()
+            && let Some(table) = r.keys.borrow_mut().as_mut()
+        {
+            for (slot, stamp) in shared.overwritten.into_iter().rev() {
+                table.restore_log_stamp(slot, stamp);
+            }
         }
-        *current = SUSPENDED.with(|suspended| suspended.borrow_mut().pop());
+        let next = SUSPENDED.with(|suspended| suspended.borrow_mut().pop());
+        r.set_current(next);
         evaluation
     })
 }
 
 pub fn end() -> Evaluation {
-    let evaluation = end_unfrozen();
+    let mut evaluation = take_current();
     if std::sync::Arc::strong_count(&evaluation.log_handle) > 1 {
         evaluation.log_handle.freeze(&evaluation.log);
     }
-    evaluation
+    let recorded = evaluation.take_recorded();
+    evaluation.park();
+    recorded
 }
 
 /// [`end`] with the log left unfrozen: a task's evaluation logs entries of
 /// its own until the barrier canonicalises them.
-pub(super) fn end_unfrozen() -> Evaluation {
-    let mut evaluation = suspend();
-    let spare = Spare::take(&mut evaluation);
-    SPARE.with(|kept| {
-        // A resumed evaluation ends without having begun on this thread.
-        let mut kept = kept.borrow_mut();
-        match kept.last_mut() {
-            Some(last) => last.absorb(spare),
-            None => kept.push(spare),
-        }
-    });
-    evaluation
+pub(super) fn end_unfrozen() -> Box<Evaluation> {
+    take_current()
 }
 
 /// Whether a key table is lent to this thread.
 #[cfg(test)]
 pub fn keys_lent() -> bool {
-    KEYS.with(|keys| keys.borrow().is_some())
+    RECORDER.with(|r| (r.flags.get() & FLAG_KEYS) != 0)
 }
 
 /// Whether an evaluation is recording on this thread. Callers building a
 /// costly key check this first.
 #[inline]
 pub fn recording() -> bool {
-    CURRENT.with(|current| current.borrow().is_some())
-        || CAPTURED.with(|captured| captured.borrow().is_some())
+    RECORDER.with(|r| (r.flags.get() & (FLAG_CURRENT | FLAG_CAPTURED)) != 0)
 }
 
 /// Records a read of `key` by the current evaluation.
+#[inline]
 pub fn note_read(key: impl FnOnce() -> FactKey) {
-    if UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
-            NOTED_READS.with(|count| count.set(count.get() + 1));
-            record_read(evaluation, HashedKey::new(key()));
+    RECORDER.with(|r| {
+        if r.untracked.get() > 0 || (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
+            r.noted_reads.set(r.noted_reads.get() + 1);
+            record_read_in(r, evaluation, HashedKey::new(key()));
         }
     });
 }
@@ -3002,14 +3440,14 @@ pub fn note_read(key: impl FnOnce() -> FactKey) {
 /// Records reads of `keys`, made elsewhere for the evaluation recording on
 /// this thread, as that evaluation's own.
 pub fn note_reads(keys: impl IntoIterator<Item = HashedKey>) {
-    if UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
+    RECORDER.with(|r| {
+        if r.untracked.get() > 0 || (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
             for key in keys {
-                NOTED_READS.with(|count| count.set(count.get() + 1));
-                record_read(evaluation, key);
+                r.noted_reads.set(r.noted_reads.get() + 1);
+                record_read_in(r, evaluation, key);
             }
         }
     });
@@ -3034,6 +3472,20 @@ impl Evaluation {
         self.frames.last().map_or(self.stamp, |frame| frame.stamp)
     }
 
+    /// Where the reads of the innermost open frame begin in the log.
+    fn frame_start(&self) -> u32 {
+        self.frames.last().map_or(0, |frame| frame.start)
+    }
+
+    /// Logs a read made while viewing a graph: a slot of it, or what
+    /// [`parts::PartLog::log_key`] gave for a key without one.
+    fn log_viewed(&mut self, read: KeyIdx) {
+        let start = self.frame_start();
+        if let Some(viewed) = &mut self.viewed {
+            viewed.log(read, start);
+        }
+    }
+
     fn log_slot(&mut self, table: &mut KeyTable, slot: KeyIdx) {
         let overwritten = self.shared.as_ref().map(|_| table.log_stamp(slot));
         let (first, is_query) = table.log(slot, self.frame_stamp(), self.stamp);
@@ -3054,94 +3506,120 @@ impl Evaluation {
 
 /// Records a read of `key`, interned if a key table is lent, else as its
 /// slot in the viewed graph if it has one. Returns its slot in the lent table.
-fn record_read(evaluation: &mut Evaluation, key: HashedKey) -> Option<KeyIdx> {
-    let mut key = Some(key);
-    if let Some(local) = transport::with_keys(|worker| {
-        worker.record(evaluation, key.take().expect("a key to record"))
-    }) {
-        return Some(local);
+fn record_read_in(r: &RecordingTls, evaluation: &mut Evaluation, key: HashedKey) -> Option<KeyIdx> {
+    let flags = r.flags.get();
+    if (flags & FLAG_WORKER) != 0
+        && let Some(worker) = r.worker.borrow_mut().as_mut()
+    {
+        return Some(worker.record(evaluation, key));
     }
-    let key = key?;
-    KEYS.with(|keys| match keys.borrow_mut().as_mut() {
-        Some(table) => {
-            // A slot the evaluation interned stays live while it records, so
-            // its key hash names it again without probing the table's index.
-            let seen = evaluation
-                .seen_slots
-                .find(key.hash, |entry| table.live_key(entry.1) == Some(key.key()))
-                .map(|entry| entry.1);
-            let slot = match seen {
-                Some(slot) => slot,
-                None => {
-                    let hash = key.hash;
-                    let slot = table.intern_read(key, evaluation.stamp);
-                    evaluation
-                        .seen_slots
-                        .insert_unique(hash, (hash, slot), |entry| entry.0);
-                    slot
-                }
-            };
-            evaluation.log_slot(table, slot);
-            if table.taints(slot) {
-                frames::taint_evaluation(evaluation);
+    if (flags & FLAG_KEYS) != 0
+        && let Some(table) = r.keys.borrow_mut().as_mut()
+    {
+        // A slot the evaluation interned stays live while it records, so
+        // its key hash names it again without probing the table's index.
+        let seen = evaluation
+            .seen_slots
+            .find(key.hash, |entry| table.live_key(entry.1) == Some(key.key()))
+            .map(|entry| entry.1);
+        let slot = match seen {
+            Some(slot) => slot,
+            None => {
+                let hash = key.hash;
+                let slot = table.intern_read(key, evaluation.stamp);
+                evaluation
+                    .seen_slots
+                    .insert_unique(hash, (hash, slot), |entry| entry.0);
+                slot
             }
-            Some(slot)
+        };
+        evaluation.log_slot(table, slot);
+        if table.taints(slot) {
+            frames::taint_evaluation(evaluation);
         }
-        None => {
-            let viewed = VIEW.with(|view| {
-                view.borrow()
-                    .as_deref()
-                    .and_then(|graph| graph.find_slot(&key))
-            });
-            match viewed {
-                Some(slot) => {
-                    evaluation.viewed.insert(slot);
-                }
-                None => {
-                    evaluation.reads.insert(key);
-                }
-            }
-            None
+        return Some(slot);
+    }
+    if (flags & FLAG_VIEW) != 0 {
+        let start = evaluation.frame_start();
+        if let Some(viewed) = &mut evaluation.viewed {
+            let view = r.view.borrow();
+            let slot = view.as_deref().and_then(|graph| graph.find_slot(&key));
+            return Some(viewed.log_key(slot, key, start));
         }
-    })
+    }
+    evaluation.reads.insert(key);
+    None
 }
 
-fn log_recorded(evaluation: &mut Evaluation, slot: KeyIdx) {
-    if transport::with_keys(|worker| worker.log(evaluation, slot)).is_none() {
-        KEYS.with(|keys| {
-            if let Some(table) = keys.borrow_mut().as_mut() {
-                evaluation.log_slot(table, slot);
-                if table.taints(slot) {
-                    frames::taint_evaluation(evaluation);
-                }
-            }
-        });
+fn log_recorded_in(r: &RecordingTls, evaluation: &mut Evaluation, slot: KeyIdx) {
+    if slot == KeyIdx::MAX {
+        return;
+    }
+    let flags = r.flags.get();
+    if (flags & FLAG_WORKER) != 0
+        && let Some(worker) = r.worker.borrow_mut().as_mut()
+    {
+        worker.log(evaluation, slot);
+        return;
+    }
+    if (flags & FLAG_KEYS) != 0
+        && let Some(table) = r.keys.borrow_mut().as_mut()
+    {
+        evaluation.log_slot(table, slot);
+        if table.taints(slot) {
+            frames::taint_evaluation(evaluation);
+        }
+        return;
+    }
+    if (flags & FLAG_VIEW) != 0 {
+        evaluation.log_viewed(slot);
     }
 }
 
 /// Records a read of `key`, which `identity` names exactly: a repeat within
-/// the evaluation is one small-set probe instead of building and hashing the
-/// key. The identity must be unique to the key for as long as the recorded
-/// key lives.
+/// the evaluation, or the task running it, is one small-set probe instead of
+/// building and hashing the key. The identity must be unique to the key for as
+/// long as the recorded key lives.
+#[inline]
 fn note_read_by(identity: (u8, u128), key: impl FnOnce() -> FactKey) {
-    if UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
-            NOTED_READS.with(|count| count.set(count.get() + 1));
-            match evaluation.read_identities.get(&identity).copied() {
-                Some(slot) => log_recorded(evaluation, slot),
-                None => {
-                    if let Some(slot) = record_read(evaluation, HashedKey::new(key())) {
-                        evaluation.read_identities.insert(identity, slot);
-                    } else {
-                        evaluation.read_identities.insert(identity, KeyIdx::MAX);
-                    }
-                }
-            }
+    with_reader(|r, evaluation| record_read_by(r, evaluation, identity, key));
+}
+
+/// Runs `f` on the evaluation recording on this thread, where its reads are
+/// tracked.
+#[inline]
+fn with_reader(f: impl FnOnce(&RecordingTls, &mut Evaluation)) {
+    RECORDER.with(|r| {
+        if r.untracked.get() > 0 || (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        if let Some(evaluation) = r.current.borrow_mut().as_mut() {
+            f(r, evaluation);
         }
     });
+}
+
+/// [`note_read_by`] by `evaluation`.
+fn record_read_by(
+    r: &RecordingTls,
+    evaluation: &mut Evaluation,
+    identity: (u8, u128),
+    key: impl FnOnce() -> FactKey,
+) {
+    r.noted_reads.set(r.noted_reads.get() + 1);
+    if (r.flags.get() & FLAG_WORKER) != 0
+        && let Some(worker) = r.worker.borrow_mut().as_mut()
+    {
+        worker.record_identity(evaluation, identity, key);
+        return;
+    }
+    match evaluation.read_identities.get(&identity).copied() {
+        Some(slot) => log_recorded_in(r, evaluation, slot),
+        None => {
+            let slot = record_read_in(r, evaluation, HashedKey::new(key())).unwrap_or(KeyIdx::MAX);
+            evaluation.read_identities.insert(identity, slot);
+        }
+    }
 }
 
 /// A read [`note_named_read`] recorded: the owner identity and name that
@@ -3154,45 +3632,64 @@ struct NamedRead {
     slot: KeyIdx,
 }
 
+impl NamedRead {
+    fn new(tag: u8, owner: u128, name: Option<&str>, slot: KeyIdx) -> Self {
+        Self {
+            tag,
+            owner,
+            name: name.map(SmolStr::new),
+            slot,
+        }
+    }
+
+    fn names(&self, tag: u8, owner: u128, name: Option<&str>) -> bool {
+        self.tag == tag && self.owner == owner && self.name.as_deref() == name
+    }
+
+    fn hash(&self) -> u64 {
+        named_read_hash(self.tag, self.owner, self.name.as_deref())
+    }
+}
+
 fn named_read_hash(tag: u8, owner: u128, name: Option<&str>) -> u64 {
     use std::hash::BuildHasher;
     rustc_hash::FxBuildHasher.hash_one((tag, owner, name))
 }
 
 /// Records a read of the key `key` builds, which the owner identity `owner`
-/// and `name` name exactly under `tag`: a repeat within the evaluation is one
-/// probe of a small table, without building the key or its name.
+/// and `name` name exactly under `tag`: a repeat within the evaluation, or the
+/// task running it, is one probe of a small table, without building the key or
+/// its name.
 fn note_named_read(tag: u8, owner: u128, name: Option<&str>, key: impl FnOnce() -> FactKey) {
-    if UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
+    RECORDER.with(|r| {
+        if r.untracked.get() > 0 || (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        let mut current = r.current.borrow_mut();
         let Some(evaluation) = current.as_mut() else {
             return;
         };
-        NOTED_READS.with(|count| count.set(count.get() + 1));
+        r.noted_reads.set(r.noted_reads.get() + 1);
+        if (r.flags.get() & FLAG_WORKER) != 0
+            && let Some(worker) = r.worker.borrow_mut().as_mut()
+        {
+            worker.record_named(evaluation, (tag, owner, name), key);
+            return;
+        }
         let hash = named_read_hash(tag, owner, name);
         let found = evaluation
             .named_reads
-            .find(hash, |read| {
-                read.tag == tag && read.owner == owner && read.name.as_deref() == name
-            })
+            .find(hash, |read| read.names(tag, owner, name))
             .map(|read| read.slot);
         match found {
-            Some(slot) => log_recorded(evaluation, slot),
+            Some(slot) => log_recorded_in(r, evaluation, slot),
             None => {
-                let slot = record_read(evaluation, HashedKey::new(key())).unwrap_or(KeyIdx::MAX);
-                evaluation.named_reads.insert_unique(
-                    hash,
-                    NamedRead {
-                        tag,
-                        owner,
-                        name: name.map(SmolStr::new),
-                        slot,
-                    },
-                    |read| named_read_hash(read.tag, read.owner, read.name.as_deref()),
-                );
+                let slot =
+                    record_read_in(r, evaluation, HashedKey::new(key())).unwrap_or(KeyIdx::MAX);
+                let read = NamedRead::new(tag, owner, name, slot);
+                evaluation
+                    .named_reads
+                    .insert_unique(hash, read, NamedRead::hash);
             }
         }
     });
@@ -3208,6 +3705,168 @@ fn site_identity(site: &InFiled<TextRange>) -> u128 {
     u128::from(site.file_id.id) << 64
         | u128::from(u32::from(site.value.start())) << 32
         | u128::from(u32::from(site.value.end()))
+}
+
+#[inline]
+fn member_owner_identity(owner: &LuaMemberOwner) -> u128 {
+    match owner {
+        LuaMemberOwner::Type(id) => owner_identity(1, u128::from(id.interned_address())),
+        LuaMemberOwner::GlobalPath(path) => owner_identity(2, u128::from(path.interned_address())),
+        LuaMemberOwner::Element(site) => owner_identity(3, site_identity(site)),
+        LuaMemberOwner::LocalUnresolve => owner_identity(4, 0),
+    }
+}
+
+#[inline]
+fn dynamic_field_owner_identity(owner: &DynamicFieldOwner) -> u128 {
+    match owner {
+        DynamicFieldOwner::Type(id) => owner_identity(1, u128::from(id.interned_address())),
+        DynamicFieldOwner::GlobalPath(path) => {
+            owner_identity(2, u128::from(path.interned_address()))
+        }
+        DynamicFieldOwner::Table(site) => owner_identity(3, site_identity(site)),
+    }
+}
+
+#[inline]
+fn member_key_matches_name(key: &LuaMemberKey, name: Option<&str>) -> bool {
+    match (key, name) {
+        (LuaMemberKey::Name(k), Some(n)) => k.as_str() == n,
+        (LuaMemberKey::None, None) => true,
+        _ => false,
+    }
+}
+
+impl FactKey {
+    /// Whether `self` is the exact fact named by `(tag, identity)` in
+    /// [`note_read_by`]. Because `self` is live in `KeyTable`, interned
+    /// addresses cannot collide with any other live interned value.
+    #[inline]
+    pub(super) fn matches_identity(&self, tag: u8, identity: u128) -> bool {
+        const FILE_GMOD_REALM: u8 = FileFact::GmodRealm as u8;
+        const FILE_GMOD_INFER: u8 = FileFact::GmodInferFile as u8;
+        const FILE_GMOD_HOOK_EMITS: u8 = FileFact::GmodHookEmits as u8;
+        const FILE_MODULE_META: u8 = FileFact::ModuleMeta as u8;
+        const FILE_REFERENCES: u8 = FileFact::References as u8;
+        const FILE_FLOW_TREE: u8 = FileFact::FlowTree as u8;
+        const FILE_DECL_TREE: u8 = FileFact::DeclTree as u8;
+        const FILE_FUNC_SUMMARIES: u8 = FileFact::FunctionSummaries as u8;
+        const FILE_PATH: u8 = FileFact::FilePath as u8;
+        const FILE_LOADER_BINDINGS: u8 = FileFact::GmodLoaderBindings as u8;
+        const FILE_CALL_TYPES: u8 = FileFact::CallTypes as u8;
+        const T_TYPE_DECL: u8 = u8::MAX;
+        const T_MEMBER_HOME: u8 = u8::MAX - 1;
+        const T_DECL: u8 = u8::MAX - 2;
+        const T_SPECIAL_CALL: u8 = u8::MAX - 3;
+        const T_SIGNATURE: u8 = u8::MAX - 4;
+        const T_TYPE_CACHE_DECL: u8 = u8::MAX - 5;
+        const T_TYPE_CACHE_MEMBER: u8 = u8::MAX - 6;
+        const T_TYPE_SUPER_EDGES: u8 = u8::MAX - 7;
+        const T_TYPE_GENERIC_PARAMS: u8 = u8::MAX - 8;
+        const T_GMOD_REALM_AT: u8 = u8::MAX - 9;
+        const T_GMOD_MEMBER_REALM_AT: u8 = u8::MAX - 10;
+        const T_TYPE_DECL_LOCATIONS: u8 = u8::MAX - 11;
+        const T_SIGNATURE_DECL: u8 = u8::MAX - 12;
+        const T_GMOD_REALM_INPUTS: u8 = u8::MAX - 13;
+        const T_GLOBAL_PATH: u8 = u8::MAX - 14;
+        const T_DEFINITION_SITE: u8 = u8::MAX - 15;
+        const T_TYPE_CACHE_SYNTAX: u8 = u8::MAX - 16;
+        const T_SIGNATURE_TRAITS: u8 = u8::MAX - 19;
+        const T_MEMBER_OBJECT: u8 = u8::MAX - 20;
+        const T_SIG_RETURNS_NEVER: u8 = u8::MAX - 21;
+        const T_MEMBER_MARKS: u8 = u8::MAX - 22;
+        const T_TYPE_DECL_FILES: u8 = u8::MAX - 23;
+        const T_TYPE_SUPER_TYPES: u8 = u8::MAX - 24;
+        const T_TYPE_SUPER_REALMS: u8 = u8::MAX - 25;
+        const T_SIGNATURE_CALL: u8 = u8::MAX - 27;
+
+        match (tag, self) {
+            (FILE_GMOD_REALM, Self::GmodRealm(f))
+            | (FILE_GMOD_INFER, Self::GmodInferFile(f))
+            | (FILE_GMOD_HOOK_EMITS, Self::GmodHookEmits(f))
+            | (FILE_MODULE_META, Self::ModuleMeta(f))
+            | (FILE_REFERENCES, Self::References(f))
+            | (FILE_FLOW_TREE, Self::FlowTree(f))
+            | (FILE_DECL_TREE, Self::DeclTree(f))
+            | (FILE_FUNC_SUMMARIES, Self::FunctionSummaries(f))
+            | (FILE_PATH, Self::FilePath(f))
+            | (FILE_LOADER_BINDINGS, Self::GmodLoaderBindings(f))
+            | (FILE_CALL_TYPES, Self::CallTypes(f))
+            | (T_GMOD_REALM_INPUTS, Self::GmodRealmInputs(f)) => u128::from(f.id) == identity,
+            (T_TYPE_DECL, Self::TypeDecl(id))
+            | (T_TYPE_DECL_LOCATIONS, Self::TypeDeclLocations(id))
+            | (T_TYPE_DECL_FILES, Self::TypeDeclFiles(id))
+            | (T_TYPE_SUPER_EDGES, Self::TypeSuperEdges(id))
+            | (T_TYPE_SUPER_TYPES, Self::TypeSuperTypes(id))
+            | (T_TYPE_GENERIC_PARAMS, Self::TypeGenericParams(id)) => {
+                u128::from(id.interned_address()) == identity
+            }
+            (T_TYPE_SUPER_REALMS, Self::TypeSuperRealms(id, f)) => {
+                (u128::from(id.interned_address()) << 32 | u128::from(f.id)) == identity
+            }
+            (T_GLOBAL_PATH, Self::GlobalPath(path)) => {
+                u128::from(path.interned_address()) == identity
+            }
+            (T_DEFINITION_SITE, Self::DefinitionSite(site)) => site_identity(site) == identity,
+            (T_MEMBER_HOME, Self::MemberHome(m))
+            | (T_MEMBER_MARKS, Self::MemberMarks(m))
+            | (T_MEMBER_OBJECT, Self::MemberObject(m))
+            | (T_TYPE_CACHE_MEMBER, Self::TypeCacheMember(m)) => {
+                let id = m.to_id();
+                id.get_slot() == 0 && member_identity(&id) == identity
+            }
+            (T_DECL, Self::Decl(id)) | (T_TYPE_CACHE_DECL, Self::TypeCacheDecl(id)) => {
+                file_position(id.file_id, id.position) == identity
+            }
+            (T_SPECIAL_CALL, Self::SpecialCall(f, pos))
+            | (T_GMOD_REALM_AT, Self::GmodRealmAt(f, pos))
+            | (T_GMOD_MEMBER_REALM_AT, Self::GmodMemberRealmAt(f, pos)) => {
+                file_position(*f, *pos) == identity
+            }
+            (T_SIGNATURE, Self::Signature(id))
+            | (T_SIGNATURE_DECL, Self::SignatureDecl(id))
+            | (T_SIG_RETURNS_NEVER, Self::SignatureReturnsNever(id))
+            | (T_SIGNATURE_TRAITS, Self::SignatureTraits(id))
+            | (T_SIGNATURE_CALL, Self::SignatureCall(id)) => {
+                file_position(id.get_file_id(), id.get_position()) == identity
+            }
+            (T_TYPE_CACHE_SYNTAX, Self::TypeCacheSyntax(s)) => {
+                let id = s.to_in_filed();
+                let range = id.value.get_range();
+                let syn_id = u128::from(id.file_id.id) << 80
+                    | u128::from(id.value.get_kind() as u16) << 64
+                    | u128::from(u32::from(range.start())) << 32
+                    | u128::from(u32::from(range.end()));
+                syn_id == identity
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `self` is the exact fact named by `(tag, owner, name)` in
+    /// [`note_named_read`].
+    #[inline]
+    pub(super) fn matches_named(&self, tag: u8, owner: u128, name: Option<&str>) -> bool {
+        const T_MEMBER_SLOT: u8 = u8::MAX - 17;
+        const T_DYNAMIC_FIELD: u8 = u8::MAX - 18;
+        const T_MEMBER_SLOT_HISTORY: u8 = u8::MAX - 19;
+        const T_INSTALLED_FIELD: u8 = u8::MAX - 26;
+        match (tag, self) {
+            (T_MEMBER_SLOT, Self::MemberSlot(b)) => {
+                member_owner_identity(&b.0) == owner && member_key_matches_name(&b.1, name)
+            }
+            (T_MEMBER_SLOT_HISTORY, Self::MemberSlotHistory(b)) => {
+                member_owner_identity(&b.0) == owner && member_key_matches_name(&b.1, name)
+            }
+            (T_DYNAMIC_FIELD, Self::DynamicField(b)) => {
+                dynamic_field_owner_identity(&b.0) == owner && b.1.as_deref() == name
+            }
+            (T_INSTALLED_FIELD, Self::InstalledField(b)) => {
+                dynamic_field_owner_identity(&b.0) == owner && Some(b.1.as_str()) == name
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Records a read of the members of `owner` under `key`.
@@ -3294,11 +3953,48 @@ pub enum FileFact {
     FunctionSummaries,
     FilePath,
     GmodLoaderBindings,
+    CallTypes,
+}
+
+impl FileFact {
+    /// Whether only the file's source layer writes the fact; see
+    /// [`FactKey::is_file_source`].
+    fn is_file_source(self) -> bool {
+        matches!(
+            self,
+            Self::ModuleMeta
+                | Self::References
+                | Self::FlowTree
+                | Self::DeclTree
+                | Self::FunctionSummaries
+        )
+    }
+}
+
+/// Whether the evaluation recording on this thread belongs to `file_id`. What
+/// that file's source layer alone writes is then not a read: a change of it
+/// replaces the file's derivations.
+pub(crate) fn evaluates_file(file_id: FileId) -> bool {
+    current().is_some_and(|id| id.file_id == file_id)
 }
 
 /// Records a read of `file_id`'s `fact`.
 pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
-    note_read_by((fact as u8, u128::from(file_id.id)), || match fact {
+    with_reader(|r, evaluation| {
+        if !fact.is_file_source() || evaluation.id.file_id != file_id {
+            record_file_fact_read(r, evaluation, fact, file_id);
+        }
+    });
+}
+
+fn record_file_fact_read(
+    r: &RecordingTls,
+    evaluation: &mut Evaluation,
+    fact: FileFact,
+    file_id: FileId,
+) {
+    let identity = (fact as u8, u128::from(file_id.id));
+    record_read_by(r, evaluation, identity, || match fact {
         FileFact::GmodRealm => FactKey::GmodRealm(file_id),
         FileFact::GmodInferFile => FactKey::GmodInferFile(file_id),
         FileFact::GmodHookEmits => FactKey::GmodHookEmits(file_id),
@@ -3309,6 +4005,7 @@ pub fn note_file_fact_read(fact: FileFact, file_id: FileId) {
         FileFact::FunctionSummaries => FactKey::FunctionSummaries(file_id),
         FileFact::FilePath => FactKey::FilePath(file_id),
         FileFact::GmodLoaderBindings => FactKey::GmodLoaderBindings(file_id),
+        FileFact::CallTypes => FactKey::CallTypes(file_id),
     });
 }
 
@@ -3400,14 +4097,18 @@ fn file_position(file_id: FileId, position: TextSize) -> u128 {
 
 /// Records a read of the realm at `offset` in `file_id`.
 pub fn note_realm_at_read(file_id: FileId, offset: TextSize) {
-    // A derivation's own file's realm moves as a whole for it: an edit of the
-    // file replaces its derivations, and the load graph moves every offset.
-    if current().is_some_and(|id| id.file_id == file_id) {
-        note_file_fact_read(FileFact::GmodRealm, file_id);
-        return;
-    }
-    note_read_by((u8::MAX - 9, file_position(file_id, offset)), || {
-        FactKey::GmodRealmAt(file_id, offset)
+    with_reader(|r, evaluation| {
+        // A derivation's own file's realm moves as a whole for it: an edit of
+        // the file replaces its derivations, and the load graph moves every
+        // offset.
+        if evaluation.id.file_id == file_id {
+            record_file_fact_read(r, evaluation, FileFact::GmodRealm, file_id);
+            return;
+        }
+        let identity = (u8::MAX - 9, file_position(file_id, offset));
+        record_read_by(r, evaluation, identity, || {
+            FactKey::GmodRealmAt(file_id, offset)
+        });
     });
 }
 
@@ -3421,8 +4122,13 @@ pub fn note_realm_inputs_read(file_id: FileId) {
 /// Records a read of the `---@realm` annotation covering `offset` in
 /// `file_id`.
 pub fn note_member_realm_at_read(file_id: FileId, offset: TextSize) {
-    note_read_by((u8::MAX - 10, file_position(file_id, offset)), || {
-        FactKey::GmodMemberRealmAt(file_id, offset)
+    with_reader(|r, evaluation| {
+        if evaluation.id.file_id != file_id {
+            let identity = (u8::MAX - 10, file_position(file_id, offset));
+            record_read_by(r, evaluation, identity, || {
+                FactKey::GmodMemberRealmAt(file_id, offset)
+            });
+        }
     });
 }
 
@@ -3459,7 +4165,7 @@ pub fn note_member_marks_read(id: LuaMemberId) {
 }
 
 /// Records a read of the member object `id` alone: its key, feature and
-/// global id.
+/// global id, with what its docs and realm annotation tell inference.
 pub fn note_member_object_read(id: LuaMemberId) {
     note_member_read(u8::MAX - 20, &id, || FactKey::member_object(id));
 }
@@ -3501,14 +4207,25 @@ pub fn note_signature_returns_never_read(id: LuaSignatureId) {
     );
 }
 
-/// Records a read of whether the signature `id` takes special-call params.
-pub fn note_special_call_signature_read(id: LuaSignatureId) {
+/// Records a read of the traits of the signature `id`.
+pub fn note_signature_traits_read(id: LuaSignatureId) {
     note_read_by(
         (
             u8::MAX - 19,
             file_position(id.get_file_id(), id.get_position()),
         ),
-        || FactKey::SpecialCallSignature(id),
+        || FactKey::SignatureTraits(id),
+    );
+}
+
+/// Records a read of what calling the signature `id` yields.
+pub fn note_signature_call_read(id: LuaSignatureId) {
+    note_read_by(
+        (
+            u8::MAX - 27,
+            file_position(id.get_file_id(), id.get_position()),
+        ),
+        || FactKey::SignatureCall(id),
     );
 }
 
@@ -3545,14 +4262,18 @@ impl PartialEq for FactRead {
 impl FactRead {
     pub(crate) fn recomputes(&self, owner: &LuaTypeOwner) -> bool {
         use std::sync::atomic::Ordering;
-        let target = FactKey::type_cache(owner);
-        if let Some(windowed) =
-            transport::with_keys(|worker| worker.windowed(&HashedKey::new(target.clone())))
-        {
-            return windowed;
-        }
-        KEYS.with(|keys| {
-            keys.borrow().as_ref().is_some_and(|table| {
+        RECORDER.with(|r| {
+            let flags = r.flags.get();
+            if (flags & (FLAG_WORKER | FLAG_KEYS)) == 0 {
+                return false;
+            }
+            let target = FactKey::type_cache(owner);
+            if (flags & FLAG_WORKER) != 0
+                && let Some(worker) = r.worker.borrow().as_ref()
+            {
+                return worker.windowed(&HashedKey::new(target));
+            }
+            r.keys.borrow().as_ref().is_some_and(|table| {
                 table
                     .matching_slot(self.0.load(Ordering::Relaxed), |fact| *fact == target)
                     .or_else(|| table.find(&HashedKey::new(target.clone())))
@@ -3567,79 +4288,63 @@ impl FactRead {
         matches: impl Fn(&FactKey) -> bool,
     ) -> bool {
         use std::sync::atomic::Ordering;
-        if UNTRACKED.with(|depth| depth.get() > 0) {
-            return true;
-        }
-        CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
+        RECORDER.with(|r| {
+            if r.untracked.get() > 0 || (r.flags.get() & FLAG_CURRENT) == 0 {
+                return true;
+            }
+            let mut current = r.current.borrow_mut();
             let Some(evaluation) = current.as_mut() else {
                 return true;
             };
-            let mut key = Some(key);
-            let on_worker = transport::with_keys(|worker| {
+            let flags = r.flags.get();
+            if (flags & FLAG_WORKER) != 0
+                && let Some(worker) = r.worker.borrow_mut().as_mut()
+            {
                 let hint = self.0.load(Ordering::Relaxed);
                 if let Some(global) = worker.graph().keys().matching_slot(hint, &matches) {
                     worker
                         .record_known(evaluation, global)
                         .expect("snapshot hint is live");
                 } else {
-                    let key = HashedKey::new(key.take().expect("a key to build")());
-                    if let Some(global) = worker.find_slot_mut(&key) {
+                    let local = worker.record(evaluation, HashedKey::new(key()));
+                    if let Some(global) = worker.snapshot_slot(local) {
                         self.0.store(global, Ordering::Relaxed);
-                        worker
-                            .record_known(evaluation, global)
-                            .expect("snapshot key is live");
-                    } else {
-                        worker.record(evaluation, key);
                     }
                 }
-            });
-            if on_worker.is_some() {
-                NOTED_READS.with(|count| count.set(count.get() + 1));
+                r.noted_reads.set(r.noted_reads.get() + 1);
                 return true;
             }
-            let key = key.expect("the worker did not build the key");
-            if KEYS.with(|keys| keys.borrow().is_none())
-                && VIEW.with(|view| view.borrow().is_none())
-            {
+            if (flags & (FLAG_KEYS | FLAG_VIEW)) == 0 {
                 return false;
             }
-            NOTED_READS.with(|count| count.set(count.get() + 1));
+            r.noted_reads.set(r.noted_reads.get() + 1);
             let slot = self.0.load(Ordering::Relaxed);
-            KEYS.with(|keys| {
-                let mut keys = keys.borrow_mut();
-                if let Some(table) = keys.as_mut() {
-                    let slot = table.matching_slot(slot, &matches).unwrap_or_else(|| {
-                        let slot = table.intern_read(HashedKey::new(key()), evaluation.stamp);
-                        self.0.store(slot, Ordering::Relaxed);
-                        slot
-                    });
-                    evaluation.log_slot(table, slot);
-                    if table.taints(slot) {
-                        frames::taint_evaluation(evaluation);
-                    }
-                } else {
-                    VIEW.with(|view| {
-                        let view = view.borrow();
-                        let slot = view
-                            .as_ref()
-                            .and_then(|graph| graph.keys().matching_slot(slot, &matches));
-                        if let Some(slot) = slot {
-                            evaluation.viewed.insert(slot);
-                        } else {
-                            let key = HashedKey::new(key());
-                            if let Some(graph) = view.as_ref()
-                                && let Some(slot) = graph.find_slot(&key)
-                            {
-                                self.0.store(slot, Ordering::Relaxed);
-                                evaluation.viewed.insert(slot);
-                            } else {
-                                evaluation.reads.insert(key);
-                            }
-                        }
-                    });
+            if (flags & FLAG_KEYS) != 0
+                && let Some(table) = r.keys.borrow_mut().as_mut()
+            {
+                let slot = table.matching_slot(slot, &matches).unwrap_or_else(|| {
+                    let slot = table.intern_read(HashedKey::new(key()), evaluation.stamp);
+                    self.0.store(slot, Ordering::Relaxed);
+                    slot
+                });
+                evaluation.log_slot(table, slot);
+                if table.taints(slot) {
+                    frames::taint_evaluation(evaluation);
                 }
-            });
+                return true;
+            }
+            let known = r
+                .view
+                .borrow()
+                .as_ref()
+                .and_then(|graph| graph.keys().matching_slot(slot, &matches));
+            if let Some(slot) = known {
+                evaluation.log_viewed(slot);
+            } else if let Some(slot) = record_read_in(r, evaluation, HashedKey::new(key()))
+                && !parts::is_absent(slot)
+            {
+                self.0.store(slot, Ordering::Relaxed);
+            }
             true
         })
     }
@@ -3669,7 +4374,7 @@ pub fn note_type_cache_read(owner: &LuaTypeOwner) {
 /// How many reads evaluations on this thread noted, duplicates included,
 /// since the last call.
 pub fn take_noted_reads() -> u64 {
-    NOTED_READS.with(|count| count.replace(0))
+    RECORDER.with(|r| r.noted_reads.replace(0))
 }
 
 /// Records a read of the top-level statement `statement` of `file_id`. A
@@ -3696,24 +4401,39 @@ pub fn note_function_scope_read(file_id: FileId, position: TextSize) {
 }
 
 fn note_read_of_file(file_id: FileId, key: impl FnOnce() -> FactKey) {
-    if UNTRACKED.with(|depth| depth.get() > 0) {
-        return;
-    }
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut()
+    RECORDER.with(|r| {
+        if r.untracked.get() > 0 || (r.flags.get() & FLAG_CURRENT) == 0 {
+            return;
+        }
+        if let Some(evaluation) = r.current.borrow_mut().as_mut()
             && evaluation.id.file_id != file_id
         {
-            record_read(evaluation, HashedKey::new(key()));
+            record_read_in(r, evaluation, HashedKey::new(key()));
         }
     });
 }
 
 /// Records that the current evaluation produced `key`.
 pub fn note_write(key: impl FnOnce() -> FactKey) {
-    CURRENT.with(|current| {
-        if let Some(evaluation) = current.borrow_mut().as_mut() {
-            let key = HashedKey::new(key());
-            let rehoming = REHOMING.with(|depth| depth.get() > 0);
+    if recording() {
+        note_hashed_write(HashedKey::new(key()));
+    }
+}
+
+/// [`note_write`] of each of `keys`.
+pub(crate) fn note_hashed_writes(keys: Vec<HashedKey>) {
+    for key in keys {
+        note_hashed_write(key);
+    }
+}
+
+fn note_hashed_write(key: HashedKey) {
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & FLAG_CURRENT) != 0
+            && let Some(evaluation) = r.current.borrow_mut().as_mut()
+        {
+            let rehoming = r.rehoming.get() > 0;
             let noted = !rehoming
                 && NOTED_ONCE.with(|noted| {
                     noted.borrow().as_ref().is_some_and(|(stamp, at)| {
@@ -3733,16 +4453,19 @@ pub fn note_write(key: impl FnOnce() -> FactKey) {
                 .shared
                 .as_ref()
                 .map_or(evaluation.stamp, |shared| shared.since);
-            let read_here = transport::with_keys(|worker| worker.note_write(&key, since, written))
-                .unwrap_or_else(|| {
-                    KEYS.with(|keys| {
-                        keys.borrow_mut()
-                            .as_mut()
-                            .is_none_or(|table| table.mark_written_logged(&key, since, written))
-                    })
-                });
+            let read_here = if (flags & FLAG_WORKER) != 0
+                && let Some(worker) = r.worker.borrow_mut().as_mut()
+            {
+                worker.note_write(&key, since, written)
+            } else if (flags & FLAG_KEYS) != 0
+                && let Some(table) = r.keys.borrow_mut().as_mut()
+            {
+                table.mark_written_logged(&key, since, written)
+            } else {
+                true
+            };
             if read_here {
-                WRITE_GENERATION.with(|generation| generation.set(generation.get() + 1));
+                r.write_generation.set(r.write_generation.get() + 1);
             }
             if rehoming {
                 evaluation.moved.insert(key);
@@ -3756,10 +4479,10 @@ pub fn note_write(key: impl FnOnce() -> FactKey) {
                 });
                 evaluation.outputs.push(key);
             }
-        } else {
+        } else if (flags & FLAG_CAPTURED) != 0 {
             CAPTURED.with(|captured| {
                 if let Some(captured) = captured.borrow_mut().as_mut() {
-                    captured.insert(HashedKey::new(key()));
+                    captured.insert(key);
                 }
             });
         }
@@ -3770,11 +4493,12 @@ pub fn note_write(key: impl FnOnce() -> FactKey) {
 /// evaluation, or inside a file's [`DerivationKind::Source`] derivation.
 /// Indexes keep a source write so a reset can restore it.
 pub fn writes_source() -> bool {
-    CURRENT.with(|current| {
-        current
-            .borrow()
-            .as_ref()
-            .is_none_or(|evaluation| evaluation.id.kind == DerivationKind::Source)
+    RECORDER.with(|r| {
+        (r.flags.get() & FLAG_CURRENT) == 0
+            || r.current
+                .borrow()
+                .as_ref()
+                .is_none_or(|evaluation| evaluation.id.kind == DerivationKind::Source)
     })
 }
 
@@ -3782,27 +4506,33 @@ pub fn writes_source() -> bool {
 /// fallbacks: the types it guesses for what its statements left untyped or
 /// only as a base class, which readers see over what the statements left.
 pub fn writes_fallback_of(file_id: FileId) -> bool {
-    CURRENT.with(|current| {
-        current.borrow().as_ref().is_some_and(|evaluation| {
-            evaluation.id.kind == DerivationKind::LocalFallbacks && evaluation.id.file_id == file_id
-        })
+    RECORDER.with(|r| {
+        (r.flags.get() & FLAG_CURRENT) != 0
+            && r.current.borrow().as_ref().is_some_and(|evaluation| {
+                evaluation.id.kind == DerivationKind::LocalFallbacks
+                    && evaluation.id.file_id == file_id
+            })
     })
 }
 
 /// Whether the evaluation recording on this thread computes `key` again: it
 /// produced it before, and the engine reset it for this run.
 pub fn recomputes(key: FactKey) -> bool {
-    if let Some(windowed) =
-        transport::with_keys(|worker| worker.windowed(&HashedKey::new(key.clone())))
-    {
-        return windowed;
-    }
-    KEYS.with(|keys| {
-        keys.borrow().as_ref().is_some_and(|table| {
-            table
-                .find(&HashedKey::new(key))
-                .is_some_and(|slot| table.windowed(slot))
-        })
+    RECORDER.with(|r| {
+        let flags = r.flags.get();
+        if (flags & (FLAG_WORKER | FLAG_KEYS)) == 0 {
+            return false;
+        }
+        let hashed = HashedKey::new(key);
+        if (flags & FLAG_WORKER) != 0
+            && let Some(worker) = r.worker.borrow().as_ref()
+        {
+            return worker.windowed(&hashed);
+        }
+        r.keys
+            .borrow()
+            .as_ref()
+            .is_some_and(|table| table.find(&hashed).is_some_and(|slot| table.windowed(slot)))
     })
 }
 
@@ -3830,8 +4560,14 @@ pub fn dynamic_fields_visible() -> bool {
 }
 
 /// The derivation being evaluated on this thread, if any.
+#[inline]
 pub fn current() -> Option<DerivationId> {
-    CURRENT.with(|current| current.borrow().as_ref().map(|evaluation| evaluation.id))
+    RECORDER.with(|r| {
+        if (r.flags.get() & FLAG_CURRENT) == 0 {
+            return None;
+        }
+        r.current.borrow().as_ref().map(|evaluation| evaluation.id)
+    })
 }
 
 #[cfg(test)]
@@ -3928,8 +4664,8 @@ mod unwind_tests {
         assert_eq!(SUSPENDED.with(|suspended| suspended.borrow().len()), 0);
         assert_eq!(
             (
-                UNTRACKED.with(std::cell::Cell::get),
-                REHOMING.with(std::cell::Cell::get),
+                RECORDER.with(|r| r.untracked.get()),
+                RECORDER.with(|r| r.rehoming.get()),
                 CAPTURED.with(|captured| captured.borrow().is_some()),
             ),
             (0, 0, false)

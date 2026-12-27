@@ -7,7 +7,9 @@ mod lua_owner_members;
 mod slot_ids;
 mod test;
 
+use crate::db_index::cow_map::CowMap;
 use crate::db_index::cow_shards::{CowCell, CowShardSet, CowShards, ShardKey};
+use crate::db_index::site_list::SiteList;
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cmp::Ordering;
@@ -33,7 +35,7 @@ pub use lua_member_owner::LuaMemberOwner;
 /// Two of these are kept. The visible one answers lookups; the history one also
 /// keeps members a later write displaced, so a removal can still find where they
 /// were filed.
-type OwnerKeyMap = CowShards<LuaMemberOwner, HashMap<LuaMemberKey, SlotIds>>;
+type OwnerKeyMap = CowShards<LuaMemberOwner, CowMap<LuaMemberKey, SlotIds>>;
 
 /// Files `id` in its slot unless the slot already holds it.
 fn push_owner_key_id_unique(
@@ -45,8 +47,7 @@ fn push_owner_key_id_unique(
     target
         .entry(owner)
         .or_default()
-        .entry(key)
-        .or_default()
+        .get_or_default(key)
         .insert_sorted(id)
 }
 
@@ -57,15 +58,81 @@ fn merge_member_ids(
     frozen: Option<&SlotIds>,
     fork: Option<&SlotIds>,
 ) -> crate::db_index::cow_shards::Merged {
-    let to_vec = |ids: Option<&SlotIds>| ids.map(|ids| ids.to_vec());
-    let mut merged = to_vec(current.as_ref());
-    crate::db_index::cow_shards::merge_sorted_by(
-        &mut merged,
-        to_vec(frozen).as_ref(),
-        to_vec(fork).as_ref(),
-        |id| member_id_sort_key(*id),
-    )?;
-    *current = merged.map(SlotIds::from_vec);
+    let cur = current.as_ref().map_or(&[][..], SlotIds::as_slice);
+    let froz = frozen.map_or(&[][..], SlotIds::as_slice);
+    let frk = fork.map_or(&[][..], SlotIds::as_slice);
+
+    if froz.is_empty() && frk.is_empty() {
+        if cur.is_empty() {
+            *current = None;
+        }
+        return Ok(());
+    }
+    if cur.is_empty() && froz.is_empty() {
+        *current = if frk.is_empty() { None } else { fork.cloned() };
+        return Ok(());
+    }
+
+    let in_all = |((cur, froz), frk): &((&LuaMemberId, &LuaMemberId), &LuaMemberId)| {
+        cur == froz && froz == frk
+    };
+    let before = cur.iter().zip(froz).zip(frk).take_while(in_all).count();
+    let (kept, cur) = cur.split_at(before);
+    let (froz, frk) = (&froz[before..], &frk[before..]);
+    let ends = cur
+        .iter()
+        .rev()
+        .zip(froz.iter().rev())
+        .zip(frk.iter().rev());
+    let after = ends.take_while(in_all).count();
+    let (cur, kept_after) = cur.split_at(cur.len() - after);
+    let (froz, frk) = (&froz[..froz.len() - after], &frk[..frk.len() - after]);
+
+    let mut merged = Vec::with_capacity(before + cur.len().max(frk.len()) + after);
+    merged.extend_from_slice(kept);
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < cur.len() || j < froz.len() || k < frk.len() {
+        let kc = cur.get(i).map(|id| member_id_sort_key(*id));
+        let kz = froz.get(j).map(|id| member_id_sort_key(*id));
+        let kf = frk.get(k).map(|id| member_id_sort_key(*id));
+        let Some(min_key) = [kc, kz, kf].into_iter().flatten().min() else {
+            break;
+        };
+        let mut id = None;
+        let in_cur = if kc == Some(min_key) {
+            id = Some(cur[i]);
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let in_froz = if kz == Some(min_key) {
+            j += 1;
+            true
+        } else {
+            false
+        };
+        let in_frk = if kf == Some(min_key) {
+            if id.is_none() {
+                id = Some(frk[k]);
+            }
+            k += 1;
+            true
+        } else {
+            false
+        };
+        let keep = if in_froz {
+            in_cur && in_frk
+        } else {
+            in_cur || in_frk
+        };
+        if keep && let Some(id) = id {
+            merged.push(id);
+        }
+    }
+    merged.extend_from_slice(kept_after);
+
+    *current = (!merged.is_empty()).then(|| SlotIds::from(merged));
     Ok(())
 }
 
@@ -84,6 +151,13 @@ fn remove_owner_key_id(
     key: &LuaMemberKey,
     id: LuaMemberId,
 ) -> bool {
+    let holds = target
+        .get(owner)
+        .and_then(|owner_items| owner_items.get(key))
+        .is_some_and(|member_ids| member_ids.holds_sorted(id));
+    if !holds {
+        return false;
+    }
     let Some(owner_items) = target.get_mut(owner) else {
         return false;
     };
@@ -224,10 +298,12 @@ fn note_owner_history_read(owner: &LuaMemberOwner) {
 #[derive(Debug, Clone, PartialEq)]
 struct SourceMember {
     /// `None` when the source layer has no such member.
-    state: Option<SourceMemberState>,
+    state: Option<Box<SourceMemberState>>,
     /// Every owner a derivation listed the member under.
-    derived_owners: Vec<LuaMemberOwner>,
+    derived_owners: SiteList<LuaMemberOwner>,
 }
+
+const _: () = assert!(std::mem::size_of::<SourceMember>() == 32);
 
 #[derive(Debug, Clone, PartialEq)]
 struct SourceMemberState {
@@ -304,7 +380,7 @@ pub struct LuaMemberIndex {
     filed_homes: CowShards<LuaMemberId, FiledHome>,
     /// Members `try_resolve_member` had to create itself, from a prefix
     /// type read mid-fixpoint.
-    deferred_index_expr_members: CowCell<HashSet<LuaMemberId>>,
+    deferred_index_expr_members: CowShardSet<LuaMemberId>,
     function_scope_ranges: CowCell<HashMap<FileId, FunctionScopes>>,
     member_function_scope_ranges: CowShards<LuaMemberId, TextRange>,
     /// The owner a table literal that initialises a global path resolves to:
@@ -471,12 +547,17 @@ impl LuaMemberIndex {
                     ABSENT
                 }
             }
-            FactKey::MemberOwnerFields(owner) => self
-                .owner_members
-                .get(owner.as_ref())
-                .map_or(ABSENT, |members| {
-                    derivation::fingerprint_iter(self.field_member_ids(members))
-                }),
+            FactKey::MemberOwnerFields(owner) => {
+                self.owner_members
+                    .get(owner.as_ref())
+                    .map_or(ABSENT, |members| {
+                        members
+                            .member_ids()
+                            .filter(|id| self.is_field(id))
+                            .map(|id| fingerprint_of(&id))
+                            .fold(fingerprint_of("owner-present"), Fingerprint::wrapping_add)
+                    })
+            }
             FactKey::MemberOwnerExprKeys(owner) => {
                 self.owner_members
                     .get(owner.as_ref())
@@ -827,19 +908,6 @@ impl LuaMemberIndex {
         frozen: &Self,
         forks: &mut [(usize, Self)],
     ) -> FingerprintsToRebuild {
-        fn take_in<K: ShardKey + Clone + Send + Sync + 'static>(
-            installed: &mut CowShards<K, Fingerprint>,
-            frozen: &CowShards<K, Fingerprint>,
-            forked: CowShards<K, Fingerprint>,
-        ) {
-            let conflicted = crate::db_index::cow_shards::MergeFork::install_merging(
-                installed,
-                frozen,
-                forked,
-                crate::db_index::cow_shards::rebuilt,
-            );
-            debug_assert!(!conflicted, "a rebuilt fingerprint never conflicts");
-        }
         let owner_forks: Vec<_> = forks
             .iter_mut()
             .filter_map(|(_, fork)| {
@@ -891,31 +959,18 @@ impl LuaMemberIndex {
         rayon::scope(|s| {
             if !owner_forks.is_empty() {
                 s.spawn(|_| {
-                    for forked in owner_forks {
-                        owners.extend(
-                            dst_owners
-                                .both_changed_keys(&frozen.owner_history_fingerprints, &forked),
-                        );
-                        take_in(dst_owners, &frozen.owner_history_fingerprints, forked);
-                    }
+                    owners =
+                        dst_owners.install_rebuilt(&frozen.owner_history_fingerprints, owner_forks);
                 });
             }
             if !key_forks.is_empty() {
                 s.spawn(|_| {
-                    for forked in key_forks {
-                        keys.extend(dst_keys.both_changed_keys(&frozen.key_fingerprints, &forked));
-                        take_in(dst_keys, &frozen.key_fingerprints, forked);
-                    }
+                    keys = dst_keys.install_rebuilt(&frozen.key_fingerprints, key_forks);
                 });
             }
             if !file_forks.is_empty() {
                 s.spawn(|_| {
-                    for forked in file_forks {
-                        files.extend(
-                            dst_files.both_changed_keys(&frozen.file_fingerprints, &forked),
-                        );
-                        take_in(dst_files, &frozen.file_fingerprints, forked);
-                    }
+                    files = dst_files.install_rebuilt(&frozen.file_fingerprints, file_forks);
                 });
             }
         });
@@ -927,7 +982,6 @@ impl LuaMemberIndex {
     }
 
     fn rebuild_fingerprints(&mut self, rebuild: FingerprintsToRebuild) {
-        use rayon::prelude::*;
         fn store<K: ShardKey + Clone>(
             sums: &mut CowShards<K, Fingerprint>,
             key: K,
@@ -957,64 +1011,25 @@ impl LuaMemberIndex {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        /// Each of `keys` with its sum, on worker threads when there are many.
+        fn sums<K: Clone + Send + Sync>(
+            keys: Vec<K>,
+            sum: impl Fn(&K) -> Fingerprint + Sync,
+        ) -> Vec<(K, Fingerprint)> {
+            let min_len = if keys.len() > 16 { 1 } else { keys.len() };
+            let sums = crate::par::map_ref(&keys, min_len, sum);
+            keys.into_iter().zip(sums).collect()
+        }
         let (owner_sums, (key_sums, file_sums)) = rayon::join(
             || {
-                if owners.len() > 16 {
-                    owners
-                        .into_par_iter()
-                        .map(|owner| {
-                            let sum = self.recomputed_owner_history_fingerprint(&owner);
-                            (owner, sum)
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    owners
-                        .into_iter()
-                        .map(|owner| {
-                            let sum = self.recomputed_owner_history_fingerprint(&owner);
-                            (owner, sum)
-                        })
-                        .collect()
-                }
+                sums(owners, |owner| {
+                    self.recomputed_owner_history_fingerprint(owner)
+                })
             },
             || {
                 rayon::join(
-                    || {
-                        if keys.len() > 16 {
-                            keys.into_par_iter()
-                                .map(|key| {
-                                    let sum = self.recomputed_key_fingerprint(&key);
-                                    (key, sum)
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            keys.into_iter()
-                                .map(|key| {
-                                    let sum = self.recomputed_key_fingerprint(&key);
-                                    (key, sum)
-                                })
-                                .collect()
-                        }
-                    },
-                    || {
-                        if files.len() > 16 {
-                            files
-                                .into_par_iter()
-                                .map(|file_id| {
-                                    let sum = self.recomputed_file_fingerprint(file_id);
-                                    (file_id, sum)
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            files
-                                .into_iter()
-                                .map(|file_id| {
-                                    let sum = self.recomputed_file_fingerprint(file_id);
-                                    (file_id, sum)
-                                })
-                                .collect()
-                        }
-                    },
+                    || sums(keys, |key| self.recomputed_key_fingerprint(key)),
+                    || sums(files, |file_id| self.recomputed_file_fingerprint(*file_id)),
                 )
             },
         );
@@ -1154,20 +1169,22 @@ impl LuaMemberIndex {
             return;
         }
         let (owner, owner_only, provenance) = self.filed_home(id);
-        let state = self.members.get(&id).map(|member| SourceMemberState {
-            member: member.clone(),
-            owner: owner.cloned(),
-            owner_only,
-            provenance: provenance.cloned(),
-            non_overwriting: self.non_overwriting_assignment_members.contains(&id),
-            deferred_index_expr: self.deferred_index_expr_members.contains(&id),
-            function_scope: self.member_function_scope_ranges.get(&id).copied(),
+        let state = self.members.get(&id).map(|member| {
+            Box::new(SourceMemberState {
+                member: member.clone(),
+                owner: owner.cloned(),
+                owner_only,
+                provenance: provenance.cloned(),
+                non_overwriting: self.non_overwriting_assignment_members.contains(&id),
+                deferred_index_expr: self.deferred_index_expr_members.contains(&id),
+                function_scope: self.member_function_scope_ranges.get(&id).copied(),
+            })
         });
         self.source_members.insert(
             id,
             SourceMember {
                 state,
-                derived_owners: Vec::new(),
+                derived_owners: SiteList::default(),
             },
         );
     }
@@ -1209,16 +1226,13 @@ impl LuaMemberIndex {
         let Some(source) = self.source_members.remove(&id) else {
             return;
         };
-        let mut owners = source.derived_owners;
-        if let Some(owner) = self.member_current_owner.get(&id) {
-            owners.push(owner.clone());
-        }
-        for owner in &owners {
+        let current = self.member_current_owner.get(&id).cloned();
+        for owner in source.derived_owners.iter().chain(&current) {
             self.remove_member_from_all_owner_key_indexes(owner, id);
             self.remove_member_from_owner_item(owner, id);
         }
         self.forget_member(id);
-        let Some(state) = source.state else {
+        let Some(state) = source.state.map(|state| *state) else {
             return;
         };
         // A member homed through a global path is filed under the path, so
@@ -2196,7 +2210,7 @@ impl LuaMemberIndex {
         }
         for member_id in member_ids {
             self.write_filed(member_id, |index| {
-                if let std::collections::hash_map::Entry::Vacant(slot) =
+                if let crate::db_index::dense_map::Entry::Vacant(slot) =
                     index.member_path_provenance.entry(member_id)
                 {
                     slot.insert(path.clone());
@@ -2733,6 +2747,26 @@ impl LuaMemberIndex {
         )
     }
 
+    /// The owner's members written in `file_id`, in the order
+    /// [`Self::get_members`] would yield them.
+    pub fn get_members_in_file(
+        &self,
+        owner: &LuaMemberOwner,
+        file_id: FileId,
+    ) -> Option<Vec<&LuaMember>> {
+        let owner = self.canonical(owner);
+        note_owner_map_read(owner);
+        let member_ids = self.owner_members.get(owner)?.sorted_member_ids();
+        let start = member_ids.partition_point(|id| id.file_id.id < file_id.id);
+        Some(
+            member_ids[start..]
+                .iter()
+                .take_while(|id| id.file_id == file_id)
+                .filter_map(|id| self.get_member(id))
+                .collect(),
+        )
+    }
+
     /// The owner's members that are not methods, in the order
     /// [`Self::get_members`] would yield them.
     pub fn get_field_members(&self, owner: &LuaMemberOwner) -> Option<Vec<&LuaMember>> {
@@ -2754,11 +2788,13 @@ impl LuaMemberIndex {
             .sorted_member_ids()
             .iter()
             .copied()
-            .filter(|member_id| {
-                self.members
-                    .get(member_id)
-                    .is_some_and(|member| !member.get_feature().is_method_decl())
-            })
+            .filter(|member_id| self.is_field(member_id))
+    }
+
+    fn is_field(&self, member_id: &LuaMemberId) -> bool {
+        self.members
+            .get(member_id)
+            .is_some_and(|member| !member.get_feature().is_method_decl())
     }
 
     /// The owner's members whose key is an expression rather than a name, in
@@ -3122,16 +3158,27 @@ impl LuaMemberIndex {
     /// its navigation identity. The usual source member snapshot restores
     /// these flags with the member when its producer retracts.
     pub(crate) fn set_loader_default_mark(&mut self, member_id: LuaMemberId, is_default: bool) {
-        if !self
-            .members
-            .get(&member_id)
-            .is_some_and(|member| member.is_loader_default() != is_default)
-        {
+        self.mark_member(member_id, |member| member.set_loader_default(is_default));
+    }
+
+    /// Notes whether `member_id` stands under `unknown` for want of a type its
+    /// key may still get.
+    pub(crate) fn set_key_untyped_mark(&mut self, member_id: LuaMemberId, is_untyped: bool) {
+        self.mark_member(member_id, |member| member.set_key_untyped(is_untyped));
+    }
+
+    fn mark_member(&mut self, member_id: LuaMemberId, mark: impl FnOnce(&mut LuaMember)) {
+        let Some(member) = self.members.get(&member_id) else {
+            return;
+        };
+        let mut marked = member.clone();
+        mark(&mut marked);
+        if marked.get_syntax_flags() == member.get_syntax_flags() {
             return;
         }
         self.snapshot_member(member_id);
         if let Some(member) = self.members.get_mut(&member_id) {
-            member.set_loader_default(is_default);
+            *member = marked;
         }
         self.note_member_object_write(member_id);
         derivation::note_write(|| FactKey::member_object(member_id));
@@ -3166,6 +3213,9 @@ impl LuaMemberIndex {
     /// already-listed member. Any future history write without a paired item
     /// merge must clear that slot's entry.
     ///
+    /// The scan is not recorded as a read of the slot: a co-writer merges
+    /// itself wherever it is listed, whatever this member's writer does.
+    ///
     /// Exception: [`Self::set_member_owner_only`] calls `set_member_owner`
     /// without an item merge (see the `set_member_owner_only` body), filing a
     /// history entry the item never lists. That bare write is safe only
@@ -3199,7 +3249,10 @@ impl LuaMemberIndex {
         }
         let visible_set: HashSet<LuaMemberId> = visible.iter().copied().collect();
         let mut merged_any = false;
-        for co_writer in self.get_current_owner_member_ids_for_key_unsorted(&owner, &key) {
+        let co_writers = derivation::untracked(|| {
+            self.get_current_owner_member_ids_for_key_unsorted(&owner, &key)
+        });
+        for co_writer in co_writers {
             if co_writer != member_id
                 && !visible_set.contains(&co_writer)
                 && !self.owner_only_members.contains(&co_writer)
@@ -3381,10 +3434,6 @@ impl LuaMemberIndex {
                 false,
             );
         }
-    }
-
-    pub(crate) fn note_member_file_read(&self, file_id: FileId) {
-        derivation::note_read(|| FactKey::MemberFile(file_id));
     }
 
     /// The members filed under `file_id`, sorted.
@@ -3650,8 +3699,10 @@ impl LuaMemberIndex {
         }
     }
 
-    /// Re-homes every table-literal owner in the edited file onto its new
-    /// range, and purges the ones the edit destroyed.
+    /// Re-homes what other files filed under the edited file's table literals
+    /// onto the literals' new ranges, and purges the literals the edit
+    /// destroyed. The edited file's own members and definition sites, filed
+    /// when it was re-indexed, are where they belong.
     ///
     /// Returns the members forgotten with a destroyed owner: their cached
     /// types have to come off with them, and their writers have to take them
@@ -3672,38 +3723,13 @@ impl LuaMemberIndex {
             }
         }
 
-        // A definition site is a literal range in the edited file too, and the
-        // edit moves it exactly as it moves an element owner's. It owns no
-        // members of its own, so a site the edit destroyed dirties nothing:
-        // the path keeps every other file's members, and this file re-registers
-        // its own sites when it is re-indexed.
-        let mut deleted_sites: Vec<crate::InFiled<TextRange>> = Vec::new();
-        let sites = self
-            .definition_sites_by_file
-            .get(&remap.file_id)
-            .cloned()
-            .unwrap_or_default();
-        for site in sites {
-            match remap.table_range(&site) {
-                crate::Remap::Moved(new) => {
-                    if new != site {
-                        moved.insert(site, new);
-                    }
-                }
-                crate::Remap::Unrelated => {}
-                crate::Remap::Lost => deleted_sites.push(site),
-            }
-        }
-        for site in &deleted_sites {
-            self.forget_definition_site(site);
-        }
-
-        self.remap_elements(&moved);
+        self.remap_elements(remap.file_id, &moved);
         self.remove_deleted_element_owners(&deleted)
     }
 
-    pub fn remap_elements(
+    fn remap_elements(
         &mut self,
+        edited: FileId,
         map: &rustc_hash::FxHashMap<crate::InFiled<TextRange>, crate::InFiled<TextRange>>,
     ) {
         if map.is_empty() {
@@ -3728,11 +3754,11 @@ impl LuaMemberIndex {
                     .into_iter()
                     .flat_map(|items| items.get_member_items())
                     .flat_map(|item| item.member_ids_slice().iter().copied())
+                    .filter(|id| id.file_id != edited)
                     .map(move |id| (id, old_owner.clone(), new_owner.clone()))
                     .collect::<Vec<_>>()
             })
             .collect();
-        self.remap_definition_sites(map);
         let mut moved_from: HashMap<LuaMemberOwner, Vec<LuaMemberId>> = HashMap::default();
         for (member_id, old_owner, _) in &to_move {
             moved_from
@@ -3790,7 +3816,7 @@ impl LuaMemberIndex {
         lost
     }
 
-    /// The members filed under an expression key naming a position of
+    /// Other files' members filed under an expression key naming a position of
     /// `remap`'s file that the edit moved or destroyed.
     fn members_with_moved_expr_keys(&self, remap: &crate::FileRemap) -> Vec<LuaMemberId> {
         let mut members = self
@@ -3799,6 +3825,7 @@ impl LuaMemberIndex {
             .into_iter()
             .flatten()
             .copied()
+            .filter(|member_id| member_id.file_id != remap.file_id)
             .filter(
                 |member_id| match self.members.get(member_id).map(LuaMember::get_key) {
                     Some(LuaMemberKey::ExprType(typ)) => {
@@ -3811,27 +3838,6 @@ impl LuaMemberIndex {
             .collect::<Vec<_>>();
         members.sort_unstable_by_key(|member_id| member_id_sort_key(*member_id));
         members
-    }
-
-    /// Re-keys the definition sites an edit moved.
-    fn remap_definition_sites(
-        &mut self,
-        map: &rustc_hash::FxHashMap<crate::InFiled<TextRange>, crate::InFiled<TextRange>>,
-    ) {
-        let mut moves: Vec<(crate::InFiled<TextRange>, GlobalId)> = map
-            .keys()
-            .filter_map(|old| {
-                let path = self.definition_site_owner.get(old)?.get_path()?.clone();
-                Some((old.clone(), path))
-            })
-            .collect();
-        moves.sort_unstable_by_key(|(old, _)| site_sort_key(old));
-        for (old, _) in &moves {
-            self.forget_definition_site(old);
-        }
-        for (old, path) in moves {
-            self.set_definition_site(path, map[&old].clone());
-        }
     }
 
     /// Drops the owners for table literals an edit removed, and every member
@@ -3871,7 +3877,7 @@ impl LuaMemberIndex {
                 for key in visible
                     .iter()
                     .chain(displaced.iter())
-                    .flat_map(HashMap::keys)
+                    .flat_map(CowMap::keys)
                 {
                     note_slot_history_write(&owner, key);
                 }
@@ -3879,7 +3885,7 @@ impl LuaMemberIndex {
             for key in visible
                 .iter()
                 .chain(displaced.iter())
-                .flat_map(HashMap::keys)
+                .flat_map(CowMap::keys)
             {
                 self.preserved_co_writer_reconciled
                     .remove(&(owner.clone(), key.clone()));
@@ -3990,7 +3996,7 @@ crate::db_index::cow_shards::task_fork_fields!(LuaMemberIndex {
     owner_only_members,
     member_transfers,
     filed_homes,
-    deferred_index_expr_members => crate::db_index::cow_shards::merge_set,
+    deferred_index_expr_members,
     function_scope_ranges,
     member_function_scope_ranges,
     definition_site_owner,

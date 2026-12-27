@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use glua_parser::{
     LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr,
-    LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaForStat, LuaIfStat, LuaIndexExpr,
-    LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaRepeatStat, LuaStat, LuaSyntaxKind,
-    LuaSyntaxNode, LuaTokenKind, LuaUnaryExpr, LuaVarExpr, LuaWhileStat, NumberResult, PathTrait,
-    UnaryOperator,
+    LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat,
+    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaRepeatStat, LuaStat,
+    LuaSyntaxKind, LuaSyntaxNode, LuaTokenKind, LuaUnaryExpr, LuaVarExpr, LuaWhileStat,
+    NumberResult, PathTrait, UnaryOperator,
 };
 use smol_str::SmolStr;
 
@@ -36,10 +36,10 @@ impl Checker for CheckFieldChecker {
         DiagnosticCode::InferUnguardedChild,
         DiagnosticCode::InferUnknown,
     ];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let root = semantic_model.get_root().clone();
-        let mut checked_index_expr = HashSet::default();
         let assignment_prefixes = context.get_assignment_prefix_events(&root);
         let Some(buckets) = context.file_buckets() else {
             return;
@@ -53,9 +53,13 @@ impl Checker for CheckFieldChecker {
         let mut state = CheckFieldState::default();
         let profile_enabled = log::log_enabled!(log::Level::Info);
         let mut profile = profile_enabled.then(CheckFieldProfile::default);
-        for node in buckets.all_nodes.iter().cloned() {
+        let mut nodes = context.by_part(semantic_model, &buckets.all_nodes);
+        while let Some(node) = nodes.next() {
             if context.is_cancelled() {
                 return;
+            }
+            if nodes.entered_part() {
+                state = CheckFieldState::default();
             }
             if let Some(profile) = profile.as_mut() {
                 profile.nodes_scanned += 1;
@@ -68,7 +72,6 @@ impl Checker for CheckFieldChecker {
                     let (vars, _) = assign.get_var_and_expr_list();
                     for var in vars.iter() {
                         if let LuaVarExpr::IndexExpr(index_expr) = var {
-                            checked_index_expr.insert(index_expr.syntax().clone());
                             if is_initialized_assignment_prefix(
                                 index_expr,
                                 &assign,
@@ -92,7 +95,6 @@ impl Checker for CheckFieldChecker {
                         profile.func_name_nodes += 1;
                     }
                     if let Some(LuaVarExpr::IndexExpr(index_expr)) = func_stat.get_func_name() {
-                        checked_index_expr.insert(index_expr.syntax().clone());
                         check_index_expr(
                             context,
                             semantic_model,
@@ -107,7 +109,7 @@ impl Checker for CheckFieldChecker {
                     if let Some(profile) = profile.as_mut() {
                         profile.index_expr_nodes += 1;
                     }
-                    if checked_index_expr.contains(index_expr.syntax()) {
+                    if is_written(&index_expr) {
                         if let Some(profile) = profile.as_mut() {
                             profile.prechecked_index_skips += 1;
                         }
@@ -137,6 +139,21 @@ impl Checker for CheckFieldChecker {
     }
 }
 
+/// Whether an assignment or a function statement writes `index_expr`, which is
+/// checked with the statement.
+fn is_written(index_expr: &LuaIndexExpr) -> bool {
+    let Some(parent) = index_expr.syntax().parent() else {
+        return false;
+    };
+    if let Some(assign) = LuaAssignStat::cast(parent.clone()) {
+        let (vars, _) = assign.get_var_and_expr_list();
+        return vars.iter().any(|var| var.syntax() == index_expr.syntax());
+    }
+    LuaFuncStat::cast(parent)
+        .and_then(|func_stat| func_stat.get_func_name())
+        .is_some_and(|name| name.syntax() == index_expr.syntax())
+}
+
 fn receiver_is_weak(semantic_model: &SemanticModel, index_expr: &LuaIndexExpr) -> bool {
     index_expr
         .get_prefix_expr()
@@ -144,28 +161,28 @@ fn receiver_is_weak(semantic_model: &SemanticModel, index_expr: &LuaIndexExpr) -
 }
 
 fn is_weak_receiver(semantic_model: &SemanticModel, prefix_expr: &LuaExpr) -> bool {
-    if let Some(decl) = super::inference_trust::local_read_declaration(semantic_model, prefix_expr)
-    {
-        if !super::inference_trust::param_read_rests_on_declaration(
-            semantic_model,
-            prefix_expr,
+    let decl = super::inference_trust::local_read_declaration(semantic_model, prefix_expr);
+    let is_weak = match decl {
+        Some(decl) if decl.is_param() => infer_param_is_weak(
+            semantic_model.get_db(),
+            &mut semantic_model.get_cache().borrow_mut(),
             decl,
-        ) {
-            return false;
+        ),
+        _ => {
+            semantic_model
+                .infer_expr_fact(prefix_expr.clone())
+                .confidence()
+                < LuaInferenceConfidence::Certain
         }
-        if decl.is_param() {
-            return infer_param_is_weak(
-                semantic_model.get_db(),
-                &mut semantic_model.get_cache().borrow_mut(),
+    };
+    is_weak
+        && decl.is_none_or(|decl| {
+            super::inference_trust::param_read_rests_on_declaration(
+                semantic_model,
+                prefix_expr,
                 decl,
-            );
-        }
-    }
-
-    semantic_model
-        .infer_expr_fact(prefix_expr.clone())
-        .confidence()
-        < LuaInferenceConfidence::Certain
+            )
+        })
 }
 
 fn has_reusable_table_literal_assignment(assignment_prefixes: &AssignmentPrefixEvents) -> bool {
@@ -488,15 +505,9 @@ fn check_index_expr(
         return Some(());
     }
 
-    let weak_receiver = match access {
-        Access::Inject => false,
-        Access::Read => {
-            weak_receiver.unwrap_or_else(|| receiver_is_weak(semantic_model, index_expr))
-        }
-    };
     let code = match access {
         Access::Inject => DiagnosticCode::InjectField,
-        Access::Read if colon && !weak_receiver => DiagnosticCode::UndefinedMethod,
+        Access::Read if weak_receiver == Some(false) => DiagnosticCode::UndefinedMethod,
         Access::Read => DiagnosticCode::UndefinedField,
     };
     // Inferred positional literals describe their initial slots, not a sealed
@@ -541,7 +552,7 @@ fn check_index_expr(
         code,
         DiagnosticCode::UndefinedField | DiagnosticCode::UndefinedMethod
     ) && has_unresolved_metatable_index(
-        db,
+        context,
         semantic_model,
         &prefix_typ,
         Some(index_expr.get_position()),
@@ -553,16 +564,17 @@ fn check_index_expr(
         code,
         DiagnosticCode::UndefinedField | DiagnosticCode::UndefinedMethod
     ) && !is_enum_type(db, &prefix_typ)
-        && (is_nil_guarded_in_scope(index_expr, weak_receiver)
-            || (allows_nil_safe_expr_undefined_field_suppression(
-                semantic_model,
-                &prefix_typ,
-                &index_key,
-            ) && crate::compilation::analyzer::is_member_path_presence_guarded(
-                db,
-                &mut semantic_model.get_cache().borrow_mut(),
-                index_expr,
-            )))
+        && (is_nil_guarded_in_scope(index_expr, || {
+            weak_receiver.unwrap_or_else(|| receiver_is_weak(semantic_model, index_expr))
+        }) || (allows_nil_safe_expr_undefined_field_suppression(
+            semantic_model,
+            &prefix_typ,
+            &index_key,
+        ) && crate::compilation::analyzer::is_member_path_presence_guarded(
+            db,
+            &mut semantic_model.get_cache().borrow_mut(),
+            index_expr,
+        )))
     {
         return Some(());
     }
@@ -956,17 +968,23 @@ fn metatable_leaves_members_open(
 }
 
 pub(super) fn has_unresolved_metatable_index(
-    db: &DbIndex,
+    context: &DiagnosticContext,
     semantic_model: &SemanticModel,
     prefix_typ: &LuaType,
     position: Option<rowan::TextSize>,
 ) -> bool {
     let mut visited = rustc_hash::FxHashSet::default();
-    has_unresolved_metatable_index_inner(db, semantic_model, prefix_typ, position, &mut visited)
+    has_unresolved_metatable_index_inner(
+        context,
+        semantic_model,
+        prefix_typ,
+        position,
+        &mut visited,
+    )
 }
 
 fn has_unresolved_metatable_index_inner(
-    db: &DbIndex,
+    context: &DiagnosticContext,
     semantic_model: &SemanticModel,
     prefix_typ: &LuaType,
     position: Option<rowan::TextSize>,
@@ -977,35 +995,38 @@ fn has_unresolved_metatable_index_inner(
     }
     match prefix_typ {
         LuaType::TableConst(table_range) => {
-            table_metatables(db, table_range).iter().any(|metatable| {
-                metatable_leaves_members_open(
-                    db,
-                    semantic_model,
-                    &LuaType::TableConst(table_range.clone()),
-                    metatable,
-                    position,
-                )
-            })
+            table_metatables(context.db, table_range)
+                .iter()
+                .any(|metatable| {
+                    metatable_leaves_members_open(
+                        context.db,
+                        semantic_model,
+                        &LuaType::TableConst(table_range.clone()),
+                        metatable,
+                        position,
+                    )
+                })
         }
         LuaType::Instance(instance) => has_unresolved_metatable_index_inner(
-            db,
+            context,
             semantic_model,
             instance.get_base(),
             position,
             visited,
         ),
-        LuaType::Ref(_) | LuaType::Def(_) => crate::semantic::code_index_function(db, prefix_typ)
-            .is_some_and(|index_function| {
-                crate::semantic::index_function_is_open(db, Some(prefix_typ), &index_function)
-            }),
+        LuaType::Ref(_) | LuaType::Def(_) => context.class_index_is_open(prefix_typ),
         LuaType::Union(union) => match union.nullable_inner() {
-            Some(typ) => {
-                has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)
-            }
+            Some(typ) => has_unresolved_metatable_index_inner(
+                context,
+                semantic_model,
+                typ,
+                position,
+                visited,
+            ),
             None => union.types().any(|typ| {
                 !typ.is_nil()
                     && has_unresolved_metatable_index_inner(
-                        db,
+                        context,
                         semantic_model,
                         typ,
                         position,
@@ -1014,10 +1035,10 @@ fn has_unresolved_metatable_index_inner(
             }),
         },
         LuaType::MergedTable(merged) => merged.get_types().iter().any(|typ| {
-            has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)
+            has_unresolved_metatable_index_inner(context, semantic_model, typ, position, visited)
         }),
         LuaType::MultiLineUnion(union) => union.get_unions().iter().any(|(typ, _)| {
-            has_unresolved_metatable_index_inner(db, semantic_model, typ, position, visited)
+            has_unresolved_metatable_index_inner(context, semantic_model, typ, position, visited)
         }),
         _ => false,
     }
@@ -2066,7 +2087,14 @@ fn callee_type_has_member_guard_param(
     let db = semantic_model.get_db();
     match typ {
         LuaType::Signature(signature_id) => {
-            let Some(signature) = db.get_signature_index().get(signature_id) else {
+            let signatures = db.get_signature_index();
+            if !signatures
+                .get_traits(signature_id)
+                .is_some_and(|traits| traits.has_call_arg_roles())
+            {
+                return false;
+            }
+            let Some(signature) = signatures.get(signature_id) else {
                 return false;
             };
             find_best_direct_call_arg_role_for_param(
@@ -2309,8 +2337,11 @@ fn get_keyof_keys(db: &DbIndex, alias_call: &LuaAliasCallType) -> Option<Vec<Lua
 /// Check if this index expression is inside an if-body where the condition
 /// guards the same field against nil (e.g., `if x.field ~= nil then ... end`
 /// or `if x.field then ... end`).
-fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bool {
-    let normalized_target = normalize_colon_access(&index_expr.syntax().text().to_string());
+fn is_nil_guarded_in_scope(
+    index_expr: &LuaIndexExpr,
+    is_weak_receiver: impl FnOnce() -> bool,
+) -> bool {
+    let normalized_target = normalize_colon_access(index_expr.syntax().text());
     let node_range = index_expr.syntax().text_range();
     let target_root_name = extract_root_identifier(&normalized_target);
     // A member being called fails before `or`/`and` can act on the call's result.
@@ -2423,7 +2454,7 @@ fn is_nil_guarded_in_scope(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bo
 
     // Pattern: local assignment followed by nil-check of the assigned variable.
     // e.g., `local x = obj.field; if x then ...`
-    if is_local_assign_with_nil_check(index_expr, weak_receiver) {
+    if is_local_assign_with_nil_check(index_expr, is_weak_receiver) {
         return true;
     }
 
@@ -2564,9 +2595,7 @@ fn is_positive_member_test(expr: &LuaExpr, field_text: &str) -> bool {
 /// Whether `expr` reads `field_text` itself, parentheses aside.
 fn is_member_path(expr: &LuaExpr, field_text: &str) -> bool {
     match expr {
-        LuaExpr::IndexExpr(idx) => {
-            normalize_colon_access(&idx.syntax().text().to_string()) == field_text
-        }
+        LuaExpr::IndexExpr(idx) => normalize_colon_access(idx.syntax().text()) == field_text,
         LuaExpr::ParenExpr(paren) => paren
             .get_expr()
             .is_some_and(|inner| is_member_path(&inner, field_text)),
@@ -2579,9 +2608,7 @@ fn is_member_path(expr: &LuaExpr, field_text: &str) -> bool {
 /// `field ~= nil`, and predicate calls taking the field.
 fn is_truthy_check_in_condition(condition: &LuaExpr, field_text: &str) -> bool {
     match condition {
-        LuaExpr::IndexExpr(idx) => {
-            normalize_colon_access(&idx.syntax().text().to_string()) == field_text
-        }
+        LuaExpr::IndexExpr(idx) => normalize_colon_access(idx.syntax().text()) == field_text,
         LuaExpr::BinaryExpr(binary) => {
             let has_and_or = binary.syntax().children_with_tokens().any(|child| {
                 let kind = child.kind();
@@ -2725,9 +2752,7 @@ fn condition_nil_guards_field(condition: &LuaExpr, field_text: &str) -> bool {
             }
             false
         }
-        LuaExpr::IndexExpr(idx) => {
-            normalize_colon_access(&idx.syntax().text().to_string()) == field_text
-        }
+        LuaExpr::IndexExpr(idx) => normalize_colon_access(idx.syntax().text()) == field_text,
         LuaExpr::ParenExpr(paren) => {
             if let Some(inner) = paren.get_expr() {
                 condition_nil_guards_field(&inner, field_text)
@@ -2764,7 +2789,10 @@ fn condition_nil_guards_field(condition: &LuaExpr, field_text: &str) -> bool {
 /// Check if the field access is on the RHS of a local assignment, and the assigned
 /// variable is nil-checked in a following sibling statement.
 /// e.g., `local x = obj.field; if x then ...` or `local x = obj.field; if not x then return end`
-fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool) -> bool {
+fn is_local_assign_with_nil_check(
+    index_expr: &LuaIndexExpr,
+    is_weak_receiver: impl FnOnce() -> bool,
+) -> bool {
     let local_stat = match index_expr.syntax().ancestors().find_map(LuaLocalStat::cast) {
         Some(s) => s,
         None => return false,
@@ -2786,7 +2814,7 @@ fn is_local_assign_with_nil_check(index_expr: &LuaIndexExpr, weak_receiver: bool
     // result, and testing a result says nothing about whether the callee resolves.
     // An uncertain receiver is exempt: there the checker cannot claim the member is
     // missing in the first place.
-    if !weak_receiver && value_expr.syntax() != index_expr.syntax() {
+    if value_expr.syntax() != index_expr.syntax() && !is_weak_receiver() {
         return false;
     }
 
@@ -2876,8 +2904,7 @@ fn is_guarded_by_early_return(index_expr: &LuaIndexExpr, field_text: &str) -> bo
 
         if let Some(if_stat) = LuaIfStat::cast(sibling) {
             if let Some(cond) = if_stat.get_condition_expr() {
-                let cond_text_normalized =
-                    normalize_colon_access(&cond.syntax().text().to_string());
+                let cond_text_normalized = normalize_colon_access(cond.syntax().text());
                 if !cond_text_contains_field_exact(&cond_text_normalized, field_text) {
                     continue;
                 }

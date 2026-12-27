@@ -8,12 +8,13 @@ pub struct AwaitInSyncChecker;
 
 impl Checker for AwaitInSyncChecker {
     const CODES: &[DiagnosticCode] = &[DiagnosticCode::AwaitInSync];
+    const BY_PART: bool = true;
 
     fn check(context: &mut DiagnosticContext, semantic_model: &SemanticModel) {
         let Some(buckets) = context.file_buckets() else {
             return;
         };
-        for call_expr in buckets.call_exprs.iter().cloned() {
+        for call_expr in context.by_part(semantic_model, &buckets.call_exprs) {
             check_call_in_async(context, semantic_model, call_expr.clone());
             check_call_as_arg(context, semantic_model, call_expr);
         }
@@ -74,8 +75,8 @@ fn get_type_async_state(semantic_model: &SemanticModel, typ: &LuaType) -> Direct
         LuaType::Signature(signature_id) => {
             let async_state = db
                 .get_signature_index()
-                .get(signature_id)
-                .map(|signature| signature.async_state)
+                .get_called(signature_id)
+                .map(|signature| signature.async_state())
                 .unwrap_or(AsyncState::None);
             DirectCallAsyncState::Known(async_state)
         }
@@ -117,11 +118,26 @@ fn check_call_as_arg(
     semantic_model: &SemanticModel,
     call_expr: LuaCallExpr,
 ) -> Option<()> {
-    let func = semantic_model.infer_call_expr_func(call_expr.clone(), None)?;
+    let callee = semantic_model
+        .infer_expr(call_expr.get_prefix_expr()?)
+        .ok()?;
+    if let LuaType::Signature(signature_id) = &callee
+        && let Some(params) = semantic_model
+            .get_db()
+            .get_signature_index()
+            .typed_params(signature_id)
+        && params.is_fixed()
+        && !params
+            .iter()
+            .any(|(_, _, typ)| matches!(typ, LuaType::DocFunction(_)))
+    {
+        return None;
+    }
+    let func = semantic_model.infer_called_function(call_expr.clone(), callee)?;
     let colon_define = func.is_colon_define();
     let colon_call = call_expr.is_colon_call();
-    for (i, arg_type) in func.get_params().iter().enumerate() {
-        if let Some(LuaType::DocFunction(f)) = &arg_type.1 {
+    for (i, _, param_type) in func.typed_params() {
+        if let LuaType::DocFunction(f) = param_type {
             let async_state = f.get_async_state();
             if async_state == AsyncState::Sync {
                 let arg_list = call_expr.get_args_list()?;

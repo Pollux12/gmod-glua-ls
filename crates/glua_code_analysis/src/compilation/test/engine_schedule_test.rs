@@ -35,18 +35,21 @@ mod test {
 
     /// The passes that infer across a whole file, and the dynamic-field
     /// writes, of which the probe has one.
-    const WHOLE_FILE_PASSES: [DerivationKind; 5] = [
+    const WHOLE_FILE_PASSES: [DerivationKind; 4] = [
         DerivationKind::DynamicFieldWrite,
         DerivationKind::CallSiteParams,
-        DerivationKind::NetCall,
         DerivationKind::NetFlows,
         DerivationKind::LocalFallbacks,
     ];
 
     /// The passes of each call and function body, which run once for every
-    /// call of the probe and every closure with a body.
-    const PER_SITE_PASSES: [DerivationKind; 2] =
-        [DerivationKind::CallTarget, DerivationKind::NetHelper];
+    /// call of the probe, every closure with a body, and every body with calls
+    /// of its own, the top level's included.
+    const PER_SITE_PASSES: [DerivationKind; 3] = [
+        DerivationKind::CallTarget,
+        DerivationKind::NetHelper,
+        DerivationKind::NetCall,
+    ];
 
     /// The whole-file passes run once the statements have settled, so a read
     /// that settles only at the last stage runs none of them again, nor the
@@ -85,7 +88,7 @@ net.Broadcast()
             assert_eq!(stats.evaluations(kind), sites, "{kind:?}");
         }
         assert_eq!(stats.evaluations(DerivationKind::CallTarget), 6);
-        assert_eq!(stats.evaluations(DerivationKind::NetCall), 1);
+        assert_eq!(stats.evaluations(DerivationKind::NetCall), 2);
         assert_eq!(stats.evaluations(DerivationKind::NetFlows), 1);
         assert_eq!(stats.evaluations(DerivationKind::NetHelper), 1);
         assert_eq!(stats.evaluations(DerivationKind::CallSiteParam), 6);
