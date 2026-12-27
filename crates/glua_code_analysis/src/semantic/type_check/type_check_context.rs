@@ -1,7 +1,8 @@
 use rustc_hash::FxHashMap;
 
 use crate::{
-    DbIndex, Emmyrc, FileId, InferFailReason, LuaMemberId, LuaMemberIndexItem, LuaType, LuaTypeFact,
+    DbIndex, Emmyrc, FileId, InferFailReason, LuaMemberId, LuaMemberIndexItem, LuaSignatureId,
+    LuaType, LuaTypeFact,
 };
 
 use super::{check_general_type_compact, type_check_guard::TypeCheckGuard};
@@ -11,6 +12,9 @@ pub enum TypeCheckCheckLevel {
     Normal,
     GenericConditional,
 }
+
+type ComparedFunctions = Vec<(LuaSignatureId, LuaSignatureId)>;
+type IntersectionMemberCheck = (LuaType, LuaType, TypeCheckGuard, ComparedFunctions);
 
 #[derive(Debug, Clone)]
 pub struct TypeCheckContext<'db> {
@@ -23,7 +27,10 @@ pub struct TypeCheckContext<'db> {
     pub file_id: Option<FileId>,
     pub level: TypeCheckCheckLevel,
     member_facts: FxHashMap<LuaMemberId, LuaTypeFact>,
-    table_intersection_members: FxHashMap<(LuaType, LuaType, TypeCheckGuard), bool>,
+    table_intersection_members: FxHashMap<IntersectionMemberCheck, bool>,
+    /// The functions under comparison: ones that return each other match if
+    /// nothing else tells them apart.
+    pub(super) comparing: ComparedFunctions,
 }
 
 impl<'db> TypeCheckContext<'db> {
@@ -36,6 +43,7 @@ impl<'db> TypeCheckContext<'db> {
             level,
             member_facts: FxHashMap::default(),
             table_intersection_members: FxHashMap::default(),
+            comparing: Vec::new(),
         }
     }
 
@@ -59,8 +67,14 @@ impl<'db> TypeCheckContext<'db> {
     ) -> bool {
         // Aliases can lead back to the same intersection, and different arms
         // can share the same alias subtree. Reuse completed checks at this exact
-        // depth so an exhausted recursion limit cannot poison a shallower arm.
-        let key = (expected.clone(), member.clone(), guard);
+        // depth so an exhausted recursion limit cannot poison a shallower arm,
+        // and only while the same functions are taken to match.
+        let key = (
+            expected.clone(),
+            member.clone(),
+            guard,
+            self.comparing.clone(),
+        );
         if let Some(&matches) = self.table_intersection_members.get(&key) {
             return matches;
         }

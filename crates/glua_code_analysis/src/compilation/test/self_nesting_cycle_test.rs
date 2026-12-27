@@ -109,6 +109,25 @@ mod test {
         );
     }
 
+    #[test]
+    fn functions_that_return_each_other_match_themselves() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::AssignTypeMismatch,
+            r#"
+            Cached = { first = 1, second = 1 }
+            function SetFirst()
+                local second = Cached.second
+                Cached.first = function() return second end
+            end
+            function SetSecond()
+                local first = Cached.first
+                Cached.second = function() return first end
+            end
+            "#,
+        ));
+    }
+
     /// A row that holds no summary of the literal keeps its positions, so an
     /// index through it reads the exact value.
     #[test]
