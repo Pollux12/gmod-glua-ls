@@ -904,6 +904,68 @@ end
         );
     }
 
+    /// The same for a loop that code in the other files alone still forms.
+    #[test]
+    fn a_loop_that_outlives_a_deleted_file_text_settles_again() {
+        const EDITED: &str = "lua/autorun/d_edited.lua";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Store = Store or {}\n"),
+                (
+                    "lua/autorun/b_wraps.lua",
+                    "function Store.first() return Store.shared end
+Store.shared = Store.first()
+Store.shared = { inner = Store.kept }
+Store.last = Store.shared.inner
+",
+                ),
+                (
+                    "lua/autorun/c_keeps.lua",
+                    "function Store.second() return Store.last end
+Store.kept = Store.second()
+",
+                ),
+                (
+                    EDITED,
+                    "Store.shared = { inner = Store.shared }
+Store.other = Store.shared.inner
+",
+                ),
+            ],
+            &[Step::Write(EDITED, "\n")],
+        );
+    }
+
+    /// What a loop settles on can rest on code outside it: an edit that changes
+    /// such code settles it again, though its members read what they read.
+    #[test]
+    fn a_loop_beside_a_deleted_call_settles_again() {
+        const EDITED: &str = "lua/autorun/c_edited.lua";
+        const KEPT: &str = "function Store.get() return Store.first end
+Store.first = Store.get()
+";
+        settles_as_cold(
+            &[
+                ("lua/autorun/a_globals.lua", "Store = Store or {}\n"),
+                (
+                    "lua/autorun/b_unwraps.lua",
+                    "Store.first = { inner = Store.missing }
+Store.first = Store.first.inner
+",
+                ),
+                (
+                    EDITED,
+                    &format!(
+                        "{KEPT}function Store.keep(value) Store.last = value end
+Store.keep(Store.first)
+"
+                    ),
+                ),
+            ],
+            &[Step::Write(EDITED, KEPT)],
+        );
+    }
+
     /// Which statements that copy a table's fields into the table make one loop
     /// with what else writes it does not rest on what was there before the edit.
     #[test]
@@ -1411,6 +1473,53 @@ end
         let mut cold = workspace();
         cold.def_files(files.to_vec());
         assert_eq!(digest(&ws), digest(&cold));
+    }
+
+    /// Nor is it when another loop, whose code moved in the same edit, settles
+    /// on the way through values it did not hold.
+    #[test]
+    fn a_moved_loop_is_not_settled_again_for_another_that_is() {
+        const OTHER: (&str, &str) = (
+            "lua/autorun/y_other.lua",
+            "Other = Other or {}
+do
+    local seen = Other.limit
+    if seen then Other.limit = seen end
+end
+function Other.larger(a, b)
+    if a > b then return a end
+    Other.best = b
+    return b
+end
+Other.best = Other.larger(Other.best, Other.limit)
+",
+        );
+        let files = [
+            ANNOTATIONS,
+            SHARED,
+            ITEM_META,
+            (ITEM_LIB, ITEM_REGISTER),
+            EQUIP_AND_SAVE,
+            UNRESTRICT,
+            OTHER,
+            ("lua/autorun/z_reads.lua", "Other.best = Other.best\n"),
+        ];
+        let mut ws = workspace();
+        let reads = ws.def_files(files.to_vec())[7];
+        let other = format!("\n{}", OTHER.1);
+        let mut other_ran = false;
+        for (path, text) in &files[..6] {
+            let moved = format!("\n{text}");
+            for texts in [(moved.as_str(), other.as_str()), (*text, OTHER.1)] {
+                let mut edited = ws.def_files(vec![(*path, texts.0), (OTHER.0, texts.1)]);
+                edited.sort_unstable();
+                let mut evaluated = ws.analysis.compilation.last_evaluated_files().to_vec();
+                other_ran |= evaluated.contains(&reads);
+                evaluated.retain(|file_id| *file_id != reads);
+                assert_eq!(evaluated, edited, "{path}");
+            }
+        }
+        assert!(other_ran);
     }
 
     /// Settling a changed loop takes the run back to its first stage. Code that

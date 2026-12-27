@@ -2152,17 +2152,32 @@ impl DerivationId {
     /// This derivation once what `from` holds of its file stands at `to`, if
     /// that holds the syntax it is applied at.
     pub(crate) fn moved_with(self, from: TextRange, to: TextRange) -> Option<Self> {
-        let applied_at_syntax =
-            self.syntax_kind != LuaSyntaxKind::None || self.kind == DerivationKind::LocalGuess;
-        let range = TextRange::new(self.start.into(), self.end.into());
-        (applied_at_syntax && from.contains_range(range)).then(|| {
-            let moved = range - from.start() + to.start();
-            Self {
-                start: moved.start().into(),
-                end: moved.end().into(),
-                ..self
-            }
+        self.site().filter(|site| from.contains_range(*site))?;
+        self.moved_by(|site| Some(site - from.start() + to.start()))
+    }
+
+    /// This derivation once `image` says where the syntax it is applied at
+    /// stands: one of a whole file is itself.
+    pub(crate) fn moved_by(
+        self,
+        image: impl FnOnce(TextRange) -> Option<TextRange>,
+    ) -> Option<Self> {
+        let Some(site) = self.site() else {
+            return Some(self);
+        };
+        let moved = image(site)?;
+        Some(Self {
+            start: moved.start().into(),
+            end: moved.end().into(),
+            ..self
         })
+    }
+
+    /// The syntax this is applied at, if it is not of a whole file.
+    fn site(self) -> Option<TextRange> {
+        let applied_at_syntax = self.syntax_kind != LuaSyntaxKind::None
+            || (self.kind == DerivationKind::LocalGuess && self.end != u32::MAX);
+        applied_at_syntax.then(|| TextRange::new(self.start.into(), self.end.into()))
     }
 
     /// The derivation whose evaluation computes this one: a guess's file's

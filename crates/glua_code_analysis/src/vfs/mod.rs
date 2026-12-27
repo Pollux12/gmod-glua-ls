@@ -23,7 +23,7 @@ pub use loader::{LuaFileInfo, load_workspace_files, read_file_with_encoding};
 use lsp_types::Uri;
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
-pub use standing::StandingStatement;
+pub use standing::{Standing, StandingStatement};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use text_memo::TextMemo;
@@ -40,12 +40,9 @@ pub struct TakenEdits {
     /// Where each edit moved a file's positions, for the files that had text
     /// before and still have it.
     pub maps: Vec<(FileId, PositionMap)>,
-    /// Whether every text staged for the files asked for holds the code and
-    /// the annotations its file held before.
-    pub keeps_code: bool,
-    /// The top-level statements each edit leaves with the rules they had, for
-    /// the files whose trees, before and after it, were at hand.
-    pub standing: Vec<(FileId, Vec<StandingStatement>)>,
+    /// What each edit leaves with the rules it had, for the files that had text
+    /// before and still have it.
+    pub standing: Vec<(FileId, Standing)>,
 }
 
 #[derive(Debug, Clone)]
@@ -617,27 +614,32 @@ impl Vfs {
             .iter()
             .filter_map(|file_id| Some((*file_id, self.staged.remove(file_id)?)))
             .collect::<Vec<_>>();
-        let keeps_code = taken.iter().all(|(file_id, staged)| {
-            let old = self.file_data[file_id.id as usize].as_ref();
-            lexer_config
-                .zip(old.zip(staged.content.as_ref()))
-                .is_some_and(|(config, (old, new))| {
-                    same_code::holds_same_code(&old.content, &new.content, config)
-                })
-        });
         let mut maps = Vec::new();
         let mut standing = Vec::new();
         for (file_id, staged) in taken {
             let slot = &mut self.file_data[file_id.id as usize];
             if let (Some(old), Some(new)) = (slot.as_ref(), staged.content.as_ref()) {
                 let map = PositionMap::new(&old.content, &new.content);
-                if !keeps_code
-                    && let Some((new_tree, _)) = &staged.parsed
-                    && let Some(old_tree) = self.tree_map.get(&file_id).and_then(|tree| tree.get())
-                {
-                    let statements = standing::standing_statements(old_tree, new_tree, &map);
-                    standing.push((file_id, statements));
-                }
+                let old_tree = self.tree_map.get(&file_id).and_then(|tree| tree.get());
+                let new_tree = staged.parsed.as_ref().map(|(tree, _)| tree);
+                let stands = match old_tree.zip(new_tree) {
+                    Some((old_tree, new_tree))
+                        if lexer_config.is_some_and(|config| {
+                            same_code::holds_same_code(&old.content, &new.content, config)
+                        }) =>
+                    {
+                        Standing::Code {
+                            map: map.clone(),
+                            old_chunk: old_tree.get_chunk_node().get_range(),
+                            new_chunk: new_tree.get_chunk_node().get_range(),
+                        }
+                    }
+                    Some((old_tree, new_tree)) => Standing::Statements(
+                        standing::standing_statements(old_tree, new_tree, &map),
+                    ),
+                    None => Standing::Statements(Vec::new()),
+                };
+                standing.push((file_id, stands));
                 maps.push((file_id, map));
             }
             *slot = staged.content;
@@ -656,11 +658,7 @@ impl Vfs {
                 }
             }
         }
-        TakenEdits {
-            maps,
-            keeps_code,
-            standing,
-        }
+        TakenEdits { maps, standing }
     }
 
     /// Applies `emmyrc`, parsing every held text again when it parses

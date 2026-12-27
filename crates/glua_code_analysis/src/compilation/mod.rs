@@ -195,7 +195,6 @@ impl LuaCompilation {
                     self.schedule,
                     std::mem::take(&mut self.scopes),
                     self.interrupt.clone(),
-                    taken.keeps_code,
                     taken.standing,
                 );
                 if self.detach_tasks {

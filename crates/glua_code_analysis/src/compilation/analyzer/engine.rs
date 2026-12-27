@@ -72,7 +72,7 @@ use crate::db_index::derivation::{
     self, AnalysisStage, DerivationId, DerivationKind, FactKey, HashedKey, OnDrop, StageRule,
 };
 use crate::par;
-use crate::vfs::StandingStatement;
+use crate::vfs::Standing;
 
 /// Why a derivation is on the worklist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -880,10 +880,7 @@ struct LoopChecks {
     /// Since the last loop check cleared loops. `None` has the next check
     /// search every statement that is new or settled on a moved fact.
     since_search: Option<SinceSearch>,
-    /// While the run's edits only moved code: what its derivations read before
-    /// it.
-    before_run: Option<BeforeRun>,
-    standing: StandingReads,
+    before: ReadsBefore,
     split: Vec<SplitLoop>,
     /// [`derivation::ReaderGraph::clears`] before the run first cleared loops.
     clears_before: Option<u32>,
@@ -904,7 +901,7 @@ struct SplitLoop {
 
 impl SplitLoop {
     /// Whether every member that was removed is back as it was, given those
-    /// that are (see [`StandingReads::holding`]).
+    /// that are (see [`ReadsBefore::holding`]).
     fn is_whole(&self, holding: &FxHashSet<DerivationId>) -> bool {
         !self.lost && self.rebuilt.iter().all(|id| holding.contains(id))
     }
@@ -928,127 +925,114 @@ struct SinceSearch {
     left: Vec<DerivationId>,
 }
 
-/// What the derivations a run evaluated or removed had read before it. A run
-/// that only moves code evaluates each as it was evaluated before, so once all
-/// of them would read what they had read, each holds what it held, and so does
-/// every loop, whatever its members saw on the way.
+/// What the derivations a run evaluates or rebuilds under the rules they had
+/// (see [`Standing`]) read before it. One that would read the same now holds
+/// what it held, whatever it saw on the way.
 #[derive(Default)]
-struct BeforeRun {
-    reads: FxHashMap<HashedKey, derivation::Fingerprint>,
-    noted: FxHashSet<DerivationId>,
-}
-
-impl BeforeRun {
-    /// Notes what each of `ids` that settles loops last read, unless it is
-    /// noted already: before the run evaluates or removes it.
-    fn note(&mut self, db: &DbIndex, ids: impl IntoIterator<Item = DerivationId>) {
-        let graph = db.reader_graph();
-        for id in ids {
-            if !id.kind.settles_loops() || !self.noted.insert(id) {
-                continue;
-            }
-            for (slot, seen) in graph.recorded_slots(id) {
-                let Some(key) = graph.live_key(slot).filter(|key| !key.is_stage_rule()) else {
-                    continue;
-                };
-                self.reads
-                    .entry(HashedKey::new(key.clone()))
-                    .or_insert(seen);
-            }
-        }
-    }
-
-    /// Whether every fact noted still holds; those of queries, whose
-    /// fingerprint may compute the query, are not checked on worker threads.
-    fn holds(&self, db: &DbIndex, edits: &UnsettledEdits) -> bool {
-        let (queries, facts) = self
-            .reads
-            .iter()
-            .partition::<Vec<_>, _>(|(key, _)| key.key().is_query_output());
-        let read_holds =
-            |(key, seen): &(&HashedKey, &derivation::Fingerprint)| holds(db, edits, key)(**seen);
-        par::map_ref(&facts, KEYS_PER_JOB, read_holds)
-            .into_iter()
-            .all(|holds| holds)
-            && queries.iter().all(read_holds)
-    }
-
-    /// Carries the facts noted so far to where `edits` moved them.
-    fn follow(&mut self, edits: &derivation::EditMaps) {
-        self.reads = std::mem::take(&mut self.reads)
-            .into_iter()
-            .map(|(key, seen)| {
-                let moved = edits.map_key(&key).filter(|moved| moved != key.key());
-                (moved.map_or(key, HashedKey::new), seen)
-            })
-            .collect();
-    }
-}
-
-/// What the derivations of the statements the run's edits leave with the rules
-/// they had (see [`StandingStatement`]) read before it. One that would read
-/// the same now holds what it held, whatever it saw on the way.
-#[derive(Default)]
-struct StandingReads {
-    statements: FxHashMap<crate::FileId, Vec<StandingStatement>>,
+struct ReadsBefore {
+    /// What the run's edits leave of the files about to be rebuilt. `None`
+    /// notes nothing.
+    files: Option<FxHashMap<crate::FileId, Standing>>,
+    /// Whether the run's edits only move code: the program is the one the index
+    /// was built from, so what a loop held then is what it settles on.
+    same_program: bool,
     /// Each fact read, with what was seen of it.
     facts: Vec<(HashedKey, derivation::Fingerprint)>,
+    /// The places in `facts` of the reads of each slot.
+    places: FxHashMap<(derivation::KeyIdx, derivation::Fingerprint), usize>,
     /// The places in `facts` of what each read, by the id the edit gave it.
     by_reader: FxHashMap<DerivationId, Vec<usize>>,
 }
 
-/// The id the edits that leave `statements` with their rules gave `id`, if it
-/// belongs to one of them.
-fn rebuilt_as(statements: &[StandingStatement], id: DerivationId) -> Option<DerivationId> {
+/// The id the edits gave `id`, if it is among what they leave `standing` of its
+/// file.
+fn rebuilt_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
+    let statements = match standing {
+        Standing::Text => return Some(id),
+        Standing::Code {
+            map,
+            old_chunk,
+            new_chunk,
+        } => {
+            return id.moved_by(|site| {
+                if site == *old_chunk {
+                    Some(*new_chunk)
+                } else {
+                    map.map_range(site)
+                }
+            });
+        }
+        Standing::Statements(statements) => statements,
+    };
     let start = id.syntax_id().get_range().start();
     let at = statements.partition_point(|statement| statement.old.end() <= start);
     let statement = statements.get(at)?;
     id.moved_with(statement.old, statement.new)
 }
 
-impl StandingReads {
+impl ReadsBefore {
     /// Notes what those of `ids`, of files about to be rebuilt, read; the index
     /// stands as `edits` of those taken in left it.
-    fn note(&mut self, db: &DbIndex, ids: impl IntoIterator<Item = DerivationId>, edits: u32) {
-        let graph = db.reader_graph();
-        let statements = std::mem::take(&mut self.statements);
-        // What a file's own derivations read of these without a record.
-        let own = statements
-            .keys()
-            .map(|file_id| {
-                let facts = [FactKey::TypeFile(*file_id), FactKey::ModuleMeta(*file_id)];
-                let places = facts.map(|key| {
+    fn note_rebuilt(
+        &mut self,
+        db: &DbIndex,
+        ids: impl IntoIterator<Item = DerivationId>,
+        edits: u32,
+    ) {
+        let Some(files) = self.files.replace(FxHashMap::default()) else {
+            return;
+        };
+        let mut own = FxHashMap::default();
+        let settles = |id: &DerivationId| id.kind.closes_loops() || id.kind.settles_loops();
+        for id in ids.into_iter().filter(settles) {
+            let Some(standing) = files.get(&id.file_id) else {
+                continue;
+            };
+            let Some(moved) = rebuilt_as(standing, id) else {
+                continue;
+            };
+            // What a file's own derivations read of these without a record;
+            // code that only moves leaves them as they were.
+            let own = own.entry(id.file_id).or_insert_with(|| {
+                if matches!(standing, Standing::Code { .. }) {
+                    return Vec::new();
+                }
+                [
+                    FactKey::TypeFile(id.file_id),
+                    FactKey::ModuleMeta(id.file_id),
+                ]
+                .map(|key| {
                     let key = HashedKey::new(key);
                     let seen = derivation::seen_after(edits, db.fact_fingerprint(&key));
                     self.facts.push((key, seen));
                     self.facts.len() - 1
-                });
-                (*file_id, places)
-            })
-            .collect::<FxHashMap<_, _>>();
-        let mut places = FxHashMap::default();
-        'reader: for id in ids.into_iter().filter(|id| id.kind.closes_loops()) {
-            let Some(statements) = statements.get(&id.file_id) else {
-                continue;
-            };
-            let Some(moved) = rebuilt_as(statements, id) else {
-                continue;
-            };
-            let mut reads = own[&id.file_id].to_vec();
-            for (slot, seen) in graph.recorded_slots(id) {
-                let Some(key) = graph.live_key(slot) else {
-                    continue 'reader;
-                };
-                if key.is_stage_rule() {
-                    continue;
-                }
-                reads.push(*places.entry((slot, seen)).or_insert_with(|| {
-                    self.facts.push((HashedKey::new(key.clone()), seen));
-                    self.facts.len() - 1
-                }));
-            }
-            self.by_reader.insert(moved, reads);
+                })
+                .to_vec()
+            });
+            self.note(db, id, moved, own);
         }
+    }
+
+    /// Notes what `id` read, `own` holding the places of what it read without
+    /// a record, for the id `moved`.
+    fn note(&mut self, db: &DbIndex, id: DerivationId, moved: DerivationId, own: &[usize]) {
+        let graph = db.reader_graph();
+        let mut reads = own.to_vec();
+        for (slot, seen) in graph.recorded_slots(id) {
+            let Some(key) = graph.live_key(slot) else {
+                return;
+            };
+            if key.is_stage_rule() {
+                continue;
+            }
+            let place = self.places.entry((slot, seen)).or_insert(usize::MAX);
+            if self.facts.get(*place).is_none_or(|(at, _)| at.key() != key) {
+                self.facts.push((HashedKey::new(key.clone()), seen));
+                *place = self.facts.len() - 1;
+            }
+            reads.push(*place);
+        }
+        self.by_reader.insert(moved, reads);
     }
 
     /// Carries the facts noted to where `edits` moved them. What an edit
@@ -1061,6 +1045,7 @@ impl StandingReads {
                 None => *seen = derivation::UNSEEN,
             }
         }
+        self.places.clear();
     }
 
     fn reads(&self, id: &DerivationId) -> impl Iterator<Item = &HashedKey> {
@@ -1123,7 +1108,8 @@ impl LoopChecks {
     /// Finds, at quiescence, the loops [`Engine::clear_loops`] clears. What
     /// it finds once `stop` is requested is incomplete.
     fn search(&self, db: &DbIndex, edits: &UnsettledEdits, stop: &derivation::Stop) -> FoundLoops {
-        if self.stand_as_before(db, edits) {
+        let holding = crate::profile::phase("loops: holding", || self.before.holding(db, edits));
+        if self.stand_as_before(&holding) {
             return FoundLoops::default();
         }
         let moved = LazyCell::new(|| db.reader_graph().key_slots(&self.pending_moved));
@@ -1143,7 +1129,6 @@ impl LoopChecks {
             .filter(|(_, lp)| lp.at_quiescence)
             .flat_map(|(at, lp)| lp.members.iter().map(move |member| (*member, at)))
             .collect::<FxHashMap<_, _>>();
-        let holding = crate::profile::phase("loops: holding", || self.standing.holding(db, edits));
         let split = self
             .split
             .iter()
@@ -1184,14 +1169,15 @@ impl LoopChecks {
                     DerivationKind::closes_loops,
                     |lp| {
                         looped.extend(lp.iter().copied());
-                        let clears = !self.settled_alone(lp, &settled)
+                        let taken_apart = lp.iter().any(|member| split.contains(member));
+                        let clears = (taken_apart || !self.loop_holds(db, lp, &holding))
+                            && !self.settled_alone(lp, &settled)
                             && !self.settled_in_parts(db, lp, &cleared_in, &moved, stop)
                             && if self.cleared_whole.contains(lp) || self.cleared_ahead.contains(lp)
                             {
                                 moves.loop_moved_from_outside(db, lp, |_| None)
                             } else {
-                                lp.iter().any(|member| split.contains(member))
-                                    || moves.loop_changed(db, lp)
+                                taken_apart || moves.loop_changed(db, lp)
                             };
                         if clears {
                             left.extend(lp);
@@ -1276,12 +1262,33 @@ impl LoopChecks {
         }
     }
 
-    /// Whether every loop stands as it stood before the run; see
-    /// [`BeforeRun`].
-    fn stand_as_before(&self, db: &DbIndex, edits: &UnsettledEdits) -> bool {
-        self.before_run.as_ref().is_some_and(|before| {
-            crate::profile::phase("loops: as before", || before.holds(db, edits))
-        })
+    /// Whether `member` holds what it held before the run, `holding` being what
+    /// [`ReadsBefore::holding`] answers: one that did not run does.
+    fn member_holds(&self, member: &DerivationId, holding: &FxHashSet<DerivationId>) -> bool {
+        holding.contains(member) || !self.ran.contains(&member.evaluator())
+    }
+
+    /// Whether the loop `lp` holds what it held before the run: every member of
+    /// it, and every derivation that shares a key one writes, does, and the
+    /// program is the same. After any other edit it can settle on another of the
+    /// values its members support.
+    fn loop_holds(
+        &self,
+        db: &DbIndex,
+        lp: &[DerivationId],
+        holding: &FxHashSet<DerivationId>,
+    ) -> bool {
+        self.before.same_program
+            && with_co_producers(db, lp.iter().copied())
+                .iter()
+                .all(|member| self.member_holds(member, holding))
+    }
+
+    /// Whether every loop holds what it held before the run.
+    fn stand_as_before(&self, holding: &FxHashSet<DerivationId>) -> bool {
+        self.before.same_program
+            && self.ran.iter().all(|member| holding.contains(member))
+            && self.split.iter().all(|lp| lp.is_whole(holding))
     }
 
     /// Of the loops cleared at quiescence since the last check that cleared
@@ -1649,45 +1656,56 @@ impl Engine {
         }
     }
 
-    /// Has the loop checks compare with what derivations read before the run:
-    /// its edits only move code, under the config the index was built under.
-    pub(crate) fn compare_with_before(&mut self) {
-        self.loops.before_run = Some(BeforeRun::default());
+    /// Has the loop checks compare with what derivations read before the run,
+    /// whose edits leave `standing` with the rules it had, under the config the
+    /// index was built under.
+    pub(crate) fn compare_with_before(
+        &mut self,
+        standing: impl IntoIterator<Item = (crate::FileId, Standing)>,
+    ) {
+        let files = standing.into_iter().collect::<FxHashMap<_, _>>();
+        self.loops.before.same_program = files
+            .values()
+            .all(|standing| !matches!(standing, Standing::Statements(_)));
+        self.loops.before.files = Some(files);
     }
 
-    /// The run changes more than where code lies.
+    /// The run changes more than the text of files.
     pub(crate) fn forget_before(&mut self) {
-        self.loops.before_run = None;
+        self.loops.before = ReadsBefore::default();
     }
 
-    /// Notes what `ids` read before the run, before it removes them.
-    pub(crate) fn note_reads_before(
-        &mut self,
-        db: &DbIndex,
-        ids: impl IntoIterator<Item = DerivationId>,
-    ) {
-        if let Some(before) = &mut self.loops.before_run {
-            before.note(db, ids);
-        }
-    }
-
-    /// The run's edits leave `statements` with the rules they had.
-    pub(crate) fn compare_standing(
-        &mut self,
-        statements: Vec<(crate::FileId, Vec<StandingStatement>)>,
-    ) {
-        self.loops.standing.statements = statements.into_iter().collect();
-    }
-
-    /// Notes what those of `ids` that belong to such statements read before
-    /// the run, before it removes them.
-    pub(crate) fn note_standing(
+    /// Notes what those of `ids` that keep their rules read before the run,
+    /// before it removes them.
+    pub(crate) fn note_reads_of_rebuilt(
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
     ) {
         let edits = self.edits_followed();
-        self.loops.standing.note(db, ids, edits);
+        self.loops.before.note_rebuilt(db, ids, edits);
+    }
+
+    /// Notes what `ids`, about to run, read before a run that only moves code,
+    /// unless they ran in it already.
+    fn note_reads_before(&mut self, db: &DbIndex, ids: impl IntoIterator<Item = DerivationId>) {
+        if !self.loops.before.same_program {
+            return;
+        }
+        for id in ids {
+            if !id.kind.settles_loops()
+                || self.loops.ran.contains(&id)
+                || !db.reader_graph().contains(id)
+            {
+                continue;
+            }
+            self.loops.before.note(db, id, id, &[]);
+            if id.kind == DerivationKind::LocalFallbacks {
+                for guess in settled_by(db, id) {
+                    self.loops.before.note(db, guess, guess, &[]);
+                }
+            }
+        }
     }
 
     /// How many of the edits taken in the index has followed.
@@ -1702,10 +1720,10 @@ impl Engine {
         ids: impl IntoIterator<Item = DerivationId>,
     ) {
         for (number, removed, others) in db.reader_graph().loops_holding(ids) {
-            let statements = &self.loops.standing.statements;
+            let files = self.loops.before.files.as_ref();
             let rebuilt = removed
                 .iter()
-                .filter_map(|id| rebuilt_as(statements.get(&id.file_id)?, *id))
+                .filter_map(|id| rebuilt_as(files?.get(&id.file_id)?, *id))
                 .collect::<Vec<_>>();
             self.loops.split.push(SplitLoop {
                 number,
@@ -1723,13 +1741,13 @@ impl Engine {
         if split.is_empty() {
             return;
         }
-        let holding = self.loops.standing.holding(db, &self.edits);
+        let holding = self.loops.before.holding(db, &self.edits);
         for lp in split.iter().filter(|lp| lp.is_whole(&holding)) {
             for id in &lp.rebuilt {
                 let made = db.reader_graph().reads_of(*id).collect::<FxHashSet<_>>();
                 let kept = self
                     .loops
-                    .standing
+                    .before
                     .reads(id)
                     .filter(|key| !made.contains(key.key()))
                     .map(|key| (key.clone(), db.fact_fingerprint(key)))
@@ -1737,10 +1755,6 @@ impl Engine {
                 db.reader_graph_mut().rejoin_loop(id, lp.number, kept);
             }
         }
-    }
-
-    pub(crate) fn forget_standing(&mut self) {
-        self.loops.standing = StandingReads::default();
     }
 
     /// Notes every key the runs touch, from the first, edits or not.
@@ -1846,7 +1860,6 @@ impl Engine {
         self.loops.since_search = None;
         self.loop_before.clear();
         self.forget_before();
-        self.forget_standing();
     }
 
     /// Whether reads of `key` that saw a fingerprint still hold: the value is
@@ -1949,10 +1962,7 @@ impl Engine {
             .into_iter()
             .map(|(key, fingerprint)| (edits.map_key(&key).unwrap_or(key), fingerprint))
             .collect();
-        if let Some(before) = &mut self.loops.before_run {
-            before.follow(edits);
-        }
-        self.loops.standing.follow(edits);
+        self.loops.before.follow(edits);
     }
 
     /// Queues `id` as changed, or parks it while the focus settles if it
@@ -2517,7 +2527,7 @@ impl Engine {
         }
         self.loops.split_pending(|id| replaced(*id));
         self.moved_from.forget_files(&files);
-        self.loops.standing.by_reader.retain(|id, _| !replaced(*id));
+        self.loops.before.by_reader.retain(|id, _| !replaced(*id));
         self.loops.settled_on.retain(|id, _| !replaced(*id));
     }
 
@@ -4246,7 +4256,7 @@ impl Engine {
     /// more at quiescence, so what it holds never rests on how far that work
     /// had settled. Returns whether it cleared any.
     fn clear_parked_loops(&mut self, db: &mut DbIndex, released: &[DerivationId]) -> bool {
-        if released.is_empty() || self.loops.stand_as_before(db, &self.edits) {
+        if released.is_empty() {
             return false;
         }
         let parked_roots = released
@@ -4283,6 +4293,9 @@ impl Engine {
                     && !self.cleared_parked.contains(member)
                     && !pending.contains(member)
             }) && moves.loop_moved_from_outside(db, lp, moved_since)
+                && !with_co_producers(db, lp.iter().copied())
+                    .into_iter()
+                    .all(|member| self.reads_as_before(db, member))
         };
         let stop = derivation::Stop::never();
         // The search below clears only loops with a member among
@@ -4350,6 +4363,32 @@ impl Engine {
         true
     }
 
+    /// Whether `member`, run or not, would read what it read before a run that
+    /// only moves code.
+    fn reads_as_before(&self, db: &DbIndex, member: DerivationId) -> bool {
+        let before = &self.loops.before;
+        if !before.same_program {
+            return false;
+        }
+        if let Some(places) = before.by_reader.get(&member) {
+            return places.iter().all(|place| {
+                let (key, seen) = &before.facts[*place];
+                holds(db, &self.edits, key)(*seen)
+            });
+        }
+        let graph = db.reader_graph();
+        !self.loops.ran.contains(&member.evaluator())
+            && graph
+                .recorded_slots(member)
+                .into_iter()
+                .all(|(slot, seen)| {
+                    graph.live_key(slot).is_some_and(|key| {
+                        key.is_stage_rule()
+                            || holds(db, &self.edits, &HashedKey::new(key.clone()))(seen)
+                    })
+                })
+    }
+
     /// Those of `loops` that neither the work `released` outside them nor a
     /// source layer still to rebuild lies upstream of: it moves what they read
     /// when it runs, through derivations of any kind.
@@ -4407,7 +4446,6 @@ impl Engine {
         at_quiescence: bool,
     ) {
         let _clear = crate::profile::PhaseGuard::new("loops: clear");
-        self.forget_before();
         if crate::profile::tracing_evaluations() {
             self.trace_loop_edges(db, &loops);
         }
@@ -6697,7 +6735,7 @@ struct NetMoves<'a> {
     checks: &'a LoopChecks,
     /// What a search adds to [`LoopChecks::settled_early`].
     settled_early: Option<&'a FxHashSet<DerivationId>>,
-    /// What [`StandingReads::holding`] answers.
+    /// What [`ReadsBefore::holding`] answers.
     holding: Option<&'a FxHashSet<DerivationId>>,
     edits: &'a UnsettledEdits,
 }
