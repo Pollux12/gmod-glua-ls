@@ -412,7 +412,7 @@ pub struct LuaInferCache {
         Untracked<FxHashMap<LuaDeclId, Option<(TextSize, LuaType)>>>,
     /// Keyed by where in the caller file the answer holds and whether the
     /// lookup reached the type from a subclass.
-    pub dynamic_field_resolution_cache: TrackedMap<
+    pub(crate) dynamic_field_resolution_cache: TrackedMap<
         (
             LuaType,
             LuaMemberKey,
@@ -420,7 +420,7 @@ pub struct LuaInferCache {
             bool,
             bool,
         ),
-        Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
+        Option<crate::semantic::member::DynamicFieldResolution>,
     >,
     /// A table literal's own informative answer for a literal key, by where
     /// in the caller file it holds. Union reads repeat it for every arm.

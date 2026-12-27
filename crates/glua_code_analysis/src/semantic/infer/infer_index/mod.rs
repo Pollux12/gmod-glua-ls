@@ -2366,6 +2366,7 @@ fn infer_table_member_owner(
                 Some(index_expr.get_position()),
             )
             .unwrap_or_default()
+            && !dynamic_field.is_fallback
             && (crate::db_index::is_informative_type(&dynamic_field.typ)
                 || dynamic_field.installed_present)
         {
@@ -2471,6 +2472,7 @@ fn infer_table_member_owner(
             Some(index_expr.get_position()),
         )
         .unwrap_or_default()
+            && !dynamic_field.is_fallback
             && (crate::db_index::is_informative_type(&dynamic_field.typ)
                 || dynamic_field.installed_present)
         {
@@ -2567,6 +2569,18 @@ fn infer_table_member_owner(
             )
             .unwrap_or_default()
             {
+                if dynamic_field.is_fallback
+                    && let Ok(metatable_type) = infer_table_metatable_member(
+                        db,
+                        cache,
+                        &inst,
+                        index_expr.clone(),
+                        &index_key,
+                        table_member_lookup_guard,
+                    )
+                {
+                    return Ok(metatable_type);
+                }
                 if crate::db_index::is_informative_type(&dynamic_field.typ)
                     || dynamic_field.installed_present
                 {

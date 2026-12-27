@@ -79,6 +79,13 @@ pub(crate) enum InstallerKeySource {
     },
 }
 
+impl InstallerKeySource {
+    /// Whether the function's body names the key itself.
+    pub(crate) fn is_fixed(&self) -> bool {
+        matches!(self, Self::Literal(_) | Self::Integer(_) | Self::Boolean(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum InstallerRhsSource {
     Param {
@@ -645,20 +652,30 @@ fn collect_installer_summaries<'a>(
             unaccounted_writes: false,
             ordinal: 0,
         };
-        let mut assigns = block
-            .descendants::<LuaAssignStat>()
-            .filter(|assign| {
-                assign
-                    .ancestors::<LuaClosureExpr>()
+        let mut writes = block
+            .descendants::<LuaStat>()
+            .filter(|stat| matches!(stat, LuaStat::AssignStat(_) | LuaStat::FuncStat(_)))
+            .filter(|stat| {
+                stat.ancestors::<LuaClosureExpr>()
                     .next()
                     .as_ref()
                     .is_some_and(|owner| owner.get_range() == closure.get_range())
             })
             .collect::<Vec<_>>();
-        assigns.sort_by_key(|assign| (assign.get_range().start(), assign.get_range().end()));
-        for assign in assigns {
-            let conditional = node_is_conditional(assign.syntax());
-            let (vars, exprs) = assign.get_var_and_expr_list();
+        writes.sort_by_key(|stat| (stat.get_range().start(), stat.get_range().end()));
+        for write in writes {
+            let conditional = node_is_conditional(write.syntax());
+            let (vars, exprs) = match &write {
+                LuaStat::AssignStat(assign) => assign.get_var_and_expr_list(),
+                LuaStat::FuncStat(func) => (
+                    func.get_func_name().into_iter().collect(),
+                    func.get_closure()
+                        .map(LuaExpr::ClosureExpr)
+                        .into_iter()
+                        .collect(),
+                ),
+                _ => continue,
+            };
             for (var_idx, var) in vars.iter().enumerate() {
                 let LuaVarExpr::IndexExpr(index_expr) = var else {
                     continue;
@@ -669,11 +686,15 @@ fn collect_installer_summaries<'a>(
                 extractor.record_parameter_field_write(
                     &receiver_expr,
                     index_expr.get_index_key(),
-                    assign.get_range().end(),
+                    write.get_range().end(),
                 );
                 let Some(resolved) = extractor.resolve_receiver(&receiver_expr) else {
                     continue;
                 };
+                let on_param = matches!(resolved.receiver, InstallerReceiver::Param { .. });
+                if matches!(write, LuaStat::FuncStat(_)) && !on_param {
+                    continue;
+                }
                 extractor.account_receiver_use(&resolved);
                 let key = match index_expr.get_index_key() {
                     Some(LuaIndexKey::Expr(expr)) => extractor.extract_key(&expr),
@@ -694,19 +715,10 @@ fn collect_installer_summaries<'a>(
                     },
                     _ => None,
                 };
-                let fixed_key = matches!(
-                    key,
-                    Some(
-                        InstallerKeySource::Literal(_)
-                            | InstallerKeySource::Integer(_)
-                            | InstallerKeySource::Boolean(_)
-                    )
-                );
+                let fixed_key = key.as_ref().is_some_and(InstallerKeySource::is_fixed);
+                let named = matches!(key, Some(InstallerKeySource::Literal(_)));
                 if fixed_key
-                    && matches!(
-                        resolved.receiver,
-                        InstallerReceiver::Param { .. } | InstallerReceiver::ImplicitSelf
-                    )
+                    && (resolved.receiver == InstallerReceiver::ImplicitSelf || on_param && !named)
                 {
                     continue;
                 }
@@ -1142,6 +1154,13 @@ fn compose_forwarded_summary(
         ) else {
             continue;
         };
+        // The call itself gives any other table it passes its named fields.
+        if effect.key.is_fixed()
+            && matches!(effect.receiver, InstallerReceiver::Param { .. })
+            && !matches!(receiver, InstallerReceiver::Param { .. })
+        {
+            continue;
+        }
         let Some(key) = map_forward_key(
             extractor,
             &effect.key,
@@ -1708,10 +1727,12 @@ impl<'a> InstallerExtractor<'a> {
         let expr = owned_unparen(expr);
         match &expr {
             LuaExpr::NameExpr(name_expr) => self.resolve_receiver_name(name_expr, visiting),
-            LuaExpr::IndexExpr(_) => {
+            LuaExpr::IndexExpr(index_expr) => {
                 // A path rooted in a global/module (or an alias to one) names
                 // the same owner as the global path members do.
-                let path = self.literal_global_path(&expr)?;
+                let Some(path) = self.literal_global_path(&expr) else {
+                    return self.resolve_stored_param(index_expr, visiting);
+                };
                 Some(ReceiverResolution {
                     receiver: InstallerReceiver::Path { path },
                     decls: Vec::new(),
@@ -1720,6 +1741,37 @@ impl<'a> InstallerExtractor<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The parameter `slot` holds since an earlier write of the function
+    /// stored it there.
+    fn resolve_stored_param(
+        &self,
+        slot: &LuaIndexExpr,
+        visiting: &mut FxHashSet<LuaDeclId>,
+    ) -> Option<ReceiverResolution> {
+        if self.effects.is_empty() {
+            return None;
+        }
+        let LuaIndexKey::Expr(key) = slot.get_index_key()? else {
+            return None;
+        };
+        let table = self
+            .resolve_receiver_expr(&slot.get_prefix_expr()?, visiting)?
+            .receiver;
+        let key = self.extract_key(&key)?;
+        let stored = self
+            .effects
+            .iter()
+            .rfind(|effect| effect.receiver == table && effect.key == key)?;
+        let InstallerRhsSource::Param { param_idx } = stored.rhs else {
+            return None;
+        };
+        Some(ReceiverResolution {
+            receiver: InstallerReceiver::Param { param_idx },
+            decls: Vec::new(),
+            allowed_cells: Vec::new(),
+        })
     }
 
     fn resolve_receiver_name(

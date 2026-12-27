@@ -2265,6 +2265,123 @@ local on_registry = Registry.Siren.Volume
     }
 
     #[test]
+    fn a_table_passed_to_a_function_has_the_fields_it_writes_there() {
+        let mut ws = workspace();
+        let path = "lua/autorun/sh_registry.lua";
+        let source = r#"Registry = { List = {} }
+function Registry.Add(id, data)
+    data.id = id
+    data.count = 7
+    Registry.List[id] = data
+end
+Registry.Add("gun", { damage = 5 })
+local plain = { damage = 6 }
+Registry.Add("bat", plain)
+"#;
+        ws.def_file(path, source);
+        let reads = ws.def_file(
+            "lua/autorun/sh_reads.lua",
+            r#"
+local id = Registry.List.gun.id
+local count = Registry.List.gun.count
+local damage = Registry.List.bat.damage
+local bat = Registry.List.bat.id
+local missing = Registry.List.gun.missing
+"#,
+        );
+        assert!(is_string_literal(&ws.local_ty(reads, "id"), "gun"));
+        assert!(is_integer_literal(&ws.local_ty(reads, "count"), 7));
+        assert!(is_integer_literal(&ws.local_ty(reads, "damage"), 6));
+        assert!(is_string_literal(&ws.local_ty(reads, "bat"), "bat"));
+        assert_eq!(
+            undefined_fields(&mut ws, reads),
+            ["Undefined field `missing`. "]
+        );
+
+        ws.def_file(path, &source.replace("    data.id = id\n", ""));
+        assert_eq!(undefined_fields(&mut ws, reads).len(), 3);
+
+        ws.def_file(path, source);
+        assert_eq!(undefined_fields(&mut ws, reads).len(), 1);
+    }
+
+    #[test]
+    fn a_stored_table_has_what_is_written_through_its_slot_and_its_methods() {
+        let mut ws = workspace();
+        ws.def_file(
+            "lua/autorun/sh_registry.lua",
+            r#"Registry = { List = {} }
+function Registry.Add(id, data)
+    Registry.List[id] = data
+    Registry.List[id].id = id
+    function data:Go() return 7 end
+end
+Registry.Add("gun", { damage = 5 })
+"#,
+        );
+        let reads = ws.def_file(
+            "lua/autorun/sh_reads.lua",
+            "local id = Registry.List.gun.id\nlocal went = Registry.List.gun:Go()\n",
+        );
+        assert!(is_string_literal(&ws.local_ty(reads, "id"), "gun"));
+        assert!(is_integer_literal(&ws.local_ty(reads, "went"), 7));
+    }
+
+    #[test]
+    fn a_field_an_object_sets_itself_gains_no_nil_from_a_function_it_is_passed_to() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_own_field.lua",
+            r#"local meta = {}
+meta.__index = meta
+local function make(n)
+    return setmetatable({ count = n }, meta)
+end
+function meta:reset() self.count = 1 end
+local function bump(self, n)
+    if n then self.count = self.count + n end
+end
+function meta:add(n) bump(self, n) end
+function meta:read()
+    local count = self.count
+    return count
+end
+local one = make(0)
+one:add(3)
+"#,
+        );
+        assert_eq!(ws.local_ty(file, "count"), LuaType::Integer);
+    }
+
+    #[test]
+    fn a_fixed_field_written_on_a_class_parameter_stays_with_its_body() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_class_param.lua",
+            r#"---@class Thing
+local thing = {}
+---@param target Thing
+local function Mark(target)
+    target.marked = 5
+end
+local function Forward(target)
+    Mark(target)
+end
+Forward(thing)
+---@param other Thing
+local function Read(other)
+    local marked = other.marked
+end
+"#,
+        );
+        assert!(type_contains_integer_literal(
+            &ws.local_ty(file, "marked"),
+            5
+        ));
+        assert!(undefined_fields(&mut ws, file).is_empty());
+    }
+
+    #[test]
     fn parameter_receiver_call_edit_removes_and_reverts_value() {
         let mut ws = workspace();
         let path = "lua/autorun/sh_param_edit.lua";

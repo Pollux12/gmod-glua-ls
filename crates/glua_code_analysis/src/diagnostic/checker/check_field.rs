@@ -3261,6 +3261,7 @@ mod tests {
                     prior_element: None,
                     conditional: false,
                     deferred: false,
+                    fallback: false,
                     forwarding: Vec::new(),
                 }],
                 open_owners: Vec::new(),

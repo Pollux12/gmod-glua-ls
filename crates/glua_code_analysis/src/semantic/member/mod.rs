@@ -1137,6 +1137,8 @@ pub(crate) struct DynamicFieldResolution {
     pub semantic_decl: Option<LuaSemanticDeclId>,
     pub installed_present: bool,
     pub slot_absent_without_runtime: bool,
+    /// Whether only fallback writers give the type.
+    pub is_fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1155,6 +1157,14 @@ struct VisibleDynamicFieldDefinition {
     member_id: Option<LuaMemberId>,
     visibility: DynamicFieldDefinitionVisibility,
     installed: Option<InstalledFieldSource>,
+}
+
+impl VisibleDynamicFieldDefinition {
+    fn is_fallback(&self) -> bool {
+        self.installed
+            .as_ref()
+            .is_some_and(|installed| installed.binding.fallback)
+    }
 }
 
 /// Where in the caller file the answer of a dynamic field read holds.
@@ -1309,7 +1319,7 @@ fn resolve_dynamic_field_member_mode(
                 |cache| &mut cache.dynamic_field_resolution_cache,
                 &cache_key,
             ) {
-                return Ok(cached_dynamic_field_resolution(db, cached));
+                return Ok(cached);
             }
         }
         shared_sites = Some(sites);
@@ -1319,7 +1329,7 @@ fn resolve_dynamic_field_member_mode(
         |cache| &mut cache.dynamic_field_resolution_cache,
         &cache_key,
     ) {
-        return Ok(cached_dynamic_field_resolution(db, cached));
+        return Ok(cached);
     }
 
     let frame = crate::db_index::derivation::open_frame();
@@ -1349,45 +1359,7 @@ fn resolve_dynamic_field_member_mode(
     cache
         .dynamic_field_resolution_cache
         .insert(cache_key, resolved.clone(), provenance);
-    Ok(cached_dynamic_field_resolution(db, resolved))
-}
-
-fn cached_dynamic_field_resolution(
-    db: &DbIndex,
-    cached: Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)>,
-) -> Option<DynamicFieldResolution> {
-    cached.map(
-        |(base_typ, semantic_decl, installed_present, slot_absent)| {
-            make_dynamic_field_resolution(
-                db,
-                base_typ,
-                semantic_decl,
-                installed_present,
-                slot_absent,
-            )
-        },
-    )
-}
-
-fn make_dynamic_field_resolution(
-    db: &DbIndex,
-    base_typ: LuaType,
-    semantic_decl: Option<LuaSemanticDeclId>,
-    installed_present: bool,
-    slot_absent_without_runtime: bool,
-) -> DynamicFieldResolution {
-    let typ = if slot_absent_without_runtime {
-        TypeOps::Union.apply(db, &base_typ, &LuaType::Nil)
-    } else {
-        base_typ.clone()
-    };
-    DynamicFieldResolution {
-        typ,
-        base_typ,
-        semantic_decl,
-        installed_present,
-        slot_absent_without_runtime,
-    }
+    Ok(resolved)
 }
 
 fn has_installed_binding(db: &DbIndex, prefix_type: &LuaType, name: &str) -> bool {
@@ -1424,7 +1396,7 @@ fn resolve_dynamic_field_uncached(
     access: &DynamicFieldAccess,
     inherited: bool,
     installed_only: bool,
-) -> Option<(LuaType, Option<LuaSemanticDeclId>, bool, bool)> {
+) -> Option<DynamicFieldResolution> {
     let caller_file_id = cache.get_file_id();
     let definitions = match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
@@ -1452,16 +1424,11 @@ fn resolve_dynamic_field_uncached(
     if definitions.is_empty() {
         return None;
     }
-    let installed_present = definitions
-        .iter()
-        .any(|definition| definition.installed.is_some());
-    let (typ, semantic_decl, slot_absent_without_runtime) =
-        dynamic_field_definitions_type(db, cache, definitions, false);
-    Some((
-        typ,
-        semantic_decl,
-        installed_present,
-        slot_absent_without_runtime,
+    Some(dynamic_field_definitions_type(
+        db,
+        cache,
+        definitions,
+        false,
     ))
 }
 
@@ -1501,14 +1468,9 @@ pub(crate) fn dynamic_field_type_without(
     if kept.is_empty() {
         return Some(None);
     }
-    let (base, _, slot_absent_without_runtime) =
-        dynamic_field_definitions_type(db, cache, kept, true);
-    let typ = if slot_absent_without_runtime {
-        TypeOps::Union.apply(db, &base, &LuaType::Nil)
-    } else {
-        base
-    };
-    Some(Some(typ))
+    Some(Some(
+        dynamic_field_definitions_type(db, cache, kept, true).typ,
+    ))
 }
 
 /// The type the dynamic writers `definitions` give a field, with the member
@@ -1516,8 +1478,42 @@ pub(crate) fn dynamic_field_type_without(
 /// is `any` or `unknown`, which say nothing of the field. A writer whose value
 /// is unresolved adds no type while another writer has one, as a member
 /// slot's untyped writers do not: otherwise the floor a cycle of writers took
-/// before one of them landed stays in the field for good.
+/// before one of them landed stays in the field for good. The fallback writers
+/// give the type only when the others have none.
 fn dynamic_field_definitions_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    definitions: Vec<VisibleDynamicFieldDefinition>,
+    informative_only: bool,
+) -> DynamicFieldResolution {
+    let installed_present = definitions
+        .iter()
+        .any(|definition| definition.installed.is_some());
+    let (fallbacks, others): (Vec<_>, Vec<_>) = definitions
+        .into_iter()
+        .partition(VisibleDynamicFieldDefinition::is_fallback);
+    let mut joined = joined_definitions_type(db, cache, others, informative_only);
+    let is_fallback = joined.0.is_unknown() && !fallbacks.is_empty();
+    if is_fallback {
+        joined = joined_definitions_type(db, cache, fallbacks, informative_only);
+    }
+    let (base_typ, semantic_decl, slot_absent_without_runtime) = joined;
+    let typ = if slot_absent_without_runtime {
+        TypeOps::Union.apply(db, &base_typ, &LuaType::Nil)
+    } else {
+        base_typ.clone()
+    };
+    DynamicFieldResolution {
+        typ,
+        base_typ,
+        semantic_decl,
+        installed_present,
+        slot_absent_without_runtime,
+        is_fallback,
+    }
+}
+
+fn joined_definitions_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     definitions: Vec<VisibleDynamicFieldDefinition>,
@@ -2360,7 +2356,7 @@ fn dynamic_field_definitions_for_owner(
         for definition in definitions {
             if installed_bindings
                 .iter()
-                .any(|(_, binding)| binding.definition == *definition)
+                .any(|(_, binding)| !binding.fallback && binding.definition == *definition)
             {
                 continue;
             }
@@ -2398,6 +2394,9 @@ fn dynamic_field_definitions_for_owner(
         }
     }
     for (site, binding) in installed_bindings {
+        if binding.fallback && installed_only {
+            continue;
+        }
         if source_min_position.is_some_and(|source_min_position| {
             !source_survives_table_generation_cutoff(
                 db,
@@ -2467,7 +2466,8 @@ fn dynamic_field_definitions_for_owner(
                 installed: Some(InstalledFieldSource { site, binding }),
             };
             if let Some(existing) = visible.iter_mut().find(|definition| {
-                definition.installed.is_none()
+                !installed_definition.is_fallback()
+                    && definition.installed.is_none()
                     && definition.member_id.is_some()
                     && definition.member_id == installed_definition.member_id
                     && definition.visibility == installed_definition.visibility

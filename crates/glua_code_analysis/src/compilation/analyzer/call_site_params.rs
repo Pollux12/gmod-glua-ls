@@ -1251,7 +1251,7 @@ fn collect_installed_site_bindings(
             continue;
         };
         for effect in &summary.effects {
-            let (owners, receiver_conditional) = installed_receiver_owners(
+            let (mut owners, receiver_conditional) = installed_receiver_owners(
                 db,
                 cache,
                 file_id,
@@ -1260,6 +1260,15 @@ fn collect_installed_site_bindings(
                 &signature,
                 &effect.receiver,
             );
+            let fallback = effect.key.is_fixed()
+                && matches!(
+                    effect.receiver,
+                    function_summary::InstallerReceiver::Param { .. }
+                );
+            // A class takes the field from the write in the function's body.
+            if fallback {
+                owners.retain(|owner| matches!(owner, crate::DynamicFieldOwner::Table(_)));
+            }
             if owners.is_empty() {
                 continue;
             }
@@ -1329,6 +1338,7 @@ fn collect_installed_site_bindings(
                                 prior_element: None,
                                 conditional: nested_conditional || nested_receiver_conditional,
                                 deferred: true,
+                                fallback: false,
                                 forwarding: Vec::new(),
                             },
                         ));
@@ -1343,27 +1353,24 @@ fn collect_installed_site_bindings(
                 matches!(
                     effect.receiver,
                     function_summary::InstallerReceiver::Path { .. }
-                ) && matches!(
-                    effect.key,
-                    function_summary::InstallerKeySource::Literal(_)
-                        | function_summary::InstallerKeySource::Integer(_)
-                        | function_summary::InstallerKeySource::Boolean(_)
-                ) && matches!(
-                    effect.rhs,
-                    function_summary::InstallerRhsSource::Param { .. }
-                        | function_summary::InstallerRhsSource::ParamField { .. }
-                ) && !summaries[candidate_idx ^ 1].as_ref().is_some_and(|other| {
-                    db.get_signature_index()
-                        .get_declared(&signature_ids[candidate_idx ^ 1])
-                        .is_some_and(|other_sig| {
-                            other_sig.is_colon_define == signature.is_colon_define
-                        })
-                        && other.effects.iter().any(|candidate| {
-                            candidate.receiver == effect.receiver
-                                && candidate.key == effect.key
-                                && candidate.rhs == effect.rhs
-                        })
-                })
+                ) && effect.key.is_fixed()
+                    && matches!(
+                        effect.rhs,
+                        function_summary::InstallerRhsSource::Param { .. }
+                            | function_summary::InstallerRhsSource::ParamField { .. }
+                    )
+                    && !summaries[candidate_idx ^ 1].as_ref().is_some_and(|other| {
+                        db.get_signature_index()
+                            .get_declared(&signature_ids[candidate_idx ^ 1])
+                            .is_some_and(|other_sig| {
+                                other_sig.is_colon_define == signature.is_colon_define
+                            })
+                            && other.effects.iter().any(|candidate| {
+                                candidate.receiver == effect.receiver
+                                    && candidate.key == effect.key
+                                    && candidate.rhs == effect.rhs
+                            })
+                    })
             });
             let (rhs, rhs_unknown) = if ambiguous_value {
                 (None, true)
@@ -1420,6 +1427,7 @@ fn collect_installed_site_bindings(
                             prior_element,
                             conditional,
                             deferred: false,
+                            fallback,
                             forwarding: effect.forwarding.clone(),
                         },
                     ));
