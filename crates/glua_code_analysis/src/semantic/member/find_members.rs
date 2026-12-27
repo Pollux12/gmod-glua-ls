@@ -17,8 +17,9 @@ use crate::{
 };
 
 use super::{
-    FindMembersResult, LuaMemberInfo, get_buildin_type_map_type_id, intersect_member_types,
-    local_class_table_member_ids, merge_open_table_types, resolve_dynamic_field_member_for_file,
+    FindMembersResult, LuaMemberInfo, filling_table_type, get_buildin_type_map_type_id,
+    intersect_member_types, local_class_table_member_ids, merge_open_table_types,
+    resolve_dynamic_field_member_for_file,
 };
 
 #[derive(Debug, Clone)]
@@ -407,6 +408,38 @@ fn append_bound_metatable_members(
     }
 }
 
+/// The members of the table that fills `prefix_type`'s missing fields.
+fn append_filling_table_members(
+    db: &DbIndex,
+    ctx: &FindMembersContext,
+    prefix_type: &LuaType,
+    filter: &FindMemberFilter,
+    members: &mut Vec<LuaMemberInfo>,
+) {
+    if should_stop_collecting(members.len(), filter) {
+        return;
+    }
+    let Some(file_id) = ctx.file_id() else {
+        return;
+    };
+    let mut cache = LuaInferCache::new(file_id, Default::default());
+    let Some(filling) = filling_table_type(db, &mut cache, prefix_type, ctx.caller_position())
+    else {
+        return;
+    };
+    let mut next_ctx = ctx.clone();
+    next_ctx.infer_guard = ctx.infer_guard.fork();
+    if let LuaType::TableConst(id) = prefix_type {
+        if ctx.visited_metatable_tables.contains(id) {
+            return;
+        }
+        next_ctx.visited_metatable_tables.push(id.clone());
+    }
+    if let Some(filled) = find_members_guard(db, &filling, &next_ctx, filter) {
+        members.extend(filled);
+    }
+}
+
 fn find_members_guard(
     db: &DbIndex,
     prefix_type: &LuaType,
@@ -419,6 +452,7 @@ fn find_members_guard(
             let mut members =
                 find_owner_members(db, ctx, &member_owner, filter).unwrap_or_default();
             append_dynamic_fields_for_table(db, ctx, id, &mut members, filter);
+            append_filling_table_members(db, ctx, prefix_type, filter, &mut members);
             append_bound_metatable_members(db, ctx, id, filter, &mut members);
             Some(members)
         }
@@ -609,6 +643,8 @@ fn find_custom_type_members(
         return Some(members);
     }
 
+    let class_type = LuaType::Ref(type_decl_id.clone());
+    append_filling_table_members(db, ctx, &class_type, filter, &mut members);
     Some(members)
 }
 
@@ -1241,6 +1277,8 @@ fn find_instance_members(
         members.extend(origin_members);
     }
 
+    let own_table = LuaType::TableConst(range.clone());
+    append_filling_table_members(db, ctx, &own_table, filter, &mut members);
     append_bound_metatable_members(db, ctx, range, filter, &mut members);
 
     Some(members)
@@ -1411,7 +1449,9 @@ fn append_dynamic_field_names(
         let display_name = if installed_key {
             match crate::decode_installed_field_name(field_name.as_str()) {
                 crate::InstalledKeyLiteral::String(name) => name,
-                crate::InstalledKeyLiteral::Integer(_) | crate::InstalledKeyLiteral::Boolean(_) => {
+                crate::InstalledKeyLiteral::Integer(_)
+                | crate::InstalledKeyLiteral::Boolean(_)
+                | crate::InstalledKeyLiteral::Every => {
                     continue;
                 }
             }

@@ -1,21 +1,11 @@
-use std::collections::BTreeMap;
-
-use glua_parser::{
-    LuaAstNode, LuaBlock, LuaCallExpr, LuaExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat,
-    LuaStat, LuaTableExpr, LuaVarExpr,
-};
+use glua_parser::LuaCallExpr;
 
 use crate::{
-    CalledSignature, DbIndex, InFiled, LuaFunctionType, LuaInferCache, LuaInstanceKind,
-    LuaInstanceType, LuaMemberKey, LuaObjectType, LuaSignatureId, LuaType,
-    find_signature_attribute_use, infer_expr, semantic::decl::value::local_initializer_expr,
+    CalledSignature, DbIndex, LuaFunctionType, LuaInferCache, LuaType, infer_expr,
+    signature_is_builtin,
 };
 
-type Fields = BTreeMap<LuaMemberKey, LuaType>;
-
-/// The tagged builtin copies missing values, not a structural intersection.
-/// For a plain fresh target and an exact known base, model only the initial
-/// copied fields. Every unproved form keeps the ordinary strict table signature.
+/// `table.Inherit` returns the table it fills.
 pub(super) fn infer_inherit_result(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -23,145 +13,16 @@ pub(super) fn infer_inherit_result(
     func: &LuaFunctionType,
     call: &LuaCallExpr,
 ) -> Option<LuaType> {
-    if func.get_ret() != &LuaType::Table || call.is_colon_call() || !db.get_emmyrc().gmod.enabled {
-        return None;
-    }
-    let attribute = find_signature_attribute_use(db, signature.id(), "builtin_alias")?;
-    let alias = attribute
-        .get_param_by_name("name")
-        .or_else(|| attribute.args.first().and_then(|(_, ty)| ty.as_ref()))?;
-    if !matches!(alias, LuaType::StringConst(name) | LuaType::DocStringConst(name) if name.as_str() == "table.Inherit")
-        || signature.with_params().params.len() != 2
+    if func.get_ret() != &LuaType::Table
+        || call.is_colon_call()
+        || !signature_is_builtin(db, signature.id(), "table.Inherit")
     {
         return None;
     }
-
-    let args = call.get_args_list()?;
-    let mut args = args.get_args();
-    let LuaExpr::TableExpr(target) = args.next()? else {
-        return None;
-    };
-    let base = args.next()?;
-    if args.next().is_some() {
-        return None;
-    }
-
-    let mut fields = plain_literal_fields(db, cache, &target)?;
-    let inherited = match &base {
-        LuaExpr::TableExpr(table) => plain_literal_fields(db, cache, table)?,
-        LuaExpr::NameExpr(name) => {
-            let file_id = cache.get_file_id();
-            let refs = db.get_reference_index();
-            let decl = refs.get_var_reference_decl(&file_id, name.get_range())?;
-            if decl.file_id != file_id || refs.decl_references(&decl)?.mutable {
-                return None;
-            }
-            let (0, LuaExpr::TableExpr(initializer)) = local_initializer_expr(db, decl)? else {
-                return None;
-            };
-            let declaration = initializer.ancestors::<LuaLocalStat>().next()?;
-            let call_statement = call.ancestors::<LuaLocalStat>().next()?;
-            let direct_call = call_statement.get_value_exprs().next()?;
-            if direct_call.syntax() != call.syntax()
-                || call_statement.get_value_exprs().nth(1).is_some()
-                || declaration.get_value_exprs().next()?.syntax() != initializer.syntax()
-                || declaration.get_value_exprs().nth(1).is_some()
-            {
-                return None;
-            }
-            let block = declaration.get_parent::<LuaBlock>()?;
-            if block.get_range() != call_statement.get_parent::<LuaBlock>()?.get_range()
-                || declaration.get_range().end() > call_statement.get_range().start()
-            {
-                return None;
-            }
-            // The proof reads the exact sibling statements, including the
-            // absence of potentially mutating calls and jumps.
-            db.get_vfs().get_syntax_tree(&file_id)?;
-            let mut known = plain_literal_fields(db, cache, &initializer)?;
-            for stat in block.get_stats() {
-                if stat.get_range().end() <= declaration.get_range().end() {
-                    continue;
-                }
-                if stat.get_range().start() >= call_statement.get_range().start() {
-                    break;
-                }
-                let LuaStat::FuncStat(method) = stat else {
-                    return None;
-                };
-                let LuaVarExpr::IndexExpr(member) = method.get_func_name()? else {
-                    return None;
-                };
-                let LuaExpr::NameExpr(owner) = member.get_prefix_expr()? else {
-                    return None;
-                };
-                if refs.get_var_reference_decl(&file_id, owner.get_range()) != Some(decl) {
-                    return None;
-                }
-                let key = named_key(member.get_index_key()?)?;
-                let signature = LuaSignatureId::from_closure(file_id, &method.get_closure()?);
-                db.get_signature_index().get(&signature)?;
-                known.insert(key, LuaType::Signature(signature));
-            }
-            known
-        }
-        _ => return None,
-    };
-    for (key, value) in inherited {
-        fields.entry(key).or_insert(value);
-    }
-    let base = match infer_expr(db, cache, base).ok()? {
-        LuaType::Def(decl) => LuaType::Ref(decl),
-        value => value,
-    };
-    fields.insert(LuaMemberKey::name("BaseClass"), base);
-    // The fresh target escapes through this call. Preserve its identity so
-    // member writes through any alias extend the one table, not its base.
-    let initial_fields = LuaType::Object(LuaObjectType::new_with_fields(fields, Vec::new()).into());
-    let range = InFiled::new(cache.get_file_id(), call.get_range());
-    Some(LuaType::Instance(
-        LuaInstanceType::with_kind(initial_fields, range, LuaInstanceKind::Copy).into(),
-    ))
-}
-
-fn named_key(key: LuaIndexKey) -> Option<LuaMemberKey> {
-    match key {
-        LuaIndexKey::Name(name) => Some(LuaMemberKey::name(name.get_name_text())),
-        LuaIndexKey::String(name) => Some(LuaMemberKey::name(name.get_value())),
-        _ => None,
-    }
-}
-
-fn plain_literal_fields(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    table: &LuaTableExpr,
-) -> Option<Fields> {
-    let mut fields = BTreeMap::new();
-    for field in table.get_fields() {
-        let key = named_key(field.get_field_key()?)?;
-        let LuaExpr::LiteralExpr(literal) = field.get_value_expr()? else {
-            return None;
-        };
-        if !matches!(
-            literal.get_literal()?,
-            LuaLiteralToken::Nil(_)
-                | LuaLiteralToken::Bool(_)
-                | LuaLiteralToken::String(_)
-                | LuaLiteralToken::Number(_)
-        ) {
-            return None;
-        }
-        let ty = infer_expr(db, cache, LuaExpr::LiteralExpr(literal)).ok()?;
-        if !(ty.is_nil() || ty.is_boolean() || ty.is_string() || ty.is_number()) {
-            return None;
-        }
-        if fields.insert(key, ty).is_some() {
-            return None;
-        }
-    }
-    fields.retain(|_, value| !value.is_nil());
-    Some(fields)
+    let target = call.get_args_list()?.get_args().next()?;
+    infer_expr(db, cache, target)
+        .ok()
+        .filter(|target| !matches!(target, LuaType::Any | LuaType::Unknown | LuaType::Nil))
 }
 
 #[cfg(test)]
@@ -294,5 +155,71 @@ mod tests {
             "lua/autorun/sh_inherit_bad.lua",
             "local invalid = Test.Inherit(false, {})",
         ));
+    }
+
+    const TAGGED: &str = r#"
+        Test = {}
+        ---@attribute builtin_alias(name: string)
+        ---@param target table
+        ---@param base table
+        ---@return table
+        ---@[builtin_alias("table.Inherit")]
+        function Test.Inherit(target, base) end
+    "#;
+
+    #[test]
+    fn a_table_filled_by_a_statement_has_the_fields_of_its_base() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let code = r#"
+            local base = { hp = 100, armor = "none" }
+            local child = { armor = 5 }
+            Test.Inherit(child, base)
+            function base:Hit() return "x" end
+            function child:Go()
+                local method_hp = self.hp
+            end
+            local hp = child.hp
+            local hit = child:Hit()
+            local armor = child.armor
+            local base_hp = child.BaseClass.hp
+        "#;
+        let file = ws.def_file("lua/autorun/sh_child.lua", code);
+        for name in ["method_hp", "hp", "base_hp"] {
+            assert_eq!(
+                ws.local_ty(file, name),
+                LuaType::IntegerConst(100),
+                "{name}"
+            );
+        }
+        assert!(ws.local_ty(file, "hit").is_string());
+        assert_eq!(ws.local_ty(file, "armor"), LuaType::IntegerConst(5));
+        for code_name in [
+            DiagnosticCode::UndefinedField,
+            DiagnosticCode::UndefinedMethod,
+        ] {
+            assert!(ws.check_file_for(code_name, "lua/autorun/sh_again.lua", code));
+        }
+        assert!(!ws.check_file_for(
+            DiagnosticCode::UndefinedField,
+            "lua/autorun/sh_typo.lua",
+            &format!("{code}\nprint(child.nope)"),
+        ));
+    }
+
+    #[test]
+    fn a_field_added_to_the_base_in_another_file_reaches_the_filled_table() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        ws.def_file("lua/autorun/sh_base.lua", "BaseTable = { hp = 100 }");
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            "ChildTable = {}\nTest.Inherit(ChildTable, BaseTable)\nlocal added = ChildTable.added",
+        );
+        assert!(!ws.local_ty(file, "added").is_string());
+        ws.def_file("lua/autorun/sh_base.lua", "BaseTable = { added = \"x\" }");
+        assert!(ws.local_ty(file, "added").is_string());
+        ws.def_file("lua/autorun/sh_base.lua", "BaseTable = {}");
+        assert!(!ws.local_ty(file, "added").is_string());
     }
 }

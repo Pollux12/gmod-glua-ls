@@ -66,9 +66,10 @@ pub use dynamic_field::{
     is_pure_wildcard_registry,
 };
 pub(crate) use dynamic_field::{
-    InstalledKeyLiteral, SiteFact, decode_installed_field_name, encode_installed_boolean_key,
-    encode_installed_integer_key, encode_installed_string_key, installed_field_names_from_type,
-    installed_key_lua_type, installed_string_key_has_sentinel, is_synthetic_installed_field_name,
+    FILLING_TABLE_FIELD, InstalledKeyLiteral, SiteFact, decode_installed_field_name,
+    encode_installed_boolean_key, encode_installed_integer_key, encode_installed_string_key,
+    installed_field_names_from_type, installed_key_lua_type, installed_string_key_has_sentinel,
+    is_synthetic_installed_field_name,
 };
 pub use edit::*;
 pub use flow::*;

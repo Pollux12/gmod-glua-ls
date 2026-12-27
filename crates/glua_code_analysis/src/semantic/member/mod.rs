@@ -1237,6 +1237,25 @@ pub(crate) fn resolve_installed_dynamic_field_member_as(
     )
 }
 
+/// The table that fills the fields `prefix_type` lacks at `access_position`.
+pub(crate) fn filling_table_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    access_position: Option<TextSize>,
+) -> Option<LuaType> {
+    resolve_installed_dynamic_field_member_as(
+        db,
+        cache,
+        prefix_type,
+        &LuaMemberKey::name(crate::FILLING_TABLE_FIELD),
+        access_position,
+        false,
+    )
+    .ok()?
+    .map(|resolution| resolution.base_typ)
+}
+
 /// [`resolve_dynamic_field_member`] for a lookup that reached `prefix_type`
 /// from one of its subclasses: a class passes down only the fields written on
 /// it, not those its other subclasses' writes put there.
@@ -1793,8 +1812,12 @@ fn installed_binding_type_inner(
         }
         None => typ,
     };
-    let typ = apply_installed_rhs_access(db, &installed.binding, call_realm, typ);
-    Some(typ)
+    Some(
+        match apply_installed_rhs_access(db, &installed.binding, call_realm, typ) {
+            LuaType::Def(id) => LuaType::Ref(id),
+            typ => typ,
+        },
+    )
 }
 
 fn installed_rhs_expr(db: &DbIndex, rhs: &InFiled<TextRange>) -> Option<LuaExpr> {

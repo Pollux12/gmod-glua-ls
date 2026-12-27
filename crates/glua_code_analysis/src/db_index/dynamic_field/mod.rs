@@ -319,6 +319,9 @@ impl InstalledOwnerMap {
 
 const INSTALLED_SYNTHETIC_PREFIX: char = '\u{1}';
 
+/// The slot whose value is a table that fills the fields its owner lacks.
+pub(crate) const FILLING_TABLE_FIELD: &str = "\u{1}*";
+
 pub(crate) fn encode_installed_integer_key(value: i64) -> SmolStr {
     smol_str::format_smolstr!("{INSTALLED_SYNTHETIC_PREFIX}i:{value}")
 }
@@ -349,7 +352,7 @@ pub(crate) fn is_synthetic_installed_field_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(INSTALLED_SYNTHETIC_PREFIX) else {
         return false;
     };
-    matches!(rest, "b:0" | "b:1")
+    matches!(rest, "b:0" | "b:1" | "*")
         || rest
             .strip_prefix("i:")
             .is_some_and(|value| value.parse::<i64>().is_ok())
@@ -360,6 +363,8 @@ pub(crate) enum InstalledKeyLiteral {
     String(SmolStr),
     Integer(i64),
     Boolean(bool),
+    /// [`FILLING_TABLE_FIELD`], which stands for every key.
+    Every,
 }
 
 pub(crate) fn decode_installed_field_name(name: &str) -> InstalledKeyLiteral {
@@ -372,6 +377,7 @@ pub(crate) fn decode_installed_field_name(name: &str) -> InstalledKeyLiteral {
         match rest {
             "b:1" => return InstalledKeyLiteral::Boolean(true),
             "b:0" => return InstalledKeyLiteral::Boolean(false),
+            "*" => return InstalledKeyLiteral::Every,
             _ => return InstalledKeyLiteral::String(SmolStr::new(rest)),
         }
     }
@@ -383,6 +389,7 @@ pub(crate) fn installed_key_lua_type(name: &str) -> crate::LuaType {
         InstalledKeyLiteral::String(value) => crate::LuaType::StringConst(ArcIntern::new(value)),
         InstalledKeyLiteral::Integer(value) => crate::LuaType::IntegerConst(value),
         InstalledKeyLiteral::Boolean(value) => crate::LuaType::BooleanConst(value),
+        InstalledKeyLiteral::Every => crate::LuaType::Any,
     }
 }
 

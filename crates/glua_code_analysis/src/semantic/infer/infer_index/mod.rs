@@ -50,6 +50,7 @@ use crate::{
         member::MatchedSlots,
         member::MemberReadSite,
         member::cached_local_class_table_member_ids,
+        member::filling_table_type,
         member::find_members_with_key,
         member::get_buildin_type_map_type_id,
         member::infer_owner_raw_member_type_with_realm_cached,
@@ -1787,6 +1788,61 @@ fn join_installed_field_type(
     )
 }
 
+/// Whether the table literal `owner` stands for is the only writer of `key`.
+fn written_only_in_literal(db: &DbIndex, owner: &LuaMemberOwner, key: &LuaMemberKey) -> bool {
+    db.get_member_index()
+        .get_member_item(owner, key)
+        .is_some_and(|item| {
+            item.get_member_ids()
+                .iter()
+                .all(|id| glua_parser::LuaTableField::can_cast(id.get_syntax_id().get_kind()))
+        })
+}
+
+/// Whether the call that `table`, a literal, is written in sets `key` on it.
+fn replaced_by_enclosing_call(
+    db: &DbIndex,
+    table: &InFiled<TextRange>,
+    key: &LuaMemberKey,
+) -> bool {
+    let owner = crate::DynamicFieldOwner::Table(table.clone());
+    key.get_name().is_some_and(|name| {
+        db.has_installed_binding(&owner, name)
+            && db
+                .dynamic_field_index_for_field(&owner, name, false)
+                .installed_bindings_for_slot(&owner, name)
+                .iter()
+                .any(|(site, binding)| {
+                    !binding.conditional
+                        && !binding.deferred
+                        && !binding.fallback
+                        && site.file_id == table.file_id
+                        && site.value.contains_range(table.value)
+                })
+            && written_only_in_literal(db, &LuaMemberOwner::Element(table.clone()), key)
+    })
+}
+
+/// `index_expr`'s member on the table that fills `prefix_type`'s missing fields.
+fn infer_filling_table_member(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    index_expr: &LuaIndexMemberExpr,
+    table_member_lookup_guard: &mut TableMemberLookupGuard,
+) -> InferResult {
+    let filling = filling_table_type(db, cache, prefix_type, Some(index_expr.get_position()))
+        .ok_or(InferFailReason::FieldNotFound)?;
+    infer_member_by_member_key_with_table_guard(
+        db,
+        cache,
+        &filling,
+        index_expr.clone(),
+        &InferGuard::new(),
+        table_member_lookup_guard,
+    )
+}
+
 fn join_installed_field_type_as(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1812,6 +1868,11 @@ fn join_installed_field_type_as(
     else {
         return Ok(member_type);
     };
+    if let LuaType::TableConst(table) = prefix_type
+        && replaced_by_enclosing_call(db, table, key)
+    {
+        return Ok(installed.typ);
+    }
     let installed_type = if installed.slot_absent_without_runtime
         && legacy_field_guarantees_present_for_prefix(
             db,
@@ -2357,6 +2418,18 @@ fn infer_table_member_owner(
             );
         }
         cache.close_frame(frame);
+        if member_type.is_nil() && written_only_in_literal(db, &owner, &key) {
+            let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
+            if let Ok(filled) = infer_filling_table_member(
+                db,
+                cache,
+                &prefix_type,
+                &index_expr,
+                table_member_lookup_guard,
+            ) {
+                return Ok(filled);
+            }
+        }
         if finite_named_dynamic
             && let Some(dynamic_field) = resolve_dynamic_field_member(
                 db,
@@ -2601,6 +2674,16 @@ fn infer_table_member_owner(
                 }
 
                 return Ok(dynamic_field.typ);
+            }
+            let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
+            if let Ok(filled) = infer_filling_table_member(
+                db,
+                cache,
+                &prefix_type,
+                &index_expr,
+                table_member_lookup_guard,
+            ) {
+                return Ok(filled);
             }
             if let Some(dynamic_member_type) = infer_table_dynamic_key_member_type(
                 db,
@@ -4201,7 +4284,13 @@ fn infer_custom_type_member(
         }
     }
 
-    Err(InferFailReason::FieldNotFound)
+    infer_filling_table_member(
+        db,
+        cache,
+        &LuaType::Ref(prefix_type_id),
+        &index_expr,
+        table_member_lookup_guard,
+    )
 }
 
 /// `index_expr`'s member on `super_type` as a subclass inherits it.

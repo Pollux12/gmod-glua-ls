@@ -9,7 +9,7 @@ use crate::{
     compilation::analyzer::gmod::name_expr_resolves_to_scoped_authoring_table,
     semantic::{
         member::{
-            get_buildin_type_map_type_id, resolve_dynamic_field_member,
+            filling_table_type, get_buildin_type_map_type_id, resolve_dynamic_field_member,
             resolve_inherited_dynamic_field_member,
         },
         semantic_info::resolve_global_decl_id,
@@ -367,13 +367,29 @@ fn infer_member_semantic_decl_by_member_key(
     match &prefix_type {
         LuaType::TableConst(id) => {
             let owner = LuaMemberOwner::Element(id.clone());
-            Ok(infer_table_member_semantic_decl(
+            if let Some(own) = infer_table_member_semantic_decl(
                 db,
                 cache,
                 owner,
                 member_key,
                 member_access_position,
-            ))
+            ) {
+                return Ok(Some(own));
+            }
+            let Some(next_guard) = semantic_guard.next_level() else {
+                return Ok(None);
+            };
+            match filling_table_type(db, cache, prefix_type, member_access_position) {
+                Some(filling) => infer_member_semantic_decl_by_member_key(
+                    db,
+                    cache,
+                    &filling,
+                    member_key,
+                    member_access_position,
+                    next_guard,
+                ),
+                None => Ok(None),
+            }
         }
         LuaType::String | LuaType::Io | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
             let Some(decl_id) = get_buildin_type_map_type_id(prefix_type) else {
