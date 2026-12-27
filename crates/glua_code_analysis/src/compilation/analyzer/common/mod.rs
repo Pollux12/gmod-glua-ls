@@ -1,7 +1,7 @@
 use glua_parser::{
-    BinaryOperator, LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaElseIfClauseStat,
-    LuaExpr, LuaForRangeStat, LuaIfStat, LuaLiteralToken, LuaRepeatStat, LuaSyntaxNode,
-    LuaWhileStat, UnaryOperator,
+    BinaryOperator, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaBlock, LuaCallArgList, LuaCallExpr,
+    LuaElseClauseStat, LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaIfStat, LuaLiteralToken,
+    LuaRepeatStat, LuaSyntaxNode, LuaWhileStat, UnaryOperator,
 };
 use rowan::{TextRange, TextSize};
 
@@ -136,6 +136,54 @@ pub(super) fn static_truthiness(expr: &LuaExpr) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+/// Whether a condition written as a constant keeps `node` from ever running.
+pub(crate) fn in_dead_code(node: &LuaSyntaxNode) -> bool {
+    let truth = |cond: Option<LuaExpr>| cond.as_ref().and_then(static_truthiness);
+    std::iter::successors(Some(node.clone()), |node| node.parent()).any(|node| {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if let Some(binary) = LuaBinaryExpr::cast(parent.clone()) {
+            let skipping = match binary.get_op_token().map(|token| token.get_op()) {
+                Some(BinaryOperator::OpAnd) => false,
+                Some(BinaryOperator::OpOr) => true,
+                _ => return false,
+            };
+            return binary.get_exprs().is_some_and(|(left, right)| {
+                right.syntax() == &node && static_truthiness(&left) == Some(skipping)
+            });
+        }
+        if !LuaBlock::can_cast(node.kind().into()) {
+            return false;
+        }
+        if let Some(stat) = LuaIfStat::cast(parent.clone()) {
+            return truth(stat.get_condition_expr()) == Some(false);
+        }
+        if let Some(stat) = LuaWhileStat::cast(parent.clone()) {
+            return truth(stat.get_condition_expr()) == Some(false);
+        }
+        if !LuaElseIfClauseStat::can_cast(parent.kind().into())
+            && !LuaElseClauseStat::can_cast(parent.kind().into())
+        {
+            return false;
+        }
+        LuaElseIfClauseStat::cast(parent.clone())
+            .is_some_and(|clause| truth(clause.get_condition_expr()) == Some(false))
+            || parent
+                .parent()
+                .and_then(LuaIfStat::cast)
+                .is_some_and(|stat| {
+                    truth(stat.get_condition_expr()) == Some(true)
+                        || stat
+                            .get_else_if_clause_list()
+                            .take_while(|branch| {
+                                branch.get_position() < parent.text_range().start()
+                            })
+                            .any(|branch| truth(branch.get_condition_expr()) == Some(true))
+                })
+    })
 }
 
 /// Whether `expr` in tail position can expand to fill extra assignment slots:

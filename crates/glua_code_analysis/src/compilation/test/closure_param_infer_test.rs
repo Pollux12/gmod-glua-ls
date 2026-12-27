@@ -2341,7 +2341,7 @@ mod test {
     }
 
     #[test]
-    fn review121_based_enums_and_shared_aliases_keep_proven_truthiness() {
+    fn review121_enums_and_shared_aliases_keep_proven_truthiness() {
         let mut ws = VirtualWorkspace::new();
         let file = ws.def(
             r#"
@@ -2736,6 +2736,50 @@ mod test {
         ws.def_file(caller, source);
         assert_eq!(ws.local_ty(targets, "accepted"), LuaType::Integer);
         assert_eq!(ws.local_ty(targets, "handled"), LuaType::String);
+    }
+
+    #[test]
+    fn a_local_functions_dead_calls_type_it_only_when_it_is_dead_too() {
+        let mut ws = VirtualWorkspace::new();
+        let path = "lua/autorun/sh_local_dead_calls.lua";
+        let source = r#"
+            ---@param callback fun(payload: string)
+            local function Register(callback) end
+            local function Handle(payload) local handled = payload end
+            Register(Handle)
+            if false then Handle(42) end
+
+            local function Accept(value) local accepted = value end
+            Accept(1)
+            local skipped = false and Accept("and")
+            local taken = true or Accept("or")
+            local reached = true and false or Accept(true)
+
+            if false then
+                local function Disabled(value) local disabled = value end
+                Disabled("kept")
+            end
+        "#;
+        let file = ws.def_file(path, source);
+        assert_eq!(ws.local_ty(file, "handled"), LuaType::String);
+        assert_eq!(
+            ws.local_ty(file, "accepted"),
+            LuaType::from_inferred_vec(vec![LuaType::IntegerConst(1), LuaType::BooleanConst(true)])
+        );
+        assert_eq!(
+            ws.local_ty(file, "disabled"),
+            LuaType::StringConst(smol_str::SmolStr::new("kept").into())
+        );
+        ws.def_file(
+            path,
+            &source.replace("if false then Handle", "if true then Handle"),
+        );
+        assert_eq!(
+            ws.local_ty(file, "handled"),
+            LuaType::from_inferred_vec(vec![LuaType::IntegerConst(42), LuaType::String])
+        );
+        ws.def_file(path, source);
+        assert_eq!(ws.local_ty(file, "handled"), LuaType::String);
     }
 
     #[test]

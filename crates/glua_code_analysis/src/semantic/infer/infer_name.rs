@@ -21,7 +21,7 @@ use crate::{
             detect_file_gamemode_scope, get_scripted_class_type_decl_id,
             name_expr_resolves_to_scoped_authoring_table,
         },
-        infer_for_range_iter_expr_func, is_bound_setmetatable_call,
+        in_dead_code, infer_for_range_iter_expr_func, is_bound_setmetatable_call,
     },
     db_index::{DbIndex, LuaDeclOrMemberId, LuaSignature, LuaSignatureId},
     infer_node_semantic_decl,
@@ -1803,19 +1803,27 @@ fn find_local_function_call_sites(
     let mut cells = decl_refs.cells.clone();
     cells.sort_by_key(|cell| cell.range.start());
 
+    let element_at = |range| {
+        let tree = db.get_vfs().syntax_tree_around(&file_id, range)?;
+        Some(tree.get_red_root().covering_element(range))
+    };
+    // A function that never runs either is still typed by its callers.
+    let in_dead_function = std::cell::LazyCell::new(|| {
+        element_at(TextRange::empty(target_decl_id.position))
+            .and_then(|name| name.parent())
+            .is_some_and(|name| in_dead_code(&name))
+    });
     cells
         .into_iter()
         .filter_map(|cell| {
-            db.get_vfs()
-                .syntax_tree_around(&file_id, cell.range)?
-                .get_red_root()
-                .covering_element(cell.range)
+            element_at(cell.range)?
                 .ancestors()
                 .find_map(LuaNameExpr::cast)
                 .filter(|name_expr| name_expr.get_range() == cell.range)
         })
         .filter_map(|name_expr| name_expr.get_parent::<LuaCallExpr>())
         .filter(|call_expr| matches!(call_expr.get_prefix_expr(), Some(LuaExpr::NameExpr(_))))
+        .filter(|call_expr| !in_dead_code(call_expr.syntax()) || *in_dead_function)
         .map(|call_expr| call_expr.get_syntax_id())
         .collect()
 }
