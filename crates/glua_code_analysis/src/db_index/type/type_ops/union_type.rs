@@ -1014,9 +1014,7 @@ mod union_shortcut_tests {
             0 => LuaType::Integer,
             _ => LuaType::String,
         };
-        LuaObjectType::new(vec![(held, field)])
-            .with_holders(vec![table.into()])
-            .into()
+        LuaType::from(LuaObjectType::new(vec![(held, field)])).with_holders(vec![table.into()])
     }
 
     fn sample(pick: u64) -> LuaType {

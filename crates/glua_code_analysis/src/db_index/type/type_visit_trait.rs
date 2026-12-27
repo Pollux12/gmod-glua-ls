@@ -11,6 +11,13 @@ impl LuaType {
     pub(crate) fn visit_type_identities(&self, f: &mut impl FnMut(&LuaType)) {
         self.visit_type(&mut |typ| {
             f(typ);
+            for table in typ
+                .get_holders()
+                .iter()
+                .filter_map(LuaMemberOwner::get_element_range)
+            {
+                f(&LuaType::TableConst(table.clone()));
+            }
             match typ {
                 LuaType::Instance(instance) => instance.get_base().visit_type_identities(f),
                 LuaType::DocAttribute(attribute) => {
@@ -41,13 +48,6 @@ impl LuaType {
                         if let crate::LuaMemberKey::ExprType(typ) = key {
                             typ.visit_type_identities(f);
                         }
-                    }
-                    for table in object
-                        .get_holders()
-                        .iter()
-                        .filter_map(LuaMemberOwner::get_element_range)
-                    {
-                        f(&LuaType::TableConst(table.clone()));
                     }
                 }
                 LuaType::Conditional(conditional) => {

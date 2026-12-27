@@ -20,7 +20,9 @@ use crate::{
     DbIndex, FileId, InFiled, LuaDeclId, LuaDeclSourceKey, LuaMemberId, LuaMemberOwner,
     LuaSignatureId,
 };
-pub(crate) use copied_record::{copy_member, merge_copies, merge_copies_among, yield_member};
+pub(crate) use copied_record::{
+    copy_member, hold_in_call, holds_by_value, merge_copies, merge_copies_among, yield_member,
+};
 use flagset::FlagSet;
 pub use generic_param::GenericParam;
 use glua_parser::{LuaAstNode, LuaCallExpr, LuaSyntaxId, LuaSyntaxKind};
@@ -329,6 +331,28 @@ fn remap_generic_params(
 /// propagates out of every nested arm: a holder of a lost identity keeps its
 /// stored value and its owning file is dirtied instead.
 pub fn remap_identities_in_type(typ: &LuaType, remap: &crate::FileRemap) -> TypeRemapResult {
+    let parts = remap_identities_in_parts(typ, remap);
+    if parts.lost || typ.get_holders().is_empty() {
+        return parts;
+    }
+    let mut holders = typ.get_holders().to_vec();
+    for holder in &mut holders {
+        if let LuaMemberOwner::Element(range) = holder {
+            match remap.table_range(range) {
+                crate::Remap::Moved(moved) => *range = moved,
+                crate::Remap::Unrelated => {}
+                crate::Remap::Lost => return TypeRemapResult::lost(),
+            }
+        }
+    }
+    if parts.typ.is_none() && holders == typ.get_holders() {
+        return TypeRemapResult::unchanged();
+    }
+    let typ = parts.typ.unwrap_or_else(|| typ.clone());
+    TypeRemapResult::moved(typ.with_holders(holders))
+}
+
+fn remap_identities_in_parts(typ: &LuaType, remap: &crate::FileRemap) -> TypeRemapResult {
     match typ {
         LuaType::Signature(old) => match remap.signature_id(*old) {
             crate::Remap::Moved(new) if new != *old => {
@@ -444,27 +468,11 @@ pub fn remap_identities_in_type(typ: &LuaType, remap: &crate::FileRemap) -> Type
                 }
                 new_index_access.push((nk, nv));
             }
-            let mut new_holders = Vec::with_capacity(obj.get_holders().len());
-            for holder in obj.get_holders() {
-                let LuaMemberOwner::Element(table) = holder else {
-                    new_holders.push(holder.clone());
-                    continue;
-                };
-                match remap.table_range(table) {
-                    crate::Remap::Moved(moved) => {
-                        changed |= moved != *table;
-                        new_holders.push(moved.into());
-                    }
-                    crate::Remap::Unrelated => new_holders.push(holder.clone()),
-                    crate::Remap::Lost => lost = true,
-                }
-            }
             if lost {
                 TypeRemapResult::lost()
             } else if changed {
                 TypeRemapResult::moved(LuaType::Object(Arc::new(
-                    crate::LuaObjectType::new_with_fields(new_fields, new_index_access)
-                        .with_holders(new_holders),
+                    crate::LuaObjectType::new_with_fields(new_fields, new_index_access),
                 )))
             } else {
                 TypeRemapResult::unchanged()
@@ -481,7 +489,7 @@ pub fn remap_identities_in_type(typ: &LuaType, remap: &crate::FileRemap) -> Type
         ),
         LuaType::TableGeneric(params) => TypeRemapResult::from_child_list(
             remap_child_types(params.iter(), remap),
-            |new_params| LuaType::TableGeneric(Arc::new(new_params)),
+            |new_params| crate::LuaTableGenericType::new(new_params).into(),
         ),
         LuaType::DocFunction(func) => {
             let mut changed = false;

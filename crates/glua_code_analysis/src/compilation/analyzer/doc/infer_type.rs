@@ -18,7 +18,7 @@ use crate::{
     db_index::{
         AnalyzeError, LuaAliasCallType, LuaConditionalType, LuaFunctionType, LuaGenericType,
         LuaIndexAccessKey, LuaIntersectionType, LuaMappedType, LuaObjectType, LuaStringTplType,
-        LuaTupleType, LuaType,
+        LuaTableGenericType, LuaTupleType, LuaType,
     },
 };
 
@@ -295,7 +295,7 @@ fn infer_special_generic_type(
                     types.push(param_type);
                 }
             }
-            return Some(LuaType::TableGeneric(types.into()));
+            return Some(LuaTableGenericType::new(types).into());
         }
         "namespace" => {
             let first_doc_param_type = generic_type.get_generic_types()?.get_types().next()?;

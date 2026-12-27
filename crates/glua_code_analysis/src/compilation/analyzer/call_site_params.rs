@@ -3153,11 +3153,7 @@ fn snapshot_callback_table_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> 
             (!member_type.is_never()).then_some((key, member_type))
         })
         .collect();
-    Some(
-        LuaObjectType::new_with_fields(fields, Vec::new())
-            .with_holders(holders)
-            .into(),
-    )
+    Some(LuaType::from(LuaObjectType::new_with_fields(fields, Vec::new())).with_holders(holders))
 }
 
 fn call_arg_to_param_index(

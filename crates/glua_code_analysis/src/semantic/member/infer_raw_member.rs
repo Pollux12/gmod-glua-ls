@@ -784,7 +784,7 @@ fn infer_array_raw_member_type(
 
 fn infer_table_generic_raw_member_type(
     db: &DbIndex,
-    table_params: &Arc<Vec<LuaType>>,
+    table_params: &[LuaType],
     member_key: &LuaMemberKey,
 ) -> RawGetMemberTypeResult {
     if table_params.len() != 2 {

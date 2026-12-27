@@ -940,9 +940,7 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
         let Some(member_map) = get_member_map(db, value) else {
             continue;
         };
-        if let LuaType::Object(object) = value {
-            holders.extend_from_slice(object.get_holders());
-        }
+        holders.extend_from_slice(value.get_holders());
         let mut present_keys = HashSet::default();
         for (key, member_infos) in member_map.iter() {
             if matches!(key, LuaMemberKey::None) || member_infos.is_empty() {
@@ -985,11 +983,10 @@ fn try_compact_record_values(db: &DbIndex, values: &[LuaType]) -> Option<LuaType
         })
         .collect::<BTreeMap<_, _>>();
 
-    Some(LuaType::Object(
-        LuaObjectType::new_with_fields(object_fields, Vec::new())
-            .with_holders(holders)
-            .into(),
-    ))
+    Some(
+        LuaType::from(LuaObjectType::new_with_fields(object_fields, Vec::new()))
+            .with_holders(holders),
+    )
 }
 
 fn is_record_like_value_type(value: &LuaType) -> bool {

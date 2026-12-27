@@ -95,7 +95,7 @@ fn nested_types(inner: LuaType) -> Vec<LuaType> {
             vec![(inner.clone(), inner.clone())],
         ))),
         LuaType::TableOf(Box::new(inner.clone())),
-        LuaType::TableGeneric(Arc::new(vec![LuaType::String, inner.clone()])),
+        crate::LuaTableGenericType::new(vec![LuaType::String, inner.clone()]).into(),
         LuaType::Array(Arc::new(LuaArrayType::from_base_type(inner.clone()))),
         LuaType::Tuple(Arc::new(LuaTupleType::new(
             vec![inner.clone()],
@@ -141,10 +141,10 @@ fn identities() -> Vec<LuaType> {
             LuaType::Table,
             range.clone(),
         ))),
-        LuaType::Object(Arc::new(
-            LuaObjectType::new_with_fields(BTreeMap::new(), vec![])
-                .with_holders(vec![range.into()]),
-        )),
+        LuaType::from(LuaObjectType::new_with_fields(BTreeMap::new(), vec![]))
+            .with_holders(vec![range.clone().into()]),
+        LuaType::Array(LuaArrayType::from_base_type(LuaType::Integer).into())
+            .with_holders(vec![range.into()]),
     ]
 }
 
@@ -232,7 +232,7 @@ fn table_merges_preserve_precise_components() {
             BTreeMap::new(),
             vec![(LuaType::String, LuaType::Number)],
         ))),
-        LuaType::TableGeneric(Arc::new(vec![LuaType::String, LuaType::Number])),
+        crate::LuaTableGenericType::new(vec![LuaType::String, LuaType::Number]).into(),
         LuaType::TableOf(Box::new(LuaType::Ref(LuaTypeDeclId::global("Entity")))),
         LuaType::TableConst(InFiled::new(
             FileId::new(1),
