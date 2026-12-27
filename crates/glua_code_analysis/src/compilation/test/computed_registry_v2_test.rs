@@ -2328,6 +2328,34 @@ Registry.Add("gun", { damage = 5 })
     }
 
     #[test]
+    fn a_named_write_reaches_the_table_beside_a_forwarded_computed_one() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_forward.lua",
+            r#"local T = {}
+local function Put(t, k, v) t[k] = v end
+local function Mark(t, v) t.marked = v end
+local function Middle(t, k, v)
+    Put(t, "fixed", v)
+    Mark(t, v)
+    t[k] = v
+end
+local function Outer(k, v) Middle(T, k, v) end
+Outer("other", 17)
+local fixed = T.fixed
+local marked = T.marked
+Data = {}
+Mark(Data, 17)
+local global = Data.marked
+"#,
+        );
+        for name in ["fixed", "marked", "global"] {
+            let typ = ws.local_ty(file, name);
+            assert!(type_contains_integer_literal(&typ, 17), "{name}: {typ:?}");
+        }
+    }
+
+    #[test]
     fn a_table_that_may_not_be_stored_has_nothing_written_through_the_slot() {
         let mut ws = workspace();
         let file = ws.def_file(

@@ -1260,14 +1260,9 @@ fn collect_installed_site_bindings(
                 &signature,
                 &effect.receiver,
             );
-            let fallback = effect.key.is_fixed()
-                && matches!(
-                    effect.receiver,
-                    function_summary::InstallerReceiver::Param { .. }
-                );
             // A class takes the field from the write in the function's body.
-            if fallback {
-                owners.retain(|owner| matches!(owner, crate::DynamicFieldOwner::Table(_)));
+            if effect.on_passed_table {
+                owners.retain(|owner| !matches!(owner, crate::DynamicFieldOwner::Type(_)));
             }
             if owners.is_empty() {
                 continue;
@@ -1427,7 +1422,7 @@ fn collect_installed_site_bindings(
                             prior_element,
                             conditional,
                             deferred: false,
-                            fallback,
+                            fallback: effect.on_passed_table,
                             forwarding: effect.forwarding.clone(),
                         },
                     ));

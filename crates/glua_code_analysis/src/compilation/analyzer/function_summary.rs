@@ -179,6 +179,9 @@ pub(crate) struct InstallerEffect {
     pub(crate) key: InstallerKeySource,
     pub(crate) rhs: InstallerRhsSource,
     pub(crate) conditional: bool,
+    /// Whether it writes a fixed key of a parameter, whatever table the callers
+    /// of the function pass there.
+    pub(crate) on_passed_table: bool,
     pub(crate) forwarding: Vec<crate::InFiled<TextRange>>,
     pub(crate) chain: Vec<LuaSignatureId>,
     pub(crate) nested: Vec<NestedInstallerEffect>,
@@ -192,6 +195,7 @@ impl Hash for InstallerEffect {
         self.key.hash(state);
         self.rhs.hash(state);
         self.conditional.hash(state);
+        self.on_passed_table.hash(state);
         self.forwarding.hash(state);
         self.chain.hash(state);
         self.nested.hash(state);
@@ -278,6 +282,7 @@ impl InstallerSummary {
                 effect.key.clone(),
                 effect.rhs.clone(),
                 effect.conditional,
+                effect.on_passed_table,
                 effect.forwarding.len(),
                 effect.nested.len(),
             )
@@ -309,6 +314,7 @@ impl InstallerSummary {
             effect.key.hash(&mut hasher);
             hash_installer_rhs(&effect.rhs, &mut hasher);
             effect.conditional.hash(&mut hasher);
+            effect.on_passed_table.hash(&mut hasher);
             effect.forwarding.len().hash(&mut hasher);
             let mut nested = effect.nested.iter().collect::<Vec<_>>();
             nested.sort_by_key(|entry| {
@@ -1154,13 +1160,6 @@ fn compose_forwarded_summary(
         ) else {
             continue;
         };
-        // The call itself gives any other table it passes its named fields.
-        if effect.key.is_fixed()
-            && matches!(effect.receiver, InstallerReceiver::Param { .. })
-            && !matches!(receiver, InstallerReceiver::Param { .. })
-        {
-            continue;
-        }
         let Some(key) = map_forward_key(
             extractor,
             &effect.key,
@@ -1194,6 +1193,7 @@ fn compose_forwarded_summary(
             key,
             rhs,
             conditional: effect.conditional || call_conditional,
+            on_passed_table: effect.on_passed_table,
             forwarding,
             chain,
             nested: Vec::new(),
@@ -1703,6 +1703,7 @@ impl<'a> InstallerExtractor<'a> {
             ordinal: self.ordinal,
             receiver: receiver.clone(),
             lhs: crate::InFiled::new(self.file_id, index_expr.get_range()),
+            on_passed_table: key.is_fixed() && matches!(receiver, InstallerReceiver::Param { .. }),
             key,
             rhs,
             conditional,
