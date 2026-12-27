@@ -36,6 +36,24 @@ mod test {
             ("do local module = 1; module = nil end", "", true),
             ("module = function() end", "", false),
             ("function module() end", "", false),
+            ("local function clear() module = nil end", "", true),
+            ("local function clear() module = nil end clear()", "", false),
+            (
+                "local clear = function() module = nil end pcall(clear)",
+                "",
+                false,
+            ),
+            (
+                "local function clear() module = nil end local function run() clear() end",
+                "run()",
+                true,
+            ),
+            (
+                "local function clear() module = nil end local function run() clear() end run()",
+                "",
+                false,
+            ),
+            ("function Clear() module = nil end", "", false),
         ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
             let mut emmyrc = Emmyrc::default();

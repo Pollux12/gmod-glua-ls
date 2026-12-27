@@ -164,16 +164,17 @@ impl FileReferenceBatch {
         self.references_to_decl.get(range).copied()
     }
 
-    pub(crate) fn has_decl_write_before(&self, decl: LuaDeclId, position: TextSize) -> bool {
+    /// The references to `decl` collected so far that start before `position`.
+    pub(crate) fn decl_references_before(
+        &self,
+        decl: LuaDeclId,
+        position: TextSize,
+    ) -> impl Iterator<Item = &DeclReferenceCell> {
         self.decl_references
             .get(&decl)
-            .is_some_and(|(cells, mutable)| {
-                *mutable
-                    && cells.iter().any(|cell| {
-                        let start = cell.range.start();
-                        cell.is_write && decl.position < start && start < position
-                    })
-            })
+            .into_iter()
+            .flat_map(|(cells, _)| cells)
+            .filter(move |cell| cell.range.start() < position)
     }
 
     /// Takes out what the batch files under names. Runs once the file's

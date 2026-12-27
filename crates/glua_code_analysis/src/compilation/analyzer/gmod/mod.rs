@@ -2100,7 +2100,10 @@ pub(super) fn named_function(file_id: FileId, closure: &LuaClosureExpr) -> Optio
 ///
 /// A declaration is identified by the position of its declared name, so the two
 /// local binding forms yield it without a lookup.
-fn closure_local_decl_id(file_id: FileId, closure: &LuaClosureExpr) -> Option<LuaDeclId> {
+pub(super) fn closure_local_decl_id(
+    file_id: FileId,
+    closure: &LuaClosureExpr,
+) -> Option<LuaDeclId> {
     if let Some(local_func_stat) = closure.get_parent::<LuaLocalFuncStat>() {
         return Some(LuaDeclId::new(
             file_id,

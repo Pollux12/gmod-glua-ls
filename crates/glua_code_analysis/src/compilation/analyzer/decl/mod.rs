@@ -10,10 +10,14 @@ use crate::db_index::{
     DbIndex, FileReferenceBatch, GmodScopedClassInfo, LegacyModuleEnv, LuaScopeKind, NamedFunction,
 };
 
-use super::{ScriptedScopes, common::estimate_file_index_entries, gmod::named_function};
+use super::{
+    ScriptedScopes,
+    common::estimate_file_index_entries,
+    gmod::{closure_local_decl_id, named_function},
+};
 use glua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaBlock, LuaChunk, LuaFuncStat, LuaNameExpr, LuaSyntaxKind,
-    LuaVarExpr,
+    LuaAssignStat, LuaAst, LuaAstNode, LuaBlock, LuaChunk, LuaClosureExpr, LuaFuncStat,
+    LuaNameExpr, LuaSyntaxKind, LuaVarExpr,
 };
 use rowan::{TextRange, TextSize, WalkEvent};
 
@@ -437,12 +441,50 @@ impl<'a> DeclAnalyzer<'a> {
     }
 
     /// Only for a direct module statement of the chunk. The walk has already
-    /// recorded writes to this exact local binding before the call.
+    /// recorded the references to this exact local binding before the call.
     pub fn localises_global_at_module_call(&self, decl: &LuaDecl, position: TextSize) -> bool {
         self.initialises_from_same_global(decl)
             && !self
                 .references
-                .has_decl_write_before(decl.get_id(), position)
+                .decl_references_before(decl.get_id(), position)
+                .any(|cell| {
+                    cell.is_write
+                        && cell.range.start() > decl.get_position()
+                        && self.may_run_before(cell.range, position, &mut FxHashSet::default())
+                })
+    }
+
+    /// Whether the chunk can have run the code at `range` by the time it
+    /// reaches `position`. The body of a local function runs only by way of a
+    /// read of that function; `followed` holds the functions already looked at.
+    fn may_run_before(
+        &self,
+        range: TextRange,
+        position: TextSize,
+        followed: &mut FxHashSet<LuaDeclId>,
+    ) -> bool {
+        let Some(closure) = self
+            .root
+            .syntax()
+            .covering_element(range)
+            .ancestors()
+            .filter_map(LuaClosureExpr::cast)
+            .last()
+        else {
+            return true;
+        };
+        let Some(function) = closure_local_decl_id(self.get_file_id(), &closure) else {
+            return true;
+        };
+        followed.insert(function)
+            && self
+                .references
+                .decl_references_before(function, position)
+                .any(|cell| {
+                    !cell.is_write
+                        && !closure.get_range().contains_range(cell.range)
+                        && self.may_run_before(cell.range, position, followed)
+                })
     }
 
     fn initialises_from_same_global(&self, decl: &LuaDecl) -> bool {
