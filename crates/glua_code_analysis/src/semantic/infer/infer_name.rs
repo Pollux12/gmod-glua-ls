@@ -1874,7 +1874,8 @@ fn can_call_arg_drive_local_param_inference(
     }
 
     if is_mutable_local_name_arg(db, file_id, arg) {
-        return false;
+        return param_arg_decl(db, file_id, arg).is_none()
+            && matches!(arg, LuaExpr::NameExpr(name) if declared_local_type(db, file_id, name).is_some());
     }
 
     param_arg_decl(db, file_id, arg).is_none_or(

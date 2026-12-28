@@ -2576,6 +2576,12 @@ end
                 paint(vehicle)
                 local colour = vehicle.colour
 
+                local function wash(ent) local washed = ent end
+                ---@type Vehicle
+                local other
+                other = vehicle
+                wash(other)
+
                 local function count(index) local counted = index end
                 for i = 1, 3 do count(i) end
             "#,
@@ -2585,6 +2591,8 @@ end
             5
         ));
         assert_eq!(ws.local_ty(file, "counted"), LuaType::Integer);
+        let washed = ws.local_ty(file, "washed");
+        assert_eq!(ws.humanize_type(washed), "Vehicle");
         assert!(undefined_fields(&mut ws, file).is_empty());
     }
 
