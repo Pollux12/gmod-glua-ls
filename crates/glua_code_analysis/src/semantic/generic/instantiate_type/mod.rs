@@ -230,10 +230,13 @@ fn instantiate_function(
     let mut is_variadic = doc_func.is_variadic();
 
     let mut new_params = Vec::new();
-    for origin_param in tpl_func_params.iter() {
+    let mut optional_params = Vec::new();
+    for (idx, origin_param) in tpl_func_params.iter().enumerate() {
+        optional_params.resize(new_params.len(), false);
         let origin_param_type = if let Some(ty) = &origin_param.1 {
             ty
         } else {
+            optional_params.push(doc_func.is_param_optional(idx));
             new_params.push((origin_param.0.clone(), None));
             continue;
         };
@@ -335,6 +338,7 @@ fn instantiate_function(
             },
             _ => {
                 let new_type = instantiate_type_generic(db, origin_param_type, substitutor);
+                optional_params.push(doc_func.is_param_optional(idx));
                 new_params.push((origin_param.0.clone(), Some(new_type)));
             }
         }
@@ -367,7 +371,7 @@ fn instantiate_function(
             new_params,
             inst_ret_type,
         )
-        .with_optional_params(doc_func.get_optional_params().to_vec())
+        .with_optional_params(optional_params)
         .into(),
     )
 }

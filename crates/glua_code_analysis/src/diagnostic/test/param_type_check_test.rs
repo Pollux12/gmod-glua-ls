@@ -1466,6 +1466,38 @@ mod test {
     }
 
     #[test]
+    fn an_optional_param_after_an_expanded_pack_leaves_the_pack_required() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.strict.allow_nullable_as_non_nullable = false;
+        ws.update_emmyrc(emmyrc);
+        for (call, accepted) in [
+            ("wrapped(1, 2)", true),
+            ("wrapped(1, 2, nil)", true),
+            ("wrapped(1, nil, 'x')", false),
+        ] {
+            let code = format!(
+                r#"
+                ---@generic T
+                ---@param cb fun(...: T...)
+                ---@return fun(...: T..., tail?: string)
+                local function wrap(cb) end
+                ---@param a integer
+                ---@param b integer
+                local function two(a, b) end
+                local wrapped = wrap(two)
+                {call}
+                "#
+            );
+            assert_eq!(
+                ws.check_code_for(DiagnosticCode::ParamTypeMismatch, &code),
+                accepted,
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
     fn a_defaulted_param_accepts_nil_and_still_checks_other_values() {
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = Emmyrc::default();
