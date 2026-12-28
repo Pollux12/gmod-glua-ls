@@ -16,7 +16,7 @@ use crate::{
 use glua_parser::{LuaAstNode, LuaTableExpr};
 use rowan::NodeOrToken;
 
-use super::{GenericParam, TypeOps, type_decl::LuaTypeDeclId};
+use super::{GenericParam, TypeOps, type_decl::LuaTypeDeclId, type_hash::hash_type_content};
 
 #[derive(Debug, Clone)]
 pub enum LuaType {
@@ -147,7 +147,7 @@ impl Eq for LuaType {}
 impl Hash for LuaType {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         if crate::db_index::derivation::fingerprinting() {
-            self.hash_content(state);
+            hash_type_content(self, state);
         } else {
             self.hash_summary(state);
         }
@@ -235,7 +235,7 @@ impl LuaType {
     /// Hashes everything the type holds, for fingerprints: the ordinary hash
     /// summarizes composite types (field counts, arities) to stay cheap as a
     /// map key, which would let two different values fingerprint alike.
-    fn hash_content<H: std::hash::Hasher>(&self, state: &mut H) {
+    pub(super) fn hash_content<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
             LuaType::FloatConst(value) => (17, value.to_bits()).hash(state),
@@ -523,32 +523,6 @@ impl LuaType {
         matches!(self, LuaType::Global)
     }
 
-    pub fn contain_tpl(&self) -> bool {
-        match self {
-            LuaType::Array(base) => base.contain_tpl(),
-            LuaType::Call(base) => base.contain_tpl(),
-            LuaType::Tuple(base) => base.contain_tpl(),
-            LuaType::DocFunction(base) => base.contain_tpl(),
-            LuaType::Object(base) => base.contain_tpl(),
-            LuaType::Union(base) => base.contain_tpl(),
-            LuaType::Intersection(base) => base.contain_tpl(),
-            LuaType::MergedTable(base) => base.contain_tpl(),
-            LuaType::Generic(base) => base.contain_tpl(),
-            LuaType::Variadic(multi) => multi.contain_tpl(),
-            LuaType::TableGeneric(params) => params.iter().any(|p| p.contain_tpl()),
-            LuaType::Variadic(inner) => inner.contain_tpl(),
-            LuaType::TplRef(_) => true,
-            LuaType::StrTplRef(_) => true,
-            LuaType::ConstTplRef(_) => true,
-            LuaType::SelfInfer => true,
-            LuaType::MultiLineUnion(inner) => inner.contain_tpl(),
-            LuaType::TypeGuard(inner) => inner.contain_tpl(),
-            LuaType::Conditional(inner) => inner.contain_tpl(),
-            LuaType::Mapped(_) => true,
-            _ => false,
-        }
-    }
-
     pub fn is_namespace(&self) -> bool {
         matches!(self, LuaType::Namespace(_))
     }
@@ -655,37 +629,6 @@ impl LuaType {
     }
 }
 
-impl TypeVisitTrait for LuaType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        f(self);
-        match self {
-            LuaType::Array(base) => base.visit_type(f),
-            LuaType::Call(base) => base.visit_type(f),
-            LuaType::Tuple(base) => base.visit_type(f),
-            LuaType::DocFunction(base) => base.visit_type(f),
-            LuaType::Object(base) => base.visit_type(f),
-            LuaType::Union(base) => base.visit_type(f),
-            LuaType::Intersection(base) => base.visit_type(f),
-            LuaType::MergedTable(base) => base.visit_type(f),
-            LuaType::Generic(base) => base.visit_type(f),
-            LuaType::Variadic(multi) => multi.visit_type(f),
-            LuaType::TableGeneric(params) => {
-                for param in params.iter() {
-                    param.visit_type(f);
-                }
-            }
-            LuaType::MultiLineUnion(inner) => inner.visit_type(f),
-            LuaType::TypeGuard(inner) => inner.visit_type(f),
-            LuaType::Conditional(inner) => inner.visit_type(f),
-            LuaType::TableOf(inner) => inner.visit_type(f),
-            _ => {}
-        }
-    }
-}
-
 /// What a type that holds others by value was copied from: the owners of
 /// members a record in it was copied from, and the calls that put a value they
 /// were given inside it.
@@ -741,13 +684,8 @@ pub struct LuaTupleType {
 }
 
 impl TypeVisitTrait for LuaTupleType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for ty in &self.types {
-            ty.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.types.iter().any(is_wanted)
     }
 }
 
@@ -799,10 +737,6 @@ impl LuaTupleType {
 
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
-    }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.types.iter().any(|t| t.contain_tpl())
     }
 
     pub fn cast_down_array_base(&self, db: &DbIndex) -> LuaType {
@@ -952,16 +886,9 @@ pub struct LuaFunctionType {
 }
 
 impl TypeVisitTrait for LuaFunctionType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for (_, t) in &self.params {
-            if let Some(t) = t {
-                t.visit_type(f);
-            }
-        }
-        self.ret.visit_type(f);
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        let mut params = self.params.iter().filter_map(|(_, typ)| typ.as_ref());
+        params.any(&mut *is_wanted) || is_wanted(&self.ret)
     }
 }
 
@@ -1042,13 +969,6 @@ impl LuaFunctionType {
         VariadicType::Base(self.ret.clone())
     }
 
-    pub fn contain_tpl(&self) -> bool {
-        self.params
-            .iter()
-            .any(|(_, t)| t.as_ref().is_some_and(|t| t.contain_tpl()))
-            || self.ret.contain_tpl()
-    }
-
     pub fn contain_self(&self) -> bool {
         self.is_colon_define
             || self
@@ -1115,17 +1035,12 @@ pub struct LuaObjectType {
 }
 
 impl TypeVisitTrait for LuaObjectType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for t in self.fields.values() {
-            t.visit_type(f);
-        }
-        for (key, value_type) in &self.index_access {
-            key.visit_type(f);
-            value_type.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.fields.values().any(&mut *is_wanted)
+            || self
+                .index_access
+                .iter()
+                .any(|(key, value)| is_wanted(key) || is_wanted(value))
     }
 }
 
@@ -1171,14 +1086,6 @@ impl LuaObjectType {
 
     pub fn get_field(&self, key: &LuaMemberKey) -> Option<&LuaType> {
         self.fields.get(key)
-    }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.fields.values().any(|t| t.contain_tpl())
-            || self
-                .index_access
-                .iter()
-                .any(|(k, v)| k.contain_tpl() || v.contain_tpl())
     }
 
     pub fn cast_down_array_base(&self, db: &DbIndex) -> Option<LuaType> {
@@ -1242,18 +1149,8 @@ pub enum LuaUnionType {
 }
 
 impl TypeVisitTrait for LuaUnionType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        match self {
-            LuaUnionType::Nullable(ty) => ty.visit_type(f),
-            LuaUnionType::Multi(types) => {
-                for ty in types {
-                    ty.visit_type(f);
-                }
-            }
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.types().any(is_wanted)
     }
 }
 
@@ -1397,13 +1294,6 @@ impl LuaUnionType {
         }
     }
 
-    pub fn contain_tpl(&self) -> bool {
-        match self {
-            LuaUnionType::Nullable(ty) => ty.contain_tpl(),
-            LuaUnionType::Multi(types) => types.iter().any(|t| t.contain_tpl()),
-        }
-    }
-
     pub fn is_nullable(&self) -> bool {
         match self {
             LuaUnionType::Nullable(_) => true,
@@ -1481,13 +1371,8 @@ pub struct LuaIntersectionType {
 }
 
 impl TypeVisitTrait for LuaIntersectionType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for ty in &self.types {
-            ty.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.types.iter().any(is_wanted)
     }
 }
 
@@ -1504,10 +1389,6 @@ impl LuaIntersectionType {
     pub(crate) fn into_types(&self) -> Vec<LuaType> {
         self.types.clone()
     }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.types.iter().any(|t| t.contain_tpl())
-    }
 }
 
 impl From<LuaIntersectionType> for LuaType {
@@ -1522,13 +1403,8 @@ pub struct LuaMergedTableType {
 }
 
 impl TypeVisitTrait for LuaMergedTableType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for ty in &self.types {
-            ty.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.types.iter().any(is_wanted)
     }
 }
 
@@ -1565,10 +1441,6 @@ impl LuaMergedTableType {
     pub fn get_types(&self) -> &[LuaType] {
         &self.types
     }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.types.iter().any(|t| t.contain_tpl())
-    }
 }
 
 impl From<LuaMergedTableType> for LuaType {
@@ -1598,13 +1470,8 @@ pub struct LuaAliasCallType {
 }
 
 impl TypeVisitTrait for LuaAliasCallType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for t in &self.operand {
-            t.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.operand.iter().any(is_wanted)
     }
 }
 
@@ -1620,10 +1487,6 @@ impl LuaAliasCallType {
     pub fn get_call_kind(&self) -> LuaAliasCallKind {
         self.call_kind
     }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.operand.iter().any(|t| t.contain_tpl())
-    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -1634,13 +1497,8 @@ pub struct LuaGenericType {
 }
 
 impl TypeVisitTrait for LuaGenericType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for param in &self.params {
-            param.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.params.iter().any(is_wanted)
     }
 }
 
@@ -1667,10 +1525,6 @@ impl LuaGenericType {
 
     pub fn get_params(&self) -> &Vec<LuaType> {
         &self.params
-    }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.params.iter().any(|t| t.contain_tpl())
     }
 }
 
@@ -1717,17 +1571,10 @@ pub enum VariadicType {
 }
 
 impl TypeVisitTrait for VariadicType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
         match self {
-            VariadicType::Multi(types) => {
-                for ty in types {
-                    ty.visit_type(f);
-                }
-            }
-            VariadicType::Base(t) => t.visit_type(f),
+            VariadicType::Multi(types) => types.iter().any(is_wanted),
+            VariadicType::Base(base) => is_wanted(base),
         }
     }
 }
@@ -1808,13 +1655,6 @@ impl VariadicType {
                 VariadicType::Multi(new_types)
             }
             VariadicType::Base(t) => VariadicType::Base(t.clone()),
-        }
-    }
-
-    pub fn contain_tpl(&self) -> bool {
-        match self {
-            VariadicType::Multi(types) => types.iter().any(|t| t.contain_tpl()),
-            VariadicType::Base(t) => t.contain_tpl(),
         }
     }
 
@@ -1899,11 +1739,8 @@ impl PartialEq for LuaInstanceType {
 }
 
 impl TypeVisitTrait for LuaInstanceType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        self.base.visit_type(f);
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        is_wanted(&self.base)
     }
 }
 
@@ -2050,13 +1887,8 @@ pub struct LuaMultiLineUnion {
 }
 
 impl TypeVisitTrait for LuaMultiLineUnion {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for (t, _) in &self.unions {
-            t.visit_type(f);
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        self.unions.iter().any(|(typ, _)| is_wanted(typ))
     }
 }
 
@@ -2077,10 +1909,6 @@ impl LuaMultiLineUnion {
 
         LuaType::Union(Arc::new(LuaUnionType::from_vec(types)))
     }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.unions.iter().any(|(t, _)| t.contain_tpl())
-    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -2091,11 +1919,8 @@ pub struct LuaArrayType {
 }
 
 impl TypeVisitTrait for LuaArrayType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        self.base.visit_type(f);
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        is_wanted(&self.base)
     }
 }
 
@@ -2138,10 +1963,6 @@ impl LuaArrayType {
     pub fn get_len(&self) -> &LuaArrayLen {
         &self.len
     }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.base.contain_tpl()
-    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -2150,15 +1971,9 @@ pub struct LuaAttributeType {
 }
 
 impl TypeVisitTrait for LuaAttributeType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        for (_, t) in &self.params {
-            if let Some(t) = t {
-                t.visit_type(f);
-            }
-        }
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        let mut params = self.params.iter().filter_map(|(_, typ)| typ.as_ref());
+        params.any(is_wanted)
     }
 }
 
@@ -2183,13 +1998,8 @@ pub struct LuaConditionalType {
 }
 
 impl TypeVisitTrait for LuaConditionalType {
-    fn visit_type<F>(&self, f: &mut F)
-    where
-        F: FnMut(&LuaType),
-    {
-        self.condition.visit_type(f);
-        self.true_type.visit_type(f);
-        self.false_type.visit_type(f);
+    fn any_part<'a>(&'a self, is_wanted: &mut impl FnMut(&'a LuaType) -> bool) -> bool {
+        is_wanted(&self.condition) || is_wanted(&self.true_type) || is_wanted(&self.false_type)
     }
 }
 
@@ -2224,12 +2034,6 @@ impl LuaConditionalType {
 
     pub fn get_infer_params(&self) -> &[GenericParam] {
         &self.infer_params
-    }
-
-    pub fn contain_tpl(&self) -> bool {
-        self.condition.contain_tpl()
-            || self.true_type.contain_tpl()
-            || self.false_type.contain_tpl()
     }
 }
 
@@ -2423,12 +2227,9 @@ pub(crate) fn clear_type_detail_memo() {
 }
 
 fn memoized_content_detail(ty: &LuaType) -> (u64, Option<Arc<[u64]>>) {
-    let Some(address) = payload_address(ty) else {
+    let Some(id) = payload_address(ty) else {
         return content_detail(ty);
     };
-    // Two variants can wrap the same allocation (`TplRef` and `ConstTplRef`),
-    // and they hash differently.
-    let id = (lua_type_sort_ordinal(ty), address);
 
     TYPE_DETAIL_MEMO.with(|memo| {
         if let Some((_, detail)) = memo.borrow().get(&id) {
@@ -2444,13 +2245,15 @@ fn memoized_content_detail(ty: &LuaType) -> (u64, Option<Arc<[u64]>>) {
     })
 }
 
-/// The payload address retained by cloning the type, or `None` otherwise.
-fn payload_address(ty: &LuaType) -> Option<usize> {
+/// The payload address retained by cloning the type, or `None` otherwise, with
+/// the variant it is the payload of: two can wrap the same allocation, as
+/// `TplRef` and `ConstTplRef` do.
+pub(crate) fn payload_address(ty: &LuaType) -> Option<(u8, usize)> {
     fn addr<T>(ptr: *const T) -> usize {
         ptr as usize
     }
 
-    Some(match ty {
+    let address = match ty {
         LuaType::Array(a) => addr(Arc::as_ptr(a)),
         LuaType::Tuple(a) => addr(Arc::as_ptr(a)),
         LuaType::DocFunction(a) => addr(Arc::as_ptr(a)),
@@ -2472,7 +2275,8 @@ fn payload_address(ty: &LuaType) -> Option<usize> {
         LuaType::Mapped(a) => addr(Arc::as_ptr(a)),
         LuaType::TableOf(_) => return None,
         _ => return None,
-    })
+    };
+    Some((lua_type_sort_ordinal(ty), address))
 }
 
 /// Deterministic hash of a string's content for use as a sort key detail.

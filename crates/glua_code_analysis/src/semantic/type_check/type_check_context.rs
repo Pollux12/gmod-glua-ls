@@ -3,9 +3,10 @@ use rustc_hash::FxHashMap;
 use crate::{
     DbIndex, Emmyrc, FileId, InferFailReason, LuaMemberId, LuaMemberIndexItem, LuaSignatureId,
     LuaType, LuaTypeFact,
+    db_index::{TYPES_WALKED_PLAINLY, payload_address},
 };
 
-use super::{check_general_type_compact, type_check_guard::TypeCheckGuard};
+use super::{TypeCheckResult, check_general_type_compact, type_check_guard::TypeCheckGuard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeCheckCheckLevel {
@@ -14,6 +15,8 @@ pub enum TypeCheckCheckLevel {
 }
 
 type ComparedFunctions = Vec<(LuaSignatureId, LuaSignatureId)>;
+/// Two types by where they are, and what else decides whether they match.
+type PartsCheck = ((u8, usize), (u8, usize), TypeCheckGuard, ComparedFunctions);
 type IntersectionMemberCheck = (LuaType, LuaType, TypeCheckGuard, ComparedFunctions);
 
 #[derive(Debug, Clone)]
@@ -28,6 +31,9 @@ pub struct TypeCheckContext<'db> {
     pub level: TypeCheckCheckLevel,
     member_facts: FxHashMap<LuaMemberId, LuaTypeFact>,
     table_intersection_members: FxHashMap<IntersectionMemberCheck, bool>,
+    parts_checked: usize,
+    /// The types whose parts matched, held so that no other takes their place.
+    matching_parts: FxHashMap<PartsCheck, (LuaType, LuaType)>,
     /// The functions under comparison: ones that return each other match if
     /// nothing else tells them apart.
     pub(super) comparing: ComparedFunctions,
@@ -43,6 +49,8 @@ impl<'db> TypeCheckContext<'db> {
             level,
             member_facts: FxHashMap::default(),
             table_intersection_members: FxHashMap::default(),
+            parts_checked: 0,
+            matching_parts: FxHashMap::default(),
             comparing: Vec::new(),
         }
     }
@@ -57,6 +65,40 @@ impl<'db> TypeCheckContext<'db> {
     pub fn with_member_facts(mut self, member_facts: FxHashMap<LuaMemberId, LuaTypeFact>) -> Self {
         self.member_facts = member_facts;
         self
+    }
+
+    /// `check` of two types, passed over once they matched at the same depth:
+    /// types share what they hold, so one nested `n` deep meets the same two up
+    /// to `2^n` times.
+    pub(super) fn check_parts_once(
+        &mut self,
+        source: &LuaType,
+        compact_type: &LuaType,
+        guard: TypeCheckGuard,
+        check: fn(&mut Self, &LuaType, &LuaType, TypeCheckGuard) -> TypeCheckResult,
+    ) -> TypeCheckResult {
+        self.parts_checked += 1;
+        if self.parts_checked <= TYPES_WALKED_PLAINLY {
+            return check(self, source, compact_type, guard);
+        }
+        let (Some(source_address), Some(compact_address)) =
+            (payload_address(source), payload_address(compact_type))
+        else {
+            return check(self, source, compact_type, guard);
+        };
+        let key = (
+            source_address,
+            compact_address,
+            guard,
+            self.comparing.clone(),
+        );
+        if self.matching_parts.contains_key(&key) {
+            return Ok(());
+        }
+        check(self, source, compact_type, guard)?;
+        self.matching_parts
+            .insert(key, (source.clone(), compact_type.clone()));
+        Ok(())
     }
 
     pub(super) fn table_intersection_member_matches(

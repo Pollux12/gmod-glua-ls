@@ -1,7 +1,7 @@
 use std::ops::Deref;
 
 use crate::{
-    DbIndex, LuaType, LuaTypeDeclId, TypeSubstitutor, VariadicType,
+    DbIndex, LuaType, LuaTypeDeclId, TypeSubstitutor, TypeVisitTrait, VariadicType,
     semantic::type_check::{
         is_sub_type_of,
         type_check_context::{TypeCheckCheckLevel, TypeCheckContext},

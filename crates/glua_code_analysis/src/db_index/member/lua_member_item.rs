@@ -2,6 +2,7 @@ use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
 use crate::{
     DbIndex, FileId, InferFailReason, LuaFunctionType, LuaSemanticDeclId, LuaType, TypeOps,
+    TypeVisitTrait,
     db_index::{WorkspaceKind, WorkspaceResolutionKey, gmod_infer::GmodRealm},
     is_informative_type, is_table_assignment_merge_type, widen_literal_type_for_assignment,
 };

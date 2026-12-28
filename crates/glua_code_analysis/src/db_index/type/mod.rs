@@ -6,6 +6,7 @@ mod identity_tests;
 mod inference_fact;
 mod test;
 mod type_decl;
+mod type_hash;
 mod type_ops;
 mod type_owner;
 mod type_visit_trait;
@@ -43,9 +44,10 @@ pub use type_ops::TypeOps;
 pub(crate) use type_owner::widens_primitive;
 pub use type_owner::{LuaTypeCache, LuaTypeOwner, is_informative_type, leaks_unsubstituted_tpl};
 pub(crate) use type_owner::{is_undetermined_type, is_unresolved_type};
+pub(crate) use type_visit_trait::TYPES_WALKED_PLAINLY;
 pub use type_visit_trait::TypeVisitTrait;
-pub(crate) use types::clear_type_detail_memo;
 pub use types::*;
+pub(crate) use types::{clear_type_detail_memo, payload_address};
 
 #[derive(Debug, Clone)]
 pub struct LuaResolvedAliasType {

@@ -269,3 +269,71 @@ fn a_file_local_type_keeps_its_id_where_positions_are_set_aside() {
     clear_type_decl_id_intern_cache();
     assert_eq!(LuaTypeDeclId::local(file_id, "Player"), kept);
 }
+
+#[test]
+fn a_type_hashes_alike_whether_or_not_it_shares_what_it_holds() {
+    let table = |file: u32, start: u32| {
+        LuaType::TableConst(InFiled::new(
+            FileId::new(file),
+            TextRange::new(start.into(), (start + 2).into()),
+        ))
+    };
+    let pair = |left: LuaType, right: LuaType| {
+        LuaType::from(LuaObjectType::new_with_fields(
+            BTreeMap::from([
+                (LuaMemberKey::name("left"), left),
+                (LuaMemberKey::name("right"), right),
+            ]),
+            vec![],
+        ))
+    };
+    fn nested(depth: u32, leaf: &LuaType, pair: &impl Fn(LuaType, LuaType) -> LuaType) -> LuaType {
+        if depth == 0 {
+            return pair(leaf.clone(), LuaType::String);
+        }
+        pair(nested(depth - 1, leaf, pair), nested(depth - 1, leaf, pair))
+    }
+    let shared = |depth: u32, leaf: &LuaType| {
+        (0..depth).fold(pair(leaf.clone(), LuaType::String), |held, _| {
+            pair(held.clone(), held)
+        })
+    };
+    let hashes = |typ: &LuaType| {
+        (
+            crate::db_index::derivation::fingerprint_of(typ),
+            crate::db_index::derivation::hash_apart_from_positions(typ),
+        )
+    };
+
+    let leaf = table(1, 4);
+    assert_eq!(hashes(&shared(8, &leaf)), hashes(&nested(8, &leaf, &pair)));
+
+    // Two tables apart from each other, in one place and in the other.
+    let [first, second] = [table(1, 4), table(1, 9)].map(|leaf| shared(8, &leaf));
+    let (_, (hash, positions)) = hashes(&pair(first.clone(), second.clone()));
+    let (_, (same_hash, same_positions)) = hashes(&pair(first.clone(), first.clone()));
+    assert_ne!((hash, positions), (same_hash, same_positions));
+    assert_ne!(hashes(&first).0, hashes(&second).0);
+    assert_eq!(hashes(&first).1.0, hashes(&second).1.0);
+
+    // One template allocation held as both kinds of reference to it.
+    let template = || {
+        std::sync::Arc::new(GenericTpl::new(
+            GenericTplId::Type(0),
+            internment::ArcIntern::new("T".into()),
+            None,
+        ))
+    };
+    let held = template();
+    let nested_pair = |left, right| pair(shared(8, &leaf), pair(left, right));
+    assert_eq!(
+        hashes(&nested_pair(
+            LuaType::TplRef(held.clone()),
+            LuaType::ConstTplRef(held)
+        )),
+        hashes(&nested_pair(
+            LuaType::TplRef(template()),
+            LuaType::ConstTplRef(template())
+        ))
+    );
+}

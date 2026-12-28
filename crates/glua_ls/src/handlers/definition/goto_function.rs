@@ -1,6 +1,6 @@
 use glua_code_analysis::{
     LuaCompilation, LuaDeclId, LuaFunctionType, LuaSemanticDeclId, LuaSignature, LuaSignatureId,
-    LuaType, SemanticDeclLevel, SemanticModel, instantiate_func_generic,
+    LuaType, SemanticDeclLevel, SemanticModel, TypeVisitTrait, instantiate_func_generic,
 };
 use glua_parser::{
     LuaAstNode, LuaCallExpr, LuaExpr, LuaLiteralToken, LuaSyntaxToken, LuaTokenKind,
