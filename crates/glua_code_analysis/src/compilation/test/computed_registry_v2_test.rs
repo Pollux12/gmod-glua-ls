@@ -2393,6 +2393,7 @@ local id = replaced.id
 local function Lookup() return "x" end
 local function Mark(t) t.marked = 7 end
 local function Reset(id) List[id] = {} end
+local function Put(t, k, v) t[k] = v end
 local function Before(id, a, b)
     List[id] = a
     Mark(List[id])
@@ -2418,6 +2419,7 @@ local function Kept(id, data)
     List.last = id
     List.latest = data
     List.count = List.count + 1
+    Put(List, "total", 1)
     List[id].marked = 7
 end
 local first, second, named, computed, called, kept = {}, {}, {}, {}, {}, {}

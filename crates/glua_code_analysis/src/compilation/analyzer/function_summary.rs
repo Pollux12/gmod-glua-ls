@@ -1113,12 +1113,19 @@ fn propagate_forwarded_installers<'a>(
     }
 }
 
-fn name_expr_at_range(root: &LuaChunk, range: TextRange) -> Option<LuaNameExpr> {
+fn expr_at_range(root: &LuaChunk, range: TextRange) -> Option<LuaExpr> {
     root.syntax()
         .covering_element(range)
         .ancestors()
-        .find_map(LuaNameExpr::cast)
-        .filter(|name| name.get_range() == range)
+        .find_map(LuaExpr::cast)
+        .filter(|expr| expr.get_range() == range)
+}
+
+fn name_expr_at_range(root: &LuaChunk, range: TextRange) -> Option<LuaNameExpr> {
+    match expr_at_range(root, range)? {
+        LuaExpr::NameExpr(name) => Some(name),
+        _ => None,
+    }
 }
 
 fn direct_call_for_name_cell(
@@ -1216,8 +1223,13 @@ fn compose_forwarded_summary(
         extractor.slot_writes.insert(SlotWrite {
             receiver: receiver.clone(),
             key: Some(key.clone()),
-            value: match rhs {
-                Some(InstallerRhsSource::Param { param_idx }) => SlotValue::Param(param_idx),
+            value: match &rhs {
+                Some(InstallerRhsSource::Param { param_idx }) => SlotValue::Param(*param_idx),
+                Some(InstallerRhsSource::Nil) => SlotValue::Scalar,
+                Some(InstallerRhsSource::Definition { range, .. }) => {
+                    expr_at_range(extractor.root, *range)
+                        .map_or(SlotValue::Unknown, |value| extractor.slot_value(&value))
+                }
                 _ => SlotValue::Unknown,
             },
             conditional,
