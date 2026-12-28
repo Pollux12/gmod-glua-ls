@@ -19,7 +19,7 @@ type ComparedFunctions = Vec<(LuaSignatureId, LuaSignatureId)>;
 type PartsCheck = ((u8, usize), (u8, usize), TypeCheckGuard, ComparedFunctions);
 type IntersectionMemberCheck = (LuaType, LuaType, TypeCheckGuard, ComparedFunctions);
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TypeCheckContext<'db> {
     pub detail: bool,
     pub db: &'db DbIndex,
