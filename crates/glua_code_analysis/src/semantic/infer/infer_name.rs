@@ -1578,11 +1578,31 @@ fn infer_supported_non_param_call_arg_type(
             infer_expr(db, cache, arg).ok()
         }
         LuaExpr::NameExpr(name_expr) => {
+            if let Some(declared) = declared_local_type(db, file_id, name_expr) {
+                return Some(declared.clone());
+            }
             let value_expr = supported_local_value_expr(db, file_id, name_expr)?;
             infer_expr(db, cache, value_expr).ok()
         }
         _ => None,
     }
+}
+
+/// The type the local `name_expr` names is declared to be of: by an annotation,
+/// or by the numeric loop it counts.
+fn declared_local_type<'a>(
+    db: &'a DbIndex,
+    file_id: FileId,
+    name_expr: &LuaNameExpr,
+) -> Option<&'a LuaType> {
+    let decl_id = db
+        .get_reference_index()
+        .get_local_reference(&file_id)
+        .and_then(|refs| refs.get_decl_id(&name_expr.get_range()))?;
+    db.get_type_index()
+        .get_type_cache(&decl_id.into())
+        .filter(|cache| cache.is_doc())
+        .map(|cache| cache.as_type())
 }
 
 /// The value of the local `name_expr` names when local param inference reads
@@ -1620,6 +1640,7 @@ fn is_local_call_site_arg_read(db: &DbIndex, file_id: FileId, arg: &LuaExpr) -> 
         LuaExpr::NameExpr(name_expr) => {
             param_arg_decl(db, file_id, arg).is_some()
                 || is_global_pairs_for_range_var_arg(db, file_id, arg)
+                || declared_local_type(db, file_id, name_expr).is_some()
                 || supported_local_value_expr(db, file_id, name_expr).is_some()
         }
         _ => is_local_call_site_arg_shape_supported(arg),

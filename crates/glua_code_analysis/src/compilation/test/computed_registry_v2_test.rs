@@ -2563,6 +2563,32 @@ end
     }
 
     #[test]
+    fn a_local_function_reads_the_declared_types_of_the_locals_passed_to_it() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_declared.lua",
+            r#"
+                ---@class Vehicle
+                ---@field speed integer
+                local function paint(target) target.colour = 5 end
+                ---@type Vehicle
+                local vehicle = { speed = 1 }
+                paint(vehicle)
+                local colour = vehicle.colour
+
+                local function count(index) local counted = index end
+                for i = 1, 3 do count(i) end
+            "#,
+        );
+        assert!(type_contains_integer_literal(
+            &ws.local_ty(file, "colour"),
+            5
+        ));
+        assert_eq!(ws.local_ty(file, "counted"), LuaType::Integer);
+        assert!(undefined_fields(&mut ws, file).is_empty());
+    }
+
+    #[test]
     fn parameter_receiver_call_edit_removes_and_reverts_value() {
         let mut ws = workspace();
         let path = "lua/autorun/sh_param_edit.lua";
