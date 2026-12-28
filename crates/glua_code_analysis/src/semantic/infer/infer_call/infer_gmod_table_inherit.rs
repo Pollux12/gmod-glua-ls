@@ -352,6 +352,33 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_fills_a_field_that_may_be_nil() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_maybe.lua",
+            r#"
+            ---@param hp number?
+            ---@param flag boolean
+            local function fill(hp, flag)
+                local child = Test.Inherit({ hp = hp }, { hp = 100 })
+                local filled, again = child.hp, child.hp
+                local a, b = {}, {}
+                Test.Inherit(a, b)
+                Test.Inherit(a, { key = 1 })
+                Test.Inherit(b, a)
+                local either = (flag and a or b).key
+            end
+            "#,
+        );
+        let types = ["filled", "again", "either"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["number", "number", "1"]);
+    }
+
+    #[test]
     fn a_field_copied_through_either_of_two_bases_has_a_definition() {
         let mut ws = VirtualWorkspace::new();
         ws.def_file("lua/autorun/sh_api.lua", TAGGED);

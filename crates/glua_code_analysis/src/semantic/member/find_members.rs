@@ -441,10 +441,15 @@ fn append_filling_table_members(
             if fillings.is_empty() {
                 return;
             }
+            let outermost = ctx.filled.borrow().is_empty();
             let settle = |filled| ctx.filled.borrow_mut().insert(prefix_type.clone(), filled);
             settle(Vec::new());
             let filled = list_filling_tables(db, ctx, fillings, filter);
-            settle(filled.clone());
+            if outermost {
+                ctx.filled.borrow_mut().clear();
+            } else {
+                settle(filled.clone());
+            }
             filled
         }
     };
