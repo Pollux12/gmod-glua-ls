@@ -2385,6 +2385,64 @@ local id = replaced.id
     }
 
     #[test]
+    fn a_table_replaced_in_its_slot_has_nothing_written_through_the_slot() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_registry.lua",
+            r#"local List = {}
+local function Lookup() return "x" end
+local function Mark(t) t.marked = 7 end
+local function Reset(id) List[id] = {} end
+local function Before(id, a, b)
+    List[id] = a
+    Mark(List[id])
+    List[id] = b
+end
+local function Named(id, data)
+    List[id] = data
+    List["x"] = {}
+    List[id].marked = 7
+end
+local function Computed(id, data)
+    List[id] = data
+    List[Lookup()] = {}
+    List[id].marked = 7
+end
+local function Called(id, data)
+    List[id] = data
+    Reset(id)
+    List[id].marked = 7
+end
+local function Kept(id, data)
+    List[id] = data
+    List.last = id
+    List.latest = data
+    List.count = List.count + 1
+    List[id].marked = 7
+end
+local first, second, named, computed, called, kept = {}, {}, {}, {}, {}, {}
+Before("x", first, second)
+Named("x", named)
+Computed("x", computed)
+Called("x", called)
+Kept("y", kept)
+local on_first = first.marked
+local on_kept = kept.marked
+local on_second = second.marked
+local on_named = named.marked
+local on_computed = computed.marked
+local on_called = called.marked
+"#,
+        );
+        for name in ["on_first", "on_kept"] {
+            assert_ne!(ws.local_ty(file, name), LuaType::Nil, "{name}");
+        }
+        for name in ["on_second", "on_named", "on_computed", "on_called"] {
+            assert_eq!(ws.local_ty(file, name), LuaType::Nil, "{name}");
+        }
+    }
+
+    #[test]
     fn a_field_an_object_sets_itself_gains_no_nil_from_a_function_it_is_passed_to() {
         let mut ws = workspace();
         let file = ws.def_file(
