@@ -208,6 +208,32 @@ mod tests {
     }
 
     #[test]
+    fn a_table_filled_twice_keeps_the_first_value_of_each_field() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_twice.lua",
+            r#"
+            local child, maybe = {}, {}
+            Test.Inherit(child, { first = 1, both = 1 })
+            Test.Inherit(child, { second = "x", both = "s" })
+            if math.random() > 0.5 then Test.Inherit(maybe, { value = 1, sure = "x" }) end
+            Test.Inherit(maybe, { sure = 1 })
+            local first = child.first
+            local second = child.second
+            local both = child.both
+            local value = maybe.value
+            local sure = maybe.sure
+            "#,
+        );
+        let types = ["first", "second", "both", "value", "sure"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["1", "\"x\"", "1", "1?", "(\"x\"|1)"]);
+    }
+
+    #[test]
     fn a_field_added_to_the_base_in_another_file_reaches_the_filled_table() {
         let mut ws = VirtualWorkspace::new();
         ws.def_file("lua/autorun/sh_api.lua", TAGGED);
