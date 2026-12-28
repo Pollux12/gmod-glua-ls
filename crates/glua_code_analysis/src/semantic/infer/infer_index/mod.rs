@@ -2106,6 +2106,32 @@ pub(crate) fn member_owner_for_prefix(prefix_type: &LuaType) -> Option<LuaMember
     }
 }
 
+/// Whether an annotation states the type of `prefix_type`'s own member `key`:
+/// writes to the member do not change it.
+fn is_annotated_member(
+    db: &DbIndex,
+    file_id: FileId,
+    prefix_type: &LuaType,
+    key: &LuaMemberKey,
+    access_position: TextSize,
+) -> bool {
+    member_owner_for_prefix(prefix_type)
+        .and_then(|owner| db.get_member_index().get_member_item(&owner, key))
+        .is_some_and(|item| {
+            item.visible_member_ids_with_realm_at_offset(db, &file_id, access_position)
+                .into_iter()
+                .any(|id| {
+                    db.get_member_index()
+                        .get_member(&id)
+                        .is_some_and(|member| member.get_feature().is_meta_decl())
+                        || db
+                            .get_type_index()
+                            .get_type_cache(&id.into())
+                            .is_some_and(|cache| cache.is_doc())
+                })
+        })
+}
+
 fn installed_field_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -2188,7 +2214,9 @@ fn installed_field_type(
         installed_types.push(resolution.typ);
         base_types.push(resolution.base_typ);
     }
-    if installed_types.is_empty() {
+    if installed_types.is_empty()
+        || is_annotated_member(db, cache.get_file_id(), prefix_type, key, access_position)
+    {
         return Ok(None);
     }
     if missing_key {
