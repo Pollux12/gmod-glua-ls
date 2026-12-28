@@ -2563,6 +2563,43 @@ end
     }
 
     #[test]
+    fn an_inherited_annotation_keeps_its_type_when_a_function_writes_it() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_inherited.lua",
+            r#"
+                ---@class Vehicle
+                ---@field speed integer
+                ---@class Car: Vehicle
+                ---@class Taxi: Car
+                ---@class Van: Vehicle
+                function Set(t, k, v) t[k] = v end
+
+                ---@type Car
+                local car
+                Set(car, "speed", "fast")
+                Set(car, "colour", "red")
+                local speed = car.speed
+                local colour = car.colour
+
+                ---@type Taxi
+                local taxi
+                local taxi_speed = taxi.speed
+
+                ---@type Van
+                local van
+                van.speed = "slow"
+                local van_speed = van.speed
+            "#,
+        );
+        let types = ["speed", "colour", "taxi_speed", "van_speed"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["integer", "\"red\"", "integer", "\"slow\""]);
+    }
+
+    #[test]
     fn a_local_function_reads_the_declared_types_of_the_locals_passed_to_it() {
         let mut ws = workspace();
         let file = ws.def_file(

@@ -5023,4 +5023,29 @@ Config.StartingMoney = 100
         );
         Ok(())
     }
+
+    #[gtest]
+    fn hover_names_a_getter_a_function_adds_to_a_table() -> Result<()> {
+        let mut ws = flow_hover_workspace();
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                local META = {}
+                META.__index = META
+                local function Declare(name, default)
+                    META[name] = default
+                    META["Set" .. name] = function(self, value) self[name] = value end
+                    META["Get" .. name] = function(self, ...) return self[name] end
+                end
+                Declare("Count", 0)
+                Declare("Title", "hi")
+                function META:Use()
+                    local <??>getter = self.GetCount
+                end
+            "#,
+        )?;
+        let file_id = ws.def_file("lua/autorun/sh_getter.lua", &content);
+        let hover = extract_hover_markdown(&ws, file_id, position);
+        assert!(hover.contains("(method) META:GetCount"), "got: {hover}");
+        Ok(())
+    }
 }
