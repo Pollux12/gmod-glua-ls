@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::mem::discriminant;
 
+use rustc_hash::FxHashSet;
+
 use super::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaIntersectionType, LuaMergedTableType,
     LuaObjectType, LuaTableGenericType, LuaTupleType, LuaType, LuaUnionType, VariadicType,
@@ -79,7 +81,7 @@ pub(crate) fn hold_in_call(
         return map_parts(typ, |part| hold_in_call(part, site, holders));
     }
     let known = holders.len();
-    collect_holders(typ, holders);
+    collect_holders(typ, holders, &mut FxHashSet::default());
     if !holders[known..].contains(site) {
         return typ.clone();
     }
@@ -99,10 +101,19 @@ pub(crate) fn holds_by_value(typ: &LuaType) -> bool {
     }
 }
 
-fn collect_holders(typ: &LuaType, holders: &mut Vec<LuaMemberOwner>) {
+/// Adds what `typ` and the types in it were copied from to `holders`. A type
+/// that several hold is one allocation, which `visited` looks into once.
+fn collect_holders(
+    typ: &LuaType,
+    holders: &mut Vec<LuaMemberOwner>,
+    visited: &mut FxHashSet<*const LuaType>,
+) {
+    if !visited.insert(typ) {
+        return;
+    }
     holders.extend_from_slice(typ.get_holders());
     any_part(typ, |part| {
-        collect_holders(part, holders);
+        collect_holders(part, holders, visited);
         false
     });
 }
