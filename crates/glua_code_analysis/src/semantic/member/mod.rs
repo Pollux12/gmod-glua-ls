@@ -1273,9 +1273,7 @@ pub(crate) fn filling_tables(
 /// The tables that ever fill the fields `table` lacks, as the index alone tells
 /// them, without inferring: one it does not tell has the type `unknown`.
 fn indexed_filling_tables(db: &DbIndex, table: &InFiled<TextRange>) -> Vec<FillingTable> {
-    let visible = crate::db_index::derivation::dynamic_fields_visible();
-    let table_type = LuaType::TableConst(table.clone());
-    filling_sources(db, table.file_id, visible, &table_type, None)
+    indexed_filling_sources(db, table)
         .into_iter()
         .map(|source| {
             let typ = source
@@ -1289,7 +1287,8 @@ fn indexed_filling_tables(db: &DbIndex, table: &InFiled<TextRange>) -> Vec<Filli
         .collect()
 }
 
-/// The type of the table literal or never rebound local at `expr`.
+/// The type of the table literal, never rebound local or `table.Inherit` result
+/// at `expr`.
 fn indexed_table_type(db: &DbIndex, expr: &InFiled<TextRange>) -> Option<LuaType> {
     match unparen_rhs_expr(&installed_rhs_expr(db, expr)?) {
         LuaExpr::TableExpr(table) => Some(LuaType::TableConst(InFiled::new(
@@ -1305,8 +1304,26 @@ fn indexed_table_type(db: &DbIndex, expr: &InFiled<TextRange>) -> Option<LuaType
             let fact = db.get_type_index().get_type_fact(&decl_id.into())?;
             Some(fact.typ().clone())
         }
+        LuaExpr::CallExpr(call) => {
+            let site = InFiled::new(expr.file_id, call.get_range());
+            let target = call.get_args_list()?.get_args().next()?;
+            let target = InFiled::new(expr.file_id, target.get_range());
+            let LuaType::TableConst(table) = indexed_table_type(db, &target)? else {
+                return None;
+            };
+            let filled_here = indexed_filling_sources(db, &table)
+                .iter()
+                .any(|source| source.site == site);
+            filled_here.then_some(LuaType::TableConst(table))
+        }
         _ => None,
     }
+}
+
+fn indexed_filling_sources(db: &DbIndex, table: &InFiled<TextRange>) -> Vec<InstalledFieldSource> {
+    let visible = crate::db_index::derivation::dynamic_fields_visible();
+    let table_type = LuaType::TableConst(table.clone());
+    filling_sources(db, table.file_id, visible, &table_type, None)
 }
 
 fn filling_sources(
