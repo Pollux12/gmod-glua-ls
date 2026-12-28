@@ -244,6 +244,8 @@ mod tests {
             ("known", true),
             ("Make()", true),
             ("Test.Inherit({}, known)", true),
+            ("Test.Inherit({}, { hp = 'x' })", false),
+            ("Test.Inherit(known, { hp = 'x' })", true),
             ("{ armor = 100 }", false),
             ("{ hp = 'x' }", false),
         ] {
