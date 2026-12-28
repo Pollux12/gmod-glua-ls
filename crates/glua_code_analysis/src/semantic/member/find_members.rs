@@ -1,6 +1,6 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use rowan::TextSize;
 use smol_str::SmolStr;
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    FindMembersResult, LuaMemberInfo, filling_tables, get_buildin_type_map_type_id,
+    FillingTable, FindMembersResult, LuaMemberInfo, filling_tables, get_buildin_type_map_type_id,
     intersect_member_types, local_class_table_member_ids, merge_open_table_types,
     resolve_dynamic_field_member_for_file,
 };
@@ -216,6 +216,8 @@ struct FindMembersContext {
     /// Table literals whose metatable this lookup already followed, so a
     /// cyclic `__index` chain lists each provider once.
     visited_metatable_tables: Vec<crate::InFiled<rowan::TextRange>>,
+    /// What the tables filling each type gave, nothing until they have.
+    filled: Rc<RefCell<HashMap<LuaType, Vec<LuaMemberInfo>>>>,
 }
 
 impl FindMembersContext {
@@ -229,6 +231,7 @@ impl FindMembersContext {
             dynamic_fields: true,
             inherited: false,
             visited_metatable_tables: Vec::new(),
+            filled: Rc::default(),
         }
     }
 
@@ -246,6 +249,7 @@ impl FindMembersContext {
             dynamic_fields: true,
             inherited: false,
             visited_metatable_tables: Vec::new(),
+            filled: Rc::default(),
         }
     }
 
@@ -264,6 +268,7 @@ impl FindMembersContext {
             dynamic_fields: true,
             inherited: false,
             visited_metatable_tables: Vec::new(),
+            filled: Rc::default(),
         }
     }
 
@@ -277,6 +282,7 @@ impl FindMembersContext {
             dynamic_fields: self.dynamic_fields,
             inherited: self.inherited,
             visited_metatable_tables: self.visited_metatable_tables.clone(),
+            filled: Rc::clone(&self.filled),
         }
     }
 
@@ -290,6 +296,7 @@ impl FindMembersContext {
             dynamic_fields: self.dynamic_fields,
             inherited: self.inherited,
             visited_metatable_tables: self.visited_metatable_tables.clone(),
+            filled: Rc::clone(&self.filled),
         }
     }
 
@@ -383,7 +390,10 @@ fn append_bound_metatable_members(
         if let Some(index_members) = find_members_guard(
             db,
             &meta_type,
-            &next_ctx,
+            &FindMembersContext {
+                filled: Rc::default(),
+                ..next_ctx.clone()
+            },
             &FindMemberFilter::ByKey {
                 member_key: LuaMemberKey::metatable_index(),
                 find_all: true,
@@ -422,44 +432,74 @@ fn append_filling_table_members(
     let Some(file_id) = ctx.file_id() else {
         return;
     };
-    let mut cache = LuaInferCache::new(file_id, Default::default());
-    let fillings = filling_tables(db, &mut cache, prefix_type, ctx.caller_position());
-    if fillings.is_empty() {
-        return;
-    }
-    let mut next_ctx = ctx.clone();
-    next_ctx.infer_guard = ctx.infer_guard.fork();
-    if let LuaType::TableConst(id) = prefix_type {
-        if ctx.visited_metatable_tables.contains(id) {
-            return;
+    let known = ctx.filled.borrow().get(prefix_type).cloned();
+    let mut filled = match known {
+        Some(filled) => filled,
+        None => {
+            let mut cache = LuaInferCache::new(file_id, Default::default());
+            let fillings = filling_tables(db, &mut cache, prefix_type, ctx.caller_position());
+            if fillings.is_empty() {
+                return;
+            }
+            let settle = |filled| ctx.filled.borrow_mut().insert(prefix_type.clone(), filled);
+            settle(Vec::new());
+            let filled = list_filling_tables(db, ctx, fillings, filter);
+            settle(filled.clone());
+            filled
         }
-        next_ctx.visited_metatable_tables.push(id.clone());
-    }
-    let present_keys = |members: &[LuaMemberInfo]| {
-        members
-            .iter()
-            .filter(|member| !member.typ.is_nullable())
-            .map(|member| member.key.clone())
-            .collect::<HashSet<_>>()
     };
     let own = present_keys(members);
+    filled.retain(|member| !own.contains(&member.key));
+    for member in &mut filled {
+        member.typ = ctx.instantiate_type(db, &member.typ);
+    }
+    members.extend(filled);
+}
+
+/// The members `fillings` give together, each once: in each scope, the first
+/// that has a field gives it.
+fn list_filling_tables(
+    db: &DbIndex,
+    ctx: &FindMembersContext,
+    fillings: Vec<FillingTable>,
+    filter: &FindMemberFilter,
+) -> Vec<LuaMemberInfo> {
+    let mut members = Vec::new();
     let mut supplied: HashMap<_, HashSet<LuaMemberKey>> = HashMap::default();
+    let mut listed = HashSet::default();
     for filling in fillings {
+        let filling_ctx = FindMembersContext {
+            infer_guard: InferGuard::new(),
+            substitutor: None,
+            inherited: false,
+            visited_metatable_tables: Vec::new(),
+            ..ctx.clone()
+        };
         let supplied = supplied.entry(filling.scope).or_default();
         let mut filled =
-            find_members_guard(db, &filling.typ, &next_ctx, filter).unwrap_or_default();
-        filled.retain(|member| !own.contains(&member.key) && !supplied.contains(&member.key));
+            find_members_guard(db, &filling.typ, &filling_ctx, filter).unwrap_or_default();
+        filled.retain(|member| !supplied.contains(&member.key));
         if filling.conditional {
             for member in &mut filled {
                 member.typ = TypeOps::Union.apply(db, &member.typ, &LuaType::Nil);
             }
         }
         supplied.extend(present_keys(&filled));
+        filled.retain(|member| listed.insert(member.clone()));
         members.extend(filled);
         if should_stop_collecting(members.len(), filter) {
-            return;
+            break;
         }
     }
+    members
+}
+
+fn present_keys(members: &[LuaMemberInfo]) -> HashSet<LuaMemberKey> {
+    members
+        .iter()
+        .filter(|member| !member.typ.is_nullable())
+        .map(|member| member.key.clone())
+        .collect()
 }
 
 fn find_members_guard(

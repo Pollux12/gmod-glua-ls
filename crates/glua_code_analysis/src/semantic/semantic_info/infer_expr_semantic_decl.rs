@@ -2,6 +2,7 @@ use glua_parser::{
     LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaLiteralToken,
     LuaNameExpr, LuaStat, LuaSyntaxKind,
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     DbIndex, GlobalId, InferFailReason, LuaDeclId, LuaInferCache, LuaInstanceType, LuaMemberId,
@@ -10,8 +11,8 @@ use crate::{
     db_index::CallerSite,
     semantic::{
         member::{
-            filling_tables, get_buildin_type_map_type_id, resolve_dynamic_field_member,
-            resolve_inherited_dynamic_field_member,
+            FillingTable, filling_tables, get_buildin_type_map_type_id,
+            resolve_dynamic_field_member, resolve_inherited_dynamic_field_member,
         },
         semantic_info::resolve_global_decl_id,
     },
@@ -377,20 +378,31 @@ fn infer_member_semantic_decl_by_member_key(
             ) {
                 return Ok(Some(own));
             }
-            let Some(next_guard) = semantic_guard.next_level() else {
+            if semantic_guard.is_copied() {
+                return Ok(None);
+            }
+            let Some(next_guard) = semantic_guard.next_copied_level() else {
                 return Ok(None);
             };
-            for filling in filling_tables(db, cache, prefix_type, member_access_position) {
+            let mut visited = FxHashSet::from_iter([prefix_type.clone()]);
+            let mut pending = filling_tables(db, cache, prefix_type, member_access_position);
+            pending.reverse();
+            while let Some(FillingTable { typ, .. }) = pending.pop() {
+                if !visited.insert(typ.clone()) {
+                    continue;
+                }
                 if let Some(decl) = infer_member_semantic_decl_by_member_key(
                     db,
                     cache,
-                    &filling.typ,
+                    &typ,
                     member_key,
                     member_access_position,
                     next_guard,
                 )? {
                     return Ok(Some(decl));
                 }
+                let copied = filling_tables(db, cache, &typ, member_access_position);
+                pending.extend(copied.into_iter().rev());
             }
             Ok(None)
         }

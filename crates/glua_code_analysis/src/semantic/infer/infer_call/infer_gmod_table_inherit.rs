@@ -273,6 +273,53 @@ mod tests {
     }
 
     #[test]
+    fn tables_filled_from_each_other_settle() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_cycle.lua",
+            r#"
+            ---@class First
+            ---@field first integer
+            ---@class Second
+            ---@field second string
+            ---@param a First
+            ---@param b Second
+            local function classes(a, b)
+                Test.Inherit(a, a)
+                Test.Inherit(a, a)
+                Test.Inherit(a, b)
+                Test.Inherit(b, a)
+                local class_second = a.second
+                local class_missing = a.missing
+            end
+            local x, y = {}, { own = 1 }
+            Test.Inherit(x, x)
+            Test.Inherit(x, x)
+            Test.Inherit(x, y)
+            Test.Inherit(y, x)
+            local table_own = x.own
+            local table_missing = x.missing
+            "#,
+        );
+        let types = [
+            "class_second",
+            "class_missing",
+            "table_own",
+            "table_missing",
+        ]
+        .map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["string", "nil", "1", "nil"]);
+        ws.enable_check(DiagnosticCode::UndefinedField);
+        ws.analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+    }
+
+    #[test]
     fn a_filled_table_lists_only_the_fields_it_can_have() {
         let mut ws = VirtualWorkspace::new();
         ws.def_file("lua/autorun/sh_api.lua", TAGGED);
@@ -300,6 +347,103 @@ mod tests {
         .collect::<Vec<_>>();
         listed.sort();
         assert_eq!(listed, ["armor", "hp", "name"]);
+    }
+
+    #[test]
+    fn many_tables_filled_from_each_other_settle() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let tables = (0..24)
+            .map(|i| format!("local t{i} = {{ c{i} = {i} }}\n"))
+            .collect::<String>();
+        let names = (0..24).map(|i| format!("t{i}")).collect::<Vec<_>>();
+        let file = ws.def_file(
+            "lua/autorun/sh_loop.lua",
+            &format!(
+                r#"
+                {tables}
+                local all = {{ {} }}
+                for _, a in ipairs(all) do
+                    for _, b in ipairs(all) do Test.Inherit(a, b) end
+                end
+                ---@class Wants
+                ---@field missing integer
+                ---@param value Wants
+                local function want(value) end
+                want(t0)
+                local last = t0.c23
+                local missing = t0.missing
+                local found = t0
+                "#,
+                names.join(", ")
+            ),
+        );
+        let types = ["last", "missing"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["23?", "nil"]);
+        let found = ws.local_ty(file, "found");
+        let listed = crate::semantic::member::find_members_in_workspace_for_file(
+            ws.analysis.compilation.get_db(),
+            &found,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|member| member.key.to_path())
+        .filter(|name| name.starts_with('c'))
+        .collect::<std::collections::HashSet<_>>();
+        assert_eq!(listed.len(), 24);
+        ws.enable_check(DiagnosticCode::ParamTypeMismatch);
+        let reported = ws
+            .analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap()
+            .into_iter()
+            .filter(|found| {
+                matches!(&found.code, Some(lsp_types::NumberOrString::String(code))
+                    if code == DiagnosticCode::ParamTypeMismatch.get_name())
+            })
+            .count();
+        assert_eq!(reported, 1);
+    }
+
+    #[test]
+    fn a_filled_table_lists_a_field_each_base_inherits() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            ---@class Common
+            ---@field shared integer
+            ---@class Left: Common
+            ---@class Right: Common
+            ---@param left Left
+            ---@param right Right
+            local function fill(left, right)
+                local child = {}
+                if SERVER then Test.Inherit(child, left) end
+                Test.Inherit(child, right)
+                local found = child
+            end
+            "#,
+        );
+        let child = ws.local_ty(file, "found");
+        let listed = crate::semantic::member::find_members_in_workspace_for_file(
+            ws.analysis.compilation.get_db(),
+            &child,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|member| member.key.to_path() == "shared")
+        .map(|member| member.typ.is_nullable())
+        .collect::<Vec<_>>();
+        assert_eq!(listed.last(), Some(&false));
     }
 
     #[test]

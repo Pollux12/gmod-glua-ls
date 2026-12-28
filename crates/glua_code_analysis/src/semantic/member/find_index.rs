@@ -472,6 +472,8 @@ struct IndexLookup<'a> {
     key: &'a LuaMemberKey,
     tables: HashSet<InFiled<TextRange>>,
     aliases: HashSet<LuaTypeDeclId>,
+    /// What the tables filling each table gave, absent until they have.
+    filled: HashMap<InFiled<TextRange>, MetatableIndexField>,
     found: Vec<LuaType>,
     absent: bool,
     unknown: bool,
@@ -485,39 +487,48 @@ impl<'a> IndexLookup<'a> {
             key,
             tables: HashSet::default(),
             aliases: HashSet::default(),
+            filled: HashMap::default(),
             found: Vec::new(),
             absent: false,
             unknown: false,
         }
     }
 
-    fn filled_field(&self, table: &InFiled<TextRange>) -> MetatableIndexField {
+    fn filled_field(&mut self, table: &InFiled<TextRange>) -> MetatableIndexField {
+        if let Some(field) = self.filled.get(table) {
+            return field.clone();
+        }
+        self.filled
+            .insert(table.clone(), MetatableIndexField::Absent);
         let fillings = indexed_filling_tables(self.db, table);
         let field = filled_field_type(self.db, fillings, |filling| {
             if filling.is_unknown() {
                 return Err(());
             }
             let mut lookup = Self {
-                tables: self.tables.clone(),
-                aliases: self.aliases.clone(),
+                tables: HashSet::default(),
+                aliases: HashSet::default(),
+                filled: std::mem::take(&mut self.filled),
                 found: Vec::new(),
                 absent: false,
                 unknown: false,
                 ..*self
             };
-            lookup.tables.insert(table.clone());
             lookup.through_value(filling);
+            self.filled = std::mem::take(&mut lookup.filled);
             match lookup.field() {
                 MetatableIndexField::Present(typ) => Ok(Some(typ)),
                 MetatableIndexField::Absent => Ok(None),
                 MetatableIndexField::Unknown => Err(()),
             }
         });
-        match field {
+        let field = match field {
             Ok(Some(typ)) => MetatableIndexField::Present(typ),
             Ok(None) => MetatableIndexField::Absent,
             Err(()) => MetatableIndexField::Unknown,
-        }
+        };
+        self.filled.insert(table.clone(), field.clone());
+        field
     }
 
     fn add(&mut self, field: MetatableIndexField) {
