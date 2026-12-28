@@ -151,6 +151,8 @@ struct TableMemberLookupGuard {
     instance_positions: rustc_hash::FxHashMap<TableMemberContext, usize>,
     instance: Option<Arc<LuaInstanceType>>,
     inherited: bool,
+    /// What the tables filling each type gave, `FieldNotFound` until they have.
+    filled: rustc_hash::FxHashMap<LuaType, InferResult>,
     /// Per-union memo of `infer_inherited_member` results by supertype id,
     /// active while walking a large union of sibling subclasses (e.g. PAC3
     /// part types sharing `pac_part_base`).
@@ -1845,24 +1847,42 @@ fn infer_filling_table_member(
     index_expr: &LuaIndexMemberExpr,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
+    if let Some(result) = table_member_lookup_guard.filled.get(prefix_type) {
+        return result.clone();
+    }
     let fillings = filling_tables(db, cache, prefix_type, Some(index_expr.get_position()));
-    filled_field_type(
-        db,
-        fillings,
-        |filling| match infer_member_by_member_key_with_table_guard(
+    if fillings.is_empty() {
+        return Err(InferFailReason::FieldNotFound);
+    }
+    table_member_lookup_guard
+        .filled
+        .insert(prefix_type.clone(), Err(InferFailReason::FieldNotFound));
+    let instance = table_member_lookup_guard.instance.take();
+    let inherited = std::mem::take(&mut table_member_lookup_guard.inherited);
+    let result =
+        filled_field_type(
             db,
-            cache,
-            filling,
-            index_expr.clone(),
-            &InferGuard::new(),
-            table_member_lookup_guard,
-        ) {
-            Ok(typ) => Ok(Some(typ)),
-            Err(InferFailReason::FieldNotFound) => Ok(None),
-            Err(reason) => Err(reason),
-        },
-    )?
-    .ok_or(InferFailReason::FieldNotFound)
+            fillings,
+            |filling| match infer_member_by_member_key_with_table_guard(
+                db,
+                cache,
+                filling,
+                index_expr.clone(),
+                &InferGuard::new(),
+                table_member_lookup_guard,
+            ) {
+                Ok(typ) => Ok(Some(typ)),
+                Err(InferFailReason::FieldNotFound) => Ok(None),
+                Err(reason) => Err(reason),
+            },
+        )
+        .and_then(|filled| filled.ok_or(InferFailReason::FieldNotFound));
+    table_member_lookup_guard.instance = instance;
+    table_member_lookup_guard.inherited = inherited;
+    table_member_lookup_guard
+        .filled
+        .insert(prefix_type.clone(), result.clone());
+    result
 }
 
 fn join_installed_field_type_as(
