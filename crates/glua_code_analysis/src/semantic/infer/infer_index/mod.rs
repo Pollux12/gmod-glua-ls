@@ -1854,6 +1854,7 @@ fn infer_filling_table_member(
     if fillings.is_empty() {
         return Err(InferFailReason::FieldNotFound);
     }
+    let outermost = table_member_lookup_guard.filled.is_empty();
     table_member_lookup_guard
         .filled
         .insert(prefix_type.clone(), Err(InferFailReason::FieldNotFound));
@@ -1879,10 +1880,43 @@ fn infer_filling_table_member(
         .and_then(|filled| filled.ok_or(InferFailReason::FieldNotFound));
     table_member_lookup_guard.instance = instance;
     table_member_lookup_guard.inherited = inherited;
-    table_member_lookup_guard
-        .filled
-        .insert(prefix_type.clone(), result.clone());
+    if outermost {
+        table_member_lookup_guard.filled.clear();
+    } else {
+        table_member_lookup_guard
+            .filled
+            .insert(prefix_type.clone(), result.clone());
+    }
     result
+}
+
+/// `own`, the type of the member `key` that `table` holds itself, with what the
+/// tables that fill it give where that may be nil.
+fn own_or_filled_type(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    table: &InFiled<TextRange>,
+    key: &LuaMemberKey,
+    index_expr: &LuaIndexMemberExpr,
+    own: LuaType,
+    table_member_lookup_guard: &mut TableMemberLookupGuard,
+) -> LuaType {
+    if !own.is_nullable()
+        || !written_only_in_literal(db, &LuaMemberOwner::Element(table.clone()), key)
+    {
+        return own;
+    }
+    let prefix_type = table_member_lookup_guard.dynamic_field_prefix(table);
+    match infer_filling_table_member(
+        db,
+        cache,
+        &prefix_type,
+        index_expr,
+        table_member_lookup_guard,
+    ) {
+        Ok(filled) => read_through_to(db, &own, &filled),
+        Err(_) => own,
+    }
 }
 
 fn join_installed_field_type_as(
@@ -2323,6 +2357,15 @@ fn infer_table_member_owner(
         if let Some(member_type) =
             exact_member_memo_get(cache, &memo_key, site_realm, access_position)
         {
+            let member_type = own_or_filled_type(
+                db,
+                cache,
+                &inst,
+                &key,
+                &index_expr,
+                member_type,
+                table_member_lookup_guard,
+            );
             let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
             return join_installed_field_type(
                 db,
@@ -2448,6 +2491,15 @@ fn infer_table_member_owner(
                 access_position,
                 member_type.clone(),
                 frame,
+            );
+            let member_type = own_or_filled_type(
+                db,
+                cache,
+                &inst,
+                &key,
+                &index_expr,
+                member_type,
+                table_member_lookup_guard,
             );
             let prefix_type = table_member_lookup_guard.dynamic_field_prefix(&inst);
             return join_installed_field_type(

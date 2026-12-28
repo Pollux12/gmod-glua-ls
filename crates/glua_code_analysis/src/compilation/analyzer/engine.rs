@@ -954,8 +954,9 @@ fn rebuilt_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
             old_chunk,
             new_chunk,
         } => {
+            let is_chunk = id.syntax_id().get_kind() == glua_parser::LuaSyntaxKind::Chunk;
             return id.moved_by(|site| {
-                if site == *old_chunk {
+                if is_chunk && site == *old_chunk {
                     Some(*new_chunk)
                 } else {
                     map.map_range(site)

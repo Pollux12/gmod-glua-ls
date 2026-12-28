@@ -2,17 +2,18 @@ use glua_parser::{
     LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaLiteralToken,
     LuaNameExpr, LuaStat, LuaSyntaxKind,
 };
+use rowan::TextRange;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    DbIndex, GlobalId, InferFailReason, LuaDeclId, LuaInferCache, LuaInstanceType, LuaMemberId,
-    LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType, LuaTypeDeclId,
+    DbIndex, GlobalId, InFiled, InferFailReason, LuaDeclId, LuaInferCache, LuaInstanceType,
+    LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType, LuaTypeDeclId,
     compilation::analyzer::gmod::name_expr_resolves_to_scoped_authoring_table,
     db_index::CallerSite,
     semantic::{
         member::{
-            FillingTable, filling_tables, get_buildin_type_map_type_id,
-            resolve_dynamic_field_member, resolve_inherited_dynamic_field_member,
+            filling_tables, get_buildin_type_map_type_id, resolve_dynamic_field_member,
+            resolve_inherited_dynamic_field_member,
         },
         semantic_info::resolve_global_decl_id,
     },
@@ -278,6 +279,7 @@ fn infer_index_expr_semantic_decl(
         &member_key,
         Some(index_expr.get_position()),
         next_guard,
+        &mut FxHashSet::default(),
     )?;
     if resolved.is_some() {
         return Ok(resolved);
@@ -365,6 +367,7 @@ fn infer_member_semantic_decl_by_member_key(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
+    filled: &mut FxHashSet<InFiled<TextRange>>,
 ) -> DeclResult {
     match &prefix_type {
         LuaType::TableConst(id) => {
@@ -378,33 +381,19 @@ fn infer_member_semantic_decl_by_member_key(
             ) {
                 return Ok(Some(own));
             }
-            if semantic_guard.is_copied() {
+            if !filled.insert(id.clone()) {
                 return Ok(None);
             }
-            let Some(next_guard) = semantic_guard.next_copied_level() else {
-                return Ok(None);
-            };
-            let mut visited = FxHashSet::from_iter([prefix_type.clone()]);
-            let mut pending = filling_tables(db, cache, prefix_type, member_access_position);
-            pending.reverse();
-            while let Some(FillingTable { typ, .. }) = pending.pop() {
-                if !visited.insert(typ.clone()) {
-                    continue;
-                }
-                if let Some(decl) = infer_member_semantic_decl_by_member_key(
-                    db,
-                    cache,
-                    &typ,
-                    member_key,
-                    member_access_position,
-                    next_guard,
-                )? {
-                    return Ok(Some(decl));
-                }
-                let copied = filling_tables(db, cache, &typ, member_access_position);
-                pending.extend(copied.into_iter().rev());
-            }
-            Ok(None)
+            let fillings = filling_tables(db, cache, prefix_type, member_access_position);
+            infer_composite_member_semantic_info(
+                db,
+                cache,
+                fillings.iter().map(|filling| &filling.typ),
+                member_key,
+                member_access_position,
+                SemanticDeclGuard::default(),
+                filled,
+            )
         }
         LuaType::String | LuaType::Io | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
             let Some(decl_id) = get_buildin_type_map_type_id(prefix_type) else {
@@ -420,6 +409,7 @@ fn infer_member_semantic_decl_by_member_key(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             )
         }
         LuaType::Ref(decl_id) | LuaType::Def(decl_id) => {
@@ -433,6 +423,7 @@ fn infer_member_semantic_decl_by_member_key(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             )
         }
         LuaType::Union(union_type) => infer_composite_member_semantic_info(
@@ -442,6 +433,7 @@ fn infer_member_semantic_decl_by_member_key(
             member_key,
             member_access_position,
             semantic_guard,
+            filled,
         ),
         LuaType::Generic(generic_type) => {
             let Some(next_guard) = semantic_guard.next_level() else {
@@ -454,6 +446,7 @@ fn infer_member_semantic_decl_by_member_key(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             )
         }
         LuaType::Instance(inst) => {
@@ -467,6 +460,7 @@ fn infer_member_semantic_decl_by_member_key(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             )
         }
         LuaType::Global => Ok(infer_global_member_semantic_decl_by_member_key(
@@ -488,6 +482,7 @@ fn infer_member_semantic_decl_by_member_key(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             )
         }
         LuaType::Intersection(intersection_type) => infer_composite_member_semantic_info(
@@ -497,6 +492,7 @@ fn infer_member_semantic_decl_by_member_key(
             member_key,
             member_access_position,
             semantic_guard,
+            filled,
         ),
         LuaType::MergedTable(merged_table) => infer_composite_member_semantic_info(
             db,
@@ -505,6 +501,7 @@ fn infer_member_semantic_decl_by_member_key(
             member_key,
             member_access_position,
             semantic_guard,
+            filled,
         ),
         LuaType::TableOf(inner) => {
             let Some(next_guard) = semantic_guard.next_level() else {
@@ -517,6 +514,7 @@ fn infer_member_semantic_decl_by_member_key(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             )
         }
         LuaType::Namespace(ns) => Ok(infer_namespace_member_semantic_decl(
@@ -555,6 +553,7 @@ fn infer_custom_type_member_semantic_decl(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
+    filled: &mut FxHashSet<InFiled<TextRange>>,
 ) -> DeclResult {
     let type_index = db.get_type_index();
     let Some(type_decl) = type_index.get_type_decl(&prefix_type_id) else {
@@ -574,6 +573,7 @@ fn infer_custom_type_member_semantic_decl(
             member_key,
             member_access_position,
             next_guard,
+            filled,
         );
     }
 
@@ -647,6 +647,7 @@ fn infer_custom_type_member_semantic_decl(
                 member_key,
                 member_access_position,
                 next_guard,
+                filled,
             ) {
                 Ok(Some(property)) => return Ok(Some(property)),
                 Ok(None) => {}
@@ -669,6 +670,7 @@ fn infer_composite_member_semantic_info<'a>(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
+    filled: &mut FxHashSet<InFiled<TextRange>>,
 ) -> DeclResult {
     let mut pending = None;
     for typ in arms {
@@ -682,6 +684,7 @@ fn infer_composite_member_semantic_info<'a>(
             member_key,
             member_access_position,
             arm_guard,
+            filled,
         ) {
             Ok(Some(property_owner_id)) => return Ok(Some(property_owner_id)),
             Ok(None) => {}
@@ -699,6 +702,7 @@ fn infer_instance_member_semantic_decl_by_member_key(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
+    filled: &mut FxHashSet<InFiled<TextRange>>,
 ) -> DeclResult {
     let range = inst.get_range();
 
@@ -721,6 +725,7 @@ fn infer_instance_member_semantic_decl_by_member_key(
             member_key,
             member_access_position,
             next_guard,
+            filled,
         ) {
             Ok(Some(result)) => return Ok(Some(result)),
             Ok(None) => None,

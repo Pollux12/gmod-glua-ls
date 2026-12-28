@@ -27,6 +27,8 @@ pub(super) fn infer_inherit_result(
 
 #[cfg(test)]
 mod tests {
+    use glua_parser::LuaAstNode;
+
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
     #[test]
@@ -347,6 +349,65 @@ mod tests {
         .collect::<Vec<_>>();
         listed.sort();
         assert_eq!(listed, ["armor", "hp", "name"]);
+    }
+
+    #[test]
+    fn a_copy_fills_a_field_that_may_be_nil() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_maybe.lua",
+            r#"
+            ---@param hp number?
+            ---@param flag boolean
+            local function fill(hp, flag)
+                local child = Test.Inherit({ hp = hp }, { hp = 100 })
+                local filled, again = child.hp, child.hp
+                local a, b = {}, {}
+                Test.Inherit(a, b)
+                Test.Inherit(a, { key = 1 })
+                Test.Inherit(b, a)
+                local either = (flag and a or b).key
+            end
+            "#,
+        );
+        let types = ["filled", "again", "either"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["number", "number", "1"]);
+    }
+
+    #[test]
+    fn a_field_copied_through_either_of_two_bases_has_a_definition() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            local child, left, right = {}, { l = 1 }, { r = 2 }
+            Test.Inherit(left, { hp = 1 })
+            Test.Inherit(right, { hp = 2, armor = 3 })
+            ---@param flag boolean
+            local function fill(flag)
+                Test.Inherit(child, flag and left or right)
+                local hp = child.hp
+                local armor = child.armor
+            end
+            "#,
+        );
+        let model = ws.analysis.compilation.get_semantic_model(file).unwrap();
+        let undefined = model
+            .get_root()
+            .descendants::<glua_parser::LuaIndexExpr>()
+            .filter(|index| index.syntax().text().to_string().starts_with("child."))
+            .filter(|index| {
+                model
+                    .find_decl(index.syntax().clone().into(), Default::default())
+                    .is_none()
+            })
+            .count();
+        assert_eq!(undefined, 0);
     }
 
     #[test]

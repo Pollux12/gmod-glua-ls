@@ -200,8 +200,11 @@ fn instantiate_result(
         LuaType::Intersection(intersection) => {
             LuaIntersectionType::new(instantiate_each(intersection.get_types())).into()
         }
-        LuaType::Variadic(variadic) if let VariadicType::Multi(types) = variadic.deref() => {
-            LuaType::Variadic(VariadicType::Multi(instantiate_each(types)).into())
+        LuaType::Variadic(variadic)
+            if ty.contain_tpl()
+                && let VariadicType::Multi(types) = variadic.deref() =>
+        {
+            flatten_pack(instantiate_each(types))
         }
         LuaType::Array(_)
         | LuaType::Tuple(_)
@@ -637,28 +640,32 @@ fn instantiate_variadic_type(
         },
         VariadicType::Multi(types) => {
             if types.iter().any(|it| it.contain_tpl()) {
-                let mut new_types = Vec::new();
-                for t in types {
-                    let t = instantiate_type_generic(db, t, substitutor);
-                    match t {
-                        LuaType::Never => {}
-                        LuaType::Variadic(variadic) => match variadic.deref() {
-                            VariadicType::Base(base) => new_types.push(base.clone()),
-                            VariadicType::Multi(multi) => {
-                                for mt in multi {
-                                    new_types.push(mt.clone());
-                                }
-                            }
-                        },
-                        _ => new_types.push(t),
-                    }
-                }
-                return LuaType::Variadic(VariadicType::Multi(new_types).into());
+                return flatten_pack(
+                    types
+                        .iter()
+                        .map(|t| instantiate_type_generic(db, t, substitutor)),
+                );
             }
         }
     }
 
     LuaType::Variadic(variadic.clone().into())
+}
+
+/// The pack of `types`, with the values of each pack in it in its place.
+fn flatten_pack(types: impl IntoIterator<Item = LuaType>) -> LuaType {
+    let mut flat = Vec::new();
+    for typ in types {
+        match typ {
+            LuaType::Never => {}
+            LuaType::Variadic(variadic) => match variadic.deref() {
+                VariadicType::Base(base) => flat.push(base.clone()),
+                VariadicType::Multi(types) => flat.extend(types.iter().cloned()),
+            },
+            _ => flat.push(typ),
+        }
+    }
+    LuaType::Variadic(VariadicType::Multi(flat).into())
 }
 
 fn instantiate_conditional(
