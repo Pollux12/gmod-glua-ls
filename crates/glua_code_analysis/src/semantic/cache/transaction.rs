@@ -242,6 +242,7 @@ impl LuaInferCache {
         assert!(current().is_none());
         self.finish_tracked_transaction(false);
         self.transaction = None;
+        self.definition_caches.clear();
     }
 
     pub(crate) fn rollback_transaction(&mut self) {

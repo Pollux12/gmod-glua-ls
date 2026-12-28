@@ -1421,6 +1421,7 @@ pub(crate) fn resolve_inherited_dynamic_field_member(
     resolve_dynamic_field_member_as(db, cache, prefix_type, member_key, access_position, true)
 }
 
+/// `inherited` as for [`resolve_inherited_dynamic_field_member`].
 fn resolve_dynamic_field_member_as(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1756,19 +1757,6 @@ fn joined_definitions_type(
     (typ, semantic_decl, slot_absent_without_runtime)
 }
 
-/// `inherited` as for [`resolve_inherited_dynamic_field_member`].
-pub(crate) fn resolve_dynamic_field_member_for_file(
-    db: &DbIndex,
-    caller_file_id: FileId,
-    prefix_type: &LuaType,
-    member_key: &LuaMemberKey,
-    inherited: bool,
-) -> Option<DynamicFieldResolution> {
-    let mut cache = LuaInferCache::new(caller_file_id, Default::default());
-    resolve_dynamic_field_member_as(db, &mut cache, prefix_type, member_key, None, inherited)
-        .unwrap_or_default()
-}
-
 fn dynamic_field_member_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1825,10 +1813,9 @@ fn dynamic_field_member_type_inner(
         if member_id.file_id == cache.get_file_id() {
             return infer_expr(db, cache, value_expr).ok();
         }
-        let mut definition_cache = dynamic_field_definition_cache(cache, member_id.file_id);
-        let result = infer_expr(db, &mut definition_cache, value_expr).ok();
-        cache.absorb_definition_cache(definition_cache);
-        return result;
+        return cache.with_definition_cache(member_id.file_id, |cache| {
+            infer_expr(db, cache, value_expr).ok()
+        });
     }
 
     if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
@@ -1838,30 +1825,18 @@ fn dynamic_field_member_type_inner(
         let value_idx = vars
             .iter()
             .position(|var| var.syntax().text_range() == node.text_range())?;
-        if member_id.file_id == cache.get_file_id() {
-            return infer_expr_list_value_type_at(db, cache, &exprs, value_idx)
+        let infer = |cache: &mut LuaInferCache| {
+            infer_expr_list_value_type_at(db, cache, &exprs, value_idx)
                 .ok()
-                .map(|typ| typ.unwrap_or(LuaType::Nil));
+                .map(|typ| typ.unwrap_or(LuaType::Nil))
+        };
+        if member_id.file_id == cache.get_file_id() {
+            return infer(cache);
         }
-        let mut definition_cache = dynamic_field_definition_cache(cache, member_id.file_id);
-        let result = infer_expr_list_value_type_at(db, &mut definition_cache, &exprs, value_idx)
-            .ok()
-            .map(|typ| typ.unwrap_or(LuaType::Nil));
-        cache.absorb_definition_cache(definition_cache);
-        return result;
+        return cache.with_definition_cache(member_id.file_id, infer);
     }
 
     None
-}
-
-fn dynamic_field_definition_cache(cache: &LuaInferCache, file_id: FileId) -> LuaInferCache {
-    let mut definition_cache = LuaInferCache::new(file_id, cache.get_config().clone());
-    definition_cache.dynamic_field_type_cache = cache.dynamic_field_type_cache.clone();
-    definition_cache.installed_binding_type_cache = cache.installed_binding_type_cache.clone();
-    definition_cache.installed_definition_rhs_cache = cache.installed_definition_rhs_cache.clone();
-    definition_cache.dynamic_field_resolving = cache.dynamic_field_resolving.clone();
-    definition_cache.installed_binding_resolving = cache.installed_binding_resolving.clone();
-    definition_cache
 }
 
 fn installed_binding_type(
@@ -1933,12 +1908,12 @@ fn installed_binding_type_inner(
         let result = if rhs.file_id == cache.get_file_id() {
             infer_expr(db, cache, expr).ok()
         } else {
-            let mut definition_cache = dynamic_field_definition_cache(cache, rhs.file_id);
-            let previous = definition_cache.set_query_realm(Some(call_realm));
-            let result = infer_expr(db, &mut definition_cache, expr).ok();
-            definition_cache.restore_query_realm(previous);
-            cache.absorb_definition_cache(definition_cache);
-            result
+            cache.with_definition_cache(rhs.file_id, |cache| {
+                let previous = cache.set_query_realm(Some(call_realm));
+                let result = infer_expr(db, cache, expr).ok();
+                cache.restore_query_realm(previous);
+                result
+            })
         };
         cache.tracked_insert(
             |cache| &mut cache.installed_definition_rhs_cache,
