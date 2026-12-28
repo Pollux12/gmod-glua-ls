@@ -50,6 +50,7 @@ use crate::{
         member::MatchedSlots,
         member::MemberReadSite,
         member::cached_local_class_table_member_ids,
+        member::filled_field_type,
         member::filling_tables,
         member::find_members_with_key,
         member::get_buildin_type_map_type_id,
@@ -1836,8 +1837,7 @@ fn replaced_by_enclosing_call(
     })
 }
 
-/// `index_expr`'s member on the tables that fill `prefix_type`'s missing fields:
-/// of those one function fills them from, the first that has it gives it.
+/// `index_expr`'s member on the tables that fill `prefix_type`'s missing fields.
 fn infer_filling_table_member(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1845,43 +1845,24 @@ fn infer_filling_table_member(
     index_expr: &LuaIndexMemberExpr,
     table_member_lookup_guard: &mut TableMemberLookupGuard,
 ) -> InferResult {
-    let mut types = Vec::new();
-    let mut filled_in = Vec::new();
-    let mut surely_filled = false;
-    for filling in filling_tables(db, cache, prefix_type, Some(index_expr.get_position())) {
-        if filled_in.contains(&filling.scope) {
-            continue;
-        }
-        match infer_member_by_member_key_with_table_guard(
+    let fillings = filling_tables(db, cache, prefix_type, Some(index_expr.get_position()));
+    filled_field_type(
+        db,
+        fillings,
+        |filling| match infer_member_by_member_key_with_table_guard(
             db,
             cache,
-            &filling.typ,
+            filling,
             index_expr.clone(),
             &InferGuard::new(),
             table_member_lookup_guard,
         ) {
-            Ok(typ) => {
-                surely_filled |= !filling.conditional;
-                if !filling.conditional && !typ.is_nullable() {
-                    filled_in.push(filling.scope);
-                }
-                types.push(typ);
-            }
-            Err(InferFailReason::FieldNotFound) => {}
-            Err(reason) => return Err(reason),
-        }
-    }
-    if types.is_empty() {
-        return Err(InferFailReason::FieldNotFound);
-    }
-    let typ = TypeOps::union_all(db, types);
-    Ok(if !filled_in.is_empty() {
-        TypeOps::Remove.apply(db, &typ, &LuaType::Nil)
-    } else if surely_filled {
-        typ
-    } else {
-        TypeOps::Union.apply(db, &typ, &LuaType::Nil)
-    })
+            Ok(typ) => Ok(Some(typ)),
+            Err(InferFailReason::FieldNotFound) => Ok(None),
+            Err(reason) => Err(reason),
+        },
+    )?
+    .ok_or(InferFailReason::FieldNotFound)
 }
 
 fn join_installed_field_type_as(
