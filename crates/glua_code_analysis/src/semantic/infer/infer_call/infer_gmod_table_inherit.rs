@@ -273,6 +273,36 @@ mod tests {
     }
 
     #[test]
+    fn a_filled_table_lists_only_the_fields_it_can_have() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            local child = { armor = 5 }
+            Test.Inherit(child, { armor = "none", hp = 1 })
+            Test.Inherit(child, { hp = "x", name = "y" })
+            local found = child
+            "#,
+        );
+        let child = ws.local_ty(file, "found");
+        let db = ws.analysis.compilation.get_db();
+        let mut listed = crate::semantic::member::find_members_in_workspace_for_file(
+            db,
+            &child,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|member| member.key.to_path())
+        .filter(|name| name != "BaseClass")
+        .collect::<Vec<_>>();
+        listed.sort();
+        assert_eq!(listed, ["armor", "hp", "name"]);
+    }
+
+    #[test]
     fn a_field_added_to_the_base_in_another_file_reaches_the_filled_table() {
         let mut ws = VirtualWorkspace::new();
         ws.def_file("lua/autorun/sh_api.lua", TAGGED);

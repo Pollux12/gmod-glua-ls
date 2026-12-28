@@ -435,14 +435,27 @@ fn append_filling_table_members(
         }
         next_ctx.visited_metatable_tables.push(id.clone());
     }
+    let present_keys = |members: &[LuaMemberInfo]| {
+        members
+            .iter()
+            .filter(|member| !member.typ.is_nullable())
+            .map(|member| member.key.clone())
+            .collect::<HashSet<_>>()
+    };
+    let own = present_keys(members);
+    let mut supplied: HashMap<_, HashSet<LuaMemberKey>> = HashMap::default();
     for filling in fillings {
-        let filled = find_members_guard(db, &filling.typ, &next_ctx, filter).unwrap_or_default();
-        members.extend(filled.into_iter().map(|mut member| {
-            if filling.conditional {
+        let supplied = supplied.entry(filling.scope).or_default();
+        let mut filled =
+            find_members_guard(db, &filling.typ, &next_ctx, filter).unwrap_or_default();
+        filled.retain(|member| !own.contains(&member.key) && !supplied.contains(&member.key));
+        if filling.conditional {
+            for member in &mut filled {
                 member.typ = TypeOps::Union.apply(db, &member.typ, &LuaType::Nil);
             }
-            member
-        }));
+        }
+        supplied.extend(present_keys(&filled));
+        members.extend(filled);
         if should_stop_collecting(members.len(), filter) {
             return;
         }
