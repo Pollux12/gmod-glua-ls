@@ -1237,23 +1237,63 @@ pub(crate) fn resolve_installed_dynamic_field_member_as(
     )
 }
 
-/// The table that fills the fields `prefix_type` lacks at `access_position`.
-pub(crate) fn filling_table_type(
+/// A table whose fields fill those another table lacks.
+pub(crate) struct FillingTable {
+    pub(crate) typ: LuaType,
+    /// The function whose code fills them, or the file outside of any: what
+    /// fills them in one of these does so in the order it is listed.
+    pub(crate) scope: (FileId, Option<TextRange>),
+    /// Whether the code that fills them may not run.
+    pub(crate) conditional: bool,
+}
+
+/// The tables that fill the fields `prefix_type` lacks at `access_position`.
+pub(crate) fn filling_tables(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     prefix_type: &LuaType,
     access_position: Option<TextSize>,
-) -> Option<LuaType> {
-    resolve_installed_dynamic_field_member_as(
+) -> Vec<FillingTable> {
+    let gmod = &db.get_file_emmyrc(cache.get_file_id()).gmod;
+    if !gmod.enabled || !gmod.infer_dynamic_fields {
+        return Vec::new();
+    }
+    if !cache.dynamic_fields_visible() {
+        record_dynamic_field_read_for_prefix(db, prefix_type, crate::FILLING_TABLE_FIELD);
+        return Vec::new();
+    }
+    if !has_installed_binding(db, prefix_type, crate::FILLING_TABLE_FIELD) {
+        return Vec::new();
+    }
+    let mut sources = dynamic_field_definitions_of(
         db,
-        cache,
+        cache.get_file_id(),
         prefix_type,
-        &LuaMemberKey::name(crate::FILLING_TABLE_FIELD),
-        access_position,
+        crate::FILLING_TABLE_FIELD,
+        &DynamicFieldAccess::new(access_position),
         false,
+        true,
     )
-    .ok()?
-    .map(|resolution| resolution.base_typ)
+    .into_iter()
+    .filter_map(|definition| definition.installed)
+    .collect::<Vec<_>>();
+    sources.sort_by_key(|source| source.site.value.start());
+    sources
+        .into_iter()
+        .filter_map(|source| {
+            Some(FillingTable {
+                typ: installed_binding_type(db, cache, &source).filter(|typ| !typ.is_unknown())?,
+                scope: (
+                    source.site.file_id,
+                    db.get_member_index().enclosing_function_scope_range(
+                        source.site.file_id,
+                        source.site.value.start(),
+                    ),
+                ),
+                conditional: source.binding.conditional,
+            })
+        })
+        .collect()
 }
 
 /// [`resolve_dynamic_field_member`] for a lookup that reached `prefix_type`

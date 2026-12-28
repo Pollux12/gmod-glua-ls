@@ -9,7 +9,7 @@ use crate::db_index::{LuaSuperType, derivation};
 use crate::{
     DbIndex, FileId, GlobalId, InFiled, InferGuardRef, LuaGenericType, LuaInstanceType,
     LuaIntersectionType, LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType,
-    LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
+    LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, TypeOps, WorkspaceId,
     semantic::{
         InferGuard, LuaInferCache,
         generic::{TypeSubstitutor, instantiate_type_generic},
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    FindMembersResult, LuaMemberInfo, filling_table_type, get_buildin_type_map_type_id,
+    FindMembersResult, LuaMemberInfo, filling_tables, get_buildin_type_map_type_id,
     intersect_member_types, local_class_table_member_ids, merge_open_table_types,
     resolve_dynamic_field_member_for_file,
 };
@@ -412,7 +412,7 @@ fn append_bound_metatable_members(
     }
 }
 
-/// The members of the table that fills `prefix_type`'s missing fields.
+/// The members of the tables that fill `prefix_type`'s missing fields.
 fn append_filling_table_members(
     db: &DbIndex,
     ctx: &FindMembersContext,
@@ -427,10 +427,10 @@ fn append_filling_table_members(
         return;
     };
     let mut cache = LuaInferCache::new(file_id, Default::default());
-    let Some(filling) = filling_table_type(db, &mut cache, prefix_type, ctx.caller_position())
-    else {
+    let fillings = filling_tables(db, &mut cache, prefix_type, ctx.caller_position());
+    if fillings.is_empty() {
         return;
-    };
+    }
     let mut next_ctx = ctx.clone();
     next_ctx.infer_guard = ctx.infer_guard.fork();
     if let LuaType::TableConst(id) = prefix_type {
@@ -439,8 +439,17 @@ fn append_filling_table_members(
         }
         next_ctx.visited_metatable_tables.push(id.clone());
     }
-    if let Some(filled) = find_members_guard(db, &filling, &next_ctx, filter) {
-        members.extend(filled);
+    for filling in fillings {
+        let filled = find_members_guard(db, &filling.typ, &next_ctx, filter).unwrap_or_default();
+        members.extend(filled.into_iter().map(|mut member| {
+            if filling.conditional {
+                member.typ = TypeOps::Union.apply(db, &member.typ, &LuaType::Nil);
+            }
+            member
+        }));
+        if should_stop_collecting(members.len(), filter) {
+            return;
+        }
     }
 }
 

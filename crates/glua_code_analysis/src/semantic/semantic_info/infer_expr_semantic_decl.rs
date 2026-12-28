@@ -10,7 +10,7 @@ use crate::{
     db_index::CallerSite,
     semantic::{
         member::{
-            filling_table_type, get_buildin_type_map_type_id, resolve_dynamic_field_member,
+            filling_tables, get_buildin_type_map_type_id, resolve_dynamic_field_member,
             resolve_inherited_dynamic_field_member,
         },
         semantic_info::resolve_global_decl_id,
@@ -380,17 +380,19 @@ fn infer_member_semantic_decl_by_member_key(
             let Some(next_guard) = semantic_guard.next_level() else {
                 return Ok(None);
             };
-            match filling_table_type(db, cache, prefix_type, member_access_position) {
-                Some(filling) => infer_member_semantic_decl_by_member_key(
+            for filling in filling_tables(db, cache, prefix_type, member_access_position) {
+                if let Some(decl) = infer_member_semantic_decl_by_member_key(
                     db,
                     cache,
-                    &filling,
+                    &filling.typ,
                     member_key,
                     member_access_position,
                     next_guard,
-                ),
-                None => Ok(None),
+                )? {
+                    return Ok(Some(decl));
+                }
             }
+            Ok(None)
         }
         LuaType::String | LuaType::Io | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
             let Some(decl_id) = get_buildin_type_map_type_id(prefix_type) else {
