@@ -398,18 +398,57 @@ mod tests {
             end
             "#,
         );
+        assert_eq!(
+            undefined_fields(&ws, file, &["child.hp", "child.armor"]),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_field_copied_onto_a_class_has_a_definition() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            ---@class Middle
+
+            ---@param middle Middle
+            local function fill(middle)
+                local child = {}
+                Test.Inherit(middle, { hp = 1 })
+                Test.Inherit(child, middle)
+                local a, b = middle.hp, child.hp
+            end
+            "#,
+        );
+        assert_eq!(
+            undefined_fields(&ws, file, &["middle.hp", "child.hp"]),
+            [""; 0]
+        );
+    }
+
+    /// The `fields` read in `file` that go-to-definition finds nothing for.
+    fn undefined_fields<'a>(
+        ws: &VirtualWorkspace,
+        file: crate::FileId,
+        fields: &[&'a str],
+    ) -> Vec<&'a str> {
         let model = ws.analysis.compilation.get_semantic_model(file).unwrap();
-        let undefined = model
-            .get_root()
-            .descendants::<glua_parser::LuaIndexExpr>()
-            .filter(|index| index.syntax().text().to_string().starts_with("child."))
-            .filter(|index| {
+        let root = model.get_root();
+        fields
+            .iter()
+            .copied()
+            .filter(|field| {
+                let read = root
+                    .descendants::<glua_parser::LuaIndexExpr>()
+                    .find(|index| index.syntax().text() == *field)
+                    .unwrap();
                 model
-                    .find_decl(index.syntax().clone().into(), Default::default())
+                    .find_decl(read.syntax().clone().into(), Default::default())
                     .is_none()
             })
-            .count();
-        assert_eq!(undefined, 0);
+            .collect()
     }
 
     #[test]

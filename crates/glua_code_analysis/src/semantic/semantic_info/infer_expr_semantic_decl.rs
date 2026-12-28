@@ -2,12 +2,11 @@ use glua_parser::{
     LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaLiteralToken,
     LuaNameExpr, LuaStat, LuaSyntaxKind,
 };
-use rowan::TextRange;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    DbIndex, GlobalId, InFiled, InferFailReason, LuaDeclId, LuaInferCache, LuaInstanceType,
-    LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType, LuaTypeDeclId,
+    DbIndex, GlobalId, InferFailReason, LuaDeclId, LuaInferCache, LuaInstanceType, LuaMemberId,
+    LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType, LuaTypeDeclId,
     compilation::analyzer::gmod::name_expr_resolves_to_scoped_authoring_table,
     db_index::CallerSite,
     semantic::{
@@ -367,7 +366,7 @@ fn infer_member_semantic_decl_by_member_key(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
-    filled: &mut FxHashSet<InFiled<TextRange>>,
+    filled: &mut FxHashSet<LuaType>,
 ) -> DeclResult {
     match &prefix_type {
         LuaType::TableConst(id) => {
@@ -381,17 +380,12 @@ fn infer_member_semantic_decl_by_member_key(
             ) {
                 return Ok(Some(own));
             }
-            if !filled.insert(id.clone()) {
-                return Ok(None);
-            }
-            let fillings = filling_tables(db, cache, prefix_type, member_access_position);
-            infer_composite_member_semantic_info(
+            infer_filled_member_semantic_decl(
                 db,
                 cache,
-                fillings.iter().map(|filling| &filling.typ),
+                prefix_type,
                 member_key,
                 member_access_position,
-                SemanticDeclGuard::default(),
                 filled,
             )
         }
@@ -553,7 +547,7 @@ fn infer_custom_type_member_semantic_decl(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
-    filled: &mut FxHashSet<InFiled<TextRange>>,
+    filled: &mut FxHashSet<LuaType>,
 ) -> DeclResult {
     let type_index = db.get_type_index();
     let Some(type_decl) = type_index.get_type_decl(&prefix_type_id) else {
@@ -633,10 +627,11 @@ fn infer_custom_type_member_semantic_decl(
     }
 
     if type_decl.is_class() {
-        let Some(super_types) = type_index.get_super_types(&prefix_type_id) else {
-            return pending.map_or(Ok(defined_later), Err);
-        };
-        for super_type in super_types {
+        for super_type in type_index
+            .get_super_types(&prefix_type_id)
+            .into_iter()
+            .flatten()
+        {
             let Some(next_guard) = semantic_guard.next_super_level() else {
                 return pending.map_or(Ok(defined_later), Err);
             };
@@ -656,7 +651,45 @@ fn infer_custom_type_member_semantic_decl(
         }
     }
 
+    match infer_filled_member_semantic_decl(
+        db,
+        cache,
+        &LuaType::Ref(prefix_type_id),
+        member_key,
+        member_access_position,
+        filled,
+    ) {
+        Ok(Some(property)) => return Ok(Some(property)),
+        Ok(None) => {}
+        Err(reason) => pending = pending.or(Some(reason)),
+    }
+
     pending.map_or(Ok(defined_later), Err)
+}
+
+/// The declaration `prefix_type` gets `member_key` from by being filled. Each
+/// type in `filled` had what fills it searched.
+fn infer_filled_member_semantic_decl(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    member_key: &LuaMemberKey,
+    member_access_position: Option<rowan::TextSize>,
+    filled: &mut FxHashSet<LuaType>,
+) -> DeclResult {
+    if !filled.insert(prefix_type.clone()) {
+        return Ok(None);
+    }
+    let fillings = filling_tables(db, cache, prefix_type, member_access_position);
+    infer_composite_member_semantic_info(
+        db,
+        cache,
+        fillings.iter().map(|filling| &filling.typ),
+        member_key,
+        member_access_position,
+        SemanticDeclGuard::default(),
+        filled,
+    )
 }
 
 /// The first arm of a composite type that owns `member_key`.
@@ -670,7 +703,7 @@ fn infer_composite_member_semantic_info<'a>(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
-    filled: &mut FxHashSet<InFiled<TextRange>>,
+    filled: &mut FxHashSet<LuaType>,
 ) -> DeclResult {
     let mut pending = None;
     for typ in arms {
@@ -702,7 +735,7 @@ fn infer_instance_member_semantic_decl_by_member_key(
     member_key: &LuaMemberKey,
     member_access_position: Option<rowan::TextSize>,
     semantic_guard: SemanticDeclGuard,
-    filled: &mut FxHashSet<InFiled<TextRange>>,
+    filled: &mut FxHashSet<LuaType>,
 ) -> DeclResult {
     let range = inst.get_range();
 
