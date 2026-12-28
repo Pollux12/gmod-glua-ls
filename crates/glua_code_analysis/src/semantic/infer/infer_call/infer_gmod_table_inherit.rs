@@ -27,6 +27,8 @@ pub(super) fn infer_inherit_result(
 
 #[cfg(test)]
 mod tests {
+    use glua_parser::LuaAstNode;
+
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
     #[test]
@@ -347,6 +349,38 @@ mod tests {
         .collect::<Vec<_>>();
         listed.sort();
         assert_eq!(listed, ["armor", "hp", "name"]);
+    }
+
+    #[test]
+    fn a_field_copied_through_either_of_two_bases_has_a_definition() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            local child, left, right = {}, { l = 1 }, { r = 2 }
+            Test.Inherit(left, { hp = 1 })
+            Test.Inherit(right, { hp = 2, armor = 3 })
+            ---@param flag boolean
+            local function fill(flag)
+                Test.Inherit(child, flag and left or right)
+                local hp = child.hp
+                local armor = child.armor
+            end
+            "#,
+        );
+        let model = ws.analysis.compilation.get_semantic_model(file).unwrap();
+        let undefined = model
+            .get_root()
+            .descendants::<glua_parser::LuaIndexExpr>()
+            .filter(|index| index.syntax().text().to_string().starts_with("child."))
+            .filter(|index| {
+                model
+                    .find_decl(index.syntax().clone().into(), Default::default())
+                    .is_none()
+            })
+            .count();
+        assert_eq!(undefined, 0);
     }
 
     #[test]
