@@ -5,7 +5,10 @@ use crate::{
     LuaMemberKey, LuaMemberOwner, LuaObjectType, LuaTupleType, LuaType, RenderLevel,
     TypeCheckFailReason, TypeCheckResult, check_type_compact, humanize_type,
     semantic::{
-        member::{find_members, member_key_as_type, member_key_matches_type},
+        member::{
+            MetatableIndexField, find_filled_field, find_members, member_key_as_type,
+            member_key_matches_type,
+        },
         type_check::{
             check_general_type_compact, type_check_context::TypeCheckContext,
             type_check_guard::TypeCheckGuard,
@@ -358,6 +361,14 @@ fn check_object_type_compact_table_const(
                 if let Some(slot_type) = trailing_spread_slot_type(context, &member_owner, key) {
                     check_member_value(context, key, None, source_type, &slot_type, check_guard)?;
                     continue;
+                }
+                match find_filled_field(db, table_range, key) {
+                    MetatableIndexField::Present(typ) => {
+                        check_member_value(context, key, None, source_type, &typ, check_guard)?;
+                        continue;
+                    }
+                    MetatableIndexField::Unknown => continue,
+                    MetatableIndexField::Absent => {}
                 }
                 if db.get_metatable_index().get(table_range).is_some()
                     && let Some(member) = crate::semantic::member::find_members_with_key(

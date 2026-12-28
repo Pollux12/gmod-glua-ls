@@ -10,7 +10,10 @@ use crate::{
     },
 };
 
-use super::{FindMembersResult, LuaMemberInfo, intersect_member_types, member_key_as_type};
+use super::{
+    FindMembersResult, LuaMemberInfo, filled_field_type, indexed_filling_tables,
+    intersect_member_types, member_key_as_type,
+};
 use rowan::TextRange;
 
 /// The index operations of `prefix_type`, read by `file_id` when it is known.
@@ -421,8 +424,8 @@ fn find_index_table_generic(db: &DbIndex, table_params: &[LuaType]) -> FindMembe
     Some(members)
 }
 
-/// What a read of `key` that `table` lacks finds through its metatable's
-/// `__index`.
+/// What a read of `key` that `table` lacks finds through the tables that fill
+/// it and its metatable's `__index`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MetatableIndexField {
     /// Nothing answers the key: there is no `__index`, or the one it has is a
@@ -434,7 +437,17 @@ pub(crate) enum MetatableIndexField {
     Unknown,
 }
 
-/// What `table`'s metatable `__index` supplies for `key`, as a read through it
+/// What the tables that fill `table`'s missing fields give for `key`.
+pub(crate) fn find_filled_field(
+    db: &DbIndex,
+    table: &InFiled<TextRange>,
+    key: &LuaMemberKey,
+) -> MetatableIndexField {
+    IndexLookup::new(db, table.file_id, key).filled_field(table)
+}
+
+/// What `table`'s metatable `__index` supplies for `key`, or first the tables
+/// that fill its missing fields, as a read through it
 /// resolves: every outcome the read can reach through `__index` values, each
 /// value answering with its own field when it has one and through its own
 /// metatable when it lacks it, and a function with its declared result for a
@@ -445,16 +458,7 @@ pub(crate) fn find_metatable_index_field(
     table: &InFiled<TextRange>,
     key: &LuaMemberKey,
 ) -> MetatableIndexField {
-    let mut lookup = IndexLookup {
-        db,
-        file_id: Some(table.file_id),
-        key,
-        tables: HashSet::default(),
-        aliases: HashSet::default(),
-        found: Vec::new(),
-        absent: false,
-        unknown: false,
-    };
+    let mut lookup = IndexLookup::new(db, table.file_id, key);
     lookup.through_metatable(table);
     lookup.field()
 }
@@ -473,7 +477,49 @@ struct IndexLookup<'a> {
     unknown: bool,
 }
 
-impl IndexLookup<'_> {
+impl<'a> IndexLookup<'a> {
+    fn new(db: &'a DbIndex, file_id: FileId, key: &'a LuaMemberKey) -> Self {
+        Self {
+            db,
+            file_id: Some(file_id),
+            key,
+            tables: HashSet::default(),
+            aliases: HashSet::default(),
+            found: Vec::new(),
+            absent: false,
+            unknown: false,
+        }
+    }
+
+    fn filled_field(&self, table: &InFiled<TextRange>) -> MetatableIndexField {
+        let fillings = indexed_filling_tables(self.db, table);
+        let field = filled_field_type(self.db, fillings, |filling| {
+            if filling.is_unknown() {
+                return Err(());
+            }
+            let mut lookup = Self {
+                tables: self.tables.clone(),
+                aliases: self.aliases.clone(),
+                found: Vec::new(),
+                absent: false,
+                unknown: false,
+                ..*self
+            };
+            lookup.tables.insert(table.clone());
+            lookup.through_value(filling);
+            match lookup.field() {
+                MetatableIndexField::Present(typ) => Ok(Some(typ)),
+                MetatableIndexField::Absent => Ok(None),
+                MetatableIndexField::Unknown => Err(()),
+            }
+        });
+        match field {
+            Ok(Some(typ)) => MetatableIndexField::Present(typ),
+            Ok(None) => MetatableIndexField::Absent,
+            Err(()) => MetatableIndexField::Unknown,
+        }
+    }
+
     fn add(&mut self, field: MetatableIndexField) {
         match field {
             MetatableIndexField::Present(typ) => self.found.push(typ),
@@ -500,6 +546,17 @@ impl IndexLookup<'_> {
     fn through_metatable(&mut self, table: &InFiled<TextRange>) {
         if !self.tables.insert(table.clone()) {
             return;
+        }
+        match self.filled_field(table) {
+            MetatableIndexField::Present(typ) if typ.is_nullable() => {
+                self.found
+                    .push(TypeOps::Remove.apply(self.db, &typ, &LuaType::Nil));
+            }
+            MetatableIndexField::Absent => {}
+            field => {
+                self.add(field);
+                return;
+            }
         }
         let db = self.db;
         let Some(metatable) = db.get_metatable_index().get(table) else {

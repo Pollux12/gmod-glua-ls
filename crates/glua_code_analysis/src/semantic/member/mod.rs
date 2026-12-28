@@ -14,7 +14,7 @@ use crate::{
     semantic::type_check::check_type_compact,
 };
 pub use find_index::find_index_operations;
-pub(crate) use find_index::{MetatableIndexField, find_metatable_index_field};
+pub(crate) use find_index::{MetatableIndexField, find_filled_field, find_metatable_index_field};
 pub(crate) use find_members::{
     cached_visible_super_types, find_structural_members,
     visible_super_types_in_workspace_for_file_at_offset,
@@ -1254,11 +1254,73 @@ pub(crate) fn filling_tables(
     prefix_type: &LuaType,
     access_position: Option<TextSize>,
 ) -> Vec<FillingTable> {
-    let gmod = &db.get_file_emmyrc(cache.get_file_id()).gmod;
+    let visible = cache.dynamic_fields_visible();
+    filling_sources(
+        db,
+        cache.get_file_id(),
+        visible,
+        prefix_type,
+        access_position,
+    )
+    .into_iter()
+    .filter_map(|source| {
+        let typ = installed_binding_type(db, cache, &source).filter(|typ| !typ.is_unknown())?;
+        Some(filling_table(db, source, typ))
+    })
+    .collect()
+}
+
+/// The tables that ever fill the fields `table` lacks, as the index alone tells
+/// them, without inferring: one it does not tell has the type `unknown`.
+fn indexed_filling_tables(db: &DbIndex, table: &InFiled<TextRange>) -> Vec<FillingTable> {
+    let visible = crate::db_index::derivation::dynamic_fields_visible();
+    let table_type = LuaType::TableConst(table.clone());
+    filling_sources(db, table.file_id, visible, &table_type, None)
+        .into_iter()
+        .map(|source| {
+            let typ = source
+                .binding
+                .rhs
+                .as_ref()
+                .and_then(|rhs| indexed_table_type(db, rhs))
+                .unwrap_or(LuaType::Unknown);
+            filling_table(db, source, typ)
+        })
+        .collect()
+}
+
+/// The type of the table literal or never rebound local at `expr`.
+fn indexed_table_type(db: &DbIndex, expr: &InFiled<TextRange>) -> Option<LuaType> {
+    match unparen_rhs_expr(&installed_rhs_expr(db, expr)?) {
+        LuaExpr::TableExpr(table) => Some(LuaType::TableConst(InFiled::new(
+            expr.file_id,
+            table.get_range(),
+        ))),
+        LuaExpr::NameExpr(name) => {
+            let references = db.get_reference_index();
+            let decl_id = references.get_var_reference_decl(&expr.file_id, name.get_range())?;
+            if references.decl_references(&decl_id)?.mutable {
+                return None;
+            }
+            let fact = db.get_type_index().get_type_fact(&decl_id.into())?;
+            Some(fact.typ().clone())
+        }
+        _ => None,
+    }
+}
+
+fn filling_sources(
+    db: &DbIndex,
+    file_id: FileId,
+    dynamic_fields_visible: bool,
+    prefix_type: &LuaType,
+    access_position: Option<TextSize>,
+) -> Vec<InstalledFieldSource> {
+    let gmod = &db.get_file_emmyrc(file_id).gmod;
     if !gmod.enabled || !gmod.infer_dynamic_fields {
         return Vec::new();
     }
-    if !cache.dynamic_fields_visible() {
+    if !dynamic_fields_visible {
         record_dynamic_field_read_for_prefix(db, prefix_type, crate::FILLING_TABLE_FIELD);
         return Vec::new();
     }
@@ -1267,7 +1329,7 @@ pub(crate) fn filling_tables(
     }
     let mut sources = dynamic_field_definitions_of(
         db,
-        cache.get_file_id(),
+        file_id,
         prefix_type,
         crate::FILLING_TABLE_FIELD,
         &DynamicFieldAccess::new(access_position),
@@ -1279,21 +1341,54 @@ pub(crate) fn filling_tables(
     .collect::<Vec<_>>();
     sources.sort_by_key(|source| source.site.value.start());
     sources
-        .into_iter()
-        .filter_map(|source| {
-            Some(FillingTable {
-                typ: installed_binding_type(db, cache, &source).filter(|typ| !typ.is_unknown())?,
-                scope: (
-                    source.site.file_id,
-                    db.get_member_index().enclosing_function_scope_range(
-                        source.site.file_id,
-                        source.site.value.start(),
-                    ),
-                ),
-                conditional: source.binding.conditional,
-            })
-        })
-        .collect()
+}
+
+fn filling_table(db: &DbIndex, source: InstalledFieldSource, typ: LuaType) -> FillingTable {
+    let InFiled { file_id, value } = source.site;
+    let function = db
+        .get_member_index()
+        .enclosing_function_scope_range(file_id, value.start());
+    FillingTable {
+        typ,
+        scope: (file_id, function),
+        conditional: source.binding.conditional,
+    }
+}
+
+/// The type of a field `read` looks up on each of `fillings`: in each scope, the
+/// first that has it gives it. Nil is part of it unless one surely does.
+pub(crate) fn filled_field_type<E>(
+    db: &DbIndex,
+    fillings: Vec<FillingTable>,
+    mut read: impl FnMut(&LuaType) -> Result<Option<LuaType>, E>,
+) -> Result<Option<LuaType>, E> {
+    let mut types = Vec::new();
+    let mut filled_in = Vec::new();
+    let mut surely_filled = false;
+    for filling in fillings {
+        if filled_in.contains(&filling.scope) {
+            continue;
+        }
+        let Some(typ) = read(&filling.typ)? else {
+            continue;
+        };
+        surely_filled |= !filling.conditional;
+        if !filling.conditional && !typ.is_nullable() {
+            filled_in.push(filling.scope);
+        }
+        types.push(typ);
+    }
+    if types.is_empty() {
+        return Ok(None);
+    }
+    let typ = TypeOps::union_all(db, types);
+    Ok(Some(if !filled_in.is_empty() {
+        TypeOps::Remove.apply(db, &typ, &LuaType::Nil)
+    } else if surely_filled {
+        typ
+    } else {
+        TypeOps::Union.apply(db, &typ, &LuaType::Nil)
+    }))
 }
 
 /// [`resolve_dynamic_field_member`] for a lookup that reached `prefix_type`

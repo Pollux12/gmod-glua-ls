@@ -234,6 +234,75 @@ mod tests {
     }
 
     #[test]
+    fn a_filled_table_passes_as_one_with_the_fields_it_was_given() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        for (base, accepted) in [
+            ("{ hp = 100 }", true),
+            ("known", true),
+            ("Make()", true),
+            ("Test.Inherit({}, known)", true),
+            ("{ armor = 100 }", false),
+            ("{ hp = 'x' }", false),
+        ] {
+            for take in ["object", "class", "generic"] {
+                let code = format!(
+                    r#"
+                    ---@class Thing
+                    ---@field hp number
+                    ---@class Box<T>
+                    ---@field hp T
+                    ---@param value {{ hp: number }}
+                    local function object(value) end
+                    ---@param value Thing
+                    local function class(value) end
+                    ---@param value Box<number>
+                    local function generic(value) end
+                    local known = {{ hp = 5 }}
+                    local child = Test.Inherit({{}}, {base})
+                    {take}(child)
+                    "#
+                );
+                assert_eq!(
+                    ws.check_code_for(DiagnosticCode::ParamTypeMismatch, &code),
+                    accepted,
+                    "{take}: {base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_filled_table_lists_only_the_fields_it_can_have() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            local child = { armor = 5 }
+            Test.Inherit(child, { armor = "none", hp = 1 })
+            Test.Inherit(child, { hp = "x", name = "y" })
+            local found = child
+            "#,
+        );
+        let child = ws.local_ty(file, "found");
+        let db = ws.analysis.compilation.get_db();
+        let mut listed = crate::semantic::member::find_members_in_workspace_for_file(
+            db,
+            &child,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|member| member.key.to_path())
+        .filter(|name| name != "BaseClass")
+        .collect::<Vec<_>>();
+        listed.sort();
+        assert_eq!(listed, ["armor", "hp", "name"]);
+    }
+
+    #[test]
     fn a_field_added_to_the_base_in_another_file_reaches_the_filled_table() {
         let mut ws = VirtualWorkspace::new();
         ws.def_file("lua/autorun/sh_api.lua", TAGGED);
