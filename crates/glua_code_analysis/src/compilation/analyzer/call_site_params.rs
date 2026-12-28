@@ -2247,6 +2247,28 @@ fn installed_path_owner(db: &DbIndex, path: &str) -> Option<crate::DynamicFieldO
     crate::dynamic_field_owner_of(db, &canonical)
 }
 
+/// The class a `---@type` declares a local to be of. The local's fields are the
+/// class's then, even where a table literal is its first value.
+fn declared_class(db: &DbIndex, decl_id: LuaDeclId) -> Option<LuaTypeDeclId> {
+    let type_index = db.get_type_index();
+    let declared = type_index.get_type_cache(&decl_id.into())?;
+    if !declared.is_doc() {
+        return None;
+    }
+    let class = match declared.as_type() {
+        LuaType::Ref(class) => class,
+        LuaType::Union(union) => match union.nullable_inner()? {
+            LuaType::Ref(class) => class,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    type_index
+        .get_type_decl(class)?
+        .is_class()
+        .then(|| class.clone())
+}
+
 fn installed_owners_from_expr(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -2276,6 +2298,9 @@ fn installed_owners_from_expr(
                     !reference.is_written_after_declaration(decl_id.position)
                 }) && let Some(table_syntax) = decl.table_literal_initializer()
                 {
+                    if let Some(class) = declared_class(db, decl_id) {
+                        return (vec![crate::DynamicFieldOwner::Type(class)], false);
+                    }
                     if let Some(root) = db.get_vfs().get_syntax_tree(&file_id) {
                         if let Some(range) = syntax_range_in_file_root(root, table_syntax) {
                             return (
