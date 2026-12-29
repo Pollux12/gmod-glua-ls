@@ -80,7 +80,7 @@ fn transferable_factory_member_ids(
     db: &DbIndex,
     binding: &SetmetatableFactoryBinding,
 ) -> Option<Vec<LuaMemberId>> {
-    if factory_local_has_blocking_write_or_alias(db, binding) {
+    if factory_local_has_alias(db, binding) {
         return None;
     }
 
@@ -143,10 +143,7 @@ fn type_points_to_metatable(
     }
 }
 
-fn factory_local_has_blocking_write_or_alias(
-    db: &DbIndex,
-    binding: &SetmetatableFactoryBinding,
-) -> bool {
+fn factory_local_has_alias(db: &DbIndex, binding: &SetmetatableFactoryBinding) -> bool {
     let Some(local_name) = binding.local_name.as_deref() else {
         return false;
     };
@@ -160,10 +157,12 @@ fn factory_local_has_blocking_write_or_alias(
             continue;
         }
         let (vars, exprs) = assign_stat.get_var_and_expr_list();
-        if vars.iter().any(|var| var_is_name(var, local_name)) {
-            return true;
-        }
-        if exprs.iter().any(|expr| expr_is_name(expr, local_name)) {
+        if exprs.iter().enumerate().any(|(index, expr)| {
+            expr_is_name(expr, local_name)
+                && !vars
+                    .get(index)
+                    .is_some_and(|var| is_read_through_name(var, local_name))
+        }) {
             return true;
         }
     }
@@ -184,15 +183,23 @@ fn factory_local_has_blocking_write_or_alias(
 }
 
 fn stat_before_call_in_scope(range: TextRange, binding: &SetmetatableFactoryBinding) -> bool {
-    range.start() < binding.call_position && range_in_scope(range, binding.function_scope)
+    range.end() <= binding.call_position && range_in_scope(range, binding.function_scope)
 }
 
 fn range_in_scope(range: TextRange, scope: TextRange) -> bool {
     range.start() >= scope.start() && range.end() <= scope.end()
 }
 
-fn var_is_name(var: &LuaVarExpr, name: &str) -> bool {
-    matches!(var, LuaVarExpr::NameExpr(name_expr) if name_expr.get_name_text().as_deref() == Some(name))
+/// Whether `var` is a field of the table `name` holds, at any depth.
+fn is_read_through_name(var: &LuaVarExpr, name: &str) -> bool {
+    let LuaVarExpr::IndexExpr(index_expr) = var else {
+        return false;
+    };
+    let mut prefix = index_expr.get_prefix_expr();
+    while let Some(LuaExpr::IndexExpr(index_expr)) = &prefix {
+        prefix = index_expr.get_prefix_expr();
+    }
+    prefix.is_some_and(|root| expr_is_name(&root, name))
 }
 
 fn expr_is_name(expr: &LuaExpr, name: &str) -> bool {

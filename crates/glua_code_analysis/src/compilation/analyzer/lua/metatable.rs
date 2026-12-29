@@ -359,7 +359,8 @@ fn inferred_table_range(
     single_table_range(&analyzer.infer_expr(expr).ok()?)
 }
 
-/// The one table literal every arm of `typ` is, or is an instance of.
+/// The one table literal every arm of `typ` is, or is an instance of. An arm
+/// nothing is known about says nothing against it.
 fn single_table_range(typ: &crate::LuaType) -> Option<InFiled<rowan::TextRange>> {
     match typ {
         crate::LuaType::TableConst(range) => Some(range.clone()),
@@ -368,7 +369,10 @@ fn single_table_range(typ: &crate::LuaType) -> Option<InFiled<rowan::TextRange>>
             _ => Some(instance.get_range().clone()),
         },
         crate::LuaType::Union(union) => {
-            let mut ranges = union.types().map(single_table_range);
+            let mut ranges = union
+                .types()
+                .filter(|arm| !arm.is_unknown() && !arm.is_any())
+                .map(single_table_range);
             let first = ranges.next()??;
             ranges
                 .all(|range| range.as_ref() == Some(&first))

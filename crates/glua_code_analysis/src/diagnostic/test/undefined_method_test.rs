@@ -2598,4 +2598,40 @@ end
             "#,
         ));
     }
+
+    #[test]
+    fn a_reassigned_factory_local_keeps_its_literals_fields_on_self() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = r#"
+            ---@param source table
+            ---@return table
+            function Duplicate(source) end
+            local META = {}
+            META.__index = META
+            function META:Tick() print(self.parts, self.missing) end
+            function Template(base)
+                local builder
+                if base then builder = Duplicate(base) else builder = { parts = {} } builder.parts.owner = builder end
+                return setmetatable(builder, META)
+            end
+            function Configured()
+                local conf = { parts = {} }
+                conf = setmetatable(conf, META)
+                return conf
+            end
+            "#;
+        let file = ws.def_file("lua/autorun/template.lua", source);
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedField);
+        let messages = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["Undefined field `missing`. "]);
+    }
+
 }
