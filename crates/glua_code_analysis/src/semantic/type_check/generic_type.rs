@@ -6,7 +6,10 @@ use std::{
 use crate::{
     LuaGenericType, LuaMemberOwner, LuaType, LuaTypeDeclId, RenderLevel, TypeSubstitutor,
     humanize_type, instantiate_type_generic,
-    semantic::{member::find_members, type_check::type_check_context::TypeCheckContext},
+    semantic::{
+        member::{MetatableIndexField, find_filled_field, find_members},
+        type_check::type_check_context::TypeCheckContext,
+    },
 };
 
 use super::{
@@ -170,15 +173,26 @@ fn check_generic_type_compact_table(
         let property_owner_id = source_member.property_owner_id;
         let source_member_type = source_member.typ;
 
-        match table_member_map.get(&key) {
+        let table_member_type = match table_member_map.get(&key) {
             Some(table_member_id) => {
                 let table_member = member_index
                     .get_member(table_member_id)
                     .ok_or(TypeCheckFailReason::TypeNotMatch)?;
-                let table_member_type = context
-                    .member_type(table_member.get_id())
-                    .unwrap_or(LuaType::Any);
+                MetatableIndexField::Present(
+                    context
+                        .member_type(table_member.get_id())
+                        .unwrap_or(LuaType::Any),
+                )
+            }
+            None => table_owner
+                .get_element_range()
+                .map_or(MetatableIndexField::Absent, |table| {
+                    find_filled_field(context.db, table, &key)
+                }),
+        };
 
+        match table_member_type {
+            MetatableIndexField::Present(table_member_type) => {
                 if let Err(err) = check_general_type_compact(
                     context,
                     &source_member_type,
@@ -202,11 +216,12 @@ fn check_generic_type_compact_table(
                     ));
                 }
             }
-            None if member_is_required(
-                context.db,
-                property_owner_id.as_ref(),
-                &source_member_type,
-            ) =>
+            MetatableIndexField::Absent
+                if member_is_required(
+                    context.db,
+                    property_owner_id.as_ref(),
+                    &source_member_type,
+                ) =>
             {
                 if !context.detail {
                     return Err(TypeCheckFailReason::TypeNotMatch);

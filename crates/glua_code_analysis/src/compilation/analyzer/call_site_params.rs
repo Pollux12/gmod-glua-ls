@@ -1240,6 +1240,14 @@ fn collect_installed_site_bindings(
     let mut call_conditional: Option<bool> = None;
     let mut candidate_bindings: Vec<(usize, crate::InstalledBinding)> = Vec::new();
     for (candidate_idx, signature_id) in signature_ids.iter().copied().enumerate() {
+        if crate::signature_is_builtin(db, signature_id, "table.Inherit") {
+            candidate_bindings.extend(
+                table_inherit_bindings(db, cache, file_id, call_expr, call_args, signature_id)
+                    .into_iter()
+                    .map(|binding| (candidate_idx, binding)),
+            );
+            continue;
+        }
         let summary = paired_summaries.as_ref().map_or_else(
             || function_summary::installer_summary(db, signature_id),
             |summaries| summaries[candidate_idx].clone(),
@@ -1474,6 +1482,46 @@ fn collect_installed_site_bindings(
         }
         record.bindings.push(binding);
     }
+}
+
+/// What `table.Inherit(target, base)` sets on `target`: `BaseClass`, and every
+/// field of `base` it lacks.
+fn table_inherit_bindings(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    file_id: FileId,
+    call_expr: &LuaCallExpr,
+    call_args: &[LuaExpr],
+    signature_id: LuaSignatureId,
+) -> Vec<crate::InstalledBinding> {
+    let [target, base, ..] = call_args else {
+        return Vec::new();
+    };
+    let (owners, receiver_conditional) = installed_owners_from_expr(db, cache, file_id, target);
+    let conditional = receiver_conditional || function_summary::call_is_conditional(call_expr);
+    owners
+        .iter()
+        .flat_map(|owner| {
+            ["BaseClass", crate::FILLING_TABLE_FIELD].map(|field_name| crate::InstalledBinding {
+                owner: owner.clone(),
+                field_name: field_name.into(),
+                signature_id,
+                write_ordinal: 0,
+                definition: InFiled::new(
+                    signature_id.get_file_id(),
+                    rowan::TextRange::empty(signature_id.get_position()),
+                ),
+                rhs: Some(InFiled::new(file_id, base.get_range())),
+                rhs_access: crate::InstalledRhsAccess::Whole,
+                rhs_unknown: false,
+                prior_element: None,
+                conditional,
+                deferred: false,
+                fallback: false,
+                forwarding: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn colon_receiver_expr(call_expr: &LuaCallExpr) -> Option<LuaExpr> {
@@ -3105,11 +3153,7 @@ fn snapshot_callback_table_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> 
             (!member_type.is_never()).then_some((key, member_type))
         })
         .collect();
-    Some(
-        LuaObjectType::new_with_fields(fields, Vec::new())
-            .with_holders(holders)
-            .into(),
-    )
+    Some(LuaType::from(LuaObjectType::new_with_fields(fields, Vec::new())).with_holders(holders))
 }
 
 fn call_arg_to_param_index(

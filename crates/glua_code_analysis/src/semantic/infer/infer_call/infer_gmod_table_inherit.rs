@@ -1,21 +1,11 @@
-use std::collections::BTreeMap;
-
-use glua_parser::{
-    LuaAstNode, LuaBlock, LuaCallExpr, LuaExpr, LuaIndexKey, LuaLiteralToken, LuaLocalStat,
-    LuaStat, LuaTableExpr, LuaVarExpr,
-};
+use glua_parser::LuaCallExpr;
 
 use crate::{
-    CalledSignature, DbIndex, InFiled, LuaFunctionType, LuaInferCache, LuaInstanceKind,
-    LuaInstanceType, LuaMemberKey, LuaObjectType, LuaSignatureId, LuaType,
-    find_signature_attribute_use, infer_expr, semantic::decl::value::local_initializer_expr,
+    CalledSignature, DbIndex, LuaFunctionType, LuaInferCache, LuaType, infer_expr,
+    signature_is_builtin,
 };
 
-type Fields = BTreeMap<LuaMemberKey, LuaType>;
-
-/// The tagged builtin copies missing values, not a structural intersection.
-/// For a plain fresh target and an exact known base, model only the initial
-/// copied fields. Every unproved form keeps the ordinary strict table signature.
+/// `table.Inherit` returns the table it fills.
 pub(super) fn infer_inherit_result(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -23,149 +13,22 @@ pub(super) fn infer_inherit_result(
     func: &LuaFunctionType,
     call: &LuaCallExpr,
 ) -> Option<LuaType> {
-    if func.get_ret() != &LuaType::Table || call.is_colon_call() || !db.get_emmyrc().gmod.enabled {
-        return None;
-    }
-    let attribute = find_signature_attribute_use(db, signature.id(), "builtin_alias")?;
-    let alias = attribute
-        .get_param_by_name("name")
-        .or_else(|| attribute.args.first().and_then(|(_, ty)| ty.as_ref()))?;
-    if !matches!(alias, LuaType::StringConst(name) | LuaType::DocStringConst(name) if name.as_str() == "table.Inherit")
-        || signature.with_params().params.len() != 2
+    if func.get_ret() != &LuaType::Table
+        || call.is_colon_call()
+        || !signature_is_builtin(db, signature.id(), "table.Inherit")
     {
         return None;
     }
-
-    let args = call.get_args_list()?;
-    let mut args = args.get_args();
-    let LuaExpr::TableExpr(target) = args.next()? else {
-        return None;
-    };
-    let base = args.next()?;
-    if args.next().is_some() {
-        return None;
-    }
-
-    let mut fields = plain_literal_fields(db, cache, &target)?;
-    let inherited = match &base {
-        LuaExpr::TableExpr(table) => plain_literal_fields(db, cache, table)?,
-        LuaExpr::NameExpr(name) => {
-            let file_id = cache.get_file_id();
-            let refs = db.get_reference_index();
-            let decl = refs.get_var_reference_decl(&file_id, name.get_range())?;
-            if decl.file_id != file_id || refs.decl_references(&decl)?.mutable {
-                return None;
-            }
-            let (0, LuaExpr::TableExpr(initializer)) = local_initializer_expr(db, decl)? else {
-                return None;
-            };
-            let declaration = initializer.ancestors::<LuaLocalStat>().next()?;
-            let call_statement = call.ancestors::<LuaLocalStat>().next()?;
-            let direct_call = call_statement.get_value_exprs().next()?;
-            if direct_call.syntax() != call.syntax()
-                || call_statement.get_value_exprs().nth(1).is_some()
-                || declaration.get_value_exprs().next()?.syntax() != initializer.syntax()
-                || declaration.get_value_exprs().nth(1).is_some()
-            {
-                return None;
-            }
-            let block = declaration.get_parent::<LuaBlock>()?;
-            if block.get_range() != call_statement.get_parent::<LuaBlock>()?.get_range()
-                || declaration.get_range().end() > call_statement.get_range().start()
-            {
-                return None;
-            }
-            // The proof reads the exact sibling statements, including the
-            // absence of potentially mutating calls and jumps.
-            db.get_vfs().get_syntax_tree(&file_id)?;
-            let mut known = plain_literal_fields(db, cache, &initializer)?;
-            for stat in block.get_stats() {
-                if stat.get_range().end() <= declaration.get_range().end() {
-                    continue;
-                }
-                if stat.get_range().start() >= call_statement.get_range().start() {
-                    break;
-                }
-                let LuaStat::FuncStat(method) = stat else {
-                    return None;
-                };
-                let LuaVarExpr::IndexExpr(member) = method.get_func_name()? else {
-                    return None;
-                };
-                let LuaExpr::NameExpr(owner) = member.get_prefix_expr()? else {
-                    return None;
-                };
-                if refs.get_var_reference_decl(&file_id, owner.get_range()) != Some(decl) {
-                    return None;
-                }
-                let key = named_key(member.get_index_key()?)?;
-                let signature = LuaSignatureId::from_closure(file_id, &method.get_closure()?);
-                db.get_signature_index().get(&signature)?;
-                known.insert(key, LuaType::Signature(signature));
-            }
-            known
-        }
-        _ => return None,
-    };
-    for (key, value) in inherited {
-        fields.entry(key).or_insert(value);
-    }
-    let base = match infer_expr(db, cache, base).ok()? {
-        LuaType::Def(decl) => LuaType::Ref(decl),
-        value => value,
-    };
-    fields.insert(LuaMemberKey::name("BaseClass"), base);
-    // The fresh target escapes through this call. Preserve its identity so
-    // member writes through any alias extend the one table, not its base.
-    let initial_fields = LuaType::Object(LuaObjectType::new_with_fields(fields, Vec::new()).into());
-    let range = InFiled::new(cache.get_file_id(), call.get_range());
-    Some(LuaType::Instance(
-        LuaInstanceType::with_kind(initial_fields, range, LuaInstanceKind::Copy).into(),
-    ))
-}
-
-fn named_key(key: LuaIndexKey) -> Option<LuaMemberKey> {
-    match key {
-        LuaIndexKey::Name(name) => Some(LuaMemberKey::name(name.get_name_text())),
-        LuaIndexKey::String(name) => Some(LuaMemberKey::name(name.get_value())),
-        _ => None,
-    }
-}
-
-fn plain_literal_fields(
-    db: &DbIndex,
-    cache: &mut LuaInferCache,
-    table: &LuaTableExpr,
-) -> Option<Fields> {
-    let mut fields = BTreeMap::new();
-    for field in table.get_fields() {
-        let key = named_key(field.get_field_key()?)?;
-        let LuaExpr::LiteralExpr(literal) = field.get_value_expr()? else {
-            return None;
-        };
-        if !matches!(
-            literal.get_literal()?,
-            LuaLiteralToken::Nil(_)
-                | LuaLiteralToken::Bool(_)
-                | LuaLiteralToken::String(_)
-                | LuaLiteralToken::Number(_)
-        ) {
-            return None;
-        }
-        let ty = infer_expr(db, cache, LuaExpr::LiteralExpr(literal)).ok()?;
-        if !(ty.is_nil() || ty.is_boolean() || ty.is_string() || ty.is_number()) {
-            return None;
-        }
-        if fields.insert(key, ty).is_some() {
-            return None;
-        }
-    }
-    fields.retain(|_, value| !value.is_nil());
-    Some(fields)
+    let target = call.get_args_list()?.get_args().next()?;
+    infer_expr(db, cache, target)
+        .ok()
+        .filter(|target| !matches!(target, LuaType::Any | LuaType::Unknown | LuaType::Nil))
 }
 
 #[cfg(test)]
 mod tests {
+    use glua_parser::LuaAstNode;
+
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
     #[test]
@@ -294,5 +157,410 @@ mod tests {
             "lua/autorun/sh_inherit_bad.lua",
             "local invalid = Test.Inherit(false, {})",
         ));
+    }
+
+    const TAGGED: &str = r#"
+        Test = {}
+        ---@attribute builtin_alias(name: string)
+        ---@param target table
+        ---@param base table
+        ---@return table
+        ---@[builtin_alias("table.Inherit")]
+        function Test.Inherit(target, base) end
+    "#;
+
+    #[test]
+    fn a_table_filled_by_a_statement_has_the_fields_of_its_base() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let code = r#"
+            local base = { hp = 100, armor = "none" }
+            local child = { armor = 5 }
+            Test.Inherit(child, base)
+            function base:Hit() return "x" end
+            function child:Go()
+                local method_hp = self.hp
+            end
+            local hp = child.hp
+            local hit = child:Hit()
+            local armor = child.armor
+            local base_hp = child.BaseClass.hp
+        "#;
+        let file = ws.def_file("lua/autorun/sh_child.lua", code);
+        for name in ["method_hp", "hp", "base_hp"] {
+            assert_eq!(
+                ws.local_ty(file, name),
+                LuaType::IntegerConst(100),
+                "{name}"
+            );
+        }
+        assert!(ws.local_ty(file, "hit").is_string());
+        assert_eq!(ws.local_ty(file, "armor"), LuaType::IntegerConst(5));
+        for code_name in [
+            DiagnosticCode::UndefinedField,
+            DiagnosticCode::UndefinedMethod,
+        ] {
+            assert!(ws.check_file_for(code_name, "lua/autorun/sh_again.lua", code));
+        }
+        assert!(!ws.check_file_for(
+            DiagnosticCode::UndefinedField,
+            "lua/autorun/sh_typo.lua",
+            &format!("{code}\nprint(child.nope)"),
+        ));
+    }
+
+    #[test]
+    fn a_table_filled_twice_keeps_the_first_value_of_each_field() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_twice.lua",
+            r#"
+            local child, maybe = {}, {}
+            Test.Inherit(child, { first = 1, both = 1 })
+            Test.Inherit(child, { second = "x", both = "s" })
+            if math.random() > 0.5 then Test.Inherit(maybe, { value = 1, sure = "x" }) end
+            Test.Inherit(maybe, { sure = 1 })
+            local first = child.first
+            local second = child.second
+            local both = child.both
+            local value = maybe.value
+            local sure = maybe.sure
+            "#,
+        );
+        let types = ["first", "second", "both", "value", "sure"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["1", "\"x\"", "1", "1?", "(\"x\"|1)"]);
+    }
+
+    #[test]
+    fn a_filled_table_passes_as_one_with_the_fields_it_was_given() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        for (base, accepted) in [
+            ("{ hp = 100 }", true),
+            ("known", true),
+            ("Make()", true),
+            ("Test.Inherit({}, known)", true),
+            ("Test.Inherit({}, { hp = 'x' })", false),
+            ("Test.Inherit(known, { hp = 'x' })", true),
+            ("{ armor = 100 }", false),
+            ("{ hp = 'x' }", false),
+        ] {
+            for take in ["object", "class", "generic"] {
+                let code = format!(
+                    r#"
+                    ---@class Thing
+                    ---@field hp number
+                    ---@class Box<T>
+                    ---@field hp T
+                    ---@param value {{ hp: number }}
+                    local function object(value) end
+                    ---@param value Thing
+                    local function class(value) end
+                    ---@param value Box<number>
+                    local function generic(value) end
+                    local known = {{ hp = 5 }}
+                    local child = Test.Inherit({{}}, {base})
+                    {take}(child)
+                    "#
+                );
+                assert_eq!(
+                    ws.check_code_for(DiagnosticCode::ParamTypeMismatch, &code),
+                    accepted,
+                    "{take}: {base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tables_filled_from_each_other_settle() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_cycle.lua",
+            r#"
+            ---@class First
+            ---@field first integer
+            ---@class Second
+            ---@field second string
+            ---@param a First
+            ---@param b Second
+            local function classes(a, b)
+                Test.Inherit(a, a)
+                Test.Inherit(a, a)
+                Test.Inherit(a, b)
+                Test.Inherit(b, a)
+                local class_second = a.second
+                local class_missing = a.missing
+            end
+            local x, y = {}, { own = 1 }
+            Test.Inherit(x, x)
+            Test.Inherit(x, x)
+            Test.Inherit(x, y)
+            Test.Inherit(y, x)
+            local table_own = x.own
+            local table_missing = x.missing
+            "#,
+        );
+        let types = [
+            "class_second",
+            "class_missing",
+            "table_own",
+            "table_missing",
+        ]
+        .map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["string", "nil", "1", "nil"]);
+        ws.enable_check(DiagnosticCode::UndefinedField);
+        ws.analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_filled_table_lists_only_the_fields_it_can_have() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            local child = { armor = 5 }
+            Test.Inherit(child, { armor = "none", hp = 1 })
+            Test.Inherit(child, { hp = "x", name = "y" })
+            local found = child
+            "#,
+        );
+        let child = ws.local_ty(file, "found");
+        let db = ws.analysis.compilation.get_db();
+        let mut listed = crate::semantic::member::find_members_in_workspace_for_file(
+            db,
+            &child,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|member| member.key.to_path())
+        .filter(|name| name != "BaseClass")
+        .collect::<Vec<_>>();
+        listed.sort();
+        assert_eq!(listed, ["armor", "hp", "name"]);
+    }
+
+    #[test]
+    fn a_copy_fills_a_field_that_may_be_nil() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_maybe.lua",
+            r#"
+            ---@param hp number?
+            ---@param flag boolean
+            local function fill(hp, flag)
+                local child = Test.Inherit({ hp = hp }, { hp = 100 })
+                local filled, again = child.hp, child.hp
+                local a, b = {}, {}
+                Test.Inherit(a, b)
+                Test.Inherit(a, { key = 1 })
+                Test.Inherit(b, a)
+                local either = (flag and a or b).key
+            end
+            "#,
+        );
+        let types = ["filled", "again", "either"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["number", "number", "1"]);
+    }
+
+    #[test]
+    fn a_field_copied_through_either_of_two_bases_has_a_definition() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            local child, left, right = {}, { l = 1 }, { r = 2 }
+            Test.Inherit(left, { hp = 1 })
+            Test.Inherit(right, { hp = 2, armor = 3 })
+            ---@param flag boolean
+            local function fill(flag)
+                Test.Inherit(child, flag and left or right)
+                local hp = child.hp
+                local armor = child.armor
+            end
+            "#,
+        );
+        assert_eq!(
+            undefined_fields(&ws, file, &["child.hp", "child.armor"]),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_field_copied_onto_a_class_has_a_definition() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            ---@class Middle
+
+            ---@param middle Middle
+            local function fill(middle)
+                local child = {}
+                Test.Inherit(middle, { hp = 1 })
+                Test.Inherit(child, middle)
+                local a, b = middle.hp, child.hp
+            end
+            "#,
+        );
+        assert_eq!(
+            undefined_fields(&ws, file, &["middle.hp", "child.hp"]),
+            [""; 0]
+        );
+    }
+
+    /// The `fields` read in `file` that go-to-definition finds nothing for.
+    fn undefined_fields<'a>(
+        ws: &VirtualWorkspace,
+        file: crate::FileId,
+        fields: &[&'a str],
+    ) -> Vec<&'a str> {
+        let model = ws.analysis.compilation.get_semantic_model(file).unwrap();
+        let root = model.get_root();
+        fields
+            .iter()
+            .copied()
+            .filter(|field| {
+                let read = root
+                    .descendants::<glua_parser::LuaIndexExpr>()
+                    .find(|index| index.syntax().text() == *field)
+                    .unwrap();
+                model
+                    .find_decl(read.syntax().clone().into(), Default::default())
+                    .is_none()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn many_tables_filled_from_each_other_settle() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let tables = (0..24)
+            .map(|i| format!("local t{i} = {{ c{i} = {i} }}\n"))
+            .collect::<String>();
+        let names = (0..24).map(|i| format!("t{i}")).collect::<Vec<_>>();
+        let file = ws.def_file(
+            "lua/autorun/sh_loop.lua",
+            &format!(
+                r#"
+                {tables}
+                local all = {{ {} }}
+                for _, a in ipairs(all) do
+                    for _, b in ipairs(all) do Test.Inherit(a, b) end
+                end
+                ---@class Wants
+                ---@field missing integer
+                ---@param value Wants
+                local function want(value) end
+                want(t0)
+                local last = t0.c23
+                local missing = t0.missing
+                local found = t0
+                "#,
+                names.join(", ")
+            ),
+        );
+        let types = ["last", "missing"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["23?", "nil"]);
+        let found = ws.local_ty(file, "found");
+        let listed = crate::semantic::member::find_members_in_workspace_for_file(
+            ws.analysis.compilation.get_db(),
+            &found,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|member| member.key.to_path())
+        .filter(|name| name.starts_with('c'))
+        .collect::<std::collections::HashSet<_>>();
+        assert_eq!(listed.len(), 24);
+        ws.enable_check(DiagnosticCode::ParamTypeMismatch);
+        let reported = ws
+            .analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap()
+            .into_iter()
+            .filter(|found| {
+                matches!(&found.code, Some(lsp_types::NumberOrString::String(code))
+                    if code == DiagnosticCode::ParamTypeMismatch.get_name())
+            })
+            .count();
+        assert_eq!(reported, 1);
+    }
+
+    #[test]
+    fn a_filled_table_lists_a_field_each_base_inherits() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            ---@class Common
+            ---@field shared integer
+            ---@class Left: Common
+            ---@class Right: Common
+            ---@param left Left
+            ---@param right Right
+            local function fill(left, right)
+                local child = {}
+                if SERVER then Test.Inherit(child, left) end
+                Test.Inherit(child, right)
+                local found = child
+            end
+            "#,
+        );
+        let child = ws.local_ty(file, "found");
+        let listed = crate::semantic::member::find_members_in_workspace_for_file(
+            ws.analysis.compilation.get_db(),
+            &child,
+            crate::WorkspaceId::MAIN,
+            file,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|member| member.key.to_path() == "shared")
+        .map(|member| member.typ.is_nullable())
+        .collect::<Vec<_>>();
+        assert_eq!(listed.last(), Some(&false));
+    }
+
+    #[test]
+    fn a_field_added_to_the_base_in_another_file_reaches_the_filled_table() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        ws.def_file("lua/autorun/sh_base.lua", "BaseTable = { hp = 100 }");
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            "ChildTable = {}\nTest.Inherit(ChildTable, BaseTable)\nlocal added = ChildTable.added",
+        );
+        assert!(!ws.local_ty(file, "added").is_string());
+        ws.def_file("lua/autorun/sh_base.lua", "BaseTable = { added = \"x\" }");
+        assert!(ws.local_ty(file, "added").is_string());
+        ws.def_file("lua/autorun/sh_base.lua", "BaseTable = {}");
+        assert!(!ws.local_ty(file, "added").is_string());
     }
 }

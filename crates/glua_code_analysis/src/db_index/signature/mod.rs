@@ -15,6 +15,7 @@ pub use async_state::AsyncState;
 pub use called::{CalledSignature, PassedArgs, PerCallTraits, SignatureMut, SignatureTraits};
 pub(crate) use called::{SignatureNarrowing, TypedParams, is_typed_param};
 pub(crate) use global_guard::GlobalValidGuard;
+pub(crate) use gmod_domains::signature_is_builtin;
 pub use gmod_domains::{
     GMOD_ATTR_EXHAUSTIVE_TYPE_GUARD, signature_is_exhaustive_type_guard,
     signature_is_type_classifier,

@@ -50,7 +50,7 @@ pub enum LuaType {
     Intersection(Arc<LuaIntersectionType>),
     MergedTable(Arc<LuaMergedTableType>),
     Generic(Arc<LuaGenericType>),
-    TableGeneric(Arc<Vec<LuaType>>),
+    TableGeneric(Arc<LuaTableGenericType>),
     TplRef(Arc<GenericTpl>),
     StrTplRef(Arc<LuaStringTplType>),
     Variadic(Arc<VariadicType>),
@@ -686,10 +686,58 @@ impl TypeVisitTrait for LuaType {
     }
 }
 
+/// What a type that holds others by value was copied from: the owners of
+/// members a record in it was copied from, and the calls that put a value they
+/// were given inside it.
+///
+/// A value that is copied into itself through them would otherwise nest one
+/// level deeper each time.
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
+pub(crate) struct TypeHolders(Vec<LuaMemberOwner>);
+
+impl TypeHolders {
+    fn new(mut holders: Vec<LuaMemberOwner>) -> Self {
+        holders.sort_by(LuaMemberOwner::cmp_content);
+        holders.dedup();
+        Self(holders)
+    }
+}
+
+impl LuaType {
+    pub(crate) fn get_holders(&self) -> &[LuaMemberOwner] {
+        match self {
+            LuaType::Array(array) => &array.holders.0,
+            LuaType::Tuple(tuple) => &tuple.holders.0,
+            LuaType::DocFunction(function) => &function.holders.0,
+            LuaType::Object(object) => &object.holders.0,
+            LuaType::Generic(generic) => &generic.holders.0,
+            LuaType::TableGeneric(table) => &table.holders.0,
+            _ => &[],
+        }
+    }
+
+    /// The same type, copied from `holders`; only one [`Self::get_holders`]
+    /// reads keeps them.
+    pub(crate) fn with_holders(mut self, holders: Vec<LuaMemberOwner>) -> Self {
+        let slot = match &mut self {
+            LuaType::Array(array) => &mut Arc::make_mut(array).holders,
+            LuaType::Tuple(tuple) => &mut Arc::make_mut(tuple).holders,
+            LuaType::DocFunction(function) => &mut Arc::make_mut(function).holders,
+            LuaType::Object(object) => &mut Arc::make_mut(object).holders,
+            LuaType::Generic(generic) => &mut Arc::make_mut(generic).holders,
+            LuaType::TableGeneric(table) => &mut Arc::make_mut(table).holders,
+            _ => return self,
+        };
+        *slot = TypeHolders::new(holders);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct LuaTupleType {
     types: Vec<LuaType>,
     pub status: LuaTupleStatus,
+    holders: TypeHolders,
 }
 
 impl TypeVisitTrait for LuaTupleType {
@@ -711,7 +759,11 @@ pub enum LuaTupleStatus {
 
 impl LuaTupleType {
     pub fn new(types: Vec<LuaType>, status: LuaTupleStatus) -> Self {
-        Self { types, status }
+        Self {
+            types,
+            status,
+            holders: TypeHolders::default(),
+        }
     }
 
     pub fn get_types(&self) -> &[LuaType] {
@@ -896,6 +948,7 @@ pub struct LuaFunctionType {
     optional_params: Vec<bool>,
     call_arg_roles: Vec<LuaCallArgRole>,
     ret: LuaType,
+    holders: TypeHolders,
 }
 
 impl TypeVisitTrait for LuaFunctionType {
@@ -929,6 +982,7 @@ impl LuaFunctionType {
             optional_params,
             call_arg_roles: Vec::new(),
             ret,
+            holders: TypeHolders::default(),
         }
     }
 
@@ -1057,7 +1111,7 @@ pub enum LuaIndexAccessKey {
 pub struct LuaObjectType {
     fields: BTreeMap<LuaMemberKey, LuaType>,
     index_access: Vec<(LuaType, LuaType)>,
-    holders: Vec<LuaMemberOwner>,
+    holders: TypeHolders,
 }
 
 impl TypeVisitTrait for LuaObjectType {
@@ -1103,21 +1157,8 @@ impl LuaObjectType {
         Self {
             fields,
             index_access,
-            holders: Vec::new(),
+            holders: TypeHolders::default(),
         }
-    }
-
-    /// The same shape, copied from the members of `holders` among others.
-    pub(crate) fn with_holders(mut self, mut holders: Vec<LuaMemberOwner>) -> Self {
-        holders.sort_by(LuaMemberOwner::cmp_content);
-        holders.dedup();
-        self.holders = holders;
-        self
-    }
-
-    /// The owners this record was copied from that held a record by value.
-    pub(crate) fn get_holders(&self) -> &[LuaMemberOwner] {
-        &self.holders
     }
 
     pub fn get_fields(&self) -> &BTreeMap<LuaMemberKey, LuaType> {
@@ -1589,6 +1630,7 @@ impl LuaAliasCallType {
 pub struct LuaGenericType {
     base: LuaTypeDeclId,
     params: Vec<LuaType>,
+    holders: TypeHolders,
 }
 
 impl TypeVisitTrait for LuaGenericType {
@@ -1604,7 +1646,11 @@ impl TypeVisitTrait for LuaGenericType {
 
 impl LuaGenericType {
     pub fn new(base: LuaTypeDeclId, params: Vec<LuaType>) -> Self {
-        Self { base, params }
+        Self {
+            base,
+            params,
+            holders: TypeHolders::default(),
+        }
     }
 
     pub fn get_base_type(&self) -> LuaType {
@@ -1625,6 +1671,36 @@ impl LuaGenericType {
 
     pub fn contain_tpl(&self) -> bool {
         self.params.iter().any(|t| t.contain_tpl())
+    }
+}
+
+/// `table<K, V>`.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct LuaTableGenericType {
+    params: Vec<LuaType>,
+    holders: TypeHolders,
+}
+
+impl LuaTableGenericType {
+    pub fn new(params: Vec<LuaType>) -> Self {
+        Self {
+            params,
+            holders: TypeHolders::default(),
+        }
+    }
+}
+
+impl Deref for LuaTableGenericType {
+    type Target = Vec<LuaType>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.params
+    }
+}
+
+impl From<LuaTableGenericType> for LuaType {
+    fn from(t: LuaTableGenericType) -> Self {
+        LuaType::TableGeneric(t.into())
     }
 }
 
@@ -2011,6 +2087,7 @@ impl LuaMultiLineUnion {
 pub struct LuaArrayType {
     base: LuaType,
     len: LuaArrayLen,
+    holders: TypeHolders,
 }
 
 impl TypeVisitTrait for LuaArrayType {
@@ -2032,7 +2109,11 @@ pub enum LuaArrayLen {
 
 impl LuaArrayType {
     pub fn new(base: LuaType, len: LuaArrayLen) -> Self {
-        Self { base, len }
+        Self {
+            base,
+            len,
+            holders: TypeHolders::default(),
+        }
     }
 
     pub(crate) fn with_min_len(&self, min: i64) -> Self {
@@ -2040,14 +2121,14 @@ impl LuaArrayType {
             LuaArrayLen::CallbackMin(previous) => LuaArrayLen::CallbackMin(previous.max(min)),
             _ => LuaArrayLen::Max(min),
         };
-        Self::new(self.base.clone(), len)
+        Self {
+            len,
+            ..self.clone()
+        }
     }
 
     pub fn from_base_type(base: LuaType) -> Self {
-        Self {
-            base,
-            len: LuaArrayLen::None,
-        }
+        Self::new(base, LuaArrayLen::None)
     }
 
     pub fn get_base(&self) -> &LuaType {
@@ -2605,7 +2686,7 @@ mod tests {
                 )))
             }),
             ("TableGeneric", || {
-                LuaType::TableGeneric(Arc::new(vec![LuaType::String, LuaType::Integer]))
+                LuaTableGenericType::new(vec![LuaType::String, LuaType::Integer]).into()
             }),
             ("Conditional", || {
                 LuaType::Conditional(Arc::new(LuaConditionalType::new(
@@ -2646,7 +2727,7 @@ mod tests {
     /// variants sharing one allocation still key apart.
     #[test]
     fn memoised_sort_keys_follow_contents_not_allocations() {
-        let build = || LuaType::TableGeneric(Arc::new(vec![LuaType::String, LuaType::Integer]));
+        let build = || LuaTableGenericType::new(vec![LuaType::String, LuaType::Integer]).into();
         let (left, right) = (build(), build());
         assert_eq!(lua_type_sort_key(&left), lua_type_sort_key(&right));
         assert_eq!(

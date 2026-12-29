@@ -13,7 +13,7 @@ mod test {
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(move || {
-                let mut ws = VirtualWorkspace::new();
+                let mut ws = VirtualWorkspace::new_with_init_std_lib();
                 ws.def(&source);
                 let _ = tx.send(ws.semantic_digest());
             })
@@ -57,6 +57,75 @@ mod test {
             .filter_map(|line| line.split_once(": ").map(|(_, typed)| typed))
             .collect::<Vec<_>>();
         assert_eq!(types, ["G = ((table))", "G = ((table))", "c = ((table))"]);
+    }
+
+    /// Each call puts what the other made inside what it makes.
+    #[test]
+    fn calls_that_wrap_what_one_another_made_settle() {
+        const FIELDS: &str = r#"
+            Cached = { first = 1, second = 1 }
+            function SetFirst() Cached.first = wrap(Cached.second) end
+            function SetSecond() Cached.second = wrap(Cached.first) end
+            result = Cached.first
+        "#;
+        const FUNCTIONS: &str = r#"
+            local second
+            local function first(n) if n > 3 then return 1 end return wrap(second(n + 1)) end
+            function second(n) if n > 3 then return 1 end return wrap(first(n + 1)) end
+            result = first(1)
+        "#;
+        const LOOP: &str = r#"
+            local values = { a = 1 }
+            for _, value in pairs(values) do
+                values.b = wrap(value)
+                values.c = wrap(values.b)
+            end
+            result = values.b
+        "#;
+        let result = |returned: &str, source: &str| {
+            let wrap = format!(
+                "---@generic T\n---@param value T\n---@return {returned}\nfunction wrap(value) end\n"
+            );
+            settled_digest(&format!("{wrap}{source}"))?
+                .iter()
+                .find_map(|line| Some(line.split_once("result = ")?.1.to_string()))
+        };
+        for returned in ["table<string, T>", "fun(): T", "{ held: T }", "[T, T]"] {
+            for source in [FIELDS, FUNCTIONS, LOOP] {
+                assert!(
+                    result(returned, source).is_some(),
+                    "`{returned}` does not settle in {source}"
+                );
+            }
+        }
+        assert_eq!(
+            [FIELDS, FUNCTIONS, LOOP].map(|source| result("T[]", source)),
+            [
+                "((integer|table)[]|integer)",
+                "((1|table)[]|1)",
+                "(1|table)[]"
+            ]
+            .map(|typ| Some(typ.to_string()))
+        );
+    }
+
+    #[test]
+    fn functions_that_return_each_other_match_themselves() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::AssignTypeMismatch,
+            r#"
+            Cached = { first = 1, second = 1 }
+            function SetFirst()
+                local second = Cached.second
+                Cached.first = function() return second end
+            end
+            function SetSecond()
+                local first = Cached.first
+                Cached.second = function() return first end
+            end
+            "#,
+        ));
     }
 
     /// A row that holds no summary of the literal keeps its positions, so an

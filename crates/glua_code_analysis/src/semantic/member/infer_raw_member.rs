@@ -134,6 +134,24 @@ fn infer_raw_member_type_guard(
         LuaType::TableOf(inner) => {
             infer_raw_member_type_guard(db, cache, inner, member_key, file_id, infer_guard)
         }
+        LuaType::Instance(instance) => {
+            let owner = LuaMemberOwner::Element(instance.get_range().clone());
+            match infer_owner_raw_member_type(db, cache.as_deref_mut(), owner, member_key) {
+                Err(InferFailReason::FieldNotFound)
+                    if !db.get_metatable_index().has_binding(instance.get_range()) =>
+                {
+                    infer_raw_member_type_guard(
+                        db,
+                        cache,
+                        instance.get_base(),
+                        member_key,
+                        file_id,
+                        infer_guard,
+                    )
+                }
+                result => result,
+            }
+        }
         _ => Err(InferFailReason::None),
     }
 }
@@ -375,7 +393,7 @@ pub(crate) fn infer_owner_raw_member_type_with_realm_cached(
         cache_key.3 = shared;
     }
     if matches!(result, Err(InferFailReason::RecursiveInfer)) {
-        cache.close_frame(frame);
+        let _ = cache.close_frame(frame);
     } else {
         cache.tracked_insert(
             |cache| &mut cache.owner_raw_member_type_cache,
@@ -766,7 +784,7 @@ fn infer_array_raw_member_type(
 
 fn infer_table_generic_raw_member_type(
     db: &DbIndex,
-    table_params: &Arc<Vec<LuaType>>,
+    table_params: &[LuaType],
     member_key: &LuaMemberKey,
 ) -> RawGetMemberTypeResult {
     if table_params.len() != 2 {

@@ -9,14 +9,14 @@ use smol_str::SmolStr;
 
 use crate::db_index::find_best_direct_call_arg_role_from_type;
 use crate::{
-    DocTypeInferContext, FileId, GenericTpl, GenericTplId, LuaDefinitionId, LuaDocDefaultValue,
-    LuaFunctionType, LuaGenericType, LuaSemanticDeclId, TypeVisitTrait,
+    DocTypeInferContext, FileId, GenericTpl, GenericTplId, InFiled, LuaDefinitionId,
+    LuaDocDefaultValue, LuaFunctionType, LuaGenericType, LuaSemanticDeclId, TypeVisitTrait,
     db_index::{DbIndex, LuaType},
     infer_doc_type,
     semantic::{
         LuaInferCache,
         generic::{
-            instantiate_type::instantiate_doc_function,
+            instantiate_type::instantiate_called_function,
             tpl_context::TplContext,
             tpl_pattern::{
                 multi_param_tpl_pattern_match_multi_return, tpl_pattern_match,
@@ -522,7 +522,9 @@ pub fn instantiate_func_generic_with_bindings(
         bindings.push(FuncGenericBinding { id, state });
     }
 
-    let function = if let LuaType::DocFunction(f) = instantiate_doc_function(db, func, &substitutor)
+    let site = LuaMemberOwner::Element(InFiled::new(file_id, call_expr.get_range()));
+    let function = if let LuaType::DocFunction(f) =
+        instantiate_called_function(db, func, &substitutor, site)
     {
         f.deref().clone()
     } else {

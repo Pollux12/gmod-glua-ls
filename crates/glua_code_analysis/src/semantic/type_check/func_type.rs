@@ -622,12 +622,20 @@ pub fn check_sig_type_compact(
         return Ok(());
     }
 
-    let fake_doc_func = signature.to_doc_func_type();
+    let compared = match compact_type {
+        LuaType::Signature(compact_id) => Some((*sig_id, *compact_id)),
+        _ => None,
+    };
+    if compared.is_some_and(|pair| pair.0 == pair.1 || context.comparing.contains(&pair)) {
+        return Ok(());
+    }
 
-    check_doc_func_type_compact(
-        context,
-        &fake_doc_func,
-        compact_type,
-        check_guard.next_level()?,
-    )
+    let fake_doc_func = signature.to_doc_func_type();
+    let check_guard = check_guard.next_level()?;
+    context.comparing.extend(compared);
+    let result = check_doc_func_type_compact(context, &fake_doc_func, compact_type, check_guard);
+    if compared.is_some() {
+        context.comparing.pop();
+    }
+    result
 }

@@ -7,16 +7,17 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
     DbIndex, GenericTpl, GenericTplId, LuaAliasCallKind, LuaArrayType, LuaConditionalType,
-    LuaMappedType, LuaMemberKey, LuaOperatorMetaMethod, LuaSignatureId, LuaTupleStatus,
-    LuaTypeDeclId, TypeOps, check_type_compact,
+    LuaMappedType, LuaMemberKey, LuaMemberOwner, LuaOperatorMetaMethod, LuaSignatureId,
+    LuaTupleStatus, LuaTypeDeclId, TypeOps, check_type_compact,
     db_index::{
         LuaFunctionType, LuaGenericType, LuaIntersectionType, LuaMergedTableType,
-        LuaMultiLineUnion, LuaObjectType, LuaTupleType, LuaType, LuaUnionType, VariadicType,
+        LuaMultiLineUnion, LuaObjectType, LuaTableGenericType, LuaTupleType, LuaType, LuaUnionType,
+        VariadicType,
     },
     semantic::type_check::{TypeCheckCheckLevel, check_type_compact_with_level},
 };
 
-use super::type_substitutor::{SubstitutorValue, TypeSubstitutor};
+use super::type_substitutor::{HeldTypes, SubstitutorValue, TypeSubstitutor};
 use crate::TypeVisitTrait;
 use crate::semantic::member::find_members_with_key;
 pub use instantiate_func_generic::{
@@ -33,6 +34,14 @@ pub fn instantiate_type_generic(
     ty: &LuaType,
     substitutor: &TypeSubstitutor,
 ) -> LuaType {
+    let instantiated = instantiate_parts(db, ty, substitutor);
+    match ty.get_holders() {
+        [] => instantiated,
+        holders => instantiated.with_holders(holders.to_vec()),
+    }
+}
+
+fn instantiate_parts(db: &DbIndex, ty: &LuaType, substitutor: &TypeSubstitutor) -> LuaType {
     match ty {
         LuaType::Array(array_type) => instantiate_array(db, array_type.get_base(), substitutor),
         LuaType::Tuple(tuple) => instantiate_tuple(db, tuple, substitutor),
@@ -157,6 +166,66 @@ pub fn instantiate_doc_function(
     doc_func: &LuaFunctionType,
     substitutor: &TypeSubstitutor,
 ) -> LuaType {
+    instantiate_function(db, doc_func, substitutor, None)
+}
+
+/// `doc_func` as the call at `site` calls it. Its result holds what the call was
+/// given as [`crate::db_index::hold_in_call`] does.
+fn instantiate_called_function(
+    db: &DbIndex,
+    doc_func: &LuaFunctionType,
+    substitutor: &TypeSubstitutor,
+    site: LuaMemberOwner,
+) -> LuaType {
+    let held = substitutor.held_in_call(&site);
+    instantiate_function(db, doc_func, substitutor, held.as_ref())
+}
+
+/// The part of a call's result `ty` describes, given what the call's templates
+/// stand for in a type that holds them.
+fn instantiate_result(
+    db: &DbIndex,
+    ty: &LuaType,
+    substitutor: &TypeSubstitutor,
+    held: &HeldTypes,
+) -> LuaType {
+    let instantiate_each = |types: &[LuaType]| {
+        types
+            .iter()
+            .map(|ty| instantiate_result(db, ty, substitutor, held))
+            .collect::<Vec<_>>()
+    };
+    match ty {
+        LuaType::Union(union) => LuaType::from_vec(instantiate_each(&union.into_vec())),
+        LuaType::Intersection(intersection) => {
+            LuaIntersectionType::new(instantiate_each(intersection.get_types())).into()
+        }
+        LuaType::Variadic(variadic)
+            if ty.contain_tpl()
+                && let VariadicType::Multi(types) = variadic.deref() =>
+        {
+            flatten_pack(instantiate_each(types))
+        }
+        LuaType::Array(_)
+        | LuaType::Tuple(_)
+        | LuaType::DocFunction(_)
+        | LuaType::Object(_)
+        | LuaType::Generic(_)
+        | LuaType::TableGeneric(_)
+            if ty.contain_tpl() =>
+        {
+            instantiate_type_generic(db, ty, &held.substitutor).with_holders(held.holders.clone())
+        }
+        _ => instantiate_type_generic(db, ty, substitutor),
+    }
+}
+
+fn instantiate_function(
+    db: &DbIndex,
+    doc_func: &LuaFunctionType,
+    substitutor: &TypeSubstitutor,
+    held: Option<&HeldTypes>,
+) -> LuaType {
     let tpl_func_params = doc_func.get_params();
     let tpl_ret = doc_func.get_ret();
     let async_state = doc_func.get_async_state();
@@ -278,10 +347,11 @@ pub fn instantiate_doc_function(
         }
     }
 
-    let mut inst_ret_type = instantiate_return_str_tpl(
-        &instantiate_type_generic(db, tpl_ret, substitutor),
-        substitutor,
-    );
+    let ret_type = match held {
+        Some(held) => instantiate_result(db, tpl_ret, substitutor, held),
+        None => instantiate_type_generic(db, tpl_ret, substitutor),
+    };
+    let mut inst_ret_type = instantiate_return_str_tpl(&ret_type, substitutor);
     // For variadic returns, if the instantiation is a tuple, expand the tuple
     if let LuaType::Variadic(_) = &&tpl_ret
         && let LuaType::Tuple(tuple) = &inst_ret_type
@@ -330,11 +400,7 @@ fn instantiate_object(
         new_index_access.push((key, value));
     }
 
-    LuaType::Object(
-        LuaObjectType::new_with_fields(new_fields, new_index_access)
-            .with_holders(object.get_holders().to_vec())
-            .into(),
-    )
+    LuaObjectType::new_with_fields(new_fields, new_index_access).into()
 }
 
 fn instantiate_union(db: &DbIndex, union: &LuaUnionType, substitutor: &TypeSubstitutor) -> LuaType {
@@ -416,7 +482,7 @@ fn instantiate_table_generic(
         new_params.push(new_param);
     }
 
-    LuaType::TableGeneric(new_params.into())
+    LuaTableGenericType::new(new_params).into()
 }
 
 /// A returned `` `T` `` is the type its argument bound: the class a literal names,
@@ -574,28 +640,32 @@ fn instantiate_variadic_type(
         },
         VariadicType::Multi(types) => {
             if types.iter().any(|it| it.contain_tpl()) {
-                let mut new_types = Vec::new();
-                for t in types {
-                    let t = instantiate_type_generic(db, t, substitutor);
-                    match t {
-                        LuaType::Never => {}
-                        LuaType::Variadic(variadic) => match variadic.deref() {
-                            VariadicType::Base(base) => new_types.push(base.clone()),
-                            VariadicType::Multi(multi) => {
-                                for mt in multi {
-                                    new_types.push(mt.clone());
-                                }
-                            }
-                        },
-                        _ => new_types.push(t),
-                    }
-                }
-                return LuaType::Variadic(VariadicType::Multi(new_types).into());
+                return flatten_pack(
+                    types
+                        .iter()
+                        .map(|t| instantiate_type_generic(db, t, substitutor)),
+                );
             }
         }
     }
 
     LuaType::Variadic(variadic.clone().into())
+}
+
+/// The pack of `types`, with the values of each pack in it in its place.
+fn flatten_pack(types: impl IntoIterator<Item = LuaType>) -> LuaType {
+    let mut flat = Vec::new();
+    for typ in types {
+        match typ {
+            LuaType::Never => {}
+            LuaType::Variadic(variadic) => match variadic.deref() {
+                VariadicType::Base(base) => flat.push(base.clone()),
+                VariadicType::Multi(types) => flat.extend(types.iter().cloned()),
+            },
+            _ => flat.push(typ),
+        }
+    }
+    LuaType::Variadic(VariadicType::Multi(flat).into())
 }
 
 fn instantiate_conditional(

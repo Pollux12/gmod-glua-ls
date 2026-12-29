@@ -1176,6 +1176,49 @@ function Carry(bag) local weight = bag.weight end
         assert_eq!(ws.analysis.compilation.last_evaluated_files(), vec![bag]);
     }
 
+    /// A caller of a function that creates the panel class it is given reads
+    /// that function's code, not its whole file's text.
+    #[test]
+    fn a_comment_appended_after_a_panel_factory_re_runs_none_of_its_callers() {
+        const FACTORY: &str = "gamemodes/cityrp/gamemode/core/cl_factory.lua";
+        const FACTORY_TEXT: &str = "function MakePanel(class)
+    local made = {}
+    made.panel = vgui.Create(class)
+    return made.panel
+end
+";
+        let mut ws = VirtualWorkspace::new();
+        ws.def_gmod_call_arg_builtins();
+        let files = ws.def_files(vec![
+            (
+                "annotations/vgui.lua",
+                "---@meta
+---@class Panel
+---@class DButton : Panel
+---@generic T: Panel
+---@param classname `T`
+---@return (instance) T?
+function vgui.Create(classname) end
+",
+            ),
+            (FACTORY, FACTORY_TEXT),
+            (
+                "gamemodes/cityrp/gamemode/core/cl_menu.lua",
+                "Button = MakePanel(\"DButton\")\n",
+            ),
+        ]);
+        let factory = files[1];
+        let button = ws.expr_ty("Button");
+        assert_eq!(ws.humanize_type(button), "DButton");
+
+        ws.def_file(FACTORY, &format!("{FACTORY_TEXT}-- appended\n"));
+
+        assert_eq!(
+            ws.analysis.compilation.last_evaluated_files(),
+            vec![factory]
+        );
+    }
+
     /// Each file declares the class it names by string through its own
     /// contribution, so a shift in one leaves the other's declaration
     /// standing.

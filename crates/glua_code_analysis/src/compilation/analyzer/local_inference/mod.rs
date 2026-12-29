@@ -233,7 +233,7 @@ pub(super) fn stabilize_unknown_locals(
         }
         if single_file && let Some(memo) = memo.as_deref_mut() {
             let cache = context.infer_manager.get_infer_cache(file_id);
-            if let Some(prov) = cache.close_frame(frame) {
+            if let Ok(prov) = cache.close_frame(frame) {
                 memo.contextual
                     .insert(decl_id, (prov, decl_evidence.clone()));
             }
@@ -1368,7 +1368,7 @@ fn collect_unguarded_child_file(
             profile.as_mut(),
         );
         if let Some(memo) = memo.as_deref_mut()
-            && let Some(prov) = infer_cache.close_frame(frame)
+            && let Ok(prov) = infer_cache.close_frame(frame)
         {
             let stored = (!decl_result.is_empty()).then(|| Box::new(decl_result.clone()));
             memo.unguarded.insert(decl_id, (prov, stored));
@@ -1849,7 +1849,7 @@ fn collect_member_path_unguarded_child_evidence(
             .and_then(|declared| {
                 unguarded_child_base_id(&declared).map(|base_id| (declared, base_id))
             });
-            let prov = cache.close_frame(frame);
+            let prov = cache.close_frame(frame).ok();
             if prov.is_some() || !derivation::recording() {
                 evidence
                     .declared_path_bases
@@ -3160,7 +3160,7 @@ fn nearest_subtypes_with_member(
         Some(children.into())
     };
 
-    let prov = cache.close_frame(frame);
+    let prov = cache.close_frame(frame).ok();
     if prov.is_some() || !derivation::recording() {
         if !has_same_file_write {
             memo.base.insert(base_key, (prov, result.clone(), false));

@@ -1,7 +1,8 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::tpl_pattern::constant_decay;
-use crate::{GenericTplId, LuaType, LuaTypeDeclId};
+use crate::db_index::{hold_in_call, holds_by_value};
+use crate::{GenericTplId, LuaMemberOwner, LuaType, LuaTypeDeclId};
 
 #[derive(Debug, Clone)]
 pub struct TypeSubstitutor {
@@ -194,6 +195,50 @@ impl TypeSubstitutor {
         }
     }
 
+    /// What a type the call at `site` makes holds the templates as, if a value
+    /// they stand for holds others itself.
+    pub(super) fn held_in_call(&self, site: &LuaMemberOwner) -> Option<HeldTypes> {
+        let given = self.tpl_replace_map.values().flat_map(|value| match value {
+            SubstitutorValue::None => Vec::new(),
+            SubstitutorValue::Type(value) => vec![&value.raw],
+            SubstitutorValue::Params(params) => {
+                params.iter().filter_map(|(_, typ)| typ.as_ref()).collect()
+            }
+            SubstitutorValue::MultiTypes(types) => types.iter().collect(),
+            SubstitutorValue::MultiBase(base) => vec![base],
+        });
+        if !given.chain(&self.self_type).any(holds_by_value) {
+            return None;
+        }
+        let mut holders = vec![site.clone()];
+        let mut hold = |typ: &mut LuaType| *typ = hold_in_call(typ, site, &mut holders);
+        let mut substitutor = self.clone();
+        for value in substitutor.tpl_replace_map.values_mut() {
+            match value {
+                SubstitutorValue::None => {}
+                SubstitutorValue::Type(value) => {
+                    hold(&mut value.raw);
+                    hold(&mut value.default);
+                }
+                SubstitutorValue::Params(params) => {
+                    params
+                        .iter_mut()
+                        .filter_map(|(_, typ)| typ.as_mut())
+                        .for_each(&mut hold);
+                }
+                SubstitutorValue::MultiTypes(types) => types.iter_mut().for_each(&mut hold),
+                SubstitutorValue::MultiBase(base) => hold(base),
+            }
+        }
+        if let Some(self_type) = &mut substitutor.self_type {
+            hold(self_type);
+        }
+        Some(HeldTypes {
+            substitutor,
+            holders,
+        })
+    }
+
     pub fn check_recursion(&self, type_id: &LuaTypeDeclId) -> bool {
         self.alias_type_ids.contains(type_id)
     }
@@ -205,6 +250,13 @@ impl TypeSubstitutor {
     pub fn get_self_type(&self) -> Option<&LuaType> {
         self.self_type.as_ref()
     }
+}
+
+/// What the templates of a call stand for inside the types the call makes, and
+/// what those types were copied from.
+pub(super) struct HeldTypes {
+    pub(super) substitutor: TypeSubstitutor,
+    pub(super) holders: Vec<LuaMemberOwner>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

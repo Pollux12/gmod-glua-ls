@@ -1062,4 +1062,25 @@ mod test {
         let cyclic_ty = ws.expr_ty("cyclic");
         assert_eq!(ws.humanize_type(cyclic_ty), "A<string>");
     }
+
+    #[test]
+    fn a_returned_pack_keeps_each_value_in_its_place() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@generic T
+            ---@param ... T...
+            ---@return T..., boolean
+            local function with_flag(...) end
+            ---@type integer[]
+            local list
+            first, second, third = with_flag(list, "x")
+            "#,
+        );
+        let types = ["first", "second", "third"].map(|name| {
+            let typ = ws.expr_ty(name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["integer[]", "string", "boolean"]);
+    }
 }

@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 use std::mem::discriminant;
 
+use rustc_hash::FxHashSet;
+
 use super::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaIntersectionType, LuaMergedTableType,
-    LuaObjectType, LuaTupleType, LuaType, LuaUnionType, VariadicType,
+    LuaObjectType, LuaTableGenericType, LuaTupleType, LuaType, LuaUnionType, VariadicType,
 };
 use crate::{DbIndex, LuaMemberInfo, LuaMemberOwner};
 
@@ -13,7 +15,7 @@ use crate::{DbIndex, LuaMemberInfo, LuaMemberOwner};
 /// deeper each time it is copied.
 ///
 /// The owner of a member that holds a record joins `holders`, for the copy's
-/// [`LuaObjectType::with_holders`].
+/// [`LuaType::with_holders`].
 pub(crate) fn copy_member<'a>(
     db: &DbIndex,
     table: &LuaType,
@@ -55,18 +57,69 @@ fn yielded_from(typ: &LuaType, owner: &LuaMemberOwner) -> LuaType {
     match typ {
         LuaType::Union(_) => map_parts(typ, |part| yielded_from(part, owner)),
         LuaType::Object(_) if !nests_record(typ) => typ.clone(),
-        LuaType::Object(record) => {
-            let holders = [record.get_holders(), std::slice::from_ref(owner)].concat();
-            map_fields(record, |part| without_copies_of(part, owner).into_owned())
-                .with_holders(holders)
-                .into()
+        LuaType::Object(_) => {
+            let holders = [typ.get_holders(), std::slice::from_ref(owner)].concat();
+            map_parts(typ, |part| without_copies_of(part, owner).into_owned()).with_holders(holders)
         }
         _ => without_copies_of(typ, owner).into_owned(),
     }
 }
 
+/// `typ`, a value given to the call at `site`, as the type that call makes
+/// holds it: with a plain table or function for each alternative of it that the
+/// call made. What `typ` was copied from joins `holders`, for the
+/// [`LuaType::with_holders`] of the type made.
+///
+/// Holders only gather, so which alternatives are plain does not depend on the
+/// order the calls that hold one another are evaluated in.
+pub(crate) fn hold_in_call(
+    typ: &LuaType,
+    site: &LuaMemberOwner,
+    holders: &mut Vec<LuaMemberOwner>,
+) -> LuaType {
+    if let LuaType::Union(_) | LuaType::Variadic(_) = typ {
+        return map_parts(typ, |part| hold_in_call(part, site, holders));
+    }
+    let known = holders.len();
+    collect_holders(typ, holders, &mut FxHashSet::default());
+    if !holders[known..].contains(site) {
+        return typ.clone();
+    }
+    match typ {
+        LuaType::DocFunction(_) => LuaType::Function,
+        LuaType::Generic(generic) => generic.get_base_type(),
+        _ => LuaType::Table,
+    }
+}
+
+/// Whether `typ`, or a type it is a union of, holds others by value.
+pub(crate) fn holds_by_value(typ: &LuaType) -> bool {
+    match typ {
+        LuaType::Union(_) | LuaType::Variadic(_) => any_part(typ, holds_by_value),
+        LuaType::DocFunction(_) => true,
+        _ => any_part(typ, |_| true),
+    }
+}
+
+/// Adds what `typ` and the types in it were copied from to `holders`. A type
+/// that several hold is one allocation, which `visited` looks into once.
+fn collect_holders(
+    typ: &LuaType,
+    holders: &mut Vec<LuaMemberOwner>,
+    visited: &mut FxHashSet<*const LuaType>,
+) {
+    if !visited.insert(typ) {
+        return;
+    }
+    holders.extend_from_slice(typ.get_holders());
+    any_part(typ, |part| {
+        collect_holders(part, holders, visited);
+        false
+    });
+}
+
 /// `left` and `right`, which differ, as one type if they do so only in what the
-/// records in them were copied from.
+/// types in them were copied from.
 pub(crate) fn merge_copies(left: &LuaType, right: &LuaType) -> Option<LuaType> {
     if discriminant(left) != discriminant(right) || !(is_copy(left) || is_copy(right)) {
         return None;
@@ -75,16 +128,14 @@ pub(crate) fn merge_copies(left: &LuaType, right: &LuaType) -> Option<LuaType> {
     if left_parts.len() != right_parts.len() {
         return None;
     }
+    let holders = [left.get_holders(), right.get_holders()].concat();
     Some(match (left, right) {
         (LuaType::Object(record), LuaType::Object(other)) => {
             if !record.get_fields().keys().eq(other.get_fields().keys()) {
                 return None;
             }
             let merged = merge_each(&left_parts, &right_parts)?;
-            let holders = [record.get_holders(), other.get_holders()].concat();
-            map_fields(record, in_turn(merged))
-                .with_holders(holders)
-                .into()
+            map_parts(left, in_turn(merged)).with_holders(holders)
         }
         (LuaType::MergedTable(_), _) => {
             let merged = merge_sets(&left_parts, right_parts)?;
@@ -101,10 +152,11 @@ pub(crate) fn merge_copies(left: &LuaType, right: &LuaType) -> Option<LuaType> {
         _ => {
             let merged = merge_each(&left_parts, &right_parts)?;
             let right_parts = right_parts.into_iter().cloned().collect();
-            if map_parts(left, in_turn(right_parts)) != *right {
+            let alike = map_parts(left, in_turn(right_parts));
+            if alike.with_holders(right.get_holders().to_vec()) != *right {
                 return None;
             }
-            map_parts(left, in_turn(merged))
+            map_parts(left, in_turn(merged)).with_holders(holders)
         }
     })
 }
@@ -163,10 +215,9 @@ fn holds_record(typ: &LuaType) -> bool {
     matches!(typ, LuaType::Object(_)) || any_part(typ, holds_record)
 }
 
-/// Whether `typ` has a record in it that names what it was copied from.
+/// Whether `typ` has a type in it that names what it was copied from.
 fn is_copy(typ: &LuaType) -> bool {
-    matches!(typ, LuaType::Object(record) if !record.get_holders().is_empty())
-        || any_part(typ, is_copy)
+    !typ.get_holders().is_empty() || any_part(typ, is_copy)
 }
 
 /// Whether `typ`, or a type it is a union of, has a record in it at some depth.
@@ -183,7 +234,7 @@ fn holds_copy_of(typ: &LuaType, owner: &LuaMemberOwner) -> bool {
 }
 
 fn is_copy_of(typ: &LuaType, owner: &LuaMemberOwner) -> bool {
-    matches!(typ, LuaType::Object(record) if record.get_holders().contains(owner))
+    matches!(typ, LuaType::Object(_)) && typ.get_holders().contains(owner)
 }
 
 /// `typ` with a plain table for each record in it copied from `owner`.
@@ -240,11 +291,24 @@ fn any_part<'a>(typ: &'a LuaType, mut is_wanted: impl FnMut(&'a LuaType) -> bool
     }
 }
 
-/// `typ` with `map` of each type that [`any_part`] visits, in the same order.
+/// `typ` with `map` of each type that [`any_part`] visits, in the same order,
+/// copied from the same holders.
 fn map_parts(typ: &LuaType, mut map: impl FnMut(&LuaType) -> LuaType) -> LuaType {
     let mut map_each = |types: &[LuaType]| types.iter().map(&mut map).collect::<Vec<_>>();
-    match typ {
-        LuaType::Object(record) => map_fields(record, map).into(),
+    let mapped = match typ {
+        LuaType::Object(record) => {
+            let fields = record
+                .get_fields()
+                .iter()
+                .map(|(key, typ)| (key.clone(), map(typ)))
+                .collect();
+            let index_access = record
+                .get_index_access()
+                .iter()
+                .map(|(key, typ)| (map(key), map(typ)))
+                .collect();
+            LuaObjectType::new_with_fields(fields, index_access).into()
+        }
         LuaType::Union(union) => LuaType::from_inferred_vec(union.types().map(map).collect()),
         LuaType::Intersection(intersection) => {
             LuaIntersectionType::new(map_each(intersection.get_types())).into()
@@ -258,7 +322,7 @@ fn map_parts(typ: &LuaType, mut map: impl FnMut(&LuaType) -> LuaType) -> LuaType
         LuaType::MergedTable(merged) => {
             LuaType::MergedTable(LuaMergedTableType::new(map_each(merged.get_types())).into())
         }
-        LuaType::TableGeneric(params) => LuaType::TableGeneric(map_each(params).into()),
+        LuaType::TableGeneric(params) => LuaTableGenericType::new(map_each(params)).into(),
         LuaType::Generic(generic) => {
             let params = map_each(generic.get_params());
             LuaType::Generic(LuaGenericType::new(generic.get_base_type_id(), params).into())
@@ -288,22 +352,12 @@ fn map_parts(typ: &LuaType, mut map: impl FnMut(&LuaType) -> LuaType) -> LuaType
             }
             .into(),
         ),
-        _ => typ.clone(),
+        _ => return typ.clone(),
+    };
+    match typ.get_holders() {
+        [] => mapped,
+        holders => mapped.with_holders(holders.to_vec()),
     }
-}
-
-fn map_fields(record: &LuaObjectType, mut map: impl FnMut(&LuaType) -> LuaType) -> LuaObjectType {
-    let fields = record
-        .get_fields()
-        .iter()
-        .map(|(key, typ)| (key.clone(), map(typ)))
-        .collect();
-    let index_access = record
-        .get_index_access()
-        .iter()
-        .map(|(key, typ)| (map(key), map(typ)))
-        .collect();
-    LuaObjectType::new_with_fields(fields, index_access).with_holders(record.get_holders().to_vec())
 }
 
 fn in_turn(types: Vec<LuaType>) -> impl FnMut(&LuaType) -> LuaType {
@@ -320,9 +374,11 @@ mod tests {
     use crate::LuaIndexAccessKey;
 
     fn record(held: LuaType, holders: &[LuaMemberOwner]) -> LuaType {
-        LuaObjectType::new(vec![(LuaIndexAccessKey::String("held".into()), held)])
-            .with_holders(holders.to_vec())
-            .into()
+        LuaType::from(LuaObjectType::new(vec![(
+            LuaIndexAccessKey::String("held".into()),
+            held,
+        )]))
+        .with_holders(holders.to_vec())
     }
 
     /// Only what a copy is nested in repeats it.

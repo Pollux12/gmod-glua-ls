@@ -1355,6 +1355,25 @@ mod test {
     }
 
     #[test]
+    fn rawget_reads_an_object_and_not_its_metatable() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def_file(
+            "lua/autorun/sh_rawget.lua",
+            r#"
+            local object = setmetatable({ own = 1 }, { __index = { inherited = "x" } })
+            local own = rawget(object, "own")
+            local inherited = rawget(object, "inherited")
+            local read = object.inherited
+            "#,
+        );
+        let shown = ["own", "inherited", "read"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(shown, ["1", "unknown", "\"x\""]);
+    }
+
+    #[test]
     fn test_literal_index_later_dynamic_overwrite_rejects_factory_recovery() {
         let mut ws = VirtualWorkspace::new();
         ws.def(

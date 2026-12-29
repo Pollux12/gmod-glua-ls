@@ -12,7 +12,6 @@ use crate::{
     InFiled, LuaDeclId, LuaInstanceKind, LuaMemberId, LuaMemberKey, LuaSignatureId, LuaType,
     LuaTypeOwner, VarRefId,
     db_index::{DbIndex, DynamicFieldOwner, LuaMemberOwner, LuaSemanticDeclId, WorkspaceKind},
-    find_signature_attribute_use,
     semantic::{
         contains_gmod_null_type, declaring_for_range, find_members_with_key,
         get_var_expr_var_ref_id, infer_expr, raw_get_access_path,
@@ -60,8 +59,6 @@ struct ForRangePairsFieldNames {
     iter_decl_id: LuaDeclId,
     may_have_other_string_names: bool,
 }
-
-const BUILTIN_ALIAS_ATTRIBUTE: &str = "builtin_alias";
 
 type FiniteNamedMemberEvidence = (
     DynamicFieldOwner,
@@ -2149,20 +2146,7 @@ fn decl_preserves_builtin_semantics(db: &DbIndex, decl_id: LuaDeclId, builtin_na
                     _ => None,
                 })
         });
-    let Some(signature_id) = signature_id else {
-        return false;
-    };
-    let Some(attribute) = find_signature_attribute_use(db, signature_id, BUILTIN_ALIAS_ATTRIBUTE)
-    else {
-        return false;
-    };
-    matches!(
-        attribute
-            .get_param_by_name("name")
-            .or_else(|| attribute.args.first().and_then(|(_, typ)| typ.as_ref())),
-        Some(LuaType::StringConst(name) | LuaType::DocStringConst(name))
-            if name.as_ref() == builtin_name
-    )
+    signature_id.is_some_and(|id| crate::signature_is_builtin(db, id, builtin_name))
 }
 
 fn field_names_from_pairs_table_expr_keys(table_expr: &LuaTableExpr) -> (Vec<SmolStr>, bool) {

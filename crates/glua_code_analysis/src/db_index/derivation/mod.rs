@@ -29,7 +29,7 @@ use rustc_hash::FxHashSet;
 mod paged;
 pub use frames::{
     CALL_SITE_PARAMS_GATE, DIAGNOSTICS_PHASE_GATE, DYNAMIC_FIELDS_GATE, FORCE_PHASE_GATE, Gates,
-    ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, ScopeMark, check_cache, close_frame,
+    ORDERED_PHASE_GATE, OpenFrame, Provenance, Reuse, ScopeMark, Tainted, check_cache, close_frame,
     consult_absorbed, consult_cycle, consult_gates, consult_realm, consult_scope, consult_unkeyed,
     frame_depth, new_stamp, note_recomputed, note_recomputing, note_written, open_frame,
     open_frame_absorbing, report_frames, reuse, scope_mark, taint, take_reused_across,
@@ -811,6 +811,9 @@ pub enum FactKey {
     PropertyDeclMarks(LuaDeclId),
     /// A property (docs, attributes, visibility) of a signature.
     PropertySignature(LuaSignatureId),
+    /// The attributes on a signature, read out of its
+    /// [`FactKey::PropertySignature`].
+    PropertySignatureAttributes(LuaSignatureId),
     /// A declaration's inferred string default.
     DeclDefault(LuaDeclId),
     /// Global declarations of one name.
@@ -1517,7 +1520,9 @@ impl FactKey {
         match self {
             FactKey::PropertyMember(id) => Some(id.file_id()),
             FactKey::PropertyDecl(id) | FactKey::PropertyDeclMarks(id) => Some(id.file_id),
-            FactKey::PropertySignature(id) => Some(id.get_file_id()),
+            FactKey::PropertySignature(id) | FactKey::PropertySignatureAttributes(id) => {
+                Some(id.get_file_id())
+            }
             FactKey::PropertyTypeDecl(_) => None,
             FactKey::NetDefinitionUses(site) | FactKey::NetReadSite(site) => Some(site.file_id),
             _ => self.owning_file(),
@@ -1558,6 +1563,7 @@ impl FactKey {
                 | FactKey::TypeSupers(_)
                 | FactKey::FunctionSummaries(_)
                 | FactKey::PropertyDecl(_)
+                | FactKey::PropertySignature(_)
         )
     }
 
@@ -1579,6 +1585,7 @@ impl FactKey {
                 | FactKey::IndexReferenceFiles(_)
                 | FactKey::DeclReferences(_)
                 | FactKey::PropertyDeclMarks(_)
+                | FactKey::PropertySignatureAttributes(_)
                 | FactKey::SpecialCallForDecl(_, _)
                 | FactKey::SpecialCallFor(_, _)
                 | FactKey::CallTargetRole(_)
@@ -1609,6 +1616,9 @@ impl FactKey {
                 Some(FactKey::Member(*member_id))
             }
             FactKey::PropertyDeclMarks(decl_id) => Some(FactKey::PropertyDecl(*decl_id)),
+            FactKey::PropertySignatureAttributes(signature_id) => {
+                Some(FactKey::PropertySignature(*signature_id))
+            }
             FactKey::IndexReferenceFiles(name) => Some(FactKey::ReferencesByName(name.clone())),
             FactKey::DeclReferences(decl_id) => Some(FactKey::References(decl_id.file_id)),
             FactKey::SpecialCallForDecl(file_id, _) | FactKey::SpecialCallFor(file_id, _) => {
@@ -1826,6 +1836,7 @@ impl FactKey {
             | K::PropertyDecl(_)
             | K::PropertyDeclMarks(_)
             | K::PropertySignature(_)
+            | K::PropertySignatureAttributes(_)
             | K::Global(_)
             | K::GlobalScan
             | K::ReferencesByName(_)
@@ -2141,17 +2152,32 @@ impl DerivationId {
     /// This derivation once what `from` holds of its file stands at `to`, if
     /// that holds the syntax it is applied at.
     pub(crate) fn moved_with(self, from: TextRange, to: TextRange) -> Option<Self> {
-        let applied_at_syntax =
-            self.syntax_kind != LuaSyntaxKind::None || self.kind == DerivationKind::LocalGuess;
-        let range = TextRange::new(self.start.into(), self.end.into());
-        (applied_at_syntax && from.contains_range(range)).then(|| {
-            let moved = range - from.start() + to.start();
-            Self {
-                start: moved.start().into(),
-                end: moved.end().into(),
-                ..self
-            }
+        self.site().filter(|site| from.contains_range(*site))?;
+        self.moved_by(|site| Some(site - from.start() + to.start()))
+    }
+
+    /// This derivation once `image` says where the syntax it is applied at
+    /// stands: one of a whole file is itself.
+    pub(crate) fn moved_by(
+        self,
+        image: impl FnOnce(TextRange) -> Option<TextRange>,
+    ) -> Option<Self> {
+        let Some(site) = self.site() else {
+            return Some(self);
+        };
+        let moved = image(site)?;
+        Some(Self {
+            start: moved.start().into(),
+            end: moved.end().into(),
+            ..self
         })
+    }
+
+    /// The syntax this is applied at, if it is not of a whole file.
+    fn site(self) -> Option<TextRange> {
+        let applied_at_syntax = self.syntax_kind != LuaSyntaxKind::None
+            || (self.kind == DerivationKind::LocalGuess && self.end != u32::MAX);
+        applied_at_syntax.then(|| TextRange::new(self.start.into(), self.end.into()))
     }
 
     /// The derivation whose evaluation computes this one: a guess's file's

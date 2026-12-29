@@ -12,8 +12,9 @@ use smol_str::SmolStr;
 use crate::{
     AsyncState, DbIndex, FileId, InFiled, LuaAliasCallKind, LuaAliasCallType, LuaArrayLen,
     LuaArrayType, LuaAttributeType, LuaFunctionType, LuaGenericType, LuaIndexAccessKey,
-    LuaIntersectionType, LuaMultiLineUnion, LuaObjectType, LuaStringTplType, LuaTupleStatus,
-    LuaTupleType, LuaType, LuaTypeDeclId, TypeOps, VariadicType, analysis_stack_exhausted,
+    LuaIntersectionType, LuaMultiLineUnion, LuaObjectType, LuaStringTplType, LuaTableGenericType,
+    LuaTupleStatus, LuaTupleType, LuaType, LuaTypeDeclId, TypeOps, VariadicType,
+    analysis_stack_exhausted,
 };
 
 #[derive(Clone, Copy)]
@@ -234,7 +235,7 @@ fn infer_special_generic_type(
                     types.push(param_type);
                 }
             }
-            return Some(LuaType::TableGeneric(types.into()));
+            return Some(LuaTableGenericType::new(types).into());
         }
         "namespace" => {
             let first_doc_param_type = generic_type.get_generic_types()?.get_types().next()?;

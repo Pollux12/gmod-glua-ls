@@ -2739,6 +2739,35 @@ mod test {
     }
 
     #[test]
+    fn a_call_after_a_return_does_not_type_a_local_function() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def_file(
+            "lua/autorun/sh_call_after_return.lua",
+            r#"
+            local function Accept(value) local accepted = value end
+            Accept(1)
+            local function Retired()
+                do return end
+                Accept("dead")
+            end
+            Retired()
+
+            local function Only(value) local only = value end
+            local function Unused()
+                do return end
+                Only("kept")
+            end
+            Unused()
+            "#,
+        );
+        assert_eq!(ws.local_ty(file, "accepted"), LuaType::IntegerConst(1));
+        assert_eq!(
+            ws.local_ty(file, "only"),
+            LuaType::StringConst(smol_str::SmolStr::new("kept").into())
+        );
+    }
+
+    #[test]
     fn a_local_functions_dead_calls_type_it_only_when_it_is_dead_too() {
         let mut ws = VirtualWorkspace::new();
         let path = "lua/autorun/sh_local_dead_calls.lua";

@@ -11,6 +11,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::PositionMap;
 
+/// What of a file about to be rebuilt rests on the code it rested on before.
+#[derive(Debug)]
+pub enum Standing {
+    /// All of it: no edit changes its text.
+    Text,
+    /// All of it: the edit only moves code.
+    Code {
+        map: PositionMap,
+        old_chunk: TextRange,
+        new_chunk: TextRange,
+    },
+    /// These statements, in order.
+    Statements(Vec<StandingStatement>),
+}
+
 /// A top-level statement of an edited file whose evaluation rests on the code
 /// it rested on before the edit: where it was and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

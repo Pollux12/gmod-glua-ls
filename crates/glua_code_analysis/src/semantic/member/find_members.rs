@@ -1,6 +1,6 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use rowan::TextSize;
 use smol_str::SmolStr;
@@ -9,7 +9,7 @@ use crate::db_index::{LuaSuperType, derivation};
 use crate::{
     DbIndex, FileId, GlobalId, InFiled, InferGuardRef, LuaGenericType, LuaInstanceType,
     LuaIntersectionType, LuaMemberKey, LuaMemberOwner, LuaMergedTableType, LuaObjectType,
-    LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, WorkspaceId,
+    LuaSemanticDeclId, LuaTupleType, LuaType, LuaTypeDeclId, LuaUnionType, TypeOps, WorkspaceId,
     semantic::{
         InferGuard, LuaInferCache,
         generic::{TypeSubstitutor, instantiate_type_generic},
@@ -17,8 +17,9 @@ use crate::{
 };
 
 use super::{
-    FindMembersResult, LuaMemberInfo, get_buildin_type_map_type_id, intersect_member_types,
-    local_class_table_member_ids, merge_open_table_types, resolve_dynamic_field_member_for_file,
+    FillingTable, FindMembersResult, LuaMemberInfo, filling_tables, get_buildin_type_map_type_id,
+    intersect_member_types, local_class_table_member_ids, merge_open_table_types,
+    resolve_dynamic_field_member_for_file,
 };
 
 #[derive(Debug, Clone)]
@@ -215,6 +216,8 @@ struct FindMembersContext {
     /// Table literals whose metatable this lookup already followed, so a
     /// cyclic `__index` chain lists each provider once.
     visited_metatable_tables: Vec<crate::InFiled<rowan::TextRange>>,
+    /// What the tables filling each type gave, nothing until they have.
+    filled: Rc<RefCell<HashMap<LuaType, Vec<LuaMemberInfo>>>>,
 }
 
 impl FindMembersContext {
@@ -228,6 +231,7 @@ impl FindMembersContext {
             dynamic_fields: true,
             inherited: false,
             visited_metatable_tables: Vec::new(),
+            filled: Rc::default(),
         }
     }
 
@@ -245,6 +249,7 @@ impl FindMembersContext {
             dynamic_fields: true,
             inherited: false,
             visited_metatable_tables: Vec::new(),
+            filled: Rc::default(),
         }
     }
 
@@ -263,6 +268,7 @@ impl FindMembersContext {
             dynamic_fields: true,
             inherited: false,
             visited_metatable_tables: Vec::new(),
+            filled: Rc::default(),
         }
     }
 
@@ -276,6 +282,7 @@ impl FindMembersContext {
             dynamic_fields: self.dynamic_fields,
             inherited: self.inherited,
             visited_metatable_tables: self.visited_metatable_tables.clone(),
+            filled: Rc::clone(&self.filled),
         }
     }
 
@@ -289,6 +296,7 @@ impl FindMembersContext {
             dynamic_fields: self.dynamic_fields,
             inherited: self.inherited,
             visited_metatable_tables: self.visited_metatable_tables.clone(),
+            filled: Rc::clone(&self.filled),
         }
     }
 
@@ -382,7 +390,10 @@ fn append_bound_metatable_members(
         if let Some(index_members) = find_members_guard(
             db,
             &meta_type,
-            &next_ctx,
+            &FindMembersContext {
+                filled: Rc::default(),
+                ..next_ctx.clone()
+            },
             &FindMemberFilter::ByKey {
                 member_key: LuaMemberKey::metatable_index(),
                 find_all: true,
@@ -407,6 +418,95 @@ fn append_bound_metatable_members(
     }
 }
 
+/// The members of the tables that fill `prefix_type`'s missing fields.
+fn append_filling_table_members(
+    db: &DbIndex,
+    ctx: &FindMembersContext,
+    prefix_type: &LuaType,
+    filter: &FindMemberFilter,
+    members: &mut Vec<LuaMemberInfo>,
+) {
+    if should_stop_collecting(members.len(), filter) {
+        return;
+    }
+    let Some(file_id) = ctx.file_id() else {
+        return;
+    };
+    let known = ctx.filled.borrow().get(prefix_type).cloned();
+    let mut filled = match known {
+        Some(filled) => filled,
+        None => {
+            let mut cache = LuaInferCache::new(file_id, Default::default());
+            let fillings = filling_tables(db, &mut cache, prefix_type, ctx.caller_position());
+            if fillings.is_empty() {
+                return;
+            }
+            let outermost = ctx.filled.borrow().is_empty();
+            let settle = |filled| ctx.filled.borrow_mut().insert(prefix_type.clone(), filled);
+            settle(Vec::new());
+            let filled = list_filling_tables(db, ctx, fillings, filter);
+            if outermost {
+                ctx.filled.borrow_mut().clear();
+            } else {
+                settle(filled.clone());
+            }
+            filled
+        }
+    };
+    let own = present_keys(members);
+    filled.retain(|member| !own.contains(&member.key));
+    for member in &mut filled {
+        member.typ = ctx.instantiate_type(db, &member.typ);
+    }
+    members.extend(filled);
+}
+
+/// The members `fillings` give together, each once: in each scope, the first
+/// that has a field gives it.
+fn list_filling_tables(
+    db: &DbIndex,
+    ctx: &FindMembersContext,
+    fillings: Vec<FillingTable>,
+    filter: &FindMemberFilter,
+) -> Vec<LuaMemberInfo> {
+    let mut members = Vec::new();
+    let mut supplied: HashMap<_, HashSet<LuaMemberKey>> = HashMap::default();
+    let mut listed = HashSet::default();
+    for filling in fillings {
+        let filling_ctx = FindMembersContext {
+            infer_guard: InferGuard::new(),
+            substitutor: None,
+            inherited: false,
+            visited_metatable_tables: Vec::new(),
+            ..ctx.clone()
+        };
+        let supplied = supplied.entry(filling.scope).or_default();
+        let mut filled =
+            find_members_guard(db, &filling.typ, &filling_ctx, filter).unwrap_or_default();
+        filled.retain(|member| !supplied.contains(&member.key));
+        if filling.conditional {
+            for member in &mut filled {
+                member.typ = TypeOps::Union.apply(db, &member.typ, &LuaType::Nil);
+            }
+        }
+        supplied.extend(present_keys(&filled));
+        filled.retain(|member| listed.insert(member.clone()));
+        members.extend(filled);
+        if should_stop_collecting(members.len(), filter) {
+            break;
+        }
+    }
+    members
+}
+
+fn present_keys(members: &[LuaMemberInfo]) -> HashSet<LuaMemberKey> {
+    members
+        .iter()
+        .filter(|member| !member.typ.is_nullable())
+        .map(|member| member.key.clone())
+        .collect()
+}
+
 fn find_members_guard(
     db: &DbIndex,
     prefix_type: &LuaType,
@@ -419,6 +519,7 @@ fn find_members_guard(
             let mut members =
                 find_owner_members(db, ctx, &member_owner, filter).unwrap_or_default();
             append_dynamic_fields_for_table(db, ctx, id, &mut members, filter);
+            append_filling_table_members(db, ctx, prefix_type, filter, &mut members);
             append_bound_metatable_members(db, ctx, id, filter, &mut members);
             Some(members)
         }
@@ -609,6 +710,8 @@ fn find_custom_type_members(
         return Some(members);
     }
 
+    let class_type = LuaType::Ref(type_decl_id.clone());
+    append_filling_table_members(db, ctx, &class_type, filter, &mut members);
     Some(members)
 }
 
@@ -1241,6 +1344,8 @@ fn find_instance_members(
         members.extend(origin_members);
     }
 
+    let own_table = LuaType::TableConst(range.clone());
+    append_filling_table_members(db, ctx, &own_table, filter, &mut members);
     append_bound_metatable_members(db, ctx, range, filter, &mut members);
 
     Some(members)
@@ -1411,7 +1516,9 @@ fn append_dynamic_field_names(
         let display_name = if installed_key {
             match crate::decode_installed_field_name(field_name.as_str()) {
                 crate::InstalledKeyLiteral::String(name) => name,
-                crate::InstalledKeyLiteral::Integer(_) | crate::InstalledKeyLiteral::Boolean(_) => {
+                crate::InstalledKeyLiteral::Integer(_)
+                | crate::InstalledKeyLiteral::Boolean(_)
+                | crate::InstalledKeyLiteral::Every => {
                     continue;
                 }
             }

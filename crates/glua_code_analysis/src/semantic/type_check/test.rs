@@ -202,7 +202,7 @@ mod test {
     #[test]
     fn test_table_generic_accepts_merged_table_argument() {
         let db = crate::DbIndex::new();
-        let source = LuaType::TableGeneric(vec![LuaType::Any, LuaType::Any].into());
+        let source = crate::LuaTableGenericType::new(vec![LuaType::Any, LuaType::Any]).into();
         let compact = LuaMergedTableType::new(vec![LuaType::Table]).into();
 
         assert!(check_type_compact(&db, &source, &compact).is_ok());
