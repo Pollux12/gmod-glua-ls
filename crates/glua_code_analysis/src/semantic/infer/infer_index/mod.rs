@@ -808,12 +808,14 @@ pub fn infer_index_expr(
     }
 
     // Keep analysis retries unresolved; diagnostics narrow unknown fields from unknown, not nil.
-    if pass_flow
-        && prefix_type.is_unknown()
-        && cache.phase_is_diagnostics()
-        && let Some(var_ref_id) = get_index_expr_var_ref_id(db, cache, &index_expr)
-    {
-        return run_fallback_narrow_raw(db, cache, index_expr, &var_ref_id, LuaType::Unknown);
+    if pass_flow && prefix_type.is_unknown() && cache.phase_is_diagnostics() {
+        let Some(var_ref_id) = get_index_expr_var_ref_id(db, cache, &index_expr) else {
+            return Ok(LuaType::Unknown);
+        };
+        return match run_fallback_narrow_raw(db, cache, index_expr, &var_ref_id, LuaType::Unknown) {
+            Err(InferFailReason::FieldNotFound) => Ok(LuaType::Unknown),
+            narrowed => narrowed,
+        };
     }
 
     // Narrowing from a nil origin assumes no writer declares the field, which
@@ -1283,6 +1285,10 @@ fn index_expr_var_ref_id_uncached(
             Some(VarRefId::VarRef(decl_id)) => {
                 Some(decl_rooted_index_ref(db, decl_id, access_path))
             }
+            // Analysis reads nothing off a global no file declares.
+            Some(VarRefId::GlobalName(name, position)) if cache.phase_is_diagnostics() => Some(
+                VarRefId::IndexRef(VarRefRootId::Global(name, position), access_path),
+            ),
             _ => None,
         };
     }

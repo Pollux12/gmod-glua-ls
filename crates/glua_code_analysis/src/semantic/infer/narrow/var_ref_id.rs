@@ -174,11 +174,15 @@ impl Hash for SelfRefId {
 ///   `self.field` inside different colon-methods of the *same* reused local
 ///   keeps distinct var-ref identity.  This prevents flow narrowing from one
 ///   region poisoning another.
+/// - `Global` is a global nothing declares, known only by its name, with the
+///   position it is read at. As in [`VarRefId::GlobalName`], the position is not
+///   part of the identity.
 #[derive(Debug, Clone)]
 pub enum VarRefRootId {
     Decl(LuaDeclId),
     Member(LuaMemberId),
     SelfRef(SelfRefId),
+    Global(ArcIntern<SmolStr>, TextSize),
 }
 
 impl PartialEq for VarRefRootId {
@@ -187,6 +191,7 @@ impl PartialEq for VarRefRootId {
             (Self::Decl(l), Self::Decl(r)) => l == r,
             (Self::Member(l), Self::Member(r)) => l == r,
             (Self::SelfRef(l), Self::SelfRef(r)) => l == r,
+            (Self::Global(l, _), Self::Global(r, _)) => l == r,
             _ => false,
         }
     }
@@ -201,6 +206,7 @@ impl Hash for VarRefRootId {
             Self::Decl(d) => d.hash(state),
             Self::Member(m) => m.hash(state),
             Self::SelfRef(s) => s.hash(state),
+            Self::Global(name, _) => hash_name(name, state),
         }
     }
 }
@@ -213,7 +219,7 @@ impl VarRefRootId {
         match self {
             Self::Decl(d) => Some(*d),
             Self::SelfRef(s) => s.receiver.as_decl_id(),
-            Self::Member(_) => None,
+            Self::Member(_) | Self::Global(..) => None,
         }
     }
 
@@ -222,7 +228,7 @@ impl VarRefRootId {
         match self {
             Self::Member(m) => Some(*m),
             Self::SelfRef(s) => s.receiver.as_member_id(),
-            Self::Decl(_) => None,
+            Self::Decl(_) | Self::Global(..) => None,
         }
     }
 
@@ -234,15 +240,17 @@ impl VarRefRootId {
             // Use the implicit-self decl position so the flow query resolves the
             // realm at the method body, consistent with the self identity.
             Self::SelfRef(s) => s.self_decl_id.position,
+            Self::Global(_, position) => *position,
         }
     }
 
-    /// The file [`Self::get_position`] is in.
-    fn get_file_id(&self) -> FileId {
+    /// The file [`Self::get_position`] is in, for a root read in `file_id`.
+    fn position_file_id(&self, file_id: FileId) -> FileId {
         match self {
             Self::Decl(d) => d.file_id,
             Self::Member(m) => m.file_id,
             Self::SelfRef(s) => s.self_decl_id.file_id,
+            Self::Global(..) => file_id,
         }
     }
 
@@ -258,7 +266,18 @@ impl VarRefRootId {
             Self::Decl(d) => LuaDeclOrMemberId::Decl(*d) == *other,
             Self::Member(m) => LuaDeclOrMemberId::Member(*m) == *other,
             Self::SelfRef(s) => s.receiver == *other,
+            Self::Global(..) => false,
         }
+    }
+}
+
+/// An interned name hashes its pointer, which a name freed and interned
+/// again does not keep, so a fingerprint hashes its text.
+fn hash_name<H: Hasher>(name: &ArcIntern<SmolStr>, state: &mut H) {
+    if crate::db_index::derivation::fingerprinting() {
+        name.as_str().hash(state);
+    } else {
+        name.hash(state);
     }
 }
 
@@ -290,17 +309,8 @@ impl PartialEq for VarRefId {
 
 impl Eq for VarRefId {}
 
-/// An interned name hashes its pointer, which a name freed and interned
-/// again does not keep, so a fingerprint hashes its text.
 impl Hash for VarRefId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let hash_name = |name: &ArcIntern<SmolStr>, state: &mut H| {
-            if crate::db_index::derivation::fingerprinting() {
-                name.as_str().hash(state);
-            } else {
-                name.hash(state);
-            }
-        };
         std::mem::discriminant(self).hash(state);
         match self {
             VarRefId::VarRef(decl_id) => decl_id.hash(state),
@@ -347,7 +357,7 @@ impl VarRefId {
         let declared_in = match self {
             VarRefId::VarRef(decl_id) => decl_id.file_id,
             VarRefId::SelfRef(self_ref_id) => self_ref_id.self_decl_id.file_id,
-            VarRefId::IndexRef(root, _) => root.get_file_id(),
+            VarRefId::IndexRef(root, _) => root.position_file_id(file_id),
             VarRefId::GlobalName(..) => file_id,
         };
         (declared_in == file_id).then(|| self.get_position())
@@ -369,7 +379,9 @@ impl VarRefId {
                             .strip_prefix(prefix_path.deref().as_str())
                             .is_some_and(|rest| rest.starts_with('.')))
             }
-            VarRefId::GlobalName(_, _) => false,
+            VarRefId::GlobalName(name, _) => {
+                matches!(root, VarRefRootId::Global(root_name, _) if root_name == name)
+            }
         }
     }
 

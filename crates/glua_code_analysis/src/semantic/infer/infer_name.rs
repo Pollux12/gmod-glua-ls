@@ -3443,6 +3443,9 @@ pub fn find_self_ref_id(
 }
 
 /// Resolves the receiver owner (colon-method prefix) for an implicit `self`.
+///
+/// A prefix no declaration backs, such as an undefined global, leaves the `self`
+/// decl as its own receiver.
 fn find_self_receiver_id(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -3470,8 +3473,10 @@ fn find_self_receiver_id(
                 return Some(LuaDeclOrMemberId::Decl(self_decl.get_id()));
             }
 
-            let id = resolve_global_decl_id(db, cache, &name, Some(&prefix_name))?;
-            Some(LuaDeclOrMemberId::Decl(id))
+            let global_decl_id = resolve_global_decl_id(db, cache, &name, Some(&prefix_name));
+            Some(LuaDeclOrMemberId::Decl(
+                global_decl_id.unwrap_or_else(|| self_decl.get_id()),
+            ))
         }
         LuaExpr::IndexExpr(prefix_index) => {
             let semantic_id = infer_node_semantic_decl(

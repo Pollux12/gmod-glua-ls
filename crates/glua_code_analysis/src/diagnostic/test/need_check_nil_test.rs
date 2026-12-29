@@ -41,6 +41,33 @@ mod null_accepting_argument_tests {
     }
 
     #[test]
+    fn a_field_of_an_unknown_global_is_not_nil() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local function log(client)
+                MissingAddon.Logging:Format(client)
+                MissingAddon.callbacks.run(client)
+            end
+            log()
+        "#
+        ));
+    }
+
+    #[test]
+    fn a_field_of_an_unknown_global_set_to_nil_is_nil() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            MissingAddon.Logging = nil
+            MissingAddon.Logging:Format()
+        "#
+        ));
+    }
+
+    #[test]
     fn exact_access_safety_failed_method_value_does_not_mean_nil() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.check_code_for(

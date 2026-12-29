@@ -168,6 +168,7 @@ impl EditMaps {
                     VarRefRootId::SelfRef(self_ref) => {
                         VarRefRootId::SelfRef(self.self_ref_id(self_ref)?)
                     }
+                    VarRefRootId::Global(..) => root.clone(),
                 },
                 path.clone(),
             ),

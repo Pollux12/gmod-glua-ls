@@ -529,7 +529,7 @@ fn local_binding_start(
                     .then_some(self_ref.self_decl_id.position);
             }
             crate::VarRefRootId::Decl(decl_id) => *decl_id,
-            crate::VarRefRootId::Member(_) => return None,
+            crate::VarRefRootId::Member(_) | crate::VarRefRootId::Global(..) => return None,
         },
         VarRefId::GlobalName(_, _) => return None,
     };
