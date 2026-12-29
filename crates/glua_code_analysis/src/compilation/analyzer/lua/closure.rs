@@ -3629,7 +3629,9 @@ fn union_return_expr(db: &DbIndex, left: LuaType, right: LuaType) -> LuaType {
             LuaType::from_vec_structural(vec![left.clone(), LuaType::Any])
         }
         (LuaType::Unknown, LuaType::Unknown) => LuaType::Unknown,
-        (LuaType::Unknown, _) | (_, LuaType::Unknown) => {
+        (LuaType::Unknown, single) | (single, LuaType::Unknown)
+            if !matches!(single, LuaType::Variadic(_)) =>
+        {
             LuaType::from_inferred_vec(vec![left, right])
         }
         (LuaType::Variadic(left_variadic), LuaType::Variadic(right_variadic)) => {

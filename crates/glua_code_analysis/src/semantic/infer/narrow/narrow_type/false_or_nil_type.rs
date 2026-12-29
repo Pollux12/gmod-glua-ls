@@ -1,4 +1,4 @@
-use crate::{DbIndex, LuaType, semantic::infer::narrow::narrow_type::narrow_down_type};
+use crate::{DbIndex, LuaType, TypeOps, semantic::infer::narrow::narrow_type::narrow_down_type};
 
 /// Narrows a type to only its falsy parts (false or nil).
 ///
@@ -46,10 +46,15 @@ pub fn narrow_false_or_nil(db: &DbIndex, t: LuaType) -> LuaType {
 /// even an otherwise `Unknown` runtime value is exactly `nil` or `false`.
 /// Explicit `Any` remains dynamic and retains its opt-out behavior.
 pub fn narrow_direct_name_false_or_nil(db: &DbIndex, t: LuaType) -> LuaType {
-    if t.is_unknown() {
-        LuaType::from_vec(vec![LuaType::Nil, LuaType::BooleanConst(false)])
-    } else {
-        narrow_false_or_nil(db, t)
+    match &t {
+        LuaType::Unknown => LuaType::from_vec(vec![LuaType::Nil, LuaType::BooleanConst(false)]),
+        LuaType::Union(union) if union.types().any(LuaType::is_unknown) => union
+            .types()
+            .map(|arm| narrow_direct_name_false_or_nil(db, arm.clone()))
+            .fold(LuaType::Never, |falsy, arm| {
+                TypeOps::Union.apply(db, &falsy, &arm)
+            }),
+        _ => narrow_false_or_nil(db, t),
     }
 }
 

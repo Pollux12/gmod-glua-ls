@@ -329,6 +329,26 @@ mod test {
     }
 
     #[test]
+    fn a_failed_lookup_that_may_return_unknown_is_still_not_indexable() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let lookup = r#"
+            local function find(name)
+                if name == "" then return false, {} end
+                return MissingLookup
+            end
+            local found, more = find("a")
+        "#;
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            &format!("{lookup} if not found then print(found[1]) end"),
+        ));
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            &format!("{lookup} if found then print(found[1]) end"),
+        ));
+    }
+
+    #[test]
     fn a_named_field_written_to_a_list_literal_is_defined() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.check_code_for(
