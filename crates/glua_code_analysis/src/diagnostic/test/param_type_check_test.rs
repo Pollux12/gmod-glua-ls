@@ -605,6 +605,28 @@ mod test {
     /// Calling a module whose `__call` metamethod takes the module first
     /// passes the arguments after it: the module is not the first argument.
     #[test]
+    fn a_table_given_a_callable_metatable_passes_as_a_function() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local reader = { read = function(text) return text end }
+            local meta = { __call = function(self, text) return text end }
+            codec = { deserialize = setmetatable(reader, meta) }
+            pcall(codec.deserialize, "x")
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local reader = { read = function(text) return text end }
+            codec = { deserialize = setmetatable(reader, { __mode = "k" }) }
+            pcall(codec.deserialize, "x")
+            "#,
+        ));
+    }
+
+    #[test]
     fn a_realm_test_that_never_holds_picks_the_fallback() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = crate::Emmyrc::default();
