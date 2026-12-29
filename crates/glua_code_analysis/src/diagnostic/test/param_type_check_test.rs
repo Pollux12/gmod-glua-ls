@@ -627,6 +627,32 @@ mod test {
     }
 
     #[test]
+    fn a_field_filled_from_a_param_guessed_by_name_is_not_a_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = crate::Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def("---@meta\n---@class CUserCmd\n---@class Entity\n");
+        assert!(ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local Command = {}
+            function Command:setOpposite(cmd) self.opposite = cmd end
+            function Command:run() return string.lower(self.opposite or "") end
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local Command = {}
+            ---@param cmd CUserCmd
+            function Command:setOpposite(cmd) self.opposite = cmd end
+            function Command:run() return string.lower(self.opposite or "") end
+            "#,
+        ));
+    }
+
+    #[test]
     fn a_realm_test_that_never_holds_picks_the_fallback() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = crate::Emmyrc::default();
