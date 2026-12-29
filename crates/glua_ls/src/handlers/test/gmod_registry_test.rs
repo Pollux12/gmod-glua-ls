@@ -558,6 +558,35 @@ fake("Hud.Title")"#,
     }
 
     #[gtest]
+    fn parenthesized_names_keep_the_surrounding_call() {
+        let mut ws = gmod_workspace();
+        ws.def_file(
+            CONFIG,
+            r#"util.AddNetworkString("HudUpdate")
+hook.Add("HudUpdate", "hud", function() end)"#,
+        );
+        for source in [
+            r#"net.Receive(("Hud<??>"))"#,
+            r#"hook.Add((("Hud<??>")), "hud", function() end)"#,
+            r#"hook.Run(("Hud<??>"))"#,
+        ] {
+            let item = completion_items(&mut ws, source)
+                .into_iter()
+                .find(|item| item.label == "HudUpdate")
+                .unwrap();
+            let Some(lsp_types::CompletionTextEdit::Edit(edit)) = item.text_edit else {
+                panic!("missing name edit for {source}")
+            };
+            let mut result = source.replace("<??>", "");
+            result.replace_range(
+                edit.range.start.character as usize..edit.range.end.character as usize,
+                &edit.new_text,
+            );
+            expect_eq!(result, source.replace("<??>", "Update"));
+        }
+    }
+
+    #[gtest]
     fn hash_names_respect_the_argument_and_skip_phrase_declarations() {
         let mut ws = gmod_workspace();
         let (source, pos) = ProviderVirtualWorkspace::handle_file_content(

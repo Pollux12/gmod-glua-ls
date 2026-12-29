@@ -888,6 +888,10 @@ fn staged_string_call_kind(
     call_expr: &LuaCallExpr,
     arg_index: usize,
 ) -> Option<StagedStringCallKind> {
+    let LuaExpr::LiteralExpr(_) = call_expr.get_args_list()?.get_args().nth(arg_index)? else {
+        return None;
+    };
+
     if find_string_call_arg_role(
         semantic_model,
         call_expr,
