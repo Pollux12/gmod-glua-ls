@@ -6434,3 +6434,58 @@ fn a_positional_table_may_leave_out_optional_fields() {
         );
     }
 }
+
+#[test]
+fn a_table_filled_at_computed_positions_is_a_list() {
+    let mut ws = crate::VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class Point
+        ---@field radius number
+
+        ---@param values number[]
+        function UseNumbers(values) end
+
+        ---@param points Point[]
+        function UsePoints(points) end
+
+        ---@type string
+        Name = nil
+        "#,
+    );
+    for (code, accepted) in [
+        ("for i = 1, 3 do t[i] = i end UseNumbers(t)", true),
+        ("for i = 1, 3 do t[#t + 1] = i / 2 end UseNumbers(t)", true),
+        ("t[1] = 0 for i = 2, 3 do t[i] = i end UseNumbers(t)", true),
+        ("t[1] = 0 t[#t + 1] = 5 t[3] = 6 UseNumbers(t)", true),
+        (
+            "for i = 1, 3 do t[i] = i end t[#t] = nil UseNumbers(t)",
+            true,
+        ),
+        (
+            "for i = 1, 3 do t[i] = { radius = i } end UsePoints(t)",
+            true,
+        ),
+        ("for i = 1, 3 do t[i] = 'a' end UseNumbers(t)", false),
+        ("for i = 1, 3 do t[i] = {} end UsePoints(t)", false),
+        (
+            "t[1] = 'a' for i = 2, 3 do t[i] = i end UseNumbers(t)",
+            false,
+        ),
+        ("t[Name] = 1 UseNumbers(t)", false),
+        (
+            "t.count = 1 for i = 1, 3 do t[i] = i end UseNumbers(t)",
+            false,
+        ),
+        ("t[1] = 0 t[3] = 0 UseNumbers(t)", false),
+    ] {
+        assert_eq!(
+            ws.check_code_for(
+                crate::DiagnosticCode::ParamTypeMismatch,
+                &format!("local t = {{}} {code}"),
+            ),
+            accepted,
+            "{code}"
+        );
+    }
+}
