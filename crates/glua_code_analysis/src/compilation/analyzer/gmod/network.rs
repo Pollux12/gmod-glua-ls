@@ -222,6 +222,9 @@ struct NetCallFact {
     /// Whether the call goes through a name that can reach a net operation,
     /// which makes it a call site of a net helper.
     candidate: bool,
+    /// Whether the call is handed a function that registers receivers, for the
+    /// callee to register one with.
+    takes_receive: bool,
 }
 
 /// One step of a payload walk, in evaluation order: an op, a call into a
@@ -715,7 +718,11 @@ pub(crate) fn evaluate_net_call(
         let Some(fact) = net_call_fact(db, file_id, &call_expr, &roles.registry, syntax) else {
             continue;
         };
-        let entry = if fact.role.is_none() && fact.bits_param_idx.is_none() && !fact.candidate {
+        let entry = if fact.role.is_none()
+            && fact.bits_param_idx.is_none()
+            && !fact.candidate
+            && !fact.takes_receive
+        {
             if let Some(target) = fact.target {
                 crate::db_index::NetCallLookup::TargetOnly(target)
             } else {
@@ -754,7 +761,8 @@ fn net_call_fact(
         signature_id,
         db,
     );
-    if role.is_none() && target.is_none() {
+    let takes_receive = role.is_none() && takes_receive_function(db, file_id, call_expr);
+    if role.is_none() && target.is_none() && !takes_receive {
         return None;
     }
     let bits_param_idx = match &role {
@@ -775,7 +783,40 @@ fn net_call_fact(
         bits_param_idx,
         data_bytes,
         candidate: is_net_helper_call(db, file_id, call_expr, syntax),
+        takes_receive,
     })
+}
+
+/// Whether `call_expr` passes a function that registers receivers, such as
+/// `net.Receive`, next to a literal that can name the message.
+fn takes_receive_function(db: &DbIndex, file_id: FileId, call_expr: &LuaCallExpr) -> bool {
+    if !call_has_literal_string_arg(call_expr) {
+        return false;
+    }
+    let Some(args) = call_expr.get_args_list() else {
+        return false;
+    };
+    args.get_args()
+        .filter(|arg| super::is_annotated_net_operation(db, arg))
+        .any(|arg| {
+            let mut cache =
+                crate::LuaInferCache::new(file_id, super::super::call_target::pass_view());
+            crate::semantic::infer_expr(db, &mut cache, arg)
+                .ok()
+                .and_then(|typ| crate::LuaCallTarget::new(None, Some(&typ)).signature_id())
+                .and_then(|id| db.get_signature_index().get_declared(&id))
+                .is_some_and(|signature| {
+                    (0..signature.params.len()).any(|param_idx| {
+                        crate::db_index::find_best_call_arg_role_for_param(
+                            signature,
+                            param_idx,
+                            crate::db_index::GMOD_DOMAIN_NET_MESSAGE,
+                            &["receive"],
+                        )
+                        .is_some()
+                    })
+                })
+        })
 }
 
 /// Whether `call_expr` is a call site of a net helper: the reference index
@@ -1545,6 +1586,9 @@ pub(crate) fn evaluate_net_flows(
             let role = fact.as_ref().and_then(|fact| fact.role.as_ref());
             let candidate = fact.as_ref().is_some_and(|fact| fact.candidate);
             let mut flows = collect_call_flows(&mut ctx, &call_expr, role, candidate);
+            if fact.as_ref().is_some_and(|fact| fact.takes_receive) {
+                flows.receive_flows.extend(handed_receive_flows(&call_expr));
+            }
             match role {
                 Some(NetCallRole::Payload(op))
                     if op.is_write()
@@ -2871,6 +2915,24 @@ fn collect_net_receive_flows(
             reads_opaque,
         })
         .collect()
+}
+
+/// The receivers a call registers through the receive function it passes. The
+/// callee decides what the callback reads.
+fn handed_receive_flows(call_expr: &LuaCallExpr) -> impl Iterator<Item = NetReceiveFlow> {
+    let receive_range = call_expr.get_range();
+    call_expr
+        .get_args_list()
+        .into_iter()
+        .flat_map(|args| args.get_args())
+        .filter_map(|arg| static_string_values(&arg))
+        .flatten()
+        .map(move |message_name| NetReceiveFlow {
+            message_name,
+            receive_range,
+            reads: Vec::new(),
+            reads_opaque: true,
+        })
 }
 
 /// The reads of a receive callback, each call of the walked function's
