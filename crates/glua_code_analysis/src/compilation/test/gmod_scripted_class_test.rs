@@ -14,6 +14,30 @@ mod test {
         LuaTypeDeclId, VirtualWorkspace,
     };
 
+    #[test]
+    fn panel_add_dot_call_uses_explicit_receiver_as_parent() {
+        use crate::GmodVguiParentSource;
+        let mut ws = VirtualWorkspace::new();
+        ws.def_gmod_call_arg_builtins();
+        let file = ws.def_file(
+            "addons/hud/lua/autorun/client/cl_panel.lua",
+            r#"local parent = {}
+            Panel.Add(parent, "Child")"#,
+        );
+        let calls = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_gmod_class_metadata_index()
+            .get_vgui_parent_calls(&file);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].child,
+            GmodVguiParentSource::LiteralName("Child".into())
+        );
+        assert!(matches!(calls[0].parent, GmodVguiParentSource::Expr(_)));
+    }
+
     fn legacy_scope(pattern: &str) -> EmmyrcGmodScriptedClassScopeEntry {
         EmmyrcGmodScriptedClassScopeEntry::LegacyGlob(pattern.to_string())
     }

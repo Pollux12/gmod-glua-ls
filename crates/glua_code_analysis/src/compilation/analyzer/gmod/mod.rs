@@ -8863,10 +8863,7 @@ struct AnnotatedGmodCallArgRole {
 
 enum AnnotatedVguiParentSource {
     Arg(GmodClassCallArgSource),
-    Receiver {
-        field_path: Vec<String>,
-        dot_source: GmodClassCallArgSource,
-    },
+    Receiver(Vec<String>),
 }
 
 struct AnnotatedVguiParentCallRoles {
@@ -9596,23 +9593,29 @@ impl AnnotatedGmodCallRoles {
     }
 
     fn vgui_parent_call(&self, is_colon_call: bool) -> Option<AnnotatedVguiParentCallRoles> {
+        let receiver = |role: &AnnotatedGmodCallArgRole| {
+            if is_colon_call {
+                AnnotatedVguiParentSource::Receiver(role.field_path.clone())
+            } else {
+                AnnotatedVguiParentSource::Arg(GmodClassCallArgSource {
+                    arg_idx: 0,
+                    field_path: role.field_path.clone(),
+                    prefix: role.prefix.clone(),
+                    suffix: role.suffix.clone(),
+                })
+            }
+        };
         let child = if let Some(role) = self.vgui_panel_reference_roles.first() {
             AnnotatedVguiParentSource::Arg(role.to_arg_source(is_colon_call, self.is_colon_define)?)
         } else {
             let role = self.vgui_panel_child_self_roles.first()?;
-            AnnotatedVguiParentSource::Receiver {
-                field_path: role.field_path.clone(),
-                dot_source: role.to_arg_source(false, self.is_colon_define)?,
-            }
+            receiver(role)
         };
         let parent = if let Some(role) = self.vgui_panel_parent_roles.first() {
             AnnotatedVguiParentSource::Arg(role.to_arg_source(is_colon_call, self.is_colon_define)?)
         } else {
             let role = self.vgui_panel_parent_self_roles.first()?;
-            AnnotatedVguiParentSource::Receiver {
-                field_path: role.field_path.clone(),
-                dot_source: role.to_arg_source(false, self.is_colon_define)?,
-            }
+            receiver(role)
         };
         Some(AnnotatedVguiParentCallRoles { child, parent })
     }
@@ -10765,15 +10768,14 @@ fn collect_annotated_scripted_class_call_metadata(
         let field_sources = vgui_parent_field_sources(&roles);
         let (_, args, field_args) =
             extract_gmod_class_call_args(db, file_id, call_expr, &field_sources);
-        let child = vgui_parent_call_source(&roles.child, is_colon_call, &args, &field_args);
-        let parent = vgui_parent_call_source(&roles.parent, is_colon_call, &args, &field_args)
-            .or_else(|| {
-                matches!(
-                    child,
-                    Some(GmodVguiParentSource::Receiver | GmodVguiParentSource::ReceiverField(_))
-                )
-                .then_some(GmodVguiParentSource::Unknown)
-            });
+        let child = vgui_parent_call_source(&roles.child, &args, &field_args);
+        let parent = vgui_parent_call_source(&roles.parent, &args, &field_args).or_else(|| {
+            matches!(
+                child,
+                Some(GmodVguiParentSource::Receiver | GmodVguiParentSource::ReceiverField(_))
+            )
+            .then_some(GmodVguiParentSource::Unknown)
+        });
         if let (Some(child), Some(parent)) = (child, parent) {
             pending.push(PendingCallSite::VguiParent(GmodVguiParentCallMetadata {
                 syntax_id: call_expr.get_syntax_id(),
@@ -10899,7 +10901,6 @@ fn vgui_parent_field_sources(roles: &AnnotatedVguiParentCallRoles) -> Vec<GmodCl
 
 fn vgui_parent_call_source(
     source: &AnnotatedVguiParentSource,
-    is_colon_call: bool,
     args: &[GmodClassCallArg],
     field_args: &[crate::GmodClassCallFieldArg],
 ) -> Option<GmodVguiParentSource> {
@@ -10921,22 +10922,13 @@ fn vgui_parent_call_source(
                 _ => Some(GmodVguiParentSource::Expr(arg.0)),
             }
         }
-        AnnotatedVguiParentSource::Receiver {
-            field_path,
-            dot_source,
-        } if is_colon_call => {
+        AnnotatedVguiParentSource::Receiver(field_path) => {
             if field_path.is_empty() {
                 Some(GmodVguiParentSource::Receiver)
             } else {
                 Some(GmodVguiParentSource::ReceiverField(field_path.clone()))
             }
         }
-        AnnotatedVguiParentSource::Receiver { dot_source, .. } => vgui_parent_call_source(
-            &AnnotatedVguiParentSource::Arg(dot_source.clone()),
-            false,
-            args,
-            field_args,
-        ),
     }
 }
 
