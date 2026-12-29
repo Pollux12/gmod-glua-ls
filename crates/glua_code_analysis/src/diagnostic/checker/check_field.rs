@@ -1693,6 +1693,13 @@ fn check_table_const_member_with_key(
         return TableConstMemberCheck::Valid;
     }
 
+    if code == DiagnosticCode::UndefinedField
+        && matches!(index_key, LuaIndexKey::Integer(_) | LuaIndexKey::Idx(_))
+        && table_const_is_filled_by_index(semantic_model.get_db(), id)
+    {
+        return TableConstMemberCheck::Valid;
+    }
+
     if is_valid_global_path_table_member(semantic_model, index_expr, key) {
         return TableConstMemberCheck::Valid;
     }
@@ -1786,6 +1793,20 @@ fn table_const_has_only_dynamic_key_members(
         }
     }
     has_open_dynamic_key
+}
+
+/// Whether an element is written to the table by index, so the literal that built it does not
+/// state which indexes it has.
+fn table_const_is_filled_by_index(db: &DbIndex, id: &crate::InFiled<rowan::TextRange>) -> bool {
+    let owner = LuaMemberOwner::Element(id.clone());
+    db.get_member_index()
+        .get_members(&owner)
+        .is_some_and(|members| {
+            members.iter().any(|member| {
+                matches!(member.get_key(), LuaMemberKey::Integer(_))
+                    && member.get_syntax_id().get_kind() == LuaSyntaxKind::IndexExpr
+            })
+        })
 }
 
 fn index_key_is_literal_member(index_key: &LuaIndexKey) -> bool {

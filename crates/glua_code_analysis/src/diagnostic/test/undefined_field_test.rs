@@ -305,6 +305,31 @@ mod test {
     }
 
     #[test]
+    fn a_table_filled_by_index_stays_open_to_other_indexes() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            r#"
+            local memory = {}
+            memory[1] = 0
+            print(memory[65512])
+            local VM = {}
+            function VM:Alloc() self.Memory = {} self.Memory[1] = 0 end
+            function VM:Read() return self.Memory[65512] end
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            r#"
+            local memory = {}
+            memory[1] = 0
+            print(memory.missing)
+            "#,
+        ));
+    }
+
+
+    #[test]
     fn returned_empty_table_accepts_numeric_access() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         enable_gmod(&mut ws);
