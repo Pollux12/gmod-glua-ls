@@ -11,6 +11,7 @@ use crate::db_index::find_best_direct_call_arg_role_from_type;
 use crate::{
     DocTypeInferContext, FileId, GenericTpl, GenericTplId, InFiled, LuaDefinitionId,
     LuaDocDefaultValue, LuaFunctionType, LuaGenericType, LuaSemanticDeclId, TypeVisitTrait,
+    VariadicType,
     db_index::{DbIndex, LuaType},
     infer_doc_type,
     semantic::{
@@ -677,6 +678,7 @@ fn infer_generic_types_from_call(
 
     let call_syntax_id = call_expr.get_syntax_id();
     let mut unresolve_tpls = vec![];
+    let mut unknown_functions = vec![];
     for i in 0..func_params.len() {
         if i >= arg_exprs.len() {
             break;
@@ -724,6 +726,12 @@ fn infer_generic_types_from_call(
         }
 
         let arg_type = infer_generic_arg_type(db, context.cache, call_syntax_id, arg_exprs, i)?;
+        if matches!(
+            arg_type,
+            LuaType::Unknown | LuaType::Any | LuaType::Nil | LuaType::Function
+        ) {
+            unknown_functions.push(func_param_type.clone());
+        }
         match (func_param_type, &arg_type) {
             (_, LuaType::Variadic(variadic)) => {
                 let func_param_types = func_params[i..]
@@ -757,8 +765,36 @@ fn infer_generic_types_from_call(
             tpl_pattern_match(context, &func_param_type, &closure_type)?;
         }
     }
+    for func_param_type in &unknown_functions {
+        bind_results_to_unknown(context.substitutor, func_param_type);
+    }
 
     Ok(())
+}
+
+/// Binds the templates only the results of a function given for `param_type`
+/// could, as an unknown function's results are unknown.
+fn bind_results_to_unknown(substitutor: &mut TypeSubstitutor, param_type: &LuaType) {
+    let mut bind_results = |typ: &LuaType| {
+        let LuaType::DocFunction(func) = typ else {
+            return;
+        };
+        func.get_ret().visit_type(&mut |ret| match ret {
+            LuaType::Variadic(variadic) => {
+                if let VariadicType::Base(LuaType::TplRef(tpl) | LuaType::ConstTplRef(tpl)) =
+                    variadic.deref()
+                    && tpl.get_constraint().is_none()
+                {
+                    substitutor.insert_multi_base(tpl.get_tpl_id(), LuaType::Unknown);
+                }
+            }
+            LuaType::TplRef(tpl) | LuaType::ConstTplRef(tpl) if tpl.get_constraint().is_none() => {
+                substitutor.insert_type(tpl.get_tpl_id(), LuaType::Unknown, false);
+            }
+            _ => {}
+        });
+    };
+    param_type.visit_type(&mut bind_results);
 }
 
 pub fn build_self_type(db: &DbIndex, self_type: &LuaType) -> LuaType {

@@ -45,4 +45,30 @@ mod test {
         "#
         ));
     }
+
+    #[test]
+    fn an_unknown_callee_leaves_its_results_unknown() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            r#"
+            ---@param name string
+            local function load(name)
+                local ok, data = pcall(Missing[name])
+                if not ok then return end
+                print(data.Settings)
+            end
+            load("a")
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            r#"
+            local function make() return { name = "a" } end
+            local ok, data = pcall(make)
+            if not ok then return end
+            print(data.Settings)
+            "#,
+        ));
+    }
 }
