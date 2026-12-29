@@ -96,6 +96,9 @@ pub fn instantiate_alias_call(
         }
         LuaAliasCallKind::Merge => instantiate_merge_call(db, &operands),
         LuaAliasCallKind::Split => instantiate_split_call(&operands),
+        LuaAliasCallKind::GlobalValue => {
+            LuaType::Call(LuaAliasCallType::new(LuaAliasCallKind::GlobalValue, operands).into())
+        }
     }
 }
 

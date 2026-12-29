@@ -6517,3 +6517,56 @@ fn a_computed_key_written_to_a_class_does_not_constrain_a_table_passed_as_it() {
         "local part = {} part[Name] = 'x' UseDetoured(part)",
     ));
 }
+
+#[test]
+fn backticked_alias_member_is_the_value_of_that_global() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "sync.lua",
+        r#"
+        ---@alias SYNC
+        ---|`SYNC_FULL` # Full sync
+        ---|`SYNC_ITEMS` # Only items
+
+        ---@alias FLAG
+        ---|`FLAG_A`
+        ---|`FLAG_B`
+
+        ---@alias MISSING
+        ---|`NOT_DEFINED`
+
+        ---@param s SYNC
+        function Sync(s) end
+
+        ---@param f FLAG
+        function Flag(f) end
+
+        ---@param s MISSING
+        function Missing(s) end
+        "#,
+    );
+    let constants = "FLAG_A = 1\nFLAG_B = 2\nSYNC_ITEMS = 'items'\n";
+    ws.def_file("constants.lua", &format!("{constants}SYNC_FULL = 'full'"));
+
+    for (code, accepted) in [
+        ("Sync(SYNC_FULL)", true),
+        ("Sync('items')", true),
+        ("Sync('all')", false),
+        ("Sync(1)", false),
+        ("Flag(FLAG_A)", true),
+        ("---@type integer\nlocal flags\nFlag(flags)", true),
+        ("Flag('full')", false),
+        ("Missing(3)", true),
+    ] {
+        assert_eq!(
+            ws.check_code_for(DiagnosticCode::ParamTypeMismatch, code),
+            accepted,
+            "{code}"
+        );
+    }
+
+    ws.def_file("constants.lua", &format!("{constants}SYNC_FULL = 'all'"));
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Sync('all')"));
+}

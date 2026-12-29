@@ -1461,6 +1461,9 @@ pub enum LuaAliasCallKind {
     RawGet,
     Merge,
     Split,
+    /// The literal value of the global constant named by the operand, written
+    /// ``---|`NAME` `` in an alias. Resolved when types are compared.
+    GlobalValue,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]

@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    TypeCheckResult, check_general_type_compact, is_added_computed_member,
+    TypeCheckResult, check_general_type_compact, global_value_type, is_added_computed_member,
     is_structural_method_member, is_sub_type_of, member_is_required, sub_type::get_base_type_id,
     type_check_fail_reason::TypeCheckFailReason, type_check_guard::TypeCheckGuard,
 };
@@ -102,7 +102,7 @@ pub fn check_ref_type_compact(
             // When alias origin is a union of integer constants (enum-like),
             // accept any integer value (may be a bitwise combination of flags)
             if result.is_err()
-                && is_all_integer_const_origin(&origin_type)
+                && is_all_integer_const_origin(context.db, &origin_type)
                 && matches!(
                     compact_type,
                     LuaType::Integer | LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_)
@@ -688,17 +688,21 @@ fn check_ref_type_compact_tuple(
 
 /// Checks if a type is a union consisting entirely of integer constants.
 /// Used for enum-like aliases where integer values may be bitwise combinations.
-fn is_all_integer_const_origin(origin_type: &LuaType) -> bool {
+fn is_all_integer_const_origin(db: &crate::DbIndex, origin_type: &LuaType) -> bool {
+    if let Some(value) = global_value_type(db, origin_type) {
+        return is_all_integer_const_origin(db, &value);
+    }
     match origin_type {
+        LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_) => true,
         LuaType::Union(union_types) => union_types
             .types()
-            .all(|t| matches!(t, LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_))),
+            .all(|t| is_all_integer_const_origin(db, t)),
         LuaType::MultiLineUnion(multi_union) => {
             let unions = multi_union.get_unions();
             !unions.is_empty()
-                && unions.iter().all(|(t, _)| {
-                    matches!(t, LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_))
-                })
+                && unions
+                    .iter()
+                    .all(|(t, _)| is_all_integer_const_origin(db, t))
         }
         _ => false,
     }

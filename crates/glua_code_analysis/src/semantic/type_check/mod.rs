@@ -23,7 +23,8 @@ pub use type_check_fail_reason::TypeCheckFailReason;
 use type_check_guard::TypeCheckGuard;
 
 use crate::{
-    FileId, LuaMemberFeature, LuaMemberId, LuaSemanticDeclId, LuaTypeFact, LuaUnionType,
+    FileId, LuaAliasCallKind, LuaMemberFeature, LuaMemberId, LuaSemanticDeclId, LuaTypeFact,
+    LuaUnionType,
     db_index::{DbIndex, LuaType},
     semantic::type_check::type_check_context::TypeCheckContext,
 };
@@ -155,6 +156,18 @@ fn check_general_type_compact(
     compact_type: &LuaType,
     check_guard: TypeCheckGuard,
 ) -> TypeCheckResult {
+    if let Some(value) = global_value_type(context.db, compact_type) {
+        return check_general_type_compact(context, source, &value, check_guard.next_level()?);
+    }
+    if let Some(value) = global_value_type(context.db, source) {
+        return check_general_type_compact(
+            context,
+            &value,
+            compact_type,
+            check_guard.next_level()?,
+        );
+    }
+
     if is_like_any(compact_type) {
         return Ok(());
     }
@@ -393,6 +406,44 @@ fn fast_eq_check(a: &LuaType, b: &LuaType) -> bool {
         }
         _ => false,
     }
+}
+
+/// The literal type of a [`LuaAliasCallKind::GlobalValue`] member, or `any` when
+/// the global is not a known literal.
+fn global_value_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
+    let LuaType::Call(call) = typ else {
+        return None;
+    };
+    if call.get_call_kind() != LuaAliasCallKind::GlobalValue {
+        return None;
+    }
+    let Some(LuaType::DocStringConst(name)) = call.get_operands().first() else {
+        return None;
+    };
+
+    let mut values = Vec::new();
+    let Some(decl_ids) = db.get_global_index().get_global_decl_ids(name) else {
+        return Some(LuaType::Any);
+    };
+    for decl_id in decl_ids {
+        let Some(type_cache) = db.get_type_index().get_type_cache(&(*decl_id).into()) else {
+            return Some(LuaType::Any);
+        };
+        values.push(match type_cache.as_type() {
+            LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                LuaType::DocIntegerConst(*value)
+            }
+            LuaType::StringConst(value) | LuaType::DocStringConst(value) => {
+                LuaType::DocStringConst(value.clone())
+            }
+            LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => {
+                LuaType::DocBooleanConst(*value)
+            }
+            _ => return Some(LuaType::Any),
+        });
+    }
+
+    Some(LuaType::from_vec(values))
 }
 
 fn escape_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
