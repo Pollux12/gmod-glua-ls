@@ -28,6 +28,15 @@ pub async fn on_did_change_watched_files(
     // Classify events and read files from disk WITHOUT
     // the analysis write lock so that slow disk I/O does not block
     // hover, completion, and diagnostic handlers.
+    let localization_guard = if params.changes.iter().any(|event| {
+        event.typ != FileChangeType::CHANGED
+            || uri_to_file_path(&event.uri).is_some_and(|path| is_localization_file(&path))
+    }) {
+        let lock = context.workspace_manager().read().await.scope_lock();
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
     let (encoding, apply_editorconfig_updates, indexed_under) = {
         let analysis = context.analysis().read().await;
         let emmyrc = analysis.get_emmyrc();
@@ -71,7 +80,7 @@ pub async fn on_did_change_watched_files(
     stage("folders", &mut at);
 
     let mut lua_events: Vec<(Uri, FileChangeType)> = Vec::new();
-    let mut localization_events: Vec<(Uri, FileChangeType)> = Vec::new();
+    let mut localization_events = std::collections::BTreeMap::new();
     let mut editorconfig_paths: Vec<PathBuf> = Vec::new();
     let mut config_changed = false;
     // A file created or deleted in a whole Garry's Mod folder may add or
@@ -117,8 +126,10 @@ pub async fn on_did_change_watched_files(
                     config_changed |= workspace.in_workspace_folder(&file_event.uri);
                 }
                 Some(WatchedFileType::Localization) => {
-                    if workspace.is_workspace_localization(&file_event.uri) {
-                        localization_events.push((file_event.uri, file_event.typ));
+                    if let Some(path) = uri_to_file_path(&file_event.uri)
+                        && let Some(encoding) = workspace.localization_encoding(&path, &encoding)
+                    {
+                        localization_events.insert(path, encoding.to_owned());
                     }
                 }
                 None => {}
@@ -130,7 +141,17 @@ pub async fn on_did_change_watched_files(
     let Ok((lua_batch, localization_batch)) = tokio::task::spawn_blocking(move || {
         (
             read_file_events(lua_events, &encoding),
-            read_file_events(localization_events, &encoding),
+            localization_events
+                .into_iter()
+                .filter_map(|(path, encoding)| {
+                    let text = match path.try_exists() {
+                        Ok(true) => Some(read_file_with_encoding(&path, &encoding)?),
+                        Ok(false) => None,
+                        Err(_) => return None,
+                    };
+                    Some((path, text))
+                })
+                .collect::<Vec<_>>(),
         )
     })
     .await
@@ -143,13 +164,12 @@ pub async fn on_did_change_watched_files(
             .compilation
             .get_db_mut()
             .get_localization_files_mut();
-        for (uri, text) in &localization_batch {
-            if let Some(path) = uri_to_file_path(uri) {
-                localization.set_file(&path, text.as_deref());
-            }
+        for (path, text) in &localization_batch {
+            localization.set_file(path, text.as_deref());
         }
     }
 
+    drop(localization_guard);
     stage("read", &mut at);
     let lua_batch = without_applied_renames(&context, lua_batch).await;
     stage("renames", &mut at);
@@ -490,6 +510,60 @@ mod tests {
                 .expect("folder URI should parse"),
             typ,
         }
+    }
+
+    #[tokio::test]
+    async fn localization_events_use_root_encoding_and_current_disk_contents() {
+        use lsp_types::{DidChangeWatchedFilesParams, FileChangeType};
+        let (connection, _peer) = lsp_server::Connection::memory();
+        let context = crate::context::ServerContext::new(connection, Default::default());
+        let snapshot = context.snapshot();
+        let root = crate::util::unique_temp_dir("localization_watcher");
+        index_workspace(&snapshot, &root, &[]).await;
+        let mut loaded = crate::context::LoadedConfig::default();
+        let mut config = glua_code_analysis::Emmyrc::default();
+        config.workspace.encoding = "windows-1252".into();
+        loaded.workspace_emmyrcs.insert(root.clone(), config.into());
+        snapshot.workspace_manager().write().await.loaded_config = Some(loaded);
+        let name = "resource/localization/en/hud.PROPERTIES";
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"title=Caf\xe9").unwrap();
+        let notify = |typ| {
+            super::on_did_change_watched_files(
+                snapshot.clone(),
+                DidChangeWatchedFilesParams {
+                    changes: vec![folder_event(&root, name, typ)],
+                },
+            )
+        };
+        notify(FileChangeType::CHANGED).await.unwrap();
+        assert_eq!(
+            snapshot
+                .analysis()
+                .read()
+                .await
+                .compilation
+                .get_db()
+                .get_localization_files()
+                .phrases("title")[0]
+                .text,
+            "Café"
+        );
+        std::fs::remove_file(&path).unwrap();
+        notify(FileChangeType::CHANGED).await.unwrap();
+        assert!(
+            snapshot
+                .analysis()
+                .read()
+                .await
+                .compilation
+                .get_db()
+                .get_localization_files()
+                .phrases("title")
+                .is_empty()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The newest text the server holds for `uri`, staged or taken.

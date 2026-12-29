@@ -373,17 +373,16 @@ impl WorkspaceManager {
         )
     }
 
-    pub fn is_workspace_localization(&self, uri: &Uri) -> bool {
-        uri_to_file_path(uri).is_some_and(|path| {
-            glua_code_analysis::is_localization_file(&path)
-                && self.contains_path(&path)
-                && matches_workspace_path(
-                    &path,
-                    &self.scoped_folders,
-                    &self.per_root_matchers,
-                    &self.match_file_pattern,
-                )
-        })
+    pub fn localization_encoding<'a>(&'a self, path: &Path, fallback: &'a str) -> Option<&'a str> {
+        let workspace = matching_workspace(
+            path,
+            &self.scoped_folders,
+            &self.per_root_matchers,
+            &self.match_file_pattern,
+        )?;
+        Some(self.loaded_config.as_ref().map_or(fallback, |config| {
+            &config.root_emmyrc(&workspace.root).workspace.encoding
+        }))
     }
 }
 
@@ -402,41 +401,30 @@ fn is_workspace_file_inner(
 ) -> bool {
     uri_to_file_path(uri).is_none_or(|path| {
         !glua_code_analysis::is_localization_file(&path)
-            && matches_workspace_path(
-                &path,
-                workspace_folders,
-                per_root_matchers,
-                fallback_matcher,
-            )
+            && (workspace_folders.is_empty()
+                || matching_workspace(
+                    &path,
+                    workspace_folders,
+                    per_root_matchers,
+                    fallback_matcher,
+                )
+                .is_some())
     })
 }
 
-fn matches_workspace_path(
+fn matching_workspace<'a>(
     file_path: &Path,
-    workspace_folders: &[WorkspaceFolder],
+    workspace_folders: &'a [WorkspaceFolder],
     per_root_matchers: &HashMap<PathBuf, WorkspaceFileMatcher>,
     fallback_matcher: &WorkspaceFileMatcher,
-) -> bool {
-    if workspace_folders.is_empty() {
-        return true;
-    }
-
+) -> Option<&'a WorkspaceFolder> {
     // Find the most specific (longest root path) workspace that contains
     // this file. Using the single best root avoids nested/overlapping roots
     // from applying each other's ignore rules to the same file.
-    let best = workspace_folders
+    let (workspace, relative) = workspace_folders
         .iter()
-        .filter_map(|workspace| {
-            file_path
-                .strip_prefix(&workspace.root)
-                .ok()
-                .map(|relative| (workspace, relative.to_path_buf()))
-        })
-        .max_by_key(|(workspace, _)| workspace.root.as_os_str().len());
-
-    let Some((workspace, relative)) = best else {
-        return false;
-    };
+        .filter_map(|workspace| Some((workspace, file_path.strip_prefix(&workspace.root).ok()?)))
+        .max_by_key(|(workspace, _)| workspace.root.as_os_str().len())?;
 
     let inside_import = match &workspace.import {
         WorkspaceImport::All => true,
@@ -445,7 +433,7 @@ fn matches_workspace_path(
     };
 
     if !inside_import {
-        return false;
+        return None;
     }
 
     // Use the per-root matcher when available; fall back to the
@@ -455,7 +443,7 @@ fn matches_workspace_path(
         .get(&workspace.root)
         .unwrap_or(fallback_matcher);
 
-    matcher.is_match(file_path, &relative)
+    matcher.is_match(file_path, relative).then_some(workspace)
 }
 
 #[derive(Clone, Default)]

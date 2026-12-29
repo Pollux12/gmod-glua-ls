@@ -2,12 +2,12 @@
 //! files define, which Garry's Mod loads for `#phrase` strings and
 //! `language.GetPhrase`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::LuaFileInfo;
 
-pub const LOCALIZATION_FILES: &str = "**/resource/localization/*/*.properties";
+pub const LOCALIZATION_FILES: &str = "**/*.[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS]";
 
 /// One phrase a `.properties` file defines.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub struct LocalizationFilePhrase {
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalizationFiles {
+    keys_by_path: BTreeMap<PathBuf, Vec<String>>,
     phrases: BTreeMap<String, Vec<LocalizationFilePhrase>>,
 }
 
@@ -37,10 +38,16 @@ impl LocalizationFiles {
     /// Replaces the phrases the file at `path` defines with those `content`
     /// defines, or drops them when the file is gone.
     pub fn set_file(&mut self, path: &Path, content: Option<&str>) {
-        self.phrases.retain(|_, definitions| {
-            definitions.retain(|phrase| phrase.path != path);
-            !definitions.is_empty()
-        });
+        if let Some(keys) = self.keys_by_path.remove(path) {
+            for key in keys {
+                if let Some(definitions) = self.phrases.get_mut(&key) {
+                    definitions.retain(|phrase| phrase.path != path);
+                    if definitions.is_empty() {
+                        self.phrases.remove(&key);
+                    }
+                }
+            }
+        }
         if let Some(content) = content {
             self.add_file(path, content);
         }
@@ -50,7 +57,9 @@ impl LocalizationFiles {
         let Some(language) = language_of(path) else {
             return;
         };
+        let keys = self.keys_by_path.entry(path.to_owned()).or_default();
         for (line, key, text) in parse_properties(content) {
+            keys.push(key.to_owned());
             let phrase = LocalizationFilePhrase {
                 path: path.to_path_buf(),
                 line,
@@ -66,14 +75,10 @@ impl LocalizationFiles {
         }
     }
 
-    pub fn paths_under<'a>(&'a self, root: &Path) -> impl Iterator<Item = &'a PathBuf> + use<'a> {
-        self.phrases
-            .values()
-            .flatten()
-            .map(|phrase| &phrase.path)
-            .filter(|path| path.starts_with(root))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+    pub fn paths_under<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+        self.keys_by_path
+            .keys()
+            .filter(move |path| path.starts_with(root))
     }
 
     pub fn phrases(&self, key: &str) -> &[LocalizationFilePhrase] {
@@ -180,6 +185,27 @@ mod tests {
 
         assert_eq!(after_edit, (2, "Renamed".to_string(), true));
         assert_eq!(after_delete, [("my_addon.title", 1)]);
+    }
+
+    #[test]
+    fn nested_workspace_collects_only_localization_properties() {
+        let root = std::env::temp_dir().join(format!("gluals-localization-{}", std::process::id()));
+        let language = root.join("Resource/Localization/en");
+        std::fs::create_dir_all(&language).unwrap();
+        std::fs::write(language.join("hud.PROPERTIES"), "title=HUD").unwrap();
+        std::fs::write(root.join("other.properties"), "other=ignored").unwrap();
+        for folder in [&root, &root.join("Resource"), &language] {
+            let files = crate::collect_workspace_files_matching(
+                &vec![crate::WorkspaceFolder::new(folder.clone(), false)],
+                &crate::Emmyrc::default(),
+                None,
+                None,
+                is_localization_file,
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].content, "title=HUD");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

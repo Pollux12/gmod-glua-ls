@@ -23,7 +23,7 @@ use crate::{
 pub use client_config::{ClientConfig, client_config_sections, get_client_config};
 use glua_code_analysis::{
     EmmyLuaAnalysis, Emmyrc, FileId, Slice, WorkspaceFolder, calculate_include_and_exclude,
-    collect_workspace_files, convert_fetched_schemas, fetch_schema_urls, file_path_to_uri,
+    collect_workspace_files_matching, convert_fetched_schemas, fetch_schema_urls, file_path_to_uri,
     uri_to_file_path,
 };
 use lsp_types::{InitializeParams, MessageType, ShowMessageParams, Uri};
@@ -247,11 +247,12 @@ pub async fn init_analysis(
     let mut loaded_paths = HashSet::new();
     let mut canonical_path_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     for (workspace_config, workspace_group) in &workspace_collection_groups {
-        for file in collect_workspace_files(
+        for file in collect_workspace_files_matching(
             workspace_group,
             workspace_config.as_ref(),
-            Some(vec![glua_code_analysis::LOCALIZATION_FILES.to_owned()]),
             None,
+            None,
+            glua_code_analysis::is_localization_file,
         ) {
             let raw_path = PathBuf::from(&file.path);
             let dedup_key = if let Some(cached) = canonical_path_cache.get(&raw_path) {

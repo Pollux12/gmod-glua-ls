@@ -45,6 +45,24 @@ pub fn load_workspace_files(
     exclude_dir: &[PathBuf],
     encoding: Option<&str>,
 ) -> Result<Vec<LuaFileInfo>, Box<dyn Error>> {
+    load_matching_files(
+        root,
+        include_pattern,
+        exclude_pattern,
+        exclude_dir,
+        encoding,
+        |_| false,
+    )
+}
+
+pub(super) fn load_matching_files(
+    root: &Path,
+    include_pattern: &[String],
+    exclude_pattern: &[String],
+    exclude_dir: &[PathBuf],
+    encoding: Option<&str>,
+    also_include: fn(&Path) -> bool,
+) -> Result<Vec<LuaFileInfo>, Box<dyn Error>> {
     let encoding = encoding.unwrap_or("utf-8").to_string();
     if root.is_file() {
         let mut files = Vec::new();
@@ -132,7 +150,7 @@ pub fn load_workspace_files(
                 if !file_type.is_some_and(|t| t.is_file()) {
                     return WalkState::Continue;
                 }
-                if !include_set.is_match(relative) {
+                if !include_set.is_match(relative) && !also_include(path) {
                     return WalkState::Continue;
                 }
                 if let Some(content) = read_file_with_encoding(path, &encoding) {
