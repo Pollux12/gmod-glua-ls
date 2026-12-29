@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use glua_code_analysis::{
-    ALL_CUSTOM_GAMEMODES, GmodTopology, NO_GAMEMODE, WorkspaceFolder, WorkspaceImport,
-    collect_workspace_files, file_path_to_uri,
+    ALL_CUSTOM_GAMEMODES, GmodTopology, LuaFileInfo, NO_GAMEMODE, WorkspaceFolder, WorkspaceImport,
+    collect_workspace_files_matching, file_path_to_uri, is_localization_file,
 };
 use lsp_types::Uri;
 use serde::Serialize;
@@ -60,18 +60,32 @@ pub async fn rescope_open_files(context: &ServerContextSnapshot) -> HashSet<Uri>
         (now.import == WorkspaceImport::None || was.import == WorkspaceImport::None)
             && loaded.local_config_roots.contains(&now.root)
     });
-    let local = context.analysis().read().await.local_file_paths();
-    let unloaded = {
+    let (local, phrases) = {
+        let analysis = context.analysis().read().await;
+        let index = analysis.compilation.get_db().get_localization_files();
+        let phrases = changed
+            .iter()
+            .flat_map(|(folder, _)| index.paths_under(&folder.root))
+            .cloned()
+            .collect::<Vec<_>>();
+        (analysis.local_file_paths(), phrases)
+    };
+    let (unloaded, removed) = {
         let mut manager = context.workspace_manager().write().await;
-        manager.scoped_folders = scoped.clone();
-        local
+        manager.set_scope(scoped.clone(), &loaded);
+        let removed = phrases
+            .into_iter()
+            .filter(|path| manager.localization_encoding(path, "").is_none())
+            .collect::<Vec<_>>();
+        let unloaded = local
             .iter()
             .filter(|(uri, path)| {
                 changed.iter().any(|(now, _)| path.starts_with(&now.root))
                     && !manager.is_workspace_file(uri)
             })
             .map(|(uri, _)| uri.clone())
-            .collect::<HashSet<_>>()
+            .collect::<HashSet<_>>();
+        (unloaded, removed)
     };
     let known = local
         .into_iter()
@@ -85,7 +99,29 @@ pub async fn rescope_open_files(context: &ServerContextSnapshot) -> HashSet<Uri>
             .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))
     };
 
-    let mut batch = loads;
+    let mut batch = Vec::new();
+    let mut localization = Vec::new();
+    for file in loads {
+        let (path, text) = file.into_tuple();
+        if is_localization_file(&path) {
+            localization.push((path, text));
+        } else if let Some(uri) = file_path_to_uri(&path) {
+            batch.push((uri, text));
+        }
+    }
+    if !removed.is_empty() || !localization.is_empty() {
+        let mut analysis = context.analysis().write().await;
+        let files = analysis
+            .compilation
+            .get_db_mut()
+            .get_localization_files_mut();
+        for path in removed {
+            files.set_file(&path, None);
+        }
+        for (path, text) in localization {
+            files.set_file(&path, text.as_deref());
+        }
+    }
     batch.extend(unloaded.iter().map(|uri| (uri.clone(), None)));
     log::info!(
         "Garry's Mod folder scope: {} files load, {} unload",
@@ -122,7 +158,7 @@ fn added_files(
     changed: &[(WorkspaceFolder, WorkspaceFolder)],
     loaded: &LoadedConfig,
     known: &HashSet<PathBuf>,
-) -> Vec<(Uri, Option<String>)> {
+) -> Vec<LuaFileInfo> {
     changed
         .iter()
         .filter_map(|(now, was)| {
@@ -147,19 +183,16 @@ fn added_files(
                     WorkspaceFolder::with_sub_paths(now.root.clone(), added, now.is_library)
                 }
             };
-            Some(collect_workspace_files(
+            Some(collect_workspace_files_matching(
                 &vec![added],
                 loaded.root_emmyrc(&now.root),
                 None,
                 None,
+                is_localization_file,
             ))
         })
         .flatten()
         .filter(|file| !known.contains(&PathBuf::from(&file.path)))
-        .filter_map(|file| {
-            let (path, text) = file.into_tuple();
-            Some((file_path_to_uri(&path)?, text))
-        })
         .collect()
 }
 
@@ -484,6 +517,43 @@ mod tests {
             )
         );
         let _ = fs::remove_dir_all(root.parent().expect("temp dir"));
+    }
+    #[test]
+    fn phrases_follow_the_open_gamemode() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let root = install("phrases", "{}");
+        write(
+            &root,
+            "gamemodes/beta/resource/localization/en/hud.properties",
+            "title=HUD",
+        );
+        let (context, _peer) = start(&runtime, &root);
+        let snapshot = context.snapshot();
+        let count = || {
+            runtime.block_on(async {
+                snapshot
+                    .analysis()
+                    .read()
+                    .await
+                    .compilation
+                    .get_db()
+                    .get_localization_files()
+                    .phrases("title")
+                    .len()
+            })
+        };
+        assert_eq!(count(), 0);
+        for open in [true, false] {
+            toggle(
+                &runtime,
+                &snapshot,
+                &root,
+                "gamemodes/beta/gamemode/init.lua",
+                open,
+            );
+            assert_eq!(count(), usize::from(open));
+        }
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     /// A config reload that reads the open documents after one opened and

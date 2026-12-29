@@ -156,11 +156,14 @@ pub async fn initialized_handler(
             WorkspaceFileMatcher::new(include, exclude, exclude_dir);
         workspace_manager.per_root_matchers = loaded.workspace_matchers.clone();
         workspace_manager.loaded_config = Some(loaded.clone());
-        workspace_manager.scoped_folders = scoped_folders.clone();
+        workspace_manager.set_scope(scoped_folders.clone(), &loaded);
         log::info!("workspace manager updated with client config and watch file patterns");
         workspace_manager.open_workspace_files()
     };
 
+    let scope_lock = context.workspace_manager().read().await.scope_lock();
+    let startup = scope_lock.lock().await;
+    register_files_watch(context.clone(), &params.capabilities).await;
     init_analysis(
         context.analysis(),
         context.client(),
@@ -173,9 +176,9 @@ pub async fn initialized_handler(
         watchdog_status.clone(),
     )
     .await;
+    drop(startup);
     send_projects_changed(context.client(), workspace_folders, loaded, scoped_folders).await;
 
-    register_files_watch(context.clone(), &params.capabilities).await;
     register_did_change_configuration(context.client(), context.lsp_features(), client_id);
     log::info!("initialized handler completed; notifying workspace loaded");
     context.file_diagnostic().notify_workspace_loaded();
@@ -197,6 +200,7 @@ pub async fn init_analysis(
     open_files: HashSet<Uri>,
     watchdog_status: LongRunningWatchdogStatus,
 ) {
+    let workspace_collection_groups = loaded.collection_groups(workspace_folders);
     let LoadedConfig {
         emmyrc,
         workspace_emmyrcs,
@@ -216,23 +220,6 @@ pub async fn init_analysis(
         watchdog_status.describe(),
     );
     log::info!("preparing workspace folders for initial indexing");
-
-    let workspace_collection_groups = if workspace_folders.is_empty() {
-        vec![(
-            emmyrc.clone(),
-            glua_code_analysis::workspace_collection_folders(
-                None,
-                emmyrc.as_ref(),
-                &mut HashSet::new(),
-            ),
-        )]
-    } else {
-        glua_code_analysis::workspace_collection_groups(
-            workspace_folders,
-            &emmyrc,
-            &workspace_emmyrcs,
-        )
-    };
 
     watchdog_status.set_phase("Collecting Lua files");
     status_bar.update_startup_phase(

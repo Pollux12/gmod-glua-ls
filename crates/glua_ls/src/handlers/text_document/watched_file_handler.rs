@@ -513,6 +513,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_localization_changes_wait_for_the_initial_snapshot() {
+        use lsp_types::{DidChangeWatchedFilesParams, FileChangeType};
+        let (connection, _peer) = lsp_server::Connection::memory();
+        let context = crate::context::ServerContext::new(connection, Default::default());
+        let snapshot = context.snapshot();
+        let root = crate::util::unique_temp_dir("localization_extra");
+        let shared = root.join("shared");
+        let project = root.join("project");
+        let name = "resource/localization/en/hud.properties";
+        let path = shared.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"title=Caf\xe9").unwrap();
+        index_workspace(&snapshot, &project, &[]).await;
+        let lock = {
+            let mut manager = snapshot.workspace_manager().write().await;
+            let mut loaded = crate::context::LoadedConfig::default();
+            let mut config = glua_code_analysis::Emmyrc::default();
+            config
+                .workspace
+                .workspace_roots
+                .push(shared.to_string_lossy().to_string());
+            config.workspace.encoding = "windows-1252".into();
+            loaded.workspace_emmyrcs.insert(project, config.into());
+            let folders = manager.workspace_folders.clone();
+            manager.set_scope(folders, &loaded);
+            assert!(manager.external_watches.contains(&shared));
+            manager.loaded_config = Some(loaded);
+            manager.scope_lock()
+        };
+        let startup = lock.lock().await;
+        let event = super::on_did_change_watched_files(
+            snapshot.clone(),
+            DidChangeWatchedFilesParams {
+                changes: vec![folder_event(&shared, name, FileChangeType::CHANGED)],
+            },
+        );
+        tokio::pin!(event);
+        tokio::select! {
+            biased;
+            _ = &mut event => panic!("change applied before startup finished"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(startup);
+        event.await.unwrap();
+        assert_eq!(
+            snapshot
+                .analysis()
+                .read()
+                .await
+                .compilation
+                .get_db()
+                .get_localization_files()
+                .phrases("title")[0]
+                .text,
+            "Café"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn localization_events_use_root_encoding_and_current_disk_contents() {
         use lsp_types::{DidChangeWatchedFilesParams, FileChangeType};
         let (connection, _peer) = lsp_server::Connection::memory();

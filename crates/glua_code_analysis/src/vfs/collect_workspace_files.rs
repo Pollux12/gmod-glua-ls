@@ -350,7 +350,10 @@ pub fn calculate_include_and_exclude(emmyrc: &Emmyrc) -> (Vec<String>, Vec<Strin
     (include, exclude, exclude_dirs)
 }
 
-fn find_library_exclude(library: &WorkspaceFolder, emmyrc: &Emmyrc) -> (Vec<String>, Vec<PathBuf>) {
+pub fn find_library_exclude(
+    library: &WorkspaceFolder,
+    emmyrc: &Emmyrc,
+) -> (Vec<String>, Vec<PathBuf>) {
     let mut exclude = Vec::new();
     let mut exclude_dirs = Vec::new();
 

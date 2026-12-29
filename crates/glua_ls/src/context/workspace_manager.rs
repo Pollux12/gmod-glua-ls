@@ -46,6 +46,8 @@ pub struct WorkspaceManager {
     /// them; any other folder as it is.
     pub scoped_folders: Vec<WorkspaceFolder>,
     pub watcher: Option<notify::RecommendedWatcher>,
+    pub external_watches: HashSet<PathBuf>,
+    localization_roots: Vec<(WorkspaceFolder, String, WorkspaceFileMatcher)>,
     pub current_open_files: HashSet<Uri>,
     /// Fallback matcher used when no workspace-root-specific matcher applies
     /// (e.g. single-root / no-root mode).
@@ -82,6 +84,8 @@ impl WorkspaceManager {
             lsp_features,
             debounced_analysis,
             watcher: None,
+            external_watches: HashSet::new(),
+            localization_roots: Vec::new(),
             current_open_files: HashSet::new(),
             match_file_pattern: WorkspaceFileMatcher::default(),
             per_root_matchers: HashMap::new(),
@@ -177,7 +181,7 @@ impl WorkspaceManager {
             // change keeps the scope the loaded files match, so the documents
             // opened or closed since it was applied still scope it again.
             if change == EmmyrcChange::Workspace {
-                manager.scoped_folders = scoped_folders.clone();
+                manager.set_scope(scoped_folders.clone(), &loaded);
             }
             if change != EmmyrcChange::Unchanged {
                 manager.per_root_matchers = loaded.workspace_matchers.clone();
@@ -373,16 +377,87 @@ impl WorkspaceManager {
         )
     }
 
+    pub fn set_scope(&mut self, scoped: Vec<WorkspaceFolder>, loaded: &LoadedConfig) {
+        use notify::{RecursiveMode, Watcher};
+        self.localization_roots.clear();
+        let mut external = HashSet::new();
+        let own_roots: HashSet<_> = scoped.iter().map(|folder| &folder.root).collect();
+        for (config, group) in loaded.collection_groups(scoped.clone()) {
+            for folder in group {
+                if own_roots.contains(&folder.root) {
+                    continue;
+                }
+                if !self
+                    .workspace_folders
+                    .iter()
+                    .any(|own| folder.root.starts_with(&own.root))
+                {
+                    match &folder.import {
+                        WorkspaceImport::All => {
+                            external.insert(folder.root.clone());
+                        }
+                        WorkspaceImport::SubPaths(paths) => {
+                            external.extend(paths.iter().map(|p| folder.root.join(p)))
+                        }
+                        WorkspaceImport::None => {}
+                    }
+                }
+                let (include, mut exclude, mut dirs) = calculate_include_and_exclude(&config);
+                if folder.is_library {
+                    let (globs, ignored) =
+                        glua_code_analysis::find_library_exclude(&folder, &config);
+                    exclude.extend(globs);
+                    dirs.extend(ignored);
+                }
+                self.localization_roots.push((
+                    folder,
+                    config.workspace.encoding.clone(),
+                    WorkspaceFileMatcher::new(include, exclude, dirs),
+                ));
+            }
+        }
+        if let Some(watcher) = &mut self.watcher {
+            for root in self.external_watches.difference(&external) {
+                let _ = watcher.unwatch(root);
+            }
+            for root in external.difference(&self.external_watches) {
+                if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
+                    log::warn!("cannot watch {root:?}: {err}");
+                }
+            }
+        }
+        self.external_watches = external;
+        self.scoped_folders = scoped;
+    }
+
     pub fn localization_encoding<'a>(&'a self, path: &Path, fallback: &'a str) -> Option<&'a str> {
-        let workspace = matching_workspace(
-            path,
-            &self.scoped_folders,
-            &self.per_root_matchers,
-            &self.match_file_pattern,
-        )?;
-        Some(self.loaded_config.as_ref().map_or(fallback, |config| {
-            &config.root_emmyrc(&workspace.root).workspace.encoding
-        }))
+        let scoped = self.scoped_folders.iter().map(|folder| {
+            let matcher = self
+                .per_root_matchers
+                .get(&folder.root)
+                .unwrap_or(&self.match_file_pattern);
+            let encoding = self.loaded_config.as_ref().map_or(fallback, |config| {
+                config.root_emmyrc(&folder.root).workspace.encoding.as_str()
+            });
+            (folder, encoding, matcher)
+        });
+        let extra = self
+            .localization_roots
+            .iter()
+            .map(|(folder, encoding, matcher)| (folder, encoding.as_str(), matcher));
+        let (folder, relative, encoding, matcher) = scoped
+            .chain(extra)
+            .filter_map(|(folder, encoding, matcher)| {
+                let relative = path.strip_prefix(&folder.root).ok()?;
+                Some((folder, relative, encoding, matcher))
+            })
+            .max_by_key(|(folder, relative, _, _)| {
+                (
+                    folder.root.as_os_str().len(),
+                    inside_import(folder, relative),
+                )
+            })?;
+        (inside_import(folder, relative) && matcher.is_match(path, relative)).then_some(encoding)
     }
 }
 
@@ -412,6 +487,14 @@ fn is_workspace_file_inner(
     })
 }
 
+fn inside_import(workspace: &WorkspaceFolder, relative: &Path) -> bool {
+    match &workspace.import {
+        WorkspaceImport::All => true,
+        WorkspaceImport::SubPaths(paths) => paths.iter().any(|p| relative.starts_with(p)),
+        WorkspaceImport::None => false,
+    }
+}
+
 fn matching_workspace<'a>(
     file_path: &Path,
     workspace_folders: &'a [WorkspaceFolder],
@@ -426,13 +509,7 @@ fn matching_workspace<'a>(
         .filter_map(|workspace| Some((workspace, file_path.strip_prefix(&workspace.root).ok()?)))
         .max_by_key(|(workspace, _)| workspace.root.as_os_str().len())?;
 
-    let inside_import = match &workspace.import {
-        WorkspaceImport::All => true,
-        WorkspaceImport::SubPaths(paths) => paths.iter().any(|p| relative.starts_with(p)),
-        WorkspaceImport::None => false,
-    };
-
-    if !inside_import {
+    if !inside_import(workspace, relative) {
         return None;
     }
 
@@ -461,6 +538,28 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
+    pub fn collection_groups(
+        &self,
+        workspace_folders: Vec<WorkspaceFolder>,
+    ) -> Vec<(Arc<Emmyrc>, Vec<WorkspaceFolder>)> {
+        if workspace_folders.is_empty() {
+            vec![(
+                self.emmyrc.clone(),
+                glua_code_analysis::workspace_collection_folders(
+                    None,
+                    self.emmyrc.as_ref(),
+                    &mut HashSet::new(),
+                ),
+            )]
+        } else {
+            glua_code_analysis::workspace_collection_groups(
+                workspace_folders,
+                &self.emmyrc,
+                &self.workspace_emmyrcs,
+            )
+        }
+    }
+
     fn new(configs: WorkspaceConfigs) -> Self {
         log::info!("loaded emmyrc complete");
         LoadedConfig {
