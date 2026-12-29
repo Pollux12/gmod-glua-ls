@@ -2017,4 +2017,32 @@ local value = receiver.value
             "#,
         ));
     }
+
+    #[test]
+    fn doc_tags_type_a_function_alias() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::AnnotationUsageError,
+            r#"
+            local function f(s) return #s end
+            A = {}
+
+            ---@param s string
+            ---@return number
+            A.Len = f
+
+            ---@overload fun(): string
+            A.UUID = {}
+            "#,
+        ));
+        assert_eq!(ws.expr_ty("A.Len"), ws.ty("fun(s: string): number"));
+        assert_eq!(ws.expr_ty("A.Len('a')"), ws.ty("number"));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::AnnotationUsageError,
+            r#"
+            ---@param s string
+            local x = 5
+            "#,
+        ));
+    }
 }

@@ -145,10 +145,30 @@ pub fn find_owner_closure_or_report(
     match find_owner_closure(analyzer) {
         Some(id) => Some(id),
         None => {
-            report_orphan_tag(analyzer, tag);
+            if !documents_function_alias(analyzer) {
+                report_orphan_tag(analyzer, tag);
+            }
             None
         }
     }
+}
+
+/// The value of the declaration the comment documents.
+pub fn declared_value(analyzer: &DocAnalyzer) -> Option<LuaExpr> {
+    match analyzer.comment.get_owner()? {
+        LuaAst::LuaAssignStat(assign) => assign.get_var_and_expr_list().1.into_iter().next(),
+        LuaAst::LuaLocalStat(local_stat) => local_stat.get_value_exprs().next(),
+        LuaAst::LuaTableField(field) => field.get_value_expr(),
+        _ => None,
+    }
+}
+
+/// Whether the comment documents a name bound to a function declared elsewhere.
+pub fn documents_function_alias(analyzer: &DocAnalyzer) -> bool {
+    matches!(
+        declared_value(analyzer),
+        Some(LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_))
+    )
 }
 
 pub fn get_owner_id(
