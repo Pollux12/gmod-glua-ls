@@ -16,8 +16,8 @@ use crate::{
     find_best_direct_call_arg_role_from_type, find_signature_attribute_use,
     get_var_expr_var_ref_id,
     semantic::{
-        InferConditionFlow, apply_cast, contains_gmod_null_type, is_gmod_null_entity_candidate,
-        remove_false_or_nil,
+        InferConditionFlow, apply_cast, contains_gmod_null_type, gmod_null_type,
+        is_gmod_null_entity_candidate, remove_false_or_nil,
     },
     signature_is_valid_guard_in_realm, signature_is_valid_guard_or_base_runtime_isvalid_in_realm,
 };
@@ -3608,11 +3608,11 @@ fn check_binary_expr(
 
     if matches!(op, BinaryOperator::OpEq | BinaryOperator::OpNe) {
         if let Some(non_nil_side) = get_null_nil_comparison_operand(semantic_model, &left, &right) {
-            if is_nil_comparison_guarded_by_type_guard(
+            if is_validity_tested_in_same_condition(
                 semantic_model,
-                &binary_expr,
+                &LuaExpr::BinaryExpr(binary_expr.clone()),
                 non_nil_side,
-                op,
+                op == BinaryOperator::OpNe,
             ) || is_nil_sentinel_comparison_before_type_guard_elseif(
                 semantic_model,
                 &binary_expr,
@@ -3725,10 +3725,6 @@ fn check_condition_expr(
                 && matches!(op, BinaryOperator::OpAnd | BinaryOperator::OpOr)
                 && let Some((left, right)) = binary_expr.get_exprs()
             {
-                if is_short_circuit_type_guard_condition_guard(semantic_model, op, &left, &right) {
-                    return;
-                }
-
                 check_condition_expr(context, semantic_model, left);
                 check_condition_expr(context, semantic_model, right);
             }
@@ -3747,6 +3743,7 @@ fn check_condition_expr(
                     is_gmod_null_entity_candidate(semantic_model.get_db(), &expr_type)
                 });
             if !can_be_null
+                || is_validity_tested_in_same_condition(semantic_model, &expr, &expr, true)
                 || is_sentinel_followed_by_type_guard(semantic_model, &expr)
                 || is_validity_tested_by_branch_condition(semantic_model, &expr)
                 || is_validity_retested_at_block_head(semantic_model, &expr)
@@ -3773,111 +3770,124 @@ fn check_condition_expr(
     }
 }
 
-fn is_short_circuit_type_guard_condition_guard(
+/// Whether the condition holding `test`, a nil or truthiness test of `value` that finds it non-nil
+/// when it evaluates to `non_nil_when`, also tests the validity of a non-nil `value`.
+fn is_validity_tested_in_same_condition(
     semantic_model: &SemanticModel,
-    op: BinaryOperator,
-    left: &LuaExpr,
-    right: &LuaExpr,
+    test: &LuaExpr,
+    value: &LuaExpr,
+    mut non_nil_when: bool,
 ) -> bool {
-    match op {
-        BinaryOperator::OpAnd => {
-            expr_matches_type_guard_condition_guard(semantic_model, left, right, false)
-                || expr_matches_type_guard_condition_guard(semantic_model, right, left, false)
+    let value = &unparen_guard_expr(value.clone());
+    let mut node = test.syntax().clone();
+    while let Some(parent) = node.parent().and_then(LuaExpr::cast) {
+        match &parent {
+            LuaExpr::ParenExpr(_) => {}
+            LuaExpr::UnaryExpr(unary)
+                if unary
+                    .get_op_token()
+                    .is_some_and(|token| token.get_op() == UnaryOperator::OpNot) =>
+            {
+                non_nil_when = !non_nil_when;
+            }
+            LuaExpr::BinaryExpr(binary) => {
+                if binary.get_op_token().map(|token| token.get_op())
+                    != Some(joining_operator(non_nil_when))
+                {
+                    return false;
+                }
+                let Some((left, right)) = binary.get_exprs() else {
+                    return false;
+                };
+                let other = if left.syntax() == &node { right } else { left };
+                if tests_validity_of(semantic_model, other, value, non_nil_when) {
+                    return true;
+                }
+            }
+            _ => return false,
         }
-        BinaryOperator::OpOr => {
-            expr_matches_type_guard_condition_guard(semantic_model, left, right, true)
-                || expr_matches_type_guard_condition_guard(semantic_model, right, left, true)
+        node = parent.syntax().clone();
+    }
+    false
+}
+
+/// The operator whose operands all evaluated to `outcome` when it did.
+fn joining_operator(outcome: bool) -> BinaryOperator {
+    if outcome {
+        BinaryOperator::OpAnd
+    } else {
+        BinaryOperator::OpOr
+    }
+}
+
+/// Whether `condition` evaluating to `outcome` settles if `value` is NULL.
+fn tests_validity_of(
+    semantic_model: &SemanticModel,
+    condition: LuaExpr,
+    value: &LuaExpr,
+    outcome: bool,
+) -> bool {
+    let is_value = |expr: &LuaExpr| {
+        exprs_reference_same_var(semantic_model, expr, value)
+            || normalized_expr_text(expr) == normalized_expr_text(value)
+    };
+    match condition {
+        LuaExpr::ParenExpr(paren) => paren
+            .get_expr()
+            .is_some_and(|inner| tests_validity_of(semantic_model, inner, value, outcome)),
+        LuaExpr::UnaryExpr(unary) => {
+            unary
+                .get_op_token()
+                .is_some_and(|token| token.get_op() == UnaryOperator::OpNot)
+                && unary
+                    .get_expr()
+                    .is_some_and(|inner| tests_validity_of(semantic_model, inner, value, !outcome))
+        }
+        LuaExpr::BinaryExpr(binary) => {
+            let (Some(op), Some((left, right))) = (
+                binary.get_op_token().map(|token| token.get_op()),
+                binary.get_exprs(),
+            ) else {
+                return false;
+            };
+            if matches!(op, BinaryOperator::OpEq | BinaryOperator::OpNe) {
+                let is_null = |expr: &LuaExpr| {
+                    semantic_model
+                        .infer_expr(expr.clone())
+                        .is_ok_and(|typ| typ == gmod_null_type())
+                };
+                return is_value(&left) && is_null(&right) || is_null(&left) && is_value(&right);
+            }
+            op == joining_operator(outcome)
+                && [left, right]
+                    .into_iter()
+                    .any(|side| tests_validity_of(semantic_model, side, value, outcome))
+        }
+        LuaExpr::CallExpr(call) => {
+            let subject = match call.get_prefix_expr() {
+                Some(LuaExpr::IndexExpr(index)) if call.is_colon_call() => index.get_prefix_expr(),
+                _ => call.get_args_list().and_then(|args| args.get_args().next()),
+            };
+            subject.as_ref().is_some_and(is_value)
+                && (call_returns_non_nullable_type_guard(semantic_model, &call)
+                    || call_signature_id(semantic_model, &call).is_some_and(|signature_id| {
+                        call_signature_has_valid_guard_metadata(semantic_model, &call, signature_id)
+                    }))
+        }
+        LuaExpr::IndexExpr(index) => {
+            outcome
+                && index.get_prefix_expr().as_ref().is_some_and(is_value)
+                && index
+                    .get_index_key()
+                    .and_then(|key| semantic_model.get_member_key(&key))
+                    .is_some_and(|key| {
+                        !semantic_model
+                            .infer_member_type(&gmod_null_type(), &key)
+                            .is_ok_and(|typ| typ.is_function())
+                    })
         }
         _ => false,
     }
-}
-
-fn expr_matches_type_guard_condition_guard(
-    semantic_model: &SemanticModel,
-    maybe_truthy_expr: &LuaExpr,
-    maybe_guard_expr: &LuaExpr,
-    negated: bool,
-) -> bool {
-    let Some(truthy_expr) = unwrap_optional_not_expr(maybe_truthy_expr.clone(), negated) else {
-        return false;
-    };
-    let Some(guard_call) = unwrap_optional_not_call(maybe_guard_expr.clone(), negated) else {
-        return false;
-    };
-
-    is_type_guard_call_guarding_expr(semantic_model, &guard_call, &truthy_expr)
-}
-
-fn unwrap_optional_not_expr(expr: LuaExpr, negated: bool) -> Option<LuaExpr> {
-    if !negated {
-        return Some(expr);
-    }
-
-    let LuaExpr::UnaryExpr(unary_expr) = expr else {
-        return None;
-    };
-    if unary_expr
-        .get_op_token()
-        .is_some_and(|token| token.get_op() == UnaryOperator::OpNot)
-    {
-        return unary_expr.get_expr();
-    }
-
-    None
-}
-
-fn unwrap_optional_not_call(expr: LuaExpr, negated: bool) -> Option<LuaCallExpr> {
-    match unwrap_optional_not_expr(expr, negated)? {
-        LuaExpr::CallExpr(call_expr) => Some(call_expr),
-        _ => None,
-    }
-}
-
-fn is_nil_comparison_guarded_by_type_guard(
-    semantic_model: &SemanticModel,
-    comparison_expr: &LuaBinaryExpr,
-    non_nil_side: &LuaExpr,
-    comparison_op: BinaryOperator,
-) -> bool {
-    let Some(parent_binary_expr) = comparison_expr.get_parent::<LuaBinaryExpr>() else {
-        return false;
-    };
-    let Some(parent_op) = parent_binary_expr
-        .get_op_token()
-        .map(|token| token.get_op())
-    else {
-        return false;
-    };
-    let Some((left, right)) = parent_binary_expr.get_exprs() else {
-        return false;
-    };
-
-    let (guard_expr, negated_guard) = if left.syntax() == comparison_expr.syntax() {
-        (
-            right,
-            matches!(comparison_op, BinaryOperator::OpEq) && parent_op == BinaryOperator::OpOr,
-        )
-    } else if right.syntax() == comparison_expr.syntax() {
-        (
-            left,
-            matches!(comparison_op, BinaryOperator::OpEq) && parent_op == BinaryOperator::OpOr,
-        )
-    } else {
-        return false;
-    };
-
-    match comparison_op {
-        BinaryOperator::OpNe if parent_op != BinaryOperator::OpAnd => return false,
-        BinaryOperator::OpEq if parent_op != BinaryOperator::OpOr => return false,
-        BinaryOperator::OpEq | BinaryOperator::OpNe => {}
-        _ => return false,
-    }
-
-    let Some(guard_call) = unwrap_optional_not_call(guard_expr, negated_guard) else {
-        return false;
-    };
-
-    is_type_guard_call_guarding_expr(semantic_model, &guard_call, non_nil_side)
 }
 
 fn is_nil_sentinel_comparison_before_type_guard_elseif(

@@ -67,6 +67,63 @@ mod null_accepting_argument_tests {
         ));
     }
 
+    fn null_check_reports(condition: &str) -> bool {
+        let mut ws = creator_workspace();
+        ws.def_file(
+            "annotations/driver.lua",
+            r#"
+            ---@class Vehicle: Entity
+            local Vehicle = {}
+            ---@return Player|NULL
+            function Vehicle:GetDriver() end
+            ---@return TypeGuard<Entity>
+            ---@return_cast self -NULL
+            ---@[valid_guard]
+            function Entity:IsValid() end
+            "#,
+        );
+        !ws.check_code_for(
+            DiagnosticCode::GmodNullCheck,
+            &format!(
+                r#"
+                ---@param v Vehicle
+                ---@param ent Entity|NULL
+                local function use(v, ent, other)
+                    if {condition} then print(ent, v) return ent:GetPos() end
+                    ent:GetPos()
+                end
+                "#
+            ),
+        )
+    }
+
+    #[test]
+    fn a_condition_that_also_tests_validity_is_not_a_null_check() {
+        for condition in [
+            "v:GetDriver() and v:GetDriver():IsValid()",
+            "other and v:GetDriver() and not v.Taken and v:GetDriver():IsValid()",
+            "not ent or not v:GetDriver() or v:GetDriver() == NULL or ent == NULL",
+            "ent ~= nil and other and ent ~= NULL",
+            "ent and not ent:IsValid()",
+            "ent and ent.DoScale",
+        ] {
+            assert!(!null_check_reports(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_condition_that_tests_validity_elsewhere_is_a_null_check() {
+        for condition in [
+            "ent and other",
+            "ent or ent:IsValid()",
+            "ent and (other or ent:IsValid())",
+            "ent and ent.GetPos",
+            "ent and IsValid(other)",
+        ] {
+            assert!(null_check_reports(condition), "{condition}");
+        }
+    }
+
     #[test]
     fn exact_access_safety_failed_method_value_does_not_mean_nil() {
         let mut ws = VirtualWorkspace::new();
