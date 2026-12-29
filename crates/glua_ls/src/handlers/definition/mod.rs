@@ -28,6 +28,7 @@ use rowan::TokenAtOffset;
 use tokio_util::sync::CancellationToken;
 
 use super::RegisterCapabilities;
+use super::gmod_registry;
 use crate::context::ServerContextSnapshot;
 use crate::handlers::definition::goto_function::goto_overload_function;
 use crate::handlers::definition::goto_path::goto_path;
@@ -185,6 +186,9 @@ fn definition_with_cancel(
         if let Some(module_response) = goto_module_file(&semantic_model, string_token.clone()) {
             return Some(module_response);
         }
+        if let Some(registry_response) = goto_registry_definition(&semantic_model, &string_token) {
+            return Some(registry_response);
+        }
         if let Some(hook_response) = goto_hook_definition(
             &semantic_model,
             &analysis.compilation,
@@ -255,6 +259,26 @@ fn definition_with_cancel(
     }
 
     None
+}
+
+/// Where the convar, console command, timer, font or phrase a string names
+/// is registered.
+fn goto_registry_definition(
+    semantic_model: &SemanticModel,
+    string_token: &LuaStringToken,
+) -> Option<GotoDefinitionResponse> {
+    if !semantic_model.get_emmyrc().gmod.enabled {
+        return None;
+    }
+    let named = gmod_registry::registry_name_at(semantic_model, string_token)?;
+    let locations =
+        gmod_registry::registry_definitions(semantic_model.get_db(), named.registry, &named.name)
+            .iter()
+            .filter_map(|definition| {
+                gmod_registry::definition_location(semantic_model.get_db(), definition)
+            })
+            .collect::<Vec<_>>();
+    (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
 }
 
 pub(crate) fn goto_inferred_dynamic_field_definition(

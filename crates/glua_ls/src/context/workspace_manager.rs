@@ -354,12 +354,14 @@ impl WorkspaceManager {
 
     /// Whether `uri` lies in a workspace folder or in one of the folders it loads.
     pub fn in_workspace_folder(&self, uri: &Uri) -> bool {
-        uri_to_file_path(uri).is_some_and(|path| {
-            self.workspace_folders
-                .iter()
-                .chain(&self.scoped_folders)
-                .any(|workspace| path.starts_with(&workspace.root))
-        })
+        uri_to_file_path(uri).is_some_and(|path| self.contains_path(&path))
+    }
+
+    fn contains_path(&self, path: &Path) -> bool {
+        self.workspace_folders
+            .iter()
+            .chain(&self.scoped_folders)
+            .any(|workspace| path.starts_with(&workspace.root))
     }
 
     pub fn is_workspace_file(&self, uri: &Uri) -> bool {
@@ -369,6 +371,19 @@ impl WorkspaceManager {
             &self.per_root_matchers,
             &self.match_file_pattern,
         )
+    }
+
+    pub fn is_workspace_localization(&self, uri: &Uri) -> bool {
+        uri_to_file_path(uri).is_some_and(|path| {
+            glua_code_analysis::is_localization_file(&path)
+                && self.contains_path(&path)
+                && matches_workspace_path(
+                    &path,
+                    &self.scoped_folders,
+                    &self.per_root_matchers,
+                    &self.match_file_pattern,
+                )
+        })
     }
 }
 
@@ -385,13 +400,26 @@ fn is_workspace_file_inner(
     per_root_matchers: &HashMap<PathBuf, WorkspaceFileMatcher>,
     fallback_matcher: &WorkspaceFileMatcher,
 ) -> bool {
+    uri_to_file_path(uri).is_none_or(|path| {
+        !glua_code_analysis::is_localization_file(&path)
+            && matches_workspace_path(
+                &path,
+                workspace_folders,
+                per_root_matchers,
+                fallback_matcher,
+            )
+    })
+}
+
+fn matches_workspace_path(
+    file_path: &Path,
+    workspace_folders: &[WorkspaceFolder],
+    per_root_matchers: &HashMap<PathBuf, WorkspaceFileMatcher>,
+    fallback_matcher: &WorkspaceFileMatcher,
+) -> bool {
     if workspace_folders.is_empty() {
         return true;
     }
-
-    let Some(file_path) = uri_to_file_path(uri) else {
-        return true;
-    };
 
     // Find the most specific (longest root path) workspace that contains
     // this file. Using the single best root avoids nested/overlapping roots
@@ -427,7 +455,7 @@ fn is_workspace_file_inner(
         .get(&workspace.root)
         .unwrap_or(fallback_matcher);
 
-    matcher.is_match(&file_path, &relative)
+    matcher.is_match(file_path, &relative)
 }
 
 #[derive(Clone, Default)]
@@ -854,9 +882,11 @@ impl WorkspaceFileMatcher {
         {
             return false;
         }
-        self.include
-            .as_ref()
-            .is_none_or(|include| include.is_match(relative_path))
+        glua_code_analysis::is_localization_file(path)
+            || self
+                .include
+                .as_ref()
+                .is_none_or(|include| include.is_match(relative_path))
     }
 }
 
@@ -1856,6 +1886,26 @@ mod tests {
     // -------------------------------------------------------------------------
 
     /// When two workspace roots overlap (one is nested inside the other),
+    #[test]
+    fn localization_files_respect_exclusions_and_stay_out_of_lua_analysis() {
+        let root = create_temp_dir();
+        let relative = Path::new("resource/localization/en/hud.PROPERTIES");
+        let path = root.join(relative);
+        let uri = glua_code_analysis::file_path_to_uri(&path).unwrap();
+        let matcher = WorkspaceFileMatcher::default();
+        assert!(matcher.is_match(&path, relative));
+        assert!(!super::is_workspace_file_inner(
+            &uri,
+            &[],
+            &Default::default(),
+            &matcher
+        ));
+        let excluded =
+            WorkspaceFileMatcher::new(vec!["**/*.lua".into()], vec!["resource/**".into()], vec![]);
+        assert!(!excluded.is_match(&path, relative));
+        fs::remove_dir(root).unwrap();
+    }
+
     /// `is_workspace_file_inner` must apply **only** the inner root's matcher
     /// for files that live under the inner root, not the outer root's matcher.
     ///

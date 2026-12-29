@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use glua_code_analysis::{file_path_to_uri, read_file_with_encoding, uri_to_file_path};
+use glua_code_analysis::{
+    file_path_to_uri, is_localization_file, read_file_with_encoding, uri_to_file_path,
+};
 use lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent, Uri};
 use walkdir::WalkDir;
 
@@ -37,7 +39,18 @@ pub async fn on_did_change_watched_files(
             .iter()
             .map(|change| match (change.typ, uri_to_file_path(&change.uri)) {
                 (FileChangeType::DELETED, Some(path)) if vfs.get_file_id(&change.uri).is_none() => {
-                    vfs.file_uris_under(&path)
+                    let mut uris = vfs.file_uris_under(&path);
+                    if !is_localization_file(&path) {
+                        uris.extend(
+                            analysis
+                                .compilation
+                                .get_db()
+                                .get_localization_files()
+                                .paths_under(&path)
+                                .filter_map(file_path_to_uri),
+                        );
+                    }
+                    uris
                 }
                 _ => Vec::new(),
             })
@@ -58,6 +71,7 @@ pub async fn on_did_change_watched_files(
     stage("folders", &mut at);
 
     let mut lua_events: Vec<(Uri, FileChangeType)> = Vec::new();
+    let mut localization_events: Vec<(Uri, FileChangeType)> = Vec::new();
     let mut editorconfig_paths: Vec<PathBuf> = Vec::new();
     let mut config_changed = false;
     // A file created or deleted in a whole Garry's Mod folder may add or
@@ -102,17 +116,39 @@ pub async fn on_did_change_watched_files(
                 Some(WatchedFileType::GamemodeManifest) => {
                     config_changed |= workspace.in_workspace_folder(&file_event.uri);
                 }
+                Some(WatchedFileType::Localization) => {
+                    if workspace.is_workspace_localization(&file_event.uri) {
+                        localization_events.push((file_event.uri, file_event.typ));
+                    }
+                }
                 None => {}
             }
         }
     } // workspace read lock released here, before any write lock
     stage("classify", &mut at);
 
-    let Ok(lua_batch) =
-        tokio::task::spawn_blocking(move || read_lua_events(lua_events, &encoding)).await
+    let Ok((lua_batch, localization_batch)) = tokio::task::spawn_blocking(move || {
+        (
+            read_file_events(lua_events, &encoding),
+            read_file_events(localization_events, &encoding),
+        )
+    })
+    .await
     else {
         return None;
     };
+    if !localization_batch.is_empty() {
+        let mut analysis = context.analysis().write().await;
+        let localization = analysis
+            .compilation
+            .get_db_mut()
+            .get_localization_files_mut();
+        for (uri, text) in &localization_batch {
+            if let Some(path) = uri_to_file_path(uri) {
+                localization.set_file(&path, text.as_deref());
+            }
+        }
+    }
 
     stage("read", &mut at);
     let lua_batch = without_applied_renames(&context, lua_batch).await;
@@ -286,7 +322,7 @@ fn files_on_disk_under(dir: &Path) -> Vec<Uri> {
 }
 
 /// Reads the text of each created or changed file, in event order, for the batch.
-fn read_lua_events(
+fn read_file_events(
     events: Vec<(Uri, FileChangeType)>,
     encoding: &str,
 ) -> Vec<(Uri, Option<String>)> {
@@ -312,6 +348,7 @@ enum WatchedFileType {
     Editorconfig,
     Emmyrc,
     GamemodeManifest,
+    Localization,
 }
 
 /// The documents a batch of watched-file changes can change: its own Lua
@@ -350,6 +387,7 @@ fn get_file_type(uri: &Uri) -> Option<WatchedFileType> {
             Some(WatchedFileType::Emmyrc)
         }
         _ if is_gamemode_manifest(&path) => Some(WatchedFileType::GamemodeManifest),
+        _ if is_localization_file(&path) => Some(WatchedFileType::Localization),
         _ => Some(WatchedFileType::Lua),
     }
 }

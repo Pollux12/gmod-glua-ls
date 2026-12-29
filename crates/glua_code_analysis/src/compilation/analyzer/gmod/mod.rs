@@ -40,11 +40,11 @@ use crate::{
         GmodHookKind, GmodHookNameIssue, GmodHookSiteMetadata, GmodLoadConfidence, GmodLoadEdge,
         GmodLoadEdgeKind, GmodLoadRoot, GmodLoadRootKind, GmodLoadStatus, GmodNamedSiteMetadata,
         GmodNetReceiveSiteMetadata, GmodRealm, GmodRealmFileMetadata, GmodRealmRange,
-        GmodScopedClassInfo, GmodStateMask, GmodSystemFileMetadata, GmodTimerKind,
-        GmodTimerSiteMetadata, LoaderClassBinding, LoaderClassContribution, LoaderClassShape,
-        LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NamedFunction, NetFlowFrame,
-        NetFlowKind, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow, NetSendFlow,
-        NetSendKind, TableNumericRangePopulation, WorkspaceKind,
+        GmodRegistrySiteMetadata, GmodScopedClassInfo, GmodStateMask, GmodSystemFileMetadata,
+        GmodTimerKind, GmodTimerSiteMetadata, LoaderClassBinding, LoaderClassContribution,
+        LoaderClassShape, LuaDependencyKind, LuaDependencySite, LuaMemberOwner, NamedFunction,
+        NetFlowFrame, NetFlowKind, NetOpDescriptor, NetOpDirection, NetOpEntry, NetReceiveFlow,
+        NetSendFlow, NetSendKind, TableNumericRangePopulation, WorkspaceKind,
     },
     infer_expr,
     semantic::find_latest_decl_write_before_position,
@@ -122,9 +122,9 @@ fn scan_gmod_keywords(
         || content.contains("GAMEMODE:")
         || formatted_hook_prefixes.iter().any(|p| content.contains(p));
     let has_hook_annotation = content.contains("gmod.hook");
-    let has_system_annotation = content.contains("gmod.concommand")
-        || content.contains("gmod.convar")
-        || content.contains("gmod.timer");
+    let has_system_annotation = crate::GMOD_STRING_REGISTRIES
+        .iter()
+        .any(|registry| content.contains(registry.domain));
     let annotated_candidates = annotated_global_call_roles.candidate_presence(db, file_id);
     let calls_configured_emitter = db
         .get_file_emmyrc(file_id)
@@ -8944,6 +8944,7 @@ struct AnnotatedGmodCallRoles {
     scripted_class_kind: Option<GmodScriptedClassCallKind>,
     scripted_class_define_roles: Vec<AnnotatedGmodCallArgRole>,
     scripted_class_table_roles: Vec<AnnotatedGmodCallArgRole>,
+    registry_roles: Vec<(&'static str, usize, bool)>,
 }
 
 impl AnnotatedGmodCallRoles {
@@ -9125,12 +9126,24 @@ impl AnnotatedGmodCallRoles {
                 self.scripted_class_kind = Some(GmodScriptedClassCallKind::ScriptedWeaponRegister);
                 self.scripted_class_table_roles.push(arg_role);
             }
-            _ => {}
+            (domain, role) => {
+                if let Some(registry) = crate::gmod_string_registry(domain)
+                    && (registry.is_define_role(role) || registry.reference_roles.contains(&role))
+                {
+                    self.registry_roles.push((
+                        registry.domain,
+                        arg_role.param_idx,
+                        registry.is_define_role(role),
+                    ));
+                }
+            }
         }
     }
 
     fn sort_roles(&mut self) {
         self.system_roles.sort_by_key(|(_, role)| role.sort_key());
+        self.registry_roles.sort_unstable();
+        self.registry_roles.dedup();
         self.system_callback_roles
             .sort_by_key(|(_, role)| role.sort_key());
         self.hook_roles.sort_by_key(|(_, role)| role.sort_key());
@@ -9177,6 +9190,7 @@ impl AnnotatedGmodCallRoles {
 
     fn has_any_roles(&self) -> bool {
         !self.system_roles.is_empty()
+            || !self.registry_roles.is_empty()
             || !self.system_callback_roles.is_empty()
             || !self.hook_roles.is_empty()
             || !self.hook_callback_roles.is_empty()
@@ -9306,7 +9320,9 @@ impl AnnotatedGmodCallRoles {
 
     fn direct_candidate_presence(&self) -> AnnotatedGmodCandidatePresence {
         AnnotatedGmodCandidatePresence {
-            has_system: !self.system_roles.is_empty() || !self.system_callback_roles.is_empty(),
+            has_system: !self.system_roles.is_empty()
+                || !self.system_callback_roles.is_empty()
+                || !self.registry_roles.is_empty(),
             has_hook: !self.hook_roles.is_empty() || !self.hook_callback_roles.is_empty(),
             has_load: !self.load_roles.is_empty() || !self.compilefile_roles.is_empty(),
             has_environment: !self.compilefile_roles.is_empty()
@@ -10124,17 +10140,6 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
             .insert((root_decl_id, call_path), roles);
     }
 
-    fn system_call(
-        &self,
-        db: &DbIndex,
-        file_id: FileId,
-        call_expr: &LuaCallExpr,
-        call_path: &str,
-    ) -> Option<GmodSystemCallSite> {
-        self.roles_for_call(db, file_id, call_expr, call_path)
-            .and_then(|roles| roles.system_call_site())
-    }
-
     fn hook_call(
         &self,
         db: &DbIndex,
@@ -10612,7 +10617,23 @@ fn collect_system_call_metadata_into(
     out: &mut GmodSystemFileMetadata,
 ) -> Option<()> {
     let call_path = call_expr.get_access_path()?;
-    let call_site = annotated_roles.system_call(db, file_id, &call_expr, &call_path)?;
+    let roles = annotated_roles.roles_for_call(db, file_id, &call_expr, &call_path)?;
+    for &(domain, param_idx, definition) in &roles.registry_roles {
+        if let Some(arg_idx) =
+            param_idx_to_call_arg_idx(param_idx, call_expr.is_colon_call(), roles.is_colon_define)
+            && let (Some(name), Some(name_range)) =
+                extract_static_string_arg(call_expr.clone(), arg_idx)
+        {
+            out.registry_sites.push(GmodRegistrySiteMetadata {
+                syntax_id: call_expr.get_syntax_id(),
+                domain,
+                definition,
+                name,
+                name_range,
+            });
+        }
+    }
+    let call_site = roles.system_call_site()?;
     let kind = call_site.kind;
 
     match kind {

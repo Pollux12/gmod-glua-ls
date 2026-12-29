@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use glua_code_analysis::{
-    FileId, GmodHookSiteMetadata, GmodRealm, LuaType, NetOpDirection, NetSendFlow, SemanticModel,
-    find_best_direct_call_arg_role_from_type, type_is_net_read_op,
+    FileId, GMOD_DOMAIN_LOCALIZATION, GmodHookSiteMetadata, GmodRealm, GmodStringRegistry, LuaType,
+    NetOpDirection, NetSendFlow, SemanticModel, find_best_direct_call_arg_role_from_type,
+    gmod_string_registry, type_is_net_read_op,
 };
 use glua_parser::{
     LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaComment, LuaCommentOwner, LuaDocTag,
@@ -18,6 +19,7 @@ use smol_str::SmolStr;
 use crate::handlers::completion::add_completions::CompletionTriggerStatus;
 use crate::handlers::completion::completion_builder::CompletionBuilder;
 use crate::handlers::completion::completion_data::CompletionData;
+use crate::handlers::gmod_registry::{arg_registries, registry_names};
 use crate::handlers::gmod_string_context::{
     find_call_arg_roles, find_string_call_arg_role, is_hook_name_string_context,
     is_net_message_string_context,
@@ -100,7 +102,13 @@ pub fn add_completion(builder: &mut CompletionBuilder) -> Option<()> {
                     _ => add_hook_completion_items(builder, Some(text_edit_range)),
                 }
             } else {
-                false
+                let mut added = false;
+                for registry in
+                    arg_registries(&builder.semantic_model, &call_expr, arg_index, false)
+                {
+                    added |= add_registry_completion_items(builder, registry, "", text_edit_range);
+                }
+                added
             };
         if string_added {
             builder.stop_here();
@@ -424,6 +432,57 @@ fn realm_label(realm: GmodRealm) -> &'static str {
         GmodRealm::Menu => "menu",
         GmodRealm::Unknown => "unknown",
     }
+}
+
+/// The phrases a string starting with `#` can name, written with the `#`.
+pub(super) fn add_phrase_string_completion_items(builder: &mut CompletionBuilder) -> bool {
+    let Some(string_token) = LuaStringToken::cast(builder.trigger_token.clone()) else {
+        return false;
+    };
+    if !builder.semantic_model.get_emmyrc().gmod.enabled {
+        return false;
+    }
+    if !string_token.get_value().starts_with('#') {
+        return false;
+    }
+    let Some(text_edit_range) = get_text_edit_range_in_string(builder, string_token) else {
+        return false;
+    };
+    gmod_string_registry(GMOD_DOMAIN_LOCALIZATION).is_some_and(|registry| {
+        add_registry_completion_items(builder, registry, "#", text_edit_range)
+    })
+}
+
+fn add_registry_completion_items(
+    builder: &mut CompletionBuilder,
+    registry: &GmodStringRegistry,
+    prefix: &str,
+    text_edit_range: lsp_types::Range,
+) -> bool {
+    let before_count = builder.get_completion_items_mut().len();
+    let description = format!("GMod {}", registry.label.to_lowercase());
+    for (name, count) in registry_names(builder.semantic_model.get_db(), registry) {
+        let text = format!("{prefix}{name}");
+        let sort_text = format!("010_gmod_registry_{}", completion_sort_key(&name));
+        let _ = builder.add_completion_item(CompletionItem {
+            label: text.clone(),
+            kind: Some(lsp_types::CompletionItemKind::CONSTANT),
+            label_details: Some(lsp_types::CompletionItemLabelDetails {
+                detail: (count > 1).then(|| format!(" ({count} definitions)")),
+                description: Some(description.clone()),
+            }),
+            detail: Some(description.clone()),
+            filter_text: Some(text.clone()),
+            sort_text: Some(sort_text),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                range: text_edit_range,
+                new_text: text,
+            })),
+            ..Default::default()
+        });
+    }
+
+    builder.get_completion_items_mut().len() > before_count
 }
 
 fn add_net_message_completion_items(

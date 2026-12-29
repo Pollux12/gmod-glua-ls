@@ -79,6 +79,98 @@ pub const GMOD_DOMAIN_TIMER: &str = "gmod.timer";
 /// File discovery (`file.Find`) domain.
 pub const GMOD_DOMAIN_FILE_FIND: &str = "gmod.file_find";
 
+/// Font definition/reference domain (e.g. `surface.CreateFont`, `surface.SetFont`).
+pub const GMOD_DOMAIN_FONT: &str = "gmod.font";
+
+/// Localization phrase definition/reference domain (e.g. `language.Add`,
+/// `language.GetPhrase`, and `#phrase` strings).
+pub const GMOD_DOMAIN_LOCALIZATION: &str = "gmod.localization";
+
+/// A system code registers by a string name and refers to by that name
+/// again. Hover, go-to-definition and completion work on every string an
+/// argument with one of its roles takes.
+#[derive(Debug)]
+pub struct GmodStringRegistry {
+    pub domain: &'static str,
+    /// What the hover calls one registered name, such as `ConVar`.
+    pub label: &'static str,
+    /// Roles of the argument naming what a call registers.
+    pub define_roles: &'static [&'static str],
+    /// Roles of an argument naming something registered elsewhere.
+    pub reference_roles: &'static [&'static str],
+    /// Roles of a registering call's other arguments the hover shows, with
+    /// the heading each is shown under.
+    pub detail_roles: &'static [(&'static str, &'static str)],
+    /// Whether the system matches names regardless of case.
+    pub ignores_case: bool,
+}
+
+impl GmodStringRegistry {
+    pub fn key<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        let name = name.trim();
+        if self.ignores_case {
+            name.to_ascii_lowercase().into()
+        } else if self.domain == GMOD_DOMAIN_LOCALIZATION {
+            name.strip_prefix('#').unwrap_or(name).into()
+        } else {
+            name.into()
+        }
+    }
+
+    pub fn is_define_role(&self, role: &str) -> bool {
+        self.define_roles.contains(&role)
+    }
+}
+
+pub const GMOD_STRING_REGISTRIES: &[GmodStringRegistry] = &[
+    GmodStringRegistry {
+        domain: GMOD_DOMAIN_CONVAR,
+        label: "ConVar",
+        define_roles: &["define", "define_server", "define_client"],
+        reference_roles: &[GMOD_ROLE_REFERENCE, GMOD_ROLE_EXISTS],
+        detail_roles: &[("value", "Default"), ("description", "Help")],
+        ignores_case: true,
+    },
+    GmodStringRegistry {
+        domain: GMOD_DOMAIN_CONCOMMAND,
+        label: "Console command",
+        define_roles: &["define"],
+        reference_roles: &[GMOD_ROLE_REFERENCE],
+        detail_roles: &[("description", "Help")],
+        ignores_case: true,
+    },
+    GmodStringRegistry {
+        domain: GMOD_DOMAIN_TIMER,
+        label: "Timer",
+        define_roles: &["define"],
+        reference_roles: &[GMOD_ROLE_REFERENCE, GMOD_ROLE_EXISTS],
+        detail_roles: &[("delay", "Delay"), ("repetitions", "Repetitions")],
+        ignores_case: false,
+    },
+    GmodStringRegistry {
+        domain: GMOD_DOMAIN_FONT,
+        label: "Font",
+        define_roles: &["define"],
+        reference_roles: &[GMOD_ROLE_REFERENCE],
+        detail_roles: &[("data", "Font data")],
+        ignores_case: false,
+    },
+    GmodStringRegistry {
+        domain: GMOD_DOMAIN_LOCALIZATION,
+        label: "Phrase",
+        define_roles: &["define"],
+        reference_roles: &[GMOD_ROLE_REFERENCE],
+        detail_roles: &[("value", "Text")],
+        ignores_case: false,
+    },
+];
+
+pub fn gmod_string_registry(domain: &str) -> Option<&'static GmodStringRegistry> {
+    GMOD_STRING_REGISTRIES
+        .iter()
+        .find(|registry| registry.domain == domain)
+}
+
 /// Generic string-registry lookup/reference role, domain-scoped.
 ///
 /// A true-branch call carrying [`GMOD_ROLE_EXISTS`] may prove a direct call carrying this role
@@ -211,9 +303,11 @@ pub const GMOD_CALL_ARG_DOMAINS: &[&str] = &[
     GMOD_DOMAIN_DERMA_SKIN,
     GMOD_DOMAIN_ENVIRONMENT,
     GMOD_DOMAIN_FILE_FIND,
+    GMOD_DOMAIN_FONT,
     GMOD_DOMAIN_GAMEMODE,
     GMOD_DOMAIN_HOOK,
     GMOD_DOMAIN_LOAD,
+    GMOD_DOMAIN_LOCALIZATION,
     GMOD_DOMAIN_NET_MESSAGE,
     GMOD_DOMAIN_NET_PAYLOAD,
     GMOD_DOMAIN_NETWORK_VAR,

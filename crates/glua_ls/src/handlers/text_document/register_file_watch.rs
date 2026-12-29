@@ -1,4 +1,4 @@
-use glua_code_analysis::file_path_to_uri;
+use glua_code_analysis::{file_path_to_uri, is_localization_file};
 use log::{info, warn};
 use lsp_types::{
     ClientCapabilities, DidChangeWatchedFilesParams, DidChangeWatchedFilesRegistrationOptions,
@@ -77,6 +77,10 @@ fn register_files_watch_use_lsp_client(client: &ClientProxy) {
                 glob_pattern: GlobPattern::String("**/gamemodes/*/*.txt".into()),
                 kind: Some(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
             },
+            FileSystemWatcher {
+                glob_pattern: GlobPattern::String(glua_code_analysis::LOCALIZATION_FILES.into()),
+                kind: Some(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
+            },
         ],
     };
 
@@ -124,7 +128,9 @@ fn path_changes(event: &Event) -> Vec<(&PathBuf, FileChangeType)> {
 
 fn is_watched_path(path: &Path) -> bool {
     let text = path.as_os_str().to_string_lossy();
-    WATCH_FILE_EXTENSIONS.iter().any(|ext| text.ends_with(ext)) || is_gamemode_manifest(path)
+    WATCH_FILE_EXTENSIONS.iter().any(|ext| text.ends_with(ext))
+        || is_gamemode_manifest(path)
+        || is_localization_file(path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

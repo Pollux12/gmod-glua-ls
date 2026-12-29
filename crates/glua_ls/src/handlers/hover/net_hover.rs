@@ -418,7 +418,10 @@ fn render_call(entry: &PatternEntry, direction: OpDirection) -> String {
     }
 }
 
-fn render_location_links(analysis: &EmmyLuaAnalysis, locations: &[(FileId, TextRange)]) -> String {
+pub(super) fn render_location_links(
+    analysis: &EmmyLuaAnalysis,
+    locations: &[(FileId, TextRange)],
+) -> String {
     let db = analysis.compilation.get_db();
     let vfs = db.get_vfs();
     let mut shown: Vec<String> = Vec::new();

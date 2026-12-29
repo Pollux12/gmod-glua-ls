@@ -144,6 +144,9 @@ pub struct DbIndex {
     /// The config of each main workspace, which its files are analysed with
     /// in place of `emmyrc`.
     root_emmyrcs: Arc<FxHashMap<WorkspaceId, Arc<Emmyrc>>>,
+    /// The phrases the workspace's localization files define, read when the
+    /// workspace loads.
+    localization_files: Arc<crate::LocalizationFiles>,
     /// Each file's gmod helper scan with its fingerprint when stored.
     helper_scans: CowShards<FileId, (Arc<dyn derivation::DerivedFact>, derivation::Fingerprint)>,
     /// The set of files in `helper_scans`.
@@ -426,6 +429,7 @@ impl DbIndex {
             role_mentions: Default::default(),
             emmyrc: Arc::new(Emmyrc::default()),
             root_emmyrcs: Arc::default(),
+            localization_files: Arc::default(),
             helper_scans: Default::default(),
             helper_scan_files: derivation::SetFingerprint::default(),
             load_scans: Default::default(),
@@ -1782,6 +1786,14 @@ impl DbIndex {
         &self.emmyrc
     }
 
+    pub fn get_localization_files(&self) -> &crate::LocalizationFiles {
+        &self.localization_files
+    }
+
+    pub fn get_localization_files_mut(&mut self) -> &mut crate::LocalizationFiles {
+        Arc::make_mut(&mut self.localization_files)
+    }
+
     /// The config of each workspace with one of its own.
     pub fn get_root_emmyrcs(&self) -> &FxHashMap<WorkspaceId, Arc<Emmyrc>> {
         &self.root_emmyrcs
@@ -1868,6 +1880,7 @@ impl DbIndex {
             role_mentions: self.role_mentions.clone(),
             emmyrc: Arc::clone(&self.emmyrc),
             root_emmyrcs: Arc::clone(&self.root_emmyrcs),
+            localization_files: Arc::clone(&self.localization_files),
             helper_scans: self.helper_scans.clone(),
             helper_scan_files: self.helper_scan_files,
             load_scans: self.load_scans.clone(),
@@ -1904,6 +1917,7 @@ impl DbIndex {
                     vfs: Arc::clone(&self.vfs),
                     emmyrc: Arc::clone(&self.emmyrc),
                     root_emmyrcs: Arc::clone(&self.root_emmyrcs),
+            localization_files: Arc::clone(&self.localization_files),
                     derivations: Arc::clone(&self.derivations),
                     gmod_call_roles: self.gmod_call_roles.clone(),
                     type_structure_revision: self.type_structure_revision,

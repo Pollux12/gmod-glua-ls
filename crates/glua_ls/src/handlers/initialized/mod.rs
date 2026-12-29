@@ -243,11 +243,16 @@ pub async fn init_analysis(
     log::info!("collecting workspace files for initial indexing");
 
     let mut files = Vec::new();
+    let mut localization = Vec::new();
     let mut loaded_paths = HashSet::new();
     let mut canonical_path_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     for (workspace_config, workspace_group) in &workspace_collection_groups {
-        for file in collect_workspace_files(workspace_group, workspace_config.as_ref(), None, None)
-        {
+        for file in collect_workspace_files(
+            workspace_group,
+            workspace_config.as_ref(),
+            Some(vec![glua_code_analysis::LOCALIZATION_FILES.to_owned()]),
+            None,
+        ) {
             let raw_path = PathBuf::from(&file.path);
             let dedup_key = if let Some(cached) = canonical_path_cache.get(&raw_path) {
                 cached.clone()
@@ -262,7 +267,11 @@ pub async fn init_analysis(
                 normalized
             };
             if loaded_paths.insert(dedup_key) {
-                files.push(file.into_tuple());
+                if glua_code_analysis::is_localization_file(std::path::Path::new(&file.path)) {
+                    localization.push(file);
+                } else {
+                    files.push(file.into_tuple());
+                }
             }
         }
     }
@@ -295,6 +304,11 @@ pub async fn init_analysis(
             .iter()
             .flat_map(|(_, workspace_group)| workspace_group),
     );
+    *mut_analysis
+        .compilation
+        .get_db_mut()
+        .get_localization_files_mut() =
+        glua_code_analysis::LocalizationFiles::from_files(localization);
     let applied = mut_analysis.apply_configs(emmyrc.clone(), &workspace_emmyrcs);
     let rebuild = applied.shared.affects_index() || !applied.files.is_empty() || roots_moved;
 
