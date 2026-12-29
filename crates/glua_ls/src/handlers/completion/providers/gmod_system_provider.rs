@@ -6,9 +6,9 @@ use glua_code_analysis::{
     gmod_string_registry, type_is_net_read_op,
 };
 use glua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaComment, LuaCommentOwner, LuaDocTag,
-    LuaDocTagRealm, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr,
-    LuaLocalFuncStat, LuaStringToken,
+    LuaAstNode, LuaAstToken, LuaCallExpr, LuaComment, LuaCommentOwner, LuaDocTag, LuaDocTagRealm,
+    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr, LuaLocalFuncStat,
+    LuaStringToken,
 };
 use lsp_types::{
     Command, CompletionItem, CompletionTextEdit, InsertTextFormat, InsertTextMode, TextEdit,
@@ -19,7 +19,9 @@ use smol_str::SmolStr;
 use crate::handlers::completion::add_completions::CompletionTriggerStatus;
 use crate::handlers::completion::completion_builder::CompletionBuilder;
 use crate::handlers::completion::completion_data::CompletionData;
-use crate::handlers::gmod_registry::{arg_registries, registry_names};
+use crate::handlers::gmod_registry::{
+    arg_registries, has_non_phrase_role, registry_names, string_call_arg,
+};
 use crate::handlers::gmod_string_context::{
     find_call_arg_roles, find_string_call_arg_role, is_hook_name_string_context,
     is_net_message_string_context,
@@ -66,11 +68,7 @@ pub fn add_completion(builder: &mut CompletionBuilder) -> Option<()> {
     }
 
     if let Some(string_token) = completion_string_token(builder)
-        && let Some(literal_expr) = string_token.get_parent::<LuaLiteralExpr>()
-        && let Some(call_expr) = literal_expr
-            .get_parent::<LuaCallArgList>()
-            .and_then(|args| args.get_parent::<LuaCallExpr>())
-        && let Some(arg_index) = literal_arg_index(&call_expr, &literal_expr)
+        && let Some((call_expr, arg_index)) = string_call_arg(&string_token)
         && let Some(text_edit_range) = get_text_edit_range_in_string(builder, string_token)
     {
         let string_added =
@@ -445,17 +443,7 @@ pub(super) fn add_phrase_string_completion_items(builder: &mut CompletionBuilder
     if !string_token.get_value().starts_with('#') {
         return false;
     }
-    if let Some(literal) = string_token.get_parent::<LuaLiteralExpr>()
-        && let Some(call) = literal
-            .get_parent::<LuaCallArgList>()
-            .and_then(|args| args.get_parent::<LuaCallExpr>())
-        && let Some(index) = literal_arg_index(&call, &literal)
-        && (is_net_message_string_context(&builder.semantic_model, &call, index)
-            || is_hook_name_string_context(&builder.semantic_model, &call, index)
-            || arg_registries(&builder.semantic_model, &call, index, true)
-                .iter()
-                .any(|r| r.domain != GMOD_DOMAIN_LOCALIZATION))
-    {
+    if has_non_phrase_role(&builder.semantic_model, &string_token) {
         return false;
     }
     let Some(text_edit_range) = get_text_edit_range_in_string(builder, string_token) else {
@@ -893,13 +881,6 @@ fn is_name_being_completed(
 ) -> bool {
     *file_id == builder.semantic_model.get_file_id()
         && name_range.is_some_and(|range| range.contains_inclusive(builder.position_offset))
-}
-
-fn literal_arg_index(call_expr: &LuaCallExpr, literal_expr: &LuaLiteralExpr) -> Option<usize> {
-    let args_list = call_expr.get_args_list()?;
-    args_list
-        .get_args()
-        .position(|arg| arg.get_position() == literal_expr.get_position())
 }
 
 fn staged_string_call_kind(

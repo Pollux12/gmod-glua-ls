@@ -563,7 +563,10 @@ fake("Hud.Title")"#,
         let (source, pos) = ProviderVirtualWorkspace::handle_file_content(
             r##"language.Add("#hud.title", "Title")
 local label = "#hud.ti<??>tle"
-util.AddNetworkString("#hud.message")"##,
+util.AddNetworkString("#hud.message")
+timer.Create("#hud.title", 1, 1, function() end)
+net.Start(("#hud.title"))
+timer.Remove("#hud.title")"##,
         )
         .unwrap();
         let file = ws.def_file(FONTS, &source);
@@ -581,6 +584,10 @@ util.AddNetworkString("#hud.message")"##,
                 .map(|site| site.range.start.line)
                 .collect::<Vec<_>>(),
             [1]
+        );
+        expect_eq!(
+            completion_labels(&mut ws, r##"net.Start((("#hud.<??>")))"##),
+            ["#hud.message"]
         );
         add_properties(&mut ws, "hud.title=Title");
         expect_eq!(

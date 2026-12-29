@@ -5,16 +5,19 @@
 
 use glua_code_analysis::{
     DbIndex, EmmyLuaAnalysis, GMOD_DOMAIN_LOCALIZATION, GMOD_STRING_REGISTRIES,
-    GmodRegistryDefinition, GmodStringRegistry, LocalizationFilePhrase, SemanticModel,
-    file_path_to_uri, gmod_string_registry, visit_call_arg_roles_from_type,
+    GmodRegistryDefinition, GmodStringRegistry, LocalizationFilePhrase, LuaCompilation,
+    SemanticModel, file_path_to_uri, gmod_string_registry, visit_call_arg_roles_from_type,
 };
 use glua_parser::{
     LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaExpr, LuaLiteralExpr, LuaLiteralToken,
-    LuaStringToken,
+    LuaParenExpr, LuaStringToken,
 };
 use lsp_types::{Location, Position, Range};
 
-use crate::handlers::gmod_string_context::{call_arg_to_param_idx_for_type, find_call_arg_roles};
+use crate::handlers::gmod_string_context::{
+    call_arg_to_param_idx_for_type, find_call_arg_roles, is_hook_name_string_context,
+    is_net_message_string_context,
+};
 
 /// A name a string registry holds, as a string in the source names it.
 pub(crate) struct RegistryName {
@@ -76,10 +79,11 @@ pub(crate) fn registry_name_at(
         })
     };
     in_call.or_else(indexed).or_else(|| {
-        registered(
-            gmod_string_registry(GMOD_DOMAIN_LOCALIZATION)?,
-            value.strip_prefix('#')?.trim(),
-        )
+        let key = value.strip_prefix('#')?.trim();
+        if has_non_phrase_role(semantic_model, string_token) {
+            return None;
+        }
+        registered(gmod_string_registry(GMOD_DOMAIN_LOCALIZATION)?, key)
     })
 }
 
@@ -120,16 +124,26 @@ pub(crate) fn arg_registries(
 }
 
 /// The call `string_token` is an argument of, with the argument's index.
-fn string_call_arg(string_token: &LuaStringToken) -> Option<(LuaCallExpr, usize)> {
-    let literal_expr = string_token.get_parent::<LuaLiteralExpr>()?;
-    let call_expr = literal_expr
-        .get_parent::<LuaCallArgList>()?
-        .get_parent::<LuaCallExpr>()?;
-    let arg_index = call_expr
-        .get_args_list()?
+pub(crate) fn string_call_arg(string_token: &LuaStringToken) -> Option<(LuaCallExpr, usize)> {
+    let mut expr = LuaExpr::LiteralExpr(string_token.get_parent::<LuaLiteralExpr>()?);
+    while let Some(paren) = expr.get_parent::<LuaParenExpr>() {
+        expr = LuaExpr::ParenExpr(paren);
+    }
+    let args = expr.get_parent::<LuaCallArgList>()?;
+    let index = args
         .get_args()
-        .position(|arg| arg.get_position() == literal_expr.get_position())?;
-    Some((call_expr, arg_index))
+        .position(|arg| arg.get_range() == expr.get_range())?;
+    Some((args.get_parent::<LuaCallExpr>()?, index))
+}
+
+pub(crate) fn has_non_phrase_role(model: &SemanticModel, token: &LuaStringToken) -> bool {
+    string_call_arg(token).is_some_and(|(call, index)| {
+        is_net_message_string_context(model, &call, index)
+            || is_hook_name_string_context(model, &call, index)
+            || arg_registries(model, &call, index, true)
+                .iter()
+                .any(|registry| registry.domain != GMOD_DOMAIN_LOCALIZATION)
+    })
 }
 
 /// Where `name` is registered in `registry`, calls first, sorted.
@@ -217,6 +231,7 @@ pub(crate) fn definition_location(
 /// names it: an argument taking a name of the same registry, or a `#phrase`
 /// string for a phrase.
 pub(crate) fn registry_references(
+    compilation: &LuaCompilation,
     semantic_model: &SemanticModel,
     string_token: &LuaStringToken,
     include_declaration: bool,
@@ -252,6 +267,26 @@ pub(crate) fn registry_references(
                     .any(|def| def.file_id == site.file_id && def.name_range == site.value)
             });
         }
+        let mut models = std::collections::HashMap::new();
+        candidates.retain(|site| {
+            let Some(model) = models
+                .entry(site.file_id)
+                .or_insert_with(|| compilation.get_semantic_model(site.file_id))
+            else {
+                return false;
+            };
+            let Some(token) = model
+                .get_root()
+                .syntax()
+                .token_at_offset(site.value.start())
+                .right_biased()
+                .and_then(LuaStringToken::cast)
+            else {
+                return false;
+            };
+            registry_name_at(model, &token)
+                .is_some_and(|name| name.registry.domain == GMOD_DOMAIN_LOCALIZATION)
+        });
         candidates
     } else {
         Vec::new()

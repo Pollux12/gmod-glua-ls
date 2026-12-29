@@ -107,6 +107,7 @@ pub fn search_references(
             }
 
             if let Some(locations) = gmod_registry::registry_references(
+                compilation,
                 semantic_model,
                 &string_token,
                 include_declaration,
