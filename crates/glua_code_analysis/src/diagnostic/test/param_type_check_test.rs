@@ -6585,3 +6585,13 @@ fn undeclared_expected_type_accepts_any_argument() {
         "#,
     ));
 }
+
+#[test]
+fn class_built_on_number_accepts_integers_but_not_strings() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def("---@class STAMP : number\n---@param s STAMP\nfunction Stamp(s) end");
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Stamp(3)"));
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Stamp('a')"));
+}

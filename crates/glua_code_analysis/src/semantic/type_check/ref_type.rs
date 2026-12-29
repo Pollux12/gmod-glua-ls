@@ -345,6 +345,13 @@ fn check_ref_class(
                 if source_id == &base_type_id
                     || is_sub_type_of(context.db, &base_type_id, source_id)
                     || is_sub_type_of(context.db, source_id, &base_type_id)
+                    // An integer is a value of a class built on `number`.
+                    || (base_type_id == LuaTypeDeclId::global("integer")
+                        && is_sub_type_of(
+                            context.db,
+                            source_id,
+                            &LuaTypeDeclId::global("number"),
+                        ))
                 {
                     Ok(())
                 } else {
