@@ -328,6 +328,18 @@ mod test {
         ));
     }
 
+    #[test]
+    fn a_named_field_written_to_a_list_literal_is_defined() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            "local list = {1, 2} list.count = 2 print(list.count)",
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            "local list = {1, 2} list.count = 2 print(list.missing)",
+        ));
+    }
 
     #[test]
     fn returned_empty_table_accepts_numeric_access() {

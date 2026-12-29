@@ -530,7 +530,7 @@ fn check_index_expr(
         && db
             .get_dynamic_field_index()
             .has_unattributed_field(&field_name)
-        && is_shapeless_table_const(db, &prefix_typ)
+        && is_shapeless_table(db, &prefix_typ)
     {
         return Some(());
     }
@@ -2985,29 +2985,28 @@ fn if_body_has_return(if_stat: &LuaIfStat) -> bool {
     false
 }
 
-/// A table literal with no members and no dynamic fields at all: nothing
-/// whatsoever is known about its shape.
-fn is_shapeless_table_const(db: &DbIndex, typ: &LuaType) -> bool {
+/// A table whose type can name none of its fields: a literal with no members
+/// and no dynamic fields at all, or a positional literal, whose type holds only
+/// its elements.
+fn is_shapeless_table(db: &DbIndex, typ: &LuaType) -> bool {
     // A composite of literals is shapeless only when every component is — a
     // single shaped arm means the value can carry the field concretely.
     match typ {
         LuaType::Union(union) => {
             return union
                 .types()
-                .all(|t| t.is_nil() || is_shapeless_table_const(db, t));
+                .all(|t| t.is_nil() || is_shapeless_table(db, t));
         }
         LuaType::MergedTable(merged) => {
-            return merged
-                .get_types()
-                .iter()
-                .all(|t| is_shapeless_table_const(db, t));
+            return merged.get_types().iter().all(|t| is_shapeless_table(db, t));
         }
         LuaType::MultiLineUnion(union) => {
             return union
                 .get_unions()
                 .iter()
-                .all(|(t, _)| is_shapeless_table_const(db, t));
+                .all(|(t, _)| is_shapeless_table(db, t));
         }
+        LuaType::Tuple(tuple) => return tuple.is_infer_resolve(),
         _ => {}
     }
 
