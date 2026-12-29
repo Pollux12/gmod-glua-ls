@@ -639,8 +639,9 @@ fn check_ref_type_compact_tuple(
         }
         let element = match &key {
             // Array indices start at 1 in Lua, so an array parsed as a tuple also starts at 1
-            LuaMemberKey::Integer(index) => usize::try_from(*index - 1)
-                .ok()
+            LuaMemberKey::Integer(index) => index
+                .checked_sub(1)
+                .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| tuple_types.get(index)),
             LuaMemberKey::ExprType(typ) if matches!(typ.as_ref(), LuaType::Integer) => {
                 has_positional = true;
