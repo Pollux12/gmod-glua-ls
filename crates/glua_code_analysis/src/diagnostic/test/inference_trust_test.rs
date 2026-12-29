@@ -1173,7 +1173,7 @@ end"
             let severity = if expected == DiagnosticCode::InferUnknown {
                 lsp_types::DiagnosticSeverity::HINT
             } else {
-                lsp_types::DiagnosticSeverity::WARNING
+                lsp_types::DiagnosticSeverity::INFORMATION
             };
             assert_eq!(at_read[0].severity, Some(severity));
             let unexpected = if expected == DiagnosticCode::InferUnknown {
@@ -1229,7 +1229,7 @@ end"
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(
             found[0].severity,
-            Some(lsp_types::DiagnosticSeverity::WARNING)
+            Some(lsp_types::DiagnosticSeverity::INFORMATION)
         );
 
         let mut config = Emmyrc::default();

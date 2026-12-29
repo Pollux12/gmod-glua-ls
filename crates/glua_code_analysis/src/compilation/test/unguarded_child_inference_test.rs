@@ -1252,7 +1252,7 @@ mod test {
             assert_eq!(
                 diagnostic_count(&mut ws, file_id, DiagnosticCode::InferUnguardedChild),
                 1,
-                "nullable parent {parent_type} should keep the unguarded-child warning"
+                "nullable parent {parent_type} should keep the unguarded-child diagnostic"
             );
         }
     }
@@ -4682,7 +4682,7 @@ mod panel_receiver_provenance_test {
     }
 
     #[test]
-    fn explicit_panel_locals_parameters_factories_and_casts_keep_warnings() {
+    fn explicit_panel_locals_parameters_factories_and_casts_use_default_severity() {
         for body in [
             "---@type Panel\nlocal panel\npanel:Layout()",
             "---@param panel Panel\nlocal function use(panel) panel:Layout() end",
@@ -4704,14 +4704,14 @@ mod panel_receiver_provenance_test {
             );
             assert_eq!(
                 severities(&mut ws, id),
-                vec![Some(DiagnosticSeverity::WARNING)],
+                vec![Some(DiagnosticSeverity::INFORMATION)],
                 "{body}"
             );
         }
     }
 
     #[test]
-    fn explicit_panel_field_casts_and_assignments_keep_warnings() {
+    fn explicit_panel_field_casts_and_assignments_use_default_severity() {
         for body in [
             "---@cast tab.ContentPanel Panel\ntab.ContentPanel:Layout()",
             "tab.ContentPanel = panel\ntab.ContentPanel:Layout()",
@@ -4731,7 +4731,7 @@ mod panel_receiver_provenance_test {
             );
             assert_eq!(
                 severities(&mut ws, id),
-                vec![Some(DiagnosticSeverity::WARNING)],
+                vec![Some(DiagnosticSeverity::INFORMATION)],
                 "{body}"
             );
         }
@@ -4841,7 +4841,7 @@ mod panel_receiver_provenance_test {
     }
 
     #[test]
-    fn broad_non_panel_contracts_keep_warnings() {
+    fn broad_non_panel_contracts_use_default_severity() {
         let mut ws = workspace();
         ws.def_file(
             "lua/annotations/non_panel_contract.lua",
@@ -4866,7 +4866,7 @@ mod panel_receiver_provenance_test {
         );
         assert_eq!(
             severities(&mut ws, id),
-            vec![Some(DiagnosticSeverity::WARNING)]
+            vec![Some(DiagnosticSeverity::INFORMATION)]
         );
     }
 

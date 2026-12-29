@@ -189,7 +189,7 @@ pub fn get_default_severity(code: DiagnosticCode) -> DiagnosticSeverity {
         DiagnosticCode::PreferredLocalAlias => DiagnosticSeverity::HINT,
         DiagnosticCode::CallNonCallable => DiagnosticSeverity::WARNING,
         DiagnosticCode::InferUnknown => DiagnosticSeverity::HINT,
-        DiagnosticCode::InferUnguardedChild => DiagnosticSeverity::WARNING,
+        DiagnosticCode::InferUnguardedChild => DiagnosticSeverity::INFORMATION,
         DiagnosticCode::NeedCheckNil => DiagnosticSeverity::HINT,
         DiagnosticCode::UncheckedNilAccess => DiagnosticSeverity::WARNING,
         DiagnosticCode::GenericConstraintMismatch => DiagnosticSeverity::INFORMATION,
@@ -398,7 +398,7 @@ mod tests {
         );
         assert_that!(
             get_default_severity(DiagnosticCode::InferUnguardedChild),
-            eq(DiagnosticSeverity::WARNING)
+            eq(DiagnosticSeverity::INFORMATION)
         );
         assert!(is_code_default_enable(&DiagnosticCode::InferUnknown, level));
         assert!(is_code_default_enable(
