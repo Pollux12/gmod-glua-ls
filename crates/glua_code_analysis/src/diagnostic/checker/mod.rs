@@ -826,7 +826,9 @@ impl<'a> DiagnosticContext<'a> {
     fn should_report_diagnostic(&self, code: &DiagnosticCode, range: &TextRange) -> bool {
         let diagnostic_index = self.get_db().get_diagnostic_index();
 
-        !diagnostic_index.is_file_diagnostic_code_disabled(&self.get_file_id(), code, range)
+        let file_id = self.get_file_id();
+        !std::iter::successors(Some(*code), |code| code.broader_code())
+            .any(|code| diagnostic_index.is_file_diagnostic_code_disabled(&file_id, &code, range))
     }
 
     fn get_severity(&self, code: DiagnosticCode) -> Option<DiagnosticSeverity> {
@@ -908,8 +910,17 @@ impl<'a> DiagnosticContext<'a> {
             return false;
         }
 
+        let broader = code.broader_code();
+        if broader.is_some_and(|broader| diagnostic_index.is_file_disabled(&file_id, &broader)) {
+            return false;
+        }
+
         if self.config.workspace_enabled.contains(code) {
             return true;
+        }
+
+        if broader.is_some_and(|broader| self.config.workspace_disabled.contains(&broader)) {
+            return false;
         }
 
         is_code_default_enable(code, self.config.level)

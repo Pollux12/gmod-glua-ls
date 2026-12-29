@@ -250,6 +250,15 @@ pub fn is_code_default_enable(code: &DiagnosticCode, level: LuaLanguageLevel) ->
 }
 
 impl DiagnosticCode {
+    /// The code whose suppression also covers this one, being the same finding
+    /// at another severity.
+    pub fn broader_code(self) -> Option<Self> {
+        match self {
+            DiagnosticCode::UndefinedGlobalAssignment => Some(DiagnosticCode::UndefinedGlobal),
+            _ => None,
+        }
+    }
+
     pub fn from_name_or_legacy(name: &str) -> Self {
         match name {
             "gmod-realm-misuse" => DiagnosticCode::GmodRealmMismatch,
