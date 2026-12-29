@@ -12,7 +12,7 @@ use crate::{
         infer::{
             InferFailReason, InferResult,
             infer_index::{get_index_expr_var_ref_id, infer_index_expr},
-            narrow::{infer_expr_narrow_type, remove_false_or_nil},
+            narrow::{infer_expr_narrow_type, realm_condition_never_holds, remove_false_or_nil},
         },
         resolve_global_decl_id, unwrap_paren_to_name_expr,
     },
@@ -123,6 +123,16 @@ pub fn special_or_rule(
     {
         let narrowed = remove_false_or_nil(left_type.clone());
         return Some(narrowed);
+    }
+
+    if let LuaExpr::BinaryExpr(and_expr) = &left_expr
+        && and_expr
+            .get_op_token()
+            .is_some_and(|token| token.get_op() == glua_parser::BinaryOperator::OpAnd)
+        && let Some((condition, _)) = and_expr.get_exprs()
+        && realm_condition_never_holds(db, cache.get_file_id(), &condition)
+    {
+        return Some(right_type.clone());
     }
 
     // `c and a or b` with an always-truthy `a` yields `a` or `b` when `c` may go either way.

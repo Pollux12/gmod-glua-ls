@@ -2059,6 +2059,21 @@ fn get_type_under_condition_realm(
     }
 }
 
+/// Whether `condition` is a realm test the code at its position never passes.
+pub(crate) fn realm_condition_never_holds(
+    db: &DbIndex,
+    file_id: FileId,
+    condition: &LuaExpr,
+) -> bool {
+    db.get_emmyrc().gmod.enabled
+        && realm_from_condition(condition).is_some_and(|proven| {
+            let path_realm = db
+                .get_gmod_infer_index()
+                .get_realm_at_offset(&file_id, condition.get_position());
+            narrow_path_realm(path_realm, proven).is_none()
+        })
+}
+
 fn condition_outcome_realm(condition: &LuaExpr, outcome: InferConditionFlow) -> Option<GmodRealm> {
     let realm = realm_from_condition(condition)?;
     match outcome {

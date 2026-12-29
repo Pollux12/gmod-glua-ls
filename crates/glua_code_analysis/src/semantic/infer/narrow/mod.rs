@@ -22,10 +22,10 @@ pub(crate) use condition_flow::{
 };
 pub(crate) use get_type_at_cast_flow::apply_cast;
 pub use get_type_at_cast_flow::get_type_at_call_expr_inline_cast;
-pub(crate) use get_type_at_flow::type_returns_never;
 pub use get_type_at_flow::{
     explicit_param_string_default_reaches_flow, inferred_string_default_reaches_flow,
 };
+pub(crate) use get_type_at_flow::{realm_condition_never_holds, type_returns_never};
 use glua_parser::{
     LuaAstNode, LuaAstToken, LuaChunk, LuaClosureExpr, LuaExpr, LuaSyntaxId, LuaTokenKind,
 };

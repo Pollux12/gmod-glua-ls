@@ -605,6 +605,32 @@ mod test {
     /// Calling a module whose `__call` metamethod takes the module first
     /// passes the arguments after it: the module is not the first argument.
     #[test]
+    fn a_realm_test_that_never_holds_picks_the_fallback() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = crate::Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def(
+            "---@meta\n---@type integer\nFLAG_A = 1\n---@type integer\nFLAG_B = 2\n---@param flags integer[]\nfunction takes_flags(flags) end\n",
+        );
+        for (path, condition) in [
+            ("lua/autorun/client/flags.lua", "SERVER"),
+            ("lua/autorun/server/flags.lua", "CLIENT"),
+        ] {
+            assert!(ws.check_file_for(
+                DiagnosticCode::ParamTypeMismatch,
+                path,
+                &format!("takes_flags({condition} and {{FLAG_A}} or {{FLAG_A, FLAG_B}})"),
+            ));
+            assert!(!ws.check_file_for(
+                DiagnosticCode::ParamTypeMismatch,
+                path,
+                &format!("takes_flags({condition} and {{FLAG_A}} or {{\"a\"}})"),
+            ));
+        }
+    }
+
+    #[test]
     fn a_callable_module_checks_its_arguments_against_the_call_operator() {
         let mut ws = VirtualWorkspace::new();
 
