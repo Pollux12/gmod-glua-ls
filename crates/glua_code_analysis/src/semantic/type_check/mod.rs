@@ -49,6 +49,13 @@ fn is_assignment_added_member(db: &DbIndex, property_owner_id: Option<&LuaSemant
         .is_some_and(crate::LuaMember::is_assignment_define)
 }
 
+/// A computed key some write adds to a class, as in `Meta[name] = fn`, names no
+/// member the class can require or type.
+fn is_added_computed_member(db: &DbIndex, member: &crate::LuaMemberInfo) -> bool {
+    matches!(member.key, crate::LuaMemberKey::ExprType(_))
+        && is_assignment_added_member(db, member.property_owner_id.as_ref())
+}
+
 /// Whether a literal that omits this member fails to satisfy the type.
 ///
 /// Three things excuse an omission, and they are all exemptions from the same

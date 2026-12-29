@@ -16,9 +16,9 @@ use crate::{
 };
 
 use super::{
-    TypeCheckResult, check_general_type_compact, is_structural_method_member, is_sub_type_of,
-    member_is_required, sub_type::get_base_type_id, type_check_fail_reason::TypeCheckFailReason,
-    type_check_guard::TypeCheckGuard,
+    TypeCheckResult, check_general_type_compact, is_added_computed_member,
+    is_structural_method_member, is_sub_type_of, member_is_required, sub_type::get_base_type_id,
+    type_check_fail_reason::TypeCheckFailReason, type_check_guard::TypeCheckGuard,
 };
 
 const GMOD_NULL_TYPE_NAME: &str = "NULL";
@@ -376,7 +376,8 @@ fn check_ref_type_compact_table_generic(
     };
     let mut checked_keys = HashSet::default();
     for source_member in source_members {
-        if !checked_keys.insert(source_member.key.clone())
+        if is_added_computed_member(context.db, &source_member)
+            || !checked_keys.insert(source_member.key.clone())
             || is_structural_method_member(source_member.feature)
         {
             continue;
@@ -433,13 +434,13 @@ fn check_ref_type_compact_table(
 
     let mut checked_keys = HashSet::default();
     for source_member in source_type_members {
+        if is_added_computed_member(context.db, &source_member)
+            || !checked_keys.insert(source_member.key.clone())
+            || is_structural_method_member(source_member.feature)
+        {
+            continue;
+        }
         let key = source_member.key;
-        if !checked_keys.insert(key.clone()) {
-            continue;
-        }
-        if is_structural_method_member(source_member.feature) {
-            continue;
-        }
 
         let mut source_member_type = source_member.typ;
         if let Some(LuaSemanticDeclId::Member(source_member_id)) =
@@ -540,13 +541,13 @@ fn check_ref_type_compact_object(
 
     let mut checked_keys = HashSet::default();
     for source_member in source_type_members {
+        if is_added_computed_member(context.db, &source_member)
+            || !checked_keys.insert(source_member.key.clone())
+            || is_structural_method_member(source_member.feature)
+        {
+            continue;
+        }
         let key = source_member.key;
-        if !checked_keys.insert(key.clone()) {
-            continue;
-        }
-        if is_structural_method_member(source_member.feature) {
-            continue;
-        }
         let property_owner_id = source_member.property_owner_id;
         let source_member_type = source_member.typ;
 

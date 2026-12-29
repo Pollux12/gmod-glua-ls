@@ -6497,3 +6497,23 @@ fn a_table_filled_at_computed_positions_is_a_list() {
         );
     }
 }
+
+#[test]
+fn a_computed_key_written_to_a_class_does_not_constrain_a_table_passed_as_it() {
+    let mut ws = crate::VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@type string
+        Name = nil
+        ---@class Detoured
+        Detoured = {}
+        Detoured[Name] = function(self, value) end
+        ---@param value Detoured
+        function UseDetoured(value) end
+        "#,
+    );
+    assert!(ws.check_code_for(
+        crate::DiagnosticCode::ParamTypeMismatch,
+        "local part = {} part[Name] = 'x' UseDetoured(part)",
+    ));
+}
