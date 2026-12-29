@@ -54,11 +54,18 @@ impl<'a> LuaParser<'a> {
     pub fn parse_shared(shared_text: Arc<String>, config: ParserConfig) -> LuaSyntaxTree {
         let text = shared_text.as_str();
         let mut errors: Vec<LuaParseError> = Vec::new();
-        let tokens = {
+        let mut tokens = {
             let mut lexer =
                 LuaLexer::new(Reader::new(text), config.lexer_config(), Some(&mut errors));
             lexer.tokenize()
         };
+        // `goto` is a name everywhere but in front of a label: the statement
+        // parser promotes it back.
+        for token in &mut tokens {
+            if token.kind == LuaTokenKind::TkGoto {
+                token.kind = LuaTokenKind::TkName;
+            }
+        }
 
         let event_capacity = tokens.len().saturating_mul(2);
         let mut parser = LuaParser {
