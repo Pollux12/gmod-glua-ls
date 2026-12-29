@@ -1986,4 +1986,35 @@ local value = receiver.value
 
         assert_eq!(tags, Some(1));
     }
+
+    #[test]
+    fn doc_tag_trailing_an_opening_line_describes_it() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::AnnotationUsageError,
+            r#"
+            ---@class TraceResult
+            ---@field Hit boolean
+
+            local function can(p) ---@return boolean
+                return p
+            end
+
+            local tr = { ---@type TraceResult
+            }
+
+            a = can(1)
+            b = tr
+            "#,
+        ));
+        assert_eq!(ws.expr_ty("a"), ws.ty("boolean"));
+        assert_eq!(ws.expr_ty("b"), ws.ty("TraceResult"));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::AnnotationUsageError,
+            r#"
+            print({ ---@type TraceResult
+            })
+            "#,
+        ));
+    }
 }
