@@ -919,7 +919,11 @@ fn resolve_member_candidate_realms(
     let index_key = index_expr.get_index_key()?;
     let member_key = semantic_model.get_member_key(&index_key)?;
     let owner_expr = index_expr.get_prefix_expr()?;
-    let include_inherited_members = is_gmod_baseclass_receiver(semantic_model, &owner_expr);
+    let include_inherited_members = crate::semantic::holds_base_class_table(
+        semantic_model.get_db(),
+        semantic_model.get_file_id(),
+        &owner_expr,
+    );
 
     // Infer the owner type — this is memoized by syntax ID in LuaInferCache, so
     // repeated calls on the same expression node are O(1) after the first.
@@ -996,27 +1000,6 @@ fn resolve_member_candidate_realms(
 
     member_realms_cache.insert(cache_key, realms.clone());
     Some(realms)
-}
-
-fn is_gmod_baseclass_receiver(semantic_model: &SemanticModel, owner_expr: &LuaExpr) -> bool {
-    if !semantic_model.get_db().get_emmyrc().gmod.enabled {
-        return false;
-    }
-
-    let Some(index_expr) = LuaIndexExpr::cast(owner_expr.syntax().clone()) else {
-        return false;
-    };
-    if !matches!(
-        index_expr.get_index_key(),
-        Some(LuaIndexKey::Name(name)) if name.get_name_text() == "BaseClass"
-    ) {
-        return false;
-    }
-
-    matches!(
-        index_expr.get_prefix_expr(),
-        Some(LuaExpr::NameExpr(name)) if name.get_name_text().as_deref() == Some("self")
-    )
 }
 
 fn resolve_decl_realm(

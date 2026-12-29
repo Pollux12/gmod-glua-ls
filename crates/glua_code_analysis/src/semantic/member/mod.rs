@@ -1213,6 +1213,38 @@ impl DynamicFieldAccess {
     }
 }
 
+/// Whether `expr` is the `BaseClass` of a scripted class, a `DEFINE_BASECLASS`
+/// local or a `BaseClass` field: the base's own table, never a subtype of it.
+pub(crate) fn holds_base_class_table(
+    db: &DbIndex,
+    file_id: FileId,
+    expr: &glua_parser::LuaExpr,
+) -> bool {
+    use glua_parser::{LuaAstNode, LuaExpr, LuaIndexKey};
+
+    match expr {
+        LuaExpr::NameExpr(name) => {
+            name.get_name_text().as_deref() == Some("BaseClass")
+                && db
+                    .get_reference_index()
+                    .get_local_reference(&file_id)
+                    .and_then(|references| references.get_decl_id(&name.get_range()))
+                    .is_some_and(|decl_id| is_base_class_local(db, &decl_id))
+        }
+        LuaExpr::IndexExpr(index) => matches!(
+            index.get_index_key(),
+            Some(LuaIndexKey::Name(name)) if name.get_name_text() == "BaseClass"
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_base_class_local(db: &DbIndex, decl_id: &crate::LuaDeclId) -> bool {
+    db.get_decl_index()
+        .get_decl(decl_id)
+        .is_some_and(|decl| decl.is_macro_local())
+}
+
 pub(crate) fn resolve_dynamic_field_member(
     db: &DbIndex,
     cache: &mut LuaInferCache,

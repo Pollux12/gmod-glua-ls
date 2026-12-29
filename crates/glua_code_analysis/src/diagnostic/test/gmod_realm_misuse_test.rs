@@ -1594,6 +1594,47 @@ mod tests {
             "Expected inherited shared Think to suppress the client override mismatch, got: {diagnostics:?}"
         );
     }
+
+    #[gtest]
+    fn a_define_baseclass_call_sees_the_shared_method_the_named_base_inherits() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_gmod_call_arg_builtins();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatchHeuristic);
+        ws.def_file(
+            "lua/entities/root_entity/shared.lua",
+            "function ENT:Think() end",
+        );
+        ws.def_file(
+            "lua/entities/middle_entity/shared.lua",
+            r#"
+            DEFINE_BASECLASS("root_entity")
+            if CLIENT then
+                function ENT:Think() end
+                function ENT:DrawExtra() end
+            end
+            "#,
+        );
+        let leaf = ws.def_file(
+            "lua/entities/leaf_entity/init.lua",
+            r#"
+            DEFINE_BASECLASS("middle_entity")
+            function ENT:Think()
+                BaseClass.Think(self)
+                BaseClass.DrawExtra(self)
+            end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[leaf]);
+        let lines = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.range_start_line)
+            .collect::<Vec<_>>();
+        assert_that!(lines, eq(&vec![4]), "{diagnostics:?}");
+    }
+
     /// Realm reports for a client `source` beside a server `ENT:ServerPos` and `ServerOnlyApi`.
     fn guarded_call_realm_reports(source: &str) -> Vec<lsp_types::Diagnostic> {
         let mut ws = VirtualWorkspace::new();

@@ -97,7 +97,10 @@ pub(crate) use member::{MetatableIndexField, find_metatable_index_field};
 pub(crate) use member::{
     cached_visible_super_types, visible_super_types_in_workspace_for_file_at_offset,
 };
-pub(crate) use member::{dynamic_field_type_without, resolve_dynamic_field_member};
+pub(crate) use member::{
+    dynamic_field_type_without, holds_base_class_table, is_base_class_local,
+    resolve_dynamic_field_member,
+};
 pub(crate) use member::{has_owner_raw_member_with_realm, infer_owner_raw_member_type_with_realm};
 pub(crate) use nullable::is_nullable;
 use reference::is_reference_to;

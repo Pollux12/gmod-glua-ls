@@ -5147,6 +5147,58 @@ mod define_baseclass_local_test {
 
         assert_eq!(types, ["base_glide", "base_glide", "1"]);
     }
+
+    /// Neither form of `BaseClass` can hold the sibling that defines the member.
+    #[test]
+    fn a_member_only_a_sibling_defines_is_undefined_on_baseclass() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_gmod_call_arg_builtins();
+        ws.def_file(
+            "lua/entities/base_wire/shared.lua",
+            "function ENT:Shared() end",
+        );
+        ws.def_file(
+            "lua/entities/wire_cpu/shared.lua",
+            r#"
+            DEFINE_BASECLASS("base_wire")
+            ENT.Base = "base_wire"
+            function ENT:Special(fullUpdate) end
+            function ENT:Hook()
+                self.Shared = function(ent, extra) end
+            end
+            "#,
+        );
+        let light = ws.def_file(
+            "lua/entities/wire_light/shared.lua",
+            r#"
+            DEFINE_BASECLASS("base_wire")
+            ENT.Base = "base_wire"
+            function ENT:Go()
+                BaseClass.Shared(self)
+                BaseClass.Special(self)
+                self.BaseClass.Special(self)
+            end
+            "#,
+        );
+
+        let mut reports = ws
+            .analysis
+            .diagnose_file(light, tokio_util::sync::CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|report| {
+                report
+                    .severity
+                    .is_some_and(|severity| severity <= lsp_types::DiagnosticSeverity::INFORMATION)
+            })
+            .map(|report| (report.range.start.line, report.message.trim().to_string()))
+            .collect::<Vec<_>>();
+        reports.sort();
+        assert_eq!(
+            reports,
+            [5, 6].map(|line| (line, "Undefined field `Special`.".to_string()))
+        );
+    }
 }
 
 #[cfg(test)]

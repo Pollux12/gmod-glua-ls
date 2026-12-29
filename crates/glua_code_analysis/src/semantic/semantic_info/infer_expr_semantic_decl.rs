@@ -11,8 +11,8 @@ use crate::{
     db_index::CallerSite,
     semantic::{
         member::{
-            filling_tables, get_buildin_type_map_type_id, resolve_dynamic_field_member,
-            resolve_inherited_dynamic_field_member,
+            filling_tables, get_buildin_type_map_type_id, holds_base_class_table,
+            resolve_dynamic_field_member, resolve_inherited_dynamic_field_member,
         },
         semantic_info::resolve_global_decl_id,
     },
@@ -271,7 +271,12 @@ fn infer_index_expr_semantic_decl(
         Ok(key) => key,
         Err(reason) => return terminal(reason),
     };
-    let Some(next_guard) = semantic_guard.next_level() else {
+    let next_guard = if holds_base_class_table(db, cache.get_file_id(), &prefix_expr) {
+        semantic_guard.next_super_level()
+    } else {
+        semantic_guard.next_level()
+    };
+    let Some(next_guard) = next_guard else {
         return Ok(None);
     };
     let resolved = infer_member_semantic_decl_by_member_key(

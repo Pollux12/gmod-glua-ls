@@ -54,6 +54,7 @@ use crate::{
         member::filling_tables,
         member::find_members_with_key,
         member::get_buildin_type_map_type_id,
+        member::holds_base_class_table,
         member::infer_owner_raw_member_type_with_realm_cached,
         member::intersect_member_types,
         member::legacy_field_guarantees_present_for_prefix,
@@ -1385,7 +1386,12 @@ fn infer_member_query_uncached(
     prefix_type: &LuaType,
     index_expr: LuaIndexMemberExpr,
 ) -> InferResult {
-    let mut table_member_lookup_guard = TableMemberLookupGuard::default();
+    let mut table_member_lookup_guard = TableMemberLookupGuard {
+        inherited: index_expr
+            .get_prefix_expr()
+            .is_some_and(|prefix| holds_base_class_table(db, cache.get_file_id(), &prefix)),
+        ..Default::default()
+    };
     let member_type = infer_member_by_member_key_with_table_guard(
         db,
         cache,
