@@ -736,7 +736,11 @@ fn resolve_callee_realms(
 
     let semantic_decl = semantic_model.find_decl(
         NodeOrToken::Node(prefix_expr.syntax().clone()),
-        SemanticDeclLevel::default(),
+        if is_bare_name_call {
+            SemanticDeclLevel::TraceLocalAliases
+        } else {
+            SemanticDeclLevel::default()
+        },
     );
 
     // Check file-local cache first for bare declarations. Member calls are
@@ -775,7 +779,6 @@ fn resolve_callee_realms(
             for realm in resolve_global_name_candidate_realms(
                 context,
                 semantic_model,
-                &prefix_expr,
                 decl,
                 decl_realm_cache,
                 precomputed_callee_realms,
@@ -855,7 +858,6 @@ fn has_known_compatible_realm(call_realm: ResolvedRealm, callee_realms: &[Resolv
 fn resolve_global_name_candidate_realms(
     context: &DiagnosticContext,
     semantic_model: &SemanticModel,
-    prefix_expr: &LuaExpr,
     semantic_decl: &LuaSemanticDeclId,
     decl_realm_cache: &mut DeclRealmCache,
     precomputed_callee_realms: Option<CalleeRealms<'_>>,
@@ -870,15 +872,8 @@ fn resolve_global_name_candidate_realms(
         return Vec::new();
     }
 
-    let LuaExpr::NameExpr(name_expr) = prefix_expr else {
-        return Vec::new();
-    };
-    let Some(name) = name_expr.get_name_text() else {
-        return Vec::new();
-    };
-
     let mut realms = Vec::new();
-    let member_key = LuaMemberKey::name(name);
+    let member_key = LuaMemberKey::name(decl.get_name());
     if let Some(member_infos) =
         semantic_model.get_member_info_with_key(&LuaType::Global, member_key, true)
     {

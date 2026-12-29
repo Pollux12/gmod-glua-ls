@@ -614,6 +614,73 @@ mod tests {
     }
 
     #[gtest]
+    fn shared_library_global_survives_client_override_through_local_alias() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join("library"));
+        ws.def_file(
+            "library/Global.include.lua",
+            r#"
+                ---@realm shared
+                ---@realm menu
+                ---@[call_arg("gmod.load", "include")]
+                function include(fileName) end
+            "#,
+        );
+        ws.def_file(
+            "addons/pac3/lua/autorun/pac_restart.lua",
+            r#"
+                if SERVER then return end
+                function _G.Reload()
+                    local old_include = _G.include
+                    local function include(path, ...) return old_include(path, ...) end
+                    _G.include = include
+                    _G.include = old_include
+                end
+            "#,
+        );
+        let loader = ws.def_file(
+            "addons/derma_creator/lua/derma_creator/loader.lua",
+            r#"
+                local include = include
+                local runFile = include
+                local function load(path)
+                    if SERVER then
+                        runFile(path)
+                        include(path)
+                    end
+                end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[loader]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn client_local_shadow_does_not_inherit_the_shared_global_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        ws.def_file("lua/autorun/sh_api.lua", "function RunFile(path) end");
+        let loader = ws.def_file(
+            "lua/autorun/sh_loader.lua",
+            r#"
+                ---@realm client
+                local function RunFile(path) end
+                if SERVER then RunFile("test.lua") end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[loader]);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[gtest]
     fn test_client_global_call_falls_back_to_library_shared_decl_when_main_is_server_only() {
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = Emmyrc::default();
