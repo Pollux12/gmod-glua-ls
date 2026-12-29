@@ -6,7 +6,8 @@ pub(crate) use infer_array::{check_index_in_range, check_iter_var_range};
 
 use glua_parser::{
     LuaAstNode, LuaBlock, LuaCallExpr, LuaChunk, LuaClosureExpr, LuaExpr, LuaForStat, LuaIndexExpr,
-    LuaIndexKey, LuaIndexMemberExpr, LuaLocalStat, LuaNameExpr, LuaStat, NumberResult, PathTrait,
+    LuaIndexKey, LuaIndexMemberExpr, LuaLocalStat, LuaNameExpr, LuaStat, LuaTableExpr,
+    NumberResult, PathTrait,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -2852,13 +2853,17 @@ fn infer_table_member_owner(
                 );
             }
 
-            if is_dynamic_expr_key_without_table_data(
-                db,
-                &owner,
-                &inst,
-                &key,
-                source_min_position.as_ref(),
-            ) {
+            let inserted_by_call =
+                is_element_inserted_by_call(db, &owner, &inst, &key, source_min_position.as_ref());
+            if inserted_by_call
+                || is_dynamic_expr_key_without_table_data(
+                    db,
+                    &owner,
+                    &inst,
+                    &key,
+                    source_min_position.as_ref(),
+                )
+            {
                 if is_dynamic_index_proven_in_range(db, cache, &index_expr, &index_key) {
                     // Presence is proven, the element type is not.
                     return Ok(LuaType::Unknown);
@@ -2878,6 +2883,9 @@ fn infer_table_member_owner(
                 }
                 if cache.phase_is_force() && !crate::semantic::infer::floors_unsettled(db, cache) {
                     return Err(InferFailReason::FieldNotFound);
+                }
+                if inserted_by_call {
+                    return Ok(LuaType::Unknown);
                 }
                 return Ok(empty_table_dynamic_access_type(
                     db,
@@ -3707,6 +3715,75 @@ fn is_dynamic_expr_key_without_table_data(
 ) -> bool {
     matches!(key, LuaMemberKey::ExprType(_))
         && table_const_has_no_specific_data(db, owner, inst, source_min_position)
+}
+
+/// Whether `key` is an element of a local's table literal whose elements come
+/// from `table.insert` calls, which leave no writer of their own.
+fn is_element_inserted_by_call(
+    db: &DbIndex,
+    owner: &LuaMemberOwner,
+    inst: &InFiled<TextRange>,
+    key: &LuaMemberKey,
+    source_min_position: Option<&InFiled<TextSize>>,
+) -> bool {
+    matches!(key, LuaMemberKey::Integer(_))
+        && table_const_has_no_specific_data(db, owner, inst, source_min_position)
+        && local_of_table_literal(db, inst)
+            .and_then(|decl_id| db.get_reference_index().decl_references(&decl_id))
+            .is_some_and(|references| {
+                references
+                    .cells
+                    .iter()
+                    .any(|cell| is_table_insert_target(db, inst.file_id, cell.range))
+            })
+}
+
+/// The local whose declaration builds the table literal `table`.
+fn local_of_table_literal(db: &DbIndex, table: &InFiled<TextRange>) -> Option<LuaDeclId> {
+    let root = db
+        .get_vfs()
+        .syntax_tree_around(&table.file_id, table.value)?
+        .get_red_root();
+    let literal = root
+        .token_at_offset(table.value.start())
+        .right_biased()?
+        .parent_ancestors()
+        .find_map(LuaTableExpr::cast)
+        .filter(|literal| literal.get_range() == table.value)?;
+    let local_stat = LuaLocalStat::cast(literal.syntax().parent()?)?;
+    let slot = local_stat
+        .get_value_exprs()
+        .position(|value| value.syntax() == literal.syntax())?;
+    let name = local_stat.get_local_name_list().nth(slot)?;
+    Some(LuaDeclId::new(table.file_id, name.get_position()))
+}
+
+/// Whether the name read at `range` is the table a `table.insert` call fills.
+fn is_table_insert_target(db: &DbIndex, file_id: FileId, range: TextRange) -> bool {
+    db.get_vfs()
+        .syntax_tree_at_statement(&file_id, range)
+        .and_then(|tree| {
+            let call = tree
+                .get_red_root()
+                .covering_element(range)
+                .ancestors()
+                .find_map(LuaCallExpr::cast)?;
+            let LuaExpr::IndexExpr(callee) = call.get_prefix_expr()? else {
+                return None;
+            };
+            let LuaExpr::NameExpr(library) = callee.get_prefix_expr()? else {
+                return None;
+            };
+            let target = call.get_args_list()?.get_args().next()?;
+            Some(
+                target.get_range() == range
+                    && callee.get_access_path().as_deref() == Some("table.insert")
+                    && crate::compilation::analyzer::is_unshadowed_metatable_name(
+                        db, file_id, &library,
+                    ),
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn is_dynamic_index_proven_in_range(

@@ -778,6 +778,28 @@ mod test {
     }
 
     #[test]
+    fn a_literal_index_into_a_table_filled_by_a_call_is_not_nil() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local matches = {}
+            for _, entry in ipairs(entries) do table.insert(matches, entry) end
+            if #matches == 0 then return end
+            matches[1]:Use()
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local matches = {}
+            matches[1]:Use()
+            "#,
+        ));
+    }
+
+
+    #[test]
     fn exhaustive_branch_returns_have_no_implicit_nil() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.analysis
