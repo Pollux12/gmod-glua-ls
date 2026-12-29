@@ -17,9 +17,9 @@ use crate::{
 };
 
 use super::{
-    FillingTable, FindMembersResult, LuaMemberInfo, filling_tables, get_buildin_type_map_type_id,
-    intersect_member_types, local_class_table_member_ids, merge_open_table_types,
-    resolve_dynamic_field_member_for_file,
+    DynamicFieldResolution, FillingTable, FindMembersResult, LuaMemberInfo, filling_tables,
+    get_buildin_type_map_type_id, intersect_member_types, local_class_table_member_ids,
+    merge_open_table_types, resolve_dynamic_field_member_as,
 };
 
 #[derive(Debug, Clone)]
@@ -218,6 +218,8 @@ struct FindMembersContext {
     visited_metatable_tables: Vec<crate::InFiled<rowan::TextRange>>,
     /// What the tables filling each type gave, nothing until they have.
     filled: Rc<RefCell<HashMap<LuaType, Vec<LuaMemberInfo>>>>,
+    /// What this lookup inferred, for all it lists.
+    cache: Rc<RefCell<Option<LuaInferCache>>>,
 }
 
 impl FindMembersContext {
@@ -232,6 +234,7 @@ impl FindMembersContext {
             inherited: false,
             visited_metatable_tables: Vec::new(),
             filled: Rc::default(),
+            cache: Rc::default(),
         }
     }
 
@@ -250,6 +253,7 @@ impl FindMembersContext {
             inherited: false,
             visited_metatable_tables: Vec::new(),
             filled: Rc::default(),
+            cache: Rc::default(),
         }
     }
 
@@ -269,6 +273,7 @@ impl FindMembersContext {
             inherited: false,
             visited_metatable_tables: Vec::new(),
             filled: Rc::default(),
+            cache: Rc::default(),
         }
     }
 
@@ -283,6 +288,7 @@ impl FindMembersContext {
             inherited: self.inherited,
             visited_metatable_tables: self.visited_metatable_tables.clone(),
             filled: Rc::clone(&self.filled),
+            cache: Rc::clone(&self.cache),
         }
     }
 
@@ -297,6 +303,7 @@ impl FindMembersContext {
             inherited: self.inherited,
             visited_metatable_tables: self.visited_metatable_tables.clone(),
             filled: Rc::clone(&self.filled),
+            cache: Rc::clone(&self.cache),
         }
     }
 
@@ -314,6 +321,27 @@ impl FindMembersContext {
         } else {
             ty.clone()
         }
+    }
+
+    /// Runs `infer` with what this lookup inferred in `file_id`, its caller's.
+    fn with_cache<T>(&self, file_id: FileId, infer: impl FnOnce(&mut LuaInferCache) -> T) -> T {
+        let mut cache = self.cache.borrow_mut();
+        infer(cache.get_or_insert_with(|| LuaInferCache::new(file_id, Default::default())))
+    }
+
+    /// The dynamic field `member_key` of `prefix_type`, as a read of it in the
+    /// caller's file resolves it.
+    fn resolve_dynamic_field(
+        &self,
+        db: &DbIndex,
+        prefix_type: &LuaType,
+        member_key: &LuaMemberKey,
+        inherited: bool,
+    ) -> Option<DynamicFieldResolution> {
+        self.with_cache(self.file_id?, |cache| {
+            resolve_dynamic_field_member_as(db, cache, prefix_type, member_key, None, inherited)
+                .unwrap_or_default()
+        })
     }
 
     fn infer_guard(&self) -> &InferGuardRef {
@@ -440,8 +468,9 @@ fn append_filling_table_members(
     let mut filled = match known {
         Some(filled) => filled,
         None => {
-            let mut cache = LuaInferCache::new(file_id, Default::default());
-            let fillings = filling_tables(db, &mut cache, prefix_type, ctx.caller_position());
+            let fillings = ctx.with_cache(file_id, |cache| {
+                filling_tables(db, cache, prefix_type, ctx.caller_position())
+            });
             if fillings.is_empty() {
                 return;
             }
@@ -1549,15 +1578,7 @@ fn append_dynamic_field_names(
             continue;
         }
 
-        let resolved = ctx.file_id().and_then(|file_id| {
-            resolve_dynamic_field_member_for_file(
-                db,
-                file_id,
-                prefix_type,
-                &member_key,
-                own_writes_only,
-            )
-        });
+        let resolved = ctx.resolve_dynamic_field(db, prefix_type, &member_key, own_writes_only);
         if resolved
             .as_ref()
             .is_some_and(|resolution| matches!(resolution.typ, LuaType::Nil))
@@ -1745,9 +1766,7 @@ fn append_keyed_dynamic_field(
         return Some(false);
     }
 
-    let resolved = ctx.file_id().and_then(|file_id| {
-        resolve_dynamic_field_member_for_file(db, file_id, prefix_type, member_key, own_writes_only)
-    });
+    let resolved = ctx.resolve_dynamic_field(db, prefix_type, member_key, own_writes_only);
     members.push(LuaMemberInfo {
         property_owner_id: None,
         key: member_key.clone(),

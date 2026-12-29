@@ -1083,4 +1083,38 @@ mod test {
         });
         assert_eq!(types, ["integer[]", "string", "boolean"]);
     }
+
+    /// Each call doubles how often the type holds the first, by holding one type twice.
+    #[test]
+    fn a_long_chain_of_calls_that_double_a_type_settles() {
+        let mut ws = VirtualWorkspace::new();
+        let calls = (1..=60)
+            .map(|i| format!("local v{i} = pair(v{})\n", i - 1))
+            .collect::<String>();
+        let code = format!(
+            r#"
+            ---@generic T
+            ---@param v T
+            ---@return {{ a: T, b: T }}
+            local function pair(v) end
+            ---@type integer[]
+            local v0
+            {calls}
+            local last = v60{}
+            "#,
+            ".b".repeat(60)
+        );
+        let file = ws.def_file("lua/autorun/sh_pairs.lua", &code);
+        let last = ws.local_ty(file, "last");
+        assert_eq!(ws.humanize_type(last), "integer[]");
+        let reported = ws
+            .analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        assert!(
+            !reported
+                .iter()
+                .any(|found| { found.severity == Some(lsp_types::DiagnosticSeverity::ERROR) })
+        );
+    }
 }

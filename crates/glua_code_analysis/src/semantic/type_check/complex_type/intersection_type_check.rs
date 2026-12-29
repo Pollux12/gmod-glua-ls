@@ -37,10 +37,8 @@ pub fn check_intersection_type_compact(
         LuaType::Object(_) => {
             // Check whether the object satisfies all components of the intersection type
             for intersection_component in source_intersection.get_types() {
-                // Keep expression-specific member facts while isolating mutable branch state.
-                let mut component_context = context.clone();
                 check_general_type_compact(
-                    &mut component_context,
+                    context,
                     intersection_component,
                     compact_type,
                     check_guard.next_level()?,
@@ -60,9 +58,8 @@ pub fn check_intersection_type_compact(
         _ => {
             // For other types, check that at least one component is satisfied
             for intersection_component in source_intersection.get_types() {
-                let mut component_context = context.clone();
                 if check_general_type_compact(
-                    &mut component_context,
+                    context,
                     intersection_component,
                     compact_type,
                     check_guard.next_level()?,
@@ -85,9 +82,8 @@ fn check_intersection_type_compact_table(
 ) -> TypeCheckResult {
     // An intersection type requires TableConst to satisfy all components
     for intersection_component in source_intersection.get_types() {
-        let mut component_context = context.clone();
         check_general_type_compact(
-            &mut component_context,
+            context,
             intersection_component,
             &LuaType::TableConst(
                 table_owner

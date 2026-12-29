@@ -78,7 +78,8 @@ pub(crate) use narrow::{
 use rowan::TextRange;
 
 use crate::{
-    FileId, InFiled, InferGuard, LuaMemberKey, VariadicType, analysis_stack_exhausted,
+    FileId, InFiled, InferGuard, LuaMemberKey, TypeVisitTrait, VariadicType,
+    analysis_stack_exhausted,
     db_index::{
         DbIndex, LuaOperator, LuaOperatorMetaMethod, LuaSignatureId, LuaType, intern_smol_str,
     },

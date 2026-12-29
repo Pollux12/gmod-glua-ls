@@ -124,6 +124,8 @@ fn check_array_type_compact_ref_def(
     Err(TypeCheckFailReason::TypeNotMatch)
 }
 
+/// Checks a table against a list. Its literal positions must run from 1 without
+/// gaps, unless it also has entries at computed positions, which may fill them.
 fn check_array_type_compact_table(
     context: &mut TypeCheckContext,
     source_base: &LuaType,
@@ -132,22 +134,42 @@ fn check_array_type_compact_table(
 ) -> TypeCheckResult {
     let member_index = context.db.get_member_index();
 
-    let member_len = member_index.get_member_len(&table_owner);
-    for i in 0..member_len {
-        let key = LuaMemberKey::Integer((i + 1) as i64);
-        if let Some(member_item) = member_index.get_member_item(&table_owner, &key) {
-            let member_type = member_item
-                .resolve_type(context.db)
-                .map_err(|_| TypeCheckFailReason::TypeNotMatch)?;
-            check_general_type_compact(
+    let mut keys = member_index
+        .get_member_keys(&table_owner)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    let last_position = if keys.iter().any(|key| key.is_expr()) {
+        i64::MAX
+    } else {
+        keys.len() as i64
+    };
+
+    for key in keys {
+        match key {
+            LuaMemberKey::Integer(position) if (1..=last_position).contains(position) => {}
+            LuaMemberKey::ExprType(key_type) if matches!(key_type.as_ref(), LuaType::FloatConst(key) if key.fract() != 0.0) =>
+            {
+                return Err(TypeCheckFailReason::TypeNotMatch);
+            }
+            LuaMemberKey::ExprType(key_type) => check_general_type_compact(
                 context,
-                source_base,
-                &member_type,
+                &LuaType::Integer,
+                key_type,
                 check_guard.next_level()?,
-            )?;
-        } else {
-            return Err(TypeCheckFailReason::TypeNotMatch);
+            )?,
+            _ => return Err(TypeCheckFailReason::TypeNotMatch),
         }
+        let member_type = member_index
+            .get_member_item(&table_owner, key)
+            .ok_or(TypeCheckFailReason::TypeNotMatch)?
+            .resolve_type(context.db)
+            .map_err(|_| TypeCheckFailReason::TypeNotMatch)?;
+        check_general_type_compact(
+            context,
+            source_base,
+            &member_type,
+            check_guard.next_level()?,
+        )?;
     }
 
     Ok(())

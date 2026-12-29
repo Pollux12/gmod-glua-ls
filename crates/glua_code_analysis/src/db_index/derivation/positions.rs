@@ -380,7 +380,7 @@ thread_local! {
     static HASHING: Cell<bool> = const { Cell::new(false) };
     static FINGERPRINTING: Cell<bool> = const { Cell::new(false) };
     static FACT_FILE: Cell<Option<FileId>> = const { Cell::new(None) };
-    static SET_ASIDE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    static SET_ASIDE: RefCell<Option<SetAside>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` with `file_id` as the file whose positions bare ranges, offsets
@@ -511,13 +511,34 @@ impl Drop for HashingValue {
     }
 }
 
+/// The positions [`hash_apart_from_positions`] leaves out.
+#[derive(Default)]
+struct SetAside {
+    listed: Vec<u64>,
+    /// Where each was listed, once they are listed once each.
+    places: Option<FxHashMap<u64, usize>>,
+}
+
+/// Lists each position set aside from here on once, and hashes its place in the
+/// list: what one part of a value names then hashes alike wherever it recurs.
+pub fn list_positions_once() {
+    if SETTING_ASIDE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    SET_ASIDE.with_borrow_mut(|set_aside| {
+        if let Some(set_aside) = set_aside {
+            set_aside.places.get_or_insert_default();
+        }
+    });
+}
+
 /// Hashes `value` as a fingerprint does but with every file and position it
 /// names left out, and returns that hash with those, each packed file-major,
 /// in the order it named them. An edit that only moves positions leaves the
 /// hash as it is and the positions in the same order, and the hash is the same
 /// whichever id a file was opened under.
 pub fn hash_apart_from_positions<T: Hash + ?Sized>(value: &T) -> (u64, Vec<u64>) {
-    let mut outer = SET_ASIDE.with(|positions| positions.replace(Some(Vec::new())));
+    let mut outer = SET_ASIDE.with(|positions| positions.replace(Some(SetAside::default())));
     let fingerprinting = FINGERPRINTING.with(|flag| flag.replace(true));
     SETTING_ASIDE.fetch_add(1, Ordering::Relaxed);
     ACTIVE_POSITION_MODES.fetch_add(1, Ordering::Relaxed);
@@ -530,7 +551,8 @@ pub fn hash_apart_from_positions<T: Hash + ?Sized>(value: &T) -> (u64, Vec<u64>)
             FINGERPRINTING.with(|flag| flag.set(fingerprinting));
             positions = SET_ASIDE
                 .with(|set_aside| set_aside.replace(outer.take()))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .listed;
         });
         value.hash(&mut state);
     }
@@ -539,16 +561,25 @@ pub fn hash_apart_from_positions<T: Hash + ?Sized>(value: &T) -> (u64, Vec<u64>)
 
 /// Sets a position of `file_id` aside instead of hashing it, inside
 /// [`hash_apart_from_positions`]. Returns whether it did.
-fn set_aside(file_id: FileId, offset: u32) -> bool {
+fn set_aside<H: Hasher>(file_id: FileId, offset: u32, state: &mut H) -> bool {
     if SETTING_ASIDE.load(Ordering::Relaxed) == 0 {
         return false;
     }
     SET_ASIDE.with(|positions| {
         let mut positions = positions.borrow_mut();
-        let Some(positions) = positions.as_mut() else {
+        let Some(SetAside { listed, places }) = positions.as_mut() else {
             return false;
         };
-        positions.push((u64::from(file_id.id) << 32) | u64::from(offset));
+        let position = (u64::from(file_id.id) << 32) | u64::from(offset);
+        let Some(places) = places else {
+            listed.push(position);
+            return true;
+        };
+        let place = *places.entry(position).or_insert_with(|| {
+            listed.push(position);
+            listed.len()
+        });
+        place.hash(state);
         true
     })
 }
@@ -616,7 +647,7 @@ fn hash_mapped_slow<T: Hash + Offset, H: Hasher>(
     map: impl FnOnce(&EditMaps) -> Option<T>,
     state: &mut H,
 ) {
-    if set_aside(file_id, value.offset()) {
+    if set_aside(file_id, value.offset(), state) {
         return;
     }
     match mapped(file_id, map) {
@@ -640,7 +671,7 @@ pub fn hash_file<H: Hasher>(file_id: FileId, state: &mut H) {
 #[cold]
 #[inline(never)]
 fn hash_file_slow<H: Hasher>(file_id: FileId, state: &mut H) {
-    if !set_aside(file_id, 0) {
+    if !set_aside(file_id, 0, state) {
         file_id.hash(state);
     }
 }
@@ -669,7 +700,7 @@ fn hash_identity_slow<T: Hash + Offset, H: Hasher>(
     map: impl FnOnce(&EditMaps) -> Option<T>,
     state: &mut H,
 ) {
-    if !set_aside(file_id, value.offset()) {
+    if !set_aside(file_id, value.offset(), state) {
         file_id.hash(state);
         hash_mapped_slow(file_id, value, map, state);
     }

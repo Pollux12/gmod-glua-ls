@@ -11,7 +11,7 @@ use crate::{
     DbIndex, FileId, GmodStateMask, InFiled, LuaDecl, LuaInstanceKind, LuaMemberFeature,
     LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, TypeOps,
     db_index::{LuaType, LuaTypeDeclId},
-    semantic::type_check::check_type_compact,
+    semantic::{generic::key_type_to_member_key, type_check::check_type_compact},
 };
 pub use find_index::find_index_operations;
 pub(crate) use find_index::{MetatableIndexField, find_filled_field, find_metatable_index_field};
@@ -1165,6 +1165,12 @@ impl VisibleDynamicFieldDefinition {
             .as_ref()
             .is_some_and(|installed| installed.binding.fallback)
     }
+
+    /// Whether an assignment that names the field writes it, not a call that
+    /// passes the owner to a function.
+    fn is_direct_write(&self) -> bool {
+        self.installed.is_none() && self.member_id.is_some()
+    }
 }
 
 /// Where in the caller file the answer of a dynamic field read holds.
@@ -1421,6 +1427,7 @@ pub(crate) fn resolve_inherited_dynamic_field_member(
     resolve_dynamic_field_member_as(db, cache, prefix_type, member_key, access_position, true)
 }
 
+/// `inherited` as for [`resolve_inherited_dynamic_field_member`].
 fn resolve_dynamic_field_member_as(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1569,7 +1576,7 @@ fn resolve_dynamic_field_uncached(
     installed_only: bool,
 ) -> Option<DynamicFieldResolution> {
     let caller_file_id = cache.get_file_id();
-    let definitions = match prefix_type {
+    let mut definitions = match prefix_type {
         LuaType::Ref(type_id) | LuaType::Def(type_id) if inherited => {
             dynamic_field_definitions_for_owner(
                 db,
@@ -1592,6 +1599,13 @@ fn resolve_dynamic_field_uncached(
             installed_only,
         ),
     };
+    if definitions
+        .iter()
+        .any(|definition| !definition.is_direct_write())
+        && is_annotated_member(db, cache, prefix_type, field_name, access)
+    {
+        definitions.retain(VisibleDynamicFieldDefinition::is_direct_write);
+    }
     if definitions.is_empty() {
         return None;
     }
@@ -1601,6 +1615,90 @@ fn resolve_dynamic_field_uncached(
         definitions,
         false,
     ))
+}
+
+/// Whether a generated accessor method says nothing of the value it returns.
+fn is_untyped_accessor(feature: LuaMemberFeature, typ: &LuaType) -> bool {
+    feature == LuaMemberFeature::FileMethodDecl
+        && matches!(typ, LuaType::DocFunction(func) if func.get_ret().is_any())
+}
+
+/// Whether an annotation states the type of the member `field_name` that
+/// `prefix_type` has or, where it has none, inherits: what functions write to
+/// it does not change it.
+fn is_annotated_member(
+    db: &DbIndex,
+    cache: &mut LuaInferCache,
+    prefix_type: &LuaType,
+    field_name: &str,
+    access: &DynamicFieldAccess,
+) -> bool {
+    let Some(key) = key_type_to_member_key(&crate::installed_key_lua_type(field_name)) else {
+        return false;
+    };
+    let file_id = cache.get_file_id();
+    let members = db.get_member_index();
+    let mut pending = vec![prefix_type.clone()];
+    let mut seen = FxHashSet::default();
+    while let Some(typ) = pending.pop() {
+        if !seen.insert(typ.clone()) {
+            continue;
+        }
+        let class_id = match &typ {
+            LuaType::Ref(id) | LuaType::Def(id) => Some(id.clone()),
+            LuaType::Generic(generic) => Some(generic.get_base_type_id()),
+            _ => None,
+        };
+        let owners = match &class_id {
+            Some(id) => [
+                Some(LuaMemberOwner::Type(id.clone())),
+                id.global_member_owner(db),
+            ],
+            None => [member_owner_for_prefix(&typ), None],
+        };
+        for owner in owners.into_iter().flatten() {
+            let Some(item) = members.get_member_item(&owner, &key) else {
+                continue;
+            };
+            access.needs(AccessNeed::Position);
+            let visible = match access.position {
+                Some(position) => {
+                    item.visible_member_ids_with_realm_at_offset(db, &file_id, position)
+                }
+                None => item.visible_member_ids_with_realm(db, &file_id),
+            };
+            if !visible.is_empty() {
+                return visible.into_iter().any(|id| {
+                    let Some(feature) = members.get_member(&id).map(crate::LuaMember::get_feature)
+                    else {
+                        return false;
+                    };
+                    feature.is_meta_decl()
+                        || db
+                            .get_type_index()
+                            .get_type_cache(&id.into())
+                            .is_some_and(|cache| {
+                                cache.is_doc() && !is_untyped_accessor(feature, cache.as_type())
+                            })
+                });
+            }
+        }
+        if let LuaType::Instance(instance) = &typ {
+            pending.push(instance.get_base().clone());
+        }
+        let Some(id) = class_id else {
+            continue;
+        };
+        let super_types = match access.position {
+            Some(position) => cached_visible_super_types(db, cache, &id, position),
+            None => db.get_type_index().get_super_types(&id).map(Into::into),
+        };
+        if let Some(super_types) = super_types {
+            access.needs(AccessNeed::Position);
+            pending.extend(super_types.iter().rev().cloned());
+        }
+    }
+    false
 }
 
 /// What `field_name` holds on `prefix_type` at `access_position`, from every
@@ -1756,19 +1854,6 @@ fn joined_definitions_type(
     (typ, semantic_decl, slot_absent_without_runtime)
 }
 
-/// `inherited` as for [`resolve_inherited_dynamic_field_member`].
-pub(crate) fn resolve_dynamic_field_member_for_file(
-    db: &DbIndex,
-    caller_file_id: FileId,
-    prefix_type: &LuaType,
-    member_key: &LuaMemberKey,
-    inherited: bool,
-) -> Option<DynamicFieldResolution> {
-    let mut cache = LuaInferCache::new(caller_file_id, Default::default());
-    resolve_dynamic_field_member_as(db, &mut cache, prefix_type, member_key, None, inherited)
-        .unwrap_or_default()
-}
-
 fn dynamic_field_member_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -1825,10 +1910,9 @@ fn dynamic_field_member_type_inner(
         if member_id.file_id == cache.get_file_id() {
             return infer_expr(db, cache, value_expr).ok();
         }
-        let mut definition_cache = dynamic_field_definition_cache(cache, member_id.file_id);
-        let result = infer_expr(db, &mut definition_cache, value_expr).ok();
-        cache.absorb_definition_cache(definition_cache);
-        return result;
+        return cache.with_definition_cache(member_id.file_id, |cache| {
+            infer_expr(db, cache, value_expr).ok()
+        });
     }
 
     if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
@@ -1838,30 +1922,18 @@ fn dynamic_field_member_type_inner(
         let value_idx = vars
             .iter()
             .position(|var| var.syntax().text_range() == node.text_range())?;
-        if member_id.file_id == cache.get_file_id() {
-            return infer_expr_list_value_type_at(db, cache, &exprs, value_idx)
+        let infer = |cache: &mut LuaInferCache| {
+            infer_expr_list_value_type_at(db, cache, &exprs, value_idx)
                 .ok()
-                .map(|typ| typ.unwrap_or(LuaType::Nil));
+                .map(|typ| typ.unwrap_or(LuaType::Nil))
+        };
+        if member_id.file_id == cache.get_file_id() {
+            return infer(cache);
         }
-        let mut definition_cache = dynamic_field_definition_cache(cache, member_id.file_id);
-        let result = infer_expr_list_value_type_at(db, &mut definition_cache, &exprs, value_idx)
-            .ok()
-            .map(|typ| typ.unwrap_or(LuaType::Nil));
-        cache.absorb_definition_cache(definition_cache);
-        return result;
+        return cache.with_definition_cache(member_id.file_id, infer);
     }
 
     None
-}
-
-fn dynamic_field_definition_cache(cache: &LuaInferCache, file_id: FileId) -> LuaInferCache {
-    let mut definition_cache = LuaInferCache::new(file_id, cache.get_config().clone());
-    definition_cache.dynamic_field_type_cache = cache.dynamic_field_type_cache.clone();
-    definition_cache.installed_binding_type_cache = cache.installed_binding_type_cache.clone();
-    definition_cache.installed_definition_rhs_cache = cache.installed_definition_rhs_cache.clone();
-    definition_cache.dynamic_field_resolving = cache.dynamic_field_resolving.clone();
-    definition_cache.installed_binding_resolving = cache.installed_binding_resolving.clone();
-    definition_cache
 }
 
 fn installed_binding_type(
@@ -1933,12 +2005,12 @@ fn installed_binding_type_inner(
         let result = if rhs.file_id == cache.get_file_id() {
             infer_expr(db, cache, expr).ok()
         } else {
-            let mut definition_cache = dynamic_field_definition_cache(cache, rhs.file_id);
-            let previous = definition_cache.set_query_realm(Some(call_realm));
-            let result = infer_expr(db, &mut definition_cache, expr).ok();
-            definition_cache.restore_query_realm(previous);
-            cache.absorb_definition_cache(definition_cache);
-            result
+            cache.with_definition_cache(rhs.file_id, |cache| {
+                let previous = cache.set_query_realm(Some(call_realm));
+                let result = infer_expr(db, cache, expr).ok();
+                cache.restore_query_realm(previous);
+                result
+            })
         };
         cache.tracked_insert(
             |cache| &mut cache.installed_definition_rhs_cache,

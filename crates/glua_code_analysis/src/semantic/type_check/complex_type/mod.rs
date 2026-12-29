@@ -15,7 +15,7 @@ use table_generic_check::check_table_generic_type_compact;
 use tuple_type_check::check_tuple_type_compact;
 
 use crate::{
-    LuaObjectType, LuaType, LuaUnionType, TypeOps, TypeSubstitutor,
+    LuaObjectType, LuaType, LuaUnionType, TypeOps, TypeSubstitutor, TypeVisitTrait,
     semantic::{member::find_members, type_check::type_check_context::TypeCheckContext},
 };
 

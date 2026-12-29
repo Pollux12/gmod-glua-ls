@@ -428,6 +428,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_table_declared_to_be_of_a_class_takes_copied_fields() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("lua/autorun/sh_api.lua", TAGGED);
+        let file = ws.def_file(
+            "lua/autorun/sh_child.lua",
+            r#"
+            ---@class Sub
+            ---@field n integer
+            ---@class Other
+            ---@type Sub
+            local sub = { n = 1 }
+            Test.Inherit(sub, { armor = 1 })
+            local a = sub.armor
+            ---@type Other?
+            local other = {}
+            Test.Inherit(other, { hp = 2 })
+            local b = other.hp
+            "#,
+        );
+        let types = ["a", "b"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["1", "2"]);
+        assert_eq!(
+            undefined_fields(&ws, file, &["sub.armor", "other.hp"]),
+            [""; 0]
+        );
+    }
+
     /// The `fields` read in `file` that go-to-definition finds nothing for.
     fn undefined_fields<'a>(
         ws: &VirtualWorkspace,

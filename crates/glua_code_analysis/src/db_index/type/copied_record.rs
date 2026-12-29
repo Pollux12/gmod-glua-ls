@@ -5,7 +5,8 @@ use rustc_hash::FxHashSet;
 
 use super::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaIntersectionType, LuaMergedTableType,
-    LuaObjectType, LuaTableGenericType, LuaTupleType, LuaType, LuaUnionType, VariadicType,
+    LuaObjectType, LuaTableGenericType, LuaTupleType, LuaType, LuaUnionType, TypeVisitTrait,
+    VariadicType,
 };
 use crate::{DbIndex, LuaMemberInfo, LuaMemberOwner};
 
@@ -262,32 +263,12 @@ fn parts(typ: &LuaType) -> Vec<&LuaType> {
 /// Whether `is_wanted` of a type that `typ` has directly in it by value.
 fn any_part<'a>(typ: &'a LuaType, mut is_wanted: impl FnMut(&'a LuaType) -> bool) -> bool {
     match typ {
-        LuaType::Object(record) => {
-            record.get_fields().values().any(&mut is_wanted)
-                || record
-                    .get_index_access()
-                    .iter()
-                    .any(|(key, value)| is_wanted(key) || is_wanted(value))
-        }
-        LuaType::Union(union) => union.types().any(is_wanted),
-        LuaType::Intersection(intersection) => intersection.get_types().iter().any(is_wanted),
-        LuaType::Array(array) => is_wanted(array.get_base()),
-        LuaType::Tuple(tuple) => tuple.get_types().iter().any(is_wanted),
-        LuaType::MergedTable(merged) => merged.get_types().iter().any(is_wanted),
-        LuaType::TableGeneric(params) => params.iter().any(is_wanted),
-        LuaType::Generic(generic) => generic.get_params().iter().any(is_wanted),
-        LuaType::DocFunction(function) => {
-            let mut params = function
-                .get_params()
-                .iter()
-                .filter_map(|(_, typ)| typ.as_ref());
-            params.any(&mut is_wanted) || is_wanted(function.get_ret())
-        }
-        LuaType::Variadic(variadic) => match variadic.as_ref() {
-            VariadicType::Multi(types) => types.iter().any(is_wanted),
-            VariadicType::Base(base) => is_wanted(base),
-        },
-        _ => false,
+        LuaType::Call(_)
+        | LuaType::MultiLineUnion(_)
+        | LuaType::TypeGuard(_)
+        | LuaType::Conditional(_)
+        | LuaType::TableOf(_) => false,
+        _ => typ.any_part(&mut is_wanted),
     }
 }
 

@@ -611,6 +611,8 @@ fn get_object_field_type<'a>(
     })
 }
 
+/// Checks a table of positional values against a class. The table may leave out
+/// members the class does not require, if the class has positional ones at all.
 fn check_ref_type_compact_tuple(
     context: &mut TypeCheckContext,
     tuple_type: &LuaTupleType,
@@ -624,30 +626,28 @@ fn check_ref_type_compact_tuple(
 
     let tuple_types = tuple_type.get_types();
     let mut checked_keys = HashSet::default();
+    let mut has_positional = false;
+    let mut leaves_out = false;
     for member in source_type_members {
         let key = member.key;
         if !checked_keys.insert(key.clone()) {
             continue;
         }
-        match &key {
+        if is_structural_method_member(member.feature) {
+            leaves_out = true;
+            continue;
+        }
+        let element = match &key {
+            // Array indices start at 1 in Lua, so an array parsed as a tuple also starts at 1
             LuaMemberKey::Integer(index) => {
-                // Array indices start at 1 in Lua, so an array parsed as a tuple also starts at 1
-                if *index <= 0 {
-                    return Err(TypeCheckFailReason::TypeNotMatch);
-                }
-
-                let Some(tuple_type) = tuple_types.get(*index as usize - 1) else {
-                    return Err(TypeCheckFailReason::TypeNotMatch);
-                };
-
-                check_general_type_compact(
-                    context,
-                    &member.typ,
-                    tuple_type,
-                    check_guard.next_level()?,
-                )?;
+                has_positional = true;
+                index
+                    .checked_sub(1)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| tuple_types.get(index))
             }
             LuaMemberKey::ExprType(typ) if matches!(typ.as_ref(), LuaType::Integer) => {
+                has_positional = true;
                 for tuple_type in tuple_types {
                     check_general_type_compact(
                         context,
@@ -656,13 +656,32 @@ fn check_ref_type_compact_tuple(
                         check_guard.next_level()?,
                     )?;
                 }
+                continue;
             }
-            _ => {
+            _ => None,
+        };
+        match element {
+            Some(element) => check_general_type_compact(
+                context,
+                &member.typ,
+                element,
+                check_guard.next_level()?,
+            )?,
+            None if member_is_required(
+                context.db,
+                member.property_owner_id.as_ref(),
+                &member.typ,
+            ) =>
+            {
                 return Err(TypeCheckFailReason::TypeNotMatch);
             }
+            None => leaves_out = true,
         }
     }
 
+    if leaves_out && !has_positional {
+        return Err(TypeCheckFailReason::TypeNotMatch);
+    }
     Ok(())
 }
 

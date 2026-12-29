@@ -244,6 +244,15 @@ fn check_general_type_compact(
         return Ok(());
     }
 
+    context.check_parts_once(source, compact_type, check_guard, check_type_parts)
+}
+
+fn check_type_parts(
+    context: &mut TypeCheckContext,
+    source: &LuaType,
+    compact_type: &LuaType,
+    check_guard: TypeCheckGuard,
+) -> TypeCheckResult {
     match source {
         LuaType::Unknown | LuaType::Any => Ok(()),
         // simple type

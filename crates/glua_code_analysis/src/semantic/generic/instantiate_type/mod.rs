@@ -1192,7 +1192,7 @@ fn instantiate_mapped_value(
     result
 }
 
-pub(super) fn key_type_to_member_key(key_ty: &LuaType) -> Option<LuaMemberKey> {
+pub(crate) fn key_type_to_member_key(key_ty: &LuaType) -> Option<LuaMemberKey> {
     match key_ty {
         LuaType::DocStringConst(s) => Some(LuaMemberKey::Name(s.clone())),
         LuaType::StringConst(s) => Some(LuaMemberKey::Name(s.clone())),

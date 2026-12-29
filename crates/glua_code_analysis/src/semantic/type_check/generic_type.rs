@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     LuaGenericType, LuaMemberOwner, LuaType, LuaTypeDeclId, RenderLevel, TypeSubstitutor,
-    humanize_type, instantiate_type_generic,
+    TypeVisitTrait, humanize_type, instantiate_type_generic,
     semantic::{
         member::{MetatableIndexField, find_filled_field, find_members},
         type_check::type_check_context::TypeCheckContext,

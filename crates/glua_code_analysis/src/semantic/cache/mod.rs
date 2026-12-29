@@ -497,6 +497,8 @@ pub struct LuaInferCache {
     /// recursion cut.
     pub dynamic_field_resolving: FxHashMap<LuaMemberId, derivation::ScopeMark>,
     pub installed_binding_resolving: FxHashMap<InstalledBindingCacheKey, derivation::ScopeMark>,
+    /// What this evaluation inferred in other files, for the fields they define.
+    definition_caches: FxHashMap<FileId, Box<LuaInferCache>>,
     pub vgui_parent_fallback_calls: FxHashSet<LuaSyntaxId>,
     /// `GetParent` reads answered *through* a resolved vgui parent chain.
     ///
@@ -590,6 +592,7 @@ impl LuaInferCache {
             dynamic_field_shared_prefix_cache: Default::default(),
             dynamic_field_resolving: Default::default(),
             installed_binding_resolving: Default::default(),
+            definition_caches: Default::default(),
             vgui_parent_fallback_calls: Default::default(),
             vgui_parent_chain_calls: Default::default(),
             local_function_call_sites_cache: Default::default(),
@@ -678,10 +681,47 @@ impl LuaInferCache {
         self.file_id
     }
 
-    pub(crate) fn absorb_definition_cache(&mut self, child: Self) {
-        self.dynamic_field_type_cache = child.dynamic_field_type_cache;
-        self.installed_binding_type_cache = child.installed_binding_type_cache;
-        self.installed_definition_rhs_cache = child.installed_definition_rhs_cache;
+    /// Runs `infer` with the cache of `file_id`, another file this evaluation
+    /// reads the definition of a field in, under the same view.
+    pub(crate) fn with_definition_cache<T>(
+        &mut self,
+        file_id: FileId,
+        infer: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let mut definition = self
+            .definition_caches
+            .remove(&file_id)
+            .unwrap_or_else(|| Box::new(Self::new(file_id, self.config.clone())));
+        definition.config = self.config.clone();
+        self.swap_fields_being_resolved(&mut definition);
+        let result = infer(&mut definition);
+        self.swap_fields_being_resolved(&mut definition);
+        self.definition_caches.insert(file_id, definition);
+        result
+    }
+
+    fn swap_fields_being_resolved(&mut self, other: &mut Self) {
+        use std::mem::swap;
+        swap(
+            &mut self.dynamic_field_type_cache,
+            &mut other.dynamic_field_type_cache,
+        );
+        swap(
+            &mut self.installed_binding_type_cache,
+            &mut other.installed_binding_type_cache,
+        );
+        swap(
+            &mut self.installed_definition_rhs_cache,
+            &mut other.installed_definition_rhs_cache,
+        );
+        swap(
+            &mut self.dynamic_field_resolving,
+            &mut other.dynamic_field_resolving,
+        );
+        swap(
+            &mut self.installed_binding_resolving,
+            &mut other.installed_binding_resolving,
+        );
     }
 
     /// An empty cache inferring under the same view and scoped context.
@@ -1094,6 +1134,7 @@ impl LuaInferCache {
         self.dynamic_field_shared_prefix_cache.clear_local();
         self.dynamic_field_resolving.clear();
         self.installed_binding_resolving.clear();
+        self.definition_caches.clear();
         self.vgui_parent_fallback_calls.clear();
         self.vgui_parent_chain_calls.clear();
         self.local_function_call_sites_cache.clear();
@@ -1141,6 +1182,7 @@ impl LuaInferCache {
         release_map(&mut self.in_place_ipairs_transform_cache.0);
         release_map(&mut self.dynamic_field_resolving);
         release_map(&mut self.installed_binding_resolving);
+        release_map(&mut self.definition_caches);
         release_set(&mut self.vgui_parent_fallback_calls);
         release_set(&mut self.vgui_parent_chain_calls);
         release_map(&mut self.local_function_call_sites_cache);

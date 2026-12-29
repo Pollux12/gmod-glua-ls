@@ -2499,6 +2499,141 @@ end
     }
 
     #[test]
+    fn an_annotated_member_keeps_its_type_when_a_function_writes_it() {
+        let mut ws = workspace();
+        let library = ws.virtual_url_generator.new_uri("lib/vehicle.lua");
+        ws.analysis.add_library_workspace(
+            crate::uri_to_file_path(&library)
+                .unwrap()
+                .parent()
+                .unwrap()
+                .into(),
+        );
+        ws.analysis.update_file_by_uri(
+            &library,
+            Some("---@meta\n---@class Engine\nlocal Engine = {}\n---@return string\nfunction Engine:Name() end\n".into()),
+        );
+        let file = ws.def_file(
+            "lua/autorun/sh_annotated.lua",
+            r#"
+                ---@class Vehicle
+                ---@field speed integer
+                ---@field run fun(gear: integer): string
+                function Set(t, k, v) t[k] = v end
+
+                ---@param vehicle Vehicle
+                ---@param engine Engine
+                function Change(vehicle, engine)
+                    Set(engine, "Name", function() return 1 end)
+                    Name = engine:Name()
+                    Set(vehicle, "speed", "fast")
+                    Set(vehicle, "run", function() return 1 end)
+                    Set(vehicle, "colour", "red")
+                end
+
+                ---@type Vehicle
+                local vehicle = { speed = 1 }
+                Set(vehicle, "speed", "fast")
+                local speed = vehicle.speed
+                local run = vehicle.run(1)
+
+                local options = {
+                    ---@type integer
+                    size = 1,
+                }
+                Set(options, "size", "large")
+                local size = options.size
+
+                ---@type Vehicle
+                local other
+                local other_speed = other.speed
+                local colour = other.colour
+            "#,
+        );
+        let types = ["speed", "run", "size", "other_speed", "colour"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        let name = ws.expr_ty("Name");
+        assert_eq!(ws.humanize_type(name), "string");
+        assert_eq!(
+            types,
+            ["integer", "string", "integer", "integer", "\"red\"?"]
+        );
+    }
+
+    #[test]
+    fn an_inherited_annotation_keeps_its_type_when_a_function_writes_it() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_inherited.lua",
+            r#"
+                ---@class Vehicle
+                ---@field speed integer
+                ---@class Car: Vehicle
+                ---@class Taxi: Car
+                ---@class Van: Vehicle
+                function Set(t, k, v) t[k] = v end
+
+                ---@type Car
+                local car
+                Set(car, "speed", "fast")
+                Set(car, "colour", "red")
+                local speed = car.speed
+                local colour = car.colour
+
+                ---@type Taxi
+                local taxi
+                local taxi_speed = taxi.speed
+
+                ---@type Van
+                local van
+                van.speed = "slow"
+                local van_speed = van.speed
+            "#,
+        );
+        let types = ["speed", "colour", "taxi_speed", "van_speed"].map(|name| {
+            let typ = ws.local_ty(file, name);
+            ws.humanize_type(typ)
+        });
+        assert_eq!(types, ["integer", "\"red\"", "integer", "\"slow\""]);
+    }
+
+    #[test]
+    fn a_local_function_reads_the_declared_types_of_the_locals_passed_to_it() {
+        let mut ws = workspace();
+        let file = ws.def_file(
+            "lua/autorun/sh_declared.lua",
+            r#"
+                ---@class Vehicle
+                ---@field speed integer
+                local function paint(target) target.colour = 5 end
+                ---@type Vehicle
+                local vehicle = { speed = 1 }
+                paint(vehicle)
+                local colour = vehicle.colour
+
+                local function wash(ent) local washed = ent end
+                ---@type Vehicle
+                local other
+                other = vehicle
+                wash(other)
+
+                local function count(index) local counted = index end
+                for i = 1, 3 do count(i) end
+            "#,
+        );
+        assert!(type_contains_integer_literal(
+            &ws.local_ty(file, "colour"),
+            5
+        ));
+        assert_eq!(ws.local_ty(file, "counted"), LuaType::Integer);
+        let washed = ws.local_ty(file, "washed");
+        assert_eq!(ws.humanize_type(washed), "Vehicle");
+        assert!(undefined_fields(&mut ws, file).is_empty());
+    }
+
+    #[test]
     fn parameter_receiver_call_edit_removes_and_reverts_value() {
         let mut ws = workspace();
         let path = "lua/autorun/sh_param_edit.lua";

@@ -1,7 +1,7 @@
 use rowan::TextRange;
 
 use crate::{
-    InFiled, LuaInstanceType, LuaOperatorOwner, TypeSubstitutor,
+    InFiled, LuaInstanceType, LuaOperatorOwner, TypeSubstitutor, TypeVisitTrait,
     db_index::{
         LuaFunctionType, LuaOperatorMetaMethod, LuaSignatureId, LuaType, LuaTypeDeclId,
         VariadicType,
