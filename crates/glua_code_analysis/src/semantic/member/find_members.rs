@@ -365,11 +365,12 @@ struct DynamicFieldAccessSite {
 /// A statement-bound metatable contributes its `__index` providers after the
 /// table's own members, the same fallback value reads use. `id` is the table
 /// literal the binding is registered for, whether reached as a plain table or
-/// as an instance's own range.
+/// as an instance's own range. `listed` is a provider `members` already holds.
 fn append_bound_metatable_members(
     db: &DbIndex,
     ctx: &FindMembersContext,
     id: &crate::InFiled<rowan::TextRange>,
+    listed: Option<&LuaType>,
     filter: &FindMemberFilter,
     members: &mut Vec<LuaMemberInfo>,
 ) {
@@ -404,6 +405,9 @@ fn append_bound_metatable_members(
                     crate::semantic::infer::classify_metatable_index_candidate(&index_member.typ)
                 {
                     let index_type = next_ctx.instantiate_type(db, &index_type);
+                    if listed == Some(&index_type) {
+                        continue;
+                    }
                     if let Some(inherited_members) =
                         find_members_guard(db, &index_type, &next_ctx, filter)
                     {
@@ -520,7 +524,7 @@ fn find_members_guard(
                 find_owner_members(db, ctx, &member_owner, filter).unwrap_or_default();
             append_dynamic_fields_for_table(db, ctx, id, &mut members, filter);
             append_filling_table_members(db, ctx, prefix_type, filter, &mut members);
-            append_bound_metatable_members(db, ctx, id, filter, &mut members);
+            append_bound_metatable_members(db, ctx, id, None, filter, &mut members);
             Some(members)
         }
         LuaType::TableGeneric(table_type) => {
@@ -1333,12 +1337,10 @@ fn find_instance_members(
     }
 
     let origin_type = ctx.instantiate_type(db, inst.get_base());
-    let origin_ctx = if inst.get_kind() == crate::LuaInstanceKind::Made {
-        ctx.inherited()
-    } else {
-        ctx.clone()
-    };
-    if !crate::semantic::infer::instance_base_is_own_metatable(db, inst)
+    let made = inst.get_kind() == crate::LuaInstanceKind::Made;
+    let origin_ctx = if made { ctx.inherited() } else { ctx.clone() };
+    let lists_origin = !crate::semantic::infer::instance_base_is_own_metatable(db, inst);
+    if lists_origin
         && let Some(origin_members) = find_members_guard(db, &origin_type, &origin_ctx, filter)
     {
         members.extend(origin_members);
@@ -1346,7 +1348,8 @@ fn find_instance_members(
 
     let own_table = LuaType::TableConst(range.clone());
     append_filling_table_members(db, ctx, &own_table, filter, &mut members);
-    append_bound_metatable_members(db, ctx, range, filter, &mut members);
+    let listed = (lists_origin && !made).then_some(&origin_type);
+    append_bound_metatable_members(db, ctx, range, listed, filter, &mut members);
 
     Some(members)
 }

@@ -4431,6 +4431,25 @@ mod test {
         );
     }
 
+    #[test]
+    fn a_class_lists_each_inherited_method_once_however_deep_its_parents_go() {
+        let mut source = "local Class0 = {}\nfunction Class0:Base() end\n".to_string();
+        for level in 1..=12 {
+            source.push_str(&format!(
+                "local Class{level} = setmetatable({{}}, {{ __index = Class{} }})\nfunction Class{level}:Own{level}() end\n",
+                level - 1
+            ));
+        }
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(&source);
+        let class = ws.local_ty(file_id, "Class12");
+        let members = crate::semantic::find_members(ws.analysis.compilation.get_db(), &class)
+            .expect("members");
+        let base = LuaMemberKey::name("Base");
+        let listed = members.iter().filter(|member| member.key == base).count();
+        assert_eq!(listed, 1);
+    }
+
     /// A statement-bound instance whose `__index` is itself an instance
     /// (deep) keeps its own members, but the metatable's own fields are
     /// metamethod sources — they must never answer member reads, with or
