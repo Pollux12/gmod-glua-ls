@@ -6386,3 +6386,51 @@ fn a_parameter_typed_by_its_name_alone_does_not_mismatch() {
         "#
     ));
 }
+
+#[test]
+fn a_positional_table_may_leave_out_optional_fields() {
+    let mut ws = crate::VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class Place
+        ---@field [1] string
+        ---@field [2] number
+        ---@field [3]? number
+        ---@field Scale? number
+
+        ---@class Places
+        ---@field Front? Place
+
+        ---@param places Places
+        function Use(places) end
+
+        ---@class Panel
+        ---@field Title? string
+        local Panel = {}
+        function Panel:Show() end
+
+        ---@param panel Panel
+        function UsePanel(panel) end
+        "#,
+    );
+    assert!(!ws.check_code_for(
+        crate::DiagnosticCode::ParamTypeMismatch,
+        r#"UsePanel({ "a", 1 })"#,
+    ));
+    for (table, accepted) in [
+        (r#"{ "a", 1 }"#, true),
+        (r#"{ "a", 1, 2 }"#, true),
+        (r#"{ "a" }"#, false),
+        (r#"{ 1, "a" }"#, false),
+        (r#"{ "a", 1, "b" }"#, false),
+    ] {
+        assert_eq!(
+            ws.check_code_for(
+                crate::DiagnosticCode::ParamTypeMismatch,
+                &format!("Use({{ Front = {table} }})"),
+            ),
+            accepted,
+            "{table}"
+        );
+    }
+}
