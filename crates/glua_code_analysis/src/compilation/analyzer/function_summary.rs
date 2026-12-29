@@ -6,9 +6,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use glua_parser::{
-    LuaAssignStat, LuaAstNode, LuaAstToken, LuaBlock, LuaChunk, LuaClosureExpr, LuaExpr,
-    LuaIndexExpr, LuaIndexKey, LuaLocalFuncStat, LuaLocalStat, LuaNameExpr, LuaReturnStat, LuaStat,
-    LuaVarExpr,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaBlock, LuaChunk, LuaClosureExpr,
+    LuaExpr, LuaIndexExpr, LuaIndexKey, LuaLocalFuncStat, LuaLocalStat, LuaNameExpr, LuaReturnStat,
+    LuaStat, LuaVarExpr,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -23,7 +23,7 @@ use crate::db_index::derivation::{
 };
 use crate::{DbIndex, FileId, LuaDeclExtra, LuaDeclId, LuaSignatureId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum InstallerReceiver {
     Captured {
         name: SmolStr,
@@ -77,6 +77,13 @@ pub(crate) enum InstallerKeySource {
     ToString {
         inner: Box<InstallerKeySource>,
     },
+}
+
+impl InstallerKeySource {
+    /// Whether the function's body names the key itself.
+    pub(crate) fn is_fixed(&self) -> bool {
+        matches!(self, Self::Literal(_) | Self::Integer(_) | Self::Boolean(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -172,6 +179,9 @@ pub(crate) struct InstallerEffect {
     pub(crate) key: InstallerKeySource,
     pub(crate) rhs: InstallerRhsSource,
     pub(crate) conditional: bool,
+    /// Whether it writes a fixed key of a parameter, whatever table the callers
+    /// of the function pass there.
+    pub(crate) on_passed_table: bool,
     pub(crate) forwarding: Vec<crate::InFiled<TextRange>>,
     pub(crate) chain: Vec<LuaSignatureId>,
     pub(crate) nested: Vec<NestedInstallerEffect>,
@@ -185,6 +195,7 @@ impl Hash for InstallerEffect {
         self.key.hash(state);
         self.rhs.hash(state);
         self.conditional.hash(state);
+        self.on_passed_table.hash(state);
         self.forwarding.hash(state);
         self.chain.hash(state);
         self.nested.hash(state);
@@ -271,6 +282,7 @@ impl InstallerSummary {
                 effect.key.clone(),
                 effect.rhs.clone(),
                 effect.conditional,
+                effect.on_passed_table,
                 effect.forwarding.len(),
                 effect.nested.len(),
             )
@@ -302,6 +314,7 @@ impl InstallerSummary {
             effect.key.hash(&mut hasher);
             hash_installer_rhs(&effect.rhs, &mut hasher);
             effect.conditional.hash(&mut hasher);
+            effect.on_passed_table.hash(&mut hasher);
             effect.forwarding.len().hash(&mut hasher);
             let mut nested = effect.nested.iter().collect::<Vec<_>>();
             nested.sort_by_key(|entry| {
@@ -642,23 +655,35 @@ fn collect_installer_summaries<'a>(
             written_receivers: Vec::new(),
             parameter_field_writes: Vec::new(),
             effects: Vec::new(),
+            slot_writes: FxHashSet::default(),
+            param_effect_tables: Vec::new(),
             unaccounted_writes: false,
             ordinal: 0,
         };
-        let mut assigns = block
-            .descendants::<LuaAssignStat>()
-            .filter(|assign| {
-                assign
-                    .ancestors::<LuaClosureExpr>()
+        let mut writes = block
+            .descendants::<LuaStat>()
+            .filter(|stat| matches!(stat, LuaStat::AssignStat(_) | LuaStat::FuncStat(_)))
+            .filter(|stat| {
+                stat.ancestors::<LuaClosureExpr>()
                     .next()
                     .as_ref()
                     .is_some_and(|owner| owner.get_range() == closure.get_range())
             })
             .collect::<Vec<_>>();
-        assigns.sort_by_key(|assign| (assign.get_range().start(), assign.get_range().end()));
-        for assign in assigns {
-            let conditional = node_is_conditional(assign.syntax());
-            let (vars, exprs) = assign.get_var_and_expr_list();
+        writes.sort_by_key(|stat| (stat.get_range().start(), stat.get_range().end()));
+        for write in writes {
+            let conditional = node_is_conditional(write.syntax());
+            let (vars, exprs) = match &write {
+                LuaStat::AssignStat(assign) => assign.get_var_and_expr_list(),
+                LuaStat::FuncStat(func) => (
+                    func.get_func_name().into_iter().collect(),
+                    func.get_closure()
+                        .map(LuaExpr::ClosureExpr)
+                        .into_iter()
+                        .collect(),
+                ),
+                _ => continue,
+            };
             for (var_idx, var) in vars.iter().enumerate() {
                 let LuaVarExpr::IndexExpr(index_expr) = var else {
                     continue;
@@ -669,11 +694,15 @@ fn collect_installer_summaries<'a>(
                 extractor.record_parameter_field_write(
                     &receiver_expr,
                     index_expr.get_index_key(),
-                    assign.get_range().end(),
+                    write.get_range().end(),
                 );
                 let Some(resolved) = extractor.resolve_receiver(&receiver_expr) else {
                     continue;
                 };
+                let on_param = matches!(resolved.receiver, InstallerReceiver::Param { .. });
+                if matches!(write, LuaStat::FuncStat(_)) && !on_param {
+                    continue;
+                }
                 extractor.account_receiver_use(&resolved);
                 let key = match index_expr.get_index_key() {
                     Some(LuaIndexKey::Expr(expr)) => extractor.extract_key(&expr),
@@ -694,19 +723,19 @@ fn collect_installer_summaries<'a>(
                     },
                     _ => None,
                 };
-                let fixed_key = matches!(
-                    key,
-                    Some(
-                        InstallerKeySource::Literal(_)
-                            | InstallerKeySource::Integer(_)
-                            | InstallerKeySource::Boolean(_)
-                    )
-                );
+                extractor.slot_writes.insert(SlotWrite {
+                    receiver: resolved.receiver.clone(),
+                    key: key.clone(),
+                    value: exprs
+                        .get(var_idx)
+                        .map_or(SlotValue::Unknown, |value| extractor.slot_value(value)),
+                    conditional,
+                    range: write.get_range(),
+                });
+                let fixed_key = key.as_ref().is_some_and(InstallerKeySource::is_fixed);
+                let named = matches!(key, Some(InstallerKeySource::Literal(_)));
                 if fixed_key
-                    && matches!(
-                        resolved.receiver,
-                        InstallerReceiver::Param { .. } | InstallerReceiver::ImplicitSelf
-                    )
+                    && (resolved.receiver == InstallerReceiver::ImplicitSelf || on_param && !named)
                 {
                     continue;
                 }
@@ -736,6 +765,11 @@ fn collect_installer_summaries<'a>(
                     continue;
                 }
                 extractor.written_receivers.push(resolved.receiver.clone());
+                if on_param && matches!(owned_unparen(&receiver_expr), LuaExpr::IndexExpr(_)) {
+                    extractor
+                        .param_effect_tables
+                        .push((extractor.ordinal, receiver_expr));
+                }
                 extractor.push_effect(&resolved.receiver, index_expr, key, rhs, conditional);
             }
         }
@@ -909,6 +943,8 @@ fn propagate_forwarded_installers<'a>(
     let mut links: FxHashMap<TextSize, Vec<ForwardLink>> = FxHashMap::default();
     let mut active_scanned: FxHashSet<TextSize> = FxHashSet::default();
     let mut processed_scans: FxHashSet<(LuaDeclId, TextSize)> = FxHashSet::default();
+    // Kept from round to round: a replaced table stays replaced, so rounds end.
+    let mut slot_writes: FxHashMap<TextSize, FxHashSet<SlotWrite>> = FxHashMap::default();
     loop {
         let mut new_link = false;
         let mut active_positions = summaries
@@ -1008,6 +1044,10 @@ fn propagate_forwarded_installers<'a>(
             };
             let caller_work = &works[caller_idx];
             let mut extractor = caller_work.direct.clone();
+            let slot_writes = slot_writes
+                .entry(caller_pos)
+                .or_insert_with(|| extractor.slot_writes.clone());
+            extractor.slot_writes.clone_from(slot_writes);
             let mut caller_links = links[&caller_pos].clone();
             caller_links.sort_by_key(|link| {
                 (
@@ -1037,6 +1077,11 @@ fn propagate_forwarded_installers<'a>(
                     &callee_summary,
                     &call_expr,
                 );
+            }
+            extractor.drop_effects_on_replaced_tables();
+            if extractor.slot_writes.len() > slot_writes.len() {
+                changed = true;
+                slot_writes.clone_from(&extractor.slot_writes);
             }
             let new_summary = build_summary_from_extractor(
                 db,
@@ -1068,12 +1113,19 @@ fn propagate_forwarded_installers<'a>(
     }
 }
 
-fn name_expr_at_range(root: &LuaChunk, range: TextRange) -> Option<LuaNameExpr> {
+fn expr_at_range(root: &LuaChunk, range: TextRange) -> Option<LuaExpr> {
     root.syntax()
         .covering_element(range)
         .ancestors()
-        .find_map(LuaNameExpr::cast)
-        .filter(|name| name.get_range() == range)
+        .find_map(LuaExpr::cast)
+        .filter(|expr| expr.get_range() == range)
+}
+
+fn name_expr_at_range(root: &LuaChunk, range: TextRange) -> Option<LuaNameExpr> {
+    match expr_at_range(root, range)? {
+        LuaExpr::NameExpr(name) => Some(name),
+        _ => None,
+    }
 }
 
 fn direct_call_for_name_cell(
@@ -1150,16 +1202,40 @@ fn compose_forwarded_summary(
             &call_args,
         ) else {
             extractor.unaccounted_writes = true;
+            extractor.slot_writes.insert(SlotWrite {
+                receiver: receiver.clone(),
+                key: None,
+                value: SlotValue::Unknown,
+                conditional: true,
+                range: call_expr.get_range(),
+            });
             extractor.written_receivers.push(receiver);
             continue;
         };
-        let Some(rhs) = map_forward_rhs(
+        let rhs = map_forward_rhs(
             extractor,
             effect.rhs.clone(),
             &callee_signature,
             call_expr,
             &call_args,
-        ) else {
+        );
+        let conditional = effect.conditional || call_conditional;
+        extractor.slot_writes.insert(SlotWrite {
+            receiver: receiver.clone(),
+            key: Some(key.clone()),
+            value: match &rhs {
+                Some(InstallerRhsSource::Param { param_idx }) => SlotValue::Param(*param_idx),
+                Some(InstallerRhsSource::Nil) => SlotValue::Scalar,
+                Some(InstallerRhsSource::Definition { range, .. }) => {
+                    expr_at_range(extractor.root, *range)
+                        .map_or(SlotValue::Unknown, |value| extractor.slot_value(&value))
+                }
+                _ => SlotValue::Unknown,
+            },
+            conditional,
+            range: call_expr.get_range(),
+        });
+        let Some(rhs) = rhs else {
             continue;
         };
         let mut forwarding = Vec::with_capacity(effect.forwarding.len() + 1);
@@ -1174,7 +1250,8 @@ fn compose_forwarded_summary(
             lhs: effect.lhs.clone(),
             key,
             rhs,
-            conditional: effect.conditional || call_conditional,
+            conditional,
+            on_passed_table: effect.on_passed_table,
             forwarding,
             chain,
             nested: Vec::new(),
@@ -1619,8 +1696,50 @@ struct InstallerExtractor<'a> {
     written_receivers: Vec<InstallerReceiver>,
     parameter_field_writes: Vec<(u16, Option<SmolStr>, TextSize)>,
     effects: Vec<InstallerEffect>,
+    slot_writes: FxHashSet<SlotWrite>,
+    /// The slots effects on a parameter reach it through, by effect ordinal.
+    param_effect_tables: Vec<(u32, LuaExpr)>,
     unaccounted_writes: bool,
     ordinal: u32,
+}
+
+/// A write the function makes to a slot of a table, itself or by a call.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SlotWrite {
+    receiver: InstallerReceiver,
+    /// `None` when it cannot be told.
+    key: Option<InstallerKeySource>,
+    value: SlotValue,
+    conditional: bool,
+    range: TextRange,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum SlotValue {
+    /// A value no field can be written on.
+    Scalar,
+    Unknown,
+    Param(u16),
+}
+
+impl SlotWrite {
+    /// Whether the slot `key` of the same table, which holds the table passed
+    /// as `param_idx`, may hold another table after this write. Storing the key
+    /// itself does not count: it would then be a table and its own key.
+    fn may_replace(&self, key: &InstallerKeySource, param_idx: u16) -> bool {
+        let other_slot = self
+            .key
+            .as_ref()
+            .is_some_and(|own| own != key && own.is_fixed() && key.is_fixed());
+        let keeps_table = match &self.value {
+            SlotValue::Param(value) => {
+                *value == param_idx || *key == InstallerKeySource::Param { param_idx: *value }
+            }
+            SlotValue::Scalar => true,
+            SlotValue::Unknown => false,
+        };
+        !other_slot && !keeps_table
+    }
 }
 
 impl<'a> InstallerExtractor<'a> {
@@ -1684,6 +1803,7 @@ impl<'a> InstallerExtractor<'a> {
             ordinal: self.ordinal,
             receiver: receiver.clone(),
             lhs: crate::InFiled::new(self.file_id, index_expr.get_range()),
+            on_passed_table: key.is_fixed() && matches!(receiver, InstallerReceiver::Param { .. }),
             key,
             rhs,
             conditional,
@@ -1693,6 +1813,45 @@ impl<'a> InstallerExtractor<'a> {
         };
         self.ordinal += 1;
         self.effects.push(effect);
+    }
+
+    /// Leaves out the effects on a passed table that a call replaced in the
+    /// slot they reach it through.
+    fn drop_effects_on_replaced_tables(&mut self) {
+        let replaced = self
+            .param_effect_tables
+            .iter()
+            .filter(|(_, table)| self.resolve_receiver(table).is_none())
+            .map(|(ordinal, _)| *ordinal)
+            .collect::<Vec<_>>();
+        self.effects
+            .retain(|effect| !replaced.contains(&effect.ordinal));
+    }
+
+    fn slot_value(&self, value: &LuaExpr) -> SlotValue {
+        let value = owned_unparen(value);
+        if let Some(param_idx) = self.resolve_param_index(&value) {
+            return SlotValue::Param(param_idx);
+        }
+        let is_literal = |expr: &LuaExpr| matches!(expr, LuaExpr::LiteralExpr(_));
+        let is_scalar = match &value {
+            LuaExpr::LiteralExpr(_) | LuaExpr::ClosureExpr(_) => true,
+            LuaExpr::BinaryExpr(binary) => {
+                binary.get_op_token().is_some_and(|op| match op.get_op() {
+                    BinaryOperator::OpAdd | BinaryOperator::OpSub => binary
+                        .get_exprs()
+                        .is_some_and(|(left, right)| is_literal(&left) || is_literal(&right)),
+                    BinaryOperator::OpConcat => true,
+                    _ => false,
+                })
+            }
+            _ => false,
+        };
+        if is_scalar {
+            SlotValue::Scalar
+        } else {
+            SlotValue::Unknown
+        }
     }
 
     fn resolve_receiver(&self, expr: &LuaExpr) -> Option<ReceiverResolution> {
@@ -1708,10 +1867,12 @@ impl<'a> InstallerExtractor<'a> {
         let expr = owned_unparen(expr);
         match &expr {
             LuaExpr::NameExpr(name_expr) => self.resolve_receiver_name(name_expr, visiting),
-            LuaExpr::IndexExpr(_) => {
+            LuaExpr::IndexExpr(index_expr) => {
                 // A path rooted in a global/module (or an alias to one) names
                 // the same owner as the global path members do.
-                let path = self.literal_global_path(&expr)?;
+                let Some(path) = self.literal_global_path(&expr) else {
+                    return self.resolve_stored_param(index_expr, visiting);
+                };
                 Some(ReceiverResolution {
                     receiver: InstallerReceiver::Path { path },
                     decls: Vec::new(),
@@ -1720,6 +1881,55 @@ impl<'a> InstallerExtractor<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The parameter `slot` holds since an earlier write of the function, one
+    /// that ran if `slot` is reached, stored it there and none replaced it.
+    fn resolve_stored_param(
+        &self,
+        slot: &LuaIndexExpr,
+        visiting: &mut FxHashSet<LuaDeclId>,
+    ) -> Option<ReceiverResolution> {
+        if self.slot_writes.is_empty() {
+            return None;
+        }
+        let LuaIndexKey::Expr(key) = slot.get_index_key()? else {
+            return None;
+        };
+        let table = self
+            .resolve_receiver_expr(&slot.get_prefix_expr()?, visiting)?
+            .receiver;
+        let key = self.extract_key(&key)?;
+        let writes_before = || {
+            self.slot_writes.iter().filter(|write| {
+                write.receiver == table && write.range.end() <= slot.get_range().start()
+            })
+        };
+        let stored = writes_before()
+            .filter(|write| write.key.as_ref() == Some(&key))
+            .max_by_key(|write| (write.range.start(), &write.value, !write.conditional))?;
+        let SlotValue::Param(param_idx) = stored.value else {
+            return None;
+        };
+        let ran_before_slot = !stored.conditional
+            || slot
+                .ancestors::<LuaBlock>()
+                .flat_map(|block| block.get_stats().collect::<Vec<_>>())
+                .any(|stat| {
+                    matches!(stat, LuaStat::AssignStat(_))
+                        && stat.get_range().contains_range(stored.range)
+                });
+        let replaced = writes_before()
+            .filter(|write| write.range.start() >= stored.range.start())
+            .any(|write| write.may_replace(&key, param_idx));
+        if !ran_before_slot || replaced {
+            return None;
+        }
+        Some(ReceiverResolution {
+            receiver: InstallerReceiver::Param { param_idx },
+            decls: Vec::new(),
+            allowed_cells: Vec::new(),
+        })
     }
 
     fn resolve_receiver_name(

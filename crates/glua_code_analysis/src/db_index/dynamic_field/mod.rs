@@ -97,6 +97,8 @@ pub struct InstalledBinding {
     pub prior_element: Option<crate::LuaMemberId>,
     pub conditional: bool,
     pub deferred: bool,
+    /// Whether the binding gives the field only where nothing else does.
+    pub fallback: bool,
     pub forwarding: Vec<InFiled<TextRange>>,
 }
 
@@ -4107,6 +4109,7 @@ mod tests {
             prior_element: None,
             conditional: false,
             deferred: false,
+            fallback: false,
             forwarding: Vec::new(),
         }
     }

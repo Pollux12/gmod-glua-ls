@@ -263,6 +263,11 @@ impl CalledFunction {
             .filter_map(|(idx, (name, typ))| Some((idx, name.as_str(), typ.as_ref()?)))
             .filter(|(_, name, typ)| crate::db_index::is_typed_param(name, typ))
     }
+
+    /// Whether the param at `idx`, one of [`Self::typed_params`], may be left out.
+    pub(crate) fn is_param_optional(&self, idx: usize) -> bool {
+        self.function.is_param_optional(idx)
+    }
 }
 
 /// [`infer_call_expr_func`] for a reader that may not need every param.
@@ -544,7 +549,6 @@ fn instantiate_call_self(
         {
             return Arc::new(
                 Arc::unwrap_or_clone(instantiated)
-                    .with_optional_params(func.get_optional_params().to_vec())
                     .with_call_arg_roles(func.get_call_arg_roles().to_vec()),
             );
         }

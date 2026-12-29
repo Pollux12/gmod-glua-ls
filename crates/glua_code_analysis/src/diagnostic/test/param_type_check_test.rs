@@ -1466,6 +1466,107 @@ mod test {
     }
 
     #[test]
+    fn an_optional_param_after_an_expanded_pack_leaves_the_pack_required() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.strict.allow_nullable_as_non_nullable = false;
+        ws.update_emmyrc(emmyrc);
+        for (call, accepted) in [
+            ("wrapped(1, 2)", true),
+            ("wrapped(1, 2, nil)", true),
+            ("wrapped(1, nil, 'x')", false),
+        ] {
+            let code = format!(
+                r#"
+                ---@generic T
+                ---@param cb fun(...: T...)
+                ---@return fun(...: T..., tail?: string)
+                local function wrap(cb) end
+                ---@param a integer
+                ---@param b integer
+                local function two(a, b) end
+                local wrapped = wrap(two)
+                {call}
+                "#
+            );
+            assert_eq!(
+                ws.check_code_for(DiagnosticCode::ParamTypeMismatch, &code),
+                accepted,
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_defaulted_param_accepts_nil_and_still_checks_other_values() {
+        let mut ws = VirtualWorkspace::new();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.strict.allow_nullable_as_non_nullable = false;
+        ws.update_emmyrc(emmyrc);
+        let calls = |call: &str| {
+            format!(
+                r#"
+                ---@class Popup
+                local Popup = {{}}
+                ---@param title string = "Message"
+                ---@param count number
+                function Popup:Show(title, count) end
+                ---@generic T
+                ---@param title string = "Message"
+                ---@param value T
+                ---@return T
+                function Popup.Ask(title, value) end
+                ---@param title string?
+                ---@param count number?
+                ---@param rows table?
+                local function show(title, count, rows) {call} end
+                "#
+            )
+        };
+        for (call, accepted) in [
+            ("Popup.Ask(nil, 1)", true),
+            ("Popup.Ask({}, 1)", false),
+            ("Popup:Show(title, 1)", true),
+            ("Popup:Show(rows, 1)", false),
+            ("Popup:Show(title, count)", false),
+            ("Popup:Show(nil, 1)", true),
+            ("Popup.Show(Popup, nil, 1)", true),
+            ("Popup:Show({}, 1)", false),
+            ("Popup:Show(nil, nil)", false),
+        ] {
+            assert_eq!(
+                ws.check_code_for(DiagnosticCode::ParamTypeMismatch, &calls(call)),
+                accepted,
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_edited_in_another_file_changes_whether_nil_is_accepted() {
+        let mut ws = VirtualWorkspace::new();
+        let declaration = "---@param title string = \"Message\"\nfunction Popup(title) end\n";
+        ws.def_file("popup.lua", declaration);
+        let caller = ws.def_file("caller.lua", "Popup(nil)\n");
+        ws.enable_check(DiagnosticCode::ParamTypeMismatch);
+        let mut mismatches = |text: &str| {
+            ws.def_file("popup.lua", text);
+            let code = Some(NumberOrString::String(
+                DiagnosticCode::ParamTypeMismatch.get_name().to_string(),
+            ));
+            ws.analysis
+                .diagnose_file(caller, CancellationToken::new())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == code)
+                .count()
+        };
+        assert_eq!(mismatches(declaration), 0);
+        assert_eq!(mismatches(&declaration.replace(" = \"Message\"", "")), 1);
+        assert_eq!(mismatches(declaration), 0);
+    }
+
+    #[test]
     fn issue_54_default_after_type_is_checked_when_present() {
         let mut ws = VirtualWorkspace::new();
 

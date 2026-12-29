@@ -195,6 +195,11 @@ impl Hash for TypedParams<'_> {
         self.is_colon_define().hash(state);
         for param in self.iter() {
             param.hash(state);
+            self.0
+                .param_docs
+                .get(&param.0)
+                .is_some_and(|doc| doc.default_value.is_some())
+                .hash(state);
         }
     }
 }
