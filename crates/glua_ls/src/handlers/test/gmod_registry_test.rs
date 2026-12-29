@@ -368,7 +368,7 @@ mod tests {
         };
         expect_eq!(uses(&ws), [1]);
         ws.def_file(CONFIG, &text.replace("HUD_SCALE", "another"));
-        expect_that!(uses(&ws), empty());
+        expect_that!(uses(&ws), is_empty());
     }
 
     #[gtest]
