@@ -147,6 +147,10 @@ fn check_array_type_compact_table(
     for key in keys {
         match key {
             LuaMemberKey::Integer(position) if (1..=last_position).contains(position) => {}
+            LuaMemberKey::ExprType(key_type) if matches!(key_type.as_ref(), LuaType::FloatConst(key) if key.fract() != 0.0) =>
+            {
+                return Err(TypeCheckFailReason::TypeNotMatch);
+            }
             LuaMemberKey::ExprType(key_type) => check_general_type_compact(
                 context,
                 &LuaType::Integer,

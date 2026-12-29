@@ -639,10 +639,13 @@ fn check_ref_type_compact_tuple(
         }
         let element = match &key {
             // Array indices start at 1 in Lua, so an array parsed as a tuple also starts at 1
-            LuaMemberKey::Integer(index) => index
-                .checked_sub(1)
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| tuple_types.get(index)),
+            LuaMemberKey::Integer(index) => {
+                has_positional = true;
+                index
+                    .checked_sub(1)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| tuple_types.get(index))
+            }
             LuaMemberKey::ExprType(typ) if matches!(typ.as_ref(), LuaType::Integer) => {
                 has_positional = true;
                 for tuple_type in tuple_types {
@@ -658,15 +661,12 @@ fn check_ref_type_compact_tuple(
             _ => None,
         };
         match element {
-            Some(element) => {
-                has_positional = true;
-                check_general_type_compact(
-                    context,
-                    &member.typ,
-                    element,
-                    check_guard.next_level()?,
-                )?;
-            }
+            Some(element) => check_general_type_compact(
+                context,
+                &member.typ,
+                element,
+                check_guard.next_level()?,
+            )?,
             None if member_is_required(
                 context.db,
                 member.property_owner_id.as_ref(),

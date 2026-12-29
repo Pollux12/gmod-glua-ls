@@ -6411,8 +6411,15 @@ fn a_positional_table_may_leave_out_optional_fields() {
 
         ---@param panel Panel
         function UsePanel(panel) end
+
+        ---@class Sparse
+        ---@field [3]? number
+
+        ---@param sparse Sparse
+        function UseSparse(sparse) end
         "#,
     );
+    assert!(ws.check_code_for(crate::DiagnosticCode::ParamTypeMismatch, "UseSparse({ 1 })"));
     assert!(!ws.check_code_for(
         crate::DiagnosticCode::ParamTypeMismatch,
         r#"UsePanel({ "a", 1 })"#,
@@ -6478,6 +6485,7 @@ fn a_table_filled_at_computed_positions_is_a_list() {
             false,
         ),
         ("t[1] = 0 t[3] = 0 UseNumbers(t)", false),
+        ("t[(1.5)] = 1 UseNumbers(t)", false),
     ] {
         assert_eq!(
             ws.check_code_for(
