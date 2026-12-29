@@ -735,9 +735,9 @@ pub fn validate_gmod_annotations_for_ls(
 
     let Some(annotations_path) = resolve_gmod_annotations_path(client_config, emmyrc) else {
         return Err(
-            "GMod annotations could not be found. Try restarting VS Code or the \
+            "Annotations could not be found. Try restarting VS Code or the \
              language server. If you are using custom annotations, set \
-             \"gluals.gmod.annotationsPath\" in settings or .gluarc.json."
+             \"gluals.ls.annotationPath\" in VS Code or \"gmod.annotationsPath\" in .gluarc.json."
                 .to_string(),
         );
     };
@@ -745,15 +745,15 @@ pub fn validate_gmod_annotations_for_ls(
     let path = PathBuf::from(&annotations_path);
     if !path.exists() {
         return Err(format!(
-            "GMod annotations folder does not exist at \"{annotations_path}\". If you set a \
+            "Annotation folder does not exist at \"{annotations_path}\". If you set a \
              custom path in settings or .gluarc.json, verify the folder exists; \
              otherwise, restart VS Code to download them automatically."
         ));
     }
     if !path.is_dir() {
         return Err(format!(
-            "GMod annotations path is a file instead of a folder: \"{annotations_path}\". \
-             Please point \"gluals.gmod.annotationsPath\" in settings or .gluarc.json to \
+            "Annotation path is a file instead of a folder: \"{annotations_path}\". \
+             Please point \"gluals.ls.annotationPath\" in VS Code or \"gmod.annotationsPath\" in .gluarc.json to \
              a folder containing .lua annotation files."
         ));
     }
@@ -763,9 +763,9 @@ pub fn validate_gmod_annotations_for_ls(
     // recursively but stop as soon as the first `.lua` file is found.
     if !directory_contains_lua_file(&path) {
         return Err(format!(
-            "GMod annotations folder at \"{annotations_path}\" contains no .lua files. \
+            "Annotation folder at \"{annotations_path}\" contains no .lua files. \
              If using a custom path in settings, verify the folder; otherwise, run \
-             \"GLua: Download GMod Annotations\" from the Command Palette or restart VS Code."
+             \"Update GLuaLS Annotations\" from the Command Palette or restart VS Code."
         ));
     }
 
@@ -2185,7 +2185,7 @@ mod tests {
         assert!(result.is_err(), "enabled + no path must fail");
         let reason = result.unwrap_err();
         assert!(
-            reason.contains("GMod annotations could not be found"),
+            reason.contains("Annotations could not be found"),
             "reason should explain missing path: {reason}"
         );
     }

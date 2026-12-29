@@ -9,7 +9,7 @@ mod tests {
     use lsp_types::CodeActionOrCommand;
     use tokio_util::sync::CancellationToken;
 
-    const GMOD_NULL_QUICK_FIX_TITLE: &str = "Use IsValid(...) for GMod NULL check";
+    const GMOD_NULL_QUICK_FIX_TITLE: &str = "Use IsValid(...) to check for NULL";
 
     #[gtest]
     fn test_1() -> Result<()> {

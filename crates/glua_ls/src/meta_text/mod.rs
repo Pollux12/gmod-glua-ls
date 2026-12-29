@@ -549,7 +549,7 @@ Example:
     ),
     (
         "hook",
-        r#"The `hook` tag registers a function as a GMod hook.
+        r#"The `hook` tag registers a function as a hook.
 Example:
 ```lua
 ---@hook PlayerSpawn

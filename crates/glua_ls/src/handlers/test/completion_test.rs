@@ -3058,10 +3058,7 @@ mod tests {
             label_details.detail.as_ref(),
             some(eq("(1 registration, 0 receivers)"))
         )?;
-        verify_that!(
-            label_details.description.as_ref(),
-            some(eq("GMod net message"))
-        )?;
+        verify_that!(label_details.description.as_ref(), some(eq("Net message")))?;
         Ok(())
     }
 
@@ -3770,7 +3767,7 @@ mod tests {
             label_details.detail.as_ref(),
             some(eq("(1 hook.Add, 1 method; args: ply, transition)"))
         )?;
-        verify_that!(label_details.description.as_ref(), some(eq("GMod hook")))?;
+        verify_that!(label_details.description.as_ref(), some(eq("Hook")))?;
 
         Ok(())
     }

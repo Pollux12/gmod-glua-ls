@@ -384,7 +384,7 @@ fn add_file_path_completion(
             )
         }),
         label_details: lua_loader.then(|| lsp_types::CompletionItemLabelDetails {
-            description: Some("GMod Lua path".to_string()),
+            description: Some("Lua path".to_string()),
             ..Default::default()
         }),
         text_edit: Some(lsp_types::CompletionTextEdit::Edit(text_edit)),

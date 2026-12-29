@@ -112,10 +112,10 @@ The server stays paused until someone continues, either the agent or you with **
 
 **The agent says the debugger is not connected.** Check that the server is running with `gm_rdb` installed and that you can attach from **Run and Debug**. With `gluals.mcp.autoAttach` on, the agent uses the first `gluals_gmod` attach configuration in `launch.json`, or `127.0.0.1:21111`.
 
-**`server_run_lua` says the server returned no result.** The server is still running the older debugger bridge. Restart the map or server so it loads the updated `lua/autorun/debug.lua`, and update `gm_rdb` with **GMod Debugger: Check for Updates**.
+**`server_run_lua` says the server returned no result.** The server is still running the older debugger bridge. Restart the map or server so it loads the updated `lua/autorun/debug.lua`, and update `gm_rdb` with **GLuaLS: Check for Debugger Updates**.
 
 **The port is already in use.** Choose another in `gluals.mcp.port`, then run the setup again so the agent uses the new port.
 
 **A breakpoint never hits.** Server breakpoints only hit in code the server runs. Files such as `cl_init.lua` or `lua/autorun/client/` only run on clients.
 
-**A breakpoint pauses twice on the same line, or a logpoint prints twice.** That happens on lines that call a built-in function such as `math.max` with an older `gm_rdb`. Update it with **GMod Debugger: Check for Updates**.
+**A breakpoint pauses twice on the same line, or a logpoint prints twice.** That happens on lines that call a built-in function such as `math.max` with an older `gm_rdb`. Update it with **GLuaLS: Check for Debugger Updates**.

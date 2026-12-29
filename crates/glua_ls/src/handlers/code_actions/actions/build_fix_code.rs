@@ -172,7 +172,7 @@ fn push_gmod_null_check_action(
     let text_edit = TextEdit { range, new_text };
 
     actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-        title: "Use IsValid(...) for GMod NULL check".to_string(),
+        title: "Use IsValid(...) to check for NULL".to_string(),
         kind: Some(CodeActionKind::QUICKFIX),
         edit: Some(WorkspaceEdit {
             changes: Some(HashMap::from([(document.get_uri(), vec![text_edit])])),

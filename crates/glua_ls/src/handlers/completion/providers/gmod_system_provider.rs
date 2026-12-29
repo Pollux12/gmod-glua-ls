@@ -460,7 +460,6 @@ fn add_registry_completion_items(
     text_edit_range: lsp_types::Range,
 ) -> bool {
     let before_count = builder.get_completion_items_mut().len();
-    let description = format!("GMod {}", registry.label.to_lowercase());
     for (name, count) in registry_names(builder.semantic_model.get_db(), registry) {
         let text = format!("{prefix}{name}");
         let sort_text = format!("010_gmod_registry_{}", completion_sort_key(&name));
@@ -469,9 +468,9 @@ fn add_registry_completion_items(
             kind: Some(lsp_types::CompletionItemKind::CONSTANT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: (count > 1).then(|| format!(" ({count} definitions)")),
-                description: Some(description.clone()),
+                description: Some(registry.label.to_string()),
             }),
-            detail: Some(description.clone()),
+            detail: Some(registry.label.to_string()),
             filter_text: Some(text.clone()),
             sort_text: Some(sort_text),
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
@@ -504,9 +503,9 @@ fn add_net_message_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(net_message_label_detail(registration_count, receiver_count)),
-                description: Some("GMod net message".to_string()),
+                description: Some("Net message".to_string()),
             }),
-            detail: Some("GMod net message".to_string()),
+            detail: Some("Net message".to_string()),
             filter_text: Some(filter_text),
             sort_text: Some(sort_text),
             text_edit,
@@ -546,9 +545,9 @@ fn add_staged_net_receive_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(net_message_label_detail(registration_count, receiver_count)),
-                description: Some("GMod net message".to_string()),
+                description: Some("Net message".to_string()),
             }),
-            detail: Some("GMod net message".to_string()),
+            detail: Some("Net message".to_string()),
             filter_text: Some(name.clone()),
             sort_text: Some(sort_text),
             insert_text_format: Some(InsertTextFormat::SNIPPET),
@@ -583,9 +582,9 @@ fn add_hook_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(hook_label_detail(&stats)),
-                description: Some("GMod hook".to_string()),
+                description: Some("Hook".to_string()),
             }),
-            detail: Some("GMod hook".to_string()),
+            detail: Some("Hook".to_string()),
             data,
             filter_text: Some(filter_text),
             sort_text: Some(sort_text),
@@ -620,9 +619,9 @@ fn add_staged_hook_add_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(hook_label_detail(&stats)),
-                description: Some("GMod hook".to_string()),
+                description: Some("Hook".to_string()),
             }),
-            detail: Some("GMod hook".to_string()),
+            detail: Some("Hook".to_string()),
             data,
             filter_text: Some(name.clone()),
             sort_text: Some(sort_text),
@@ -663,9 +662,9 @@ fn add_staged_hook_emit_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(hook_label_detail(&stats)),
-                description: Some("GMod hook".to_string()),
+                description: Some("Hook".to_string()),
             }),
-            detail: Some("GMod hook".to_string()),
+            detail: Some("Hook".to_string()),
             data,
             filter_text: Some(name.clone()),
             sort_text: Some(sort_text),
