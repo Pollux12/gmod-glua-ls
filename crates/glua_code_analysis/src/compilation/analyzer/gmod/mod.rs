@@ -8820,13 +8820,6 @@ enum GmodSystemCallKind {
     TimerSimple,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GmodSystemCallSite {
-    kind: GmodSystemCallKind,
-    name_arg_idx: Option<usize>,
-    callback_arg_idx: Option<usize>,
-}
-
 impl std::fmt::Debug for AnnotatedGmodGlobalCallRoleMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The contents are a large derived lookup table; a summary keeps
@@ -8944,7 +8937,7 @@ struct AnnotatedGmodCallRoles {
     scripted_class_kind: Option<GmodScriptedClassCallKind>,
     scripted_class_define_roles: Vec<AnnotatedGmodCallArgRole>,
     scripted_class_table_roles: Vec<AnnotatedGmodCallArgRole>,
-    registry_roles: Vec<(&'static str, usize, bool)>,
+    registry_roles: Vec<(&'static str, usize, Vec<String>, bool)>,
 }
 
 impl AnnotatedGmodCallRoles {
@@ -9133,6 +9126,7 @@ impl AnnotatedGmodCallRoles {
                     self.registry_roles.push((
                         registry.domain,
                         arg_role.param_idx,
+                        arg_role.field_path,
                         registry.is_define_role(role),
                     ));
                 }
@@ -9248,7 +9242,13 @@ impl AnnotatedGmodCallRoles {
             return Some(0);
         }
 
-        let args = call_expr.get_args_list()?.get_args().collect::<Vec<_>>();
+        let args = call_expr
+            .get_args_list()?
+            .get_args()
+            .skip(usize::from(
+                self.is_colon_define && !call_expr.is_colon_call(),
+            ))
+            .collect::<Vec<_>>();
         let effective_arg_count =
             args.len() + usize::from(call_expr.is_colon_call() && !self.is_colon_define);
         let required_count = self
@@ -9280,34 +9280,6 @@ impl AnnotatedGmodCallRoles {
         }
 
         Some(score)
-    }
-
-    fn system_call_site(&self) -> Option<GmodSystemCallSite> {
-        if let Some((kind, role)) = self.system_roles.first() {
-            return Some(GmodSystemCallSite {
-                kind: *kind,
-                name_arg_idx: Some(role.param_idx),
-                callback_arg_idx: self.callback_arg_idx_for_kind(*kind),
-            });
-        }
-
-        let (kind, callback_role) = self
-            .system_callback_roles
-            .iter()
-            .find(|(kind, _)| *kind == GmodSystemCallKind::TimerSimple)?;
-
-        Some(GmodSystemCallSite {
-            kind: *kind,
-            name_arg_idx: None,
-            callback_arg_idx: Some(callback_role.param_idx),
-        })
-    }
-
-    fn callback_arg_idx_for_kind(&self, call_kind: GmodSystemCallKind) -> Option<usize> {
-        self.system_callback_roles
-            .iter()
-            .find(|(kind, _)| *kind == call_kind)
-            .map(|(_, role)| role.param_idx)
     }
 
     fn candidate_presence(&self) -> AnnotatedGmodCandidatePresence {
@@ -9688,6 +9660,8 @@ fn param_idx_to_call_arg_idx(
 ) -> Option<usize> {
     if is_colon_call && !is_colon_define {
         param_idx.checked_sub(1)
+    } else if is_colon_define && !is_colon_call {
+        Some(param_idx + 1)
     } else {
         Some(param_idx)
     }
@@ -10203,17 +10177,25 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
         file_id: FileId,
         expr: &LuaExpr,
     ) -> Option<DynamicLoadAlias> {
+        self.roles_for_reference_expr(db, file_id, expr)?
+            .load_alias(false)
+    }
+
+    fn roles_for_reference_expr(
+        &self,
+        db: &DbIndex,
+        file_id: FileId,
+        expr: &LuaExpr,
+    ) -> Option<AnnotatedGmodCallRoles> {
         match expr {
             LuaExpr::NameExpr(name_expr) => {
                 let name = name_expr.get_name_text()?;
                 if let Some(local_roles) =
                     annotated_roles_from_local_name_expr(self, db, file_id, name_expr)
                 {
-                    return local_roles.and_then(|roles| roles.load_alias(false));
+                    return local_roles;
                 }
-                self.global_roles
-                    .get(name.as_str())
-                    .and_then(|roles| roles.load_alias(false))
+                self.global_roles.get(name.as_str())
             }
             LuaExpr::IndexExpr(index_expr) => {
                 let path = index_expr.get_access_path()?;
@@ -10223,12 +10205,10 @@ impl<'a> AnnotatedGmodCallRoleMap<'a> {
                 if has_shadowing_local_root {
                     return None;
                 }
-                self.global_roles
-                    .get(&path)
-                    .and_then(|roles| roles.load_alias(false))
+                self.global_roles.get(&path)
             }
             LuaExpr::ParenExpr(paren_expr) => {
-                self.load_alias_for_reference_expr(db, file_id, &paren_expr.get_expr()?)
+                self.roles_for_reference_expr(db, file_id, &paren_expr.get_expr()?)
             }
             _ => None,
         }
@@ -10617,12 +10597,38 @@ fn collect_system_call_metadata_into(
     out: &mut GmodSystemFileMetadata,
 ) -> Option<()> {
     let call_path = call_expr.get_access_path()?;
-    let roles = annotated_roles.roles_for_call(db, file_id, &call_expr, &call_path)?;
-    for &(domain, param_idx, definition) in &roles.registry_roles {
-        if let Some(arg_idx) =
-            param_idx_to_call_arg_idx(param_idx, call_expr.is_colon_call(), roles.is_colon_define)
-            && let (Some(name), Some(name_range)) =
-                extract_static_string_arg(call_expr.clone(), arg_idx)
+    let roles = annotated_roles
+        .roles_for_call(db, file_id, &call_expr, &call_path)
+        .or_else(|| {
+            let LuaExpr::NameExpr(name) = call_expr.get_prefix_expr()? else {
+                return None;
+            };
+            let decl = name_expr_local_decl_id(db, file_id, &name)?;
+            if db
+                .get_reference_index()
+                .get_decl_references(&file_id, &decl)?
+                .mutable
+            {
+                return None;
+            }
+            let (0, initializer) = local_initializer_expr(db, decl)? else {
+                return None;
+            };
+            let roles = annotated_roles
+                .roles_for_reference_expr(db, file_id, &initializer)?
+                .select_for_call(&call_expr)?;
+            (!roles.registry_roles.is_empty() || !roles.system_roles.is_empty()).then_some(roles)
+        })?;
+    let arg_index =
+        |param| param_idx_to_call_arg_idx(param, call_expr.is_colon_call(), roles.is_colon_define);
+    let string_arg = |idx: usize, fields: &[String]| {
+        let arg = call_expr.get_args_list()?.get_args().nth(idx)?;
+        let value = resolve_static_field_path_expr(db, file_id, &call_expr, arg, fields)?;
+        Some(extract_static_string_arg(value))
+    };
+    for &(domain, param_idx, ref field_path, definition) in &roles.registry_roles {
+        if let Some(arg_idx) = arg_index(param_idx)
+            && let Some((Some(name), Some(name_range))) = string_arg(arg_idx, field_path)
         {
             out.registry_sites.push(GmodRegistrySiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
@@ -10633,13 +10639,34 @@ fn collect_system_call_metadata_into(
             });
         }
     }
-    let call_site = roles.system_call_site()?;
-    let kind = call_site.kind;
+    let kind = roles
+        .system_roles
+        .first()
+        .map(|(kind, _)| *kind)
+        .or_else(|| {
+            roles
+                .system_callback_roles
+                .iter()
+                .find(|(kind, _)| *kind == GmodSystemCallKind::TimerSimple)
+                .map(|(kind, _)| *kind)
+        })?;
+    let callback_arg_idx = roles
+        .system_callback_roles
+        .iter()
+        .find(|(candidate, _)| *candidate == kind)
+        .and_then(|(_, role)| arg_index(role.param_idx));
+    let name_arg_idx = roles
+        .system_roles
+        .first()
+        .and_then(|(_, role)| arg_index(role.param_idx));
+    let (name, name_range) = roles
+        .system_roles
+        .first()
+        .and_then(|(_, role)| string_arg(name_arg_idx?, &role.field_path))
+        .unwrap_or_default();
 
     match kind {
         GmodSystemCallKind::AddNetworkString => {
-            let name_arg_idx = call_site.name_arg_idx?;
-            let (name, name_range) = extract_static_string_arg(call_expr.clone(), name_arg_idx);
             out.net_add_string_calls.push(GmodNamedSiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
                 name,
@@ -10647,8 +10674,6 @@ fn collect_system_call_metadata_into(
             });
         }
         GmodSystemCallKind::NetStart => {
-            let name_arg_idx = call_site.name_arg_idx?;
-            let (name, name_range) = extract_static_string_arg(call_expr.clone(), name_arg_idx);
             out.net_start_calls.push(GmodNamedSiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
                 name,
@@ -10656,11 +10681,8 @@ fn collect_system_call_metadata_into(
             });
         }
         GmodSystemCallKind::NetReceive => {
-            let name_arg_idx = call_site.name_arg_idx?;
-            let (message_name, name_range) =
-                extract_static_string_arg(call_expr.clone(), name_arg_idx);
-            let callback = call_site
-                .callback_arg_idx
+            let name_arg_idx = name_arg_idx?;
+            let callback = callback_arg_idx
                 .and_then(|arg_idx| extract_callback_arg(call_expr.clone(), arg_idx))
                 .or_else(|| extract_callback_arg(call_expr.clone(), name_arg_idx + 1))
                 .unwrap_or_else(|| {
@@ -10668,17 +10690,14 @@ fn collect_system_call_metadata_into(
                 });
             out.net_receive_calls.push(GmodNetReceiveSiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
-                message_name,
+                message_name: name,
                 name_range,
                 callback,
             });
         }
         GmodSystemCallKind::ConcommandAdd => {
-            let name_arg_idx = call_site.name_arg_idx?;
-            let (command_name, name_range) =
-                extract_static_string_arg(call_expr.clone(), name_arg_idx);
-            let callback = call_site
-                .callback_arg_idx
+            let name_arg_idx = name_arg_idx?;
+            let callback = callback_arg_idx
                 .and_then(|arg_idx| extract_callback_arg(call_expr.clone(), arg_idx))
                 .or_else(|| extract_callback_arg(call_expr.clone(), name_arg_idx + 1))
                 .unwrap_or_else(|| {
@@ -10686,15 +10705,12 @@ fn collect_system_call_metadata_into(
                 });
             out.concommand_add_calls.push(GmodConcommandSiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
-                command_name,
+                command_name: name,
                 name_range,
                 callback,
             });
         }
         GmodSystemCallKind::CreateConVar | GmodSystemCallKind::CreateClientConVar => {
-            let name_arg_idx = call_site.name_arg_idx?;
-            let (convar_name, name_range) =
-                extract_static_string_arg(call_expr.clone(), name_arg_idx);
             out.convar_create_calls.push(GmodConVarSiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
                 kind: if kind == GmodSystemCallKind::CreateClientConVar {
@@ -10702,30 +10718,26 @@ fn collect_system_call_metadata_into(
                 } else {
                     GmodConVarKind::Server
                 },
-                convar_name,
+                convar_name: name,
                 name_range,
             });
         }
         GmodSystemCallKind::TimerCreate => {
-            let name_arg_idx = call_site.name_arg_idx?;
-            let (timer_name, name_range) =
-                extract_static_string_arg(call_expr.clone(), name_arg_idx);
-            let callback = call_site
-                .callback_arg_idx
+            let name_arg_idx = name_arg_idx?;
+            let callback = callback_arg_idx
                 .and_then(|arg_idx| extract_callback_arg(call_expr.clone(), arg_idx))
                 .or_else(|| extract_first_callback_arg_after_opt(call_expr.clone(), name_arg_idx))
                 .unwrap_or_default();
             out.timer_calls.push(GmodTimerSiteMetadata {
                 syntax_id: call_expr.get_syntax_id(),
                 kind: GmodTimerKind::Create,
-                timer_name,
+                timer_name: name,
                 name_range,
                 callback,
             });
         }
         GmodSystemCallKind::TimerSimple => {
-            let callback = call_site
-                .callback_arg_idx
+            let callback = callback_arg_idx
                 .and_then(|arg_idx| extract_callback_arg(call_expr.clone(), arg_idx))
                 .unwrap_or_default();
             out.timer_calls.push(GmodTimerSiteMetadata {
@@ -10939,17 +10951,7 @@ fn matches_configured_call_path(path: &str, target: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.') || prefix.ends_with(':'))
 }
 
-fn extract_static_string_arg(
-    call_expr: LuaCallExpr,
-    arg_idx: usize,
-) -> (Option<String>, Option<rowan::TextRange>) {
-    let Some(arg_expr) = call_expr
-        .get_args_list()
-        .and_then(|args| args.get_args().nth(arg_idx))
-    else {
-        return (None, None);
-    };
-
+fn extract_static_string_arg(arg_expr: LuaExpr) -> (Option<String>, Option<rowan::TextRange>) {
     let LuaExpr::LiteralExpr(literal_expr) = arg_expr else {
         return (None, None);
     };
@@ -11049,7 +11051,7 @@ fn resolve_static_field_path_expr(
 
     match expr {
         LuaExpr::TableExpr(table_expr) => {
-            resolve_table_field_path_expr(table_expr, field_path, call_expr.get_position())
+            resolve_table_field_path_expr(table_expr, field_path, call_expr.get_range().end())
         }
         LuaExpr::ParenExpr(paren_expr) => resolve_static_field_path_expr(
             db,

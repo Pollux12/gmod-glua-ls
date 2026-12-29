@@ -74,7 +74,11 @@ pub(crate) fn arg_registries(
         return registries;
     };
     let db = semantic_model.get_db();
-    let param = call_arg_to_param_idx_for_type(db, &callable, arg_index, call_expr.is_colon_call());
+    let Some(param) =
+        call_arg_to_param_idx_for_type(db, &callable, arg_index, call_expr.is_colon_call())
+    else {
+        return registries;
+    };
     visit_call_arg_roles_from_type(db, &callable, param, &mut |role| {
         if role.is_direct_arg()
             && let Some(registry) = gmod_string_registry(&role.domain)
@@ -146,9 +150,14 @@ pub(crate) fn registry_names(db: &DbIndex, registry: &GmodStringRegistry) -> Vec
         .get_system_aggregate()
         .registry_definitions(registry.domain)
     {
-        for sites in registered.values() {
+        for (key, sites) in registered {
             if let Some(first) = sites.first() {
-                names.insert(first.spelling.to_string(), sites.len());
+                let name = if registry.domain == GMOD_DOMAIN_LOCALIZATION {
+                    key.as_str()
+                } else {
+                    first.spelling.as_str()
+                };
+                names.insert(name.to_owned(), sites.len());
             }
         }
     }
@@ -202,8 +211,23 @@ pub(crate) fn registry_references(
         .get_system_aggregate()
         .registry_references(named.registry, &named.name);
     let phrases = if named.registry.domain == GMOD_DOMAIN_LOCALIZATION {
-        db.get_reference_index()
-            .get_string_references(&format!("#{}", named.name))
+        let mut candidates = db
+            .get_reference_index()
+            .get_string_references(&format!("#{}", named.name));
+        if !include_declaration
+            && let Some(definitions) = db
+                .get_gmod_infer_index()
+                .get_system_aggregate()
+                .registry_definitions(named.registry.domain)
+                .and_then(|names| names.get(&named.name))
+        {
+            candidates.retain(|site| {
+                !definitions
+                    .iter()
+                    .any(|def| def.file_id == site.file_id && def.name_range == site.value)
+            });
+        }
+        candidates
     } else {
         Vec::new()
     };

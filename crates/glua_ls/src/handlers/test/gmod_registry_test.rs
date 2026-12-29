@@ -79,9 +79,19 @@ mod tests {
     }
 
     fn completion_labels(ws: &mut ProviderVirtualWorkspace, source: &str) -> Vec<String> {
+        completion_items(ws, source)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    fn completion_items(
+        ws: &mut ProviderVirtualWorkspace,
+        source: &str,
+    ) -> Vec<lsp_types::CompletionItem> {
         let (content, position) = ProviderVirtualWorkspace::handle_file_content(source).unwrap();
         let file_id = ws.def_file("addons/hud/lua/autorun/client/cl_hud.lua", &content);
-        let items = match completion(
+        match completion(
             &ws.analysis,
             file_id,
             position,
@@ -91,8 +101,7 @@ mod tests {
             Some(CompletionResponse::Array(items)) => items,
             Some(CompletionResponse::List(list)) => list.items,
             None => Vec::new(),
-        };
-        items.into_iter().map(|item| item.label).collect()
+        }
     }
 
     #[gtest]
@@ -177,6 +186,17 @@ mod tests {
                 local label
                 label:SetFont("Hud.Ti<??>tle")
                 "#
+            ),
+            [("cl_fonts.lua".to_string(), 1)]
+        );
+        expect_eq!(
+            definitions_at(
+                &mut ws,
+                r#"
+                ---@type HudLabel
+                local label
+                label.SetFont(label, "Hud.Ti<??>tle")
+            "#
             ),
             [("cl_fonts.lua".to_string(), 1)]
         );
@@ -424,5 +444,112 @@ mod tests {
         expect_eq!(edit.new_text.as_str(), "#hud.title");
         expect_eq!(edit.range.start.character, position.character - 1);
         expect_eq!(edit.range.end, position);
+    }
+
+    #[gtest]
+    fn fields_and_explicit_receivers_register_fonts() {
+        let mut ws = gmod_workspace();
+        ws.def_file(
+            FONTS,
+            r#"
+            ---@[call_arg_field("gmod.font", "define", "name")]
+            ---@param data table
+            function RegisterFont(data) end
+            RegisterFont({ name = "Field" })
+            Fonts = {}
+            ---@[call_arg("gmod.font", "define")]
+            ---@param name string
+            function Fonts:Define(name) end
+            Fonts.Define(Fonts, "Explicit")
+            Fonts:Define("Implicit")
+        "#,
+        );
+        expect_eq!(
+            completion_labels(&mut ws, r#"surface.SetFont("<??>")"#),
+            ["Explicit", "Field", "Implicit"]
+        );
+    }
+
+    #[gtest]
+    fn alias_calls_are_references_but_shadowed_tables_are_not() {
+        let mut ws = gmod_workspace();
+        let (source, pos) = ProviderVirtualWorkspace::handle_file_content(
+            r#"surface.CreateFont("Hud.Ti<??>tle", {})
+local SetFont = surface.SetFont
+SetFont("Hud.Title")
+local surface = {}
+local fake = surface.SetFont
+fake("Hud.Title")"#,
+        )
+        .unwrap();
+        let file = ws.def_file(FONTS, &source);
+        let sites = crate::handlers::references::references(
+            &ws.analysis,
+            file,
+            pos,
+            &CancellationToken::new(),
+            false,
+        )
+        .unwrap_or_default();
+        expect_eq!(
+            sites
+                .iter()
+                .map(|site| site.range.start.line)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+    }
+
+    #[gtest]
+    fn completion_escapes_the_destination_quote_and_backslashes() {
+        let mut ws = gmod_workspace();
+        ws.def_file(FONTS, r#"surface.CreateFont("Bob's\\HUD", {})"#);
+        let items = completion_items(&mut ws, "surface.SetFont('<??>')");
+        let item = items.first().unwrap();
+        expect_eq!(item.label.as_str(), r"Bob's\HUD");
+        let Some(lsp_types::CompletionTextEdit::Edit(edit)) = &item.text_edit else {
+            panic!("missing edit")
+        };
+        expect_eq!(edit.new_text.as_str(), r"Bob\'s\\HUD");
+    }
+
+    #[gtest]
+    fn hash_names_respect_the_argument_and_skip_phrase_declarations() {
+        let mut ws = gmod_workspace();
+        let (source, pos) = ProviderVirtualWorkspace::handle_file_content(
+            r##"language.Add("#hud.title", "Title")
+local label = "#hud.ti<??>tle"
+util.AddNetworkString("#hud.message")"##,
+        )
+        .unwrap();
+        let file = ws.def_file(FONTS, &source);
+        let sites = crate::handlers::references::references(
+            &ws.analysis,
+            file,
+            pos,
+            &CancellationToken::new(),
+            false,
+        )
+        .unwrap_or_default();
+        expect_eq!(
+            sites
+                .iter()
+                .map(|site| site.range.start.line)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        add_properties(&mut ws, "hud.title=Title");
+        expect_eq!(
+            completion_labels(&mut ws, r##"net.Start("#hud.<??>")"##),
+            ["#hud.message"]
+        );
+        expect_eq!(
+            completion_labels(&mut ws, r##"local title = "#<??>""##),
+            ["#hud.title"]
+        );
+        expect_eq!(
+            completion_labels(&mut ws, r#"language.GetPhrase("<??>")"#),
+            ["hud.title"]
+        );
     }
 }

@@ -445,6 +445,19 @@ pub(super) fn add_phrase_string_completion_items(builder: &mut CompletionBuilder
     if !string_token.get_value().starts_with('#') {
         return false;
     }
+    if let Some(literal) = string_token.get_parent::<LuaLiteralExpr>()
+        && let Some(call) = literal
+            .get_parent::<LuaCallArgList>()
+            .and_then(|args| args.get_parent::<LuaCallExpr>())
+        && let Some(index) = literal_arg_index(&call, &literal)
+        && (is_net_message_string_context(&builder.semantic_model, &call, index)
+            || is_hook_name_string_context(&builder.semantic_model, &call, index)
+            || arg_registries(&builder.semantic_model, &call, index, true)
+                .iter()
+                .any(|r| r.domain != GMOD_DOMAIN_LOCALIZATION))
+    {
+        return false;
+    }
     let Some(text_edit_range) = get_text_edit_range_in_string(builder, string_token) else {
         return false;
     };
@@ -453,15 +466,63 @@ pub(super) fn add_phrase_string_completion_items(builder: &mut CompletionBuilder
     })
 }
 
+fn quoted_content(name: &str, quote: char) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\\' => escaped.push_str("\\\\"),
+            c if c == quote => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 fn add_registry_completion_items(
     builder: &mut CompletionBuilder,
     registry: &GmodStringRegistry,
     prefix: &str,
     text_edit_range: lsp_types::Range,
 ) -> bool {
+    let Some(token) = completion_string_token(builder) else {
+        return false;
+    };
+    let delimiter = token.get_text().chars().next();
+    let closing = token.get_text().strip_prefix('[').map(|tail| {
+        format!(
+            "]{}]",
+            "=".repeat(tail.bytes().take_while(|&b| b == b'=').count())
+        )
+    });
     let before_count = builder.get_completion_items_mut().len();
     for (name, count) in registry_names(builder.semantic_model.get_db(), registry) {
         let text = format!("{prefix}{name}");
+        let edit = if closing.as_ref().is_some_and(|end| text.contains(end)) {
+            let Some(range) = builder
+                .semantic_model
+                .get_document()
+                .to_lsp_range(token.get_range())
+            else {
+                continue;
+            };
+            TextEdit {
+                range,
+                new_text: format!("\"{}\"", quoted_content(&text, '"')),
+            }
+        } else {
+            TextEdit {
+                range: text_edit_range,
+                new_text: match delimiter {
+                    Some(quote @ ('\'' | '"')) => quoted_content(&text, quote),
+                    _ => text.clone(),
+                },
+            }
+        };
         let sort_text = format!("010_gmod_registry_{}", completion_sort_key(&name));
         let _ = builder.add_completion_item(CompletionItem {
             label: text.clone(),
@@ -471,12 +532,9 @@ fn add_registry_completion_items(
                 description: Some(registry.label.to_string()),
             }),
             detail: Some(registry.label.to_string()),
-            filter_text: Some(text.clone()),
+            filter_text: Some(text),
             sort_text: Some(sort_text),
-            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                range: text_edit_range,
-                new_text: text,
-            })),
+            text_edit: Some(CompletionTextEdit::Edit(edit)),
             ..Default::default()
         });
     }
@@ -931,12 +989,14 @@ fn call_has_hook_gamemode_table_role(
     let Some(callable_type) = semantic_model.infer_expr(prefix_expr).ok() else {
         return false;
     };
-    let param_idx = crate::handlers::gmod_string_context::call_arg_to_param_idx_for_type(
+    let Some(param_idx) = crate::handlers::gmod_string_context::call_arg_to_param_idx_for_type(
         semantic_model.get_db(),
         &callable_type,
         1,
         call_expr.is_colon_call(),
-    );
+    ) else {
+        return false;
+    };
     find_best_direct_call_arg_role_from_type(
         semantic_model.get_db(),
         &callable_type,
