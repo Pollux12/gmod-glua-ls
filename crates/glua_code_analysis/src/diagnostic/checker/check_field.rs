@@ -1883,10 +1883,7 @@ fn get_key_types(context: &DiagnosticContext, db: &DbIndex, typ: &LuaType) -> Ha
         }
         visited.insert(current_type.clone());
         match &current_type {
-            LuaType::String => {
-                type_set.insert(current_type);
-            }
-            LuaType::Integer => {
+            LuaType::String | LuaType::Integer | LuaType::Number => {
                 type_set.insert(current_type);
             }
             LuaType::Union(union_typ) => {

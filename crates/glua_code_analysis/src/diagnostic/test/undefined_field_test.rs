@@ -8061,4 +8061,26 @@ mod presence_argument_target_tests {
         let reopened = warm.def_file(PATH, SOURCE);
         assert_eq!(diagnostics(&mut warm, reopened), vec![]);
     }
+
+    #[test]
+    fn a_union_key_reads_a_table_keyed_by_one_of_its_types() {
+        for (key, accepted) in [("number|string", true), ("string|boolean", false)] {
+            let mut ws = VirtualWorkspace::new();
+            assert_eq!(
+                ws.check_code_for(
+                    DiagnosticCode::UndefinedField,
+                    &format!(
+                        r#"
+                        ---@type table<number, string>
+                        local names = {{}}
+                        ---@param key {key}
+                        function Read(key) print(names[key]) end
+                        "#
+                    ),
+                ),
+                accepted,
+                "{key}"
+            );
+        }
+    }
 }
