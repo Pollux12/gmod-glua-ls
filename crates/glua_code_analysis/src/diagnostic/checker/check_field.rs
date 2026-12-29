@@ -858,7 +858,8 @@ fn is_colon_method_call(index_expr: &LuaIndexExpr) -> bool {
 }
 
 /// Whether nothing is known about the metatable written as `expr`, so its `__index`
-/// can provide any field at runtime.
+/// can provide any field at runtime. An entry picked by a computed key is one of
+/// however many the registry holds.
 fn metatable_expr_type_is_unknown(
     db: &DbIndex,
     semantic_model: &SemanticModel,
@@ -886,6 +887,14 @@ fn metatable_expr_type_is_unknown(
     else {
         return false;
     };
+    if let glua_parser::LuaExpr::IndexExpr(index_expr) = &metatable
+        && matches!(
+            index_expr.get_index_key(),
+            Some(glua_parser::LuaIndexKey::Expr(_))
+        )
+    {
+        return true;
+    }
     let inferred = if expr.file_id == semantic_model.get_file_id() {
         semantic_model.infer_expr(metatable)
     } else {

@@ -2634,4 +2634,27 @@ end
         assert_eq!(messages, ["Undefined field `missing`. "]);
     }
 
+    #[test]
+    fn a_metatable_picked_by_a_computed_key_leaves_methods_open() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedMethod,
+            r#"
+            local registry = {}
+            registry.size = { StoreState = function() end }
+            local function mutate(owner, class)
+                local mutator = setmetatable({ Owner = owner }, registry[class])
+                mutator:StoreState()
+            end
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedMethod,
+            r#"
+            local meta = { __index = { Known = function() end } }
+            local object = setmetatable({ Owner = 1 }, meta)
+            object:StoreState()
+            "#,
+        ));
+    }
 }
