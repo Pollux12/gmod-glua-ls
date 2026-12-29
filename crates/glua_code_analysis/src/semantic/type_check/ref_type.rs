@@ -75,17 +75,13 @@ pub fn check_ref_type_compact(
     {
         return Ok(());
     } else {
-        context
-            .db
-            .get_type_index()
-            .get_type_decl(source_id)
-            .ok_or(if context.detail {
-                TypeCheckFailReason::TypeNotMatchWithReason(
-                    format!("type `{name}` not found.", name = source_id.get_name()).to_string(),
-                )
-            } else {
-                TypeCheckFailReason::TypeNotMatch
-            })?
+        match context.db.get_type_index().get_type_decl(source_id) {
+            Some(type_decl) => type_decl,
+            // An undeclared expected type is reported at its annotation, so a
+            // diagnostic about a value treats it as unknown.
+            None if context.detail => return Ok(()),
+            None => return Err(TypeCheckFailReason::TypeNotMatch),
+        }
     };
 
     if type_decl.is_alias() {

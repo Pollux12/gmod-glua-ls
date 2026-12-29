@@ -6570,3 +6570,18 @@ fn backticked_alias_member_is_the_value_of_that_global() {
     ws.def_file("constants.lua", &format!("{constants}SYNC_FULL = 'all'"));
     assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Sync('all')"));
 }
+
+#[test]
+fn undeclared_expected_type_accepts_any_argument() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    assert!(ws.check_code_for(
+        DiagnosticCode::ParamTypeMismatch,
+        r#"
+        ---@param t missingtype
+        local function add(t) end
+        add(128)
+        "#,
+    ));
+}
