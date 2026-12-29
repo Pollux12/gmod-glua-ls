@@ -243,4 +243,24 @@ mod test {
         "#
         ));
     }
+
+    #[test]
+    fn copies_of_a_class_in_other_files_conflict_only_when_types_differ() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "lua/a/sample.lua",
+            "---@class Sample\n---@field color string\n---@field size number\n",
+        );
+
+        assert!(ws.check_file_for(
+            DiagnosticCode::DuplicateDocField,
+            "lua/b/sample.lua",
+            "---@class Sample\n---@field color string\n",
+        ));
+        assert!(!ws.check_file_for(
+            DiagnosticCode::DuplicateDocField,
+            "lua/c/sample.lua",
+            "---@class Sample\n---@field size string\n",
+        ));
+    }
 }
