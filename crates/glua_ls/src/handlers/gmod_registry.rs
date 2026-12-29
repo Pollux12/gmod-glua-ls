@@ -4,9 +4,9 @@
 //! completion for all of them.
 
 use glua_code_analysis::{
-    DbIndex, EmmyLuaAnalysis, GMOD_DOMAIN_LOCALIZATION, GmodRegistryDefinition, GmodStringRegistry,
-    LocalizationFilePhrase, SemanticModel, file_path_to_uri, gmod_string_registry,
-    visit_call_arg_roles_from_type,
+    DbIndex, EmmyLuaAnalysis, GMOD_DOMAIN_LOCALIZATION, GMOD_STRING_REGISTRIES,
+    GmodRegistryDefinition, GmodStringRegistry, LocalizationFilePhrase, SemanticModel,
+    file_path_to_uri, gmod_string_registry, visit_call_arg_roles_from_type,
 };
 use glua_parser::{
     LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaExpr, LuaLiteralExpr, LuaLiteralToken,
@@ -50,7 +50,32 @@ pub(crate) fn registry_name_at(
             .into_iter()
             .find_map(|registry| registered(registry, &registry.key(&value)))
     });
-    in_call.or_else(|| {
+    let indexed = || {
+        let aggregate = db.get_gmod_infer_index().get_system_aggregate();
+        let file = semantic_model.get_file_id();
+        let range = string_token.get_range();
+        GMOD_STRING_REGISTRIES.iter().find_map(|registry| {
+            let name = registry.key(&value);
+            let matches = aggregate
+                .registry_definitions(registry.domain)
+                .and_then(|names| names.get(name.as_ref()))
+                .is_some_and(|definitions| {
+                    definitions
+                        .iter()
+                        .any(|site| site.file_id == file && site.name_range == range)
+                })
+                || aggregate
+                    .registry_references(registry, &value)
+                    .iter()
+                    .any(|site| site.file_id == file && site.value == range);
+            if matches {
+                registered(registry, &name)
+            } else {
+                None
+            }
+        })
+    };
+    in_call.or_else(indexed).or_else(|| {
         registered(
             gmod_string_registry(GMOD_DOMAIN_LOCALIZATION)?,
             value.strip_prefix('#')?.trim(),

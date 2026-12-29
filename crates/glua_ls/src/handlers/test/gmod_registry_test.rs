@@ -471,6 +471,50 @@ mod tests {
     }
 
     #[gtest]
+    fn field_registration_navigates_only_to_its_font_uses() {
+        let mut ws = gmod_workspace();
+        let mut config = ws.get_emmyrc();
+        config.references.short_string_search = false;
+        ws.update_emmyrc(config);
+        let source = r#"---@[call_arg_field("gmod.font", "define", "name")]
+---@param data table
+function RegisterFont(data) end
+RegisterFont({ name = "Fi<??>eld", caption = "Field" })
+surface.SetFont("Field")
+print("Field")"#;
+        expect_that!(
+            hover_at(&mut ws, source).unwrap_or_default(),
+            starts_with("**Font** `Field`")
+        );
+        expect_eq!(
+            definitions_at(&mut ws, source),
+            [("cl_hud.lua".to_string(), 3)]
+        );
+        let (text, position) = ProviderVirtualWorkspace::handle_file_content(source).unwrap();
+        let file = ws.def_file("addons/hud/lua/autorun/client/cl_hud.lua", &text);
+        let sites = crate::handlers::references::references(
+            &ws.analysis,
+            file,
+            position,
+            &CancellationToken::new(),
+            false,
+        )
+        .unwrap_or_default();
+        expect_eq!(
+            sites
+                .iter()
+                .map(|site| site.range.start.line)
+                .collect::<Vec<_>>(),
+            [4]
+        );
+        let caption = text.replace(r#"caption = "Field""#, r#"caption = "Fi<??>eld""#);
+        expect_that!(
+            hover_at(&mut ws, &caption).unwrap_or_default(),
+            not(contains_substring("**Font**"))
+        );
+    }
+
+    #[gtest]
     fn alias_calls_are_references_but_shadowed_tables_are_not() {
         let mut ws = gmod_workspace();
         let (source, pos) = ProviderVirtualWorkspace::handle_file_content(
