@@ -491,8 +491,13 @@ pub fn get_var_ref_type(
 
             if let Some(type_cache) = db.get_type_index().get_type_cache(&decl.get_id().into()) {
                 let typ = type_cache.as_type();
-                let should_fallback = typ.is_nil() || matches!(typ, LuaType::TableConst(_));
-                if should_fallback
+                if typ.is_nil()
+                    && let Some(stored) =
+                        get_type_at_flow::global_nil_placeholder_type(db, cache, var_ref_id)
+                {
+                    return Ok(stored);
+                }
+                if matches!(typ, LuaType::TableConst(_))
                     && let Ok(global_type) =
                         infer_global_type_cached(db, cache, None, decl.get_name())
                     && (global_type.is_custom_type()

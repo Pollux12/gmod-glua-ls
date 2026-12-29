@@ -798,6 +798,27 @@ mod test {
         ));
     }
 
+    #[test]
+    fn a_cleared_global_may_hold_what_another_function_stored() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let (window, opener) = ("lua/autorun/window.lua", "lua/autorun/opener.lua");
+        let reset = "local function reset() Window = nil OpenWindow() Window:Center() end\n";
+        let open = "function OpenWindow() Window = MissingFactory() end\n";
+        ws.def_file(opener, open);
+        assert!(ws.check_file_for(DiagnosticCode::UncheckedNilAccess, window, reset));
+
+        let uri = ws.virtual_url_generator.new_uri(opener);
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(!ws.check_file_for(DiagnosticCode::UncheckedNilAccess, window, reset));
+
+        for opened in [
+            open,
+            "---@class Frame\n---@return Frame?\nlocal function make() end\nfunction OpenWindow() Window = make() end\n",
+        ] {
+            ws.def_file(opener, opened);
+            assert!(ws.check_file_for(DiagnosticCode::UncheckedNilAccess, window, reset));
+        }
+    }
 
     #[test]
     fn exhaustive_branch_returns_have_no_implicit_nil() {

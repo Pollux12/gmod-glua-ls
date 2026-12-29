@@ -1398,16 +1398,6 @@ fn get_decl_position_var_ref_type(
         {
             return Ok(param_type);
         }
-
-        if decl.is_global()
-            && db
-                .get_type_index()
-                .get_type_cache(&decl.get_id().into())
-                .is_some_and(|type_cache| type_cache.as_type().is_nil())
-            && let Some(global_type) = typed_global_nil_placeholder_type(db, cache, var_ref_id)
-        {
-            return Ok(global_type);
-        }
     }
 
     get_var_ref_type(db, cache, var_ref_id)
@@ -2725,7 +2715,7 @@ fn get_type_at_assign_stat(
 
         if explicit_var_type.is_none()
             && expr_type.is_nil()
-            && typed_global_nil_placeholder_type(db, cache, &maybe_ref_id).is_some()
+            && global_nil_placeholder_type(db, cache, &maybe_ref_id).is_some()
         {
             return Ok(ResultTypeOrContinue::Continue);
         }
@@ -4051,27 +4041,55 @@ fn antecedent_has_relevant_special_call_effect_before_node(
     }
 }
 
-fn typed_global_nil_placeholder_type(
+/// What a global cleared to `nil` here holds once other code has set it: the type its writers
+/// give it, or `unknown` when they name no class between them.
+pub(super) fn global_nil_placeholder_type(
     db: &DbIndex,
     cache: &mut LuaInferCache,
     var_ref_id: &VarRefId,
 ) -> Option<LuaType> {
-    let declared_type = match var_ref_id {
-        VarRefId::GlobalName(name, position) => {
-            infer_global_type_cached(db, cache, Some(*position), name).ok()
+    let (name, position) = match var_ref_id {
+        VarRefId::GlobalName(name, position) => (name.as_str(), Some(*position)),
+        VarRefId::VarRef(decl_id) => {
+            let decl = db.get_decl_index().get_decl(decl_id)?;
+            decl.is_global().then(|| (decl.get_name(), None))?
         }
-        VarRefId::VarRef(decl_id) => db.get_decl_index().get_decl(decl_id).and_then(|decl| {
-            decl.is_global()
-                .then(|| infer_global_type_cached(db, cache, None, decl.get_name()).ok())?
-        }),
-        _ => None,
+        _ => return None,
     };
-    declared_type.filter(|typ| {
-        !typ.is_nil()
-            && !typ.is_nullable()
-            && !typ.is_unknown()
-            && !matches!(typ, LuaType::Any | LuaType::Never)
-    })
+    let file_id = cache.get_file_id();
+    let stored_by_writers = || {
+        let skips_untyped =
+            db.stage_rule_holds(crate::db_index::derivation::StageRule::SkipUntypedWriters);
+        let modules = db.get_module_index();
+        let tiers = db.get_global_index().get_global_decl_id_priority_tiers(
+            name,
+            modules,
+            modules.get_workspace_id(file_id)?,
+        )?;
+        let (_, writers) = tiers.into_iter().next()?;
+        writers
+            .into_iter()
+            .filter_map(
+                |decl_id| match db.get_type_index().get_type_cache(&decl_id.into()) {
+                    Some(cache) => Some(cache.as_type().clone()),
+                    None => skips_untyped.then_some(LuaType::Unknown),
+                },
+            )
+            .filter(|typ| !typ.is_nil())
+            .reduce(|stored, typ| TypeOps::Union.apply(db, &stored, &typ))
+            .map(|stored| {
+                if remove_false_or_nil(stored.clone()).is_custom_type() {
+                    stored
+                } else {
+                    LuaType::Unknown
+                }
+            })
+    };
+    match infer_global_type_cached(db, cache, position, name) {
+        Ok(LuaType::Nil) | Err(InferFailReason::None) => stored_by_writers(),
+        Ok(LuaType::Any | LuaType::Unknown | LuaType::Never) | Err(_) => None,
+        Ok(typ) => Some(typ),
+    }
 }
 
 /// Returns true when `expr` is a table-constructor literal `{ ... }`, unwrapping
