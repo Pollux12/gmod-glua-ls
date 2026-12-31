@@ -139,7 +139,10 @@ fn infer_name_expr_semantic_decl(
     let Some(decl) = db.get_decl_index().get_decl(&decl_id) else {
         return Ok(None);
     };
-    if semantic_guard.reached_limit() || level.reached_limit() {
+    if semantic_guard.reached_limit()
+        || level.reached_limit()
+        || (level == SemanticDeclLevel::TraceLocalAliases && decl.is_global())
+    {
         return Ok(Some(LuaSemanticDeclId::LuaDecl(decl_id)));
     }
 

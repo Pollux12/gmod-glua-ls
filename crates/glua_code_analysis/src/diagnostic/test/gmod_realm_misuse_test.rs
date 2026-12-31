@@ -614,6 +614,157 @@ mod tests {
     }
 
     #[gtest]
+    fn shared_library_global_survives_client_override_through_local_alias() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join("library"));
+        ws.def_file(
+            "library/Global.include.lua",
+            r#"
+                ---@realm shared
+                ---@realm menu
+                ---@[call_arg("gmod.load", "include")]
+                function include(fileName) end
+            "#,
+        );
+        ws.def_file(
+            "addons/pac3/lua/autorun/pac_restart.lua",
+            r#"
+                if SERVER then return end
+                function _G.Reload()
+                    local old_include = _G.include
+                    local function include(path, ...) return old_include(path, ...) end
+                    _G.include = include
+                    _G.include = old_include
+                end
+            "#,
+        );
+        let loader = ws.def_file(
+            "addons/derma_creator/lua/derma_creator/loader.lua",
+            r#"
+                local include = include
+                local runFile = include
+                local function load(path)
+                    if SERVER then
+                        runFile(path)
+                        include(path)
+                    end
+                end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[loader]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn reexport_keeps_the_shared_library_alternative_to_a_client_override() {
+        let mut ws = VirtualWorkspace::new();
+        enable_only_realm_mismatch_diagnostics(&mut ws);
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join("library"));
+        ws.def_file(
+            "library/Global.include.lua",
+            "---@realm shared\n---@[call_arg(\"gmod.load\", \"include\")]\nfunction include(path) end",
+        );
+        ws.def_file(
+            "lua/autorun/sh_override.lua",
+            "if CLIENT then function include(path) end end",
+        );
+        ws.def_file(
+            "lua/autorun/sh_exports.lua",
+            "Exported = include\nForwarded = Exported",
+        );
+        let caller = ws.def_file(
+            "lua/autorun/sh_use.lua",
+            "if SERVER then Exported('a.lua') Forwarded('b.lua') end",
+        );
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[caller]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn global_export_preserves_the_target_function_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        let file = ws.def_file(
+            "lua/autorun/sh_api.lua",
+            r#"
+                ---@realm client
+                function ClientOnly() end
+                Exported = ClientOnly
+                local run = Exported
+                if SERVER then
+                    run()
+                    Exported()
+                end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[file]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn long_local_alias_chain_does_not_change_the_cached_export_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        let mut source = String::from(
+            "---@realm client\nfunction ClientOnly() end\nExported = ClientOnly\nlocal a1 = Exported\n",
+        );
+        for i in 2..=10 {
+            source.push_str(&format!("local a{i} = a{}\n", i - 1));
+        }
+        source.push_str("if SERVER then a10() Exported() end");
+        let file = ws.def_file("lua/autorun/sh_exports.lua", &source);
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[file]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn shared_export_preserves_the_inferred_client_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatchHeuristic);
+        ws.def_file("lua/autorun/client/cl_api.lua", "function ClientOnly() end");
+        ws.def_file("lua/autorun/sh_exports.lua", "Exported = ClientOnly");
+        let server = ws.def_file(
+            "lua/autorun/server/sv_use.lua",
+            "local run = Exported\nrun()\nExported()",
+        );
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[server]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn client_local_shadow_does_not_inherit_the_shared_global_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        ws.def_file("lua/autorun/sh_api.lua", "function RunFile(path) end");
+        let loader = ws.def_file(
+            "lua/autorun/sh_loader.lua",
+            r#"
+                ---@realm client
+                local function RunFile(path) end
+                if SERVER then RunFile("test.lua") end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[loader]);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[gtest]
     fn test_client_global_call_falls_back_to_library_shared_decl_when_main_is_server_only() {
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = Emmyrc::default();

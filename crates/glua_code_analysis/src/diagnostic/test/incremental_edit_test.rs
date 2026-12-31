@@ -1114,6 +1114,26 @@ end)
         expect_that!(affected, not(contains(eq(&receiver))));
     }
 
+    #[gtest]
+    fn changing_an_export_target_annotation_refreshes_its_callers() {
+        let mut ws = gmod_workspace_with(DiagnosticCode::GmodRealmMismatch);
+        let api = ws.virtual_url_generator.new_uri("lua/autorun/sh_api.lua");
+        let source = "---@realm client\nfunction ClientOnly() end\nExported = ClientOnly";
+        write(&mut ws, &api, source);
+        let caller = ws.def_file(
+            "lua/autorun/sh_caller.lua",
+            "local run = Exported\nif SERVER then run() end",
+        );
+        assert_eq!(shared_diagnostics(&ws, caller).len(), 1);
+
+        let affected = ws
+            .analysis
+            .apply_file_system_changes(vec![(api, Some(source.replace("client", "shared")))]);
+
+        expect_that!(affected, contains(eq(&caller)));
+        assert!(shared_diagnostics(&ws, caller).is_empty());
+    }
+
     /// Realm checks read the callee realms shared by every file: moving a
     /// server function into a shared file reports its client caller affected,
     /// though the caller was not edited.
