@@ -242,10 +242,20 @@ pub(crate) fn evaluate_vgui_relations(db: &mut DbIndex, context: &mut AnalyzeCon
     }
 }
 
-/// The workspace vgui parent chains, from every file's parent calls.
-pub(crate) fn evaluate_vgui_chains(db: &mut DbIndex, context: &mut AnalyzeContext) {
+/// The workspace's vgui forwarding methods, from every file's parent calls.
+pub(crate) fn evaluate_vgui_forwarding_parents(db: &mut DbIndex) {
     if !db.get_emmyrc().gmod.enabled {
         return;
     }
-    resolve_vgui_parent_relations(db, context);
+    let parents = resolve_vgui_forwarding_parents(db);
+    db.get_gmod_class_metadata_index_mut()
+        .set_vgui_forwarding_parents(parents);
+}
+
+/// The workspace vgui parent chains, from every file's parent calls.
+pub(crate) fn evaluate_vgui_chains(db: &mut DbIndex) {
+    if !db.get_emmyrc().gmod.enabled {
+        return;
+    }
+    resolve_vgui_parent_relations(db);
 }

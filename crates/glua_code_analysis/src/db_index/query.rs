@@ -16,17 +16,88 @@ use rowan::TextRange;
 use rustc_hash::FxHashMap;
 
 use super::derivation::{self, DerivationId, DerivationKind, FactKey, Fingerprint, HashedKey};
-use crate::compilation::{CallbackParamsQuery, ReceiverAuthorityQuery};
+use crate::compilation::{CallbackParamsQuery, ReceiverAuthorityQuery, VguiForwardingQuery};
 use crate::{DbIndex, FileId, LuaSignatureId};
 
-/// A family of queries keyed by a function's signature.
+/// What the queries of a family are asked of.
+pub(crate) trait QueryKey:
+    Copy + Eq + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static
+{
+    /// The derivation a query of `kind` runs as.
+    fn id(self, kind: DerivationKind) -> DerivationId;
+
+    fn from_id(id: DerivationId) -> Self;
+
+    fn file_id(self) -> FileId;
+
+    /// Where the key sorts among those of its family.
+    fn order(self) -> (FileId, u32);
+
+    /// Whether the index holds what the key names.
+    fn exists(self, db: &DbIndex) -> bool;
+}
+
+/// A function, whose queries run as derivations of its closure.
+impl QueryKey for LuaSignatureId {
+    fn id(self, kind: DerivationKind) -> DerivationId {
+        DerivationId::new(
+            kind,
+            self.get_file_id(),
+            LuaSyntaxId::new(
+                LuaSyntaxKind::ClosureExpr.into(),
+                TextRange::empty(self.get_position()),
+            ),
+        )
+    }
+
+    fn from_id(id: DerivationId) -> Self {
+        LuaSignatureId::new(id.file_id, id.syntax_id().get_range().start())
+    }
+
+    fn file_id(self) -> FileId {
+        self.get_file_id()
+    }
+
+    fn order(self) -> (FileId, u32) {
+        (self.get_file_id(), self.get_position().into())
+    }
+
+    fn exists(self, db: &DbIndex) -> bool {
+        db.get_signature_index().get(&self).is_some()
+    }
+}
+
+impl QueryKey for FileId {
+    fn id(self, kind: DerivationKind) -> DerivationId {
+        DerivationId::of_file(kind, self)
+    }
+
+    fn from_id(id: DerivationId) -> Self {
+        id.file_id
+    }
+
+    fn file_id(self) -> FileId {
+        self
+    }
+
+    fn order(self) -> (FileId, u32) {
+        (self, 0)
+    }
+
+    fn exists(self, db: &DbIndex) -> bool {
+        db.get_vfs().syntax_tree_unread(&self).is_some()
+    }
+}
+
+/// A family of queries.
 pub(crate) trait QueryFamily {
+    type Key: QueryKey;
     type Value: std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
     const KIND: DerivationKind;
 
-    fn output(key: LuaSignatureId) -> FactKey;
+    fn output(key: Self::Key) -> FactKey;
 
-    fn compute(db: &DbIndex, key: LuaSignatureId) -> Self::Value;
+    fn compute(db: &DbIndex, key: Self::Key) -> Self::Value;
 
     /// What a query reads of itself while it computes: nothing is known yet.
     fn floor() -> Self::Value;
@@ -135,7 +206,7 @@ fn is_computing(id: DerivationId) -> bool {
 /// The memos of one family.
 #[derive(Debug)]
 pub(crate) struct QueryTable<F: QueryFamily> {
-    memos: Mutex<FxHashMap<LuaSignatureId, Memo<F::Value>>>,
+    memos: Mutex<FxHashMap<F::Key, Memo<F::Value>>>,
     pending: Mutex<Vec<Filing>>,
     /// How many filings `pending` holds, read without the lock.
     pending_count: AtomicUsize,
@@ -165,7 +236,7 @@ impl<F: QueryFamily> Clone for QueryTable<F> {
 }
 
 impl<F: QueryFamily> QueryTable<F> {
-    fn memos(&self) -> std::sync::MutexGuard<'_, FxHashMap<LuaSignatureId, Memo<F::Value>>> {
+    fn memos(&self) -> std::sync::MutexGuard<'_, FxHashMap<F::Key, Memo<F::Value>>> {
         self.memos
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -177,20 +248,13 @@ impl<F: QueryFamily> QueryTable<F> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The derivation a query of this family runs as: the function's closure.
-    pub(crate) fn id(key: LuaSignatureId) -> DerivationId {
-        DerivationId::new(
-            F::KIND,
-            key.get_file_id(),
-            LuaSyntaxId::new(
-                LuaSyntaxKind::ClosureExpr.into(),
-                TextRange::empty(key.get_position()),
-            ),
-        )
+    /// The derivation a query of this family runs as.
+    pub(crate) fn id(key: F::Key) -> DerivationId {
+        key.id(F::KIND)
     }
 
-    fn key(id: DerivationId) -> LuaSignatureId {
-        LuaSignatureId::new(id.file_id, id.syntax_id().get_range().start())
+    fn key(id: DerivationId) -> F::Key {
+        F::Key::from_id(id)
     }
 
     fn fingerprint_of(value: &F::Value) -> Fingerprint {
@@ -198,18 +262,33 @@ impl<F: QueryFamily> QueryTable<F> {
     }
 
     /// The query's value, a recorded read of its output.
-    pub(crate) fn get(&self, db: &DbIndex, key: LuaSignatureId) -> Arc<F::Value> {
+    pub(crate) fn get(&self, db: &DbIndex, key: F::Key) -> Arc<F::Value> {
         derivation::note_read(|| F::output(key));
         let observed = self.value_with_fingerprint(db, key);
         derivation::note_observed_query_read(F::output(key), observed.fingerprint);
         observed.value
     }
 
-    fn value_with_fingerprint(&self, db: &DbIndex, key: LuaSignatureId) -> QueryValue<F::Value> {
+    /// Those of `keys` that have no current memo.
+    pub(crate) fn unready(&self, keys: &[F::Key]) -> Vec<F::Key> {
+        let memos = self.memos();
+        keys.iter()
+            .filter(|key| memos.get(key).is_none_or(|memo| memo.stale))
+            .copied()
+            .collect()
+    }
+
+    /// Computes the query if it has no current memo, for [`Self::get`] to
+    /// find. Not a read.
+    pub(crate) fn warm(&self, db: &DbIndex, key: F::Key) {
+        self.value_with_fingerprint(db, key);
+    }
+
+    fn value_with_fingerprint(&self, db: &DbIndex, key: F::Key) -> QueryValue<F::Value> {
         derivation::unmapped(|| self.value_unmapped(db, key))
     }
 
-    fn value_unmapped(&self, db: &DbIndex, key: LuaSignatureId) -> QueryValue<F::Value> {
+    fn value_unmapped(&self, db: &DbIndex, key: F::Key) -> QueryValue<F::Value> {
         if let Some(ready) = derivation::worker_query_readiness(&F::output(key)) {
             let memo = self.memos().get(&key).filter(|memo| !memo.stale).cloned();
             if let Some(memo) = memo.filter(|memo| ready == Some(memo.fingerprint)) {
@@ -300,7 +379,7 @@ impl<F: QueryFamily> QueryTable<F> {
     }
 
     /// Recomputes a memo hit fresh and reports a disagreement.
-    fn check(&self, db: &DbIndex, key: LuaSignatureId, memo: &Memo<F::Value>) {
+    fn check(&self, db: &DbIndex, key: F::Key, memo: &Memo<F::Value>) {
         let id = Self::id(key);
         if is_computing(id) {
             return;
@@ -324,9 +403,8 @@ impl<F: QueryFamily> QueryTable<F> {
 
     /// The fingerprint of the query's output: its memo's, stale or not, as a
     /// stored fact's holds until it is written; computed only when there is
-    /// no memo, and absent for a signature the index does not hold. Not a
-    /// read.
-    pub(crate) fn fingerprint(&self, db: &DbIndex, key: LuaSignatureId) -> Fingerprint {
+    /// no memo, and absent for a key the index does not hold. Not a read.
+    pub(crate) fn fingerprint(&self, db: &DbIndex, key: F::Key) -> Fingerprint {
         if let Some(ready) = derivation::worker_query_readiness(&F::output(key)) {
             let memo = self.memos().get(&key).filter(|memo| !memo.stale).cloned();
             if let Some(memo) = memo.filter(|memo| ready == Some(memo.fingerprint)) {
@@ -342,7 +420,7 @@ impl<F: QueryFamily> QueryTable<F> {
         let memo = self.memos().get(&key).cloned();
         let (value, fingerprint) = match memo {
             Some(memo) => (memo.value, memo.fingerprint),
-            None if db.get_signature_index().get(&key).is_none() => return derivation::ABSENT,
+            None if !key.exists(db) => return derivation::ABSENT,
             None => {
                 let observed = self.value_with_fingerprint(db, key);
                 (observed.value, observed.fingerprint)
@@ -354,7 +432,7 @@ impl<F: QueryFamily> QueryTable<F> {
         fingerprint
     }
 
-    fn ready_fingerprint(&self, key: LuaSignatureId) -> Option<Fingerprint> {
+    fn ready_fingerprint(&self, key: F::Key) -> Option<Fingerprint> {
         self.memos()
             .get(&key)
             .filter(|memo| !memo.stale)
@@ -447,13 +525,13 @@ impl<F: QueryFamily> QueryTable<F> {
         let removing = |file_id: &FileId| file_ids.binary_search(file_id).is_ok();
         let mut removed = Vec::new();
         self.memos().retain(|key, _| {
-            let keep = !removing(&key.get_file_id());
+            let keep = !removing(&key.file_id());
             if !keep {
                 removed.push(*key);
             }
             keep
         });
-        removed.sort_by_key(|key| (key.get_file_id(), key.get_position()));
+        removed.sort_by_key(|key| key.order());
         for key in removed {
             derivation::note_write(|| F::output(key));
         }
@@ -480,8 +558,10 @@ impl<F: QueryFamily> QueryTable<F> {
     }
 
     fn take_pending(&self) -> Vec<Filing> {
-        let filings = std::mem::take(&mut *self.pending());
+        let mut filings = std::mem::take(&mut *self.pending());
         self.pending_count.store(0, Ordering::Relaxed);
+        // Workers push theirs as they finish.
+        filings.sort_by_key(|filing| filing.id);
         filings
     }
 
@@ -495,6 +575,7 @@ impl<F: QueryFamily> QueryTable<F> {
 pub(crate) struct Queries {
     pub(crate) receiver_authority: QueryTable<ReceiverAuthorityQuery>,
     pub(crate) callback_params: QueryTable<CallbackParamsQuery>,
+    pub(crate) vgui_forwarding: QueryTable<VguiForwardingQuery>,
 }
 
 impl Queries {
@@ -502,6 +583,7 @@ impl Queries {
         let mut outputs = FxHashMap::default();
         self.receiver_authority.ready_outputs(&mut outputs);
         self.callback_params.ready_outputs(&mut outputs);
+        self.vgui_forwarding.ready_outputs(&mut outputs);
         outputs
     }
 
@@ -514,6 +596,7 @@ impl Queries {
             FactKey::CallbackParams(signature_id) => {
                 QueryTable::<CallbackParamsQuery>::id(*signature_id)
             }
+            FactKey::VguiForwarding(file_id) => QueryTable::<VguiForwardingQuery>::id(*file_id),
             _ => unreachable!("{key:?} is not a query output"),
         }
     }
@@ -526,6 +609,7 @@ impl Queries {
             FactKey::CallbackParams(signature_id) => {
                 self.callback_params.ready_fingerprint(*signature_id)
             }
+            FactKey::VguiForwarding(file_id) => self.vgui_forwarding.ready_fingerprint(*file_id),
             _ => unreachable!("{key:?} is not a query output"),
         }
     }
@@ -539,6 +623,7 @@ impl Queries {
             FactKey::CallbackParams(signature_id) => {
                 self.callback_params.fingerprint(db, *signature_id)
             }
+            FactKey::VguiForwarding(file_id) => self.vgui_forwarding.fingerprint(db, *file_id),
             _ => unreachable!("{key:?} is not a query output"),
         }
     }
@@ -548,6 +633,7 @@ impl Queries {
         match id.kind {
             DerivationKind::ReceiverAuthority => self.receiver_authority.recompute(db, id),
             DerivationKind::CallbackParams => self.callback_params.recompute(db, id),
+            DerivationKind::VguiForwarding => self.vgui_forwarding.recompute(db, id),
             kind => unreachable!("{kind:?} is not a query"),
         }
     }
@@ -557,6 +643,7 @@ impl Queries {
         match id.kind {
             DerivationKind::ReceiverAuthority => self.receiver_authority.compute(db, id),
             DerivationKind::CallbackParams => self.callback_params.compute(db, id),
+            DerivationKind::VguiForwarding => self.vgui_forwarding.compute(db, id),
             kind => unreachable!("{kind:?} is not a query"),
         }
     }
@@ -566,6 +653,7 @@ impl Queries {
         match id.kind {
             DerivationKind::ReceiverAuthority => self.receiver_authority.publish(id, computed),
             DerivationKind::CallbackParams => self.callback_params.publish(id, computed),
+            DerivationKind::VguiForwarding => self.vgui_forwarding.publish(id, computed),
             kind => unreachable!("{kind:?} is not a query"),
         }
     }
@@ -575,6 +663,7 @@ impl Queries {
         match id.kind {
             DerivationKind::ReceiverAuthority => self.receiver_authority.set_stale(id, stale),
             DerivationKind::CallbackParams => self.callback_params.set_stale(id, stale),
+            DerivationKind::VguiForwarding => self.vgui_forwarding.set_stale(id, stale),
             kind => unreachable!("{kind:?} is not a query"),
         }
     }
@@ -584,6 +673,7 @@ impl Queries {
         match id.kind {
             DerivationKind::ReceiverAuthority => self.receiver_authority.is_stale(id),
             DerivationKind::CallbackParams => self.callback_params.is_stale(id),
+            DerivationKind::VguiForwarding => self.vgui_forwarding.is_stale(id),
             kind => unreachable!("{kind:?} is not a query"),
         }
     }
@@ -592,28 +682,33 @@ impl Queries {
     pub(crate) fn remove_files(&self, file_ids: &[FileId]) {
         self.receiver_authority.remove_files(file_ids);
         self.callback_params.remove_files(file_ids);
+        self.vgui_forwarding.remove_files(file_ids);
     }
 
     /// Whether a query was computed since [`Self::take_pending`] last ran.
     pub(crate) fn has_pending(&self) -> bool {
-        self.receiver_authority.has_pending() || self.callback_params.has_pending()
+        self.receiver_authority.has_pending()
+            || self.callback_params.has_pending()
+            || self.vgui_forwarding.has_pending()
     }
 
     /// The queries computed since the last call, to file in the reader graph.
     pub(crate) fn take_pending(&self) -> Vec<Filing> {
         let mut filings = self.receiver_authority.take_pending();
         filings.extend(self.callback_params.take_pending());
+        filings.extend(self.vgui_forwarding.take_pending());
         filings
     }
 
     /// Each family's counters, by kind.
-    pub(crate) fn stats(&self) -> [(DerivationKind, QueryStats); 2] {
+    pub(crate) fn stats(&self) -> [(DerivationKind, QueryStats); 3] {
         [
             (
                 DerivationKind::ReceiverAuthority,
                 self.receiver_authority.stats(),
             ),
             (DerivationKind::CallbackParams, self.callback_params.stats()),
+            (DerivationKind::VguiForwarding, self.vgui_forwarding.stats()),
         ]
     }
 }
@@ -639,6 +734,7 @@ mod transport_tests {
     struct TestQuery;
 
     impl QueryFamily for TestQuery {
+        type Key = LuaSignatureId;
         type Value = u64;
         const KIND: DerivationKind = DerivationKind::ReceiverAuthority;
 

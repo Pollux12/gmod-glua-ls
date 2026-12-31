@@ -2,6 +2,7 @@ pub(crate) mod analyzer;
 mod reports;
 mod test;
 
+pub(crate) use analyzer::VguiForwardingQuery;
 pub use analyzer::gmod::get_scripted_class_info_for_file;
 pub(crate) use analyzer::gmod::get_scripted_class_type_decl_id;
 pub use analyzer::is_member_assignment_in_conditional_branch;

@@ -271,7 +271,7 @@ pub enum IndexSourceRoot {
 }
 
 /// A call whose result the function returns and which is handed some of the
-/// function's parameters unchanged. Whether one of them reaches a `` `T` ``
+/// function's parameters, optionally prefixed by a literal. Whether one of them reaches a `` `T` ``
 /// parameter of the callee is decided at each call site, so a call passing a
 /// class name returns what the callee returns for it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -279,9 +279,8 @@ pub struct LuaClassNameReturnAlias {
     /// The call, relative to the function's start so a shift of its file
     /// leaves the fact unchanged.
     pub create_call: TextRange,
-    /// `(parameter, argument)` pairs: the call's argument `argument` is the
-    /// function's parameter `parameter`, never reassigned before the return.
-    pub forwarded: Vec<(usize, usize)>,
+    /// Parameter index, forwarded argument index and literal class name prefix.
+    pub forwarded: Vec<(usize, usize, SmolStr)>,
     /// A method call on the created value that is returned in its place; it
     /// keeps the created type only when the method returns its receiver.
     /// Relative to the function's start like `create_call`.

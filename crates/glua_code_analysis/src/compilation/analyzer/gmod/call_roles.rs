@@ -27,7 +27,8 @@ impl FileRank {
 
     /// Whether `file_id` still ranks as `self`: its order key is unchanged.
     fn holds(&self, db: &DbIndex, file_id: &FileId) -> bool {
-        db.get_vfs().file_order_key(file_id) == self.0.0
+        let key = db.get_vfs().file_order_key(file_id);
+        Arc::ptr_eq(&key, &self.0.0) || key == self.0.0
     }
 }
 
@@ -44,7 +45,7 @@ type DefinitionSite = (FileId, u32);
 /// Every file's contributions, by the entry they contribute to.
 #[derive(Default, Clone)]
 struct Contributions {
-    files: CowShards<FileId, (Arc<FileHelperScan>, FileRank)>,
+    files: CowShards<FileId, (Arc<FileHelperScan>, Fingerprint, FileRank)>,
     paths: CowShards<String, Vec<(FileRank, FileId)>>,
     net_ops: HashMap<(SmolStr, NetOpDirection), Vec<(FileRank, FileId)>>,
     globals: CowShards<GlobalId, SiteList<DefinitionSite>>,
@@ -54,6 +55,8 @@ struct Contributions {
     /// fallback when no global function ends in it.
     local_methods: CowShards<SmolStr, SiteList<DefinitionSite>>,
     signatures: CowShards<LuaSignatureId, SiteList<DefinitionSite>>,
+    forwarded_call_files: HashSet<FileId>,
+    class_loader_files: HashSet<FileId>,
 }
 
 impl AnnotatedGmodGlobalCallRoleMap {
@@ -87,6 +90,8 @@ struct Touched {
     signatures: HashSet<LuaSignatureId>,
     /// Whether a file's forwarded calls moved.
     forwarded_calls: bool,
+    /// Whether a file's class loader specs or slot getters moved.
+    class_loaders: bool,
 }
 
 impl Touched {
@@ -145,11 +150,19 @@ impl Contributions {
         &mut self,
         file_id: FileId,
         scan: Arc<FileHelperScan>,
+        fingerprint: Fingerprint,
         rank: FileRank,
         touched: &mut Touched,
     ) {
         let role_map = &scan.role_map;
-        touched.forwarded_calls |= !scan.forwarded_calls.is_empty();
+        if !scan.forwarded_calls.is_empty() {
+            touched.forwarded_calls = true;
+            self.forwarded_call_files.insert(file_id);
+        }
+        if !scan.class_loader_specs.is_empty() || !scan.slot_getters.is_empty() {
+            touched.class_loaders = true;
+            self.class_loader_files.insert(file_id);
+        }
         for path in role_map.roles_by_path.keys() {
             self.paths
                 .entry(path.clone())
@@ -192,11 +205,11 @@ impl Contributions {
                 .push(definition);
             touched.globals.insert(global_id.clone());
         }
-        self.files.insert(file_id, (scan, rank));
+        self.files.insert(file_id, (scan, fingerprint, rank));
     }
 
     fn remove(&mut self, file_id: FileId, touched: &mut Touched) {
-        let Some((scan, _)) = self.files.remove(&file_id) else {
+        let Some((scan, ..)) = self.files.remove(&file_id) else {
             return;
         };
         fn retract<K: ShardKey + Clone>(
@@ -212,7 +225,14 @@ impl Contributions {
             }
         }
         let role_map = &scan.role_map;
-        touched.forwarded_calls |= !scan.forwarded_calls.is_empty();
+        if !scan.forwarded_calls.is_empty() {
+            touched.forwarded_calls = true;
+            self.forwarded_call_files.remove(&file_id);
+        }
+        if !scan.class_loader_specs.is_empty() || !scan.slot_getters.is_empty() {
+            touched.class_loaders = true;
+            self.class_loader_files.remove(&file_id);
+        }
         for path in role_map.roles_by_path.keys() {
             if let Some(contributors) = self.paths.get_mut(path) {
                 contributors.retain(|(_, file)| *file != file_id);
@@ -257,11 +277,11 @@ impl Contributions {
     /// The scan of the file that wins `path`.
     fn path_winner(&self, path: &str) -> Option<&FileHelperScan> {
         let (_, file_id) = self.paths.get(path)?.iter().min()?;
-        self.files.get(file_id).map(|(scan, _)| &**scan)
+        self.files.get(file_id).map(|(scan, ..)| &**scan)
     }
 
     fn definition(&self, (file_id, at): DefinitionSite) -> Option<(DefinitionRank<'_>, Target)> {
-        let (scan, rank) = self.files.get(&file_id)?;
+        let (scan, _, rank) = self.files.get(&file_id)?;
         let (signature_id, body_file, syntax_id, global_id, _) =
             scan.definitions.get(at as usize)?;
         let rank = (
@@ -340,39 +360,61 @@ pub(super) struct CallRoleChanges {
 
 impl GmodCallRoles {
     /// Folds in the current helper scan of every file, re-folding only the
-    /// files whose scan was replaced or that moved since the last step.
+    /// files whose scan differs or that moved since the last step. An equal
+    /// scan stored anew takes the folded one's place, so later steps tell it
+    /// unchanged by its pointer.
     pub(super) fn fold(&mut self, db: &DbIndex) -> CallRoleChanges {
         let scans = db
             .helper_scan_files()
             .into_iter()
-            .filter_map(|file_id| Some((file_id, db.get_helper_scan::<FileHelperScan>(file_id)?)))
-            .collect::<Vec<_>>();
-        let contributions = Arc::make_mut(&mut self.contributions);
-        let current = scans
-            .iter()
-            .map(|(file_id, _)| *file_id)
-            .collect::<HashSet<_>>();
-        let mut replaced = contributions
-            .files
-            .iter()
-            .filter(|(file_id, (folded, rank))| {
-                !current.contains(file_id)
-                    || scans
-                        .binary_search_by_key(file_id, |(file_id, _)| file_id)
-                        .is_ok_and(|at| !Arc::ptr_eq(&scans[at].1, folded))
-                    || !rank.holds(db, file_id)
+            .filter_map(|file_id| {
+                let (scan, fingerprint) =
+                    db.get_helper_scan_with_fingerprint::<FileHelperScan>(file_id)?;
+                Some((file_id, scan, fingerprint))
             })
-            .map(|(file_id, _)| *file_id)
             .collect::<Vec<_>>();
+        let mut replaced = Vec::new();
+        let mut rebind = Vec::new();
+        for (file_id, (folded, folded_fingerprint, rank)) in self.contributions.files.iter() {
+            let Ok(at) = scans.binary_search_by_key(file_id, |(file_id, ..)| *file_id) else {
+                replaced.push(*file_id);
+                continue;
+            };
+            let (_, scan, fingerprint) = &scans[at];
+            if !rank.holds(db, file_id) {
+                replaced.push(*file_id);
+            } else if Arc::ptr_eq(scan, folded) {
+                continue;
+            } else if fingerprint == folded_fingerprint && **scan == **folded {
+                rebind.push((*file_id, Arc::clone(scan)));
+            } else {
+                replaced.push(*file_id);
+            }
+        }
+        let has_added = scans
+            .iter()
+            .any(|(file_id, ..)| !self.contributions.files.contains_key(file_id));
+        if replaced.is_empty() && !has_added {
+            return CallRoleChanges {
+                net_ops: false,
+                keys: Vec::new(),
+            };
+        }
         replaced.sort_unstable();
+        let contributions = Arc::make_mut(&mut self.contributions);
+        for (file_id, scan) in rebind {
+            if let Some((folded, ..)) = contributions.files.get_mut(&file_id) {
+                *folded = scan;
+            }
+        }
         let mut touched = Touched::default();
         for file_id in replaced {
             contributions.remove(file_id, &mut touched);
         }
-        for (file_id, scan) in scans {
+        for (file_id, scan, fingerprint) in scans {
             if !contributions.files.contains_key(&file_id) {
                 let rank = FileRank::of(db, file_id);
-                contributions.add(file_id, scan, rank, &mut touched);
+                contributions.add(file_id, scan, fingerprint, rank, &mut touched);
             }
         }
 
@@ -387,7 +429,9 @@ impl GmodCallRoles {
             keys.sort_by(|a, b| key_order(a).cmp(&key_order(b)));
             keys.dedup_by(|a, b| key_order(a) == key_order(b));
         }
-        keys.extend(self.rebuild_class_loaders());
+        if touched.class_loaders {
+            keys.extend(self.rebuild_class_loaders());
+        }
         CallRoleChanges { net_ops, keys }
     }
 
@@ -412,11 +456,16 @@ impl GmodCallRoles {
     }
 
     fn rebuild_class_loaders(&mut self) -> Vec<CallRoleKey> {
-        let mut files = self.contributions.files.values().collect::<Vec<_>>();
-        files.sort_by(|left, right| left.1.cmp(&right.1));
+        let mut files = self
+            .contributions
+            .class_loader_files
+            .iter()
+            .filter_map(|file_id| self.contributions.files.get(file_id))
+            .collect::<Vec<_>>();
+        files.sort_by(|left, right| left.2.cmp(&right.2));
         let mut loaders: HashMap<String, FileScopedClassLoaderSpec> = HashMap::default();
         let mut getters: HashMap<SmolStr, Vec<String>> = HashMap::default();
-        for (scan, _) in files {
+        for (scan, ..) in files {
             for spec in &scan.class_loader_specs {
                 loaders
                     .entry(spec.wrapper_path.clone())
@@ -478,14 +527,14 @@ impl GmodCallRoles {
     fn derive_forwarded_roles(&self) -> HashMap<String, (AnnotatedGmodCallRoles, Fingerprint)> {
         let contributions = &*self.contributions;
         let mut files = contributions
-            .files
-            .values()
-            .filter(|(scan, _)| !scan.forwarded_calls.is_empty())
+            .forwarded_call_files
+            .iter()
+            .filter_map(|file_id| contributions.files.get(file_id))
             .collect::<Vec<_>>();
-        files.sort_by(|left, right| left.1.cmp(&right.1));
+        files.sort_by(|left, right| left.2.cmp(&right.2));
         let forwarded_calls = files
             .iter()
-            .flat_map(|(scan, _)| scan.forwarded_calls.iter())
+            .flat_map(|(scan, ..)| scan.forwarded_calls.iter())
             .collect::<Vec<_>>();
 
         let mut derived: HashMap<String, AnnotatedGmodCallRoles> = HashMap::default();
@@ -594,67 +643,74 @@ impl GmodCallRoles {
     /// Re-picks the winner of every touched entry.
     fn apply(&mut self, touched: &Touched) {
         let contributions = &*self.contributions;
-        let roles = Arc::make_mut(&mut self.roles);
-        for path in &touched.paths {
-            match contributions.path_winner(path) {
-                Some(scan) => {
-                    if let Some(path_roles) = scan.role_map.roles_by_path.get(path) {
-                        roles.roles_by_path.insert(path.clone(), path_roles.clone());
+        if !touched.paths.is_empty() || !touched.net_ops.is_empty() {
+            let roles = Arc::make_mut(&mut self.roles);
+            for path in &touched.paths {
+                match contributions.path_winner(path) {
+                    Some(scan) => {
+                        if let Some(path_roles) = scan.role_map.roles_by_path.get(path) {
+                            roles.roles_by_path.insert(path.clone(), path_roles.clone());
+                        }
+                        match scan.role_map.path_fingerprints.get(path) {
+                            Some(fingerprint) => {
+                                roles.path_fingerprints.insert(path.clone(), *fingerprint);
+                            }
+                            None => {
+                                roles.path_fingerprints.remove(path);
+                            }
+                        }
                     }
-                    match scan.role_map.path_fingerprints.get(path) {
-                        Some(fingerprint) => {
-                            roles.path_fingerprints.insert(path.clone(), *fingerprint);
-                        }
-                        None => {
-                            roles.path_fingerprints.remove(path);
-                        }
+                    None => {
+                        roles.roles_by_path.remove(path);
+                        roles.path_fingerprints.remove(path);
                     }
                 }
-                None => {
-                    roles.roles_by_path.remove(path);
-                    roles.path_fingerprints.remove(path);
+                roles.set_receiver_path(path);
+            }
+            for key in &touched.net_ops {
+                match contributions.net_op_winner(key) {
+                    Some(candidate) => {
+                        roles
+                            .canonical_net_ops
+                            .insert(key.clone(), candidate.clone());
+                    }
+                    None => {
+                        roles.canonical_net_ops.remove(key);
+                    }
                 }
             }
-            roles.set_receiver_path(path);
         }
-        for key in &touched.net_ops {
-            match contributions.net_op_winner(key) {
-                Some(candidate) => {
-                    roles
-                        .canonical_net_ops
-                        .insert(key.clone(), candidate.clone());
-                }
-                None => {
-                    roles.canonical_net_ops.remove(key);
-                }
+        if !touched.globals.is_empty()
+            || !touched.methods.is_empty()
+            || !touched.signatures.is_empty()
+        {
+            let registry = Arc::make_mut(&mut self.registry);
+            for global_id in &touched.globals {
+                match contributions.first_definition(contributions.globals.get(global_id)) {
+                    Some(target) => registry.globals.insert(global_id.clone(), target),
+                    None => registry.globals.remove(global_id),
+                };
             }
-        }
-        let registry = Arc::make_mut(&mut self.registry);
-        for global_id in &touched.globals {
-            match contributions.first_definition(contributions.globals.get(global_id)) {
-                Some(target) => registry.globals.insert(global_id.clone(), target),
-                None => registry.globals.remove(global_id),
-            };
-        }
-        for method in &touched.methods {
-            let definitions = contributions
-                .methods
-                .get(method)
-                .or_else(|| contributions.local_methods.get(method));
-            let target = match definitions.map(|sites| &**sites) {
-                Some([site]) => contributions.definition(*site),
-                _ => None,
-            };
-            match target {
-                Some((_, target)) => registry.methods.insert(method.clone(), target),
-                None => registry.methods.remove(method),
-            };
-        }
-        for signature_id in &touched.signatures {
-            match contributions.first_definition(contributions.signatures.get(signature_id)) {
-                Some(target) => registry.signatures.insert(*signature_id, target),
-                None => registry.signatures.remove(signature_id),
-            };
+            for method in &touched.methods {
+                let definitions = contributions
+                    .methods
+                    .get(method)
+                    .or_else(|| contributions.local_methods.get(method));
+                let target = match definitions.map(|sites| &**sites) {
+                    Some([site]) => contributions.definition(*site),
+                    _ => None,
+                };
+                match target {
+                    Some((_, target)) => registry.methods.insert(method.clone(), target),
+                    None => registry.methods.remove(method),
+                };
+            }
+            for signature_id in &touched.signatures {
+                match contributions.first_definition(contributions.signatures.get(signature_id)) {
+                    Some(target) => registry.signatures.insert(*signature_id, target),
+                    None => registry.signatures.remove(signature_id),
+                };
+            }
         }
     }
 
@@ -757,5 +813,55 @@ impl derivation::CallRoles for GmodCallRoles {
                     .as_ref(),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VirtualWorkspace;
+
+    /// Drops `file_id`'s scan and stores an equal one anew.
+    fn store_scan_anew(db: &mut DbIndex, file_id: FileId) -> Arc<FileHelperScan> {
+        let stored = |db: &DbIndex| {
+            db.get_helper_scan_with_fingerprint::<FileHelperScan>(file_id)
+                .unwrap()
+        };
+        let (before, _) = stored(db);
+        let scan = compute_helper_scan(db, file_id);
+        db.remove_helper_scan(file_id);
+        apply_helper_scan(db, file_id, scan);
+        let (after, _) = stored(db);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(*before == *after);
+        after
+    }
+
+    #[test]
+    fn an_equal_scan_stored_anew_moves_no_entry() {
+        let mut ws = VirtualWorkspace::new();
+        let kept = ws.def_file(
+            "lua/autorun/sh_kept.lua",
+            "function KeptHelper(name) net.Start(name) end\n",
+        );
+        let dropped = ws.def_file(
+            "lua/autorun/sh_dropped.lua",
+            "function DroppedHelper(name) net.Start(name) end\n",
+        );
+        let db = ws.get_db_mut();
+        let mut roles = GmodCallRoles::default();
+        assert!(!roles.fold(db).keys.is_empty());
+        let global = |name: &str| CallRoleKey::Global(GlobalId::new(name));
+
+        store_scan_anew(db, kept);
+        assert!(roles.fold(db).keys.is_empty());
+
+        let stored = store_scan_anew(db, kept);
+        db.remove_helper_scan(dropped);
+        let keys = roles.fold(db).keys;
+        assert!(keys.contains(&global("DroppedHelper")));
+        assert!(!keys.contains(&global("KeptHelper")));
+        let (folded, ..) = roles.contributions.files.get(&kept).unwrap();
+        assert!(Arc::ptr_eq(folded, &stored));
     }
 }

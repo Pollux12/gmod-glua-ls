@@ -15,6 +15,7 @@ pub fn synthesize_setmetatable_factory_members(db: &mut DbIndex, file_ids: &[Fil
         .iter()
         .filter_map(|file_id| db.get_metatable_index().factory_bindings_for_file(*file_id))
         .flatten()
+        .filter(|binding| !binding.conditional)
         .cloned()
         .collect::<Vec<_>>();
 
@@ -30,6 +31,24 @@ pub fn synthesize_setmetatable_factory_members(db: &mut DbIndex, file_ids: &[Fil
         for member_id in member_ids {
             add_member(db, class_owner.clone(), member_id);
         }
+    }
+}
+
+impl SetmetatableFactoryBinding {
+    pub(crate) fn conditional_member<'a>(
+        &self,
+        db: &'a DbIndex,
+        prototype: &crate::InFiled<TextRange>,
+        key: &LuaMemberKey,
+    ) -> Option<&'a crate::LuaMemberIndexItem> {
+        if !self.conditional
+            || self.metatable_range != *prototype
+            || !metatable_has_self_index(db, self)
+        {
+            return None;
+        }
+        db.get_member_index()
+            .get_member_item(&LuaMemberOwner::Element(self.table_range.clone()), key)
     }
 }
 

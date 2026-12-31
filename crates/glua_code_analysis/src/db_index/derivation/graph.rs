@@ -4545,7 +4545,7 @@ impl ReaderGraph {
                 .filter(|slot| table.live_key(*slot).is_some() && table.unreferenced(*slot))
                 .collect()
         };
-        self.release_slots(slots, &FxHashMap::default());
+        self.release_slots(slots);
     }
 
     /// [`Self::replace`] with the reads already interned at `now`. The slots
@@ -5087,31 +5087,20 @@ impl ReaderGraph {
             })
             .collect::<Vec<_>>();
         leaving.par_sort_unstable();
-        let mut still_read = leaving
+        let mut candidate_slots = leaving
             .chunk_by(|(left, _), (right, _)| left == right)
-            .map(|same_key| (same_key[0].0, same_key.len()))
-            .collect::<FxHashMap<_, _>>();
+            .map(|same_key| same_key[0].0)
+            .collect::<Vec<_>>();
         let ops = crate::par::map(leaving, |(slot, deriv)| (slot, ReaderOp::Remove(deriv)));
         apply_reader_ops(&mut self.table.keys, vec![ops], true);
-        let mut freed_from = FxHashMap::default();
-        let mut dirty_positional = FxHashSet::default();
         let mut removed: Vec<_> = derivs
             .into_iter()
             .map(|deriv| {
                 let id = self.derivations[deriv as usize].id;
-                (
-                    id,
-                    self.detach(
-                        deriv,
-                        &mut still_read,
-                        &mut freed_from,
-                        &mut dirty_positional,
-                    ),
-                )
+                (id, self.detach(deriv, &mut candidate_slots))
             })
             .collect();
-        self.table.drop_freed_derived(freed_from.into_keys());
-        self.table.flush_removed_positional(dirty_positional);
+        self.release_slots(candidate_slots);
         removed.sort_by_key(|entry| entry.0);
         removed
     }
@@ -6597,22 +6586,17 @@ impl ReaderGraph {
     /// written after every memo, so none replays it.
     #[cfg(test)]
     fn release_key(&mut self, slot: KeyIdx) {
-        self.release_slots([slot], &FxHashMap::default());
+        self.release_slots([slot]);
     }
 
     /// Frees each of `slots` that no record reads or produces and no key is
-    /// read out of, and the bases that leaves unreferenced, keeping a key
-    /// `still_read` counts readers of that have yet to leave it. A base's list
+    /// read out of, and the bases that leaves unreferenced. A base's list
     /// of derived keys drops its freed slots once, after the last is freed.
-    fn release_slots(
-        &mut self,
-        slots: impl IntoIterator<Item = KeyIdx>,
-        still_read: &FxHashMap<KeyIdx, usize>,
-    ) {
+    fn release_slots(&mut self, slots: impl IntoIterator<Item = KeyIdx>) {
         let mut freed_from = FxHashMap::default();
         let mut dirty_positional = FxHashSet::default();
         for slot in slots {
-            self.release_one(slot, still_read, &mut freed_from, &mut dirty_positional);
+            self.release_one(slot, &mut freed_from, &mut dirty_positional);
         }
         self.table.drop_freed_derived(freed_from.into_keys());
         self.table.flush_removed_positional(dirty_positional);
@@ -6623,13 +6607,9 @@ impl ReaderGraph {
     fn release_one(
         &mut self,
         slot: KeyIdx,
-        still_read: &FxHashMap<KeyIdx, usize>,
         freed_from: &mut FxHashMap<KeyIdx, usize>,
         dirty_positional: &mut FxHashSet<FileId>,
     ) {
-        if still_read.get(&slot).is_some_and(|readers| *readers > 0) {
-            return;
-        }
         if !self.table.unreferenced_after(slot, freed_from) {
             return;
         }
@@ -6659,7 +6639,7 @@ impl ReaderGraph {
         let freed = freed_from.entry(base).or_default();
         *freed += 1;
         if *freed == derived_keys {
-            self.release_one(base, still_read, freed_from, dirty_positional);
+            self.release_one(base, freed_from, dirty_positional);
         }
     }
 
@@ -6733,30 +6713,18 @@ impl ReaderGraph {
     /// Removes `deriv`'s record and edges and frees its slot, its reads'
     /// readers having left them, each counted out of `still_read`. Returns the
     /// facts it produced.
-    fn detach(
-        &mut self,
-        deriv: DerivIdx,
-        still_read: &mut FxHashMap<KeyIdx, usize>,
-        freed_from: &mut FxHashMap<KeyIdx, usize>,
-        dirty_positional: &mut FxHashSet<FileId>,
-    ) -> Box<[HashedKey]> {
+    fn detach(&mut self, deriv: DerivIdx, candidate_slots: &mut Vec<KeyIdx>) -> Box<[HashedKey]> {
         let id = self.derivations[deriv as usize].id;
         let record = self.derivations[deriv as usize]
             .record
             .take()
             .unwrap_or_default();
-        for key in record.reads() {
-            if let Some(readers) = still_read.get_mut(&key) {
-                *readers -= 1;
-            }
-            self.release_one(key, still_read, freed_from, dirty_positional);
-        }
         let outputs = record
             .outputs()
             .map(|key| {
                 let fact = HashedKey::new(self.key(key).clone());
                 self.unproduce(key, deriv, id.file_id);
-                self.release_one(key, still_read, freed_from, dirty_positional);
+                candidate_slots.push(key);
                 fact
             })
             .collect();

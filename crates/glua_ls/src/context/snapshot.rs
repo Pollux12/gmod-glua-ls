@@ -318,6 +318,7 @@ impl ServerContextSnapshot {
         if let Ok(guard) = self.analysis().try_read() {
             return Some(guard);
         }
+        let _waiter = self.debounced_analysis().begin_read_wait();
         if !crate::util::ls_profile::ls_profile_enabled() {
             return tokio::select! {
                 guard = self.analysis().read() => Some(guard),

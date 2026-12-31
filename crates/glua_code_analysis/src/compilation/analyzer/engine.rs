@@ -408,6 +408,35 @@ impl Queue {
             .any(|reason| self.runs.contains_key(&(rank, reason, file_key, file_id)))
     }
 
+    /// The rank and file of the first queued entry.
+    fn peek_first_rank_and_file(&self) -> Option<(u8, crate::FileId)> {
+        self.runs
+            .first_key_value()
+            .map(|(&(rank, _, _, file_id), _)| (rank, file_id))
+    }
+
+    /// Whether `rank` has a single real file with enough entries to shard
+    /// across worker tasks.
+    fn can_shard_single_file(&self, rank: u8, serial_files: &FxHashSet<crate::FileId>) -> bool {
+        let Some((threshold, _)) = shard_min_for_rank(rank) else {
+            return false;
+        };
+        let mut count_by_file: FxHashMap<crate::FileId, usize> = FxHashMap::default();
+        for reason in [Reason::Changed, Reason::Read] {
+            for ((.., file_id), ids) in self.runs_at(rank, reason) {
+                if *file_id == crate::FileId::VIRTUAL || serial_files.contains(file_id) {
+                    continue;
+                }
+                let total = count_by_file.entry(*file_id).or_default();
+                *total += ids.len();
+                if *total > threshold {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether the entries at `rank` belong to more than one file besides
     /// the workspace's.
     fn spans_files(&self, rank: u8) -> bool {
@@ -775,6 +804,11 @@ pub(crate) struct Engine {
     /// The furthest stage and rank a whole run gave the heap back before.
     heap_given_back: Option<(AnalysisStage, u8)>,
     file_tiers: Option<Arc<[u8]>>,
+    /// Sequence numbers of fresh single-member serial evaluations in the
+    /// current stage/round, so newly widened co-producer groups that already
+    /// ran in canonical order from the source layer do not re-run.
+    serial_cold_seq: u64,
+    serial_cold_pos: FxHashMap<DerivationId, u64>,
 }
 
 /// The seconds a group of each file's superstep task took at each rank, by
@@ -2530,6 +2564,7 @@ impl Engine {
         self.moved_from.forget_files(&files);
         self.loops.before.by_reader.retain(|id, _| !replaced(*id));
         self.loops.settled_on.retain(|id, _| !replaced(*id));
+        self.serial_cold_pos.retain(|id, _| !replaced(*id));
     }
 
     /// Notes that `file_id`'s derivations are removed and built again.
@@ -2707,7 +2742,11 @@ impl Engine {
             let superstep_due = on_workers
                 && (!self.carried.is_empty()
                     || self.worklist.first_rank().is_some_and(|rank| {
-                        !self.loop_focus.is_empty() || self.worklist.spans_files(rank)
+                        !self.loop_focus.is_empty()
+                            || self.worklist.spans_files(rank)
+                            || self
+                                .worklist
+                                .can_shard_single_file(rank, &self.serial_files)
                     }));
             if interrupted || slice.over(self.stats.total_evaluations() - started) {
                 self.flush_slot_notifications(db);
@@ -2806,6 +2845,7 @@ impl Engine {
                     std::mem::replace(&mut self.next_round, Queue::with_tiers(schedule, tiers));
                 self.cursor = None;
                 self.superstep_sweep = None;
+                self.serial_cold_pos.clear();
                 self.stats.rounds += 1;
                 self.stats.round_started(self.worklist.len());
                 continue;
@@ -2819,8 +2859,52 @@ impl Engine {
             } else {
                 "serial: one file"
             };
-            let _serial = crate::profile::PhaseGuard::new(name);
-            self.step(db, recipe, id, reason);
+            if id.file_id == crate::FileId::VIRTUAL || recipe.splits(id.kind) {
+                let _serial = crate::profile::PhaseGuard::new(name);
+                self.step(db, recipe, id, reason);
+            } else {
+                let file_id = id.file_id;
+                let mut current = Some((id, reason));
+                recipe.in_file_task(file_id, &mut || {
+                    while let Some((step_id, step_reason)) = current.take() {
+                        {
+                            let _serial = crate::profile::PhaseGuard::new(name);
+                            self.step(db, recipe, step_id, step_reason);
+                        }
+                        self.file_queries(db);
+                        self.rebase_kept_reads(db);
+                        if (slice.yields() && self.interrupted())
+                            || slice.over(self.stats.total_evaluations() - started)
+                        {
+                            break;
+                        }
+                        let Some((next_rank, next_file)) = self.worklist.peek_first_rank_and_file()
+                        else {
+                            break;
+                        };
+                        if next_file != file_id {
+                            break;
+                        }
+                        if on_workers
+                            && (!self.carried.is_empty()
+                                || !self.loop_focus.is_empty()
+                                || self.worklist.spans_files(next_rank)
+                                || self
+                                    .worklist
+                                    .can_shard_single_file(next_rank, &self.serial_files))
+                        {
+                            break;
+                        }
+                        if let Some((next_id, next_reason)) = self.worklist.pop_first() {
+                            if recipe.splits(next_id.kind) {
+                                self.worklist.insert(next_id, next_reason);
+                                break;
+                            }
+                            current = Some((next_id, next_reason));
+                        }
+                    }
+                });
+            }
         }
         self.cursor = None;
         self.superstep_sweep = None;
@@ -2888,6 +2972,7 @@ impl Engine {
     /// file that settles on the index since, and every carried group once the
     /// stage settles on the serial loop, is queued again instead.
     fn superstep_on_workers(&mut self, db: &mut DbIndex, recipe: &dyn Recipe, slice: Slice) {
+        self.serial_cold_pos.clear();
         self.give_heap_back(db, slice);
         let Some(mut superstep) = self.plan_superstep(db, slice) else {
             return;
@@ -3056,13 +3141,7 @@ impl Engine {
                 }
             }
             if !groups.is_empty() {
-                let shard_min = if rank == DerivationKind::DynamicFieldWrite.rank() {
-                    Some((32usize, 16usize))
-                } else if rank == DerivationKind::CallTarget.rank() {
-                    Some((192usize, 128usize))
-                } else {
-                    None
-                };
+                let shard_min = shard_min_for_rank(rank);
                 if let Some((threshold, min_chunk)) = shard_min
                     && !settles_loops
                     && groups.len() > threshold
@@ -3120,6 +3199,7 @@ impl Engine {
             stop,
             tasks,
         } = superstep;
+        self.serial_cold_pos.clear();
         let mut touched_files = Vec::with_capacity(plans.len() + on_root.len());
         for plan in &plans {
             touched_files.extend(plan.files());
@@ -4051,10 +4131,19 @@ impl Engine {
                 .collect::<Vec<_>>()
         };
         let guessed_before = guesses(db);
+        let all_fresh = group.len() == 1 && !db.reader_graph().contains(id);
         let started = self.stats.profiling().then(std::time::Instant::now);
         let touched = crate::profile::phase("engine: evaluate", || {
             self.evaluate_group(db, &group, recipe)
         });
+        if all_fresh {
+            self.serial_cold_seq += 1;
+            self.serial_cold_pos.insert(id, self.serial_cold_seq);
+        } else {
+            for member in &group {
+                self.serial_cold_pos.remove(member);
+            }
+        }
         let new_guesses = guesses(db)
             .into_iter()
             .filter(|guess| !guessed_before.contains(guess));
@@ -4080,14 +4169,17 @@ impl Engine {
                 }
             }
         }
+        self.queue_reruns();
         // A member that now shares a key with a derivation outside the
-        // group ran without it; the next evaluation takes both.
-        if widened(db, &group) {
+        // group ran without it; the next evaluation takes both, unless every
+        // member of the full group already ran fresh in canonical order.
+        if widened(db, &group)
+            && !(all_fresh && serial_cold_group_already_canonical(db, id, &self.serial_cold_pos))
+        {
             // Again in this round: nothing ran after it yet.
             self.stats.requeue_cause(id, "group widened");
             self.worklist.insert(id, Reason::Changed);
         }
-        self.queue_reruns();
         crate::profile::phase("engine: readers of", || self.readers_of(db, touched.iter()));
         for member in rebuilt {
             self.settled_on_removed(db, member);
@@ -4530,6 +4622,7 @@ impl Engine {
         self.next_round = Queue::new(Schedule::Canonical);
         self.cursor = None;
         self.superstep_sweep = None;
+        self.serial_cold_pos.clear();
         self.readers_of(db, touched.iter());
         for member in members {
             if looped.contains(&member) {
@@ -4588,6 +4681,7 @@ impl Engine {
     /// (see [`derivation::rerun_current`]).
     fn queue_reruns(&mut self) {
         for id in derivation::take_reruns() {
+            self.serial_cold_pos.remove(&id);
             self.stats
                 .requeue_cause(id, "wrote a type under a fallback it may have read");
             self.worklist.insert(id, Reason::Changed);
@@ -4766,6 +4860,7 @@ impl Engine {
         self.query_deferrals.clear();
         self.serial_stage = false;
         self.superstep_sweep = None;
+        self.serial_cold_pos.clear();
         let before = db.analysis_stage();
         db.set_analysis_stage(stage);
         let moved = StageRule::ALL
@@ -4913,6 +5008,7 @@ impl Engine {
         self.stats.focus_settled(queued);
         self.cursor = None;
         self.superstep_sweep = None;
+        self.serial_cold_pos.clear();
         queued > 0
     }
 
@@ -7932,6 +8028,30 @@ fn cold_group_already_canonical(
     true
 }
 
+/// Whether `id`'s full co-producer group already ran fresh from the source
+/// layer in canonical order on the serial loop.
+fn serial_cold_group_already_canonical(
+    db: &DbIndex,
+    id: DerivationId,
+    cold_pos: &FxHashMap<DerivationId, u64>,
+) -> bool {
+    if !cold_pos.contains_key(&id) {
+        return false;
+    }
+    let full_group = db.reader_graph().co_producers_of([id]);
+    let mut prev_seq = None;
+    for member in &full_group {
+        let Some(&seq) = cold_pos.get(member) else {
+            return false;
+        };
+        if prev_seq.is_some_and(|prev| seq <= prev) {
+            return false;
+        }
+        prev_seq = Some(seq);
+    }
+    true
+}
+
 /// The wave of the latest of the other `loops` each of the first `asked` reads
 /// from, through keys among `moved`, unless it is read from in turn.
 fn latest_upstream(
@@ -7998,6 +8118,20 @@ fn entry_weight(rank: u8) -> usize {
         32
     } else {
         1
+    }
+}
+
+/// Threshold and minimum chunk size for sharding one file's entries at `rank`
+/// across worker tasks.
+fn shard_min_for_rank(rank: u8) -> Option<(usize, usize)> {
+    if rank == DerivationKind::DynamicFieldWrite.rank() {
+        Some((32, 16))
+    } else if rank == DerivationKind::CallTarget.rank()
+        || rank == DerivationKind::CallSiteParam.rank()
+    {
+        Some((192, 128))
+    } else {
+        None
     }
 }
 

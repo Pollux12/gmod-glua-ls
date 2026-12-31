@@ -30,6 +30,35 @@ mod test {
     }
 
     #[gtest]
+    fn protected_payload_calls_run_after_arguments_and_skip_the_error_handler() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        set_gmod_enabled(&mut ws);
+        let file_id = ws.def_file(
+            "addons/mytest/lua/autorun/server/net_protected.lua",
+            r#"
+            local function write() net.WriteString("data") end
+            net.Start("Reply")
+            pcall(write, net.WriteEntity(ent))
+            net.Broadcast()
+
+            net.Receive("Request", function()
+                net.ReadEntity()
+                xpcall(function() net.ReadBool() end, function() net.ReadInt(8) end)
+                local pcall = function() end
+                pcall(function() net.ReadString() end)
+            end)
+            "#,
+        );
+        let data = ws
+            .get_db_mut()
+            .get_gmod_network_index()
+            .get_file_data(file_id)
+            .unwrap();
+        assert_eq!(send_op_kinds(&data.send_flows[0]), ["entity", "string"]);
+        assert_eq!(receive_op_kinds(&data.receive_flows[0]), ["entity", "bool"]);
+    }
+
+    #[gtest]
     fn test_basic_send_flow_extraction() {
         let mut ws = VirtualWorkspace::new();
         set_gmod_enabled(&mut ws);

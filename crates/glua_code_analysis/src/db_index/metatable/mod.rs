@@ -92,6 +92,7 @@ pub struct SetmetatableFactoryBinding {
     /// The local the constructor fills before the call, or `None` for a table
     /// literal written in the call itself.
     pub local_name: Option<SmolStr>,
+    pub conditional: bool,
     pub call_position: TextSize,
     pub function_scope: TextRange,
 }
@@ -104,6 +105,7 @@ impl std::hash::Hash for SetmetatableFactoryBinding {
             table_range,
             metatable_range,
             local_name,
+            conditional,
             call_position,
             function_scope,
         } = self;
@@ -111,6 +113,7 @@ impl std::hash::Hash for SetmetatableFactoryBinding {
         table_range.hash(state);
         metatable_range.hash(state);
         local_name.hash(state);
+        conditional.hash(state);
         call_position.hash_in_file(*file_id, state);
         function_scope.hash_in_file(*file_id, state);
     }
@@ -679,6 +682,7 @@ abc",
             table_range: InFiled::new(writer, range(0)),
             metatable_range: InFiled::new(metatable_file, range(40)),
             local_name: Some("object".into()),
+            conditional: false,
             call_position: TextSize::new(0),
             function_scope: range(0),
         });

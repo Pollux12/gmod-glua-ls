@@ -2600,6 +2600,35 @@ end
     }
 
     #[test]
+    fn factory_keeps_its_own_fields_when_an_alternative_returns_another_table() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = r#"
+            local function copy() return { unrelated = true } end
+            local META = {}
+            META.__index = META
+            function META:Tick() print(self.parts, self.unrelated) end
+            function Template(base)
+                local builder
+                if base then builder = copy() else builder = { parts = {} } end
+                return setmetatable(builder, META), builder.parts
+            end
+        "#;
+        let file = ws.def_file("lua/autorun/template.lua", source);
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedField);
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap_or_default();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("unrelated"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn a_reassigned_factory_local_keeps_its_literals_fields_on_self() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let source = r#"

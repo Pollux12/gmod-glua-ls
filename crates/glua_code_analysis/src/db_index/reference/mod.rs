@@ -532,17 +532,24 @@ impl LuaReferenceIndex {
         self.collect_index_reference_files(name, includes)
     }
 
-    pub(crate) fn colon_call_sites_for_name(&self, name: &str) -> Vec<(FileId, Vec<LuaSyntaxId>)> {
+    /// The files that call a method `name` with a colon.
+    pub(crate) fn colon_call_files(&self, name: &str) -> impl Iterator<Item = FileId> {
         derivation::note_read(|| FactKey::IndexReferenceFiles(name.into()));
-        let Some(by_file) = self.colon_call_sites.get(name) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(FileId, Vec<LuaSyntaxId>)> = by_file
-            .iter()
-            .map(|(&file_id, sites)| (file_id, sites.to_vec()))
-            .collect();
-        out.sort_unstable_by_key(|(file_id, _)| *file_id);
-        out
+        self.colon_call_sites
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(&file_id, _)| file_id)
+    }
+
+    /// Where `file_id` calls a method `name` with a colon, read as that file's
+    /// facts alone.
+    pub(crate) fn colon_call_sites_in_file(&self, file_id: FileId, name: &str) -> &[LuaSyntaxId] {
+        derivation::note_file_fact_read(derivation::FileFact::References, file_id);
+        self.colon_call_sites
+            .get(name)
+            .and_then(|by_file| by_file.get(&file_id))
+            .map_or(&[], |sites| sites)
     }
 
     fn collect_index_reference_files(

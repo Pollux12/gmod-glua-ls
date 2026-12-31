@@ -433,6 +433,43 @@ mod tests {
     }
 
     #[test]
+    fn task_forks_sharding_same_file_merge_and_refold() {
+        use crate::db_index::cow_shards::TaskFork;
+        let signature = signature_id(FileId { id: 1 }, 0);
+        let caller = FileId { id: 2 };
+        let mut frozen = CallSiteParamIndex::new();
+        frozen.set_call_contributions(caller, call(0, 10), vec![(signature, 0, None)]);
+        frozen.set_call_contributions(caller, call(20, 30), vec![(signature, 0, None)]);
+        let mut first_shard = frozen.task_fork();
+        let mut second_shard = frozen.task_fork();
+        set_call(
+            &mut first_shard,
+            caller,
+            call(0, 10),
+            vec![(signature, 0, LuaType::Integer)],
+        );
+        set_call(
+            &mut second_shard,
+            caller,
+            call(20, 30),
+            vec![(signature, 0, LuaType::String)],
+        );
+        for reverse in [false, true] {
+            let mut index = frozen.clone();
+            let tasks = if reverse {
+                vec![(0, second_shard.clone()), (1, first_shard.clone())]
+            } else {
+                vec![(0, first_shard.clone()), (1, second_shard.clone())]
+            };
+            assert!(index.install_tasks(&frozen, tasks).is_empty());
+            let inferred = index
+                .get_inferred_param(&signature, 0)
+                .expect("merged param type");
+            assert!(matches!(inferred, LuaType::Union(_)));
+        }
+    }
+
+    #[test]
     fn untyped_evidence_moves_the_fact_its_presence_is_read_through() {
         let caller = FileId::new(1);
         let signature = signature_id(FileId::new(10), 0);

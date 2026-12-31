@@ -114,21 +114,7 @@ pub(super) fn exact_pcall(
     if workspace == WorkspaceId::STD {
         return Some(());
     }
-    // GMod redeclares the real builtin in its active annotation library. A
-    // same-named workspace function or an arbitrary library is not that builtin.
-    let annotations = db
-        .get_file_emmyrc(caller)
-        .gmod
-        .annotations_path
-        .as_deref()?;
-    let root = crate::normalize_workspace_root(std::path::PathBuf::from(annotations));
-    if !workspace.is_library()
-        || !modules.is_meta_file(&provider)
-        || modules.get_workspace_id_for_root(&root) != Some(workspace)
-        || db.get_vfs().get_file_path(&provider)? != &root.join("global.lua")
-    {
-        return None;
-    }
+    super::super::common::gmod_global_provider(db, caller, provider)?;
     let signature = db.get_signature_index().get_declared(&id)?;
     if signature.is_colon_define
         || !signature.overloads().is_empty()

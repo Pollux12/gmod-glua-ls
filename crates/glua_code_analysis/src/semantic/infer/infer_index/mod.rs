@@ -5405,6 +5405,28 @@ fn infer_instance_member_walk(
         Err(err) => return Err(err),
     }
 
+    if inst.get_kind() == crate::LuaInstanceKind::Made
+        && matches!(origin_type, LuaType::Ref(_) | LuaType::Def(_))
+        && let Some(index_key) = index_expr.get_index_key()
+        && let Ok(key) = table_member_lookup_guard.resolve_member_key_or_unknown(
+            db,
+            cache,
+            &index_expr,
+            &index_key,
+        )
+        && let Some(field) = resolve_dynamic_field_member(
+            db,
+            cache,
+            &LuaType::TableConst(range.clone()),
+            &key,
+            Some(index_expr.get_position()),
+        )?
+        && !field.is_fallback
+        && crate::db_index::is_informative_type(&field.typ)
+    {
+        return Ok(field.typ);
+    }
+
     infer_table_member(
         db,
         cache,

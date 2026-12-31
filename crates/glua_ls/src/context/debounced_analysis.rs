@@ -91,6 +91,10 @@ pub struct DebouncedAnalysis {
     /// In-flight changes that may touch any document, such as files changed
     /// on disk.
     in_flight_unscoped: AtomicUsize,
+    /// Requests waiting on the analysis read lock while a write slice holds
+    /// it; the slice stops early and waits for them to acquire the lock before
+    /// starting the next slice.
+    waiting_readers: AtomicUsize,
     /// Requests of an [`expedites_debounce`] method waiting for an edited
     /// document to be answerable. While any waits, a debounce ends at once:
     /// the request needs the re-analysis now, and only background propagation
@@ -140,6 +144,18 @@ pub struct DebouncedAnalysis {
     /// Slices started, so a test can tell the loop is not retrying one.
     #[cfg(test)]
     slices_started: AtomicUsize,
+}
+
+/// Counts a reader waiting for the analysis read lock until acquired or
+/// cancelled, waking the debounce loop when the last waiter leaves.
+pub struct ReadWaitGuard<'a>(&'a DebouncedAnalysis);
+
+impl Drop for ReadWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.waiting_readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.notify.notify_waiters();
+        }
+    }
 }
 
 /// Counts a request among [`DebouncedAnalysis::waiting_requests`] until
@@ -241,6 +257,7 @@ impl DebouncedAnalysis {
             in_flight_changes: AtomicUsize::new(0),
             in_flight_documents: std::sync::Mutex::default(),
             in_flight_unscoped: AtomicUsize::new(0),
+            waiting_readers: AtomicUsize::new(0),
             waiting_requests: AtomicUsize::new(0),
             refused_request: AtomicBool::new(false),
             at_once: AtomicBool::new(false),
@@ -268,6 +285,16 @@ impl DebouncedAnalysis {
             #[cfg(test)]
             slices_started: AtomicUsize::new(0),
         }
+    }
+
+    /// Notes a reader waiting for the analysis read lock and interrupts any
+    /// re-analysis slice in progress so the reader does not wait out the slice.
+    pub fn begin_read_wait(&self) -> ReadWaitGuard<'_> {
+        self.waiting_readers.fetch_add(1, Ordering::AcqRel);
+        if let Some(interrupt) = self.interrupt.get() {
+            interrupt.store(true, Ordering::Release);
+        }
+        ReadWaitGuard(self)
     }
 
     /// Notes a request refused because its document is mid-edit, which the
@@ -843,10 +870,12 @@ impl DebouncedAnalysis {
     }
 
     /// Clears the slice interrupt for the next slice, unless a change is on
-    /// its way: one that arrived before the slice starts holds it back until
-    /// its text is applied, and one that arrives later stops it. Returns
+    /// its way or a reader is waiting for the analysis read lock. Returns
     /// whether the slice can start.
     async fn slice_can_start(&self) -> bool {
+        if self.in_flight_change_count() > 0 || self.waiting_readers.load(Ordering::Acquire) > 0 {
+            return false;
+        }
         if self.interrupt.get().is_none() {
             let interrupt = self.analysis.read().await.compilation.interrupt_handle();
             let _ = self.interrupt.set(interrupt);
@@ -854,7 +883,7 @@ impl DebouncedAnalysis {
         if let Some(interrupt) = self.interrupt.get() {
             interrupt.store(false, Ordering::Release);
         }
-        self.in_flight_change_count() == 0
+        self.in_flight_change_count() == 0 && self.waiting_readers.load(Ordering::Acquire) == 0
     }
 
     /// Once the edited files settled, holds back the work their settled focus

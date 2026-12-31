@@ -696,6 +696,7 @@ fn collect_statement_fields(
             root,
             sites,
             &prefix_expr,
+            &prefix_type,
             index_expr.get_range(),
         ) {
             metatable_type
@@ -1314,6 +1315,7 @@ fn infer_setmetatable_target_type(
     root: &glua_parser::LuaChunk,
     sites: &FileWriteSites,
     prefix_expr: &LuaExpr,
+    prefix_type: &LuaType,
     assignment_range: rowan::TextRange,
 ) -> Option<LuaType> {
     let prefix_var_ref_id = get_var_expr_var_ref_id(db, cache, prefix_expr.clone())?;
@@ -1325,22 +1327,28 @@ fn infer_setmetatable_target_type(
         .rev()
         .filter(|call| call.get_range().end() <= assignment_range.start())
         .filter_map(|call| LuaCallExpr::cast(call.to_node_from_root(root.syntax())?))
-        .find_map(|call_expr| setmetatable_binding(db, cache, &call_expr, &prefix_var_ref_id))
+        .find_map(|call_expr| {
+            setmetatable_binding(db, cache, &call_expr, &prefix_var_ref_id, prefix_type)
+        })
 }
 
 /// The `__index` type a two-argument `setmetatable` call gives `var` when its
-/// first argument is that variable.
+/// first argument is that variable or the literal it holds.
 fn setmetatable_binding(
     db: &DbIndex,
     cache: &mut crate::LuaInferCache,
     call_expr: &LuaCallExpr,
     var: &VarRefId,
+    prefix_type: &LuaType,
 ) -> Option<LuaType> {
     let args = call_expr.get_args_list()?.get_args().collect::<Vec<_>>();
     if args.len() != 2 {
         return None;
     }
-    if get_var_expr_var_ref_id(db, cache, args[0].clone())? != *var {
+    let same_literal = matches!((&args[0], prefix_type),
+        (LuaExpr::TableExpr(table), LuaType::TableConst(range))
+            if range.file_id == cache.get_file_id() && range.value == table.get_range());
+    if !same_literal && get_var_expr_var_ref_id(db, cache, args[0].clone())? != *var {
         return None;
     }
     infer_metatable_index_type_for_dynamic_field(db, cache, &args[1])

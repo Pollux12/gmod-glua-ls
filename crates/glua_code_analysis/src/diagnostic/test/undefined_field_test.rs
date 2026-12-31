@@ -980,6 +980,57 @@ mod test {
     }
 
     #[test]
+    fn registry_selected_prototypes_see_instance_writes() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedField);
+        let factory = ws.def_file(
+            "addons/demo/lua/tools/factory.lua",
+            r#"
+            Registry = {}
+            local prototypes = {}
+            function Registry.Add(meta)
+                function meta:Reset()
+                    print(self.original_state)
+                end
+                meta.__index = meta
+                prototypes[meta.Name] = meta
+            end
+            function Registry.New(key, cache)
+                local item = cache[key]
+                if not item then
+                    item = setmetatable({key = key}, prototypes[key])
+                    item.original_state = {key}
+                    cache[key] = item
+                end
+                return item
+            end
+        "#,
+        );
+        let prototype = r#"
+            local kind = {}
+            kind.Name = "size"
+            function kind:Read()
+                return self.original_state, self.typo
+            end
+            Registry.Add(kind)
+        "#;
+        let size = ws.def_file("addons/demo/lua/tools/size.lua", prototype);
+        let color = ws.def_file(
+            "addons/demo/lua/tools/color.lua",
+            &prototype.replace("size", "color"),
+        );
+        let warnings = ws.run_diagnostics_with_shared_snapshots(&[factory, size, color]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.message.contains("`typo`"))
+        );
+    }
+
+    #[test]
     fn test_setmetatable_factory_fields_visible_to_class_methods() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.check_code_for(

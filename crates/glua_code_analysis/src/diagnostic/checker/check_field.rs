@@ -3090,7 +3090,7 @@ fn has_dynamic_field_for_type_inner(
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => {
             let owner = crate::DynamicFieldOwner::Type(id.clone());
-            if index.has_diagnostic_field(&owner, field_name, file_scope, false)
+            if index.has_diagnostic_field(&owner, field_name, file_scope, direct_only)
                 || owner_wildcard_covers_any_field(db, &owner, file_scope)
             {
                 return true;

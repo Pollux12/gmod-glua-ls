@@ -197,7 +197,7 @@ fn analyze_class_name_param_return_alias(
     let forwarded = create
         .forwarded
         .into_iter()
-        .filter(|(param_idx, _)| {
+        .filter(|(param_idx, _, _)| {
             !classname_param_is_tainted(&block, &return_stat, &params[*param_idx])
         })
         .collect::<Vec<_>>();
@@ -1117,7 +1117,7 @@ fn fresh_value_range(
 
 struct ClassNameCreateCall {
     call_range: TextRange,
-    forwarded: Vec<(usize, usize)>,
+    forwarded: Vec<(usize, usize, smol_str::SmolStr)>,
     receiver_call: Option<TextRange>,
 }
 
@@ -1257,7 +1257,7 @@ fn index_key_name(index_expr: &LuaIndexExpr) -> Option<String> {
     }
 }
 
-/// A call handed some of `params` unchanged.
+/// A call forwarding parameters as class names, optionally with a literal prefix.
 fn class_name_create_call_info(
     params: &[String],
     call: &LuaCallExpr,
@@ -1267,8 +1267,25 @@ fn class_name_create_call_info(
         .get_args()
         .enumerate()
         .filter_map(|(arg_idx, arg)| {
-            let name = expr_name_text(&arg)?;
-            Some((params.iter().position(|param| *param == name)?, arg_idx))
+            let (prefix, name) = match arg {
+                LuaExpr::BinaryExpr(binary)
+                    if binary.get_op_token()?.get_op() == BinaryOperator::OpConcat =>
+                {
+                    let (LuaExpr::LiteralExpr(lit), right) = binary.get_exprs()? else {
+                        return None;
+                    };
+                    let LuaLiteralToken::String(prefix) = lit.get_literal()? else {
+                        return None;
+                    };
+                    (prefix.get_value().into(), expr_name_text(&right)?)
+                }
+                _ => (smol_str::SmolStr::default(), expr_name_text(&arg)?),
+            };
+            Some((
+                params.iter().position(|param| *param == name)?,
+                arg_idx,
+                prefix,
+            ))
         })
         .collect::<Vec<_>>();
     (!forwarded.is_empty()).then(|| ClassNameCreateCall {

@@ -11737,6 +11737,22 @@ mod test {
     }
 
     #[gtest]
+    fn omitted_local_argument_keeps_the_falsy_branch_reachable() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let code = r#"
+            local function channel(color, field)
+                local v = field and color[field] or color
+                if field then return v else return v.r end
+            end
+            local color = { r = 1 }
+            channel(color, "r")
+            channel(color)
+        "#;
+        let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::UndefinedField, code);
+        assert_that!(diagnostics, is_empty());
+    }
+
+    #[gtest]
     fn test_local_helper_direct_zero_arg_call_site_param_inference() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 

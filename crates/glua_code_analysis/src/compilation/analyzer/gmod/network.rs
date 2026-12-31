@@ -43,7 +43,9 @@ enum NetCallRole {
     /// Begins a message: `call_arg("gmod.net_message", "start")`. Carries the
     /// index of the parameter holding the message name, so a wrapper that takes
     /// it somewhere other than first is read correctly.
-    Start { message_idx: usize },
+    Start {
+        message_idx: usize,
+    },
     /// Registers a receiver: `call_arg("gmod.net_message", "receive")`, with the
     /// message-name index and the `callback` role's index when annotated.
     Receive {
@@ -54,6 +56,9 @@ enum NetCallRole {
     Send(NetSendKind),
     /// Writes or reads a payload value: the `net_payload` attribute.
     Payload(NetOpDescriptor),
+    Protected {
+        first_arg: usize,
+    },
 }
 
 /// A string argument as far as it is static: literals and names,
@@ -749,9 +754,9 @@ fn net_call_fact(
         .as_ref()
         .and_then(crate::LuaCallTarget::signature_id);
     let role = call_target.as_ref().and_then(|target| {
-        target
-            .unique_then_declared()
-            .find_map(|signature| Some((signature, net_call_role(db, call_expr, signature)?)))
+        target.unique_then_declared().find_map(|signature| {
+            Some((signature, net_call_role(db, file_id, call_expr, signature)?))
+        })
     });
     let target = resolve_call_to_function_block(
         file_id,
@@ -1243,6 +1248,38 @@ fn op_items(
                 value_text: extract_write_value_text(&call_expr, op),
                 flow_path: extract_flow_path(site.file_id, block, &call_expr),
             }))),
+            Some(NetCallRole::Protected { first_arg }) => {
+                let Some(args) = call_expr.get_args_list() else {
+                    return;
+                };
+                let Some(callback) = args.get_args().next() else {
+                    return;
+                };
+                let dynamic = is_call_expr_in_dynamic_control_flow(block, &call_expr);
+                let flow_path =
+                    extract_flow_path(site.file_id, block, &call_expr).into_boxed_slice();
+                match fn_arg(site, owner, &callback) {
+                    Some(FnArg::Body(target)) => out.push(NetOpItem::Helper {
+                        target,
+                        dynamic,
+                        flow_path,
+                        fn_args: positional_args(
+                            args.get_args()
+                                .skip(*first_arg)
+                                .map(|arg| fn_arg(site, owner, &arg)),
+                        )
+                        .into_boxed_slice(),
+                        colon_call: false,
+                    }),
+                    Some(FnArg::Param(idx)) => out.push(NetOpItem::Param {
+                        idx,
+                        dynamic,
+                        flow_path,
+                    }),
+                    Some(FnArg::Unknown) => out.push(NetOpItem::Opaque),
+                    None => {}
+                }
+            }
             Some(_) => {}
             None => {
                 if let Some(target) = &fact.target {
@@ -1461,9 +1498,28 @@ fn resolve_call_to_function_block(
 /// The net role of `call_expr`, which targets `signature_id`, from signature metadata.
 fn net_call_role(
     db: &DbIndex,
+    file_id: FileId,
     call_expr: &LuaCallExpr,
     signature_id: LuaSignatureId,
 ) -> Option<NetCallRole> {
+    if let Some(LuaExpr::NameExpr(name)) = call_expr.get_prefix_expr()
+        && let Some(first_arg) = match name.get_name_text().as_deref() {
+            Some("pcall") => Some(1),
+            Some("xpcall") => Some(2),
+            _ => None,
+        }
+        && db
+            .get_reference_index()
+            .get_var_reference_decl(&file_id, name.get_range())
+            .is_none()
+    {
+        let provider = signature_id.get_file_id();
+        if db.get_module_index().get_workspace_id(provider) == Some(crate::WorkspaceId::STD)
+            || super::super::common::gmod_global_provider(db, file_id, provider).is_some()
+        {
+            return Some(NetCallRole::Protected { first_arg });
+        }
+    }
     let index = db.get_signature_index();
     let traits = index.get_traits(&signature_id)?;
     let call_arg_idx = |param_idx| {

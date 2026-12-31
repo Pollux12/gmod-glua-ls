@@ -430,6 +430,97 @@ mod test {
         assert_settled_as_cold(&ws, &texts, "dot turned into colon");
     }
 
+    /// An edit that moves the chains but no forwarding method resolves no other
+    /// file's calls to one again; an edit that moves a method resolves them.
+    #[test]
+    fn an_edit_resolves_other_files_forwarding_calls_only_when_a_method_moved() {
+        let types = "---@class Panel
+---@class DTileLayout: Panel
+---@class DIconLayout: Panel
+---@class RelayContainer: Panel
+---@class ForwardChild: Panel
+---@class RelayedChild: Panel
+";
+        let container = r#"
+            local PANEL = {}
+            function PANEL:Init()
+                self.layout = vgui.Create("DTileLayout")
+            end
+            function PANEL:Relay(child)
+                self.layout:Add(child)
+            end
+            vgui.Register("RelayContainer", PANEL, "Panel")
+        "#;
+        let panel = r#"
+            local PANEL = {}
+            function PANEL:Init()
+                local child = vgui.Create("ForwardChild", self)
+            end
+            vgui.Register("OtherPanel", PANEL, "Panel")
+        "#;
+        let caller = r#"
+            local box = vgui.Create("RelayContainer")
+            local child = vgui.Create("RelayedChild")
+            box:Relay(child)
+        "#;
+        let callers = (0..12)
+            .map(|idx| format!("lua/autorun/client/cl_caller_{idx}.lua"))
+            .collect::<Vec<_>>();
+        let mut texts = vec![
+            ("lua/vgui/container.lua", container.to_string()),
+            ("lua/vgui/types.lua", types.to_string()),
+            ("lua/vgui/panel.lua", panel.to_string()),
+        ];
+        texts.extend(
+            callers
+                .iter()
+                .map(|path| (path.as_str(), caller.to_string())),
+        );
+        let files = texts
+            .iter()
+            .map(|(path, text)| (*path, text.as_str()))
+            .collect::<Vec<_>>();
+        let mut ws = workspace(&files);
+        let runs = |ws: &VirtualWorkspace| {
+            let stats = ws
+                .analysis
+                .compilation
+                .get_db()
+                .queries()
+                .vgui_forwarding
+                .stats();
+            assert_eq!(stats.mismatches, 0);
+            stats.computed + stats.recomputed
+        };
+        let relayed_to = |ws: &VirtualWorkspace| {
+            ws.analysis
+                .compilation
+                .get_db()
+                .get_gmod_class_metadata_index()
+                .get_vgui_panel_parent_chain(&crate::LuaTypeDeclId::global("RelayedChild"))
+                .map(|chain| chain[0].get_name().to_string())
+        };
+        assert_eq!(relayed_to(&ws), Some("DTileLayout".to_string()));
+
+        let before = runs(&ws);
+        texts[2].1 = texts[2]
+            .1
+            .replace(r#""ForwardChild", self"#, r#""ForwardChild""#);
+        ws.def_file(texts[2].0, &texts[2].1);
+        assert!(evaluations(&ws, DerivationKind::VguiChains) > 0);
+        assert_eq!(runs(&ws), before);
+        assert_settled_as_cold(&ws, &texts, "own parent call changed");
+
+        texts[0].1 = texts[0].1.replace(
+            r#"vgui.Create("DTileLayout")"#,
+            r#"vgui.Create("DIconLayout")"#,
+        );
+        ws.def_file(texts[0].0, &texts[0].1);
+        assert!(runs(&ws) >= before + callers.len());
+        assert_eq!(relayed_to(&ws), Some("DIconLayout".to_string()));
+        assert_settled_as_cold(&ws, &texts, "forwarding method changed");
+    }
+
     #[test]
     fn prepending_to_module_file_does_not_rerun_cross_file_call_site_params() {
         let base_files: Vec<(&str, &str)> = vec![

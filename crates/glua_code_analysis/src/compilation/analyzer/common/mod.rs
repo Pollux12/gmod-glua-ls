@@ -14,6 +14,27 @@ use crate::{
     },
 };
 
+pub(super) fn gmod_global_provider(db: &DbIndex, caller: FileId, provider: FileId) -> Option<()> {
+    let modules = db.get_module_index();
+    let workspace = modules.get_workspace_id(provider)?;
+    // GMod redeclares the real builtin in its active annotation library. A
+    // same-named workspace function or an arbitrary library is not that builtin.
+    let annotations = db
+        .get_file_emmyrc(caller)
+        .gmod
+        .annotations_path
+        .as_deref()?;
+    let root = crate::normalize_workspace_root(std::path::PathBuf::from(annotations));
+    if !workspace.is_library()
+        || !modules.is_meta_file(&provider)
+        || modules.get_workspace_id_for_root(&root) != Some(workspace)
+        || db.get_vfs().get_file_path(&provider)? != &root.join("global.lua")
+    {
+        return None;
+    }
+    Some(())
+}
+
 /// Cheap upper-bound estimate of one file's member/reference index writes from
 /// its syntax text length, without walking the tree.
 ///

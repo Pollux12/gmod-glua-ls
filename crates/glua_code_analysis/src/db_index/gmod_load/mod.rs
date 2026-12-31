@@ -291,7 +291,7 @@ impl GmodFileLoadInfo {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GmodExecutionEnvironmentFileFlow {
     pub(crate) edges: HashMap<LuaDeclId, Vec<LuaDeclId>>,
-    pub(crate) seeds: Vec<(LuaDeclId, String)>,
+    pub(crate) seeds: Vec<(LuaDeclId, CompilefilePath)>,
     pub(crate) sites: Vec<GmodExecutionEnvironmentSite>,
 }
 
@@ -335,7 +335,13 @@ pub(crate) struct GmodExecutionEnvironmentSite {
 #[derive(Debug, Clone)]
 pub(crate) enum GmodExecutionEnvironmentSource {
     Decl(LuaDeclId),
-    Path(String),
+    Path(CompilefilePath),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CompilefilePath {
+    File(String),
+    Directory(String),
 }
 
 #[derive(Debug, Default, Clone)]

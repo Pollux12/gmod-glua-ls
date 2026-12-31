@@ -1,11 +1,11 @@
 use crate::{
     DbIndex, FileId, GMOD_DOMAIN_VGUI_PANEL, GMOD_ROLE_VGUI_OWN_CLASS, LuaDeclId, LuaMemberKey,
-    LuaMemberOwner, LuaSignatureId, LuaType, LuaTypeDeclId,
+    LuaMemberOwner, LuaSignatureId, LuaType, LuaTypeDeclId, LuaUnionType,
     db_index::GmodScriptedClassCallMetadata, find_best_direct_call_arg_role_for_param,
 };
 use glua_parser::{
-    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey,
-    LuaNameExpr, LuaVarExpr,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaExpr, LuaFuncStat, LuaIndexExpr,
+    LuaIndexKey, LuaLiteralToken, LuaNameExpr, LuaVarExpr,
 };
 use rowan::{TextRange, TextSize};
 
@@ -190,6 +190,46 @@ pub(crate) fn registered_vgui_method_param_is_own_class(
         }
     }
     false
+}
+
+/// The literal text a concatenated name always starts with.
+pub(crate) fn literal_name_prefix(expr: &LuaExpr) -> Option<String> {
+    match expr {
+        LuaExpr::ParenExpr(paren_expr) => literal_name_prefix(&paren_expr.get_expr()?),
+        LuaExpr::BinaryExpr(binary_expr)
+            if binary_expr.get_op_token()?.get_op() == BinaryOperator::OpConcat =>
+        {
+            match binary_expr.get_exprs()?.0 {
+                LuaExpr::LiteralExpr(literal) => match literal.get_literal()? {
+                    LuaLiteralToken::String(text) => Some(text.get_value()),
+                    _ => None,
+                },
+                left => literal_name_prefix(&left),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The class name a panel is created by when only its `prefix` is known: that
+/// of a registered panel starting with it, or some other string. `None` when no
+/// registered panel does.
+pub(crate) fn prefixed_panel_name_type(db: &DbIndex, prefix: &str) -> Option<LuaType> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let names = db
+        .get_gmod_class_metadata_index()
+        .vgui_panel_names_with_prefix(prefix);
+    if names.is_empty() {
+        return None;
+    }
+    let names = names
+        .into_iter()
+        .map(|name| LuaType::StringConst(name.into()))
+        .chain(std::iter::once(LuaType::String))
+        .collect();
+    Some(LuaType::Union(LuaUnionType::from_vec(names).into()))
 }
 
 fn registered_panel_name(call: &GmodScriptedClassCallMetadata) -> Option<String> {

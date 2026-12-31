@@ -33,6 +33,7 @@ pub(crate) use engine::StaleCheck;
 #[cfg(test)]
 pub(crate) use engine::serial_engine;
 pub use engine::{Schedule, Slice};
+pub(crate) use gmod::VguiForwardingQuery;
 pub(crate) use local_inference::{
     SubtypesWithMember, class_union_arms, class_union_arms_with_member, class_union_partial_arms,
     is_guarded_by_enclosing_condition, is_member_path_presence_guarded, unguarded_child_candidates,
