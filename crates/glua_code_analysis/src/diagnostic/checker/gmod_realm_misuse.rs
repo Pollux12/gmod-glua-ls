@@ -5,15 +5,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glua_parser::{LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, PathTrait};
+use glua_parser::{
+    LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaSyntaxKind, PathTrait,
+};
 use rayon::prelude::*;
 use rowan::{NodeOrToken, TextRange, TextSize};
 use smol_str::SmolStr;
 
 use crate::{
-    DiagnosticCode, FileId, GmodRealm, GmodRealmFileMetadata, GmodStateMask, LuaDeclarationTree,
-    LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType, LuaTypeDeclId,
-    SemanticDeclLevel, SemanticModel, WorkspaceId, semantic::is_sub_type_of,
+    DiagnosticCode, FileId, GmodRealm, GmodRealmFileMetadata, GmodStateMask, LuaDecl,
+    LuaDeclarationTree, LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType,
+    LuaTypeDeclId, SemanticDeclLevel, SemanticModel, WorkspaceId, semantic::is_sub_type_of,
 };
 
 use super::{Checker, CurrentPart, DiagnosticContext, FileNodeBuckets, SharedRead, SharedVersion};
@@ -23,8 +25,8 @@ use super::{Checker, CurrentPart, DiagnosticContext, FileNodeBuckets, SharedRead
 pub type FileCalleeRealms = FxHashMap<LuaSemanticDeclId, ResolvedRealm>;
 
 /// The global access paths one file's declarations and members can be called
-/// by, each with its realm, in source order.
-pub type FileRealmAccessPaths = Vec<(SmolStr, ResolvedRealm)>;
+/// by, in source order. A missing realm means the alias target needs resolution.
+pub type FileRealmAccessPaths = Vec<(SmolStr, Option<ResolvedRealm>)>;
 
 /// Immutable, workspace-scoped callee realms, held per declaring file.
 #[derive(Debug, Default)]
@@ -76,7 +78,7 @@ impl PartialEq for PrecomputedCalleeRealmMap {
 }
 
 /// How many of the contributions to an access path have each realm.
-type RealmCounts = Vec<(ResolvedRealm, u32)>;
+type RealmCounts = Vec<(Option<ResolvedRealm>, u32)>;
 
 /// The realms each access path can resolve to, sharded by path so replacing
 /// one file's contribution copies only the shards its paths fall in.
@@ -130,7 +132,7 @@ impl PrecomputedRealmCallCandidates {
     fn count(
         shard: &mut FxHashMap<SmolStr, RealmCounts>,
         path: &SmolStr,
-        realm: ResolvedRealm,
+        realm: Option<ResolvedRealm>,
         change: i32,
     ) {
         let counts = match shard.get_mut(path) {
@@ -155,7 +157,7 @@ impl PrecomputedRealmCallCandidates {
         new: &FileRealmAccessPaths,
         version: SharedVersion,
     ) {
-        let mut changes = FxHashMap::<&(SmolStr, ResolvedRealm), i32>::default();
+        let mut changes = FxHashMap::<&(SmolStr, Option<ResolvedRealm>), i32>::default();
         for path in new {
             *changes.entry(path).or_default() += 1;
         }
@@ -209,8 +211,12 @@ pub fn gm_method_access_paths(gm_method_realms: &GmMethodRealmMap) -> FileRealmA
         .iter()
         .flat_map(|(method_name, realms)| {
             realms.iter().flat_map(move |realm| {
-                ["GM", "GAMEMODE"]
-                    .map(|table| (smol_str::format_smolstr!("{table}.{method_name}"), *realm))
+                ["GM", "GAMEMODE"].map(|table| {
+                    (
+                        smol_str::format_smolstr!("{table}.{method_name}"),
+                        Some(*realm),
+                    )
+                })
             })
         })
         .collect()
@@ -218,22 +224,22 @@ pub fn gm_method_access_paths(gm_method_realms: &GmMethodRealmMap) -> FileRealmA
 
 fn should_check_candidate_realms(
     call_realm: ResolvedRealm,
-    mut realms: impl ExactSizeIterator<Item = ResolvedRealm>,
+    mut realms: impl ExactSizeIterator<Item = Option<ResolvedRealm>>,
 ) -> bool {
-    if realms.len() == 0 {
-        return true;
-    }
-
-    if call_realm.realm == GmodRealm::Unknown && call_realm.evidence == RealmEvidence::Unknown {
-        return realms.any(|callee| {
-            matches!(callee.realm, GmodRealm::Client | GmodRealm::Server)
-                && supports_unknown_realm_diagnostic(callee.evidence)
-        });
-    }
-
-    realms.any(|callee| {
-        is_known_evidence(callee.evidence) && is_cross_realm_misuse(call_realm, callee)
-    })
+    realms.len() == 0
+        || realms.any(|candidate| {
+            let Some(callee) = candidate else {
+                return true;
+            };
+            if call_realm.realm == GmodRealm::Unknown
+                && call_realm.evidence == RealmEvidence::Unknown
+            {
+                matches!(callee.realm, GmodRealm::Client | GmodRealm::Server)
+                    && supports_unknown_realm_diagnostic(callee.evidence)
+            } else {
+                is_known_evidence(callee.evidence) && is_cross_realm_misuse(call_realm, callee)
+            }
+        })
 }
 
 pub struct GmodRealmMisuseChecker;
@@ -779,6 +785,7 @@ fn resolve_callee_realms(
             for realm in resolve_global_name_candidate_realms(
                 context,
                 semantic_model,
+                &prefix_expr,
                 decl,
                 decl_realm_cache,
                 precomputed_callee_realms,
@@ -855,9 +862,20 @@ fn has_known_compatible_realm(call_realm: ResolvedRealm, callee_realms: &[Resolv
         .any(|callee| call_realm.is_compatible_with(*callee) && is_known_evidence(callee.evidence))
 }
 
+fn needs_alias_target(decl: &LuaDecl, realm: ResolvedRealm) -> bool {
+    realm.evidence != RealmEvidence::ExplicitAnnotation
+        && decl.get_value_syntax_id().is_some_and(|id| {
+            matches!(
+                id.get_kind(),
+                LuaSyntaxKind::NameExpr | LuaSyntaxKind::IndexExpr
+            )
+        })
+}
+
 fn resolve_global_name_candidate_realms(
     context: &DiagnosticContext,
     semantic_model: &SemanticModel,
+    prefix_expr: &LuaExpr,
     semantic_decl: &LuaSemanticDeclId,
     decl_realm_cache: &mut DeclRealmCache,
     precomputed_callee_realms: Option<CalleeRealms<'_>>,
@@ -884,13 +902,31 @@ fn resolve_global_name_candidate_realms(
             let Some(property_owner_id) = member_info.property_owner_id else {
                 continue;
             };
-            if let Some(realm) = resolve_decl_realm_cached(
+            let Some(realm) = resolve_decl_realm_cached(
                 semantic_model,
                 &property_owner_id,
                 decl_realm_cache,
                 precomputed_callee_realms,
-            ) {
-                push_unique_realm(&mut realms, realm);
+            ) else {
+                continue;
+            };
+            push_unique_realm(&mut realms, realm);
+
+            if &property_owner_id == semantic_decl
+                && needs_alias_target(decl, realm)
+                && let Some(target) = semantic_model.find_decl(
+                    prefix_expr.syntax().clone().into(),
+                    SemanticDeclLevel::default(),
+                )
+                && let Some(target_realm) = resolve_decl_realm_cached(
+                    semantic_model,
+                    &target,
+                    decl_realm_cache,
+                    precomputed_callee_realms,
+                )
+                && target_realm.evidence == RealmEvidence::ExplicitAnnotation
+            {
+                push_unique_realm(&mut realms, target_realm);
             }
         }
     }
@@ -1771,7 +1807,10 @@ pub fn resolve_file_callee_realms(
             let semantic_decl = LuaSemanticDeclId::LuaDecl(decl.get_id());
             if let Some(realm) = resolve_precomputed_decl_realm(db, &semantic_decl) {
                 if decl.is_global() {
-                    access_paths.push((SmolStr::new(decl.get_name()), realm));
+                    access_paths.push((
+                        SmolStr::new(decl.get_name()),
+                        (!needs_alias_target(decl, realm)).then_some(realm),
+                    ));
                 }
                 callee_realms.insert(semantic_decl, realm);
             }
@@ -1783,7 +1822,7 @@ pub fn resolve_file_callee_realms(
         let semantic_decl = LuaSemanticDeclId::Member(member.get_id());
         if let Some(realm) = resolve_precomputed_decl_realm(db, &semantic_decl) {
             if let Some(global_id) = member.get_key().get_name().and(member.get_global_id()) {
-                access_paths.push((SmolStr::new(global_id.get_name()), realm));
+                access_paths.push((SmolStr::new(global_id.get_name()), Some(realm)));
             }
             callee_realms.insert(semantic_decl, realm);
         }
@@ -1898,11 +1937,17 @@ mod tests {
         let paths = vec![
             (
                 SmolStr::new("SharedOnly"),
-                ResolvedRealm::new(GmodRealm::Shared, RealmEvidence::InferredDependency),
+                Some(ResolvedRealm::new(
+                    GmodRealm::Shared,
+                    RealmEvidence::InferredDependency,
+                )),
             ),
             (
                 SmolStr::new("ClientOnly"),
-                ResolvedRealm::new(GmodRealm::Client, RealmEvidence::InferredFilename),
+                Some(ResolvedRealm::new(
+                    GmodRealm::Client,
+                    RealmEvidence::InferredFilename,
+                )),
             ),
         ];
         let candidates =

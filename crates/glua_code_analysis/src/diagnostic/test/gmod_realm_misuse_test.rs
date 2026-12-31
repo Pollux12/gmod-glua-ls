@@ -661,6 +661,30 @@ mod tests {
     }
 
     #[gtest]
+    fn global_export_preserves_the_target_function_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        let file = ws.def_file(
+            "lua/autorun/sh_api.lua",
+            r#"
+                ---@realm client
+                function ClientOnly() end
+                Exported = ClientOnly
+                local run = Exported
+                if SERVER then
+                    run()
+                    Exported()
+                end
+            "#,
+        );
+
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[file]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    }
+
+    #[gtest]
     fn client_local_shadow_does_not_inherit_the_shared_global_realm() {
         let mut ws = VirtualWorkspace::new();
         ws.analysis
