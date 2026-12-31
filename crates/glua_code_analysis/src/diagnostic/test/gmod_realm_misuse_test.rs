@@ -685,6 +685,40 @@ mod tests {
     }
 
     #[gtest]
+    fn long_local_alias_chain_does_not_change_the_cached_export_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatch);
+        let mut source = String::from(
+            "---@realm client\nfunction ClientOnly() end\nExported = ClientOnly\nlocal a1 = Exported\n",
+        );
+        for i in 2..=10 {
+            source.push_str(&format!("local a{i} = a{}\n", i - 1));
+        }
+        source.push_str("if SERVER then a10() Exported() end");
+        let file = ws.def_file("lua/autorun/sh_exports.lua", &source);
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[file]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    }
+
+    #[gtest]
+    fn shared_export_preserves_the_inferred_client_realm() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodRealmMismatchHeuristic);
+        ws.def_file("lua/autorun/client/cl_api.lua", "function ClientOnly() end");
+        ws.def_file("lua/autorun/sh_exports.lua", "Exported = ClientOnly");
+        let server = ws.def_file(
+            "lua/autorun/server/sv_use.lua",
+            "local run = Exported\nrun()\nExported()",
+        );
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[server]);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    }
+
+    #[gtest]
     fn client_local_shadow_does_not_inherit_the_shared_global_realm() {
         let mut ws = VirtualWorkspace::new();
         ws.analysis

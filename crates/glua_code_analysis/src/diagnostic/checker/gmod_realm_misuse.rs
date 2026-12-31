@@ -14,8 +14,9 @@ use smol_str::SmolStr;
 
 use crate::{
     DiagnosticCode, FileId, GmodRealm, GmodRealmFileMetadata, GmodStateMask, LuaDecl,
-    LuaDeclarationTree, LuaMemberId, LuaMemberKey, LuaMemberOwner, LuaSemanticDeclId, LuaType,
-    LuaTypeDeclId, SemanticDeclLevel, SemanticModel, WorkspaceId, semantic::is_sub_type_of,
+    LuaDeclarationTree, LuaInferCache, LuaMemberId, LuaMemberKey, LuaMemberOwner,
+    LuaSemanticDeclId, LuaType, LuaTypeDeclId, SemanticDeclLevel, SemanticModel, WorkspaceId,
+    semantic::{SemanticDeclGuard, decl_value_expr, infer_expr_semantic_decl, is_sub_type_of},
 };
 
 use super::{Checker, CurrentPart, DiagnosticContext, FileNodeBuckets, SharedRead, SharedVersion};
@@ -588,6 +589,25 @@ impl ResolvedRealm {
         }
     }
 
+    fn restricted_by(self, target: Self) -> Self {
+        if self.state_mask.is_empty() {
+            return target;
+        }
+        let overlap = self.state_mask.intersection(target.state_mask);
+        if overlap.is_empty() {
+            return self;
+        }
+        let evidence = if overlap != self.state_mask
+            || (overlap == target.state_mask
+                && evidence_priority(target.evidence) > evidence_priority(self.evidence))
+        {
+            target.evidence
+        } else {
+            self.evidence
+        };
+        Self::with_state_mask(overlap.to_realm(self.realm), overlap, evidence)
+    }
+
     fn is_compatible_with(self, callee: Self) -> bool {
         self.state_mask.is_compatible_with(callee.state_mask)
     }
@@ -766,35 +786,26 @@ fn resolve_callee_realms(
     }
 
     let mut realms = Vec::new();
-
-    // The precomputed map is the authoritative workspace-scoped answer.
-
     if let Some(ref decl) = semantic_decl {
-        if let Some(precomputed) = precomputed_callee_realms.and_then(|map| map.get(decl)) {
-            if let Some(profile) = profile.as_mut() {
-                profile.precomputed_callee_hits += 1;
-            }
-            push_unique_realm(&mut realms, precomputed);
-        }
-    }
-
-    // For bare-name global calls, always check global name candidates to find
-    // redefinitions with different realms (e.g., shared + client redefinitions).
-    if is_bare_name_call {
-        if let Some(ref decl) = semantic_decl {
-            for realm in resolve_global_name_candidate_realms(
+        if is_bare_name_call {
+            realms = resolve_global_name_candidate_realms(
                 context,
                 semantic_model,
-                &prefix_expr,
                 decl,
                 decl_realm_cache,
                 precomputed_callee_realms,
-            ) {
-                if context.is_cancelled() {
-                    return realms;
-                }
-                push_unique_realm(&mut realms, realm);
+            );
+            if context.is_cancelled() {
+                return realms;
             }
+        }
+        if realms.is_empty()
+            && let Some(precomputed) = precomputed_callee_realms.and_then(|map| map.get(decl))
+        {
+            if let Some(profile) = profile.as_mut() {
+                profile.precomputed_callee_hits += 1;
+            }
+            realms.push(precomputed);
         }
     }
 
@@ -872,10 +883,26 @@ fn needs_alias_target(decl: &LuaDecl, realm: ResolvedRealm) -> bool {
         })
 }
 
+fn alias_target(model: &SemanticModel, decl: &LuaDecl) -> Option<LuaSemanticDeclId> {
+    let db = model.get_db();
+    let value = decl_value_expr(db, decl.get_id())?;
+    if decl.get_file_id() == model.get_file_id() {
+        return model.find_decl(value.syntax().clone().into(), SemanticDeclLevel::default());
+    }
+    let config = model.get_cache().borrow_mut().get_config().clone();
+    let mut cache = LuaInferCache::new(decl.get_file_id(), config);
+    infer_expr_semantic_decl(
+        db,
+        &mut cache,
+        value,
+        SemanticDeclGuard::default(),
+        SemanticDeclLevel::default(),
+    )
+}
+
 fn resolve_global_name_candidate_realms(
     context: &DiagnosticContext,
     semantic_model: &SemanticModel,
-    prefix_expr: &LuaExpr,
     semantic_decl: &LuaSemanticDeclId,
     decl_realm_cache: &mut DeclRealmCache,
     precomputed_callee_realms: Option<CalleeRealms<'_>>,
@@ -910,24 +937,16 @@ fn resolve_global_name_candidate_realms(
             ) else {
                 continue;
             };
-            push_unique_realm(&mut realms, realm);
-
-            if &property_owner_id == semantic_decl
-                && needs_alias_target(decl, realm)
-                && let Some(target) = semantic_model.find_decl(
-                    prefix_expr.syntax().clone().into(),
-                    SemanticDeclLevel::default(),
-                )
-                && let Some(target_realm) = resolve_decl_realm_cached(
-                    semantic_model,
-                    &target,
-                    decl_realm_cache,
-                    precomputed_callee_realms,
-                )
-                && target_realm.evidence == RealmEvidence::ExplicitAnnotation
+            let mut candidate = realm;
+            if let LuaSemanticDeclId::LuaDecl(id) = property_owner_id
+                && let Some(export) = semantic_model.get_db().get_decl_index().get_decl(&id)
+                && needs_alias_target(export, realm)
+                && let Some(target) = alias_target(semantic_model, export)
+                && let Some(target_realm) = resolve_decl_realm(semantic_model, &target)
             {
-                push_unique_realm(&mut realms, target_realm);
+                candidate = realm.restricted_by(target_realm);
             }
+            push_unique_realm(&mut realms, candidate);
         }
     }
 
