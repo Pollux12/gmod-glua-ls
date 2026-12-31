@@ -1424,6 +1424,7 @@ impl FactKey {
                 | K::DynamicFieldFinite(_)
                 | K::InstalledField(..)
                 | K::Metatable(_)
+                | K::MetatableFactory(_)
                 | K::SpecialCall(..)
                 | K::Member(_)
                 | K::MemberObject(_)

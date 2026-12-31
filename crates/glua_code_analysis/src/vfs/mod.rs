@@ -619,25 +619,28 @@ impl Vfs {
         for (file_id, staged) in taken {
             let slot = &mut self.file_data[file_id.id as usize];
             if let (Some(old), Some(new)) = (slot.as_ref(), staged.content.as_ref()) {
-                let map = PositionMap::new(&old.content, &new.content);
                 let old_tree = self.tree_map.get(&file_id).and_then(|tree| tree.get());
                 let new_tree = staged.parsed.as_ref().map(|(tree, _)| tree);
-                let stands = match old_tree.zip(new_tree) {
-                    Some((old_tree, new_tree))
-                        if lexer_config.is_some_and(|config| {
-                            same_code::holds_same_code(&old.content, &new.content, config)
-                        }) =>
-                    {
-                        Standing::Code {
+                let trees = old_tree.zip(new_tree);
+                let code_map = trees.and(lexer_config).and_then(|config| {
+                    same_code::same_code_map(&old.content, &new.content, config)
+                });
+                let (map, stands) = match (trees, code_map) {
+                    (Some((old_tree, new_tree)), Some(map)) => {
+                        let stands = Standing::Code {
                             map: map.clone(),
                             old_chunk: old_tree.get_chunk_node().get_range(),
                             new_chunk: new_tree.get_chunk_node().get_range(),
-                        }
+                        };
+                        (map, stands)
                     }
-                    Some((old_tree, new_tree)) => Standing::Statements(
-                        standing::standing_statements(old_tree, new_tree, &map),
-                    ),
-                    None => Standing::Statements(Vec::new()),
+                    (trees, _) => {
+                        let map = PositionMap::new(&old.content, &new.content);
+                        let statements = trees.map_or_else(Vec::new, |(old_tree, new_tree)| {
+                            standing::standing_statements(old_tree, new_tree, &map)
+                        });
+                        (map, Standing::Statements(statements))
+                    }
                 };
                 standing.push((file_id, stands));
                 maps.push((file_id, map));
@@ -1081,10 +1084,11 @@ mod tests {
 
     use glua_parser::{LineIndex, LuaParser};
     use lsp_types::Uri;
+    use rowan::{TextRange, TextSize};
 
     use crate::Emmyrc;
 
-    use super::Vfs;
+    use super::{Standing, Vfs};
 
     fn parse_lua(text: &str) -> (glua_parser::LuaSyntaxTree, LineIndex) {
         let parse_config = Emmyrc::default().get_parse_config();
@@ -1099,6 +1103,27 @@ mod tests {
         let mut vfs = Vfs::new();
         vfs.update_config(Arc::new(Emmyrc::default()));
         vfs
+    }
+
+    /// An edit that only moves code gives other files' references the token
+    /// map its own standing code goes by.
+    #[test]
+    fn taking_an_edit_that_only_moves_code_maps_each_token() {
+        let mut vfs = new_vfs();
+        let (old, new) = ("local  a  = f()", "local a = f()");
+        let file_id = vfs.set_file_content(&file_uri(), Some(old.to_string()));
+        vfs.take_staged(&[file_id]);
+        vfs.set_file_content(&file_uri(), Some(new.to_string()));
+        let taken = vfs.take_staged(&[file_id]);
+        let [(_, map)] = taken.maps.as_slice() else {
+            panic!("one file was edited");
+        };
+        let name = |start: u32| TextRange::at(TextSize::new(start), TextSize::new(1));
+        assert_eq!(map.map_range(name(7)), Some(name(6)));
+        assert!(matches!(
+            taken.standing.as_slice(),
+            [(_, Standing::Code { map: standing, .. })] if standing == map
+        ));
     }
 
     /// A file with a path sorts before a remote one, and both before a file the

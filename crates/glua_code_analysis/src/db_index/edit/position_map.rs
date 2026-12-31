@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use glua_parser::{
     LuaAstNode, LuaComment, LuaDocTagReturn, LuaDocType, LuaExpr, LuaKind, LuaSyntaxId,
     LuaSyntaxKind,
@@ -57,6 +59,21 @@ impl PositionMap {
             new_start: 0,
             new_end: new_len as u32,
         }])
+    }
+
+    /// The map of an edit that turned each of `gaps`, in order, from the first
+    /// range of the old text into the second of the new, and nothing else.
+    pub(crate) fn from_gaps(gaps: impl IntoIterator<Item = (Range<usize>, Range<usize>)>) -> Self {
+        Self::from_hunks(
+            gaps.into_iter()
+                .map(|(old, new)| Hunk {
+                    old_start: old.start as u32,
+                    old_end: old.end as u32,
+                    new_start: new.start as u32,
+                    new_end: new.end as u32,
+                })
+                .collect(),
+        )
     }
 
     fn from_hunks(hunks: Vec<Hunk>) -> Self {
