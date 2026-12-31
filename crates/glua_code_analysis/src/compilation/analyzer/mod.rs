@@ -362,6 +362,21 @@ impl std::fmt::Debug for ScopesCache {
 }
 
 impl ScopesCache {
+    /// What the edits of `file_ids` leave of each with the rules it had, all of
+    /// one not among `edited`. `None` once the scopes were dropped, as they are
+    /// with the config they were resolved under.
+    fn standing(
+        &self,
+        file_ids: &[FileId],
+        edited: Vec<(FileId, crate::vfs::Standing)>,
+    ) -> Option<HashMap<FileId, crate::vfs::Standing>> {
+        self.0.as_ref()?;
+        let whole = file_ids
+            .iter()
+            .map(|file_id| (*file_id, crate::vfs::Standing::Text));
+        Some(whole.chain(edited).collect())
+    }
+
     /// The scopes of the files as they stand, and the files they scope
     /// otherwise than the scopes held last did, sorted.
     fn get(&mut self, db: &DbIndex) -> (ScriptedScopes, Vec<FileId>) {
@@ -501,14 +516,12 @@ impl Reanalysis {
         if db.reader_graph().has_diagnostics() {
             engine.note_touched();
         }
-        // Scopes are dropped with the config they were resolved under.
-        if scopes.0.is_some() {
-            let whole = file_ids
-                .iter()
-                .map(|file_id| (*file_id, crate::vfs::Standing::Text));
-            engine.compare_with_before(whole.chain(standing));
+        let standing = scopes.standing(&file_ids, standing);
+        if let Some(standing) = &standing {
+            engine.compare_with_before(standing);
         }
-        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, pending);
+        let standing = standing.unwrap_or_default();
+        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, pending, &standing);
         let mut reanalysis = Self {
             engine,
             pass,
@@ -524,13 +537,15 @@ impl Reanalysis {
     }
 
     /// Takes `file_ids`' new text in, `edits` saying where it moved their
-    /// positions since this re-analysis took them last: they settle before
-    /// the work still queued.
+    /// positions since this re-analysis took them last and `standing` what it
+    /// leaves of them with the rules it had: they settle before the work still
+    /// queued.
     pub(crate) fn take(
         &mut self,
         db: &mut DbIndex,
         file_ids: Vec<FileId>,
         edits: derivation::EditMaps,
+        standing: Vec<(FileId, crate::vfs::Standing)>,
     ) {
         // What a pending pass's rebuild moved follows these edits with what
         // this rebuild moves, as does what queries computed since moved.
@@ -543,7 +558,18 @@ impl Reanalysis {
         self.stale = None;
         refresh_payload_refs(db, self.engine.payload_holders());
         self.engine.take_edits(db, edits);
-        if let Some(pass) = start_pass(db, &mut self.engine, file_ids, &mut self.scopes, pending) {
+        let standing = self
+            .scopes
+            .standing(&file_ids, standing)
+            .unwrap_or_default();
+        if let Some(pass) = start_pass(
+            db,
+            &mut self.engine,
+            file_ids,
+            &mut self.scopes,
+            pending,
+            &standing,
+        ) {
             self.pass = Some(pass);
             self.access_paths = crate::semantic::AccessPaths::default();
         }
@@ -587,6 +613,7 @@ impl Reanalysis {
                 stale.into_iter().collect(),
                 &mut self.scopes,
                 HashSet::default(),
+                &HashMap::default(),
             );
             crate::semantic::keep_access_paths(crate::semantic::AccessPaths::default());
         };
@@ -661,6 +688,11 @@ impl Reanalysis {
         }
     }
 
+    /// Drops the scripted scopes held, so the next pass resolves them again.
+    pub(crate) fn reset_scopes(&mut self) {
+        self.scopes = ScopesCache::default();
+    }
+
     /// Settles `file_ids` before the other work still queued.
     pub(crate) fn prioritise(&mut self, file_ids: &[FileId]) {
         self.engine.prioritise(file_ids);
@@ -695,6 +727,7 @@ impl Reanalysis {
             refresh_payload_refs(db, self.engine.payload_holders())
         });
         call_target::check_settled_call_targets(db);
+        db.reader_graph_mut().note_settled();
         crate::profile::phase_report("reanalyze");
         self.engine
             .stats()
@@ -822,13 +855,15 @@ impl Drop for Unwinding {
 /// moved now is, and queues their derivations ahead of the work already
 /// queued, alongside any files still settling first; `None` when there is
 /// nothing to re-analyse. `pending` holds keys an earlier rebuild moved whose
-/// readers are not queued yet, positioned as before these edits.
+/// readers are not queued yet, positioned as before these edits; `standing`
+/// what these edits leave of the files with the rules it had.
 fn start_pass(
     db: &mut DbIndex,
     engine: &mut engine::Engine,
     mut file_ids: Vec<FileId>,
     scopes: &mut ScopesCache,
     pending: HashSet<derivation::HashedKey>,
+    standing: &HashMap<FileId, crate::vfs::Standing>,
 ) -> Option<Pass> {
     file_ids.sort();
     file_ids.dedup();
@@ -850,12 +885,24 @@ fn start_pass(
         .filter(|file_id| repathed.binary_search(file_id).is_err())
         .collect::<Vec<_>>();
     engine.note_unchecked_outputs(db, &replaced);
-    engine.replacing(&replaced);
+    let in_flight = engine.replacing(db, &replaced);
+    let candidates = preserve::Candidates {
+        standing,
+        in_flight,
+    };
     engine.note_rebuilt(&file_ids);
     engine.prioritise(&file_ids);
     crate::profile::memory::checkpoint("before the source layer");
     let touched = crate::profile::phase("reanalyze: replace files", || {
-        replace_files(db, engine, &replaced, &repathed, &scopes, pending)
+        replace_files(
+            db,
+            engine,
+            &replaced,
+            &repathed,
+            &scopes,
+            pending,
+            &candidates,
+        )
     });
     crate::profile::memory::checkpoint("after the source layer");
     db.reader_graph_mut().forget_fingerprints();
@@ -1000,6 +1047,7 @@ fn replace_files(
     repathed: &[FileId],
     scopes: &ScriptedScopes,
     moved: HashSet<derivation::HashedKey>,
+    candidates: &preserve::Candidates,
 ) -> HashSet<derivation::HashedKey> {
     let before = engine::Engine::index_before_diagnostic_writes(db);
     let mut touched = moved;
@@ -1035,13 +1083,14 @@ fn replace_files(
             registered.is_some() && registered != current.as_deref()
         })
         .collect::<HashSet<_>>();
-    let preserved = if kept_in_place && moved.is_empty() {
+    let mut preserved = if kept_in_place && moved.is_empty() {
         crate::profile::phase("replace: keep standing", || {
-            preserve::Preserved::take(db, engine, file_ids)
+            preserve::Preserved::take(db, engine, file_ids, candidates)
         })
     } else {
         preserve::Preserved::default()
     };
+    touched.extend(preserved.take_unchecked());
     let foreign = file_ids
         .iter()
         .map(|file_id| db.reader_graph().foreign_producers(*file_id))
@@ -1129,9 +1178,9 @@ fn replace_files(
     if !kept_in_place {
         engine.forget_before();
     }
-    engine.note_split_loops(db, removed.iter().copied());
+    engine.note_split_loops(db, removed.iter().copied(), candidates.standing);
     if kept_in_place {
-        engine.note_reads_of_rebuilt(db, removed);
+        engine.note_reads_of_rebuilt(db, removed, candidates.standing);
     }
     let removed = db
         .reader_graph_mut()

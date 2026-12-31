@@ -813,6 +813,16 @@ pub(crate) struct Engine {
     serial_cold_pos: FxHashMap<DerivationId, u64>,
 }
 
+/// What a run had left to settle of the derivations of files about to be
+/// rebuilt.
+#[derive(Default)]
+pub(super) struct InFlight {
+    /// Those to evaluate again, whatever they read now.
+    pub(super) unsettled: FxHashSet<DerivationId>,
+    /// Those to evaluate again only if a fact they read moved.
+    pub(super) unchecked: FxHashSet<DerivationId>,
+}
+
 /// The seconds a group of each file's superstep task took at each rank, by
 /// its last task there, and their average at each rank: the estimates that
 /// start a superstep's costliest tasks first.
@@ -966,9 +976,8 @@ struct SinceSearch {
 /// what it held, whatever it saw on the way.
 #[derive(Default)]
 struct ReadsBefore {
-    /// What the run's edits leave of the files about to be rebuilt. `None`
-    /// notes nothing.
-    files: Option<FxHashMap<crate::FileId, Standing>>,
+    /// Whether anything is noted.
+    notes: bool,
     /// Whether the run's edits only move code: the program is the one the index
     /// was built from, so what a loop held then is what it settles on.
     same_program: bool,
@@ -1039,35 +1048,37 @@ fn standing_at(
 }
 
 /// What a file's own derivations read of it without a record that an edit of
-/// some statements can change for the others.
-fn unrecorded_reads(
+/// some statements can change for the others, with its fingerprint. Only the
+/// file's source layer writes it.
+pub(super) fn unrecorded_reads(
     db: &DbIndex,
     file_id: crate::FileId,
-    edits: u32,
 ) -> [(HashedKey, derivation::Fingerprint); 2] {
     [FactKey::TypeFile(file_id), FactKey::ModuleMeta(file_id)].map(|key| {
         let key = HashedKey::new(key);
-        let seen = derivation::seen_after(edits, db.fact_fingerprint(&key));
-        (key, seen)
+        let held = db.fact_fingerprint(&key);
+        (key, held)
     })
 }
 
 impl ReadsBefore {
-    /// Notes what those of `ids`, of files about to be rebuilt, read; the index
-    /// stands as `edits` of those taken in left it.
+    /// Notes what those of `ids`, of files about to be rebuilt of which the
+    /// edits leave `standing`, read; the index stands as `edits` of those taken
+    /// in left it.
     fn note_rebuilt(
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
+        standing: &FxHashMap<crate::FileId, Standing>,
         edits: u32,
     ) {
-        let Some(files) = self.files.replace(FxHashMap::default()) else {
+        if !self.notes {
             return;
-        };
+        }
         let mut own = FxHashMap::default();
         let settles = |id: &DerivationId| id.kind.closes_loops() || id.kind.settles_loops();
         for id in ids.into_iter().filter(settles) {
-            let Some(standing) = files.get(&id.file_id) else {
+            let Some(standing) = standing.get(&id.file_id) else {
                 continue;
             };
             let Some(moved) = rebuilt_as(standing, id) else {
@@ -1080,7 +1091,9 @@ impl ReadsBefore {
                     return Vec::new();
                 }
                 let first = self.facts.len();
-                self.facts.extend(unrecorded_reads(db, id.file_id, edits));
+                let reads = unrecorded_reads(db, id.file_id);
+                self.facts
+                    .extend(reads.map(|(key, held)| (key, derivation::seen_after(edits, held))));
                 (first..self.facts.len()).collect()
             });
             self.note(db, id, moved, own);
@@ -1733,42 +1746,24 @@ impl Engine {
     /// Has the loop checks compare with what derivations read before the run,
     /// whose edits leave `standing` with the rules it had, under the config the
     /// index was built under.
-    pub(crate) fn compare_with_before(
-        &mut self,
-        standing: impl IntoIterator<Item = (crate::FileId, Standing)>,
-    ) {
-        let files = standing.into_iter().collect::<FxHashMap<_, _>>();
-        self.loops.before.same_program = files
+    pub(crate) fn compare_with_before(&mut self, standing: &FxHashMap<crate::FileId, Standing>) {
+        self.loops.before.same_program = standing
             .values()
             .all(|standing| !matches!(standing, Standing::Statements(_)));
-        self.loops.before.files = Some(files);
+        self.loops.before.notes = true;
     }
 
-    /// The id the edits about to be taken in give `id`, if they leave it and
-    /// what it stored standing.
-    pub(crate) fn standing_image(&self, id: DerivationId) -> Option<DerivationId> {
+    /// The id the edits about to be followed give `id`, if they leave it and
+    /// what it stored `standing`.
+    pub(crate) fn standing_image(
+        &self,
+        standing: &FxHashMap<crate::FileId, Standing>,
+        id: DerivationId,
+    ) -> Option<DerivationId> {
         if !self.edits_text_of(id.file_id) {
             return None;
         }
-        let standing = self.loops.before.files.as_ref()?.get(&id.file_id)?;
-        preserved_as(standing, id)
-    }
-
-    /// What a derivation of `file_id` the edits leave standing read of its file
-    /// without a record, with what it saw. Code that only moves leaves it all as
-    /// it was.
-    pub(crate) fn unrecorded_reads(
-        &self,
-        db: &DbIndex,
-        file_id: crate::FileId,
-    ) -> Vec<(HashedKey, derivation::Fingerprint)> {
-        let files = self.loops.before.files.as_ref();
-        match files.and_then(|files| files.get(&file_id)) {
-            Some(Standing::Statements(_)) => {
-                unrecorded_reads(db, file_id, self.edits_followed()).into()
-            }
-            _ => Vec::new(),
-        }
+        preserved_as(standing.get(&id.file_id)?, id)
     }
 
     /// Notes that `ids`, of rebuilt files, kept what they stored.
@@ -1858,9 +1853,10 @@ impl Engine {
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
+        standing: &FxHashMap<crate::FileId, Standing>,
     ) {
         let edits = self.edits_followed();
-        self.loops.before.note_rebuilt(db, ids, edits);
+        self.loops.before.note_rebuilt(db, ids, standing, edits);
     }
 
     /// Notes what `ids`, about to run, read before a run that only moves code,
@@ -1890,17 +1886,19 @@ impl Engine {
         self.edits.taken - u32::from(!self.to_follow.is_empty())
     }
 
-    /// Notes the loops that hold any of `ids`, before the run removes them.
+    /// Notes the loops that hold any of `ids`, of files of which the edits leave
+    /// `standing`, before the run removes them.
     pub(crate) fn note_split_loops(
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
+        standing: &FxHashMap<crate::FileId, Standing>,
     ) {
+        let standing = self.loops.before.notes.then_some(standing);
         for (number, removed, others) in db.reader_graph().loops_holding(ids) {
-            let files = self.loops.before.files.as_ref();
             let rebuilt = removed
                 .iter()
-                .filter_map(|id| rebuilt_as(files?.get(&id.file_id)?, *id))
+                .filter_map(|id| rebuilt_as(standing?.get(&id.file_id)?, *id))
                 .collect::<Vec<_>>();
             self.loops.split.push(SplitLoop {
                 number,
@@ -2671,8 +2669,8 @@ impl Engine {
     }
 
     /// Forgets the queued work of `file_ids`, whose derivations are about to
-    /// be replaced and queued again.
-    pub(crate) fn replacing(&mut self, file_ids: &[crate::FileId]) {
+    /// be replaced and queued again. Returns what was left to settle of them.
+    pub(crate) fn replacing(&mut self, db: &DbIndex, file_ids: &[crate::FileId]) -> InFlight {
         self.loops.since_search = None;
         self.found_loops = None;
         // An edit's focus hands the run back once it settles.
@@ -2680,13 +2678,28 @@ impl Engine {
         self.requeue_carried();
         let files = file_ids.iter().copied().collect::<FxHashSet<_>>();
         let replaced = |id: DerivationId| files.contains(&id.file_id);
-        self.worklist.take_files(|file_id| files.contains(&file_id));
-        self.next_round
-            .take_files(|file_id| files.contains(&file_id));
-        self.waiting.extract_if(|id| replaced(*id));
-        self.held.extract_if(|id| replaced(*id));
-        self.stale_sources
-            .retain(|file_id| !files.contains(file_id));
+        let queued = [&mut self.worklist, &mut self.next_round]
+            .into_iter()
+            .flat_map(|queue| queue.take_files(|file_id| files.contains(&file_id)));
+        let parked = [&mut self.waiting, &mut self.held]
+            .into_iter()
+            .flat_map(|parked| parked.extract_if(|id| replaced(*id)));
+        let mut in_flight = InFlight::default();
+        for (id, reason) in queued.chain(parked) {
+            match reason {
+                Reason::Changed => in_flight.unsettled.insert(id),
+                Reason::Read => in_flight.unchecked.insert(id),
+            };
+        }
+        let split = self.loops.split.iter().flat_map(SplitLoop::members);
+        in_flight.unsettled.extend(split.filter(|id| replaced(*id)));
+        for file_id in &files {
+            if self.stale_sources.remove(file_id) {
+                in_flight
+                    .unsettled
+                    .extend(db.reader_graph().derivations_of_file(*file_id));
+            }
+        }
         // A rebuilt file's derivations start over, even those whose id an
         // edit after them leaves as it was.
         for derivations in [
@@ -2708,6 +2721,12 @@ impl Engine {
         self.loops.before.by_reader.retain(|id, _| !replaced(*id));
         self.loops.settled_on.retain(|id, _| !replaced(*id));
         self.serial_cold_pos.retain(|id, _| !replaced(*id));
+        in_flight
+    }
+
+    /// Whether the value of `key` may have changed in the runs so far.
+    pub(crate) fn may_have_touched(&self, key: &HashedKey) -> bool {
+        !self.notes_touched || self.touched.contains(key)
     }
 
     /// Notes that `file_id`'s derivations are removed and built again.
@@ -2826,6 +2845,7 @@ impl Engine {
     /// Notes that `file_ids`' source layers were rebuilt.
     pub(crate) fn note_rebuilt(&mut self, file_ids: &[crate::FileId]) {
         self.evaluated.extend(file_ids.iter().copied());
+        self.payload_holders.extend(file_ids.iter().copied());
     }
 
     /// The files whose derivations were evaluated, sorted.
@@ -9402,7 +9422,7 @@ print(tuned{index})"
         let queued_and_waiting = [FILE, FILE + 1].map(|file| engine.has_work(FileId::new(file)));
 
         engine.worklist.pop_first();
-        engine.replacing(&[FileId::new(FILE + 1)]);
+        engine.replacing(&DbIndex::new(), &[FileId::new(FILE + 1)]);
         let emptied = [FILE, FILE + 1].map(|file| engine.has_work(FileId::new(file)));
 
         assert_eq!(
@@ -10352,7 +10372,9 @@ function holder.receiver:Use() end
             (
                 relay_run(Slice::Whole, false).digest,
                 relay_carried_then(|engine, files| engine.prioritise(&files[1..2])),
-                relay_carried_then(|engine, files| engine.replacing(&files[5..])),
+                relay_carried_then(|engine, files| {
+                    engine.replacing(&DbIndex::new(), &files[5..]);
+                }),
                 relay_carried_then(|engine, _| engine.serial_stage = true),
             )
         });

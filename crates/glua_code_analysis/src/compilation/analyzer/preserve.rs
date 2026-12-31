@@ -5,12 +5,29 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::engine::Engine;
+use super::engine::{Engine, InFlight, unrecorded_reads};
 use crate::db_index::PreservedFact;
 use crate::db_index::derivation::{
     self, DerivationId, DerivationKind, FactKey, HashedKey, ReaderGraph,
 };
+use crate::vfs::Standing;
 use crate::{DbIndex, FileId, FileRemap};
+
+/// What of the files about to be rebuilt may be kept.
+pub(super) struct Candidates<'a> {
+    /// What the edits being taken in leave of each file with the rules it had.
+    pub(super) standing: &'a FxHashMap<FileId, Standing>,
+    /// What the edits before them left to settle.
+    pub(super) in_flight: InFlight,
+}
+
+impl Candidates<'_> {
+    /// Whether what `id` stored is what a run that settled left. What ran since
+    /// may have read what had yet to settle.
+    fn is_settled(&self, graph: &ReaderGraph, id: DerivationId) -> bool {
+        !self.in_flight.unsettled.contains(&id) && !graph.ran_since_settled(&id)
+    }
+}
 
 /// The derivations of the files about to be rebuilt that are kept.
 #[derive(Default)]
@@ -19,13 +36,20 @@ pub(super) struct Preserved {
     moved: FxHashMap<DerivationId, DerivationId>,
     /// What each stored, under the id the edit gave it, in order.
     facts: Vec<(DerivationId, Vec<PreservedFact>)>,
+    /// What those that had yet to be checked read that may have moved.
+    unchecked: Vec<HashedKey>,
 }
 
 impl Preserved {
-    /// Takes what those of `file_ids`' derivations stored that `engine`'s edits
-    /// leave standing, and has their records hold what a file's own derivations
-    /// read of it without one.
-    pub(super) fn take(db: &mut DbIndex, engine: &Engine, file_ids: &[FileId]) -> Self {
+    /// Takes what those of `file_ids`' derivations stored that settled and that
+    /// `engine`'s edits leave standing, and has their records hold what a file's
+    /// own derivations read of it without one.
+    pub(super) fn take(
+        db: &mut DbIndex,
+        engine: &Engine,
+        file_ids: &[FileId],
+        candidates: &Candidates,
+    ) -> Self {
         let mut moved = FxHashMap::default();
         let mut images = FxHashSet::default();
         for file_id in file_ids {
@@ -39,8 +63,9 @@ impl Preserved {
             let root = tree.get_red_root();
             let graph = db.reader_graph();
             for id in graph.derivations_of_file(*file_id) {
-                if let Some(image) = engine.standing_image(id)
+                if let Some(image) = engine.standing_image(candidates.standing, id)
                     && image.syntax_id().to_node_from_root(&root).is_some()
+                    && candidates.is_settled(graph, id)
                     && can_take(graph, id)
                     && images.insert(image)
                 {
@@ -65,13 +90,39 @@ impl Preserved {
         let mut ids = kept.into_iter().collect::<Vec<_>>();
         ids.sort_unstable();
         let facts = ids.iter().filter_map(|id| taken.remove(id)).collect();
+        let graph = db.reader_graph();
+        let unchecked = ids
+            .iter()
+            .filter(|id| candidates.in_flight.unchecked.contains(id))
+            .flat_map(|id| graph.reads_of(*id))
+            .cloned()
+            .map(HashedKey::new)
+            .filter(|key| engine.may_have_touched(key))
+            .collect();
         for of_file in ids.chunk_by(|left, right| left.file_id == right.file_id) {
-            let reads = engine.unrecorded_reads(db, of_file[0].file_id);
-            for id in of_file.iter().filter(|_| !reads.is_empty()) {
+            let file_id = of_file[0].file_id;
+            if !matches!(
+                candidates.standing.get(&file_id),
+                Some(Standing::Statements(_))
+            ) {
+                continue;
+            }
+            let reads = unrecorded_reads(db, file_id);
+            for id in of_file {
                 db.reader_graph_mut().add_reads(*id, &reads);
             }
         }
-        Self { moved, facts }
+        Self {
+            moved,
+            facts,
+            unchecked,
+        }
+    }
+
+    /// The keys whose readers have to be checked for those kept that had yet to
+    /// be, positioned as before the edits.
+    pub(super) fn take_unchecked(&mut self) -> Vec<HashedKey> {
+        std::mem::take(&mut self.unchecked)
     }
 
     pub(super) fn moved(&self) -> &FxHashMap<DerivationId, DerivationId> {

@@ -3321,11 +3321,14 @@ pub struct ReaderGraph {
     kept_reads: FxHashMap<DerivIdx, KeptOnLoop>,
     /// Those of `kept_reads` that ran since [`Self::take_kept_reads`].
     kept_since: Vec<DerivIdx>,
-    /// Counts each time loops were cleared, an edit was taken in and every read
-    /// was found to follow the edits, which orders them among the runs.
+    /// Counts each time loops were cleared, an edit was taken in, every read
+    /// was found to follow the edits and a re-analysis settled, which orders
+    /// them among the runs.
     clears: u32,
     /// `clears` as each derivation last ran.
     ran_at: Paged<u32>,
+    /// `clears` once a re-analysis last settled.
+    settled_at: u32,
     /// `clears` as each edit a re-analysis has yet to settle was taken in.
     edits_at: Vec<u32>,
     /// `clears` as a derivation that did not run since was found to read what
@@ -3454,6 +3457,18 @@ impl ReaderGraph {
         self.edits_at.clear();
         self.followed_at.clear_and_free();
         self.all_followed_at = 0;
+    }
+
+    /// Notes that a re-analysis settled.
+    pub(crate) fn note_settled(&mut self) {
+        self.clears += 1;
+        self.settled_at = self.clears;
+    }
+
+    /// Whether `id` ran since a re-analysis last settled.
+    pub(crate) fn ran_since_settled(&self, id: &DerivationId) -> bool {
+        self.deriv_slot(id)
+            .is_some_and(|deriv| self.ran_at[deriv as usize] >= self.settled_at)
     }
 
     /// What a read made now of a value that fingerprints to `held` is told to
@@ -5161,25 +5176,31 @@ impl ReaderGraph {
         removed
     }
 
-    /// Has the record of `id` hold `reads` besides its own, each with what it
+    /// Has the record of `id` hold `reads` besides its own, each with the
+    /// fingerprint of the value it saw. A read it holds already keeps what it
     /// saw.
     pub(crate) fn add_reads(&mut self, id: DerivationId, reads: &[(HashedKey, Fingerprint)]) {
         let Some(deriv) = self.deriv_slot(&id) else {
             return;
         };
+        let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+            return;
+        };
+        let mut slots = record.reads().collect::<Vec<_>>();
+        let held = slots.len();
+        let outputs = record.outputs().collect::<Vec<_>>();
         let now = super::new_stamp();
-        let mut slots = Vec::with_capacity(reads.len());
         for (key, seen) in reads {
             let slot = self.intern_key(key.clone(), now);
-            self.table.keys[slot as usize].readers.insert(deriv, *seen);
-            slots.push(slot);
+            if !slots[..held].contains(&slot) {
+                self.table.keys[slot as usize].readers.insert(deriv, *seen);
+                slots.push(slot);
+            }
         }
-        if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
-            slots.extend(record.reads());
+        if slots.len() > held {
             slots.sort_unstable();
-            slots.dedup();
-            let outputs = record.outputs().collect::<Vec<_>>();
-            *record = Record::new(slots.into_iter(), &outputs);
+            self.derivations[deriv as usize].record =
+                Some(Record::new(slots.into_iter(), &outputs));
         }
     }
 

@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod test {
     use crate::db_index::derivation::{DerivationKind, FactKey};
-    use crate::{Emmyrc, LuaDeclId, VirtualWorkspace};
+    use crate::{Emmyrc, LuaDeclId, Slice, UpdateProgress, VirtualWorkspace};
 
     const KINDS: [DerivationKind; 5] = [
         DerivationKind::CallTarget,
@@ -593,6 +593,271 @@ end
                 assert_eq!(values(&ws, &cold), values(&cold, &cold));
                 assert_eq!(ws.settled_digest(), cold.settled_digest());
             }
+        }
+    }
+
+    /// How many evaluations a run makes before the next edit interrupts it.
+    /// `None` leaves the readers of what the edit moved unqueued.
+    const INTERRUPTED_AFTER: [Option<usize>; 5] = [None, Some(0), Some(5), Some(20), Some(60)];
+
+    /// Takes in each of `texts`, all but the first while the run of the one
+    /// before it has made `evaluations`, and settles the last.
+    fn type_through(ws: &mut VirtualWorkspace, texts: &[&str], evaluations: Option<usize>) {
+        let uri = ws.virtual_url_generator.new_uri(EDITED);
+        for (at, text) in texts.iter().enumerate() {
+            let file_id = ws
+                .analysis
+                .update_file_text_only(&uri, text.to_string())
+                .unwrap();
+            ws.analysis.begin_reindex(vec![file_id]);
+            if let Some(evaluations) = evaluations.filter(|_| at + 1 < texts.len()) {
+                ws.analysis.advance_reindex(Slice::Evaluations(evaluations));
+            }
+        }
+        let settled = ws.analysis.advance_reindex(Slice::Whole);
+        assert!(matches!(settled, UpdateProgress::Settled(_)));
+    }
+
+    fn assert_diagnosed_as_cold(ws: &VirtualWorkspace, text: &str) {
+        let cold = workspace(&[(EDITED, text), USER]);
+        let diagnosed = |ws: &VirtualWorkspace| {
+            [EDITED, USER.0].map(|path| {
+                let uri = ws.virtual_url_generator.new_uri(path);
+                let file_id = ws.analysis.get_file_id(&uri).unwrap();
+                ws.analysis
+                    .diagnose_file(file_id, tokio_util::sync::CancellationToken::new())
+            })
+        };
+        assert_eq!(diagnosed(ws), diagnosed(&cold), "{text}");
+    }
+
+    /// A workspace holding `old`, settled on the last of `texts` as a cold
+    /// build has it.
+    fn typed(old: &str, texts: &[&str], evaluations: Option<usize>) -> VirtualWorkspace {
+        let mut ws = workspace(&[(EDITED, old), USER]);
+        type_through(&mut ws, texts, evaluations);
+        let last = texts.last().unwrap();
+        assert_as_cold(&ws, last);
+        assert_diagnosed_as_cold(&ws, last);
+        // What settled is what the next edit goes by.
+        ws.def_file(EDITED, old);
+        assert_as_cold(&ws, old);
+        type_through(&mut ws, texts, evaluations);
+        ws
+    }
+
+    #[test]
+    fn comments_typed_into_an_unsettled_run_leave_every_kind_standing() {
+        let old = format!("{HEAD}{STATEMENTS}{TAIL}{MEMBERS}");
+        let first = format!("-- one\n{old}");
+        let second = format!("-- one\n{HEAD}-- and two\n{STATEMENTS}{TAIL}{MEMBERS}");
+        for evaluations in INTERRUPTED_AFTER {
+            let ws = typed(&old, &[&first, &second], evaluations);
+
+            let ([targets, _, helpers, params, writes], statements, members) = ran(&ws);
+            assert_eq!(
+                [targets, helpers, params, writes],
+                [0; 4],
+                "{evaluations:?}"
+            );
+            assert_eq!(statements, [0; 7], "{evaluations:?}");
+            assert_eq!(members, [0; 3], "{evaluations:?}");
+        }
+    }
+
+    /// Three functions, the last untouched and optional.
+    fn functions(first: &str, second: &str, untouched: &str) -> String {
+        format!(
+            "Menu = {{}}\n\
+             function Menu.First(part)\n    local size = {first}\n    \
+             part.width = size\n    return size\nend\n\
+             function Menu.Second(part)\n    local label = {second}\n    \
+             part.text = label\n    return label\nend\n{untouched}"
+        )
+    }
+
+    const UNTOUCHED: &str = "function Menu.Third(part)
+    local held = part
+    local shown
+    shown = held
+    part.visible = shown
+    print(held, shown)
+    net.Start(\"score\")
+    net.Send(part)
+end
+";
+
+    type Ran = ([usize; 5], [usize; 7], [usize; 3]);
+
+    fn ran(ws: &VirtualWorkspace) -> Ran {
+        (
+            evaluations(ws),
+            statement_evaluations(ws),
+            member_evaluations(ws),
+        )
+    }
+
+    #[test]
+    fn a_burst_of_edits_moves_what_stands_through_each() {
+        let text = |untouched: &str| {
+            let old = functions("1", "\"a\"", untouched);
+            let edited = functions("\"wide\"", "\"a\"", untouched);
+            [
+                format!("\n{old}"),
+                format!("\n{edited}"),
+                format!("\n-- longer than what it moves\n{edited}"),
+                old,
+            ]
+        };
+        for evaluations in INTERRUPTED_AFTER {
+            let burst = |untouched: &str| {
+                let [first, second, third, old] = text(untouched);
+                ran(&typed(&old, &[&first, &second, &third], evaluations))
+            };
+
+            assert_eq!(burst(UNTOUCHED).1, burst("").1, "{evaluations:?}");
+        }
+    }
+
+    /// The run of the first edit left the first function part way.
+    #[test]
+    fn what_an_unsettled_run_reached_settles_after_an_edit_elsewhere() {
+        for evaluations in INTERRUPTED_AFTER {
+            let edits = |untouched: &str| {
+                let old = functions("1", "\"a\"", untouched);
+                let first = functions("\"wide\"", "\"a\"", untouched);
+                let second = functions("\"wide\"", "2", untouched);
+                ran(&typed(&old, &[&first, &second], evaluations))
+            };
+
+            let alone = edits("");
+
+            assert!(alone.1[0] >= 2, "{alone:?}");
+            assert_eq!(edits(UNTOUCHED).1, alone.1, "{evaluations:?}");
+        }
+    }
+
+    /// The config decides the type of the local, which nothing records.
+    #[test]
+    fn a_config_change_in_an_unsettled_run_leaves_nothing_standing() {
+        let old = "---@type string[]\nlocal names = {}\nfunction First()\n    \
+                   local first = names[1]\n    print(first)\nend\n";
+        let [first, second] = ["-- one\n", "-- one\n-- two\n"].map(|head| format!("{head}{old}"));
+        let configured = |strict: bool| {
+            let mut emmyrc = Emmyrc::default();
+            emmyrc.gmod.enabled = true;
+            emmyrc.strict.array_index = strict;
+            std::sync::Arc::new(emmyrc)
+        };
+        let build = |text: &str, strict: bool| {
+            let mut ws = VirtualWorkspace::new();
+            ws.analysis.apply_config(configured(strict));
+            ws.def_file(EDITED, text);
+            ws
+        };
+        assert_ne!(
+            build(&second, true).settled_digest(),
+            build(&second, false).settled_digest()
+        );
+
+        let mut ws = build(old, true);
+        let uri = ws.virtual_url_generator.new_uri(EDITED);
+        let file_id = ws.analysis.update_file_text_only(&uri, first).unwrap();
+        ws.analysis.begin_reindex(vec![file_id]);
+        ws.analysis.apply_config(configured(false));
+        ws.analysis
+            .update_file_text_only(&uri, second.clone())
+            .unwrap();
+        let files = ws
+            .analysis
+            .compilation
+            .get_db()
+            .get_vfs()
+            .get_all_file_ids();
+        ws.analysis.begin_reindex_files(files);
+        ws.analysis.advance_reindex(Slice::Whole);
+
+        assert_eq!(ws.settled_digest(), build(&second, false).settled_digest());
+    }
+
+    /// The signature that stands in one file names a place in the other.
+    #[test]
+    fn what_stands_in_an_unsettled_run_follows_an_edit_of_the_file_it_names() {
+        let maker = "function MakeMover()\n    local mover = {}\n    return mover\nend\n";
+        let user = "function Uses()\n    local mover = MakeMover()\n    return mover\nend\n";
+        let [maker_after, user_after] = [maker, user].map(|text| format!("-- moved\n{text}"));
+        let mut ws = workspace(&[(EDITED, maker), (USER.0, user)]);
+
+        for (path, text) in [(USER.0, &user_after), (EDITED, &maker_after)] {
+            let uri = ws.virtual_url_generator.new_uri(path);
+            let file_id = ws
+                .analysis
+                .update_file_text_only(&uri, text.clone())
+                .unwrap();
+            ws.analysis.begin_reindex(vec![file_id]);
+        }
+        ws.analysis.advance_reindex(Slice::Whole);
+
+        let cold = workspace(&[(EDITED, &maker_after), (USER.0, &user_after)]);
+        assert_eq!(stored(&ws), stored(&cold));
+        assert_eq!(ws.stale_derivations(), Vec::new());
+    }
+
+    /// The first edit moves a fact that what stands in the second file reads,
+    /// alone and in a loop, wherever its run is interrupted.
+    #[test]
+    fn what_reads_a_fact_an_unsettled_run_moved_settles_as_a_cold_build() {
+        const READER: &str = "Ring = {}
+function ReadsSeed()
+    local held = Seed
+    return held
+end
+function TurnsFirst()
+    Ring.first = Ring.second or Seed
+end
+function TurnsSecond()
+    Ring.second = Ring.first
+end
+function Calls(ply)
+    Target(ply)
+    Ring[ply] = Target
+    SendTarget(ply)
+end
+";
+        let [number, text] = [
+            "Seed = 1\nfunction Target(p) end\nfunction SendTarget(p) net.Start(\"score\") net.Send(p) end\n",
+            "Seed = \"text\"\nTarget = 1\nfunction SendTarget(p, q) net.Start(\"score\") net.Send(q) end\n",
+        ];
+        let moved = format!("-- moved\n{READER}");
+        let mut ws = workspace(&[(EDITED, number), (USER.0, READER)]);
+        let cold = workspace(&[(EDITED, text), (USER.0, &moved)]);
+
+        for evaluations in (0..).step_by(3) {
+            let mut interrupted = false;
+            for (path, text) in [(EDITED, text), (USER.0, moved.as_str())] {
+                let uri = ws.virtual_url_generator.new_uri(path);
+                let file_id = ws
+                    .analysis
+                    .update_file_text_only(&uri, text.to_string())
+                    .unwrap();
+                ws.analysis.begin_reindex(vec![file_id]);
+                if path == EDITED {
+                    let progress = (0..=evaluations)
+                        .map(|_| ws.analysis.advance_reindex(Slice::Evaluations(1)))
+                        .find(|progress| *progress != UpdateProgress::Settling);
+                    interrupted = progress.is_none();
+                }
+            }
+            ws.analysis.advance_reindex(Slice::Whole);
+
+            assert_eq!(ws.stale_derivations(), Vec::new(), "{evaluations}");
+            assert_eq!(stored(&ws), stored(&cold), "{evaluations}");
+            assert_eq!(ws.settled_digest(), cold.settled_digest(), "{evaluations}");
+            if !interrupted {
+                assert!(evaluations > 5, "the run was hardly interrupted");
+                return;
+            }
+            ws.def_files(vec![(EDITED, number), (USER.0, READER)]);
         }
     }
 }
