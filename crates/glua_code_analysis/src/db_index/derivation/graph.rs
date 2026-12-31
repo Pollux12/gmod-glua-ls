@@ -8215,6 +8215,45 @@ mod tests {
         );
     }
 
+    /// What a derivation contributed is filed under its id, which an edit of
+    /// its file moves, but stays its writer's: the file does not own the key.
+    #[test]
+    fn a_contribution_moves_with_the_derivation_it_is_filed_under() {
+        use crate::PositionMap;
+        let contributions = |start: u32| {
+            [
+                FactKey::type_contrib,
+                FactKey::path_class_contrib,
+                FactKey::decl_contrib,
+                FactKey::reference_contrib,
+                FactKey::operator_contrib,
+            ]
+            .map(|key_of| HashedKey::new(key_of(id(1, start))))
+        };
+        let edited = FileId::new(1);
+        let mut graph = ReaderGraph::default();
+        let reads = contributions(20).map(|key| (key, Some(5)));
+        graph.replace(id(2, 0), reads.to_vec(), vec![], |_| 0);
+        graph.replace(id(3, 0), vec![], contributions(20).to_vec(), |_| 0);
+        let old_text = "a".repeat(40);
+        let new_text = format!("{}{old_text}", "b".repeat(10));
+
+        assert_eq!(
+            graph.file_owned_read_keys(&FxHashSet::from_iter([edited])),
+            []
+        );
+        graph.apply_edits(&EditMaps::new([(
+            edited,
+            PositionMap::new(&old_text, &new_text),
+        )]));
+
+        for (old, new) in contributions(20).iter().zip(&contributions(30)) {
+            assert!(!graph.is_read(old) && graph.is_read(new), "{new:?}");
+            assert_eq!(graph.producers(old).count(), 0, "{old:?}");
+            assert_eq!(graph.producers(new).collect::<Vec<_>>(), [id(3, 0)]);
+        }
+    }
+
     #[test]
     fn apply_edits_preserves_moved_reads_and_outputs_across_many_derivations() {
         use crate::{LuaDeclId, PositionMap};

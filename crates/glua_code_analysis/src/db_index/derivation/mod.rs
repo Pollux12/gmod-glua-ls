@@ -1360,9 +1360,11 @@ impl FactKey {
         )
     }
 
-    /// Whether only the owning file's source layer writes the key, so a read
-    /// of it by one of that file's own derivations needs no record: a change
-    /// replaces all of them.
+    /// Whether a read of the key by one of the owning file's own derivations
+    /// needs no record: only that file's source layer writes it, and a change
+    /// replaces all of them. [`FactKey::FunctionSummaries`] is recorded all the
+    /// same: whether a derivation that an edit rebuilds would read what it read
+    /// is told from its record.
     pub fn is_file_source(&self) -> bool {
         use FactKey as K;
         matches!(
@@ -1373,7 +1375,6 @@ impl FactKey {
                 | K::TypeFile(_)
                 | K::ModuleMeta(_)
                 | K::DiagnosticFile(_)
-                | K::FunctionSummaries(_)
         )
     }
 
@@ -1526,7 +1527,8 @@ impl FactKey {
     }
 
     /// The file whose positions the key names, which an edit of that file
-    /// renames: the owning file, or the file of a positional property owner.
+    /// renames: the owning file, or the file of a positional property owner or
+    /// of the derivation a contribution is filed under.
     pub fn positional_file(&self) -> Option<FileId> {
         match self {
             FactKey::PropertyMember(id) => Some(id.file_id()),
@@ -1536,6 +1538,13 @@ impl FactKey {
             }
             FactKey::PropertyTypeDecl(_) => None,
             FactKey::NetDefinitionUses(site) | FactKey::NetReadSite(site) => Some(site.file_id),
+            FactKey::TypeContrib(id)
+            | FactKey::PathClassContrib(id)
+            | FactKey::DeclContrib(id)
+            | FactKey::ReferenceContrib(id)
+            | FactKey::OperatorContrib(id) => {
+                Some(id.to_id().file_id).filter(|file_id| *file_id != FileId::VIRTUAL)
+            }
             _ => self.owning_file(),
         }
     }
@@ -4007,16 +4016,12 @@ pub enum FileFact {
 }
 
 impl FileFact {
-    /// Whether only the file's source layer writes the fact; see
+    /// Whether the file's own derivations read the fact without a record; see
     /// [`FactKey::is_file_source`].
     fn is_file_source(self) -> bool {
         matches!(
             self,
-            Self::ModuleMeta
-                | Self::References
-                | Self::FlowTree
-                | Self::DeclTree
-                | Self::FunctionSummaries
+            Self::ModuleMeta | Self::References | Self::FlowTree | Self::DeclTree
         )
     }
 }

@@ -364,6 +364,27 @@ end
         assert!(!reads.contains(&&FactKey::References(lib)));
     }
 
+    /// Whether a derivation an edit rebuilds would read what it read is told
+    /// from its record.
+    #[test]
+    fn a_files_call_site_params_record_the_read_of_its_own_function_summaries() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def_file(
+            "lua/autorun/sh_lib.lua",
+            "Lib = {}\nfunction Lib.Get(self)\n    return self\nend\n\
+             local obj = {}\nobj.Get = Lib.Get\nlocal v = obj:Get()\n",
+        );
+
+        let graph = ws.analysis.compilation.get_db().reader_graph();
+        let id = graph
+            .derivations_of_file(file)
+            .find(|id| id.kind == DerivationKind::CallSiteParam)
+            .expect("call-site params");
+        let reads = graph.reads_of(id).collect::<Vec<_>>();
+        assert!(reads.contains(&&FactKey::FunctionSummaries(file)));
+        assert!(!reads.contains(&&FactKey::References(file)));
+    }
+
     /// Twenty-four handlers stored in a shared table under constants a later
     /// file defines, each followed by `after(index)`: each handler's key
     /// lands as its constant does.

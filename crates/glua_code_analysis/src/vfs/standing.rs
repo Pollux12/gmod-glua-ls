@@ -2,9 +2,9 @@
 //! had.
 
 use glua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaComment,
-    LuaCommentOwner, LuaDocTag, LuaFuncStat, LuaIndexKey, LuaNameExpr, LuaNameToken, LuaStat,
-    LuaSyntaxTree, LuaTokenKind, LuaVarExpr,
+    BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr,
+    LuaClosureExpr, LuaComment, LuaCommentOwner, LuaDocTag, LuaFuncStat, LuaIndexKey, LuaNameExpr,
+    LuaNameToken, LuaStat, LuaSyntaxKind, LuaSyntaxNode, LuaSyntaxTree, LuaTokenKind, LuaVarExpr,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -36,11 +36,12 @@ pub struct StandingStatement {
 
 /// The statements of `new` that `old` held too, where `map` moved them, and
 /// that no changed statement reaches. A changed statement reaches those that
-/// name what it defines or assigns, or a top-level local it names, and every
-/// statement after it unless it only defines or assigns; so does each
-/// statement it reaches in turn. Whatever else a statement's evaluation reads
-/// of its file is a fact it reads. An edit that changes an annotation other
-/// than a function's `@param` and `@return` leaves none.
+/// name what it defines or assigns, or a top-level local it writes to or passes
+/// on, and every statement after it unless it only defines or assigns; so does
+/// each statement it reaches in turn. One that differs only in the bodies of
+/// closures reaches what those bodies do. Whatever else a statement's
+/// evaluation reads of its file is a fact it reads. An edit that changes an
+/// annotation other than a function's `@param` and `@return` leaves none.
 pub(super) fn standing_statements(
     old: &LuaSyntaxTree,
     new: &LuaSyntaxTree,
@@ -87,10 +88,16 @@ pub(super) fn standing_statements(
         let added = &new.statements[next_new..kept.0];
         let same_flow = gone.len() == added.len()
             && gone.iter().zip(added).all(|(old, new)| old.flows_like(new));
-        for changed in gone.iter().chain(added) {
-            reach.names.extend(changed.effects(&locals));
-            if !same_flow && changed.redirects_flow() {
-                reach.fall_from(kept.0);
+        if same_flow {
+            for (old, new) in gone.iter().zip(added) {
+                reach.names.extend(old.effects_of_change(new, &locals));
+            }
+        } else {
+            for changed in gone.iter().chain(added) {
+                reach.names.extend(changed.effects(&locals));
+                if changed.redirects_flow() {
+                    reach.fall_from(kept.0);
+                }
             }
         }
         (next_old, next_new) = (kept.1 + 1, kept.0 + 1);
@@ -126,9 +133,11 @@ struct Statement<'a> {
     text: &'a str,
     stat: LuaStat,
     range: TextRange,
-    /// The text of the comments attached to it, above it and on its line.
+    /// The text of the annotated comments attached to it, above it and on its
+    /// line.
     comments: Vec<(bool, &'a str)>,
-    /// The bodies of its outermost closures.
+    /// The bodies of its outermost closures, in order. One without a block is
+    /// empty, at the closure's end.
     bodies: Vec<TextRange>,
 }
 
@@ -176,6 +185,7 @@ impl<'a> Statement<'a> {
         let comments = stat
             .get_comments()
             .iter()
+            .filter(|comment| is_annotated(comment))
             .map(|comment| {
                 let range = comment.get_range();
                 (range.start() < stat.get_position(), &text[range])
@@ -183,9 +193,11 @@ impl<'a> Statement<'a> {
             .collect();
         let mut bodies = Vec::<TextRange>::new();
         for closure in stat.descendants::<LuaClosureExpr>() {
-            if let Some(body) = closure.get_block().map(|block| block.get_range())
-                && !bodies.last().is_some_and(|last| last.contains_range(body))
-            {
+            let body = closure.get_block().map_or_else(
+                || TextRange::empty(closure.get_range().end()),
+                |block| block.get_range(),
+            );
+            if !bodies.last().is_some_and(|last| last.contains_range(body)) {
                 bodies.push(body);
             }
         }
@@ -205,11 +217,7 @@ impl<'a> Statement<'a> {
     }
 
     fn is_outside_closures(&self, position: TextSize) -> bool {
-        let after = self.bodies.partition_point(|body| body.end() <= position);
-        !self
-            .bodies
-            .get(after)
-            .is_some_and(|body| body.contains(position))
+        !any_contains(&self.bodies, position)
     }
 
     /// Whether the two differ at most in the bodies of closures neither calls
@@ -294,8 +302,40 @@ impl<'a> Statement<'a> {
 
     /// The names through which it can change what another statement holds: what
     /// it declares or defines, the variables it assigns that it does not
-    /// declare, and those of `locals` it names.
+    /// declare, and those of `locals` it writes to or passes on.
     fn effects(&self, locals: &FxHashSet<&str>) -> Vec<&'a str> {
+        let mut names = self.declared_locals();
+        names.extend(self.effects_within(&[self.range], locals));
+        names
+    }
+
+    /// The [`Self::effects`] of what differs between it and `other`, which
+    /// [`Self::flows_like`] it.
+    fn effects_of_change(&self, other: &Self, locals: &FxHashSet<&str>) -> Vec<&'a str> {
+        let differs_in_bodies_alone =
+            self.bodies.len() == other.bodies.len() && self.comments == other.comments;
+        if !differs_in_bodies_alone {
+            let mut names = self.effects(locals);
+            names.extend(other.effects(locals));
+            return names;
+        }
+        let (gone, added): (Vec<_>, Vec<_>) = self
+            .bodies
+            .iter()
+            .zip(&other.bodies)
+            .filter(|(old, new)| self.text[**old] != other.text[**new])
+            .unzip();
+        let mut names = self.effects_within(&gone, locals);
+        names.extend(other.effects_within(&added, locals));
+        names
+    }
+
+    /// The [`Self::effects`] of the code in `ranges`, which are in order and
+    /// apart, but for the locals it declares.
+    fn effects_within(&self, ranges: &[TextRange], locals: &FxHashSet<&str>) -> Vec<&'a str> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
         let text = self.text;
         let bound = self.bindings();
         let word_of = |name: Option<LuaNameToken>| Some(&text[name?.get_range()]);
@@ -304,7 +344,7 @@ impl<'a> Statement<'a> {
                 .get(name)
                 .is_some_and(|scopes| scopes.iter().any(|scope| scope.contains(position)))
         };
-        let mut names = self.declared_locals();
+        let mut names = Vec::new();
         let mut assign = |target: LuaVarExpr| match target {
             LuaVarExpr::NameExpr(name) => {
                 if let Some(word) = word_of(name.get_name_token())
@@ -333,19 +373,30 @@ impl<'a> Statement<'a> {
                 }
             }
         };
-        for stat in self.stat.descendants::<LuaAssignStat>() {
+        let is_within = |position: TextSize| any_contains(ranges, position);
+        for stat in self
+            .stat
+            .descendants::<LuaAssignStat>()
+            .filter(|stat| is_within(stat.get_position()))
+        {
             stat.get_var_and_expr_list()
                 .0
                 .into_iter()
                 .for_each(&mut assign);
         }
-        for stat in self.stat.descendants::<LuaFuncStat>() {
+        for stat in self
+            .stat
+            .descendants::<LuaFuncStat>()
+            .filter(|stat| is_within(stat.get_position()))
+        {
             stat.get_func_name().into_iter().for_each(&mut assign);
         }
         for name in self.stat.descendants::<LuaNameExpr>() {
             if let Some(word) = word_of(name.get_name_token())
                 && locals.contains(word)
+                && is_within(name.get_position())
                 && is_free(word, name.get_position())
+                && writes_or_passes_on(&name)
             {
                 names.push(word);
             }
@@ -421,6 +472,67 @@ impl<'a> Statement<'a> {
         bound.entry("self").or_default().extend(methods);
         bound
     }
+}
+
+fn is_annotated(comment: &LuaComment) -> bool {
+    comment.get_doc_tags().next().is_some()
+}
+
+/// Whether one of `ranges`, which are in order and apart, holds `position`.
+fn any_contains(ranges: &[TextRange], position: TextSize) -> bool {
+    let after = ranges.partition_point(|range| range.end() <= position);
+    ranges
+        .get(after)
+        .is_some_and(|range| range.contains(position))
+}
+
+/// Whether this use of `name` can change what it holds: it assigns it or a
+/// field reached through it, or hands its value on to where that can happen.
+/// Calling it, reading a field and testing it do not.
+fn writes_or_passes_on(name: &LuaNameExpr) -> bool {
+    let mut node = name.syntax().clone();
+    let mut is_index = false;
+    while let Some(parent) = node.parent() {
+        match parent.kind().into() {
+            LuaSyntaxKind::ParenExpr => {}
+            LuaSyntaxKind::IndexExpr => is_index = true,
+            LuaSyntaxKind::BinaryExpr if evaluates_to(&parent, &node) => {}
+            LuaSyntaxKind::FuncStat => return true,
+            LuaSyntaxKind::AssignStat => return !is_index || is_assigned(&parent, &node),
+            LuaSyntaxKind::UnaryExpr
+            | LuaSyntaxKind::BinaryExpr
+            | LuaSyntaxKind::IfStat
+            | LuaSyntaxKind::ElseIfClauseStat
+            | LuaSyntaxKind::WhileStat
+            | LuaSyntaxKind::RepeatStat
+            | LuaSyntaxKind::ForStat => return false,
+            kind => return !is_index && !LuaCallExpr::can_cast(kind),
+        }
+        node = parent;
+    }
+    true
+}
+
+/// Whether the binary expression `binary` can be the very value of its
+/// `operand`. An `and` is its left one only when that is `nil` or `false`.
+fn evaluates_to(binary: &LuaSyntaxNode, operand: &LuaSyntaxNode) -> bool {
+    let Some(binary) = LuaBinaryExpr::cast(binary.clone()) else {
+        return false;
+    };
+    match binary.get_op_token().map(|token| token.get_op()) {
+        Some(BinaryOperator::OpOr) => true,
+        Some(BinaryOperator::OpAnd) => binary
+            .get_left_expr()
+            .is_none_or(|left| left.syntax() != operand),
+        _ => false,
+    }
+}
+
+fn is_assigned(assignment: &LuaSyntaxNode, node: &LuaSyntaxNode) -> bool {
+    LuaAssignStat::cast(assignment.clone()).is_some_and(|stat| {
+        let (targets, _) = stat.get_var_and_expr_list();
+        targets.iter().any(|target| target.syntax() == node)
+    })
 }
 
 fn unquoted(word: &str) -> &str {
@@ -630,5 +742,120 @@ mod tests {
             ["T.b = 2"]
         );
         assert_eq!(standing("T.a = 1\n", "::top::\nT.a = 1\n"), [""; 0]);
+    }
+
+    #[test]
+    fn a_plain_comment_moving_onto_another_statement_changes_none() {
+        assert_eq!(
+            standing(
+                "-- parts\ninclude(\"a.lua\")\nT.b = 2\n",
+                "function T.new() end\n-- parts\ninclude(\"a.lua\")\nT.b = 2\n"
+            ),
+            ["include(\"a.lua\")", "T.b = 2"]
+        );
+        assert_eq!(
+            standing(
+                "local a = 1\nT.b = 2\n---@type number\nlocal c = f()\n",
+                "local a = 1\n---@type number\nT.b = 2\nlocal c = f()\n"
+            ),
+            ["local a = 1"]
+        );
+    }
+
+    #[test]
+    fn a_changed_closure_reaches_only_what_its_own_body_does() {
+        let source = |value: u32| {
+            format!(
+                "local a = make()\nlocal b = 1\nT.x = b\nT.y = 1\n\
+                 do\nT.y = 2\nfunction T.first() a = 1 end\n\
+                 function T.second() b = {value} end\nend\nT.z = 1\n"
+            )
+        };
+        assert_eq!(
+            standing(&source(1), &source(2)),
+            ["local a = make()", "T.y = 1", "T.z = 1"]
+        );
+    }
+
+    #[test]
+    fn code_moving_from_one_closure_to_another_is_a_change_of_both() {
+        assert_eq!(
+            standing(
+                "local a = 1\nT.b = a\nrun(function() a = 2 end, function() end)\n",
+                "local a = 1\nT.b = a\nrun(function() end, function() a = 2 end)\n"
+            ),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_changed_parameter_annotation_reaches_what_names_its_function() {
+        assert_eq!(
+            standing(
+                "---@param p number\nfunction T.a(p) end\nT.b = T.a\nT.c = 2\n",
+                "---@param p string\nfunction T.a(p) end\nT.b = T.a\nT.c = 2\n"
+            ),
+            ["T.c = 2"]
+        );
+    }
+
+    /// Whether a function's body going from empty to `body` reaches the local
+    /// `t` declared above it.
+    fn is_local_reached_by(body: &str) -> bool {
+        let source =
+            |body: &str| format!("local t = make()\nT.a = 1\nfunction T.f() {body} end\nT.b = 2\n");
+        let (old, new) = (source(""), source(body));
+        let stands = standing(&old, &new);
+        if stands.is_empty() {
+            return true;
+        }
+        assert_eq!(stands, ["local t = make()", "T.a = 1", "T.b = 2"], "{body}");
+        false
+    }
+
+    #[test]
+    fn a_body_that_only_reads_a_local_does_not_reach_it() {
+        for body in [
+            "return t:GetBool()",
+            "return t(\"str\")",
+            "return t.x.y",
+            "T.x = t.x",
+            "return T[t]",
+            "f(t.x or 1)",
+            "if t and not t then end",
+            "return t == 1, t + 1, t and 1",
+            "for i = 1, t do end",
+            "while t do end",
+            "repeat until t",
+        ] {
+            assert!(!is_local_reached_by(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_writes_to_a_local_or_passes_it_on_reaches_it() {
+        for body in [
+            "t = 1",
+            "t.x = 1",
+            "t.x.y = 1",
+            "t[1] = 1",
+            "t[1].x = 1",
+            "(t or T).x = 1",
+            "function t.x() end",
+            "function t.x:y() end",
+            "f(t)",
+            "T:f(t)",
+            "return t",
+            "return { t }",
+            "return { k = t }",
+            "T.x = t",
+            "local y = t",
+            "local y = (t)",
+            "local y = t or {}",
+            "local y = T and t",
+            "for _ in next, t do end",
+        ] {
+            assert!(is_local_reached_by(body), "{body}");
+        }
     }
 }
