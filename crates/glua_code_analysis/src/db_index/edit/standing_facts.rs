@@ -9,6 +9,7 @@ use super::FileRemap;
 use crate::db_index::call_site_param::CallSiteParamContribution;
 use crate::db_index::derivation::{DerivedFact, FactKey};
 use crate::db_index::dynamic_field::{DynamicFieldIndex, SiteFact};
+use crate::db_index::member::LayeredMember;
 use crate::db_index::metatable::MetatableBinding;
 use crate::db_index::net_site::{StoredNetCall, carried_range, carry_calls, carry_fact};
 use crate::db_index::property::LuaInferredStringDefault;
@@ -16,7 +17,7 @@ use crate::db_index::signature::LayeredSignature;
 use crate::db_index::r#type::{LayeredType, carry_type, carry_type_fact};
 use crate::{
     DbIndex, InFiled, InstalledSiteRecord, LuaCallTarget, LuaDeclId, LuaDefinitionId, LuaMemberId,
-    LuaSignatureId, LuaType, LuaTypeFact, Remap, SpecialCallFact,
+    LuaMemberOwner, LuaSignatureId, LuaType, LuaTypeFact, Remap, SpecialCallFact,
 };
 
 type Site = InFiled<TextRange>;
@@ -53,6 +54,10 @@ pub(crate) enum PreservedFact {
     },
     Type(Box<LayeredType>),
     Signature(Box<LayeredSignature>),
+    Member(Box<LayeredMember>),
+    /// The global paths a derivation proposed classes for, with the owner each
+    /// resolved to. The proposals outlive the index of their file.
+    PathClasses(Vec<(LuaMemberOwner, LuaMemberOwner)>),
     DeclClaim {
         decl_id: LuaDeclId,
         position: TextSize,
@@ -149,6 +154,8 @@ impl PreservedFact {
             },
             Self::Type(layered) => Self::Type(Box::new(layered.carried(remap)?)),
             Self::Signature(layered) => Self::Signature(Box::new(layered.carried(remap)?)),
+            Self::Member(layered) => Self::Member(Box::new(layered.carried(remap)?)),
+            Self::PathClasses(paths) => Self::PathClasses(paths),
             Self::DeclClaim {
                 decl_id,
                 position,
@@ -159,7 +166,7 @@ impl PreservedFact {
                 reads_through_call_or_index,
             },
             Self::MemberCollection { member_id, base } => Self::MemberCollection {
-                member_id: remap.member_id(member_id).carry(member_id)?,
+                member_id: remap.carry_written_member(member_id)?,
                 base: carry_type(base, remap)?,
             },
             Self::Definition { definition, fact } => Self::Definition {
@@ -213,6 +220,7 @@ impl DbIndex {
                 | FactKey::SpecialCall(..)
                 | FactKey::Metatable(_)
                 | FactKey::DeclDefault(_)
+                | FactKey::PathClassContrib(_)
         ) || Self::layers_over_source(key)
     }
 
@@ -226,23 +234,30 @@ impl DbIndex {
                 | FactKey::TypeCacheMember(_)
                 | FactKey::TypeCacheSyntax(_)
                 | FactKey::Signature(_)
+                | FactKey::Member(_)
         )
     }
 
     /// Whether the source layer leaves what `fact` lies over as it left it when
-    /// the derivation stored it.
+    /// the derivation stored it, and the global paths it goes by resolve to the
+    /// owners they did.
     pub(crate) fn stands_on_source(&self, fact: &PreservedFact) -> bool {
         match fact {
             PreservedFact::Type(layered) => self.get_type_index().stands_on_source(layered),
             PreservedFact::Signature(layered) => {
                 self.get_signature_index().stands_on_source(layered)
             }
+            PreservedFact::Member(layered) => self.get_member_index().stands_on_source(layered),
+            PreservedFact::PathClasses(paths) => paths.iter().all(|(path, owner)| {
+                self.get_member_index().canonical_owner(path.clone()) == *owner
+            }),
             _ => true,
         }
     }
 
     /// What is stored under the primary fact `key`; `None` for a key
-    /// [`Self::supports_standing_snapshot`] refuses.
+    /// [`Self::supports_standing_snapshot`] refuses, or a value that cannot be
+    /// filed again as it is.
     pub(crate) fn snapshot_fact(&self, key: &FactKey) -> Option<PreservedFact> {
         let fact = match key {
             FactKey::CallTarget(site) => {
@@ -295,6 +310,12 @@ impl DbIndex {
             FactKey::Signature(signature_id) => Some(PreservedFact::Signature(Box::new(
                 self.get_signature_index().layered_signature(*signature_id),
             ))),
+            FactKey::Member(member_id) => Some(PreservedFact::Member(Box::new(
+                self.get_member_index().layered_member(member_id.to_id())?,
+            ))),
+            FactKey::PathClassContrib(id) => Some(PreservedFact::PathClasses(
+                self.get_member_index().proposed_path_owners(&id.to_id()),
+            )),
             FactKey::DeclClaim(decl_id) => self.get_type_index().stored_decl_claim(decl_id).map(
                 |(position, reads_through_call_or_index)| PreservedFact::DeclClaim {
                     decl_id: *decl_id,
@@ -348,7 +369,7 @@ impl DbIndex {
     /// Files `fact` as the derivation that computed it did.
     pub(crate) fn restore_fact(&mut self, fact: PreservedFact) {
         match fact {
-            PreservedFact::Empty => {}
+            PreservedFact::Empty | PreservedFact::PathClasses(_) => {}
             PreservedFact::CallTarget {
                 site,
                 target,
@@ -385,6 +406,9 @@ impl DbIndex {
             PreservedFact::Signature(layered) => self
                 .get_signature_index_mut()
                 .restore_layered_signature(*layered),
+            PreservedFact::Member(layered) => {
+                self.get_member_index_mut().restore_layered_member(*layered);
+            }
             PreservedFact::DeclClaim {
                 decl_id,
                 position,

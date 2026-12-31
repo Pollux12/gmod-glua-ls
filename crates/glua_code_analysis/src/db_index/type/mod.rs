@@ -1762,7 +1762,10 @@ pub(crate) struct LayeredType {
 impl LayeredType {
     pub(crate) fn carried(self, remap: &crate::FileRemap) -> Option<Self> {
         Some(Self {
-            owner: remap.type_owner(&self.owner).carry(self.owner)?,
+            owner: match self.owner {
+                LuaTypeOwner::Member(id) => remap.carry_written_member(id)?.into(),
+                owner => remap.type_owner(&owner).carry(owner)?,
+            },
             statement: self.statement.carried(remap)?,
             source: self.source.carried(remap)?,
         })

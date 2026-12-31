@@ -1041,6 +1041,13 @@ impl FileRemap {
         }
     }
 
+    /// Where a member stands that a derivation the edit leaves standing wrote,
+    /// whether or not the file's index holds it yet, if its syntax does.
+    pub(crate) fn carry_written_member(&self, id: LuaMemberId) -> Option<LuaMemberId> {
+        let site = self.member_site(id).carry(id);
+        site.or_else(|| self.member_id(id).carry(id))
+    }
+
     /// A table literal's range, the identity behind `TableConst`, `Instance`
     /// and `LuaMemberOwner::Element`.
     pub fn table_range(&self, range: &InFiled<TextRange>) -> Remap<InFiled<TextRange>> {

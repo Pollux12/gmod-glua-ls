@@ -3,7 +3,7 @@
 //! build has it.
 #[cfg(test)]
 mod test {
-    use crate::db_index::derivation::DerivationKind;
+    use crate::db_index::derivation::{DerivationKind, FactKey};
     use crate::{Emmyrc, LuaDeclId, VirtualWorkspace};
 
     const KINDS: [DerivationKind; 5] = [
@@ -114,7 +114,16 @@ function IsCat(pet) end
         let cold = workspace(&[(EDITED, text), USER]);
         assert_eq!(ws.stale_derivations(), Vec::new(), "stale");
         assert_eq!(ws.phantom_derivations(), Vec::new(), "phantom");
-        assert_eq!(stored(ws), stored(&cold));
+        let (warm_facts, cold_facts) = (stored(ws), stored(&cold));
+        let missing = |from: &[String], of: &[String]| {
+            let apart = from.iter().filter(|fact| !of.contains(fact));
+            apart.cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            missing(&warm_facts, &cold_facts),
+            missing(&cold_facts, &warm_facts),
+            "{text}"
+        );
         assert_eq!(ws.settled_digest(), cold.settled_digest());
     }
 
@@ -410,5 +419,180 @@ end
         let ran = edit_statements(old, &new);
 
         assert_eq!(ran[0], 0);
+    }
+
+    const MEMBERS: &str = r#"local PANEL = {}
+PANEL.Size = 4
+function PANEL:Init() self.label = "text" end
+function PANEL:Paint(w, h) return self.label, w end
+Tools = Tools or {}
+Tools.list = { first = 1, second = "two" }
+function Tools.Add(name, value) Tools.list[name] = value end
+Tools.Add("third", 3)
+local alias = Tools
+alias.extra = { nested = { deep = 1 } }
+function alias.Extra() return alias.extra.nested.deep end
+local rows = { 1, 2 }
+for i, row in ipairs(rows) do PANEL[row] = i end
+"#;
+
+    const MEMBER_KINDS: [DerivationKind; 3] = [
+        DerivationKind::FuncStat,
+        DerivationKind::AssignStat,
+        DerivationKind::TableField,
+    ];
+
+    fn member_evaluations(ws: &VirtualWorkspace) -> [usize; 3] {
+        MEMBER_KINDS.map(|kind| ws.analysis.compilation.last_stats().evaluations(kind))
+    }
+
+    /// How often the edit from `old` to `new` evaluated each of
+    /// `MEMBER_KINDS`, once it and its undoing left the index as a cold build
+    /// has it.
+    fn edit_members(old: &str, new: &str) -> [usize; 3] {
+        let mut ws = workspace(&[(EDITED, old), USER]);
+        ws.def_file(EDITED, new);
+        let ran = member_evaluations(&ws);
+        assert_as_cold(&ws, new);
+        ws.def_file(EDITED, old);
+        assert_as_cold(&ws, old);
+        ran
+    }
+
+    #[test]
+    fn a_comment_leaves_the_writers_of_members_standing() {
+        for (at, _) in MEMBERS.match_indices('\n') {
+            let new = format!("{}\n-- a comment{}", &MEMBERS[..at], &MEMBERS[at..]);
+            assert_eq!(edit_members(MEMBERS, &new), [0; 3], "{new}");
+        }
+    }
+
+    #[test]
+    fn a_changed_function_leaves_those_that_share_its_local_names_standing() {
+        const SIBLING: &str = "function Menu.Other(part)
+    local pnl = part
+    local v = pnl
+    pnl.shown = v
+    print(pnl, v)
+end
+";
+        let text = |sibling: &str, size: &str| {
+            format!(
+                "local function helper(value) local held = value print(held) end\n\
+                 Menu = {{}}\n{sibling}\
+                 do\nfunction Menu.Open(part)\n    local pnl = part\n    local v = {size}\n    \
+                 helper(v)\n    print(pnl, v)\nend\nend\n"
+            )
+        };
+        let ran = |sibling: &str| {
+            let new = text(sibling, "\"wide\"");
+            let mut ws = workspace(&[(EDITED, &text(sibling, "400")), USER]);
+            ws.def_file(EDITED, &new);
+            assert_as_cold(&ws, &new);
+            (statement_evaluations(&ws), member_evaluations(&ws))
+        };
+
+        let alone = ran("");
+
+        assert_eq!(ran(SIBLING), alone);
+        // The locals of the edited body, and the helper's.
+        assert!(alone.0[0] >= 3, "{alone:?}");
+    }
+
+    /// The class a declaration carries is where the members of the global it
+    /// names are filed, whoever writes them.
+    #[test]
+    fn a_changed_declaration_moves_the_members_written_through_it() {
+        let text = |declaration: &str| {
+            format!(
+                "{declaration}\nfunction Held.Get() return Held.value end\nHeld.value = 1\n\
+                 local other = Held\nother.more = \"more\"\n"
+            )
+        };
+        let declarations = [
+            "Held = {}",
+            "Held = Held or {}",
+            "local Held = {}",
+            "---@class HeldClass\nHeld = {}",
+            "---@class OtherClass\nHeld = {}",
+            "---@class HeldClass\nlocal Held = {}",
+        ];
+
+        for from in declarations {
+            for to in declarations {
+                if from != to {
+                    edit_members(&text(from), &text(to));
+                }
+            }
+        }
+    }
+
+    /// Whether a statement of the edited file proposed a class for a global.
+    fn proposes_path_class(ws: &VirtualWorkspace) -> bool {
+        let graph = ws.analysis.compilation.get_db().reader_graph();
+        graph.derivations().any(|id| {
+            id.kind.is_statement()
+                && graph
+                    .outputs_of(id)
+                    .any(|key| matches!(key, FactKey::PathClassContrib(_)))
+        })
+    }
+
+    #[test]
+    fn a_statement_that_binds_a_global_to_a_class_keeps_it_bound() {
+        let text = |class: &str, middle: &str| {
+            format!(
+                "---@class {class}\nlocal Fuel = {{}}\nfunction Fuel.Burn() end\n{middle}\n\
+                 Engine = Engine or {{}}\nEngine.Fuel = Fuel\n\
+                 function Engine.Fuel.Fill(amount) return amount end\nEngine.Fuel.level = 3\n"
+            )
+        };
+        let old = text("Fuel", "");
+        assert!(proposes_path_class(&workspace(&[(EDITED, &old), USER])));
+
+        assert_eq!(edit_members(&old, &text("Fuel", "-- a comment")), [0; 3]);
+        edit_members(&old, &text("Diesel", ""));
+        edit_members(&old, &old.replace("Engine.Fuel = Fuel", "Engine.Fuel = {}"));
+    }
+
+    /// Two statements propose a class for one global: with one gone, the
+    /// members both name move to the other's.
+    #[test]
+    fn a_lost_class_proposal_moves_the_members_that_stand() {
+        let text = |first: &str| {
+            format!(
+                "---@class Alpha\nlocal Alpha = {{}}\n---@class Beta\nlocal Beta = {{}}\n\
+                 Shared = {{}}\nfunction Shared.First() Shared.Kind = {first} end\n\
+                 function Shared.Second() Shared.Kind = Beta end\n\
+                 function Shared.Kind.Use() return 1 end\n"
+            )
+        };
+
+        // A proposal that wins notes the class it won over, so which keys the
+        // writers note goes by the order they ran in: what the keys hold does
+        // not.
+        let values = |ws: &VirtualWorkspace, of: &VirtualWorkspace| {
+            let db = ws.analysis.compilation.get_db();
+            let graph = of.analysis.compilation.get_db().reader_graph();
+            let mut values = graph
+                .derivations()
+                .flat_map(|id| graph.outputs_of(id))
+                .map(|key| format!("{key:?} = {:x}", db.fact_fingerprint(key)))
+                .collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        for (from, to) in [("Alpha", "nil"), ("Alpha", "Beta")] {
+            let mut ws = workspace(&[(EDITED, &text(from)), USER]);
+            for value in [to, from] {
+                ws.def_file(EDITED, &text(value));
+                let cold = workspace(&[(EDITED, &text(value)), USER]);
+                assert_eq!(ws.stale_derivations(), Vec::new());
+                assert_eq!(ws.phantom_derivations(), Vec::new());
+                assert_eq!(values(&ws, &ws), values(&cold, &ws));
+                assert_eq!(values(&ws, &cold), values(&cold, &cold));
+                assert_eq!(ws.settled_digest(), cold.settled_digest());
+            }
+        }
     }
 }

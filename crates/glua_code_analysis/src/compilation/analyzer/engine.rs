@@ -1016,10 +1016,14 @@ fn preserved_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
             id.kind != DerivationKind::NetHelper || !map.changes_within(site)
         }
         Standing::Statements(statements) => {
-            matches!(
-                id.kind,
-                DerivationKind::CallTarget | DerivationKind::CallSiteParam
-            ) || standing_at(statements, site.start()).is_some_and(|statement| statement.isolated)
+            let statement = standing_at(statements, site.start());
+            match id.kind {
+                DerivationKind::CallTarget | DerivationKind::CallSiteParam => true,
+                DerivationKind::DynamicFieldWrite
+                | DerivationKind::NetCall
+                | DerivationKind::NetHelper => statement.is_some_and(|it| it.isolated),
+                _ => statement.is_some_and(|it| it.uncalled),
+            }
         }
     };
     unchanged.then(|| rebuilt_as(standing, id)).flatten()

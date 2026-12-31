@@ -33,11 +33,13 @@ pub enum Standing {
 pub struct StandingStatement {
     pub old: TextRange,
     pub new: TextRange,
-    /// Whether it holds no name that code the edit reaches binds to a function
-    /// or another name, or writes a field of, in whatever scope, and defines no
-    /// local function such code calls: what looks a name up across the whole
-    /// file, or the calls that type a parameter, finds for it what it found
-    /// before.
+    /// Whether it defines no local function that code the edit reaches calls:
+    /// the calls that type its parameters are the ones that did before.
+    pub uncalled: bool,
+    /// Whether it is [`Self::uncalled`] and holds no name that code the edit
+    /// reaches binds to a function or another name, or writes a field of, in
+    /// whatever scope: what looks a name up across the whole file finds for it
+    /// what it found before.
     pub isolated: bool,
 }
 
@@ -127,7 +129,9 @@ pub(super) fn standing_statements(
             called.extend(statement.locals_called_within(&[statement.range], &locals));
         }
     }
-    let isolated = isolated_statements(&new, &reach.stands, &locals, loose, called);
+    let names = StandingNames::of(&new, &reach.stands, &locals);
+    let uncalled = names.isolated(FxHashSet::default(), called.clone());
+    let isolated = names.isolated(loose, called);
     new.statements
         .iter()
         .zip(&old_of)
@@ -137,56 +141,71 @@ pub(super) fn standing_statements(
             Some(StandingStatement {
                 old: old.statements[(*old_at)?].range,
                 new: statement.range,
+                uncalled: uncalled[at],
                 isolated: isolated[at],
             })
         })
         .collect()
 }
 
-/// Which statements of `code` that stand hold none of the `loose` names and
-/// bind none of the `called` locals, nor one that a standing statement which
-/// does makes loose or calls in turn.
-fn isolated_statements(
-    code: &Code,
-    stands: &[bool],
-    locals: &FxHashSet<&str>,
-    loose: FxHashSet<&str>,
-    called: FxHashSet<&str>,
-) -> Vec<bool> {
-    let mut isolated = stands.to_vec();
-    if loose.is_empty() && called.is_empty() {
-        return isolated;
-    }
-    let mut loosened = vec![false; stands.len()];
-    let mut holders = FxHashMap::<&str, Vec<usize>>::default();
-    let mut binders = FxHashMap::<&str, Vec<usize>>::default();
-    for (at, statement) in code.statements.iter().enumerate() {
-        if stands[at] {
-            for (name, _) in statement.names() {
-                holders.entry(name).or_default().push(at);
-            }
-            for name in statement.loose_names_within(&[statement.range]) {
-                binders.entry(name).or_default().push(at);
+/// The names of the statements of a file that stand.
+struct StandingNames<'a, 'c> {
+    code: &'c Code<'a>,
+    stands: &'c [bool],
+    locals: &'c FxHashSet<&'a str>,
+    /// The statements that hold each name.
+    holders: FxHashMap<&'a str, Vec<usize>>,
+    /// The statements each name is loose in.
+    binders: FxHashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a, 'c> StandingNames<'a, 'c> {
+    fn of(code: &'c Code<'a>, stands: &'c [bool], locals: &'c FxHashSet<&'a str>) -> Self {
+        let mut holders = FxHashMap::<&str, Vec<usize>>::default();
+        let mut binders = FxHashMap::<&str, Vec<usize>>::default();
+        for (at, statement) in code.statements.iter().enumerate() {
+            if stands[at] {
+                for (name, _) in statement.names() {
+                    holders.entry(name).or_default().push(at);
+                }
+                for name in statement.loose_names_within(&[statement.range]) {
+                    binders.entry(name).or_default().push(at);
+                }
             }
         }
+        Self {
+            code,
+            stands,
+            locals,
+            holders,
+            binders,
+        }
     }
-    let mut loose = loose.into_iter().collect::<Vec<_>>();
-    let mut called = called.into_iter().collect::<Vec<_>>();
-    loop {
-        let (reached, is_loose) = if let Some(name) = loose.pop() {
-            (holders.remove(name), true)
-        } else if let Some(name) = called.pop() {
-            (binders.remove(name), false)
-        } else {
-            return isolated;
-        };
-        for at in reached.unwrap_or_default() {
-            let statement = &code.statements[at];
-            if std::mem::take(&mut isolated[at]) {
-                called.extend(statement.locals_called_within(&[statement.range], locals));
-            }
-            if is_loose && !std::mem::replace(&mut loosened[at], true) {
-                loose.extend(statement.loose_names_within(&[statement.range]));
+
+    /// Which of the statements hold none of the `loose` names and bind none of
+    /// the `called` locals, nor one that a standing statement which does makes
+    /// loose or calls in turn.
+    fn isolated(&self, loose: FxHashSet<&'a str>, called: FxHashSet<&'a str>) -> Vec<bool> {
+        let mut isolated = self.stands.to_vec();
+        let mut loosened = vec![false; self.stands.len()];
+        let mut loose = loose.into_iter().collect::<Vec<_>>();
+        let mut called = called.into_iter().collect::<Vec<_>>();
+        loop {
+            let (reached, is_loose) = if let Some(name) = loose.pop() {
+                (self.holders.get(name), true)
+            } else if let Some(name) = called.pop() {
+                (self.binders.get(name), false)
+            } else {
+                return isolated;
+            };
+            for &at in reached.into_iter().flatten() {
+                let statement = &self.code.statements[at];
+                if std::mem::take(&mut isolated[at]) {
+                    called.extend(statement.locals_called_within(&[statement.range], self.locals));
+                }
+                if is_loose && !std::mem::replace(&mut loosened[at], true) {
+                    loose.extend(statement.loose_names_within(&[statement.range]));
+                }
             }
         }
     }
@@ -781,7 +800,7 @@ impl<'a, 'c> Reach<'a, 'c> {
 mod tests {
     use glua_parser::{LuaParser, ParserConfig};
 
-    use super::standing_statements;
+    use super::{StandingStatement, standing_statements};
     use crate::PositionMap;
 
     /// The text of each statement that stands once `old` reads `new`.
@@ -798,16 +817,56 @@ mod tests {
             .collect()
     }
 
-    /// The text of each statement that stands once `old` reads `new` and holds
-    /// no name code the edit reaches binds or writes a field of.
-    fn isolated<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+    /// The text of each statement that stands once `old` reads `new` and that
+    /// `keeps` accepts.
+    fn standing_where<'a>(
+        old: &str,
+        new: &'a str,
+        keeps: impl Fn(&StandingStatement) -> bool,
+    ) -> Vec<&'a str> {
         let parse = |text: &str| LuaParser::parse(text, ParserConfig::default());
         let map = PositionMap::new(old, new);
         standing_statements(&parse(old), &parse(new), &map)
             .into_iter()
-            .filter(|statement| statement.isolated)
+            .filter(keeps)
             .map(|statement| &new[statement.new])
             .collect()
+    }
+
+    fn isolated<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+        standing_where(old, new, |statement| statement.isolated)
+    }
+
+    fn uncalled<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+        standing_where(old, new, |statement| statement.uncalled)
+    }
+
+    /// Only the changed body of a block counts, and of what it binds only what
+    /// it calls reaches a statement that shares its names.
+    #[test]
+    fn a_name_shared_with_a_changed_body_leaves_a_statement_uncalled() {
+        let text = |size: u32| {
+            format!(
+                "local function helper(p) print(p) end\n\
+                 local function other(p) print(p) end\n\
+                 function T.g() local pnl = self local v = pnl end\n\
+                 do\nfunction T.f() local self = make() local pnl = self local v = pnl helper({size}) end\n\
+                 function T.h() other(1) end\nend\n"
+            )
+        };
+        let (old, new) = (text(400), text(401));
+
+        assert_eq!(
+            uncalled(&old, &new),
+            [
+                "local function other(p) print(p) end",
+                "function T.g() local pnl = self local v = pnl end"
+            ]
+        );
+        assert_eq!(
+            isolated(&old, &new),
+            ["local function other(p) print(p) end"]
+        );
     }
 
     #[test]

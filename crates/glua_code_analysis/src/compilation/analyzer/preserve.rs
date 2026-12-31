@@ -126,6 +126,7 @@ impl Preserved {
             retain_whole(db.reader_graph(), &mut kept);
         }
 
+        db.get_member_index_mut().move_path_classes(&self.moved);
         let mut touched = Vec::new();
         let lost = carried
             .iter()
@@ -133,10 +134,7 @@ impl Preserved {
             .filter(|id| !kept.contains(id))
             .collect::<Vec<_>>();
         engine.note_standing_lost(db, &lost);
-        for (id, outputs) in db.reader_graph_mut().detach_derivations(&lost) {
-            touched.extend(outputs);
-            engine.changed(id);
-        }
+        let lost = db.reader_graph_mut().detach_derivations(&lost);
         for (id, facts) in carried {
             let Some(facts) = facts.filter(|_| kept.contains(&id)) else {
                 continue;
@@ -150,6 +148,15 @@ impl Preserved {
             touched.extend(restored.moved().cloned());
             let (_, _, written) = restored.into_parts(|_| derivation::ABSENT);
             touched.extend(written);
+        }
+        // What was kept is filed under the classes the lost proposed with it,
+        // and moves off them as they go.
+        for (id, outputs) in lost {
+            for key in outputs.iter().filter(|key| is_own_path_class(id, key)) {
+                touched.extend(derivation::capture_writes(|| db.reset_fact(key)));
+            }
+            touched.extend(outputs);
+            engine.changed(id);
         }
         engine.note_standing_preserved(kept);
         touched
@@ -166,11 +173,18 @@ fn primary_outputs(graph: &ReaderGraph, id: DerivationId) -> impl Iterator<Item 
 fn can_take(graph: &ReaderGraph, id: DerivationId) -> bool {
     is_preservable(id)
         && primary_outputs(graph, id).all(|key| {
-            DbIndex::supports_standing_snapshot(key) && key.owning_file() == Some(id.file_id)
+            DbIndex::supports_standing_snapshot(key)
+                && (key.owning_file() == Some(id.file_id) || is_own_path_class(id, key))
         })
         && graph
             .reads_of(id)
             .all(|key| key.as_fallback_owner().is_none())
+}
+
+/// Whether `key` is the class candidates `id` itself proposed, which outlive
+/// the index of its file.
+fn is_own_path_class(id: DerivationId, key: &FactKey) -> bool {
+    matches!(key, FactKey::PathClassContrib(proposer) if proposer.to_id() == id)
 }
 
 /// The calls outside every function are one derivation of the whole chunk, which
