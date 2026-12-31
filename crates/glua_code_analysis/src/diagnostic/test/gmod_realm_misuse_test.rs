@@ -661,6 +661,32 @@ mod tests {
     }
 
     #[gtest]
+    fn reexport_keeps_the_shared_library_alternative_to_a_client_override() {
+        let mut ws = VirtualWorkspace::new();
+        enable_only_realm_mismatch_diagnostics(&mut ws);
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join("library"));
+        ws.def_file(
+            "library/Global.include.lua",
+            "---@realm shared\n---@[call_arg(\"gmod.load\", \"include\")]\nfunction include(path) end",
+        );
+        ws.def_file(
+            "lua/autorun/sh_override.lua",
+            "if CLIENT then function include(path) end end",
+        );
+        ws.def_file(
+            "lua/autorun/sh_exports.lua",
+            "Exported = include\nForwarded = Exported",
+        );
+        let caller = ws.def_file(
+            "lua/autorun/sh_use.lua",
+            "if SERVER then Exported('a.lua') Forwarded('b.lua') end",
+        );
+        let diagnostics = ws.run_diagnostics_with_shared_snapshots(&[caller]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[gtest]
     fn global_export_preserves_the_target_function_realm() {
         let mut ws = VirtualWorkspace::new();
         ws.analysis

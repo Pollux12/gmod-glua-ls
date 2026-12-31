@@ -788,13 +788,7 @@ fn resolve_callee_realms(
     let mut realms = Vec::new();
     if let Some(ref decl) = semantic_decl {
         if is_bare_name_call {
-            realms = resolve_global_name_candidate_realms(
-                context,
-                semantic_model,
-                decl,
-                decl_realm_cache,
-                precomputed_callee_realms,
-            );
+            realms = resolve_global_name_candidate_realms(context, semantic_model, decl);
             if context.is_cancelled() {
                 return realms;
             }
@@ -887,7 +881,10 @@ fn alias_target(model: &SemanticModel, decl: &LuaDecl) -> Option<LuaSemanticDecl
     let db = model.get_db();
     let value = decl_value_expr(db, decl.get_id())?;
     if decl.get_file_id() == model.get_file_id() {
-        return model.find_decl(value.syntax().clone().into(), SemanticDeclLevel::default());
+        return model.find_decl(
+            value.syntax().clone().into(),
+            SemanticDeclLevel::TraceLocalAliases,
+        );
     }
     let config = model.get_cache().borrow_mut().get_config().clone();
     let mut cache = LuaInferCache::new(decl.get_file_id(), config);
@@ -896,60 +893,67 @@ fn alias_target(model: &SemanticModel, decl: &LuaDecl) -> Option<LuaSemanticDecl
         &mut cache,
         value,
         SemanticDeclGuard::default(),
-        SemanticDeclLevel::default(),
+        SemanticDeclLevel::TraceLocalAliases,
     )
 }
 
 fn resolve_global_name_candidate_realms(
     context: &DiagnosticContext,
-    semantic_model: &SemanticModel,
+    model: &SemanticModel,
     semantic_decl: &LuaSemanticDeclId,
-    decl_realm_cache: &mut DeclRealmCache,
-    precomputed_callee_realms: Option<CalleeRealms<'_>>,
 ) -> Vec<ResolvedRealm> {
-    let LuaSemanticDeclId::LuaDecl(decl_id) = semantic_decl else {
+    let db = model.get_db();
+    let global_name = |id: &LuaSemanticDeclId| {
+        let LuaSemanticDeclId::LuaDecl(id) = id else {
+            return None;
+        };
+        let decl = db.get_decl_index().get_decl(id)?;
+        decl.is_global().then(|| decl.get_name())
+    };
+    let Some(name) = global_name(semantic_decl) else {
         return Vec::new();
     };
-    let Some(decl) = semantic_model.get_db().get_decl_index().get_decl(decl_id) else {
-        return Vec::new();
-    };
-    if !decl.is_global() {
-        return Vec::new();
-    }
 
+    let modules = db.get_module_index();
     let mut realms = Vec::new();
-    let member_key = LuaMemberKey::name(decl.get_name());
-    if let Some(member_infos) =
-        semantic_model.get_member_info_with_key(&LuaType::Global, member_key, true)
-    {
-        for member_info in member_infos {
+    let mut pending = vec![(name, context.workspace_id(), None::<ResolvedRealm>)];
+    let mut visited = FxHashSet::default();
+    while let Some((name, workspace, restriction)) = pending.pop() {
+        let Some(tiers) = db
+            .get_global_index()
+            .get_global_decl_id_priority_tiers(name, modules, workspace)
+        else {
+            continue;
+        };
+        for id in tiers.into_iter().flat_map(|(_, ids)| ids) {
             if context.is_cancelled() {
                 return realms;
             }
-            let Some(property_owner_id) = member_info.property_owner_id else {
+            let Some(realm) = resolve_decl_realm(model, &LuaSemanticDeclId::LuaDecl(id)) else {
                 continue;
             };
-            let Some(realm) = resolve_decl_realm_cached(
-                semantic_model,
-                &property_owner_id,
-                decl_realm_cache,
-                precomputed_callee_realms,
-            ) else {
-                continue;
-            };
-            let mut candidate = realm;
-            if let LuaSemanticDeclId::LuaDecl(id) = property_owner_id
-                && let Some(export) = semantic_model.get_db().get_decl_index().get_decl(&id)
+            let candidate = restriction.map_or(realm, |export| export.restricted_by(realm));
+            if let Some(export) = db.get_decl_index().get_decl(&id)
                 && needs_alias_target(export, realm)
-                && let Some(target) = alias_target(semantic_model, export)
-                && let Some(target_realm) = resolve_decl_realm(semantic_model, &target)
+                && let Some(target) = alias_target(model, export)
             {
-                candidate = realm.restricted_by(target_realm);
+                if let Some(name) = global_name(&target) {
+                    let workspace = modules
+                        .get_workspace_id(id.file_id)
+                        .unwrap_or(WorkspaceId::MAIN);
+                    if visited.insert((name, workspace, candidate)) {
+                        pending.push((name, workspace, Some(candidate)));
+                    }
+                    continue;
+                }
+                if let Some(target_realm) = resolve_decl_realm(model, &target) {
+                    push_unique_realm(&mut realms, candidate.restricted_by(target_realm));
+                    continue;
+                }
             }
             push_unique_realm(&mut realms, candidate);
         }
     }
-
     realms
 }
 
