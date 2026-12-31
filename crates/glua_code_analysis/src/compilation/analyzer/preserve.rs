@@ -48,27 +48,26 @@ impl Preserved {
                 }
             }
         }
-        let mut kept = moved.keys().copied().collect();
-        retain_whole(db.reader_graph(), &mut kept);
+        let graph = db.reader_graph();
+        let mut taken = moved
+            .iter()
+            .filter_map(|(id, image)| {
+                let facts = primary_outputs(graph, *id)
+                    .map(|key| db.snapshot_fact(key))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((*id, (*image, facts)))
+            })
+            .collect::<FxHashMap<_, _>>();
+        let mut kept = taken.keys().copied().collect();
+        retain_whole(graph, &mut kept);
         moved.retain(|id, _| kept.contains(id));
 
-        let mut ids = moved
-            .iter()
-            .map(|(id, image)| (*id, *image))
-            .collect::<Vec<_>>();
+        let mut ids = kept.into_iter().collect::<Vec<_>>();
         ids.sort_unstable();
-        let facts = ids
-            .iter()
-            .map(|(id, image)| {
-                let facts = primary_outputs(db.reader_graph(), *id)
-                    .filter_map(|key| db.snapshot_fact(key))
-                    .collect();
-                (*image, facts)
-            })
-            .collect();
-        for of_file in ids.chunk_by(|(left, _), (right, _)| left.file_id == right.file_id) {
-            let reads = engine.unrecorded_reads(db, of_file[0].0.file_id);
-            for (id, _) in of_file.iter().filter(|_| !reads.is_empty()) {
+        let facts = ids.iter().filter_map(|id| taken.remove(id)).collect();
+        for of_file in ids.chunk_by(|left, right| left.file_id == right.file_id) {
+            let reads = engine.unrecorded_reads(db, of_file[0].file_id);
+            for id in of_file.iter().filter(|_| !reads.is_empty()) {
                 db.reader_graph_mut().add_reads(*id, &reads);
             }
         }
@@ -89,8 +88,9 @@ impl Preserved {
     }
 
     /// Files again what each stored, where `remaps` of the edited files moved
-    /// it, and queues each that stored a position an edit destroyed. Returns
-    /// every key whose value may have changed.
+    /// it, and queues each that stored a position an edit destroyed or stored
+    /// over what the source layer now leaves otherwise. Returns every key whose
+    /// value may have changed.
     pub(super) fn restore(
         self,
         db: &mut DbIndex,
@@ -107,7 +107,12 @@ impl Preserved {
             .map(|(id, facts)| {
                 let facts = facts
                     .into_iter()
-                    .map(|fact| remaps.iter().try_fold(fact, PreservedFact::remap))
+                    .map(|fact| {
+                        remaps
+                            .iter()
+                            .try_fold(fact, PreservedFact::remap)
+                            .filter(|fact| db.stands_on_source(fact))
+                    })
                     .collect::<Option<Vec<_>>>();
                 (id, facts)
             })
@@ -127,6 +132,7 @@ impl Preserved {
             .map(|(id, _)| *id)
             .filter(|id| !kept.contains(id))
             .collect::<Vec<_>>();
+        engine.note_standing_lost(db, &lost);
         for (id, outputs) in db.reader_graph_mut().detach_derivations(&lost) {
             touched.extend(outputs);
             engine.changed(id);
@@ -155,10 +161,13 @@ fn primary_outputs(graph: &ReaderGraph, id: DerivationId) -> impl Iterator<Item 
 }
 
 /// Whether what `id` stored can be filed again without evaluating it. What rests
-/// on a guess is guessed again with its file.
+/// on a guess is guessed again with its file, and a fact another file owns stays
+/// in the indexes while its file does.
 fn can_take(graph: &ReaderGraph, id: DerivationId) -> bool {
     is_preservable(id)
-        && primary_outputs(graph, id).all(DbIndex::supports_standing_snapshot)
+        && primary_outputs(graph, id).all(|key| {
+            DbIndex::supports_standing_snapshot(key) && key.owning_file() == Some(id.file_id)
+        })
         && graph
             .reads_of(id)
             .all(|key| key.as_fallback_owner().is_none())
@@ -171,20 +180,25 @@ fn is_preservable(id: DerivationId) -> bool {
         DerivationKind::CallTarget
         | DerivationKind::CallSiteParam
         | DerivationKind::DynamicFieldWrite
-        | DerivationKind::NetHelper => true,
+        | DerivationKind::NetHelper
+        | DerivationKind::Guard => true,
         DerivationKind::NetCall => id.syntax_id().get_kind() != glua_parser::LuaSyntaxKind::Chunk,
-        _ => false,
+        kind => kind.is_statement(),
     }
 }
 
 /// Drops from `kept` whatever shares a primary fact or a loop with a derivation
-/// that is not in it, until none does: the two run together or not at all.
+/// that is not in it, until none does: the two run together or not at all. A
+/// source layer shares a fact without that where the fact lies over what it
+/// left.
 fn retain_whole(graph: &ReaderGraph, kept: &mut FxHashSet<DerivationId>) {
     loop {
         let shares = |id: &DerivationId| {
-            primary_outputs(graph, *id)
-                .flat_map(|key| graph.producers_of_fact(key))
-                .any(|producer| !kept.contains(&producer))
+            primary_outputs(graph, *id).any(|key| {
+                graph
+                    .producers_of_fact(key)
+                    .any(|producer| !kept.contains(&producer) && !is_own_source_of(producer, key))
+            })
         };
         let mut split = kept.iter().copied().filter(shares).collect::<Vec<_>>();
         for (_, held, others) in graph.loops_holding(kept.iter().copied()) {
@@ -199,4 +213,12 @@ fn retain_whole(graph: &ReaderGraph, kept: &mut FxHashSet<DerivationId>) {
             kept.remove(&id);
         }
     }
+}
+
+/// Whether `producer` is the source layer whose value under `key` derivations
+/// store over.
+fn is_own_source_of(producer: DerivationId, key: &FactKey) -> bool {
+    producer.kind == DerivationKind::Source
+        && key.owning_file() == Some(producer.file_id)
+        && DbIndex::layers_over_source(key)
 }

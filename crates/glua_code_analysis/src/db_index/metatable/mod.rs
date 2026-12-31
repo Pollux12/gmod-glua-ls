@@ -12,15 +12,7 @@ use super::LuaIndex;
 
 /// `None` when the edit destroyed the literal this range named.
 fn map_range(remap: &crate::FileRemap, range: &InFiled<TextRange>) -> Option<InFiled<TextRange>> {
-    kept_or_moved(remap.table_range(range), range.clone())
-}
-
-fn kept_or_moved<T>(remap: crate::Remap<T>, unchanged: T) -> Option<T> {
-    match remap {
-        crate::Remap::Moved(new) => Some(new),
-        crate::Remap::Unrelated => Some(unchanged),
-        crate::Remap::Lost => None,
-    }
+    remap.table_range(range).carry(range.clone())
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +73,16 @@ pub struct MetatableBinding {
 impl MetatableBinding {
     fn order_key(&self) -> (&str, u32) {
         (&self.writer_sort_key, self.writer_file_id.id)
+    }
+
+    /// The binding with its metatable where `remap` moved it, if it still
+    /// stands.
+    pub(crate) fn carried(self, remap: &crate::FileRemap) -> Option<Self> {
+        let range = map_range(remap, self.metatable.range())?;
+        Some(Self {
+            metatable: self.metatable.with_range(range),
+            ..self
+        })
     }
 }
 
@@ -201,6 +203,27 @@ impl LuaMetatableIndex {
             .entry(writer_file_id)
             .or_default()
             .push(table.clone());
+    }
+
+    /// Every binding of `table`, unrecorded.
+    pub(crate) fn bindings(&self, table: &InFiled<TextRange>) -> &[MetatableBinding] {
+        self.metatables.get(table).map_or(&[], Vec::as_slice)
+    }
+
+    /// Records `bindings` of `table` as their writers did.
+    pub(crate) fn restore_bindings(
+        &mut self,
+        table: &InFiled<TextRange>,
+        bindings: Vec<MetatableBinding>,
+    ) {
+        for binding in bindings {
+            self.bind(
+                table.clone(),
+                binding.metatable,
+                binding.writer_file_id,
+                binding.writer_sort_key,
+            );
+        }
     }
 
     /// The files other than its own that `table`'s bindings' metatables lie in.
@@ -429,14 +452,12 @@ impl LuaMetatableIndex {
                 let (Some(table_range), Some(metatable_range), Some(call_position), Some(scope)) = (
                     map_range(remap, &binding.table_range),
                     map_range(remap, &binding.metatable_range),
-                    kept_or_moved(
-                        remap.pos(binding.file_id, binding.call_position),
-                        binding.call_position,
-                    ),
-                    kept_or_moved(
-                        remap.range(binding.file_id, binding.function_scope),
-                        binding.function_scope,
-                    ),
+                    remap
+                        .pos(binding.file_id, binding.call_position)
+                        .carry(binding.call_position),
+                    remap
+                        .range(binding.file_id, binding.function_scope)
+                        .carry(binding.function_scope),
                 ) else {
                     return false;
                 };

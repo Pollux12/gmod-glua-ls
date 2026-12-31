@@ -8,9 +8,9 @@ use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
 
 use crate::{
-    DbIndex, FileId, InFiled, LuaDeclId, LuaDeclTypeKind, LuaDefinitionId, LuaInferenceNodeId,
-    LuaInferredGuardOwner, LuaMemberId, LuaOperatorOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaTypeDeclId, LuaTypeOwner,
+    DbIndex, FileId, InFiled, LuaDeclId, LuaDeclOrMemberId, LuaDeclTypeKind, LuaDefinitionId,
+    LuaInferenceNodeId, LuaInferredGuardOwner, LuaMemberId, LuaOperatorOwner, LuaSemanticDeclId,
+    LuaSignatureId, LuaTypeDeclId, LuaTypeOwner, SelfRefId, VarRefId, VarRefRootId,
 };
 
 /// One stretch an edit changed: `old_start..old_end` of the old text became
@@ -635,6 +635,16 @@ impl<T> Remap<T> {
             _ => None,
         }
     }
+
+    /// The identity as it stands after the edit, `unchanged` if the edited file
+    /// does not hold it; `None` if it did not survive.
+    pub(crate) fn carry(self, unchanged: T) -> Option<T> {
+        match self {
+            Self::Moved(value) => Some(value),
+            Self::Unrelated => Some(unchanged),
+            Self::Lost => None,
+        }
+    }
 }
 
 /// What the edited file holds *after* it was re-indexed.
@@ -1097,6 +1107,44 @@ impl FileRemap {
                 }
             }),
         }
+    }
+
+    /// Where `id`, a reference made in `file_id`, stands after the edit, if all
+    /// it names does.
+    pub(crate) fn carry_var_ref(&self, file_id: FileId, id: &VarRefId) -> Option<VarRefId> {
+        let global_at = |position| self.pos(file_id, position).carry(position);
+        Some(match id {
+            VarRefId::VarRef(id) => VarRefId::VarRef(self.decl_id(*id).carry(*id)?),
+            VarRefId::SelfRef(id) => VarRefId::SelfRef(self.carry_self_ref(id)?),
+            VarRefId::IndexRef(root, path) => {
+                let root = match root {
+                    VarRefRootId::Decl(id) => VarRefRootId::Decl(self.decl_id(*id).carry(*id)?),
+                    VarRefRootId::Member(id) => {
+                        VarRefRootId::Member(self.member_site(*id).carry(*id)?)
+                    }
+                    VarRefRootId::SelfRef(id) => VarRefRootId::SelfRef(self.carry_self_ref(id)?),
+                    VarRefRootId::Global(name, position) => {
+                        VarRefRootId::Global(name.clone(), global_at(*position)?)
+                    }
+                };
+                VarRefId::IndexRef(root, path.clone())
+            }
+            VarRefId::GlobalName(name, position) => {
+                VarRefId::GlobalName(name.clone(), global_at(*position)?)
+            }
+        })
+    }
+
+    fn carry_self_ref(&self, id: &SelfRefId) -> Option<SelfRefId> {
+        Some(SelfRefId {
+            self_decl_id: self.decl_id(id.self_decl_id).carry(id.self_decl_id)?,
+            receiver: match id.receiver {
+                LuaDeclOrMemberId::Decl(id) => LuaDeclOrMemberId::Decl(self.decl_id(id).carry(id)?),
+                LuaDeclOrMemberId::Member(id) => {
+                    LuaDeclOrMemberId::Member(self.member_site(id).carry(id)?)
+                }
+            },
+        })
     }
 
     pub fn semantic_decl_id(&self, id: &LuaSemanticDeclId) -> Remap<LuaSemanticDeclId> {

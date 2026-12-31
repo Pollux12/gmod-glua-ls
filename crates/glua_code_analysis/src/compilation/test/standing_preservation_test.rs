@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod test {
     use crate::db_index::derivation::DerivationKind;
-    use crate::{Emmyrc, VirtualWorkspace};
+    use crate::{Emmyrc, LuaDeclId, VirtualWorkspace};
 
     const KINDS: [DerivationKind; 5] = [
         DerivationKind::CallTarget,
@@ -76,13 +76,13 @@ function IsCat(pet) end
         format!("{HEAD}{middle}{TAIL}")
     }
 
-    /// Every derivation of `KINDS` with what each fact it wrote holds.
+    /// Every derivation of `KINDS` or of a statement with what each fact it wrote holds.
     fn stored(ws: &VirtualWorkspace) -> Vec<String> {
         let db = ws.analysis.compilation.get_db();
         let graph = db.reader_graph();
         let mut stored = graph
             .derivations()
-            .filter(|id| KINDS.contains(&id.kind))
+            .filter(|id| KINDS.contains(&id.kind) || id.kind.is_statement())
             .flat_map(|id| {
                 graph
                     .outputs_of(id)
@@ -242,5 +242,173 @@ function IsCat(pet) end
         assert_eq!(ws.stale_derivations(), Vec::new());
         assert_eq!(stored(&ws), stored(&cold));
         assert_eq!(ws.settled_digest(), cold.settled_digest());
+    }
+
+    const STATEMENTS: &str = r#"local base = { speed = 1 }
+local function scale(value)
+    local doubled = value * 2
+    return doubled
+end
+function MakeMover(name)
+    local mover = setmetatable({}, base)
+    local label
+    label = "mover " .. name
+    for key, entry in pairs(player.GetAll()) do
+        local seen = entry
+        print(key, seen)
+    end
+    local describe = function(suffix) return label .. suffix end
+    print(describe("!"), scale(4))
+    return mover
+end
+"#;
+
+    const STATEMENT_KINDS: [DerivationKind; 7] = [
+        DerivationKind::LocalStat,
+        DerivationKind::AssignStat,
+        DerivationKind::ForRangeStat,
+        DerivationKind::Closure,
+        DerivationKind::Call,
+        DerivationKind::LocalFuncStat,
+        DerivationKind::Setmetatable,
+    ];
+
+    fn statement_evaluations(ws: &VirtualWorkspace) -> [usize; 7] {
+        STATEMENT_KINDS.map(|kind| ws.analysis.compilation.last_stats().evaluations(kind))
+    }
+
+    /// How often the edit from `old` to `new` evaluated each of
+    /// `STATEMENT_KINDS`, once it left the index as a cold build has it.
+    fn edit_statements(old: &str, new: &str) -> [usize; 7] {
+        let mut ws = workspace(&[(EDITED, old), USER]);
+        ws.def_file(EDITED, new);
+        let ran = statement_evaluations(&ws);
+        assert_as_cold(&ws, new);
+        ran
+    }
+
+    #[test]
+    fn a_comment_leaves_statements_standing() {
+        let cold = workspace(&[(EDITED, STATEMENTS), USER]);
+        let graph = cold.analysis.compilation.get_db().reader_graph();
+        let file_id = cold.virtual_url_generator.new_uri(EDITED);
+        let file_id = cold.analysis.get_file_id(&file_id).unwrap();
+        for kind in STATEMENT_KINDS {
+            assert!(
+                graph.derivations_of_file(file_id).any(|id| id.kind == kind),
+                "{kind:?} is not covered"
+            );
+        }
+
+        for (at, _) in STATEMENTS.match_indices('\n') {
+            let new = format!("{}\n-- a comment{}", &STATEMENTS[..at], &STATEMENTS[at..]);
+            assert_eq!(edit_statements(STATEMENTS, &new), [0; 7], "{new}");
+        }
+    }
+
+    #[test]
+    fn a_changed_function_runs_its_own_statements_alone() {
+        let text = |body: &str| format!("{STATEMENTS}function Edited(p)\n    {body}\nend\n");
+
+        let ran = edit_statements(&text("local a = 1"), &text("local a = \"one\""));
+
+        // The local, and the function that holds it.
+        assert_eq!(ran, [1, 0, 0, 1, 0, 0, 0]);
+    }
+
+    /// The source layer types both the function and the local by annotation.
+    #[test]
+    fn a_changed_annotation_reaches_what_was_stored_over_it() {
+        let text = |docs: &str, local: &str| {
+            format!(
+                "{docs}\nlocal function pick(value)\n    return value\nend\n\
+                 function Uses()\n    {local}\n    local held = pick(1)\n    print(held)\nend\n"
+            )
+        };
+        let plain = text("", "");
+        for annotated in [
+            text("---@return string", ""),
+            text("---@param value string", ""),
+            text("", "---@type number"),
+        ] {
+            for (from, to) in [(&plain, &annotated), (&annotated, &plain)] {
+                edit(from, to);
+            }
+        }
+    }
+
+    /// Both assignments write the type of the local they share.
+    #[test]
+    fn a_changed_assignment_reaches_the_other_of_its_local() {
+        let text = |value: &str| {
+            format!(
+                "local shared\nfunction Sets()\n    shared = {value}\nend\n\
+                 function SetsToo()\n    shared = \"text\"\nend\n\
+                 function Reads()\n    local read = shared\n    print(read)\nend\n"
+            )
+        };
+
+        edit(&text("1"), &text("true"));
+        edit(&text("1"), &text("nil"));
+        edit(&text("Unknown()"), &text("{}"));
+    }
+
+    /// A call types the parameters of the local function it names.
+    #[test]
+    fn a_changed_call_reaches_the_local_function_it_types() {
+        let text = |call: &str| {
+            format!(
+                "local function inner(value)\n    local held = value\n    print(held)\nend\n\
+                 local function outer(value)\n    inner(value)\nend\n{call}\n"
+            )
+        };
+
+        edit(&text("outer(42)"), &text("outer(\"\")"));
+        edit(
+            &text("if false then outer(42) end"),
+            &text("if 12345 then outer(42) end"),
+        );
+    }
+
+    /// Places a signature holds are relative to its function.
+    #[test]
+    fn a_comment_inside_a_constructor_moves_what_its_signature_names() {
+        let text = |outside: &str, inside: &str| {
+            format!(
+                "local meta = {{}}\nmeta.__index = meta\n{outside}\n\
+                 function Create(name)\n    {inside}\n    \
+                 local made = setmetatable({{ name = name }}, meta)\n    return made\nend\n\
+                 function Uses()\n    local thing = Create(\"a\")\n    print(thing.name)\nend\n"
+            )
+        };
+
+        edit(&text("", ""), &text("-- outside", ""));
+        edit(&text("", ""), &text("", "-- inside"));
+    }
+
+    /// A fallback covers what the statement left, which is what stands.
+    #[test]
+    fn a_statement_under_a_local_fallback_keeps_what_it_left() {
+        let old = r#"---@class Spot
+---@class Drawer
+---@field Draw fun(at: Spot)
+---@type Drawer
+drawer = nil
+function Covered()
+    local spot = Undefined()
+    drawer.Draw(spot)
+end
+"#;
+        let new = old.replace("function Covered", "-- a comment\nfunction Covered");
+        let ws = workspace(&[(EDITED, old), USER]);
+        let position = u32::try_from(old.find("spot =").unwrap()).unwrap().into();
+        let file_id = ws.virtual_url_generator.new_uri(EDITED);
+        let file_id = ws.analysis.get_file_id(&file_id).unwrap();
+        let types = ws.analysis.compilation.get_db().get_type_index();
+        assert!(types.has_fallback_cover(&LuaDeclId::new(file_id, position).into()));
+
+        let ran = edit_statements(old, &new);
+
+        assert_eq!(ran[0], 0);
     }
 }

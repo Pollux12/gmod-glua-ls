@@ -3,14 +3,21 @@
 
 use std::sync::Arc;
 
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 
 use super::FileRemap;
 use crate::db_index::call_site_param::CallSiteParamContribution;
 use crate::db_index::derivation::{DerivedFact, FactKey};
 use crate::db_index::dynamic_field::{DynamicFieldIndex, SiteFact};
+use crate::db_index::metatable::MetatableBinding;
 use crate::db_index::net_site::{StoredNetCall, carried_range, carry_calls, carry_fact};
-use crate::{DbIndex, InFiled, InstalledSiteRecord, LuaCallTarget, LuaSignatureId, Remap};
+use crate::db_index::property::LuaInferredStringDefault;
+use crate::db_index::signature::LayeredSignature;
+use crate::db_index::r#type::{LayeredType, carry_type, carry_type_fact};
+use crate::{
+    DbIndex, InFiled, InstalledSiteRecord, LuaCallTarget, LuaDeclId, LuaDefinitionId, LuaMemberId,
+    LuaSignatureId, LuaType, LuaTypeFact, Remap, SpecialCallFact,
+};
 
 type Site = InFiled<TextRange>;
 
@@ -43,6 +50,30 @@ pub(crate) enum PreservedFact {
     DynamicFieldSite {
         site: Site,
         facts: Vec<SiteFact>,
+    },
+    Type(Box<LayeredType>),
+    Signature(Box<LayeredSignature>),
+    DeclClaim {
+        decl_id: LuaDeclId,
+        position: TextSize,
+        reads_through_call_or_index: bool,
+    },
+    MemberCollection {
+        member_id: LuaMemberId,
+        base: LuaType,
+    },
+    Definition {
+        definition: LuaDefinitionId,
+        fact: LuaTypeFact,
+    },
+    SpecialCall(Vec<SpecialCallFact>),
+    Metatable {
+        table: Site,
+        bindings: Vec<MetatableBinding>,
+    },
+    StringDefaults {
+        decl_id: LuaDeclId,
+        defaults: Vec<LuaInferredStringDefault>,
     },
 }
 
@@ -116,6 +147,51 @@ impl PreservedFact {
                     .collect::<Option<_>>()?,
                 site: moved(site)?,
             },
+            Self::Type(layered) => Self::Type(Box::new(layered.carried(remap)?)),
+            Self::Signature(layered) => Self::Signature(Box::new(layered.carried(remap)?)),
+            Self::DeclClaim {
+                decl_id,
+                position,
+                reads_through_call_or_index,
+            } => Self::DeclClaim {
+                decl_id: remap.decl_id(decl_id).carry(decl_id)?,
+                position: remap.pos(decl_id.file_id, position).carry(position)?,
+                reads_through_call_or_index,
+            },
+            Self::MemberCollection { member_id, base } => Self::MemberCollection {
+                member_id: remap.member_id(member_id).carry(member_id)?,
+                base: carry_type(base, remap)?,
+            },
+            Self::Definition { definition, fact } => Self::Definition {
+                definition: remap.definition_id(&definition).carry(definition)?,
+                fact: carry_type_fact(fact, remap)?,
+            },
+            Self::SpecialCall(facts) => Self::SpecialCall(
+                facts
+                    .into_iter()
+                    .map(|fact| fact.carried(remap))
+                    .collect::<Option<_>>()?,
+            ),
+            Self::Metatable { table, bindings } => Self::Metatable {
+                table: remap.table_range(&table).carry(table)?,
+                bindings: bindings
+                    .into_iter()
+                    .map(|binding| binding.carried(remap))
+                    .collect::<Option<_>>()?,
+            },
+            Self::StringDefaults { decl_id, defaults } => Self::StringDefaults {
+                decl_id: remap.decl_id(decl_id).carry(decl_id)?,
+                defaults: defaults
+                    .into_iter()
+                    .map(|default| {
+                        let range = carried_range(remap, decl_id.file_id, default.source_range)?;
+                        Some(LuaInferredStringDefault {
+                            source_range: range,
+                            ..default
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
         })
     }
 }
@@ -131,7 +207,38 @@ impl DbIndex {
                 | FactKey::CallSiteParam(_)
                 | FactKey::InstalledSite(_)
                 | FactKey::DynamicFieldSite(_)
+                | FactKey::DeclClaim(_)
+                | FactKey::MemberCollection(_)
+                | FactKey::DefinitionFact(_)
+                | FactKey::SpecialCall(..)
+                | FactKey::Metatable(_)
+                | FactKey::DeclDefault(_)
+        ) || Self::layers_over_source(key)
+    }
+
+    /// Whether what a derivation stored under `key` lies over what the source
+    /// layer of the file owning it did, which [`Self::stands_on_source`]
+    /// compares.
+    pub(crate) fn layers_over_source(key: &FactKey) -> bool {
+        matches!(
+            key,
+            FactKey::TypeCacheDecl(_)
+                | FactKey::TypeCacheMember(_)
+                | FactKey::TypeCacheSyntax(_)
+                | FactKey::Signature(_)
         )
+    }
+
+    /// Whether the source layer leaves what `fact` lies over as it left it when
+    /// the derivation stored it.
+    pub(crate) fn stands_on_source(&self, fact: &PreservedFact) -> bool {
+        match fact {
+            PreservedFact::Type(layered) => self.get_type_index().stands_on_source(layered),
+            PreservedFact::Signature(layered) => {
+                self.get_signature_index().stands_on_source(layered)
+            }
+            _ => true,
+        }
     }
 
     /// What is stored under the primary fact `key`; `None` for a key
@@ -185,7 +292,55 @@ impl DbIndex {
                     facts,
                 })
             }
-            _ => return None,
+            FactKey::Signature(signature_id) => Some(PreservedFact::Signature(Box::new(
+                self.get_signature_index().layered_signature(*signature_id),
+            ))),
+            FactKey::DeclClaim(decl_id) => self.get_type_index().stored_decl_claim(decl_id).map(
+                |(position, reads_through_call_or_index)| PreservedFact::DeclClaim {
+                    decl_id: *decl_id,
+                    position,
+                    reads_through_call_or_index,
+                },
+            ),
+            FactKey::MemberCollection(member_id) => {
+                let member_id = member_id.to_id();
+                self.get_type_index()
+                    .stored_collection_base(&member_id)
+                    .map(|base| PreservedFact::MemberCollection {
+                        member_id,
+                        base: base.clone(),
+                    })
+            }
+            FactKey::DefinitionFact(definition) => self
+                .get_type_index()
+                .stored_definition_fact(definition)
+                .map(|fact| PreservedFact::Definition {
+                    definition: **definition,
+                    fact: fact.clone(),
+                }),
+            FactKey::SpecialCall(file_id, position) => {
+                let facts = self.get_flow_index().settled_facts_at(*file_id, *position);
+                (!facts.is_empty()).then(|| PreservedFact::SpecialCall(facts.to_vec()))
+            }
+            FactKey::Metatable(table) => {
+                let bindings = self.get_metatable_index().bindings(table);
+                (!bindings.is_empty()).then(|| PreservedFact::Metatable {
+                    table: table.clone(),
+                    bindings: bindings.to_vec(),
+                })
+            }
+            FactKey::DeclDefault(decl_id) => {
+                let defaults = self.get_property_index().stored_string_defaults(decl_id);
+                (!defaults.is_empty()).then(|| PreservedFact::StringDefaults {
+                    decl_id: *decl_id,
+                    defaults: defaults.to_vec(),
+                })
+            }
+            _ => {
+                let owner = key.as_type_owner()?;
+                let layered = self.get_type_index().layered_type(owner);
+                Some(PreservedFact::Type(Box::new(layered)))
+            }
         };
         Some(fact.unwrap_or(PreservedFact::Empty))
     }
@@ -224,6 +379,37 @@ impl DbIndex {
             PreservedFact::DynamicFieldSite { site, facts } => self
                 .get_dynamic_field_index_mut()
                 .file_site_facts(&site, facts),
+            PreservedFact::Type(layered) => {
+                self.get_type_index_mut().restore_layered_type(*layered);
+            }
+            PreservedFact::Signature(layered) => self
+                .get_signature_index_mut()
+                .restore_layered_signature(*layered),
+            PreservedFact::DeclClaim {
+                decl_id,
+                position,
+                reads_through_call_or_index,
+            } => self.get_type_index_mut().record_decl_write_claim(
+                decl_id,
+                position,
+                reads_through_call_or_index,
+            ),
+            PreservedFact::MemberCollection { member_id, base } => self
+                .get_type_index_mut()
+                .set_member_collection_base(member_id, Some(base)),
+            PreservedFact::Definition { definition, fact } => {
+                self.get_type_index_mut()
+                    .bind_definition_fact(definition, fact);
+            }
+            PreservedFact::SpecialCall(facts) => {
+                self.get_flow_index_mut().restore_special_call(facts);
+            }
+            PreservedFact::Metatable { table, bindings } => self
+                .get_metatable_index_mut()
+                .restore_bindings(&table, bindings),
+            PreservedFact::StringDefaults { decl_id, defaults } => self
+                .get_property_index_mut()
+                .restore_string_defaults(decl_id, defaults),
         }
     }
 

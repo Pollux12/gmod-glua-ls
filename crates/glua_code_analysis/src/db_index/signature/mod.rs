@@ -61,6 +61,30 @@ use crate::{FileId, GmodStateMask, LuaType, WorkspaceId, db_index::LuaDeclId};
 
 use super::traits::LuaIndex;
 
+/// The signature of one function as its derivations left it, and as its source
+/// layer had left it to them.
+#[derive(Debug, Clone)]
+pub(crate) struct LayeredSignature {
+    id: LuaSignatureId,
+    derived: Option<LuaSignature>,
+    source: Option<LuaSignature>,
+}
+
+impl LayeredSignature {
+    pub(crate) fn carried(self, remap: &crate::FileRemap) -> Option<Self> {
+        let id = remap.signature_id(self.id).carry(self.id)?;
+        let carry = |signature: Option<LuaSignature>| match signature {
+            Some(signature) => signature.carried(self.id, id, remap).map(Some),
+            None => Some(None),
+        };
+        Some(Self {
+            id,
+            derived: carry(self.derived)?,
+            source: carry(self.source)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LuaSignatureIndex {
     signatures: CowShards<LuaSignatureId, LuaSignature>,
@@ -344,6 +368,50 @@ impl LuaSignatureIndex {
         }
         if let Entry::Vacant(entry) = self.source_signatures.entry(signature_id) {
             entry.insert(self.signatures.get(&signature_id).cloned());
+        }
+    }
+
+    fn source_signature(&self, signature_id: &LuaSignatureId) -> Option<&LuaSignature> {
+        match self.source_signatures.get(signature_id) {
+            Some(source) => source.as_ref(),
+            None => self.signatures.get(signature_id),
+        }
+    }
+
+    /// What each layer left of `signature_id`.
+    pub(crate) fn layered_signature(&self, signature_id: LuaSignatureId) -> LayeredSignature {
+        LayeredSignature {
+            id: signature_id,
+            derived: self.signatures.get(&signature_id).cloned(),
+            source: self.source_signature(&signature_id).cloned(),
+        }
+    }
+
+    /// Whether the source layer leaves the signature of `layered` as it left it
+    /// there.
+    pub(crate) fn stands_on_source(&self, layered: &LayeredSignature) -> bool {
+        self.source_signature(&layered.id) == layered.source.as_ref()
+    }
+
+    /// Stores what derivations left of `layered` over the source layer's
+    /// signature, which it [`Self::stands_on_source`] with.
+    pub(crate) fn restore_layered_signature(&mut self, layered: LayeredSignature) {
+        let LayeredSignature {
+            id,
+            derived,
+            source,
+        } = layered;
+        let Some(derived) = derived.filter(|derived| source.as_ref() != Some(derived)) else {
+            return;
+        };
+        let constructed = derived
+            .instance_return_alias()
+            .filter(|alias| !alias.field_params.is_empty())
+            .and_then(|alias| alias.table);
+        *self.get_or_create_for_body(id) = derived;
+        self.note_param_write(id);
+        if let Some(table) = constructed {
+            self.register_table_constructor(id.get_file_id(), table + id.get_position(), id);
         }
     }
 

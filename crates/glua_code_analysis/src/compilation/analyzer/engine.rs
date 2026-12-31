@@ -1016,11 +1016,9 @@ fn preserved_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
             id.kind != DerivationKind::NetHelper || !map.changes_within(site)
         }
         Standing::Statements(statements) => {
-            !matches!(
+            matches!(
                 id.kind,
-                DerivationKind::NetCall
-                    | DerivationKind::NetHelper
-                    | DerivationKind::DynamicFieldWrite
+                DerivationKind::CallTarget | DerivationKind::CallSiteParam
             ) || standing_at(statements, site.start()).is_some_and(|statement| statement.isolated)
         }
     };
@@ -1774,6 +1772,26 @@ impl Engine {
         self.standing_preserved.extend(ids);
     }
 
+    /// Notes that `ids`, of rebuilt files, by the ids the edits gave them, are
+    /// about to lose what they stored after all: what read it, and the loops
+    /// that hold them, settle again.
+    pub(crate) fn note_standing_lost(&mut self, db: &DbIndex, ids: &[DerivationId]) {
+        let graph = db.reader_graph();
+        for key in ids.iter().flat_map(|id| graph.outputs_of(*id)) {
+            self.loops
+                .removed_outputs
+                .insert(key.clone(), derivation::UNSEEN);
+        }
+        for (number, rebuilt, others) in graph.loops_holding(ids.iter().copied()) {
+            self.loops.split.push(SplitLoop {
+                number,
+                lost: true,
+                rebuilt,
+                others,
+            });
+        }
+    }
+
     /// Whether `member` was removed and built again.
     fn is_rebuilt(&self, member: &DerivationId) -> bool {
         self.rebuilt.contains(&member.file_id) && !self.standing_preserved.contains(member)
@@ -1794,16 +1812,34 @@ impl Engine {
         }
         kept.sort_unstable();
         let mut fork = db.fork_independent();
+        let mut checked = FxHashSet::default();
         for id in kept {
-            self.evaluate_group(&mut fork, &[id], recipe);
-            let written = [graph, fork.reader_graph()].map(|graph| graph.outputs_of(id));
-            for key in written.into_iter().flatten() {
-                let (stands, fresh) = (db.fact_fingerprint(key), fork.fact_fingerprint(key));
-                assert!(
-                    stands == fresh,
-                    "{id:?} kept {key:?} as {stands:x}, evaluates to {fresh:x}"
-                );
+            if checked.contains(&id) {
+                continue;
             }
+            let group = co_producers(db, id);
+            self.evaluate_group(&mut fork, &group, recipe);
+            for id in &group {
+                let fresh = fork.reader_graph();
+                // A primary fact it did not store and another does joins the
+                // two: the order they run in settles what both store.
+                let joins_others = fresh
+                    .outputs_of(*id)
+                    .filter(|key| key.is_primary())
+                    .flat_map(|key| graph.producers_of_fact(key))
+                    .any(|producer| {
+                        producer.kind != DerivationKind::Source && !group.contains(&producer)
+                    });
+                let added = fresh.outputs_of(*id).filter(|_| !joins_others);
+                for key in graph.outputs_of(*id).chain(added) {
+                    let (stands, fresh) = (db.fact_fingerprint(key), fork.fact_fingerprint(key));
+                    assert!(
+                        stands == fresh,
+                        "{id:?} kept {key:?} as {stands:x}, evaluates to {fresh:x}"
+                    );
+                }
+            }
+            checked.extend(group);
         }
     }
 

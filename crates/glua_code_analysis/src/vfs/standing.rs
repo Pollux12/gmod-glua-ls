@@ -34,8 +34,10 @@ pub struct StandingStatement {
     pub old: TextRange,
     pub new: TextRange,
     /// Whether it holds no name that code the edit reaches binds to a function
-    /// or another name, or writes a field of, in whatever scope: what looks a
-    /// name up across the whole file finds for it what it found before.
+    /// or another name, or writes a field of, in whatever scope, and defines no
+    /// local function such code calls: what looks a name up across the whole
+    /// file, or the calls that type a parameter, finds for it what it found
+    /// before.
     pub isolated: bool,
 }
 
@@ -82,6 +84,7 @@ pub(super) fn standing_statements(
     let locals = old.locals.union(&new.locals).copied().collect();
     let mut reach = Reach::new(&new, &old_of, &locals);
     let mut loose = FxHashSet::default();
+    let mut called = FxHashSet::default();
     let mut next_old = 0;
     let mut next_new = 0;
     for kept in old_of
@@ -102,11 +105,14 @@ pub(super) fn standing_statements(
                     .unwrap_or_else(|| (vec![old.range], vec![new.range]));
                 loose.extend(old.loose_names_within(&gone));
                 loose.extend(new.loose_names_within(&added));
+                called.extend(old.locals_called_within(&gone, &locals));
+                called.extend(new.locals_called_within(&added, &locals));
             }
         } else {
             for changed in gone.iter().chain(added) {
                 reach.names.extend(changed.effects(&locals));
                 loose.extend(changed.loose_names_within(&[changed.range]));
+                called.extend(changed.locals_called_within(&[changed.range], &locals));
                 if changed.redirects_flow() {
                     reach.fall_from(kept.0);
                 }
@@ -118,9 +124,10 @@ pub(super) fn standing_statements(
     for (at, statement) in new.statements.iter().enumerate() {
         if old_of[at].is_some() && !reach.stands[at] {
             loose.extend(statement.loose_names_within(&[statement.range]));
+            called.extend(statement.locals_called_within(&[statement.range], &locals));
         }
     }
-    let isolated = isolated_statements(&new, &reach.stands, loose);
+    let isolated = isolated_statements(&new, &reach.stands, &locals, loose, called);
     new.statements
         .iter()
         .zip(&old_of)
@@ -136,31 +143,53 @@ pub(super) fn standing_statements(
         .collect()
 }
 
-/// Which statements of `code` that stand hold none of the `loose` names, nor
-/// one that a standing statement holding a loose name makes loose in turn.
-fn isolated_statements(code: &Code, stands: &[bool], loose: FxHashSet<&str>) -> Vec<bool> {
+/// Which statements of `code` that stand hold none of the `loose` names and
+/// bind none of the `called` locals, nor one that a standing statement which
+/// does makes loose or calls in turn.
+fn isolated_statements(
+    code: &Code,
+    stands: &[bool],
+    locals: &FxHashSet<&str>,
+    loose: FxHashSet<&str>,
+    called: FxHashSet<&str>,
+) -> Vec<bool> {
     let mut isolated = stands.to_vec();
-    if loose.is_empty() {
+    if loose.is_empty() && called.is_empty() {
         return isolated;
     }
+    let mut loosened = vec![false; stands.len()];
     let mut holders = FxHashMap::<&str, Vec<usize>>::default();
+    let mut binders = FxHashMap::<&str, Vec<usize>>::default();
     for (at, statement) in code.statements.iter().enumerate() {
         if stands[at] {
             for (name, _) in statement.names() {
                 holders.entry(name).or_default().push(at);
             }
-        }
-    }
-    let mut pending = loose.into_iter().collect::<Vec<_>>();
-    while let Some(name) = pending.pop() {
-        for at in holders.remove(name).unwrap_or_default() {
-            if std::mem::take(&mut isolated[at]) {
-                let statement = &code.statements[at];
-                pending.extend(statement.loose_names_within(&[statement.range]));
+            for name in statement.loose_names_within(&[statement.range]) {
+                binders.entry(name).or_default().push(at);
             }
         }
     }
-    isolated
+    let mut loose = loose.into_iter().collect::<Vec<_>>();
+    let mut called = called.into_iter().collect::<Vec<_>>();
+    loop {
+        let (reached, is_loose) = if let Some(name) = loose.pop() {
+            (holders.remove(name), true)
+        } else if let Some(name) = called.pop() {
+            (binders.remove(name), false)
+        } else {
+            return isolated;
+        };
+        for at in reached.unwrap_or_default() {
+            let statement = &code.statements[at];
+            if std::mem::take(&mut isolated[at]) {
+                called.extend(statement.locals_called_within(&[statement.range], locals));
+            }
+            if is_loose && !std::mem::replace(&mut loosened[at], true) {
+                loose.extend(statement.loose_names_within(&[statement.range]));
+            }
+        }
+    }
 }
 
 /// The top-level statements of a file.
@@ -447,6 +476,20 @@ impl<'a> Statement<'a> {
             }
         }
         names.iter().map(|name| &text[name.get_range()]).collect()
+    }
+
+    /// Those of `locals` the code in `ranges`, which are in order and apart,
+    /// calls by name.
+    fn locals_called_within(&self, ranges: &[TextRange], locals: &FxHashSet<&str>) -> Vec<&'a str> {
+        self.stat
+            .descendants::<LuaCallExpr>()
+            .filter(|call| any_contains(ranges, call.get_position()))
+            .filter_map(|call| match call.get_prefix_expr()? {
+                LuaExpr::NameExpr(name) => Some(&self.text[name.get_name_token()?.get_range()]),
+                _ => None,
+            })
+            .filter(|name| locals.contains(name))
+            .collect()
     }
 
     /// The [`Self::effects`] of the code in `ranges`, which are in order and
@@ -796,6 +839,24 @@ mod tests {
                 "U.a = 1",
                 "V.a = 1"
             ]
+        );
+    }
+
+    /// What a parameter holds comes of every call of its function, so a
+    /// changed call reaches the function, and those it calls in turn, but no
+    /// other caller.
+    #[test]
+    fn a_changed_call_leaves_the_local_functions_it_reaches_unisolated() {
+        let text = |argument: &str| {
+            format!(
+                "local function inner(p) print(p) end\nlocal function outer(p) inner(p) end\n\
+                 function T.other() outer(1) end\nfunction T.changed() outer({argument}) end\n"
+            )
+        };
+
+        assert_eq!(
+            isolated(&text("2"), &text("\"x\"")),
+            ["function T.other() outer(1) end"]
         );
     }
 

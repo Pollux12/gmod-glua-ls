@@ -273,6 +273,38 @@ impl LuaFlowIndex {
             })
     }
 
+    /// What the special call at `position` settled, unrecorded.
+    pub(crate) fn settled_facts_at(
+        &self,
+        file_id: FileId,
+        position: TextSize,
+    ) -> &[SpecialCallFact] {
+        self.settled_special_calls
+            .get(&(file_id, position))
+            .map_or(&[], |settled| &settled.facts)
+    }
+
+    /// Settles `facts` as the special calls they name did, each effect among
+    /// them published to the flow walk.
+    pub(crate) fn restore_special_call(&mut self, facts: Vec<SpecialCallFact>) {
+        for fact in facts {
+            match fact {
+                SpecialCallFact::FlowEffect {
+                    site_file,
+                    site_position,
+                    target,
+                    type_ref,
+                } => {
+                    self.add_special_call_effect(site_file, site_position, target, type_ref);
+                }
+                fact => {
+                    let (file_id, position) = fact.site();
+                    self.install_special_call_facts(file_id, position, [fact]);
+                }
+            }
+        }
+    }
+
     pub fn settled_special_call_facts(&self) -> impl Iterator<Item = &SpecialCallFact> {
         self.settled_special_calls
             .values()
@@ -710,6 +742,81 @@ impl SpecialCallFact {
             target,
             type_ref,
         }
+    }
+
+    /// The fact with every position of `remap`'s file it names moved, if all of
+    /// them have a new place.
+    pub(crate) fn carried(self, remap: &crate::FileRemap) -> Option<Self> {
+        let carry_type = |typ| crate::db_index::r#type::carry_type(typ, remap);
+        let (file_id, position) = self.site();
+        let moved = remap.pos(file_id, position).carry(position)?;
+        Some(match self {
+            Self::StrTplDecl {
+                site_file,
+                class,
+                constraint,
+                param_idx,
+                is_colon_define,
+                is_colon_call,
+                ..
+            } => Self::StrTplDecl {
+                site_file,
+                site_position: moved,
+                class,
+                constraint: carry_type(constraint)?,
+                param_idx,
+                is_colon_define,
+                is_colon_call,
+            },
+            Self::SuperEdge {
+                site_file,
+                child,
+                super_type,
+                source_file,
+                source_range,
+                ..
+            } => Self::SuperEdge {
+                site_file,
+                site_position: moved,
+                child,
+                super_type: carry_type(super_type)?,
+                source_file,
+                source_range: remap.range(source_file, source_range).carry(source_range)?,
+            },
+            Self::CallOperator {
+                site_file,
+                operator,
+                owner,
+                signature,
+                strip_self,
+                return_self,
+                ..
+            } => Self::CallOperator {
+                site_file,
+                site_position: moved,
+                operator: LuaOperatorId {
+                    position: remap
+                        .pos(operator.file_id, operator.position)
+                        .carry(operator.position)?,
+                    ..operator
+                },
+                owner: remap.operator_owner(&owner).carry(owner)?,
+                signature: remap.signature_id(signature).carry(signature)?,
+                strip_self,
+                return_self,
+            },
+            Self::FlowEffect {
+                site_file,
+                target,
+                type_ref,
+                ..
+            } => Self::FlowEffect {
+                site_file,
+                site_position: moved,
+                target: remap.carry_var_ref(site_file, &target)?,
+                type_ref: carry_type(type_ref)?,
+            },
+        })
     }
 
     fn site(&self) -> (FileId, TextSize) {
