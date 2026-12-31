@@ -31,6 +31,9 @@ pub fn add_completions(builder: &mut CompletionBuilder) -> Option<()> {
     if builder.is_cancelled() {
         return None;
     }
+    if gmod_system_provider::add_phrase_string_completion_items(builder) {
+        return Some(());
+    }
     equality_provider::add_completion(builder);
     if builder.is_cancelled() {
         return None;

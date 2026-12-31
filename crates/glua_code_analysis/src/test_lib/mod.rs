@@ -55,6 +55,8 @@ derma = derma or {}
 file = file or {}
 scripted_ents = scripted_ents or {}
 weapons = weapons or {}
+language = language or {}
+surface = surface or {}
 
 Entity = Entity or {}
 
@@ -318,10 +320,22 @@ function hook.Remove(eventName, identifier) end
 ---@param name string
 ---@[call_arg("gmod.concommand", "callback")]
 ---@param callback function
+---@param autoComplete? any
+---@[call_arg("gmod.concommand", "description")]
+---@param helpText? any
 function concommand.Add(name, callback, autoComplete, helpText, flags) end
+
+---@[call_arg("gmod.concommand", "reference")]
+---@param name string
+function concommand.Remove(name) end
 
 ---@[call_arg("gmod.convar", "define_server")]
 ---@param name string
+---@[call_arg("gmod.convar", "value")]
+---@param value any
+---@param flags? any
+---@[call_arg("gmod.convar", "description")]
+---@param helptext? any
 function _G.CreateConVar(name, value, flags, helptext, min, max) end
 
 ---@[call_arg("gmod.convar", "define_client")]
@@ -349,9 +363,55 @@ function _G.Color(r, g, b, a) end
 
 ---@[call_arg("gmod.timer", "define")]
 ---@param identifier string
+---@[call_arg("gmod.timer", "delay")]
+---@param delay any
+---@[call_arg("gmod.timer", "repetitions")]
+---@param repetitions any
 ---@[call_arg("gmod.timer", "callback")]
 ---@param func function
 function timer.Create(identifier, delay, repetitions, func) end
+
+---@[call_arg("gmod.timer", "reference")]
+---@param identifier string
+function timer.Remove(identifier) end
+
+---@[call_arg("gmod.timer", "exists")]
+---@param identifier string
+---@return boolean
+function timer.Exists(identifier) end
+
+---@[call_arg("gmod.concommand", "reference")]
+---@[call_arg("gmod.convar", "reference")]
+---@param command string
+function _G.RunConsoleCommand(command, ...) end
+
+cvars = cvars or {}
+
+---@[call_arg("gmod.convar", "reference")]
+---@param name string
+---@param callback function
+function cvars.AddChangeCallback(name, callback, identifier) end
+
+---@[call_arg("gmod.font", "define")]
+---@param fontName string
+---@[call_arg("gmod.font", "data")]
+---@param fontData table
+function surface.CreateFont(fontName, fontData) end
+
+---@[call_arg("gmod.font", "reference")]
+---@param font string
+function surface.SetFont(font) end
+
+---@[call_arg("gmod.localization", "define")]
+---@param placeholder string
+---@[call_arg("gmod.localization", "value")]
+---@param fulltext string
+function language.Add(placeholder, fulltext) end
+
+---@[call_arg("gmod.localization", "reference")]
+---@param phrase string
+---@return string
+function language.GetPhrase(phrase) end
 
 ---@param delay number
 ---@[call_arg("gmod.timer", "simple")]

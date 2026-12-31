@@ -15,6 +15,7 @@ use glua_parser::{
 use lsp_types::Location;
 use tokio_util::sync::CancellationToken;
 
+use crate::handlers::gmod_registry;
 use crate::handlers::gmod_string_context::{
     extract_string_call_context, is_annotated_derma_skin_string_context,
     is_annotated_vgui_panel_string_context, is_net_message_string_context, normalize_string_name,
@@ -104,9 +105,20 @@ pub fn search_references(
             {
                 return Some(result);
             }
+
+            if let Some(locations) = gmod_registry::registry_references(
+                compilation,
+                semantic_model,
+                &string_token,
+                include_declaration,
+            ) {
+                return Some(locations);
+            }
         }
 
-        let _ = search_string_references(semantic_model, string_token, &mut result);
+        if semantic_model.get_emmyrc().references.short_string_search {
+            let _ = search_string_references(semantic_model, string_token, &mut result);
+        }
     } else if semantic_model.get_emmyrc().references.fuzzy_search {
         let _ = fuzzy_search_references(compilation, token, &mut result, cancel_token);
     }

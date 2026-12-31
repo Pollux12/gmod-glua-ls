@@ -80,10 +80,12 @@ Here `panel.Base` is treated as the panel's base class. Use dots for nested fiel
 |---|---|---|
 | `gmod.net_message` | `define`, `start`, `receive`, `callback`, `reference` | Replacement network APIs or declarations provided without source code |
 | `gmod.hook` | `add`, `emit`, `callback`, `gamemode_table`, `remove`, `reference` | Hook registration, hook calls, callback inference, and hook name lookup |
-| `gmod.concommand` | `define`, `callback` | Console command registration and callback tracking |
+| `gmod.concommand` | `define`, `callback`, `reference`, `description` | Console command registration, callback tracking, and command name lookup |
 | `gmod.net_payload` | `target`, `bits` | The recipient of a net send, and the bit count of a net read or write |
-| `gmod.convar` | `define`, `define_server`, `define_client`, `reference`, `exists` | ConVar registration, lookup by name, and `ConVarExists`-style checks |
-| `gmod.timer` | `define`, `callback`, `simple` | Timer creation and callback tracking |
+| `gmod.convar` | `define`, `define_server`, `define_client`, `reference`, `exists`, `value`, `description` | ConVar registration, lookup by name, and `ConVarExists`-style checks |
+| `gmod.timer` | `define`, `callback`, `simple`, `reference`, `exists`, `delay`, `repetitions` | Timer creation, callback tracking, and timer name lookup |
+| `gmod.font` | `define`, `reference`, `data` | Font creation and font name lookup |
+| `gmod.localization` | `define`, `reference`, `value` | Language phrases and phrase lookup |
 | `gmod.load` | `include`, `addcsluafile`, `add_cs_lua_file`, `includecs`, `include_cs`, `require`, `compilefile` | File loading and realm detection for wrappers |
 | `gmod.environment` | `target`, `environment` | `setfenv`-style functions that give a function a new environment table |
 | `gmod.file_find` | `glob`, `search_path`, `path` | Files found by `file.Find` loader loops |
@@ -140,6 +142,48 @@ local function RunHook(eventName, ...)
     return hook.Run(eventName, ...)
 end
 ```
+
+---
+
+## Named registries
+
+GLuaLS connects the names of ConVars, console commands, timers, fonts and language phrases to the code that registers them.
+
+- Hover a name to see where it is registered, with its default value, help text, timer delay, font data or phrase text.
+- Go to definition jumps to the registering call.
+- Find all references lists every place that uses the name, skipping unrelated strings that happen to match.
+- Completion inside a name argument lists the names the workspace registers.
+
+Use `define` for the name a function registers and `reference` for the name it looks up. For example, you can annotate your own font helpers.
+
+```lua
+---@[call_arg("gmod.font", "define")]
+---@param name string
+---@[call_arg("gmod.font", "data")]
+---@param data table
+local function CreateHudFont(name, data)
+    surface.CreateFont(name, data)
+end
+
+---@param text string
+---@[call_arg("gmod.font", "reference")]
+---@param font string
+local function DrawHudText(text, font) end
+```
+
+Use `value` to show a ConVar's default or a phrase's text on hover. Use `description` for help text, `delay` and `repetitions` for timer settings, and `data` for font settings.
+
+ConVar and console command names match in any case, as they do in game.
+
+### Language phrases
+
+Type `#` in a string to complete a phrase such as `"#myaddon.title"`. GLuaLS reads phrases from `language.Add` calls and `resource/localization/<language>/*.properties` files in your workspace.
+
+```properties
+myaddon.title=My Addon
+```
+
+The hover shows the text for each language, and go to definition opens the line in each file.
 
 ---
 

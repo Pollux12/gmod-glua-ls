@@ -8,6 +8,7 @@ pub(crate) use class_load_projection::{
 use crate::db_index::cow_shards::{CowCell, CowShards};
 use crate::db_index::derivation::hash_local;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
@@ -234,6 +235,42 @@ impl Hash for GmodTimerSiteMetadata {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmodRegistrySiteMetadata {
+    pub syntax_id: LuaSyntaxId,
+    pub domain: &'static str,
+    pub definition: bool,
+    pub name: String,
+    pub name_range: TextRange,
+}
+
+impl Hash for GmodRegistrySiteMetadata {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            syntax_id,
+            domain,
+            definition,
+            name,
+            name_range,
+        } = self;
+        hash_local(syntax_id, state);
+        domain.hash(state);
+        definition.hash(state);
+        name.hash(state);
+        hash_local(name_range, state);
+    }
+}
+
+/// Where a string registry's name is registered: the name's range and the
+/// registering call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmodRegistryDefinition {
+    pub spelling: SmolStr,
+    pub file_id: FileId,
+    pub name_range: TextRange,
+    pub call: LuaSyntaxId,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct GmodHookFileMetadata {
     pub sites: Vec<GmodHookSiteMetadata>,
@@ -247,6 +284,7 @@ pub struct GmodSystemFileMetadata {
     pub concommand_add_calls: Vec<GmodConcommandSiteMetadata>,
     pub convar_create_calls: Vec<GmodConVarSiteMetadata>,
     pub timer_calls: Vec<GmodTimerSiteMetadata>,
+    pub registry_sites: Vec<GmodRegistrySiteMetadata>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -257,6 +295,10 @@ pub struct GmodSystemAggregate {
     convar_registration_count: HashMap<String, usize>,
     duplicate_registrations:
         HashMap<(GmodSystemRegistrationKind, String), Vec<GmodSystemRegistration>>,
+    /// Every string registry's names by domain, sorted, with where each is
+    /// registered.
+    registry_definitions: HashMap<&'static str, BTreeMap<String, Vec<GmodRegistryDefinition>>>,
+    registry_references: HashMap<&'static str, HashMap<String, Vec<InFiled<TextRange>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -318,6 +360,55 @@ fn note_system_writes(metadata: &GmodSystemFileMetadata) {
 }
 
 impl GmodSystemAggregate {
+    /// The names registered in the string registry `domain`, sorted, with
+    /// where each is registered.
+    pub fn registry_definitions(
+        &self,
+        domain: &str,
+    ) -> Option<&BTreeMap<String, Vec<GmodRegistryDefinition>>> {
+        derivation::note_read(|| FactKey::GmodInferScan);
+        self.registry_definitions.get(domain)
+    }
+
+    pub fn registry_references(
+        &self,
+        registry: &crate::GmodStringRegistry,
+        name: &str,
+    ) -> &[InFiled<TextRange>] {
+        derivation::note_read(|| FactKey::GmodInferScan);
+        self.registry_references
+            .get(registry.domain)
+            .and_then(|names| names.get(registry.key(name).as_ref()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn add_registry_definition(
+        &mut self,
+        domain: &'static str,
+        name: Option<&str>,
+        file_id: FileId,
+        name_range: Option<TextRange>,
+        call: LuaSyntaxId,
+    ) {
+        if let (Some(name), Some(name_range), Some(registry)) = (
+            normalize_system_name(name),
+            name_range,
+            crate::gmod_string_registry(domain),
+        ) {
+            self.registry_definitions
+                .entry(domain)
+                .or_default()
+                .entry(registry.key(name).into_owned())
+                .or_default()
+                .push(GmodRegistryDefinition {
+                    spelling: SmolStr::new(name),
+                    file_id,
+                    name_range,
+                    call,
+                });
+        }
+    }
+
     pub fn is_known_net_message(&self, name: &str) -> bool {
         note_system_read(GmodSystemRegistrationKind::NetMessage, name);
         self.known_net_messages.contains(name)
@@ -776,7 +867,44 @@ impl GmodInferIndex {
                 }
             }
 
+            for site in &metadata.registry_sites {
+                if site.definition {
+                    aggregate.add_registry_definition(
+                        site.domain,
+                        Some(&site.name),
+                        *file_id,
+                        Some(site.name_range),
+                        site.syntax_id,
+                    );
+                } else if let Some(registry) = crate::gmod_string_registry(site.domain) {
+                    aggregate
+                        .registry_references
+                        .entry(site.domain)
+                        .or_default()
+                        .entry(registry.key(&site.name).into_owned())
+                        .or_default()
+                        .push(InFiled::new(*file_id, site.name_range));
+                }
+            }
+
+            for site in &metadata.timer_calls {
+                aggregate.add_registry_definition(
+                    crate::GMOD_DOMAIN_TIMER,
+                    site.timer_name.as_deref(),
+                    *file_id,
+                    site.name_range,
+                    site.syntax_id,
+                );
+            }
+
             for site in &metadata.concommand_add_calls {
+                aggregate.add_registry_definition(
+                    crate::GMOD_DOMAIN_CONCOMMAND,
+                    site.command_name.as_deref(),
+                    *file_id,
+                    site.name_range,
+                    site.syntax_id,
+                );
                 if let Some(name) = normalize_system_name(site.command_name.as_deref()) {
                     *aggregate
                         .concommand_registration_count
@@ -795,6 +923,13 @@ impl GmodInferIndex {
             }
 
             for site in &metadata.convar_create_calls {
+                aggregate.add_registry_definition(
+                    crate::GMOD_DOMAIN_CONVAR,
+                    site.convar_name.as_deref(),
+                    *file_id,
+                    site.name_range,
+                    site.syntax_id,
+                );
                 if let Some(name) = normalize_system_name(site.convar_name.as_deref()) {
                     *aggregate
                         .convar_registration_count
@@ -813,6 +948,11 @@ impl GmodInferIndex {
             }
         }
 
+        for definitions in aggregate.registry_definitions.values_mut() {
+            for sites in definitions.values_mut() {
+                sites.sort_by_key(|site| (site.file_id, site.name_range.start()));
+            }
+        }
         aggregate
     }
 
@@ -1465,6 +1605,7 @@ const CONCOMMAND: u8 = 4;
 const CONVAR: u8 = 5;
 const TIMER: u8 = 6;
 const GM_METHOD_REALM: u8 = 7;
+const REGISTRY_SITE: u8 = 8;
 
 /// One element of the [`FactKey::GmodInferScan`] multiset.
 fn scan_element<T: std::hash::Hash>(tag: u8, file_id: FileId, value: &T) -> Fingerprint {
@@ -1502,6 +1643,11 @@ fn system_scan_fingerprint(file_id: FileId, metadata: &GmodSystemFileMetadata) -
             &metadata.convar_create_calls,
         ))
         .wrapping_add(scan_elements(TIMER, file_id, &metadata.timer_calls))
+        .wrapping_add(scan_elements(
+            REGISTRY_SITE,
+            file_id,
+            &metadata.registry_sites,
+        ))
 }
 
 fn gm_method_scan_fingerprint(

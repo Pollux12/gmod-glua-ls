@@ -16,6 +16,7 @@ mod diagnostic;
 mod gamemode_base;
 mod gmod_workspace;
 mod library_collision;
+mod localization;
 mod par;
 pub mod profile;
 pub mod progress;
@@ -36,6 +37,9 @@ pub use gmod_workspace::{
     UnpickedGamemodes, is_addons_folder, scope_workspace_folder,
 };
 pub use library_collision::LibraryDefinitionCollision;
+pub use localization::{
+    LOCALIZATION_FILES, LocalizationFilePhrase, LocalizationFiles, is_localization_file,
+};
 use lsp_types::Uri;
 pub use profile::Profile;
 use resources::load_resource_std;

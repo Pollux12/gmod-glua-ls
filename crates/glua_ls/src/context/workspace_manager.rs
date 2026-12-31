@@ -46,6 +46,8 @@ pub struct WorkspaceManager {
     /// them; any other folder as it is.
     pub scoped_folders: Vec<WorkspaceFolder>,
     pub watcher: Option<notify::RecommendedWatcher>,
+    pub external_watches: HashSet<PathBuf>,
+    localization_roots: Vec<(WorkspaceFolder, String, WorkspaceFileMatcher)>,
     pub current_open_files: HashSet<Uri>,
     /// Fallback matcher used when no workspace-root-specific matcher applies
     /// (e.g. single-root / no-root mode).
@@ -82,6 +84,8 @@ impl WorkspaceManager {
             lsp_features,
             debounced_analysis,
             watcher: None,
+            external_watches: HashSet::new(),
+            localization_roots: Vec::new(),
             current_open_files: HashSet::new(),
             match_file_pattern: WorkspaceFileMatcher::default(),
             per_root_matchers: HashMap::new(),
@@ -177,7 +181,7 @@ impl WorkspaceManager {
             // change keeps the scope the loaded files match, so the documents
             // opened or closed since it was applied still scope it again.
             if change == EmmyrcChange::Workspace {
-                manager.scoped_folders = scoped_folders.clone();
+                manager.set_scope(scoped_folders.clone(), &loaded);
             }
             if change != EmmyrcChange::Unchanged {
                 manager.per_root_matchers = loaded.workspace_matchers.clone();
@@ -354,12 +358,14 @@ impl WorkspaceManager {
 
     /// Whether `uri` lies in a workspace folder or in one of the folders it loads.
     pub fn in_workspace_folder(&self, uri: &Uri) -> bool {
-        uri_to_file_path(uri).is_some_and(|path| {
-            self.workspace_folders
-                .iter()
-                .chain(&self.scoped_folders)
-                .any(|workspace| path.starts_with(&workspace.root))
-        })
+        uri_to_file_path(uri).is_some_and(|path| self.contains_path(&path))
+    }
+
+    fn contains_path(&self, path: &Path) -> bool {
+        self.workspace_folders
+            .iter()
+            .chain(&self.scoped_folders)
+            .any(|workspace| path.starts_with(&workspace.root))
     }
 
     pub fn is_workspace_file(&self, uri: &Uri) -> bool {
@@ -369,6 +375,89 @@ impl WorkspaceManager {
             &self.per_root_matchers,
             &self.match_file_pattern,
         )
+    }
+
+    pub fn set_scope(&mut self, scoped: Vec<WorkspaceFolder>, loaded: &LoadedConfig) {
+        use notify::{RecursiveMode, Watcher};
+        self.localization_roots.clear();
+        let mut external = HashSet::new();
+        let own_roots: HashSet<_> = scoped.iter().map(|folder| &folder.root).collect();
+        for (config, group) in loaded.collection_groups(scoped.clone()) {
+            for folder in group {
+                if own_roots.contains(&folder.root) {
+                    continue;
+                }
+                if !self
+                    .workspace_folders
+                    .iter()
+                    .any(|own| folder.root.starts_with(&own.root))
+                {
+                    match &folder.import {
+                        WorkspaceImport::All => {
+                            external.insert(folder.root.clone());
+                        }
+                        WorkspaceImport::SubPaths(paths) => {
+                            external.extend(paths.iter().map(|p| folder.root.join(p)))
+                        }
+                        WorkspaceImport::None => {}
+                    }
+                }
+                let (include, mut exclude, mut dirs) = calculate_include_and_exclude(&config);
+                if folder.is_library {
+                    let (globs, ignored) =
+                        glua_code_analysis::find_library_exclude(&folder, &config);
+                    exclude.extend(globs);
+                    dirs.extend(ignored);
+                }
+                self.localization_roots.push((
+                    folder,
+                    config.workspace.encoding.clone(),
+                    WorkspaceFileMatcher::new(include, exclude, dirs),
+                ));
+            }
+        }
+        if let Some(watcher) = &mut self.watcher {
+            for root in self.external_watches.difference(&external) {
+                let _ = watcher.unwatch(root);
+            }
+            for root in external.difference(&self.external_watches) {
+                if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
+                    log::warn!("cannot watch {root:?}: {err}");
+                }
+            }
+        }
+        self.external_watches = external;
+        self.scoped_folders = scoped;
+    }
+
+    pub fn localization_encoding<'a>(&'a self, path: &Path, fallback: &'a str) -> Option<&'a str> {
+        let scoped = self.scoped_folders.iter().map(|folder| {
+            let matcher = self
+                .per_root_matchers
+                .get(&folder.root)
+                .unwrap_or(&self.match_file_pattern);
+            let encoding = self.loaded_config.as_ref().map_or(fallback, |config| {
+                config.root_emmyrc(&folder.root).workspace.encoding.as_str()
+            });
+            (folder, encoding, matcher)
+        });
+        let extra = self
+            .localization_roots
+            .iter()
+            .map(|(folder, encoding, matcher)| (folder, encoding.as_str(), matcher));
+        let (folder, relative, encoding, matcher) = scoped
+            .chain(extra)
+            .filter_map(|(folder, encoding, matcher)| {
+                let relative = path.strip_prefix(&folder.root).ok()?;
+                Some((folder, relative, encoding, matcher))
+            })
+            .max_by_key(|(folder, relative, _, _)| {
+                (
+                    folder.root.as_os_str().len(),
+                    inside_import(folder, relative),
+                )
+            })?;
+        (inside_import(folder, relative) && matcher.is_match(path, relative)).then_some(encoding)
     }
 }
 
@@ -385,39 +474,43 @@ fn is_workspace_file_inner(
     per_root_matchers: &HashMap<PathBuf, WorkspaceFileMatcher>,
     fallback_matcher: &WorkspaceFileMatcher,
 ) -> bool {
-    if workspace_folders.is_empty() {
-        return true;
-    }
+    uri_to_file_path(uri).is_none_or(|path| {
+        !glua_code_analysis::is_localization_file(&path)
+            && (workspace_folders.is_empty()
+                || matching_workspace(
+                    &path,
+                    workspace_folders,
+                    per_root_matchers,
+                    fallback_matcher,
+                )
+                .is_some())
+    })
+}
 
-    let Some(file_path) = uri_to_file_path(uri) else {
-        return true;
-    };
-
-    // Find the most specific (longest root path) workspace that contains
-    // this file. Using the single best root avoids nested/overlapping roots
-    // from applying each other's ignore rules to the same file.
-    let best = workspace_folders
-        .iter()
-        .filter_map(|workspace| {
-            file_path
-                .strip_prefix(&workspace.root)
-                .ok()
-                .map(|relative| (workspace, relative.to_path_buf()))
-        })
-        .max_by_key(|(workspace, _)| workspace.root.as_os_str().len());
-
-    let Some((workspace, relative)) = best else {
-        return false;
-    };
-
-    let inside_import = match &workspace.import {
+fn inside_import(workspace: &WorkspaceFolder, relative: &Path) -> bool {
+    match &workspace.import {
         WorkspaceImport::All => true,
         WorkspaceImport::SubPaths(paths) => paths.iter().any(|p| relative.starts_with(p)),
         WorkspaceImport::None => false,
-    };
+    }
+}
 
-    if !inside_import {
-        return false;
+fn matching_workspace<'a>(
+    file_path: &Path,
+    workspace_folders: &'a [WorkspaceFolder],
+    per_root_matchers: &HashMap<PathBuf, WorkspaceFileMatcher>,
+    fallback_matcher: &WorkspaceFileMatcher,
+) -> Option<&'a WorkspaceFolder> {
+    // Find the most specific (longest root path) workspace that contains
+    // this file. Using the single best root avoids nested/overlapping roots
+    // from applying each other's ignore rules to the same file.
+    let (workspace, relative) = workspace_folders
+        .iter()
+        .filter_map(|workspace| Some((workspace, file_path.strip_prefix(&workspace.root).ok()?)))
+        .max_by_key(|(workspace, _)| workspace.root.as_os_str().len())?;
+
+    if !inside_import(workspace, relative) {
+        return None;
     }
 
     // Use the per-root matcher when available; fall back to the
@@ -427,7 +520,7 @@ fn is_workspace_file_inner(
         .get(&workspace.root)
         .unwrap_or(fallback_matcher);
 
-    matcher.is_match(&file_path, &relative)
+    matcher.is_match(file_path, relative).then_some(workspace)
 }
 
 #[derive(Clone, Default)]
@@ -445,6 +538,28 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
+    pub fn collection_groups(
+        &self,
+        workspace_folders: Vec<WorkspaceFolder>,
+    ) -> Vec<(Arc<Emmyrc>, Vec<WorkspaceFolder>)> {
+        if workspace_folders.is_empty() {
+            vec![(
+                self.emmyrc.clone(),
+                glua_code_analysis::workspace_collection_folders(
+                    None,
+                    self.emmyrc.as_ref(),
+                    &mut HashSet::new(),
+                ),
+            )]
+        } else {
+            glua_code_analysis::workspace_collection_groups(
+                workspace_folders,
+                &self.emmyrc,
+                &self.workspace_emmyrcs,
+            )
+        }
+    }
+
     fn new(configs: WorkspaceConfigs) -> Self {
         log::info!("loaded emmyrc complete");
         LoadedConfig {
@@ -707,9 +822,9 @@ pub fn validate_gmod_annotations_for_ls(
 
     let Some(annotations_path) = resolve_gmod_annotations_path(client_config, emmyrc) else {
         return Err(
-            "GMod annotations could not be found. Try restarting VS Code or the \
+            "Annotations could not be found. Try restarting VS Code or the \
              language server. If you are using custom annotations, set \
-             \"gluals.gmod.annotationsPath\" in settings or .gluarc.json."
+             \"gluals.ls.annotationPath\" in VS Code or \"gmod.annotationsPath\" in .gluarc.json."
                 .to_string(),
         );
     };
@@ -717,15 +832,15 @@ pub fn validate_gmod_annotations_for_ls(
     let path = PathBuf::from(&annotations_path);
     if !path.exists() {
         return Err(format!(
-            "GMod annotations folder does not exist at \"{annotations_path}\". If you set a \
+            "Annotation folder does not exist at \"{annotations_path}\". If you set a \
              custom path in settings or .gluarc.json, verify the folder exists; \
              otherwise, restart VS Code to download them automatically."
         ));
     }
     if !path.is_dir() {
         return Err(format!(
-            "GMod annotations path is a file instead of a folder: \"{annotations_path}\". \
-             Please point \"gluals.gmod.annotationsPath\" in settings or .gluarc.json to \
+            "Annotation path is a file instead of a folder: \"{annotations_path}\". \
+             Please point \"gluals.ls.annotationPath\" in VS Code or \"gmod.annotationsPath\" in .gluarc.json to \
              a folder containing .lua annotation files."
         ));
     }
@@ -735,9 +850,9 @@ pub fn validate_gmod_annotations_for_ls(
     // recursively but stop as soon as the first `.lua` file is found.
     if !directory_contains_lua_file(&path) {
         return Err(format!(
-            "GMod annotations folder at \"{annotations_path}\" contains no .lua files. \
+            "Annotation folder at \"{annotations_path}\" contains no .lua files. \
              If using a custom path in settings, verify the folder; otherwise, run \
-             \"GLua: Download GMod Annotations\" from the Command Palette or restart VS Code."
+             \"Update GLuaLS Annotations\" from the Command Palette or restart VS Code."
         ));
     }
 
@@ -854,9 +969,11 @@ impl WorkspaceFileMatcher {
         {
             return false;
         }
-        self.include
-            .as_ref()
-            .is_none_or(|include| include.is_match(relative_path))
+        glua_code_analysis::is_localization_file(path)
+            || self
+                .include
+                .as_ref()
+                .is_none_or(|include| include.is_match(relative_path))
     }
 }
 
@@ -1856,6 +1973,26 @@ mod tests {
     // -------------------------------------------------------------------------
 
     /// When two workspace roots overlap (one is nested inside the other),
+    #[test]
+    fn localization_files_respect_exclusions_and_stay_out_of_lua_analysis() {
+        let root = create_temp_dir();
+        let relative = Path::new("resource/localization/en/hud.PROPERTIES");
+        let path = root.join(relative);
+        let uri = glua_code_analysis::file_path_to_uri(&path).unwrap();
+        let matcher = WorkspaceFileMatcher::default();
+        assert!(matcher.is_match(&path, relative));
+        assert!(!super::is_workspace_file_inner(
+            &uri,
+            &[],
+            &Default::default(),
+            &matcher
+        ));
+        let excluded =
+            WorkspaceFileMatcher::new(vec!["**/*.lua".into()], vec!["resource/**".into()], vec![]);
+        assert!(!excluded.is_match(&path, relative));
+        fs::remove_dir(root).unwrap();
+    }
+
     /// `is_workspace_file_inner` must apply **only** the inner root's matcher
     /// for files that live under the inner root, not the outer root's matcher.
     ///
@@ -2135,7 +2272,7 @@ mod tests {
         assert!(result.is_err(), "enabled + no path must fail");
         let reason = result.unwrap_err();
         assert!(
-            reason.contains("GMod annotations could not be found"),
+            reason.contains("Annotations could not be found"),
             "reason should explain missing path: {reason}"
         );
     }

@@ -1,7 +1,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use crate::{
-    EmmyLibraryItem, Emmyrc, LuaFileInfo, load_workspace_files,
+    EmmyLibraryItem, Emmyrc, LuaFileInfo, vfs::loader::load_matching_files,
     vfs::loader::normalize_path_for_ordering,
 };
 
@@ -158,6 +158,16 @@ pub fn collect_workspace_files(
     extra_include: Option<Vec<String>>,
     extra_exclude: Option<Vec<String>>,
 ) -> Vec<LuaFileInfo> {
+    collect_workspace_files_matching(workspaces, emmyrc, extra_include, extra_exclude, |_| false)
+}
+
+pub fn collect_workspace_files_matching(
+    workspaces: &Vec<WorkspaceFolder>,
+    emmyrc: &Emmyrc,
+    extra_include: Option<Vec<String>>,
+    extra_exclude: Option<Vec<String>>,
+    also_include: fn(&std::path::Path) -> bool,
+) -> Vec<LuaFileInfo> {
     let mut candidates = Vec::new();
     let (mut match_pattern, mut exclude, exclude_dir) = calculate_include_and_exclude(emmyrc);
     if let Some(extra_include) = extra_include {
@@ -212,21 +222,23 @@ pub fn collect_workspace_files(
                     let mut merged_exclude_dir = workspace_exclude_dir.clone();
                     merged_exclude_dir.extend(lib_exclude_dir);
 
-                    load_workspace_files(
+                    load_matching_files(
                         &workspace.root,
                         &match_pattern,
                         &merged_exclude,
                         &merged_exclude_dir,
                         Some(encoding),
+                        also_include,
                     )
                     .ok()
                 } else {
-                    load_workspace_files(
+                    load_matching_files(
                         &workspace.root,
                         &match_pattern,
                         &exclude,
                         &workspace_exclude_dir,
                         Some(encoding),
+                        also_include,
                     )
                     .ok()
                 };
@@ -254,21 +266,23 @@ pub fn collect_workspace_files(
                         let mut merged_exclude_dir = workspace_exclude_dir.clone();
                         merged_exclude_dir.extend(lib_exclude_dir);
 
-                        load_workspace_files(
+                        load_matching_files(
                             &target,
                             &match_pattern,
                             &merged_exclude,
                             &merged_exclude_dir,
                             Some(encoding),
+                            also_include,
                         )
                         .ok()
                     } else {
-                        load_workspace_files(
+                        load_matching_files(
                             &target,
                             &match_pattern,
                             &exclude,
                             &workspace_exclude_dir,
                             Some(encoding),
+                            also_include,
                         )
                         .ok()
                     };
@@ -336,7 +350,10 @@ pub fn calculate_include_and_exclude(emmyrc: &Emmyrc) -> (Vec<String>, Vec<Strin
     (include, exclude, exclude_dirs)
 }
 
-fn find_library_exclude(library: &WorkspaceFolder, emmyrc: &Emmyrc) -> (Vec<String>, Vec<PathBuf>) {
+pub fn find_library_exclude(
+    library: &WorkspaceFolder,
+    emmyrc: &Emmyrc,
+) -> (Vec<String>, Vec<PathBuf>) {
     let mut exclude = Vec::new();
     let mut exclude_dirs = Vec::new();
 

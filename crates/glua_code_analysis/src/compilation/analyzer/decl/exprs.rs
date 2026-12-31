@@ -427,17 +427,11 @@ pub fn analyze_literal_expr(analyzer: &mut DeclAnalyzer, expr: LuaLiteralExpr) -
 
     match literal {
         LuaLiteralToken::String(string_token) => {
-            if !analyzer
-                .db
-                .get_file_emmyrc(file_id)
-                .references
-                .short_string_search
-            {
-                return Some(());
-            }
-
+            let config = analyzer.db.get_file_emmyrc(file_id);
             let value = string_token.get_value();
-            if value.len() <= 64 {
+            if (config.references.short_string_search && value.len() <= 64)
+                || (config.gmod.enabled && value.starts_with('#'))
+            {
                 analyzer
                     .references
                     .add_string_reference(&value, string_token.get_range());

@@ -93,7 +93,7 @@ pub(crate) fn find_string_call_arg_role(
         &callable_type,
         arg_index,
         is_colon_call,
-    );
+    )?;
     find_best_direct_call_arg_role_from_type(
         semantic_model.get_db(),
         &callable_type,
@@ -148,7 +148,7 @@ pub(crate) fn find_call_arg_roles(
                     &callable_type,
                     arg_index,
                     is_colon_call,
-                ),
+                )?,
                 domain,
                 roles,
             )
@@ -176,11 +176,17 @@ pub(crate) fn has_string_call_arg_role(
 /// analyzer's `param_idx_to_call_arg_idx` in the opposite direction; keeping
 /// the two rules in sync is what prevents an off-by-one for colon-defined
 /// methods such as `Entity:NetworkVar`.
-fn call_arg_to_param_idx(arg_index: usize, is_colon_call: bool, is_colon_define: bool) -> usize {
+fn call_arg_to_param_idx(
+    arg_index: usize,
+    is_colon_call: bool,
+    is_colon_define: bool,
+) -> Option<usize> {
     if is_colon_call && !is_colon_define {
-        arg_index + 1
+        Some(arg_index + 1)
+    } else if is_colon_define && !is_colon_call {
+        arg_index.checked_sub(1)
     } else {
-        arg_index
+        Some(arg_index)
     }
 }
 
@@ -191,7 +197,7 @@ pub(crate) fn call_arg_to_param_idx_for_type(
     typ: &LuaType,
     arg_index: usize,
     is_colon_call: bool,
-) -> usize {
+) -> Option<usize> {
     call_arg_to_param_idx(arg_index, is_colon_call, type_is_colon_define(db, typ))
 }
 
@@ -309,7 +315,7 @@ fn find_call_arg_role_from_signature_id(
         .get_db()
         .get_signature_index()
         .get(&signature_id)?;
-    let param_idx = call_arg_to_param_idx(arg_index, is_colon_call, signature.is_colon_define);
+    let param_idx = call_arg_to_param_idx(arg_index, is_colon_call, signature.is_colon_define)?;
     find_best_direct_call_arg_role_for_param(signature, param_idx, domain, roles)
 }
 
@@ -336,7 +342,7 @@ fn find_call_arg_role_from_decl_id(
 
     let typ = semantic_model.get_type(decl_id.into());
     let param_idx =
-        call_arg_to_param_idx_for_type(semantic_model.get_db(), &typ, arg_index, is_colon_call);
+        call_arg_to_param_idx_for_type(semantic_model.get_db(), &typ, arg_index, is_colon_call)?;
     find_best_direct_call_arg_role_from_type(
         semantic_model.get_db(),
         &typ,
@@ -356,7 +362,7 @@ fn find_call_arg_role_from_member_id(
 ) -> Option<LuaCallArgRole> {
     let typ = semantic_model.get_type(LuaTypeOwner::Member(member_id));
     let param_idx =
-        call_arg_to_param_idx_for_type(semantic_model.get_db(), &typ, arg_index, is_colon_call);
+        call_arg_to_param_idx_for_type(semantic_model.get_db(), &typ, arg_index, is_colon_call)?;
     find_best_direct_call_arg_role_from_type(
         semantic_model.get_db(),
         &typ,
@@ -420,30 +426,28 @@ mod tests {
     #[test]
     fn dot_call_dot_define_is_identity() {
         // foo.bar("x") on `function foo.bar(name)` — arg 0 is param 0.
-        assert_eq!(call_arg_to_param_idx(0, false, false), 0);
-        assert_eq!(call_arg_to_param_idx(1, false, false), 1);
+        assert_eq!(call_arg_to_param_idx(0, false, false), Some(0));
+        assert_eq!(call_arg_to_param_idx(1, false, false), Some(1));
     }
 
     #[test]
     fn colon_call_dot_define_shifts_by_one() {
         // obj:bar("x") on `function obj.bar(self, name)` — the receiver is the
         // implicit first arg, so call arg 0 binds to param 1.
-        assert_eq!(call_arg_to_param_idx(0, true, false), 1);
-        assert_eq!(call_arg_to_param_idx(1, true, false), 2);
+        assert_eq!(call_arg_to_param_idx(0, true, false), Some(1));
+        assert_eq!(call_arg_to_param_idx(1, true, false), Some(2));
     }
 
     #[test]
     fn colon_call_colon_define_is_identity() {
         // ent:NetworkVar("x") on `function Entity:NetworkVar(type, ...)` — the colon-defined signature omits `self`, so the indices line up again.
-        assert_eq!(call_arg_to_param_idx(0, true, true), 0);
-        assert_eq!(call_arg_to_param_idx(2, true, true), 2);
+        assert_eq!(call_arg_to_param_idx(0, true, true), Some(0));
+        assert_eq!(call_arg_to_param_idx(2, true, true), Some(2));
     }
 
     #[test]
-    fn dot_call_colon_define_is_identity() {
-        // Entity.NetworkVar(ent, "x") spelled with a dot still lines up with a
-        // colon-defined signature (param 0 is `type`, not `self`).
-        assert_eq!(call_arg_to_param_idx(0, false, true), 0);
-        assert_eq!(call_arg_to_param_idx(1, false, true), 1);
+    fn dot_call_skips_explicit_receiver_for_colon_definition() {
+        assert_eq!(call_arg_to_param_idx(0, false, true), None);
+        assert_eq!(call_arg_to_param_idx(1, false, true), Some(0));
     }
 }

@@ -10,6 +10,7 @@ mod humanize_types;
 mod keyword_hover;
 mod net_hover;
 mod realm_badge;
+mod registry_hover;
 
 use super::RegisterCapabilities;
 use crate::context::ServerContextSnapshot;
@@ -185,6 +186,12 @@ pub fn hover(
                 net_hover::hover_gmod_net_message_string(analysis, &semantic_model, &token)
             {
                 return Some(net_hover);
+            }
+
+            if let Some(registry_hover) =
+                registry_hover::hover_gmod_registry_string(analysis, &semantic_model, &token)
+            {
+                return Some(registry_hover);
             }
 
             if let Some(hook_hover) = hover_gmod_hook_name_string(

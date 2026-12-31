@@ -1,4 +1,4 @@
-use glua_code_analysis::file_path_to_uri;
+use glua_code_analysis::{file_path_to_uri, is_localization_file};
 use log::{info, warn};
 use lsp_types::{
     ClientCapabilities, DidChangeWatchedFilesParams, DidChangeWatchedFilesRegistrationOptions,
@@ -30,10 +30,8 @@ pub async fn register_files_watch(
 
     if lsp_client_can_watch_files {
         register_files_watch_use_lsp_client(context.client());
-    } else {
-        info!("use notify to watch files");
-        register_files_watch_use_fsnotify(context).await;
     }
+    register_files_watch_use_fsnotify(context, lsp_client_can_watch_files).await;
 }
 
 fn is_lsp_client_can_watch_files(client_capabilities: &ClientCapabilities) -> bool {
@@ -75,6 +73,10 @@ fn register_files_watch_use_lsp_client(client: &ClientProxy) {
             // A gamemode's manifest names the gamemode it derives from.
             FileSystemWatcher {
                 glob_pattern: GlobPattern::String("**/gamemodes/*/*.txt".into()),
+                kind: Some(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
+            },
+            FileSystemWatcher {
+                glob_pattern: GlobPattern::String(glua_code_analysis::LOCALIZATION_FILES.into()),
                 kind: Some(WatchKind::Create | WatchKind::Change | WatchKind::Delete),
             },
         ],
@@ -124,7 +126,9 @@ fn path_changes(event: &Event) -> Vec<(&PathBuf, FileChangeType)> {
 
 fn is_watched_path(path: &Path) -> bool {
     let text = path.as_os_str().to_string_lossy();
-    WATCH_FILE_EXTENSIONS.iter().any(|ext| text.ends_with(ext)) || is_gamemode_manifest(path)
+    WATCH_FILE_EXTENSIONS.iter().any(|ext| text.ends_with(ext))
+        || is_gamemode_manifest(path)
+        || is_localization_file(path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +172,7 @@ impl CoalescedChange {
 
 #[derive(Default)]
 struct PendingWatchedFiles {
+    localization_only: bool,
     entries: HashMap<PathBuf, (u64, CoalescedChange)>,
     next_seq: u64,
     closed: bool,
@@ -180,7 +185,7 @@ impl PendingWatchedFiles {
         }
         let mut added = false;
         for (path, typ) in path_changes(event) {
-            if !is_watched_path(path) {
+            if !is_watched_path(path) || (self.localization_only && !is_localization_file(path)) {
                 continue;
             }
             self.push_change(path.clone(), typ);
@@ -236,9 +241,15 @@ impl Drop for WatchQueueSender {
     }
 }
 
-async fn register_files_watch_use_fsnotify(context: ServerContextSnapshot) -> Option<()> {
+async fn register_files_watch_use_fsnotify(
+    context: ServerContextSnapshot,
+    external_only: bool,
+) -> Option<()> {
     let queue = Arc::new(SharedWatchQueue {
-        pending: Mutex::new(PendingWatchedFiles::default()),
+        pending: Mutex::new(PendingWatchedFiles {
+            localization_only: external_only,
+            ..Default::default()
+        }),
         notify: Notify::new(),
     });
     let sender = WatchQueueSender(queue.clone());
@@ -262,9 +273,14 @@ async fn register_files_watch_use_fsnotify(context: ServerContextSnapshot) -> Op
     };
 
     let mut workspace_manager = context.workspace_manager().write().await;
-    for workspace in &workspace_manager.workspace_folders {
-        if let Err(e) = watcher.watch(&workspace.root, RecursiveMode::Recursive) {
-            warn!("can not watch {:?}: {:?}", workspace.root, e);
+    let native = workspace_manager
+        .workspace_folders
+        .iter()
+        .filter(|_| !external_only)
+        .map(|folder| &folder.root);
+    for root in native.chain(&workspace_manager.external_watches) {
+        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+            warn!("can not watch {:?}: {:?}", root, e);
         }
     }
     workspace_manager.watcher = Some(watcher);

@@ -23,7 +23,7 @@ use crate::{
 pub use client_config::{ClientConfig, client_config_sections, get_client_config};
 use glua_code_analysis::{
     EmmyLuaAnalysis, Emmyrc, FileId, Slice, WorkspaceFolder, calculate_include_and_exclude,
-    collect_workspace_files, convert_fetched_schemas, fetch_schema_urls, file_path_to_uri,
+    collect_workspace_files_matching, convert_fetched_schemas, fetch_schema_urls, file_path_to_uri,
     uri_to_file_path,
 };
 use lsp_types::{InitializeParams, MessageType, ShowMessageParams, Uri};
@@ -156,11 +156,14 @@ pub async fn initialized_handler(
             WorkspaceFileMatcher::new(include, exclude, exclude_dir);
         workspace_manager.per_root_matchers = loaded.workspace_matchers.clone();
         workspace_manager.loaded_config = Some(loaded.clone());
-        workspace_manager.scoped_folders = scoped_folders.clone();
+        workspace_manager.set_scope(scoped_folders.clone(), &loaded);
         log::info!("workspace manager updated with client config and watch file patterns");
         workspace_manager.open_workspace_files()
     };
 
+    let scope_lock = context.workspace_manager().read().await.scope_lock();
+    let startup = scope_lock.lock().await;
+    register_files_watch(context.clone(), &params.capabilities).await;
     init_analysis(
         context.analysis(),
         context.client(),
@@ -173,9 +176,9 @@ pub async fn initialized_handler(
         watchdog_status.clone(),
     )
     .await;
+    drop(startup);
     send_projects_changed(context.client(), workspace_folders, loaded, scoped_folders).await;
 
-    register_files_watch(context.clone(), &params.capabilities).await;
     register_did_change_configuration(context.client(), context.lsp_features(), client_id);
     log::info!("initialized handler completed; notifying workspace loaded");
     context.file_diagnostic().notify_workspace_loaded();
@@ -197,6 +200,7 @@ pub async fn init_analysis(
     open_files: HashSet<Uri>,
     watchdog_status: LongRunningWatchdogStatus,
 ) {
+    let workspace_collection_groups = loaded.collection_groups(workspace_folders);
     let LoadedConfig {
         emmyrc,
         workspace_emmyrcs,
@@ -217,23 +221,6 @@ pub async fn init_analysis(
     );
     log::info!("preparing workspace folders for initial indexing");
 
-    let workspace_collection_groups = if workspace_folders.is_empty() {
-        vec![(
-            emmyrc.clone(),
-            glua_code_analysis::workspace_collection_folders(
-                None,
-                emmyrc.as_ref(),
-                &mut HashSet::new(),
-            ),
-        )]
-    } else {
-        glua_code_analysis::workspace_collection_groups(
-            workspace_folders,
-            &emmyrc,
-            &workspace_emmyrcs,
-        )
-    };
-
     watchdog_status.set_phase("Collecting Lua files");
     status_bar.update_startup_phase(
         ProgressTask::LoadWorkspace,
@@ -243,11 +230,17 @@ pub async fn init_analysis(
     log::info!("collecting workspace files for initial indexing");
 
     let mut files = Vec::new();
+    let mut localization = Vec::new();
     let mut loaded_paths = HashSet::new();
     let mut canonical_path_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     for (workspace_config, workspace_group) in &workspace_collection_groups {
-        for file in collect_workspace_files(workspace_group, workspace_config.as_ref(), None, None)
-        {
+        for file in collect_workspace_files_matching(
+            workspace_group,
+            workspace_config.as_ref(),
+            None,
+            None,
+            glua_code_analysis::is_localization_file,
+        ) {
             let raw_path = PathBuf::from(&file.path);
             let dedup_key = if let Some(cached) = canonical_path_cache.get(&raw_path) {
                 cached.clone()
@@ -262,7 +255,11 @@ pub async fn init_analysis(
                 normalized
             };
             if loaded_paths.insert(dedup_key) {
-                files.push(file.into_tuple());
+                if glua_code_analysis::is_localization_file(std::path::Path::new(&file.path)) {
+                    localization.push(file);
+                } else {
+                    files.push(file.into_tuple());
+                }
             }
         }
     }
@@ -295,6 +292,11 @@ pub async fn init_analysis(
             .iter()
             .flat_map(|(_, workspace_group)| workspace_group),
     );
+    *mut_analysis
+        .compilation
+        .get_db_mut()
+        .get_localization_files_mut() =
+        glua_code_analysis::LocalizationFiles::from_files(localization);
     let applied = mut_analysis.apply_configs(emmyrc.clone(), &workspace_emmyrcs);
     let rebuild = applied.shared.affects_index() || !applied.files.is_empty() || roots_moved;
 

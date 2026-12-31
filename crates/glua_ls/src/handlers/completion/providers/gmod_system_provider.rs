@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use glua_code_analysis::{
-    FileId, GmodHookSiteMetadata, GmodRealm, LuaType, NetOpDirection, NetSendFlow, SemanticModel,
-    find_best_direct_call_arg_role_from_type, type_is_net_read_op,
+    FileId, GMOD_DOMAIN_LOCALIZATION, GmodHookSiteMetadata, GmodRealm, GmodStringRegistry, LuaType,
+    NetOpDirection, NetSendFlow, SemanticModel, find_best_direct_call_arg_role_from_type,
+    gmod_string_registry, type_is_net_read_op,
 };
 use glua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaComment, LuaCommentOwner, LuaDocTag,
-    LuaDocTagRealm, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr,
-    LuaLocalFuncStat, LuaStringToken,
+    LuaAstNode, LuaAstToken, LuaCallExpr, LuaComment, LuaCommentOwner, LuaDocTag, LuaDocTagRealm,
+    LuaExpr, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr, LuaLocalFuncStat,
+    LuaStringToken,
 };
 use lsp_types::{
     Command, CompletionItem, CompletionTextEdit, InsertTextFormat, InsertTextMode, TextEdit,
@@ -18,6 +19,9 @@ use smol_str::SmolStr;
 use crate::handlers::completion::add_completions::CompletionTriggerStatus;
 use crate::handlers::completion::completion_builder::CompletionBuilder;
 use crate::handlers::completion::completion_data::CompletionData;
+use crate::handlers::gmod_registry::{
+    arg_registries, has_non_phrase_role, registry_names, string_call_arg,
+};
 use crate::handlers::gmod_string_context::{
     find_call_arg_roles, find_string_call_arg_role, is_hook_name_string_context,
     is_net_message_string_context,
@@ -64,11 +68,7 @@ pub fn add_completion(builder: &mut CompletionBuilder) -> Option<()> {
     }
 
     if let Some(string_token) = completion_string_token(builder)
-        && let Some(literal_expr) = string_token.get_parent::<LuaLiteralExpr>()
-        && let Some(call_expr) = literal_expr
-            .get_parent::<LuaCallArgList>()
-            .and_then(|args| args.get_parent::<LuaCallExpr>())
-        && let Some(arg_index) = literal_arg_index(&call_expr, &literal_expr)
+        && let Some((call_expr, arg_index)) = string_call_arg(&string_token)
         && let Some(text_edit_range) = get_text_edit_range_in_string(builder, string_token)
     {
         let string_added =
@@ -100,7 +100,13 @@ pub fn add_completion(builder: &mut CompletionBuilder) -> Option<()> {
                     _ => add_hook_completion_items(builder, Some(text_edit_range)),
                 }
             } else {
-                false
+                let mut added = false;
+                for registry in
+                    arg_registries(&builder.semantic_model, &call_expr, arg_index, false)
+                {
+                    added |= add_registry_completion_items(builder, registry, "", text_edit_range);
+                }
+                added
             };
         if string_added {
             builder.stop_here();
@@ -426,6 +432,104 @@ fn realm_label(realm: GmodRealm) -> &'static str {
     }
 }
 
+/// The phrases a string starting with `#` can name, written with the `#`.
+pub(super) fn add_phrase_string_completion_items(builder: &mut CompletionBuilder) -> bool {
+    let Some(string_token) = LuaStringToken::cast(builder.trigger_token.clone()) else {
+        return false;
+    };
+    if !builder.semantic_model.get_emmyrc().gmod.enabled {
+        return false;
+    }
+    if !string_token.get_value().starts_with('#') {
+        return false;
+    }
+    if has_non_phrase_role(&builder.semantic_model, &string_token) {
+        return false;
+    }
+    let Some(text_edit_range) = get_text_edit_range_in_string(builder, string_token) else {
+        return false;
+    };
+    gmod_string_registry(GMOD_DOMAIN_LOCALIZATION).is_some_and(|registry| {
+        add_registry_completion_items(builder, registry, "#", text_edit_range)
+    })
+}
+
+fn quoted_content(name: &str, quote: char) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\\' => escaped.push_str("\\\\"),
+            c if c == quote => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn add_registry_completion_items(
+    builder: &mut CompletionBuilder,
+    registry: &GmodStringRegistry,
+    prefix: &str,
+    text_edit_range: lsp_types::Range,
+) -> bool {
+    let Some(token) = completion_string_token(builder) else {
+        return false;
+    };
+    let delimiter = token.get_text().chars().next();
+    let closing = token.get_text().strip_prefix('[').map(|tail| {
+        format!(
+            "]{}]",
+            "=".repeat(tail.bytes().take_while(|&b| b == b'=').count())
+        )
+    });
+    let before_count = builder.get_completion_items_mut().len();
+    for (name, count) in registry_names(builder.semantic_model.get_db(), registry) {
+        let text = format!("{prefix}{name}");
+        let edit = if closing.as_ref().is_some_and(|end| text.contains(end)) {
+            let Some(range) = builder
+                .semantic_model
+                .get_document()
+                .to_lsp_range(token.get_range())
+            else {
+                continue;
+            };
+            TextEdit {
+                range,
+                new_text: format!("\"{}\"", quoted_content(&text, '"')),
+            }
+        } else {
+            TextEdit {
+                range: text_edit_range,
+                new_text: match delimiter {
+                    Some(quote @ ('\'' | '"')) => quoted_content(&text, quote),
+                    _ => text.clone(),
+                },
+            }
+        };
+        let sort_text = format!("010_gmod_registry_{}", completion_sort_key(&name));
+        let _ = builder.add_completion_item(CompletionItem {
+            label: text.clone(),
+            kind: Some(lsp_types::CompletionItemKind::CONSTANT),
+            label_details: Some(lsp_types::CompletionItemLabelDetails {
+                detail: (count > 1).then(|| format!(" ({count} definitions)")),
+                description: Some(registry.label.to_string()),
+            }),
+            detail: Some(registry.label.to_string()),
+            filter_text: Some(text),
+            sort_text: Some(sort_text),
+            text_edit: Some(CompletionTextEdit::Edit(edit)),
+            ..Default::default()
+        });
+    }
+
+    builder.get_completion_items_mut().len() > before_count
+}
+
 fn add_net_message_completion_items(
     builder: &mut CompletionBuilder,
     text_edit_range: Option<lsp_types::Range>,
@@ -445,9 +549,9 @@ fn add_net_message_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(net_message_label_detail(registration_count, receiver_count)),
-                description: Some("GMod net message".to_string()),
+                description: Some("Net message".to_string()),
             }),
-            detail: Some("GMod net message".to_string()),
+            detail: Some("Net message".to_string()),
             filter_text: Some(filter_text),
             sort_text: Some(sort_text),
             text_edit,
@@ -487,9 +591,9 @@ fn add_staged_net_receive_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(net_message_label_detail(registration_count, receiver_count)),
-                description: Some("GMod net message".to_string()),
+                description: Some("Net message".to_string()),
             }),
-            detail: Some("GMod net message".to_string()),
+            detail: Some("Net message".to_string()),
             filter_text: Some(name.clone()),
             sort_text: Some(sort_text),
             insert_text_format: Some(InsertTextFormat::SNIPPET),
@@ -524,9 +628,9 @@ fn add_hook_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(hook_label_detail(&stats)),
-                description: Some("GMod hook".to_string()),
+                description: Some("Hook".to_string()),
             }),
-            detail: Some("GMod hook".to_string()),
+            detail: Some("Hook".to_string()),
             data,
             filter_text: Some(filter_text),
             sort_text: Some(sort_text),
@@ -561,9 +665,9 @@ fn add_staged_hook_add_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(hook_label_detail(&stats)),
-                description: Some("GMod hook".to_string()),
+                description: Some("Hook".to_string()),
             }),
-            detail: Some("GMod hook".to_string()),
+            detail: Some("Hook".to_string()),
             data,
             filter_text: Some(name.clone()),
             sort_text: Some(sort_text),
@@ -604,9 +708,9 @@ fn add_staged_hook_emit_completion_items(
             kind: Some(lsp_types::CompletionItemKind::EVENT),
             label_details: Some(lsp_types::CompletionItemLabelDetails {
                 detail: Some(hook_label_detail(&stats)),
-                description: Some("GMod hook".to_string()),
+                description: Some("Hook".to_string()),
             }),
-            detail: Some("GMod hook".to_string()),
+            detail: Some("Hook".to_string()),
             data,
             filter_text: Some(name.clone()),
             sort_text: Some(sort_text),
@@ -779,18 +883,15 @@ fn is_name_being_completed(
         && name_range.is_some_and(|range| range.contains_inclusive(builder.position_offset))
 }
 
-fn literal_arg_index(call_expr: &LuaCallExpr, literal_expr: &LuaLiteralExpr) -> Option<usize> {
-    let args_list = call_expr.get_args_list()?;
-    args_list
-        .get_args()
-        .position(|arg| arg.get_position() == literal_expr.get_position())
-}
-
 fn staged_string_call_kind(
     semantic_model: &SemanticModel,
     call_expr: &LuaCallExpr,
     arg_index: usize,
 ) -> Option<StagedStringCallKind> {
+    let LuaExpr::LiteralExpr(_) = call_expr.get_args_list()?.get_args().nth(arg_index)? else {
+        return None;
+    };
+
     if find_string_call_arg_role(
         semantic_model,
         call_expr,
@@ -873,12 +974,14 @@ fn call_has_hook_gamemode_table_role(
     let Some(callable_type) = semantic_model.infer_expr(prefix_expr).ok() else {
         return false;
     };
-    let param_idx = crate::handlers::gmod_string_context::call_arg_to_param_idx_for_type(
+    let Some(param_idx) = crate::handlers::gmod_string_context::call_arg_to_param_idx_for_type(
         semantic_model.get_db(),
         &callable_type,
         1,
         call_expr.is_colon_call(),
-    );
+    ) else {
+        return false;
+    };
     find_best_direct_call_arg_role_from_type(
         semantic_model.get_db(),
         &callable_type,
