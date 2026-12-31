@@ -863,6 +863,61 @@ pub(crate) enum SiteFact {
     Unattributed(SmolStr, TextRange),
 }
 
+/// Where `remap` moved the table `owner` is, if it moved; an error when it is
+/// gone.
+fn remap_owner(
+    owner: &DynamicFieldOwner,
+    remap: &crate::FileRemap,
+) -> Result<Option<DynamicFieldOwner>, ()> {
+    let DynamicFieldOwner::Table(range) = owner else {
+        return Ok(None);
+    };
+    match remap.table_range(range) {
+        crate::Remap::Moved(moved) if moved != *range => Ok(Some(DynamicFieldOwner::Table(moved))),
+        crate::Remap::Moved(_) | crate::Remap::Unrelated => Ok(None),
+        crate::Remap::Lost => Err(()),
+    }
+}
+
+impl SiteFact {
+    /// The fact with the positions of `remap`'s file it names moved to their
+    /// new place, if all of them have one. `file_id` holds the site.
+    pub(crate) fn carried(self, file_id: FileId, remap: &crate::FileRemap) -> Option<Self> {
+        let owner_at =
+            |owner: DynamicFieldOwner| Some(remap_owner(&owner, remap).ok()?.unwrap_or(owner));
+        let range_at = |range: TextRange| match remap.range(file_id, range) {
+            crate::Remap::Moved(range) => Some(range),
+            crate::Remap::Unrelated => Some(range),
+            crate::Remap::Lost => None,
+        };
+        Some(match self {
+            Self::Named {
+                owner,
+                field_name,
+                range,
+                direct,
+            } => Self::Named {
+                owner: owner_at(owner)?,
+                field_name,
+                range: range_at(range)?,
+                direct,
+            },
+            Self::Wildcard(owner, range) => Self::Wildcard(owner_at(owner)?, range_at(range)?),
+            Self::Finite(owner, member_id) => {
+                let member_id = match remap.member_site(member_id) {
+                    crate::Remap::Moved(member_id) => member_id,
+                    crate::Remap::Unrelated => member_id,
+                    crate::Remap::Lost => return None,
+                };
+                Self::Finite(owner_at(owner)?, member_id)
+            }
+            Self::Unattributed(field_name, range) => {
+                Self::Unattributed(field_name, range_at(range)?)
+            }
+        })
+    }
+}
+
 impl SiteContributions {
     fn is_empty(&self) -> bool {
         match self {
@@ -1482,7 +1537,7 @@ impl DynamicFieldIndex {
         }
     }
 
-    fn remap_installed_record(
+    pub(crate) fn remap_installed_record(
         site: &InFiled<TextRange>,
         record: &InstalledSiteRecord,
         remap: &crate::FileRemap,
@@ -1500,21 +1555,6 @@ impl DynamicFieldIndex {
                     Ok((moved != *range).then_some(moved))
                 }
                 crate::Remap::Unrelated => Ok(None),
-                crate::Remap::Lost => Err(()),
-            }
-        }
-        fn remap_owner(
-            owner: &DynamicFieldOwner,
-            remap: &crate::FileRemap,
-        ) -> Result<Option<DynamicFieldOwner>, ()> {
-            let DynamicFieldOwner::Table(range) = owner else {
-                return Ok(None);
-            };
-            match remap.table_range(range) {
-                crate::Remap::Moved(moved) if moved != *range => {
-                    Ok(Some(DynamicFieldOwner::Table(moved)))
-                }
-                crate::Remap::Moved(_) | crate::Remap::Unrelated => Ok(None),
                 crate::Remap::Lost => Err(()),
             }
         }
@@ -1547,6 +1587,13 @@ impl DynamicFieldIndex {
             for forwarded in &mut binding.forwarding {
                 if let Some(moved) = remap_range(forwarded, remap)? {
                     *forwarded = moved;
+                }
+            }
+            if let Some(prior) = &mut binding.prior_element {
+                match remap.member_site(*prior) {
+                    crate::Remap::Moved(moved) => *prior = moved,
+                    crate::Remap::Unrelated => {}
+                    crate::Remap::Lost => return Err(()),
                 }
             }
         }
@@ -1880,7 +1927,16 @@ impl DynamicFieldIndex {
         }
         self.retract_site(site);
         let added = now.iter().filter(|fact| !before.contains(fact));
-        for fact in before.iter().chain(added).cloned() {
+        self.file_site_facts(site, before.iter().chain(added).cloned());
+    }
+
+    /// Files `facts` under `site`.
+    pub(crate) fn file_site_facts(
+        &mut self,
+        site: &InFiled<TextRange>,
+        facts: impl IntoIterator<Item = SiteFact>,
+    ) {
+        for fact in facts {
             match fact {
                 SiteFact::Named {
                     owner,

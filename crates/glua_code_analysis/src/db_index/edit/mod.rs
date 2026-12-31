@@ -1,10 +1,12 @@
 //! Incremental-edit machinery: where an edit moved things.
 
 mod position_map;
+mod standing_facts;
 #[cfg(test)]
 mod test;
 
 pub use position_map::{FileFacts, FileRemap, PositionMap, Remap};
+pub(crate) use standing_facts::PreservedFact;
 
 use super::derivation::FactKey;
 use super::{DbIndex, FileId};

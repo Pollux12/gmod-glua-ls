@@ -309,10 +309,10 @@ end
             &format!("{SETTER_HELPERS}local unrelated = 1\n"),
         );
 
-        // The edited file's two write sites run again; the caller's call
-        // does not.
+        // Neither the edited file's standing write sites nor the caller's call
+        // run again.
         let stats = ws.analysis.compilation.last_stats();
-        assert_eq!(stats.evaluations(DerivationKind::DynamicFieldWrite), 2);
+        assert_eq!(stats.evaluations(DerivationKind::DynamicFieldWrite), 0);
         assert!(has_dynamic_field(&ws, "buoyancy"));
     }
 

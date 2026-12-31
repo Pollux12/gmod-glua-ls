@@ -25,7 +25,7 @@ use super::*;
 use crate::db_index::{
     TOP_LEVEL_BODY,
     derivation::{self, Provenance, Reuse},
-    gmod_network::NetReadOwner,
+    gmod_network::{NetReadOwner, RemapOutcome},
     intern_smol_str,
 };
 use internment::ArcIntern;
@@ -459,22 +459,24 @@ impl NetHelper {
                 visit(target);
             }
             visit_fn_arg_bodies(&mut call.fn_args, visit);
-            if let Some(reads) = call.receive_reads.as_deref_mut() {
-                for item in reads.items.iter_mut().flatten() {
-                    item.visit_targets(visit);
-                }
-            }
         }
-        for item in &mut self.ops {
+        for item in self.items_mut() {
             item.visit_targets(visit);
         }
-        for item in self
+    }
+
+    /// Every step of the payload walks the summary holds.
+    fn items_mut(&mut self) -> impl Iterator<Item = &mut NetOpItem> {
+        let reads = self
+            .calls
+            .iter_mut()
+            .filter_map(|call| call.receive_reads.as_deref_mut()?.items.as_mut())
+            .flatten();
+        let sent = self
             .sends
             .iter_mut()
-            .flat_map(|send| send.stats.iter_mut().flatten())
-        {
-            item.visit_targets(visit);
-        }
+            .flat_map(|send| send.stats.iter_mut().flatten());
+        reads.chain(self.ops.iter_mut()).chain(sent)
     }
 }
 
@@ -562,6 +564,39 @@ impl crate::db_index::derivation::DerivedFact for NetHelper {
             }
         });
         crate::Remap::Moved(Arc::new(moved))
+    }
+
+    fn remap_own(
+        &self,
+        remap: &crate::FileRemap,
+    ) -> crate::Remap<Arc<dyn crate::db_index::derivation::DerivedFact>> {
+        let mut moved = self.clone();
+        let mut outcome = RemapOutcome::default();
+        moved.visit_targets(&mut |target| match remap_target(remap, target) {
+            crate::Remap::Moved(new) => {
+                *target = new;
+                outcome.moved = true;
+            }
+            crate::Remap::Lost => outcome.lost = true,
+            crate::Remap::Unrelated => {}
+        });
+        for send in &mut moved.sends {
+            outcome.call_range(remap, remap.file_id, &mut send.start_range);
+        }
+        for item in moved.items_mut() {
+            match item {
+                NetOpItem::Op(entry) => outcome.entry(remap, entry),
+                NetOpItem::Helper { flow_path, .. } | NetOpItem::Param { flow_path, .. } => {
+                    outcome.flow_path(remap, flow_path);
+                }
+                NetOpItem::Opaque => {}
+            }
+        }
+        match outcome {
+            RemapOutcome { lost: true, .. } => crate::Remap::Lost,
+            RemapOutcome { moved: true, .. } => crate::Remap::Moved(Arc::new(moved)),
+            RemapOutcome { .. } => crate::Remap::Unrelated,
+        }
     }
 }
 

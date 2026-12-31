@@ -234,6 +234,15 @@ impl PositionMap {
         (p >= hunk.old_end).then(|| p - hunk.old_end + hunk.new_end)
     }
 
+    /// Whether the edit changed something inside `range` of the old text.
+    pub(crate) fn changes_within(&self, range: TextRange) -> bool {
+        let (start, end) = (u32::from(range.start()), u32::from(range.end()));
+        let after = self.hunks.partition_point(|hunk| hunk.old_end <= start);
+        self.hunks
+            .get(after)
+            .is_some_and(|hunk| hunk.old_start < end)
+    }
+
     /// The image of a range, or `None` when an endpoint fell inside a hunk.
     ///
     /// A range whose endpoints straddle hunks keeps its start and takes the
@@ -785,6 +794,9 @@ pub struct FileRemap {
     /// is built before the file is re-indexed, and an identity that maps onto
     /// nothing simply reads as a removed export there.
     facts: Option<FileFacts>,
+    /// Whether every identity it is asked about was stored before the edit, so
+    /// one still held at its original position names something else.
+    from_before: bool,
 }
 
 impl FileRemap {
@@ -794,6 +806,7 @@ impl FileRemap {
             file_id,
             map: PositionMap::identity(),
             facts: None,
+            from_before: false,
         }
     }
 
@@ -804,6 +817,7 @@ impl FileRemap {
             file_id,
             map,
             facts: None,
+            from_before: false,
         }
     }
 
@@ -814,6 +828,15 @@ impl FileRemap {
             file_id,
             facts: (!map.is_identity()).then(|| FileFacts::collect(db, file_id)),
             map,
+            from_before: false,
+        }
+    }
+
+    /// This remap for identities all stored before the edit.
+    pub(crate) fn from_before(self) -> Self {
+        Self {
+            from_before: true,
+            ..self
         }
     }
 
@@ -895,7 +918,9 @@ impl FileRemap {
         }
         match &mapped {
             Remap::Moved(value) if exists(facts, value) => mapped,
-            Remap::Moved(_) | Remap::Lost if original_occupied => Remap::Unrelated,
+            Remap::Moved(_) | Remap::Lost if original_occupied && !self.from_before => {
+                Remap::Unrelated
+            }
             Remap::Moved(_) | Remap::Lost => Remap::Lost,
             Remap::Unrelated => Remap::Unrelated,
         }
@@ -990,6 +1015,20 @@ impl FileRemap {
                 .is_some_and(|facts| facts.member_ids.contains(&id)),
             |facts, id| facts.member_ids.contains(id),
         )
+    }
+
+    /// Where the syntax that `id` is a member at moved, whether or not the
+    /// file's index holds the member yet.
+    pub(crate) fn member_site(&self, id: LuaMemberId) -> Remap<LuaMemberId> {
+        match self.syntax_id(id.file_id, id.get_syntax_id()) {
+            Remap::Moved(syntax_id) => Remap::Moved(LuaMemberId::new_in_slot(
+                syntax_id,
+                id.file_id,
+                id.get_slot(),
+            )),
+            Remap::Unrelated => Remap::Unrelated,
+            Remap::Lost => Remap::Lost,
+        }
     }
 
     /// A table literal's range, the identity behind `TableConst`, `Instance`

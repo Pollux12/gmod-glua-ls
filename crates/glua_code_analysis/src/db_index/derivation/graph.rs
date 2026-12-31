@@ -5059,23 +5059,79 @@ impl ReaderGraph {
 
     /// Forgets every derivation of `file_ids`, returning each with the facts
     /// it produced, in derivation order.
+    #[cfg(test)]
     pub fn remove_files(&mut self, file_ids: &[FileId]) -> Vec<(DerivationId, Box<[HashedKey]>)> {
+        self.replace_file_derivations(file_ids, &FxHashMap::default())
+    }
+
+    /// [`Self::remove_files`], but each derivation in `keep` stays, with its
+    /// record, under the id it maps to. What its record names moves with
+    /// [`Self::apply_edits`].
+    pub fn replace_file_derivations(
+        &mut self,
+        file_ids: &[FileId],
+        keep: &FxHashMap<DerivationId, DerivationId>,
+    ) -> Vec<(DerivationId, Box<[HashedKey]>)> {
+        let mut kept = Vec::with_capacity(keep.len());
+        let mut leaving = Vec::new();
+        for file_id in file_ids {
+            self.file_fact_revisions.remove(file_id);
+            self.diagnosed_parts.remove(file_id);
+            self.moved_own.remove(file_id);
+            self.moved_foreign.remove(file_id);
+            self.own_source_outputs.remove(file_id);
+            let derivs = self.by_file.remove(file_id).unwrap_or_default();
+            let mut staying = Vec::new();
+            for deriv in derivs {
+                let id = self.derivations[deriv as usize].id;
+                match keep.get(&id) {
+                    Some(moved) => {
+                        kept.push((deriv, id, *moved));
+                        staying.push(deriv);
+                    }
+                    None => leaving.push(deriv),
+                }
+            }
+            if !staying.is_empty() {
+                self.by_file.insert(*file_id, staying);
+            }
+        }
+        // One id's new place can be another's old one, so every id leaves the
+        // table before any takes its new place.
+        for (deriv, old, _) in &kept {
+            self.deriv_slots.remove(deriv_hash(old), *deriv);
+        }
+        for (deriv, _, moved) in &kept {
+            self.derivations[*deriv as usize].id = *moved;
+        }
+        let removed = self.remove_derivations(leaving);
+        let derivations = &self.derivations;
+        for (deriv, _, moved) in &kept {
+            self.deriv_slots.insert(deriv_hash(moved), *deriv, |deriv| {
+                deriv_hash(&derivations[deriv as usize].id)
+            });
+        }
+        removed
+    }
+
+    /// Forgets `ids`, returning each with the facts it produced, in derivation
+    /// order.
+    pub fn detach_derivations(
+        &mut self,
+        ids: &[DerivationId],
+    ) -> Vec<(DerivationId, Box<[HashedKey]>)> {
+        let derivs = ids.iter().filter_map(|id| self.deriv_slot(id)).collect();
+        self.remove_derivations(derivs)
+    }
+
+    fn remove_derivations(
+        &mut self,
+        derivs: Vec<DerivIdx>,
+    ) -> Vec<(DerivationId, Box<[HashedKey]>)> {
         use rayon::prelude::*;
-        let derivs = file_ids
-            .iter()
-            .filter_map(|file_id| {
-                self.file_fact_revisions.remove(file_id);
-                self.diagnosed_parts.remove(file_id);
-                self.moved_own.remove(file_id);
-                self.moved_foreign.remove(file_id);
-                self.own_source_outputs.remove(file_id);
-                self.by_file.remove(file_id)
-            })
-            .flatten()
-            .collect::<Vec<_>>();
-        // Each key's readers lose every derivation of the files at once. A key
-        // a derivation detached later still reads stays filed until then, as
-        // detaching them one at a time leaves it.
+        // Each key's readers lose every derivation at once. A key a derivation
+        // detached later still reads stays filed until then, as detaching them
+        // one at a time leaves it.
         let mut leaving = derivs
             .iter()
             .flat_map(|deriv| {
@@ -5103,6 +5159,28 @@ impl ReaderGraph {
         self.release_slots(candidate_slots);
         removed.sort_by_key(|entry| entry.0);
         removed
+    }
+
+    /// Has the record of `id` hold `reads` besides its own, each with what it
+    /// saw.
+    pub(crate) fn add_reads(&mut self, id: DerivationId, reads: &[(HashedKey, Fingerprint)]) {
+        let Some(deriv) = self.deriv_slot(&id) else {
+            return;
+        };
+        let now = super::new_stamp();
+        let mut slots = Vec::with_capacity(reads.len());
+        for (key, seen) in reads {
+            let slot = self.intern_key(key.clone(), now);
+            self.table.keys[slot as usize].readers.insert(deriv, *seen);
+            slots.push(slot);
+        }
+        if let Some(record) = self.derivations[deriv as usize].record.as_mut() {
+            slots.extend(record.reads());
+            slots.sort_unstable();
+            slots.dedup();
+            let outputs = record.outputs().collect::<Vec<_>>();
+            *record = Record::new(slots.into_iter(), &outputs);
+        }
     }
 
     /// The derivations of other files that produced a key owned by `file_id`.
@@ -7905,6 +7983,34 @@ mod tests {
             graph.reads_of(id(1, 0)).collect::<Vec<_>>(),
             vec![key(9).key()]
         );
+    }
+
+    #[test]
+    fn a_kept_derivation_takes_the_id_another_leaves() {
+        let mut graph = ReaderGraph::default();
+        for (at, output) in [(0, 1), (10, 2), (20, 3)] {
+            graph.replace(id(1, at), vec![(key(9), Some(5))], vec![key(output)], |_| 0);
+        }
+        let keep = [(id(1, 0), id(1, 10)), (id(1, 10), id(1, 20))];
+
+        let removed =
+            graph.replace_file_derivations(&[FileId::new(1)], &keep.into_iter().collect());
+
+        assert_eq!(removed, vec![(id(1, 20), Box::from([key(3)]))]);
+        assert!(!graph.contains(id(1, 0)));
+        assert_eq!(graph.producers(&key(1)).collect::<Vec<_>>(), [id(1, 10)]);
+        assert_eq!(graph.producers(&key(2)).collect::<Vec<_>>(), [id(1, 20)]);
+        assert_eq!(graph.stale_readers(&key(9), |_| false).count(), 2);
+
+        graph.detach_derivations(&[id(1, 10)]);
+
+        assert_eq!(
+            graph
+                .derivations_of_file(FileId::new(1))
+                .collect::<Vec<_>>(),
+            [id(1, 20)]
+        );
+        assert_eq!(graph.stale_readers(&key(9), |_| false).count(), 1);
     }
 
     #[test]

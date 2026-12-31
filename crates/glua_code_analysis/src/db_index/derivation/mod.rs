@@ -51,6 +51,12 @@ pub trait DerivedFact: std::any::Any + Send + Sync {
     fn remap(&self, _remap: &crate::FileRemap) -> crate::Remap<std::sync::Arc<dyn DerivedFact>> {
         crate::Remap::Unrelated
     }
+
+    /// [`Self::remap`] for a value filed in `remap`'s own file, whose positions
+    /// there it also holds without naming the file.
+    fn remap_own(&self, remap: &crate::FileRemap) -> crate::Remap<std::sync::Arc<dyn DerivedFact>> {
+        self.remap(remap)
+    }
 }
 
 /// Two stored facts are the same when they are one allocation.

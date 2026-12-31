@@ -3,8 +3,9 @@
 
 use glua_parser::{
     BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBinaryExpr, LuaCallExpr,
-    LuaClosureExpr, LuaComment, LuaCommentOwner, LuaDocTag, LuaFuncStat, LuaIndexKey, LuaNameExpr,
-    LuaNameToken, LuaStat, LuaSyntaxKind, LuaSyntaxNode, LuaSyntaxTree, LuaTokenKind, LuaVarExpr,
+    LuaClosureExpr, LuaComment, LuaCommentOwner, LuaDocTag, LuaExpr, LuaFuncStat, LuaIndexKey,
+    LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxKind, LuaSyntaxNode, LuaSyntaxTree, LuaTokenKind,
+    LuaVarExpr,
 };
 use rowan::{TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -32,6 +33,10 @@ pub enum Standing {
 pub struct StandingStatement {
     pub old: TextRange,
     pub new: TextRange,
+    /// Whether it holds no name that code the edit reaches binds to a function
+    /// or another name, or writes a field of, in whatever scope: what looks a
+    /// name up across the whole file finds for it what it found before.
+    pub isolated: bool,
 }
 
 /// The statements of `new` that `old` held too, where `map` moved them, and
@@ -76,6 +81,7 @@ pub(super) fn standing_statements(
     }
     let locals = old.locals.union(&new.locals).copied().collect();
     let mut reach = Reach::new(&new, &old_of, &locals);
+    let mut loose = FxHashSet::default();
     let mut next_old = 0;
     let mut next_new = 0;
     for kept in old_of
@@ -91,10 +97,16 @@ pub(super) fn standing_statements(
         if same_flow {
             for (old, new) in gone.iter().zip(added) {
                 reach.names.extend(old.effects_of_change(new, &locals));
+                let (gone, added) = old
+                    .changed_bodies(new)
+                    .unwrap_or_else(|| (vec![old.range], vec![new.range]));
+                loose.extend(old.loose_names_within(&gone));
+                loose.extend(new.loose_names_within(&added));
             }
         } else {
             for changed in gone.iter().chain(added) {
                 reach.names.extend(changed.effects(&locals));
+                loose.extend(changed.loose_names_within(&[changed.range]));
                 if changed.redirects_flow() {
                     reach.fall_from(kept.0);
                 }
@@ -103,18 +115,52 @@ pub(super) fn standing_statements(
         (next_old, next_new) = (kept.1 + 1, kept.0 + 1);
     }
     reach.spread();
+    for (at, statement) in new.statements.iter().enumerate() {
+        if old_of[at].is_some() && !reach.stands[at] {
+            loose.extend(statement.loose_names_within(&[statement.range]));
+        }
+    }
+    let isolated = isolated_statements(&new, &reach.stands, loose);
     new.statements
         .iter()
         .zip(&old_of)
-        .zip(&reach.stands)
-        .filter(|(_, stands)| **stands)
-        .filter_map(|((statement, old_at), _)| {
+        .enumerate()
+        .filter(|(at, _)| reach.stands[*at])
+        .filter_map(|(at, (statement, old_at))| {
             Some(StandingStatement {
                 old: old.statements[(*old_at)?].range,
                 new: statement.range,
+                isolated: isolated[at],
             })
         })
         .collect()
+}
+
+/// Which statements of `code` that stand hold none of the `loose` names, nor
+/// one that a standing statement holding a loose name makes loose in turn.
+fn isolated_statements(code: &Code, stands: &[bool], loose: FxHashSet<&str>) -> Vec<bool> {
+    let mut isolated = stands.to_vec();
+    if loose.is_empty() {
+        return isolated;
+    }
+    let mut holders = FxHashMap::<&str, Vec<usize>>::default();
+    for (at, statement) in code.statements.iter().enumerate() {
+        if stands[at] {
+            for (name, _) in statement.names() {
+                holders.entry(name).or_default().push(at);
+            }
+        }
+    }
+    let mut pending = loose.into_iter().collect::<Vec<_>>();
+    while let Some(name) = pending.pop() {
+        for at in holders.remove(name).unwrap_or_default() {
+            if std::mem::take(&mut isolated[at]) {
+                let statement = &code.statements[at];
+                pending.extend(statement.loose_names_within(&[statement.range]));
+            }
+        }
+    }
+    isolated
 }
 
 /// The top-level statements of a file.
@@ -312,22 +358,95 @@ impl<'a> Statement<'a> {
     /// The [`Self::effects`] of what differs between it and `other`, which
     /// [`Self::flows_like`] it.
     fn effects_of_change(&self, other: &Self, locals: &FxHashSet<&str>) -> Vec<&'a str> {
-        let differs_in_bodies_alone =
-            self.bodies.len() == other.bodies.len() && self.comments == other.comments;
-        if !differs_in_bodies_alone {
+        let Some((gone, added)) = self.changed_bodies(other) else {
             let mut names = self.effects(locals);
             names.extend(other.effects(locals));
             return names;
-        }
-        let (gone, added): (Vec<_>, Vec<_>) = self
-            .bodies
-            .iter()
-            .zip(&other.bodies)
-            .filter(|(old, new)| self.text[**old] != other.text[**new])
-            .unzip();
+        };
         let mut names = self.effects_within(&gone, locals);
         names.extend(other.effects_within(&added, locals));
         names
+    }
+
+    /// The closure bodies it and `other`, which [`Self::flows_like`] it, hold
+    /// differently, if they differ in those alone.
+    fn changed_bodies(&self, other: &Self) -> Option<(Vec<TextRange>, Vec<TextRange>)> {
+        (self.bodies.len() == other.bodies.len() && self.comments == other.comments).then(|| {
+            self.bodies
+                .iter()
+                .zip(&other.bodies)
+                .filter(|(old, new)| self.text[**old] != other.text[**new])
+                .unzip()
+        })
+    }
+
+    /// The names the code in `ranges`, which are in order and apart, binds to a
+    /// function or to a value it names, in whatever scope, and those of the
+    /// variables from outside the statement it writes a field of.
+    fn loose_names_within(&self, ranges: &[TextRange]) -> Vec<&'a str> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let text = self.text;
+        let bound = self.bindings();
+        let is_within = |position: TextSize| any_contains(ranges, position);
+        let is_named = |value: Option<&LuaExpr>| {
+            matches!(
+                value,
+                Some(LuaExpr::ClosureExpr(_) | LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_))
+            )
+        };
+        let mut names = Vec::new();
+        for stat in self
+            .stat
+            .descendants::<LuaStat>()
+            .filter(|stat| is_within(stat.get_position()))
+        {
+            let mut written = Vec::new();
+            match stat {
+                LuaStat::AssignStat(stat) => {
+                    let (targets, values) = stat.get_var_and_expr_list();
+                    let named = |(at, target)| (target, is_named(values.get(at)));
+                    written.extend(targets.into_iter().enumerate().map(named));
+                }
+                LuaStat::FuncStat(stat) => {
+                    written.extend(stat.get_func_name().map(|target| (target, true)));
+                }
+                LuaStat::LocalStat(stat) => {
+                    let values = stat.get_value_exprs().collect::<Vec<_>>();
+                    let named = stat
+                        .get_local_name_list()
+                        .enumerate()
+                        .filter(|(at, _)| is_named(values.get(*at)));
+                    names.extend(named.filter_map(|(_, name)| name.get_name_token()));
+                }
+                LuaStat::LocalFuncStat(stat) => {
+                    let name = stat.get_local_name();
+                    names.extend(name.and_then(|name| name.get_name_token()));
+                }
+                _ => {}
+            }
+            for (target, named) in written {
+                match target {
+                    LuaVarExpr::NameExpr(name) => {
+                        names.extend(name.get_name_token().filter(|_| named));
+                    }
+                    LuaVarExpr::IndexExpr(index) => {
+                        let prefix = index.get_prefix_expr();
+                        let roots = prefix
+                            .iter()
+                            .flat_map(|prefix| prefix.descendants::<LuaNameExpr>())
+                            .filter_map(|name| name.get_name_token())
+                            .filter(|name| {
+                                let range = name.get_range();
+                                is_free(&bound, &text[range], range.start())
+                            });
+                        names.extend(roots);
+                    }
+                }
+            }
+        }
+        names.iter().map(|name| &text[name.get_range()]).collect()
     }
 
     /// The [`Self::effects`] of the code in `ranges`, which are in order and
@@ -339,11 +458,7 @@ impl<'a> Statement<'a> {
         let text = self.text;
         let bound = self.bindings();
         let word_of = |name: Option<LuaNameToken>| Some(&text[name?.get_range()]);
-        let is_free = |name: &str, position: TextSize| {
-            !bound
-                .get(name)
-                .is_some_and(|scopes| scopes.iter().any(|scope| scope.contains(position)))
-        };
+        let is_free = |name: &str, position: TextSize| is_free(&bound, name, position);
         let mut names = Vec::new();
         let mut assign = |target: LuaVarExpr| match target {
             LuaVarExpr::NameExpr(name) => {
@@ -472,6 +587,14 @@ impl<'a> Statement<'a> {
         bound.entry("self").or_default().extend(methods);
         bound
     }
+}
+
+/// Whether the name at `position` is none of those `bound` inside its
+/// statement.
+fn is_free(bound: &FxHashMap<&str, Vec<TextRange>>, name: &str, position: TextSize) -> bool {
+    !bound
+        .get(name)
+        .is_some_and(|scopes| scopes.iter().any(|scope| scope.contains(position)))
 }
 
 fn is_annotated(comment: &LuaComment) -> bool {
@@ -630,6 +753,50 @@ mod tests {
                 &new[statement.new]
             })
             .collect()
+    }
+
+    /// The text of each statement that stands once `old` reads `new` and holds
+    /// no name code the edit reaches binds or writes a field of.
+    fn isolated<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+        let parse = |text: &str| LuaParser::parse(text, ParserConfig::default());
+        let map = PositionMap::new(old, new);
+        standing_statements(&parse(old), &parse(new), &map)
+            .into_iter()
+            .filter(|statement| statement.isolated)
+            .map(|statement| &new[statement.new])
+            .collect()
+    }
+
+    #[test]
+    fn a_name_bound_or_written_in_a_changed_body_is_loose_across_the_file() {
+        let edited = |body: &str| {
+            format!(
+                "function T.f() {body} end\nfunction T.g() send() end\nfunction T.h() alias() end\nfunction T.i() local alias = send end\nU.a = 1\nV.a = 1\n"
+            )
+        };
+        assert_eq!(
+            isolated(&edited(""), &edited("local function send() end")),
+            ["U.a = 1", "V.a = 1"]
+        );
+        assert_eq!(
+            isolated(&edited("local x"), &edited("local x U.b = 1")),
+            [
+                "function T.g() send() end",
+                "function T.h() alias() end",
+                "function T.i() local alias = send end",
+                "V.a = 1"
+            ]
+        );
+        assert_eq!(
+            isolated(&edited("local x"), &edited("local U U.b = 1")),
+            [
+                "function T.g() send() end",
+                "function T.h() alias() end",
+                "function T.i() local alias = send end",
+                "U.a = 1",
+                "V.a = 1"
+            ]
+        );
     }
 
     #[test]

@@ -1607,6 +1607,32 @@ fn a_validated_remap_rejects_an_identity_the_new_index_does_not_hold() {
     expect_that!(remap.signature_id(signature_id).is_lost(), is_true());
 }
 
+/// Deleting the first of two functions moves the second to where it stood. A
+/// reference from before the edit named the first; one filed since, the second.
+#[gtest]
+fn a_place_another_function_took_is_lost_to_a_reference_from_before() {
+    let mut ws = workspace();
+    let uri = ws.virtual_url_generator.new_uri("lua/subject.lua");
+    let kept = "function second() end\n";
+    let old = format!("function first_() end\n{kept}");
+    let file_id = write(&mut ws, &uri, &old);
+    let first = crate::LuaSignatureId::new(file_id, "function first_".len().try_into().unwrap());
+    let moved = crate::LuaSignatureId::new(file_id, "function second".len().try_into().unwrap());
+    write(&mut ws, &uri, kept);
+    let db = ws.analysis.compilation.get_db();
+    let held = db
+        .get_signature_index()
+        .get_file_signature_ids(file_id)
+        .is_some_and(|ids| ids.iter().any(|id| *id == moved));
+    expect_that!(held, is_true());
+
+    let remap = FileRemap::validated(db, file_id, PositionMap::new(&old, kept));
+
+    expect_eq!(first, moved);
+    expect_eq!(remap.signature_id(first), super::Remap::Unrelated);
+    expect_eq!(remap.from_before().signature_id(first), super::Remap::Lost);
+}
+
 #[gtest]
 fn an_identity_remap_leaves_every_owner_alone() {
     let mut ws = workspace();

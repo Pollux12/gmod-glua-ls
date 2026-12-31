@@ -1,0 +1,202 @@
+//! Keeps the derivations of an edited file that the edit leaves standing: their
+//! records stay in the reader graph under the ids the edit gave them, and what
+//! they stored is filed again where the edit moved it. One the edit moved a read
+//! of is checked and evaluated as a reader in any other file is.
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::engine::Engine;
+use crate::db_index::PreservedFact;
+use crate::db_index::derivation::{
+    self, DerivationId, DerivationKind, FactKey, HashedKey, ReaderGraph,
+};
+use crate::{DbIndex, FileId, FileRemap};
+
+/// The derivations of the files about to be rebuilt that are kept.
+#[derive(Default)]
+pub(super) struct Preserved {
+    /// The id each had, and the one the edit gave it.
+    moved: FxHashMap<DerivationId, DerivationId>,
+    /// What each stored, under the id the edit gave it, in order.
+    facts: Vec<(DerivationId, Vec<PreservedFact>)>,
+}
+
+impl Preserved {
+    /// Takes what those of `file_ids`' derivations stored that `engine`'s edits
+    /// leave standing, and has their records hold what a file's own derivations
+    /// read of it without one.
+    pub(super) fn take(db: &mut DbIndex, engine: &Engine, file_ids: &[FileId]) -> Self {
+        let mut moved = FxHashMap::default();
+        let mut images = FxHashSet::default();
+        for file_id in file_ids {
+            // A file whose index was dropped outside a run stores nothing.
+            if db.get_module_index().registered_path(*file_id).is_none() {
+                continue;
+            }
+            let Some(tree) = db.get_vfs().get_syntax_tree(file_id) else {
+                continue;
+            };
+            let root = tree.get_red_root();
+            let graph = db.reader_graph();
+            for id in graph.derivations_of_file(*file_id) {
+                if let Some(image) = engine.standing_image(id)
+                    && image.syntax_id().to_node_from_root(&root).is_some()
+                    && can_take(graph, id)
+                    && images.insert(image)
+                {
+                    moved.insert(id, image);
+                }
+            }
+        }
+        let mut kept = moved.keys().copied().collect();
+        retain_whole(db.reader_graph(), &mut kept);
+        moved.retain(|id, _| kept.contains(id));
+
+        let mut ids = moved
+            .iter()
+            .map(|(id, image)| (*id, *image))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let facts = ids
+            .iter()
+            .map(|(id, image)| {
+                let facts = primary_outputs(db.reader_graph(), *id)
+                    .filter_map(|key| db.snapshot_fact(key))
+                    .collect();
+                (*image, facts)
+            })
+            .collect();
+        for of_file in ids.chunk_by(|(left, _), (right, _)| left.file_id == right.file_id) {
+            let reads = engine.unrecorded_reads(db, of_file[0].0.file_id);
+            for (id, _) in of_file.iter().filter(|_| !reads.is_empty()) {
+                db.reader_graph_mut().add_reads(*id, &reads);
+            }
+        }
+        Self { moved, facts }
+    }
+
+    pub(super) fn moved(&self) -> &FxHashMap<DerivationId, DerivationId> {
+        &self.moved
+    }
+
+    pub(super) fn contains(&self, id: &DerivationId) -> bool {
+        self.moved.contains_key(id)
+    }
+
+    /// The ids the edit gave those kept.
+    pub(super) fn images(&self) -> FxHashSet<DerivationId> {
+        self.moved.values().copied().collect()
+    }
+
+    /// Files again what each stored, where `remaps` of the edited files moved
+    /// it, and queues each that stored a position an edit destroyed. Returns
+    /// every key whose value may have changed.
+    pub(super) fn restore(
+        self,
+        db: &mut DbIndex,
+        engine: &mut Engine,
+        remaps: Vec<FileRemap>,
+    ) -> Vec<HashedKey> {
+        let remaps = remaps
+            .into_iter()
+            .map(FileRemap::from_before)
+            .collect::<Vec<_>>();
+        let carried = self
+            .facts
+            .into_iter()
+            .map(|(id, facts)| {
+                let facts = facts
+                    .into_iter()
+                    .map(|fact| remaps.iter().try_fold(fact, PreservedFact::remap))
+                    .collect::<Option<Vec<_>>>();
+                (id, facts)
+            })
+            .collect::<Vec<_>>();
+        let mut kept = carried
+            .iter()
+            .filter(|(_, facts)| facts.is_some())
+            .map(|(id, _)| *id)
+            .collect::<FxHashSet<_>>();
+        if kept.len() < carried.len() {
+            retain_whole(db.reader_graph(), &mut kept);
+        }
+
+        let mut touched = Vec::new();
+        let lost = carried
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !kept.contains(id))
+            .collect::<Vec<_>>();
+        for (id, outputs) in db.reader_graph_mut().detach_derivations(&lost) {
+            touched.extend(outputs);
+            engine.changed(id);
+        }
+        for (id, facts) in carried {
+            let Some(facts) = facts.filter(|_| kept.contains(&id)) else {
+                continue;
+            };
+            // Its record stands: what is recorded here only says what moved.
+            let _recording = derivation::begin(id);
+            for fact in facts {
+                db.restore_fact(fact);
+            }
+            let restored = derivation::end();
+            touched.extend(restored.moved().cloned());
+            let (_, _, written) = restored.into_parts(|_| derivation::ABSENT);
+            touched.extend(written);
+        }
+        engine.note_standing_preserved(kept);
+        touched
+    }
+}
+
+fn primary_outputs(graph: &ReaderGraph, id: DerivationId) -> impl Iterator<Item = &FactKey> {
+    graph.outputs_of(id).filter(|key| key.is_primary())
+}
+
+/// Whether what `id` stored can be filed again without evaluating it. What rests
+/// on a guess is guessed again with its file.
+fn can_take(graph: &ReaderGraph, id: DerivationId) -> bool {
+    is_preservable(id)
+        && primary_outputs(graph, id).all(DbIndex::supports_standing_snapshot)
+        && graph
+            .reads_of(id)
+            .all(|key| key.as_fallback_owner().is_none())
+}
+
+/// The calls outside every function are one derivation of the whole chunk, which
+/// no edit leaves standing.
+fn is_preservable(id: DerivationId) -> bool {
+    match id.kind {
+        DerivationKind::CallTarget
+        | DerivationKind::CallSiteParam
+        | DerivationKind::DynamicFieldWrite
+        | DerivationKind::NetHelper => true,
+        DerivationKind::NetCall => id.syntax_id().get_kind() != glua_parser::LuaSyntaxKind::Chunk,
+        _ => false,
+    }
+}
+
+/// Drops from `kept` whatever shares a primary fact or a loop with a derivation
+/// that is not in it, until none does: the two run together or not at all.
+fn retain_whole(graph: &ReaderGraph, kept: &mut FxHashSet<DerivationId>) {
+    loop {
+        let shares = |id: &DerivationId| {
+            primary_outputs(graph, *id)
+                .flat_map(|key| graph.producers_of_fact(key))
+                .any(|producer| !kept.contains(&producer))
+        };
+        let mut split = kept.iter().copied().filter(shares).collect::<Vec<_>>();
+        for (_, held, others) in graph.loops_holding(kept.iter().copied()) {
+            if !others.is_empty() {
+                split.extend(held);
+            }
+        }
+        if split.is_empty() {
+            return;
+        }
+        for id in split {
+            kept.remove(&id);
+        }
+    }
+}

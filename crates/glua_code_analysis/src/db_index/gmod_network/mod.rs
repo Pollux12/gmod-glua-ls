@@ -614,14 +614,14 @@ fn named_files(file_id: FileId, data: &FileNetworkData) -> FxHashSet<FileId> {
 
 /// Whether a remap moved or lost anything it was asked about.
 #[derive(Default)]
-struct RemapOutcome {
-    moved: bool,
-    lost: bool,
+pub(crate) struct RemapOutcome {
+    pub(crate) moved: bool,
+    pub(crate) lost: bool,
 }
 
 impl RemapOutcome {
     /// Moves the range of a call in `file_id`.
-    fn call_range(&mut self, remap: &FileRemap, file_id: FileId, range: &mut TextRange) {
+    pub(crate) fn call_range(&mut self, remap: &FileRemap, file_id: FileId, range: &mut TextRange) {
         let call = glua_parser::LuaSyntaxId::new(
             glua_parser::LuaKind::Syntax(glua_parser::LuaSyntaxKind::CallExpr),
             *range,
@@ -636,10 +636,13 @@ impl RemapOutcome {
         }
     }
 
-    fn entry(&mut self, remap: &FileRemap, entry: &mut NetOpEntry) {
+    pub(crate) fn entry(&mut self, remap: &FileRemap, entry: &mut NetOpEntry) {
         self.call_range(remap, entry.file_id, &mut entry.range);
-        for frame in entry
-            .flow_path
+        self.flow_path(remap, &mut entry.flow_path);
+    }
+
+    pub(crate) fn flow_path(&mut self, remap: &FileRemap, flow_path: &mut [NetFlowFrame]) {
+        for frame in flow_path
             .iter_mut()
             .filter(|frame| frame.file_id == remap.file_id)
         {

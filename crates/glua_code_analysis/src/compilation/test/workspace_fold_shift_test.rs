@@ -554,8 +554,8 @@ mod test {
         ws.def_file(texts[0].0, &texts[0].1);
         assert_eq!(
             evaluations(&ws, DerivationKind::CallSiteParam),
-            1,
-            "prepending an unrelated function should only evaluate the edited file's own CallSiteParam, not callers in other files"
+            0,
+            "prepending an unrelated function should evaluate neither the standing call nor callers in other files"
         );
         assert_settled_as_cold(&ws, &texts, "prepended helper in module file");
     }

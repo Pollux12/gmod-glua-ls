@@ -90,7 +90,11 @@ mod test {
 
         ws.def_file(RUNNER, &format!("-- moved down a line\n{RUNNER_TEXT}"));
 
-        assert_eq!(call_site_param_runs(&ws), 1, "only the runner's own call");
+        assert_eq!(
+            call_site_param_runs(&ws),
+            0,
+            "neither the runner's standing call nor its callers run again"
+        );
         assert!(
             callback_stats(&ws).computed + callback_stats(&ws).recomputed
                 > before.computed + before.recomputed,

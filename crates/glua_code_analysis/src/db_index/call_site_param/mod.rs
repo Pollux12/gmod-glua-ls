@@ -142,6 +142,28 @@ impl CallSiteParamContribution {
     }
 }
 
+impl CallSiteParamContribution {
+    /// The evidence with the positions of `remap`'s file it names moved to
+    /// their new place, if all of them have one.
+    pub(crate) fn carried(self, remap: &FileRemap) -> Option<Self> {
+        let signature_id = match remap.signature_id(self.signature_id) {
+            Remap::Moved(signature_id) => signature_id,
+            Remap::Unrelated => self.signature_id,
+            Remap::Lost => return None,
+        };
+        let mut lost = false;
+        let moved = self
+            .param_fact
+            .as_ref()
+            .and_then(|fact| remap_type_fact(fact, remap, &mut lost));
+        (!lost).then(|| Self {
+            signature_id,
+            param_fact: moved.or(self.param_fact),
+            ..self
+        })
+    }
+}
+
 impl From<(LuaSignatureId, usize, Option<LuaTypeFact>)> for CallSiteParamContribution {
     fn from(
         (signature_id, param_idx, param_fact): (LuaSignatureId, usize, Option<LuaTypeFact>),
@@ -229,6 +251,18 @@ impl CallSiteParamIndex {
             EvidenceSource::call(range),
             contributions.into_iter().map(Into::into).collect(),
         );
+    }
+
+    /// The evidence the call at `range` of `file_id` contributes.
+    pub(crate) fn call_contributions(
+        &self,
+        file_id: FileId,
+        range: TextRange,
+    ) -> &[CallSiteParamContribution] {
+        self.file_contributions
+            .get(&file_id)
+            .and_then(|held| held.sources.get(&EvidenceSource::call(range)))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Replaces the evidence the callback receivers of `file_id` contribute.

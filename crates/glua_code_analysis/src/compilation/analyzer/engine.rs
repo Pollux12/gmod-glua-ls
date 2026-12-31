@@ -712,6 +712,8 @@ pub(crate) struct Engine {
     cleared_parked: FxHashSet<DerivationId>,
     /// The files whose derivations this run removed and builds again.
     rebuilt: FxHashSet<crate::FileId>,
+    /// The derivations of those files that kept what they stored instead.
+    standing_preserved: FxHashSet<DerivationId>,
     /// The derivations of the loops being cleared, which settle before any
     /// other work: a reader outside them waits, and runs only if what they
     /// settle to moved a fact it read.
@@ -999,10 +1001,53 @@ fn rebuilt_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
         }
         Standing::Statements(statements) => statements,
     };
-    let start = id.syntax_id().get_range().start();
-    let at = statements.partition_point(|statement| statement.old.end() <= start);
-    let statement = statements.get(at)?;
+    let statement = standing_at(statements, id.syntax_id().get_range().start())?;
     id.moved_with(statement.old, statement.new)
+}
+
+/// [`rebuilt_as`] for a derivation whose stored facts stand with it: nothing it
+/// reads of its file's syntax changed.
+fn preserved_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
+    let site = id.syntax_id().get_range();
+    let unchanged = match standing {
+        Standing::Text => false,
+        // A summary quotes the text of the body it describes.
+        Standing::Code { map, .. } => {
+            id.kind != DerivationKind::NetHelper || !map.changes_within(site)
+        }
+        Standing::Statements(statements) => {
+            !matches!(
+                id.kind,
+                DerivationKind::NetCall
+                    | DerivationKind::NetHelper
+                    | DerivationKind::DynamicFieldWrite
+            ) || standing_at(statements, site.start()).is_some_and(|statement| statement.isolated)
+        }
+    };
+    unchanged.then(|| rebuilt_as(standing, id)).flatten()
+}
+
+/// The last of `statements` to start by `position`, or the first after it.
+fn standing_at(
+    statements: &[crate::vfs::StandingStatement],
+    position: rowan::TextSize,
+) -> Option<&crate::vfs::StandingStatement> {
+    let at = statements.partition_point(|statement| statement.old.end() <= position);
+    statements.get(at)
+}
+
+/// What a file's own derivations read of it without a record that an edit of
+/// some statements can change for the others.
+fn unrecorded_reads(
+    db: &DbIndex,
+    file_id: crate::FileId,
+    edits: u32,
+) -> [(HashedKey, derivation::Fingerprint); 2] {
+    [FactKey::TypeFile(file_id), FactKey::ModuleMeta(file_id)].map(|key| {
+        let key = HashedKey::new(key);
+        let seen = derivation::seen_after(edits, db.fact_fingerprint(&key));
+        (key, seen)
+    })
 }
 
 impl ReadsBefore {
@@ -1032,17 +1077,9 @@ impl ReadsBefore {
                 if matches!(standing, Standing::Code { .. }) {
                     return Vec::new();
                 }
-                [
-                    FactKey::TypeFile(id.file_id),
-                    FactKey::ModuleMeta(id.file_id),
-                ]
-                .map(|key| {
-                    let key = HashedKey::new(key);
-                    let seen = derivation::seen_after(edits, db.fact_fingerprint(&key));
-                    self.facts.push((key, seen));
-                    self.facts.len() - 1
-                })
-                .to_vec()
+                let first = self.facts.len();
+                self.facts.extend(unrecorded_reads(db, id.file_id, edits));
+                (first..self.facts.len()).collect()
             });
             self.note(db, id, moved, own);
         }
@@ -1703,6 +1740,71 @@ impl Engine {
             .values()
             .all(|standing| !matches!(standing, Standing::Statements(_)));
         self.loops.before.files = Some(files);
+    }
+
+    /// The id the edits about to be taken in give `id`, if they leave it and
+    /// what it stored standing.
+    pub(crate) fn standing_image(&self, id: DerivationId) -> Option<DerivationId> {
+        if !self.edits_text_of(id.file_id) {
+            return None;
+        }
+        let standing = self.loops.before.files.as_ref()?.get(&id.file_id)?;
+        preserved_as(standing, id)
+    }
+
+    /// What a derivation of `file_id` the edits leave standing read of its file
+    /// without a record, with what it saw. Code that only moves leaves it all as
+    /// it was.
+    pub(crate) fn unrecorded_reads(
+        &self,
+        db: &DbIndex,
+        file_id: crate::FileId,
+    ) -> Vec<(HashedKey, derivation::Fingerprint)> {
+        let files = self.loops.before.files.as_ref();
+        match files.and_then(|files| files.get(&file_id)) {
+            Some(Standing::Statements(_)) => {
+                unrecorded_reads(db, file_id, self.edits_followed()).into()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Notes that `ids`, of rebuilt files, kept what they stored.
+    pub(crate) fn note_standing_preserved(&mut self, ids: impl IntoIterator<Item = DerivationId>) {
+        self.standing_preserved.extend(ids);
+    }
+
+    /// Whether `member` was removed and built again.
+    fn is_rebuilt(&self, member: &DerivationId) -> bool {
+        self.rebuilt.contains(&member.file_id) && !self.standing_preserved.contains(member)
+    }
+
+    /// Under `GLUALS_CHECK_STANDING`, panics if a derivation that kept what it
+    /// stored would store something else were it evaluated now.
+    fn check_standing(&self, db: &DbIndex, recipe: &dyn Recipe) {
+        let graph = db.reader_graph();
+        let mut kept = self
+            .standing_preserved
+            .iter()
+            .copied()
+            .filter(|id| graph.contains(*id))
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            return;
+        }
+        kept.sort_unstable();
+        let mut fork = db.fork_independent();
+        for id in kept {
+            self.evaluate_group(&mut fork, &[id], recipe);
+            let written = [graph, fork.reader_graph()].map(|graph| graph.outputs_of(id));
+            for key in written.into_iter().flatten() {
+                let (stands, fresh) = (db.fact_fingerprint(key), fork.fact_fingerprint(key));
+                assert!(
+                    stands == fresh,
+                    "{id:?} kept {key:?} as {stands:x}, evaluates to {fresh:x}"
+                );
+            }
+        }
     }
 
     /// The run changes more than the text of files.
@@ -2553,6 +2655,7 @@ impl Engine {
             &mut self.loops.new_guesses,
             &mut self.loops.cleared,
             &mut self.cleared_parked,
+            &mut self.standing_preserved,
             &mut self.loops.settled_early,
         ] {
             derivations.retain(|id| !replaced(*id));
@@ -2911,6 +3014,9 @@ impl Engine {
         crate::profile::phase("engine: rebase moved reads", || self.rebase_moved_reads(db));
         if check_settled() {
             self.report_unsettled(db);
+        }
+        if check_standing() {
+            self.check_standing(db, recipe);
         }
         self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
         true
@@ -3725,7 +3831,7 @@ impl Engine {
                 .iter()
                 .flat_map(|(_, groups, ..)| groups.iter().flat_map(|group| &group.members))
             {
-                if member.kind.settles_loops() && self.rebuilt.contains(&member.file_id) {
+                if member.kind.settles_loops() && self.is_rebuilt(member) {
                     self.settled_on_removed(db, *member);
                 }
             }
@@ -4121,7 +4227,7 @@ impl Engine {
         let rebuilt = group
             .iter()
             .copied()
-            .filter(|member| member.kind.settles_loops() && self.rebuilt.contains(&member.file_id))
+            .filter(|member| member.kind.settles_loops() && self.is_rebuilt(member))
             .collect::<Vec<_>>();
         let guesses = |db: &DbIndex| {
             group
@@ -8328,6 +8434,11 @@ fn superstep_mode() -> SuperstepMode {
 fn check_settled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("GLUALS_CHECK_SETTLED").is_some())
+}
+
+fn check_standing() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GLUALS_CHECK_STANDING").is_some())
 }
 
 fn check_convergence() -> bool {
