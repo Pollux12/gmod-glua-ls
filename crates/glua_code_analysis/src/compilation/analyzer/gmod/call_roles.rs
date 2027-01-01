@@ -394,6 +394,14 @@ impl GmodCallRoles {
         let has_added = scans
             .iter()
             .any(|(file_id, ..)| !self.contributions.files.contains_key(file_id));
+        if !rebind.is_empty() {
+            let contributions = Arc::make_mut(&mut self.contributions);
+            for (file_id, scan) in rebind {
+                if let Some((folded, ..)) = contributions.files.get_mut(&file_id) {
+                    *folded = scan;
+                }
+            }
+        }
         if replaced.is_empty() && !has_added {
             return CallRoleChanges {
                 net_ops: false,
@@ -402,11 +410,6 @@ impl GmodCallRoles {
         }
         replaced.sort_unstable();
         let contributions = Arc::make_mut(&mut self.contributions);
-        for (file_id, scan) in rebind {
-            if let Some((folded, ..)) = contributions.files.get_mut(&file_id) {
-                *folded = scan;
-            }
-        }
         let mut touched = Touched::default();
         for file_id in replaced {
             contributions.remove(file_id, &mut touched);
@@ -853,8 +856,10 @@ mod tests {
         assert!(!roles.fold(db).keys.is_empty());
         let global = |name: &str| CallRoleKey::Global(GlobalId::new(name));
 
-        store_scan_anew(db, kept);
+        let stored = store_scan_anew(db, kept);
         assert!(roles.fold(db).keys.is_empty());
+        let (folded, ..) = roles.contributions.files.get(&kept).unwrap();
+        assert!(Arc::ptr_eq(folded, &stored));
 
         let stored = store_scan_anew(db, kept);
         db.remove_helper_scan(dropped);
