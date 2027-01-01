@@ -50,7 +50,7 @@
 > >
 > Report bugs or suggest features here: https://github.com/Pollux12/gmod-glua-ls/issues
 >
-> macOS support is currently experimental, expect issues!
+> macOS builds require Apple Silicon. Support is experimental.
 
 
 https://github.com/user-attachments/assets/a60c55ed-2d9d-4536-8ecd-c12a62593b65

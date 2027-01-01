@@ -62,7 +62,6 @@ jobs:
         include:
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu,  platform: linux-x64  }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,    platform: win32-x64  }
-          - { os: macos-15-intel, target: x86_64-apple-darwin,        platform: darwin-x64-experimental  }
           - { os: macos-15,       target: aarch64-apple-darwin,       platform: darwin-arm64-experimental  }
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ startsWith(matrix.platform, 'darwin-') }}
@@ -131,7 +130,6 @@ jobs:
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, platform: linux-x64, cross: general,  crate: glua_ls, output: glua_ls }
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, platform: linux-x64, cross: zigbuild, crate: glua_ls, output: glua_ls, glibc: 2.17 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   platform: win32-x64, cross: general,  crate: glua_ls, output: glua_ls }
-          - { os: macos-15-intel, target: x86_64-apple-darwin,       platform: darwin-x64-experimental, cross: general, crate: glua_ls, output: glua_ls }
           - { os: macos-15,       target: aarch64-apple-darwin,      platform: darwin-arm64-experimental, cross: general, crate: glua_ls, output: glua_ls }
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu, platform: linux-x64, cross: general,  crate: glua_check, output: glua_check }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   platform: win32-x64, cross: general,  crate: glua_check, output: glua_check }
@@ -320,23 +318,13 @@ jobs:
           tar -zcvf glua_doc_cli-linux-x64.tar.gz   -C glua_doc_cli-linux-x64   glua_doc_cli
       - name: Add execute permission and compress (experimental macOS)
         run: |
-          package_macos_artifact() {
-            local artifact_dir="$1"
-            local binary_name="$2"
-            local archive_name="$3"
-            local binary_path="${artifact_dir}/${binary_name}"
-
-            if [[ ! -f "${binary_path}" ]]; then
-              echo "::warning::Skipping missing experimental macOS artifact: ${binary_path}"
-              return 0
-            fi
-
-            chmod +x "${binary_path}"
-            tar -zcvf "${archive_name}" -C "${artifact_dir}" "${binary_name}"
-          }
-
-          package_macos_artifact glua_ls-darwin-x64-experimental glua_ls glua_ls-darwin-x64-experimental.tar.gz
-          package_macos_artifact glua_ls-darwin-arm64-experimental glua_ls glua_ls-darwin-arm64-experimental.tar.gz
+          artifact=glua_ls-darwin-arm64-experimental
+          if [[ -f "$artifact/glua_ls" ]]; then
+            chmod +x "$artifact/glua_ls"
+            tar -zcvf "$artifact.tar.gz" -C "$artifact" glua_ls
+          else
+            echo "::warning::Skipping missing experimental macOS artifact: $artifact/glua_ls"
+          fi
       - name: Compress (Windows)
         run: |
           cd glua_ls-win32-x64
@@ -396,7 +384,6 @@ jobs:
             "glua_ls-linux-x64-glibc.2.17.tar.gz"
             "glua_check-linux-x64.tar.gz"
             "glua_doc_cli-linux-x64.tar.gz"
-            "glua_ls-darwin-x64-experimental.tar.gz"
             "glua_ls-darwin-arm64-experimental.tar.gz"
           )
 
