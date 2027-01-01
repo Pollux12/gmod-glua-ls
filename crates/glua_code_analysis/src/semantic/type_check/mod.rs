@@ -156,10 +156,10 @@ fn check_general_type_compact(
     compact_type: &LuaType,
     check_guard: TypeCheckGuard,
 ) -> TypeCheckResult {
-    if let Some(value) = global_value_type(context.db, compact_type) {
+    if let Some(value) = global_value_type(context, compact_type) {
         return check_general_type_compact(context, source, &value, check_guard.next_level()?);
     }
-    if let Some(value) = global_value_type(context.db, source) {
+    if let Some(value) = global_value_type(context, source) {
         return check_general_type_compact(
             context,
             &value,
@@ -410,7 +410,7 @@ fn fast_eq_check(a: &LuaType, b: &LuaType) -> bool {
 
 /// The literal type of a [`LuaAliasCallKind::GlobalValue`] member, or `any` when
 /// the global is not a known literal.
-fn global_value_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
+fn global_value_type(context: &TypeCheckContext, typ: &LuaType) -> Option<LuaType> {
     let LuaType::Call(call) = typ else {
         return None;
     };
@@ -422,11 +422,20 @@ fn global_value_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {
     };
 
     let mut values = Vec::new();
-    let Some(decl_ids) = db.get_global_index().get_global_decl_ids(name) else {
+    let db = context.db;
+    let modules = db.get_module_index();
+    let workspace = context
+        .file_id
+        .and_then(|id| modules.get_workspace_id(id))
+        .unwrap_or(crate::WorkspaceId::MAIN);
+    let Some(decl_ids) = db
+        .get_global_index()
+        .get_global_decl_ids_in_workspace(name, modules, workspace)
+    else {
         return Some(LuaType::Any);
     };
     for decl_id in decl_ids {
-        let Some(type_cache) = db.get_type_index().get_type_cache(&(*decl_id).into()) else {
+        let Some(type_cache) = db.get_type_index().get_type_cache(&decl_id.into()) else {
             return Some(LuaType::Any);
         };
         values.push(match type_cache.as_type() {

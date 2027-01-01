@@ -6669,3 +6669,51 @@ fn class_built_on_number_accepts_integers_but_not_strings() {
     assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Stamp(3)"));
     assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Stamp('a')"));
 }
+
+#[test]
+fn single_integer_alias_is_exact_but_flags_allow_combinations() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "flags.lua",
+        r#"
+        ---@alias Zero 0
+        ---@alias Flags 1 | 2
+        ---@param value Zero
+        function CheckZero(value) end
+        ---@param flags Flags
+        function CheckFlags(flags) end
+    "#,
+    );
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckZero(0)"));
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckZero(5)"));
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckFlags(3)"));
+}
+
+#[test]
+fn backticked_alias_uses_the_preferred_library() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    for root in ["first", "second"] {
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join(root));
+    }
+    ws.def_file("first/constants.lua", "MODE = 'preferred'");
+    ws.def_file("second/other.lua", "MODE = 'shadowed'");
+    ws.def_file(
+        "api.lua",
+        r#"
+        ---@alias Mode
+        ---| `MODE`
+        ---| "other"
+        ---@param value Mode
+        function CheckMode(value) end
+    "#,
+    );
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckMode('preferred')"));
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckMode('shadowed')"));
+    ws.def_file("second/other.lua", "MODE = {}");
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckMode('invalid')"));
+}

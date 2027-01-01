@@ -98,7 +98,7 @@ pub fn check_ref_type_compact(
             // When alias origin is a union of integer constants (enum-like),
             // accept any integer value (may be a bitwise combination of flags)
             if result.is_err()
-                && is_all_integer_const_origin(context.db, &origin_type)
+                && is_integer_union(context, &origin_type)
                 && matches!(
                     compact_type,
                     LuaType::Integer | LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_)
@@ -691,21 +691,18 @@ fn check_ref_type_compact_tuple(
 
 /// Checks if a type is a union consisting entirely of integer constants.
 /// Used for enum-like aliases where integer values may be bitwise combinations.
-fn is_all_integer_const_origin(db: &crate::DbIndex, origin_type: &LuaType) -> bool {
-    if let Some(value) = global_value_type(db, origin_type) {
-        return is_all_integer_const_origin(db, &value);
-    }
+fn is_integer_union(context: &TypeCheckContext, origin_type: &LuaType) -> bool {
+    let is_integer = |ty: &LuaType| {
+        let value = global_value_type(context, ty);
+        let ty = value.as_ref().unwrap_or(ty);
+        matches!(ty, LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_))
+            || is_integer_union(context, ty)
+    };
     match origin_type {
-        LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_) => true,
-        LuaType::Union(union_types) => union_types
-            .types()
-            .all(|t| is_all_integer_const_origin(db, t)),
+        LuaType::Union(union_types) => union_types.len() > 1 && union_types.types().all(is_integer),
         LuaType::MultiLineUnion(multi_union) => {
             let unions = multi_union.get_unions();
-            !unions.is_empty()
-                && unions
-                    .iter()
-                    .all(|(t, _)| is_all_integer_const_origin(db, t))
+            unions.len() > 1 && unions.iter().all(|(t, _)| is_integer(t))
         }
         _ => false,
     }
