@@ -3,8 +3,9 @@ use std::sync::Arc;
 use rowan::TextRange;
 
 use crate::{
-    InferFailReason, check_type_compact,
+    FileId, InferFailReason,
     db_index::{DbIndex, LuaFunctionType, LuaType},
+    semantic::type_check::check_type_compact_for_file,
     semantic::{find_members_with_key, get_member_map, infer::InferCallFuncResult, is_nullable},
 };
 
@@ -13,6 +14,7 @@ use crate::{
 /// first, so a mismatch reports against the form the call was written for.
 pub fn resolve_signature_by_args(
     db: &DbIndex,
+    file_id: FileId,
     overloads: &[Arc<LuaFunctionType>],
     main_idx: Option<usize>,
     expr_types: &[(LuaType, TextRange)],
@@ -36,7 +38,8 @@ pub fn resolve_signature_by_args(
         .peekable();
     if finite_funcs.peek().is_some()
         && finite_funcs.all(|func| arg_capacity(func, is_colon_call) < arg_count)
-        && let Some(func) = resolve_by_leading_fit(db, overloads, expr_types, is_colon_call)
+        && let Some(func) =
+            resolve_by_leading_fit(db, file_id, overloads, expr_types, is_colon_call)
     {
         return Ok(func);
     }
@@ -108,7 +111,7 @@ pub fn resolve_signature_by_args(
                 continue;
             };
 
-            let match_result = classify_arg_match(db, &param_type, expr_type);
+            let match_result = classify_arg_match(db, file_id, &param_type, expr_type);
 
             if match_result > current_match_result {
                 current_match_result = match_result;
@@ -134,7 +137,7 @@ pub fn resolve_signature_by_args(
 
         if current_match_result == ParamMatchResult::Not && !skipped_implicit_self {
             if let Some(closest) =
-                closest_table_fit(db, &rejecting, expr_type, expr_len, is_colon_call)
+                closest_table_fit(db, file_id, &rejecting, expr_type, expr_len, is_colon_call)
             {
                 best_match_result = closest;
             }
@@ -249,6 +252,7 @@ pub fn resolve_signature_by_args(
 /// parameter no table could fill is no candidate.
 fn closest_table_fit(
     db: &DbIndex,
+    file_id: FileId,
     rejecting: &[(Arc<LuaFunctionType>, LuaType)],
     expr_type: &LuaType,
     expr_len: usize,
@@ -266,7 +270,8 @@ fn closest_table_fit(
                     |expected| {
                         expected.iter().any(|expected| {
                             values.iter().all(|value| {
-                                check_type_compact(db, &expected.typ, &value.typ).is_ok()
+                                check_type_compact_for_file(db, file_id, &expected.typ, &value.typ)
+                                    .is_ok()
                             })
                         })
                     },
@@ -276,7 +281,9 @@ fn closest_table_fit(
     };
     rejecting
         .iter()
-        .filter(|(_, param_type)| check_type_compact(db, param_type, &LuaType::Table).is_ok())
+        .filter(|(_, param_type)| {
+            check_type_compact_for_file(db, file_id, param_type, &LuaType::Table).is_ok()
+        })
         .min_by_key(|(func, param_type)| {
             (
                 misses(param_type),
@@ -299,6 +306,7 @@ fn is_func_last_param_variadic(func: &LuaFunctionType) -> bool {
 /// rather than only a union component.
 fn resolve_by_leading_fit(
     db: &DbIndex,
+    file_id: FileId,
     overloads: &[Arc<LuaFunctionType>],
     expr_types: &[(LuaType, TextRange)],
     is_colon_call: bool,
@@ -314,7 +322,9 @@ fn resolve_by_leading_fit(
         if best.is_some_and(|(best_rank, _)| best_rank >= (supplied, true, consumed)) {
             continue;
         }
-        let Some(full) = leading_args_fit(db, func, &expr_types[..consumed], is_colon_call) else {
+        let Some(full) =
+            leading_args_fit(db, file_id, func, &expr_types[..consumed], is_colon_call)
+        else {
             continue;
         };
         let rank = (supplied, full, consumed);
@@ -352,13 +362,14 @@ fn required_params_supplied(
 /// `None` when an argument does not fit; otherwise whether every argument fits in full.
 fn leading_args_fit(
     db: &DbIndex,
+    file_id: FileId,
     func: &LuaFunctionType,
     expr_types: &[(LuaType, TextRange)],
     is_colon_call: bool,
 ) -> Option<bool> {
     let mut full = true;
     for (arg_index, (expr_type, _)) in expr_types.iter().enumerate() {
-        match leading_arg_match(db, func, arg_index, expr_type, is_colon_call) {
+        match leading_arg_match(db, file_id, func, arg_index, expr_type, is_colon_call) {
             ParamMatchResult::Not => return None,
             ParamMatchResult::UnionComponent => full = false,
             _ => {}
@@ -369,6 +380,7 @@ fn leading_args_fit(
 
 fn leading_arg_match(
     db: &DbIndex,
+    file_id: FileId,
     func: &LuaFunctionType,
     arg_index: usize,
     expr_type: &LuaType,
@@ -389,10 +401,15 @@ fn leading_arg_match(
         }
         _ => return ParamMatchResult::Not,
     };
-    classify_arg_match(db, &param_type, expr_type)
+    classify_arg_match(db, file_id, &param_type, expr_type)
 }
 
-fn classify_arg_match(db: &DbIndex, param_type: &LuaType, expr_type: &LuaType) -> ParamMatchResult {
+fn classify_arg_match(
+    db: &DbIndex,
+    file_id: FileId,
+    param_type: &LuaType,
+    expr_type: &LuaType,
+) -> ParamMatchResult {
     if param_type.is_any() {
         ParamMatchResult::Any
     } else if expr_type.is_never() {
@@ -414,9 +431,9 @@ fn classify_arg_match(db: &DbIndex, param_type: &LuaType, expr_type: &LuaType) -
         } else {
             ParamMatchResult::Not
         }
-    } else if check_type_compact(db, param_type, expr_type).is_ok() {
+    } else if check_type_compact_for_file(db, file_id, param_type, expr_type).is_ok() {
         ParamMatchResult::Type
-    } else if has_union_component_param_match(db, param_type, expr_type) {
+    } else if has_union_component_param_match(db, file_id, param_type, expr_type) {
         ParamMatchResult::UnionComponent
     } else {
         ParamMatchResult::Not
@@ -489,6 +506,7 @@ fn is_exact_param_match(param_type: &LuaType, expr_type: &LuaType) -> bool {
 
 fn has_union_component_param_match(
     db: &DbIndex,
+    file_id: FileId,
     param_type: &LuaType,
     expr_type: &LuaType,
 ) -> bool {
@@ -498,7 +516,7 @@ fn has_union_component_param_match(
 
     union.types().any(|component| {
         is_exact_param_match(param_type, component)
-            || check_type_compact(db, param_type, component).is_ok()
+            || check_type_compact_for_file(db, file_id, param_type, component).is_ok()
     })
 }
 

@@ -530,7 +530,7 @@ fn check_index_expr(
         && db
             .get_dynamic_field_index()
             .has_unattributed_field(&field_name)
-        && is_shapeless_table_const(db, &prefix_typ)
+        && is_shapeless_table(db, &prefix_typ)
     {
         return Some(());
     }
@@ -858,7 +858,8 @@ fn is_colon_method_call(index_expr: &LuaIndexExpr) -> bool {
 }
 
 /// Whether nothing is known about the metatable written as `expr`, so its `__index`
-/// can provide any field at runtime.
+/// can provide any field at runtime. An entry picked by a computed key is one of
+/// however many the registry holds.
 fn metatable_expr_type_is_unknown(
     db: &DbIndex,
     semantic_model: &SemanticModel,
@@ -886,6 +887,14 @@ fn metatable_expr_type_is_unknown(
     else {
         return false;
     };
+    if let glua_parser::LuaExpr::IndexExpr(index_expr) = &metatable
+        && matches!(
+            index_expr.get_index_key(),
+            Some(glua_parser::LuaIndexKey::Expr(_))
+        )
+    {
+        return true;
+    }
     let inferred = if expr.file_id == semantic_model.get_file_id() {
         semantic_model.infer_expr(metatable)
     } else {
@@ -1693,6 +1702,13 @@ fn check_table_const_member_with_key(
         return TableConstMemberCheck::Valid;
     }
 
+    if code == DiagnosticCode::UndefinedField
+        && matches!(index_key, LuaIndexKey::Integer(_) | LuaIndexKey::Idx(_))
+        && table_const_is_filled_by_index(semantic_model.get_db(), id)
+    {
+        return TableConstMemberCheck::Valid;
+    }
+
     if is_valid_global_path_table_member(semantic_model, index_expr, key) {
         return TableConstMemberCheck::Valid;
     }
@@ -1786,6 +1802,20 @@ fn table_const_has_only_dynamic_key_members(
         }
     }
     has_open_dynamic_key
+}
+
+/// Whether an element is written to the table by index, so the literal that built it does not
+/// state which indexes it has.
+fn table_const_is_filled_by_index(db: &DbIndex, id: &crate::InFiled<rowan::TextRange>) -> bool {
+    let owner = LuaMemberOwner::Element(id.clone());
+    db.get_member_index()
+        .get_members(&owner)
+        .is_some_and(|members| {
+            members.iter().any(|member| {
+                matches!(member.get_key(), LuaMemberKey::Integer(_))
+                    && member.get_syntax_id().get_kind() == LuaSyntaxKind::IndexExpr
+            })
+        })
 }
 
 fn index_key_is_literal_member(index_key: &LuaIndexKey) -> bool {
@@ -1883,10 +1913,7 @@ fn get_key_types(context: &DiagnosticContext, db: &DbIndex, typ: &LuaType) -> Ha
         }
         visited.insert(current_type.clone());
         match &current_type {
-            LuaType::String => {
-                type_set.insert(current_type);
-            }
-            LuaType::Integer => {
+            LuaType::String | LuaType::Integer | LuaType::Number => {
                 type_set.insert(current_type);
             }
             LuaType::Union(union_typ) => {
@@ -2967,29 +2994,28 @@ fn if_body_has_return(if_stat: &LuaIfStat) -> bool {
     false
 }
 
-/// A table literal with no members and no dynamic fields at all: nothing
-/// whatsoever is known about its shape.
-fn is_shapeless_table_const(db: &DbIndex, typ: &LuaType) -> bool {
+/// A table whose type can name none of its fields: a literal with no members
+/// and no dynamic fields at all, or a positional literal, whose type holds only
+/// its elements.
+fn is_shapeless_table(db: &DbIndex, typ: &LuaType) -> bool {
     // A composite of literals is shapeless only when every component is — a
     // single shaped arm means the value can carry the field concretely.
     match typ {
         LuaType::Union(union) => {
             return union
                 .types()
-                .all(|t| t.is_nil() || is_shapeless_table_const(db, t));
+                .all(|t| t.is_nil() || is_shapeless_table(db, t));
         }
         LuaType::MergedTable(merged) => {
-            return merged
-                .get_types()
-                .iter()
-                .all(|t| is_shapeless_table_const(db, t));
+            return merged.get_types().iter().all(|t| is_shapeless_table(db, t));
         }
         LuaType::MultiLineUnion(union) => {
             return union
                 .get_unions()
                 .iter()
-                .all(|(t, _)| is_shapeless_table_const(db, t));
+                .all(|(t, _)| is_shapeless_table(db, t));
         }
+        LuaType::Tuple(tuple) => return tuple.is_infer_resolve(),
         _ => {}
     }
 
@@ -3064,7 +3090,7 @@ fn has_dynamic_field_for_type_inner(
     match typ {
         LuaType::Ref(id) | LuaType::Def(id) => {
             let owner = crate::DynamicFieldOwner::Type(id.clone());
-            if index.has_diagnostic_field(&owner, field_name, file_scope, false)
+            if index.has_diagnostic_field(&owner, field_name, file_scope, direct_only)
                 || owner_wildcard_covers_any_field(db, &owner, file_scope)
             {
                 return true;

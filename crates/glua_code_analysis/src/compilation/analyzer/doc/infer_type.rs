@@ -717,11 +717,15 @@ fn infer_multi_line_union_type(
     let mut union_members = Vec::new();
     for field in multi_union.get_fields() {
         let alias_member_type = if let Some(field_type) = field.get_type() {
-            let type_ref = infer_type(analyzer, field_type);
-            if type_ref.is_unknown() {
-                continue;
+            if let Some(value) = infer_global_value_member(analyzer, &field_type) {
+                value
+            } else {
+                let type_ref = infer_type(analyzer, field_type);
+                if type_ref.is_unknown() {
+                    continue;
+                }
+                type_ref
             }
-            type_ref
         } else {
             continue;
         };
@@ -742,6 +746,35 @@ fn infer_multi_line_union_type(
     }
 
     LuaType::MultiLineUnion(LuaMultiLineUnion::new(union_members).into())
+}
+
+/// A backticked name in an alias line that is not a generic stands for the value
+/// of that global.
+fn infer_global_value_member(analyzer: &DocAnalyzer, member: &LuaDocType) -> Option<LuaType> {
+    let LuaDocType::StrTpl(str_tpl) = member else {
+        return None;
+    };
+    let (prefix, name, suffix) = str_tpl.get_name();
+    let name = name?;
+    if [prefix, suffix]
+        .into_iter()
+        .flatten()
+        .any(|part| !part.is_empty())
+        || analyzer
+            .generic_index
+            .find_generic(str_tpl.get_range().start(), &name)
+            .is_some()
+    {
+        return None;
+    }
+
+    Some(LuaType::Call(
+        LuaAliasCallType::new(
+            LuaAliasCallKind::GlobalValue,
+            vec![LuaType::DocStringConst(SmolStr::new(name).into())],
+        )
+        .into(),
+    ))
 }
 
 fn infer_attribute_type(

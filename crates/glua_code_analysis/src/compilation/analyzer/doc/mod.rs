@@ -92,6 +92,7 @@ fn analyze_comment(analyzer: &mut DocAnalyzer) -> Option<()> {
     for tag in comment.get_doc_tags() {
         tags::analyze_tag(analyzer, tag);
     }
+    type_ref_tags::analyze_function_alias(analyzer);
 
     let owenr = get_owner_id(analyzer, None, false)?;
     let comment_description = preprocess_description(

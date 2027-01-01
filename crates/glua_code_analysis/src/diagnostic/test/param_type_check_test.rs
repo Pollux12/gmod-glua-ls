@@ -605,6 +605,80 @@ mod test {
     /// Calling a module whose `__call` metamethod takes the module first
     /// passes the arguments after it: the module is not the first argument.
     #[test]
+    fn a_table_given_a_callable_metatable_passes_as_a_function() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local reader = { read = function(text) return text end }
+            local meta = { __call = function(self, text) return text end }
+            codec = { deserialize = setmetatable(reader, meta) }
+            pcall(codec.deserialize, "x")
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local reader = { read = function(text) return text end }
+            codec = { deserialize = setmetatable(reader, { __mode = "k" }) }
+            pcall(codec.deserialize, "x")
+            "#,
+        ));
+    }
+
+    #[test]
+    fn a_field_filled_from_a_param_guessed_by_name_is_not_a_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = crate::Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def("---@meta\n---@class CUserCmd\n---@class Entity\n");
+        assert!(ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local Command = {}
+            function Command:setOpposite(cmd) self.opposite = cmd end
+            function Command:run() return string.lower(self.opposite or "") end
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local Command = {}
+            ---@param cmd CUserCmd
+            function Command:setOpposite(cmd) self.opposite = cmd end
+            function Command:run() return string.lower(self.opposite or "") end
+            "#,
+        ));
+    }
+
+    #[test]
+    fn a_realm_test_that_never_holds_picks_the_fallback() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = crate::Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def(
+            "---@meta\n---@type integer\nFLAG_A = 1\n---@type integer\nFLAG_B = 2\n---@param flags integer[]\nfunction takes_flags(flags) end\n",
+        );
+        for (path, condition) in [
+            ("lua/autorun/client/flags.lua", "SERVER"),
+            ("lua/autorun/server/flags.lua", "CLIENT"),
+        ] {
+            assert!(ws.check_file_for(
+                DiagnosticCode::ParamTypeMismatch,
+                path,
+                &format!("takes_flags({condition} and {{FLAG_A}} or {{FLAG_A, FLAG_B}})"),
+            ));
+            assert!(!ws.check_file_for(
+                DiagnosticCode::ParamTypeMismatch,
+                path,
+                &format!("takes_flags({condition} and {{FLAG_A}} or {{\"a\"}})"),
+            ));
+        }
+    }
+
+    #[test]
     fn a_callable_module_checks_its_arguments_against_the_call_operator() {
         let mut ws = VirtualWorkspace::new();
 
@@ -6496,4 +6570,150 @@ fn a_table_filled_at_computed_positions_is_a_list() {
             "{code}"
         );
     }
+}
+
+#[test]
+fn a_computed_key_written_to_a_class_does_not_constrain_a_table_passed_as_it() {
+    let mut ws = crate::VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@type string
+        Name = nil
+        ---@class Detoured
+        Detoured = {}
+        Detoured[Name] = function(self, value) end
+        ---@param value Detoured
+        function UseDetoured(value) end
+        "#,
+    );
+    assert!(ws.check_code_for(
+        crate::DiagnosticCode::ParamTypeMismatch,
+        "local part = {} part[Name] = 'x' UseDetoured(part)",
+    ));
+}
+
+#[test]
+fn backticked_alias_member_is_the_value_of_that_global() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "sync.lua",
+        r#"
+        ---@alias SYNC
+        ---|`SYNC_FULL` # Full sync
+        ---|`SYNC_ITEMS` # Only items
+
+        ---@alias FLAG
+        ---|`FLAG_A`
+        ---|`FLAG_B`
+
+        ---@alias MISSING
+        ---|`NOT_DEFINED`
+
+        ---@param s SYNC
+        function Sync(s) end
+
+        ---@param f FLAG
+        function Flag(f) end
+
+        ---@param s MISSING
+        function Missing(s) end
+        "#,
+    );
+    let constants = "FLAG_A = 1\nFLAG_B = 2\nSYNC_ITEMS = 'items'\n";
+    ws.def_file("constants.lua", &format!("{constants}SYNC_FULL = 'full'"));
+
+    for (code, accepted) in [
+        ("Sync(SYNC_FULL)", true),
+        ("Sync('items')", true),
+        ("Sync('all')", false),
+        ("Sync(1)", false),
+        ("Flag(FLAG_A)", true),
+        ("---@type integer\nlocal flags\nFlag(flags)", true),
+        ("Flag('full')", false),
+        ("Missing(3)", true),
+    ] {
+        assert_eq!(
+            ws.check_code_for(DiagnosticCode::ParamTypeMismatch, code),
+            accepted,
+            "{code}"
+        );
+    }
+
+    ws.def_file("constants.lua", &format!("{constants}SYNC_FULL = 'all'"));
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Sync('all')"));
+}
+
+#[test]
+fn undeclared_expected_type_accepts_any_argument() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    assert!(ws.check_code_for(
+        DiagnosticCode::ParamTypeMismatch,
+        r#"
+        ---@param t missingtype
+        local function add(t) end
+        add(128)
+        "#,
+    ));
+}
+
+#[test]
+fn class_built_on_number_accepts_integers_but_not_strings() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def("---@class STAMP : number\n---@param s STAMP\nfunction Stamp(s) end");
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Stamp(3)"));
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "Stamp('a')"));
+}
+
+#[test]
+fn single_integer_alias_is_exact_but_flags_allow_combinations() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "flags.lua",
+        r#"
+        ---@alias Zero 0
+        ---@alias Flags 1 | 2
+        ---@param value Zero
+        function CheckZero(value) end
+        ---@param flags Flags
+        function CheckFlags(flags) end
+    "#,
+    );
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckZero(0)"));
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckZero(5)"));
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckFlags(3)"));
+}
+
+#[test]
+fn backticked_alias_uses_the_preferred_library() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    for root in ["first", "second"] {
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join(root));
+    }
+    ws.def_file("first/constants.lua", "MODE = 'preferred'");
+    ws.def_file("second/other.lua", "MODE = 'shadowed'");
+    ws.def_file(
+        "api.lua",
+        r#"
+        ---@alias Mode
+        ---| `MODE`
+        ---| "other"
+        ---@param value Mode
+        function CheckMode(value) end
+    "#,
+    );
+    assert!(ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckMode('preferred')"));
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckMode('shadowed')"));
+    ws.def_file("second/other.lua", "MODE = {}");
+    assert!(!ws.check_code_for(DiagnosticCode::ParamTypeMismatch, "CheckMode('invalid')"));
 }

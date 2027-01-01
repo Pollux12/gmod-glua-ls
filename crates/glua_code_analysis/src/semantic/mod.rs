@@ -44,9 +44,9 @@ use glua_parser::{
     LuaSyntaxKind, LuaSyntaxNode, LuaSyntaxToken, LuaTableExpr, LuaTokenKind, LuaVarExpr,
 };
 pub(crate) use gmod_vgui_context::{
-    find_latest_decl_write_before_position, is_broad_panel_type,
-    registered_vgui_method_param_is_own_class, resolve_registered_vgui_method_context,
-    resolve_registered_vgui_method_context_for_func,
+    find_latest_decl_write_before_position, is_broad_panel_type, literal_name_prefix,
+    prefixed_panel_name_type, registered_vgui_method_param_is_own_class,
+    resolve_registered_vgui_method_context, resolve_registered_vgui_method_context_for_func,
 };
 pub(crate) use infer::check_iter_var_range;
 pub(crate) use infer::get_prefix_expr_signature_id;
@@ -97,7 +97,10 @@ pub(crate) use member::{MetatableIndexField, find_metatable_index_field};
 pub(crate) use member::{
     cached_visible_super_types, visible_super_types_in_workspace_for_file_at_offset,
 };
-pub(crate) use member::{dynamic_field_type_without, resolve_dynamic_field_member};
+pub(crate) use member::{
+    dynamic_field_type_without, holds_base_class_table, is_base_class_local,
+    resolve_dynamic_field_member,
+};
 pub(crate) use member::{has_owner_raw_member_with_realm, infer_owner_raw_member_type_with_realm};
 pub(crate) use nullable::is_nullable;
 use reference::is_reference_to;

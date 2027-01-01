@@ -7288,6 +7288,60 @@ end
     }
 
     #[gtest]
+    fn created_panels_keep_fields_on_their_own_instance() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def("---@class Panel\nPanel = {}");
+        shared_panel_workspace(&mut ws);
+        ws.enable_check(DiagnosticCode::UndefinedField);
+        ws.def_file(
+            "lua/autorun/client/other.lua",
+            r#"
+            ---@class ui_Row: Panel
+            ---@field label string
+            local Row = {}
+            function MakePanel(name)
+                return vgui.Create("ui_" .. name)
+            end
+            local other = vgui.Create("Panel")
+            other.foreign = 1
+            "#,
+        );
+        let file = ws.def_file(
+            "lua/autorun/client/panels.lua",
+            r#"
+            local parent = vgui.Create("Panel")
+            local child = parent:Add("Panel")
+            local alias = child
+            alias.owned = 1
+            local ok = child.owned
+            local missing = parent.owned
+            local alsoMissing = child.foreign
+            local first = MakePanel("Row")
+            local second = MakePanel("Row")
+            first.extra = first.label
+            local inherited = second.label
+            local separate = second.extra
+            "#,
+        );
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap();
+        let mut lines = diagnostics
+            .iter()
+            .filter(|d| {
+                d.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::UndefinedField.get_name().into(),
+                    ))
+            })
+            .map(|d| d.range.start.line)
+            .collect::<Vec<_>>();
+        lines.sort_unstable();
+        assert_eq!(lines, [6, 7, 12], "{diagnostics:?}");
+    }
+
+    #[gtest]
     fn test_vgui_panel_self_dynamic_field_no_undefined_field_diagnostic() {
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = Emmyrc::default();

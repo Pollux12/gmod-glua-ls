@@ -1481,11 +1481,28 @@ fn infer_param_type_from_local_call_sites_inner(
     is_dots: bool,
 ) -> Option<LuaType> {
     let mut inferred_type: Option<LuaType> = None;
+    let mut omitted = false;
     for (file_id, call_expr) in call_sites {
-        let Some(arg) = call_expr
-            .get_args_list()
-            .and_then(|args| args.get_args().nth(param_idx))
-        else {
+        let Some(args) = call_expr.get_args_list() else {
+            continue;
+        };
+        let Some(arg) = args.get_args().nth(param_idx) else {
+            if !is_dots
+                && !omitted
+                && (args
+                    .token_by_kind(glua_parser::LuaTokenKind::TkRightParen)
+                    .is_some()
+                    || (param_idx > 0 && args.is_single_arg_no_parens()))
+            {
+                omitted = match args.get_args().last() {
+                    Some(LuaExpr::CallExpr(_)) => false,
+                    Some(LuaExpr::LiteralExpr(literal)) => !matches!(
+                        literal.get_literal(),
+                        Some(glua_parser::LuaLiteralToken::Dots(_))
+                    ),
+                    _ => true,
+                };
+            }
             continue;
         };
         if !can_call_arg_drive_local_param_inference(db, file_id, &arg, param_idx) {
@@ -1563,7 +1580,11 @@ fn infer_param_type_from_local_call_sites_inner(
         });
     }
 
-    inferred_type
+    if omitted {
+        inferred_type.map(|typ| TypeOps::Union.apply(db, &typ, &LuaType::Nil))
+    } else {
+        inferred_type
+    }
 }
 
 fn infer_supported_non_param_call_arg_type(
@@ -3443,6 +3464,9 @@ pub fn find_self_ref_id(
 }
 
 /// Resolves the receiver owner (colon-method prefix) for an implicit `self`.
+///
+/// A prefix no declaration backs, such as an undefined global, leaves the `self`
+/// decl as its own receiver.
 fn find_self_receiver_id(
     db: &DbIndex,
     cache: &mut LuaInferCache,
@@ -3470,8 +3494,10 @@ fn find_self_receiver_id(
                 return Some(LuaDeclOrMemberId::Decl(self_decl.get_id()));
             }
 
-            let id = resolve_global_decl_id(db, cache, &name, Some(&prefix_name))?;
-            Some(LuaDeclOrMemberId::Decl(id))
+            let global_decl_id = resolve_global_decl_id(db, cache, &name, Some(&prefix_name));
+            Some(LuaDeclOrMemberId::Decl(
+                global_decl_id.unwrap_or_else(|| self_decl.get_id()),
+            ))
         }
         LuaExpr::IndexExpr(prefix_index) => {
             let semantic_id = infer_node_semantic_decl(

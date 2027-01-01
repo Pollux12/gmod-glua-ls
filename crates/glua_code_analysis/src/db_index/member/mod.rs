@@ -1,4 +1,5 @@
 mod function_scopes;
+mod layered;
 mod lua_member;
 mod lua_member_feature;
 mod lua_member_item;
@@ -23,6 +24,7 @@ use crate::{FileId, GlobalId, db_index::member::lua_owner_members::LuaOwnerMembe
 use function_scopes::FunctionScopes;
 use slot_ids::SlotIds;
 
+pub(crate) use layered::LayeredMember;
 pub use lua_member::{LuaMember, LuaMemberId, LuaMemberKey, LuaMemberSyntaxFlags};
 pub use lua_member_feature::LuaMemberFeature;
 pub(crate) use lua_member_item::CallerSite;
@@ -298,15 +300,16 @@ fn note_owner_history_read(owner: &LuaMemberOwner) {
 #[derive(Debug, Clone, PartialEq)]
 struct SourceMember {
     /// `None` when the source layer has no such member.
-    state: Option<Box<SourceMemberState>>,
+    state: Option<Box<MemberState>>,
     /// Every owner a derivation listed the member under.
     derived_owners: SiteList<LuaMemberOwner>,
 }
 
 const _: () = assert!(std::mem::size_of::<SourceMember>() == 32);
 
+/// One member as the writers of some layer left it.
 #[derive(Debug, Clone, PartialEq)]
-struct SourceMemberState {
+struct MemberState {
     member: LuaMember,
     owner: Option<LuaMemberOwner>,
     owner_only: bool,
@@ -1168,18 +1171,7 @@ impl LuaMemberIndex {
         if self.source_members.contains_key(&id) {
             return;
         }
-        let (owner, owner_only, provenance) = self.filed_home(id);
-        let state = self.members.get(&id).map(|member| {
-            Box::new(SourceMemberState {
-                member: member.clone(),
-                owner: owner.cloned(),
-                owner_only,
-                provenance: provenance.cloned(),
-                non_overwriting: self.non_overwriting_assignment_members.contains(&id),
-                deferred_index_expr: self.deferred_index_expr_members.contains(&id),
-                function_scope: self.member_function_scope_ranges.get(&id).copied(),
-            })
-        });
+        let state = self.filed_state(id).map(Box::new);
         self.source_members.insert(
             id,
             SourceMember {
@@ -1187,6 +1179,21 @@ impl LuaMemberIndex {
                 derived_owners: SiteList::default(),
             },
         );
+    }
+
+    /// `id` as its own writers left it.
+    fn filed_state(&self, id: LuaMemberId) -> Option<MemberState> {
+        let member = self.members.get(&id)?.clone();
+        let (owner, owner_only, provenance) = self.filed_home(id);
+        Some(MemberState {
+            member,
+            owner: owner.cloned(),
+            owner_only,
+            provenance: provenance.cloned(),
+            non_overwriting: self.non_overwriting_assignment_members.contains(&id),
+            deferred_index_expr: self.deferred_index_expr_members.contains(&id),
+            function_scope: self.member_function_scope_ranges.get(&id).copied(),
+        })
     }
 
     /// Records that a derivation listed `id` under `owner`, and under the
@@ -1197,12 +1204,8 @@ impl LuaMemberIndex {
             return;
         }
         self.snapshot_member(id);
-        let listed = derivation::untracked(|| {
-            let listed = self
-                .effective_path_member_owner(id, owner)
-                .unwrap_or_else(|| owner.clone());
-            self.canonical(&listed).clone()
-        });
+        let listed =
+            derivation::untracked(|| self.landing(self.member_path_provenance.get(&id), owner));
         if let Some(source) = self.source_members.get_mut(&id) {
             for owner in [owner, &listed] {
                 if !source.derived_owners.contains(owner) {
@@ -2337,9 +2340,18 @@ impl LuaMemberIndex {
         id: LuaMemberId,
         owner: &LuaMemberOwner,
     ) -> Option<LuaMemberOwner> {
-        let class = owner.get_type_id()?;
+        owner.get_type_id()?;
         derivation::note_member_marks_read(id);
-        let provenance = self.member_path_provenance.get(&id)?;
+        self.outranking_class_owner(self.member_path_provenance.get(&id)?, owner)
+    }
+
+    /// The class `provenance` prefers to `owner`, if both annotate it.
+    fn outranking_class_owner(
+        &self,
+        provenance: &GlobalId,
+        owner: &LuaMemberOwner,
+    ) -> Option<LuaMemberOwner> {
+        let class = owner.get_type_id()?;
         derivation::note_global_path_read(provenance);
         let candidates = self.global_path_class_candidates.get(provenance)?;
         let winner = candidates.iter().next()?.class.clone();
@@ -2350,6 +2362,13 @@ impl LuaMemberIndex {
             .iter()
             .any(|candidate| candidate.class == *class)
             .then(|| LuaMemberOwner::Type(winner))
+    }
+
+    /// Where a member homed through `provenance` is filed when it is written
+    /// to `owner`.
+    fn landing(&self, provenance: Option<&GlobalId>, owner: &LuaMemberOwner) -> LuaMemberOwner {
+        let outranking = provenance.and_then(|path| self.outranking_class_owner(path, owner));
+        self.canonical(outranking.as_ref().unwrap_or(owner)).clone()
     }
 
     /// Records that `path`'s declaration is annotated `---@class`, and moves
@@ -2417,6 +2436,53 @@ impl LuaMemberIndex {
         affected.dedup();
         for path in affected {
             self.reselect_global_path_class(&path);
+        }
+    }
+
+    /// Each global path derivation `id` proposed a class for, with the owner it
+    /// resolves to.
+    pub(crate) fn proposed_path_owners(
+        &self,
+        id: &DerivationId,
+    ) -> Vec<(LuaMemberOwner, LuaMemberOwner)> {
+        self.derived_path_classes
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|(path, _)| {
+                let path = LuaMemberOwner::GlobalPath(path.clone());
+                let owner = self.canonical_owner(path.clone());
+                (path, owner)
+            })
+            .collect()
+    }
+
+    /// Has the candidates each derivation proposed be those of the id `moved`
+    /// gives it.
+    pub(crate) fn move_path_classes(&mut self, moved: &HashMap<DerivationId, DerivationId>) {
+        // One id's new place can be another's old one, so every id lets go
+        // before any takes hold.
+        let mut proposals = Vec::new();
+        for (old, new) in moved {
+            let Some(proposed) = self.derived_path_classes.remove(old) else {
+                continue;
+            };
+            for proposal in &proposed {
+                if let Some(holders) = self.path_class_holders.get_mut(proposal)
+                    && let Some(at) = holders.iter().position(|held| *held == Some(*old))
+                {
+                    holders.remove(at);
+                }
+            }
+            proposals.push((*new, proposed));
+        }
+        for (new, proposed) in proposals {
+            for proposal in &proposed {
+                if let Some(holders) = self.path_class_holders.get_mut(proposal) {
+                    holders.push(Some(new));
+                }
+            }
+            self.derived_path_classes.insert(new, proposed);
         }
     }
 
@@ -2504,9 +2570,9 @@ impl LuaMemberIndex {
     /// decided by scripted-class synthesis. Owner-only members move only when
     /// their provenance names `path` — a write through the path or an alias of
     /// it — since an owner-only write through a genuinely class-typed value is
-    /// not a path member. The moved member's item is pruned from the owner it leaves —
-    /// `set_member_owner` rewrites the key indexes but leaves owner items
-    /// behind — so the losing class stops listing path members.
+    /// not a path member. The moved member leaves the losing class's item and
+    /// key indexes, history included, so nothing there tells whether the member
+    /// was filed before or after the path changed class.
     fn rehome_global_path_class(
         &mut self,
         path: &GlobalId,
@@ -2550,10 +2616,9 @@ impl LuaMemberIndex {
             self.write_filed(member_id, |index| {
                 index.remove_member_from_owner_item(&path_owner, member_id);
                 if let Some(old) = from {
-                    index.remove_member_from_owner_item(
-                        &LuaMemberOwner::Type(old.clone()),
-                        member_id,
-                    );
+                    let old_owner = LuaMemberOwner::Type(old.clone());
+                    index.remove_member_from_all_owner_key_indexes(&old_owner, member_id);
+                    index.remove_member_from_owner_item(&old_owner, member_id);
                 }
                 index.home_member(to.clone(), member_id.file_id, member_id, Homing::Filed);
                 index.list_member(to.clone(), member_id, Homing::Filed);

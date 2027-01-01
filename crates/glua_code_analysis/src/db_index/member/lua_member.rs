@@ -12,8 +12,10 @@ use smol_str::SmolStr;
 
 use super::lua_member_feature::LuaMemberFeature;
 use crate::{
-    DbIndex, FileId, GlobalId, InferFailReason, LuaInferCache, LuaType, db_index::intern_smol_str,
-    infer_expr, semantic::floors_unsettled,
+    DbIndex, FileId, FileRemap, GlobalId, InferFailReason, LuaInferCache, LuaType,
+    db_index::{intern_smol_str, r#type::carry_type},
+    infer_expr,
+    semantic::floors_unsettled,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +148,21 @@ impl LuaMember {
     /// back and leaves the old slot behind.
     pub(crate) fn set_key(&mut self, key: LuaMemberKey) {
         self.key = key;
+    }
+
+    /// The member with its place and every position its key names moved, if all
+    /// of them stand.
+    pub(super) fn carried(self, remap: &FileRemap) -> Option<Self> {
+        Some(Self {
+            member_id: remap.carry_written_member(self.member_id)?,
+            key: match self.key {
+                LuaMemberKey::ExprType(typ) => {
+                    LuaMemberKey::ExprType(Box::new(carry_type(*typ, remap)?))
+                }
+                key => key,
+            },
+            ..self
+        })
     }
 
     pub fn get_file_id(&self) -> FileId {

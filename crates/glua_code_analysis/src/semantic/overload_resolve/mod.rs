@@ -57,6 +57,7 @@ pub(crate) fn resolve_signature_with_index(
     }
     let resolved = resolve_signature_by_args(
         db,
+        cache.get_file_id(),
         &candidates,
         main_idx,
         &expr_types,

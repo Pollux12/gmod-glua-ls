@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
-use super::{FactKey, Fingerprint};
+use super::{CompactDerivationId, FactKey, Fingerprint};
 use crate::{
     DynamicFieldOwner, FileId, InFiled, LuaDeclId, LuaDeclOrMemberId, LuaDefinitionId, LuaMemberId,
     LuaMemberKey, LuaMemberOwner, LuaOperatorOwner, LuaSignatureId, PositionMap, SelfRefId,
     VarRefId, VarRefRootId,
 };
-use glua_parser::LuaSyntaxId;
+use glua_parser::{LuaSyntaxId, LuaSyntaxKind};
 
 /// The position maps of the files one update re-indexed.
 #[derive(Debug, Default, Clone)]
@@ -117,6 +117,24 @@ impl EditMaps {
         ))
     }
 
+    /// A chunk is all of its file's text, so it takes in what an edit adds at
+    /// either end.
+    fn derivation_id(&self, id: CompactDerivationId) -> Option<CompactDerivationId> {
+        let id = id.to_id();
+        let moved = id.moved_by(|site| {
+            if id.syntax_id().get_kind() == LuaSyntaxKind::Chunk {
+                let end = self.position(id.file_id, site.end())?;
+                Some(TextRange::new(site.start(), end))
+            } else if site.is_empty() {
+                let position = self.position(id.file_id, site.start())?;
+                Some(TextRange::empty(position))
+            } else {
+                self.range(id.file_id, site)
+            }
+        })?;
+        Some(CompactDerivationId::from_id(moved))
+    }
+
     fn site(&self, site: &InFiled<TextRange>) -> Option<InFiled<TextRange>> {
         Some(InFiled::new(
             site.file_id,
@@ -168,6 +186,7 @@ impl EditMaps {
                     VarRefRootId::SelfRef(self_ref) => {
                         VarRefRootId::SelfRef(self.self_ref_id(self_ref)?)
                     }
+                    VarRefRootId::Global(..) => root.clone(),
                 },
                 path.clone(),
             ),
@@ -231,6 +250,11 @@ impl EditMaps {
                     self.syntax_id(id.file_id, id.value)?,
                 )))
             }
+            K::TypeContrib(id) => K::TypeContrib(self.derivation_id(*id)?),
+            K::PathClassContrib(id) => K::PathClassContrib(self.derivation_id(*id)?),
+            K::DeclContrib(id) => K::DeclContrib(self.derivation_id(*id)?),
+            K::ReferenceContrib(id) => K::ReferenceContrib(self.derivation_id(*id)?),
+            K::OperatorContrib(id) => K::OperatorContrib(self.derivation_id(*id)?),
             K::DefinitionFact(id) => K::definition_fact(self.definition_id(id)?),
             K::DeclClaim(id) => K::DeclClaim(self.decl_id(*id)?),
             K::MemberCollection(id) => K::member_collection(self.member_id(id.to_id())?),
@@ -835,5 +859,77 @@ impl<P: FilePosition> FilePosition for Vec<P> {
 impl<N: FilePosition> Hash for InFiled<N> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.value.hash_with_file(self.file_id, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db_index::derivation::{DerivationId, DerivationKind};
+
+    const EDITED: FileId = FileId { id: 1 };
+
+    const CONTRIBUTIONS: [fn(DerivationId) -> FactKey; 5] = [
+        FactKey::type_contrib,
+        FactKey::path_class_contrib,
+        FactKey::decl_contrib,
+        FactKey::reference_contrib,
+        FactKey::operator_contrib,
+    ];
+
+    fn at(file_id: FileId, kind: LuaSyntaxKind, start: u32, end: u32) -> DerivationId {
+        let range = TextRange::new(TextSize::new(start), TextSize::new(end));
+        DerivationId::new(
+            DerivationKind::Call,
+            file_id,
+            LuaSyntaxId::new(kind.into(), range),
+        )
+    }
+
+    fn call(file_id: FileId, start: u32, end: u32) -> DerivationId {
+        at(file_id, LuaSyntaxKind::CallExpr, start, end)
+    }
+
+    fn assert_contributions_map(edits: &EditMaps, from: DerivationId, to: Option<DerivationId>) {
+        for key_of in CONTRIBUTIONS {
+            assert_eq!(edits.map_key(&key_of(from)), to.map(key_of));
+        }
+    }
+
+    #[test]
+    fn what_a_derivation_contributed_is_named_where_its_syntax_moved() {
+        let edits = EditMaps::new([(EDITED, PositionMap::new("f()\ng()", "f()\n\n\ng()"))]);
+        assert_contributions_map(&edits, call(EDITED, 4, 7), Some(call(EDITED, 6, 9)));
+        let elsewhere = call(FileId::new(2), 4, 7);
+        assert_contributions_map(&edits, elsewhere, Some(elsewhere));
+    }
+
+    #[test]
+    fn what_a_derivation_of_destroyed_syntax_contributed_has_no_name() {
+        let edits = EditMaps::new([(EDITED, PositionMap::new("f()\ng()\nh()", "f()\nh()"))]);
+        assert_contributions_map(&edits, call(EDITED, 5, 7), None);
+    }
+
+    #[test]
+    fn what_a_derivation_of_a_whole_file_contributed_keeps_its_file() {
+        let edits = EditMaps::new([(EDITED, PositionMap::new("f()", "\nf()\n"))]);
+        let of_file = DerivationId::of_file(DerivationKind::GmodPost, EDITED);
+        assert_contributions_map(&edits, of_file, Some(of_file));
+        let unclaimed = DerivationId::unclaimed_guess(EDITED);
+        assert_contributions_map(&edits, unclaimed, Some(unclaimed));
+        let workspace = DerivationId::workspace(DerivationKind::GmodLoad);
+        assert_contributions_map(&edits, workspace, Some(workspace));
+        assert_contributions_map(
+            &edits,
+            at(EDITED, LuaSyntaxKind::Chunk, 0, 3),
+            Some(at(EDITED, LuaSyntaxKind::Chunk, 0, 5)),
+        );
+    }
+
+    #[test]
+    fn what_a_guess_contributed_follows_its_declaration() {
+        let guess = |position| DerivationId::guess(LuaDeclId::new(EDITED, TextSize::new(position)));
+        let edits = EditMaps::new([(EDITED, PositionMap::new("f(a)", "f( a)"))]);
+        assert_contributions_map(&edits, guess(2), Some(guess(3)));
     }
 }

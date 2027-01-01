@@ -41,6 +41,90 @@ mod null_accepting_argument_tests {
     }
 
     #[test]
+    fn a_field_of_an_unknown_global_is_not_nil() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local function log(client)
+                MissingAddon.Logging:Format(client)
+                MissingAddon.callbacks.run(client)
+            end
+            log()
+        "#
+        ));
+    }
+
+    #[test]
+    fn a_field_of_an_unknown_global_set_to_nil_is_nil() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            MissingAddon.Logging = nil
+            MissingAddon.Logging:Format()
+        "#
+        ));
+    }
+
+    fn null_check_reports(condition: &str) -> bool {
+        let mut ws = creator_workspace();
+        ws.def_file(
+            "annotations/driver.lua",
+            r#"
+            ---@class Vehicle: Entity
+            local Vehicle = {}
+            ---@return Player|NULL
+            function Vehicle:GetDriver() end
+            ---@return TypeGuard<Entity>
+            ---@return_cast self -NULL
+            ---@[valid_guard]
+            function Entity:IsValid() end
+            "#,
+        );
+        !ws.check_code_for(
+            DiagnosticCode::GmodNullCheck,
+            &format!(
+                r#"
+                ---@param v Vehicle
+                ---@param ent Entity|NULL
+                local function use(v, ent, other)
+                    if {condition} then print(ent, v) return ent:GetPos() end
+                    ent:GetPos()
+                end
+                "#
+            ),
+        )
+    }
+
+    #[test]
+    fn a_condition_that_also_tests_validity_is_not_a_null_check() {
+        for condition in [
+            "v:GetDriver() and v:GetDriver():IsValid()",
+            "other and v:GetDriver() and not v.Taken and v:GetDriver():IsValid()",
+            "not ent or not v:GetDriver() or v:GetDriver() == NULL or ent == NULL",
+            "ent ~= nil and other and ent ~= NULL",
+            "ent and not ent:IsValid()",
+            "ent and ent.DoScale",
+        ] {
+            assert!(!null_check_reports(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_condition_that_tests_validity_elsewhere_is_a_null_check() {
+        for condition in [
+            "ent and other",
+            "ent or ent:IsValid()",
+            "ent and (other or ent:IsValid())",
+            "ent and ent.GetPos",
+            "ent and IsValid(other)",
+        ] {
+            assert!(null_check_reports(condition), "{condition}");
+        }
+    }
+
+    #[test]
     fn exact_access_safety_failed_method_value_does_not_mean_nil() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.check_code_for(
@@ -691,6 +775,49 @@ mod test {
         emmyrc.gmod.infer_dynamic_fields = true;
         ws.update_emmyrc(emmyrc);
         ws
+    }
+
+    #[test]
+    fn a_literal_index_into_a_table_filled_by_a_call_is_not_nil() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local matches = {}
+            for _, entry in ipairs(entries) do table.insert(matches, entry) end
+            if #matches == 0 then return end
+            matches[1]:Use()
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UncheckedNilAccess,
+            r#"
+            local matches = {}
+            matches[1]:Use()
+            "#,
+        ));
+    }
+
+    #[test]
+    fn a_cleared_global_may_hold_what_another_function_stored() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let (window, opener) = ("lua/autorun/window.lua", "lua/autorun/opener.lua");
+        let reset = "local function reset() Window = nil OpenWindow() Window:Center() end\n";
+        let open = "function OpenWindow() Window = MissingFactory() end\n";
+        ws.def_file(opener, open);
+        assert!(ws.check_file_for(DiagnosticCode::UncheckedNilAccess, window, reset));
+
+        let uri = ws.virtual_url_generator.new_uri(opener);
+        ws.analysis.update_file_by_uri(&uri, None);
+        assert!(!ws.check_file_for(DiagnosticCode::UncheckedNilAccess, window, reset));
+
+        for opened in [
+            open,
+            "---@class Frame\n---@return Frame?\nlocal function make() end\nfunction OpenWindow() Window = make() end\n",
+        ] {
+            ws.def_file(opener, opened);
+            assert!(ws.check_file_for(DiagnosticCode::UncheckedNilAccess, window, reset));
+        }
     }
 
     #[test]
@@ -11607,6 +11734,22 @@ mod test {
         let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::NeedCheckNil, code);
 
         assert_that!(diagnostics, not(is_empty()));
+    }
+
+    #[gtest]
+    fn omitted_local_argument_keeps_the_falsy_branch_reachable() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let code = r#"
+            local function channel(color, field)
+                local v = field and color[field] or color
+                if field then return v else return v.r end
+            end
+            local color = { r = 1 }
+            channel(color, "r")
+            channel(color)
+        "#;
+        let diagnostics = diagnostics_for_code(&mut ws, DiagnosticCode::UndefinedField, code);
+        assert_that!(diagnostics, is_empty());
     }
 
     #[gtest]

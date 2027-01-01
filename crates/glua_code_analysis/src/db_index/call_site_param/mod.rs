@@ -142,6 +142,28 @@ impl CallSiteParamContribution {
     }
 }
 
+impl CallSiteParamContribution {
+    /// The evidence with the positions of `remap`'s file it names moved to
+    /// their new place, if all of them have one.
+    pub(crate) fn carried(self, remap: &FileRemap) -> Option<Self> {
+        let signature_id = match remap.signature_id(self.signature_id) {
+            Remap::Moved(signature_id) => signature_id,
+            Remap::Unrelated => self.signature_id,
+            Remap::Lost => return None,
+        };
+        let mut lost = false;
+        let moved = self
+            .param_fact
+            .as_ref()
+            .and_then(|fact| remap_type_fact(fact, remap, &mut lost));
+        (!lost).then(|| Self {
+            signature_id,
+            param_fact: moved.or(self.param_fact),
+            ..self
+        })
+    }
+}
+
 impl From<(LuaSignatureId, usize, Option<LuaTypeFact>)> for CallSiteParamContribution {
     fn from(
         (signature_id, param_idx, param_fact): (LuaSignatureId, usize, Option<LuaTypeFact>),
@@ -229,6 +251,18 @@ impl CallSiteParamIndex {
             EvidenceSource::call(range),
             contributions.into_iter().map(Into::into).collect(),
         );
+    }
+
+    /// The evidence the call at `range` of `file_id` contributes.
+    pub(crate) fn call_contributions(
+        &self,
+        file_id: FileId,
+        range: TextRange,
+    ) -> &[CallSiteParamContribution] {
+        self.file_contributions
+            .get(&file_id)
+            .and_then(|held| held.sources.get(&EvidenceSource::call(range)))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Replaces the evidence the callback receivers of `file_id` contribute.
@@ -430,15 +464,19 @@ impl CallSiteParamIndex {
                 .into_iter()
                 .filter_map(|index| index.file_contributions.get(&file_id))
             {
-                for contribution in held.sources.values().flatten() {
-                    let slot = contribution.slot();
-                    let other_changed = [self, frozen]
-                        .into_iter()
-                        .filter_map(|index| index.contributors.get(&slot))
-                        .flatten()
-                        .any(|(other, _)| *other != file_id && changed_here(other));
-                    if other_changed {
-                        slots.push(slot);
+                for (source, contributions) in &held.sources {
+                    for contribution in contributions {
+                        let slot = contribution.slot();
+                        let other_changed = [self, frozen]
+                            .into_iter()
+                            .filter_map(|index| index.contributors.get(&slot))
+                            .flatten()
+                            .any(|(other, other_source)| {
+                                (*other != file_id || other_source != source) && changed_here(other)
+                            });
+                        if other_changed {
+                            slots.push(slot);
+                        }
                     }
                 }
             }
@@ -845,8 +883,44 @@ fn referenced_files(
     files
 }
 
+fn no_overwrite<T>(
+    _: &mut Option<T>,
+    _: Option<&T>,
+    _: Option<&T>,
+) -> crate::db_index::cow_shards::Merged {
+    Err(crate::db_index::cow_shards::Conflict)
+}
+
+fn merge_file_evidence(
+    current: &mut Option<Arc<FileEvidence>>,
+    frozen: Option<&Arc<FileEvidence>>,
+    fork: Option<&Arc<FileEvidence>>,
+) -> crate::db_index::cow_shards::Merged {
+    let mut held = current.take().map(Arc::unwrap_or_clone);
+    let mut sources = held.as_mut().map(|f| std::mem::take(&mut f.sources));
+    let mut named = held.as_mut().map(|f| std::mem::take(&mut f.named));
+    let res_s = crate::db_index::cow_shards::merge_map(
+        &mut sources,
+        frozen.map(|f| &f.sources),
+        fork.map(|f| &f.sources),
+        no_overwrite::<Vec<CallSiteParamContribution>>,
+    );
+    let res_n = crate::db_index::cow_shards::merge_map(
+        &mut named,
+        frozen.map(|f| &f.named),
+        fork.map(|f| &f.named),
+        crate::db_index::cow_shards::merge_sum,
+    );
+    let merged = FileEvidence {
+        sources: sources.unwrap_or_default(),
+        named: named.unwrap_or_default(),
+    };
+    *current = (!merged.sources.is_empty() || !merged.named.is_empty()).then(|| Arc::new(merged));
+    res_s.and(res_n)
+}
+
 crate::db_index::cow_shards::task_fork_fields!(CallSiteParamIndex {
-    file_contributions,
+    file_contributions => merge_file_evidence,
     contributors => crate::db_index::cow_shards::merge_set,
     inferred_params => crate::db_index::cow_shards::rebuilt,
     referencing => crate::db_index::cow_shards::merge_set,

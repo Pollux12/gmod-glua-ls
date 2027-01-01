@@ -368,4 +368,22 @@ mod test {
             .display_typ()
             .clone()
     }
+
+    #[test]
+    fn an_unknown_return_stays_beside_a_longer_return_list() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@type boolean
+            local failed
+            function read_limit()
+                if failed then return false, "no limit" end
+                return MissingLimit
+            end
+            "#,
+        );
+        let limit = ws.expr_ty("read_limit()");
+        let limit = ws.humanize_type(limit);
+        assert!(limit.contains("unknown"), "{limit}");
+    }
 }

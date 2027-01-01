@@ -641,23 +641,25 @@ impl DbIndex {
         touched: &[derivation::CallRoleKey],
     ) {
         derivation::note_write(|| derivation::FactKey::HelperRegistry);
-        for key in touched {
-            let fingerprint = roles.entry_fingerprint(key);
-            let stored = self
-                .call_role_fingerprints
-                .get(key)
-                .copied()
-                .unwrap_or(derivation::ABSENT);
-            if fingerprint == stored {
-                continue;
+        derivation::rehoming(|| {
+            for key in touched {
+                let fingerprint = roles.entry_fingerprint(key);
+                let stored = self
+                    .call_role_fingerprints
+                    .get(key)
+                    .copied()
+                    .unwrap_or(derivation::ABSENT);
+                if fingerprint == stored {
+                    continue;
+                }
+                derivation::note_write(|| derivation::FactKey::call_role(key.clone()));
+                if fingerprint == derivation::ABSENT {
+                    self.call_role_fingerprints.remove(key);
+                } else {
+                    self.call_role_fingerprints.insert(key.clone(), fingerprint);
+                }
             }
-            derivation::note_write(|| derivation::FactKey::call_role(key.clone()));
-            if fingerprint == derivation::ABSENT {
-                self.call_role_fingerprints.remove(key);
-            } else {
-                self.call_role_fingerprints.insert(key.clone(), fingerprint);
-            }
-        }
+        });
         let fingerprint = roles.fingerprint().max(1);
         self.gmod_call_roles = Some((roles, fingerprint));
     }
@@ -823,7 +825,9 @@ impl DbIndex {
             | K::GmodVguiRegistrations(_)
             | K::VguiChain(_)
             | K::VguiParentCallFiles
-            | K::VguiRelations(_) => self.gmod_class_index.fact_fingerprint(key),
+            | K::VguiPanelNames
+            | K::VguiRelations(_)
+            | K::VguiForwardingParents => self.gmod_class_index.fact_fingerprint(key),
             K::GmodInferFile(_)
             | K::GmodLoaderClassPlan(_)
             | K::GmodLoaderBindings(_)
@@ -925,7 +929,9 @@ impl DbIndex {
             K::Syntax(site) => self.vfs.statement_fingerprint(site),
             K::FileSet => self.vfs.file_set_fingerprint(),
             K::StageRule(rule) => derivation::fingerprint_of(&rule.holds_at(self.analysis_stage)),
-            K::ReceiverAuthority(_) | K::CallbackParams(_) => self.queries.fingerprint(self, key),
+            K::ReceiverAuthority(_) | K::CallbackParams(_) | K::VguiForwarding(_) => {
+                self.queries.fingerprint(self, key)
+            }
         }
     }
 
@@ -972,23 +978,29 @@ impl DbIndex {
         rule.holds_at(self.analysis_stage)
     }
 
-    pub(crate) fn get_helper_scan<T: derivation::DerivedFact>(
+    /// `file_id`'s helper scan with its stored fingerprint.
+    pub(crate) fn get_helper_scan_with_fingerprint<T: derivation::DerivedFact>(
         &self,
         file_id: FileId,
-    ) -> Option<Arc<T>> {
+    ) -> Option<(Arc<T>, derivation::Fingerprint)> {
         derivation::note_read(|| derivation::FactKey::HelperScan(file_id));
-        self.helper_scans
-            .get(&file_id)
-            .and_then(|(scan, _)| downcast_fact(scan))
+        let (scan, fingerprint) = self.helper_scans.get(&file_id)?;
+        Some((downcast_fact(scan)?, *fingerprint))
     }
 
-    pub(crate) fn set_helper_scan<T: derivation::DerivedFact>(
+    pub(crate) fn set_helper_scan<T: derivation::DerivedFact + PartialEq>(
         &mut self,
         file_id: FileId,
         scan: Arc<T>,
     ) {
         derivation::note_write(|| derivation::FactKey::HelperScan(file_id));
         let fingerprint = derivation::in_file(Some(file_id), || scan.fingerprint()).max(1);
+        if let Some((existing, existing_fp)) = self.helper_scans.get(&file_id)
+            && *existing_fp == fingerprint
+            && downcast_fact::<T>(existing).is_some_and(|old| *old == *scan)
+        {
+            return;
+        }
         if self
             .helper_scans
             .insert(file_id, (scan, fingerprint))

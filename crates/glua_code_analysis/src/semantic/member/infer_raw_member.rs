@@ -298,6 +298,21 @@ pub(crate) fn has_owner_raw_member_with_realm(
         return member_item.has_resolved_type_at_site(db, &site);
     }
 
+    if let LuaMemberOwner::Element(prototype) = member_owner
+        && db
+            .get_metatable_index()
+            .factory_bindings_for_file(prototype.file_id)
+            .is_some_and(|bindings| {
+                bindings.iter().any(|binding| {
+                    binding
+                        .conditional_member(db, prototype, member_key)
+                        .is_some_and(|member| member.has_resolved_type_at_site(db, &site).is_ok())
+                })
+            })
+    {
+        return Ok(());
+    }
+
     let Some(access_key_type) = member_key_as_type(member_key) else {
         return Err(InferFailReason::FieldNotFound);
     };

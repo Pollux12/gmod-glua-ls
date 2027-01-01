@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use glua_parser::{
     LuaAstNode, LuaComment, LuaDocTagReturn, LuaDocType, LuaExpr, LuaKind, LuaSyntaxId,
     LuaSyntaxKind,
@@ -6,9 +8,9 @@ use rowan::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
 
 use crate::{
-    DbIndex, FileId, InFiled, LuaDeclId, LuaDeclTypeKind, LuaDefinitionId, LuaInferenceNodeId,
-    LuaInferredGuardOwner, LuaMemberId, LuaOperatorOwner, LuaSemanticDeclId, LuaSignatureId,
-    LuaTypeDeclId, LuaTypeOwner,
+    DbIndex, FileId, InFiled, LuaDeclId, LuaDeclOrMemberId, LuaDeclTypeKind, LuaDefinitionId,
+    LuaInferenceNodeId, LuaInferredGuardOwner, LuaMemberId, LuaOperatorOwner, LuaSemanticDeclId,
+    LuaSignatureId, LuaTypeDeclId, LuaTypeOwner, SelfRefId, VarRefId, VarRefRootId,
 };
 
 /// One stretch an edit changed: `old_start..old_end` of the old text became
@@ -57,6 +59,21 @@ impl PositionMap {
             new_start: 0,
             new_end: new_len as u32,
         }])
+    }
+
+    /// The map of an edit that turned each of `gaps`, in order, from the first
+    /// range of the old text into the second of the new, and nothing else.
+    pub(crate) fn from_gaps(gaps: impl IntoIterator<Item = (Range<usize>, Range<usize>)>) -> Self {
+        Self::from_hunks(
+            gaps.into_iter()
+                .map(|(old, new)| Hunk {
+                    old_start: old.start as u32,
+                    old_end: old.end as u32,
+                    new_start: new.start as u32,
+                    new_end: new.end as u32,
+                })
+                .collect(),
+        )
     }
 
     fn from_hunks(hunks: Vec<Hunk>) -> Self {
@@ -215,6 +232,15 @@ impl PositionMap {
             return Some(p);
         };
         (p >= hunk.old_end).then(|| p - hunk.old_end + hunk.new_end)
+    }
+
+    /// Whether the edit changed something inside `range` of the old text.
+    pub(crate) fn changes_within(&self, range: TextRange) -> bool {
+        let (start, end) = (u32::from(range.start()), u32::from(range.end()));
+        let after = self.hunks.partition_point(|hunk| hunk.old_end <= start);
+        self.hunks
+            .get(after)
+            .is_some_and(|hunk| hunk.old_start < end)
     }
 
     /// The image of a range, or `None` when an endpoint fell inside a hunk.
@@ -609,6 +635,16 @@ impl<T> Remap<T> {
             _ => None,
         }
     }
+
+    /// The identity as it stands after the edit, `unchanged` if the edited file
+    /// does not hold it; `None` if it did not survive.
+    pub(crate) fn carry(self, unchanged: T) -> Option<T> {
+        match self {
+            Self::Moved(value) => Some(value),
+            Self::Unrelated => Some(unchanged),
+            Self::Lost => None,
+        }
+    }
 }
 
 /// What the edited file holds *after* it was re-indexed.
@@ -768,6 +804,9 @@ pub struct FileRemap {
     /// is built before the file is re-indexed, and an identity that maps onto
     /// nothing simply reads as a removed export there.
     facts: Option<FileFacts>,
+    /// Whether every identity it is asked about was stored before the edit, so
+    /// one still held at its original position names something else.
+    from_before: bool,
 }
 
 impl FileRemap {
@@ -777,6 +816,7 @@ impl FileRemap {
             file_id,
             map: PositionMap::identity(),
             facts: None,
+            from_before: false,
         }
     }
 
@@ -787,6 +827,7 @@ impl FileRemap {
             file_id,
             map,
             facts: None,
+            from_before: false,
         }
     }
 
@@ -797,6 +838,15 @@ impl FileRemap {
             file_id,
             facts: (!map.is_identity()).then(|| FileFacts::collect(db, file_id)),
             map,
+            from_before: false,
+        }
+    }
+
+    /// This remap for identities all stored before the edit.
+    pub(crate) fn from_before(self) -> Self {
+        Self {
+            from_before: true,
+            ..self
         }
     }
 
@@ -878,7 +928,9 @@ impl FileRemap {
         }
         match &mapped {
             Remap::Moved(value) if exists(facts, value) => mapped,
-            Remap::Moved(_) | Remap::Lost if original_occupied => Remap::Unrelated,
+            Remap::Moved(_) | Remap::Lost if original_occupied && !self.from_before => {
+                Remap::Unrelated
+            }
             Remap::Moved(_) | Remap::Lost => Remap::Lost,
             Remap::Unrelated => Remap::Unrelated,
         }
@@ -975,6 +1027,27 @@ impl FileRemap {
         )
     }
 
+    /// Where the syntax that `id` is a member at moved, whether or not the
+    /// file's index holds the member yet.
+    pub(crate) fn member_site(&self, id: LuaMemberId) -> Remap<LuaMemberId> {
+        match self.syntax_id(id.file_id, id.get_syntax_id()) {
+            Remap::Moved(syntax_id) => Remap::Moved(LuaMemberId::new_in_slot(
+                syntax_id,
+                id.file_id,
+                id.get_slot(),
+            )),
+            Remap::Unrelated => Remap::Unrelated,
+            Remap::Lost => Remap::Lost,
+        }
+    }
+
+    /// Where a member stands that a derivation the edit leaves standing wrote,
+    /// whether or not the file's index holds it yet, if its syntax does.
+    pub(crate) fn carry_written_member(&self, id: LuaMemberId) -> Option<LuaMemberId> {
+        let site = self.member_site(id).carry(id);
+        site.or_else(|| self.member_id(id).carry(id))
+    }
+
     /// A table literal's range, the identity behind `TableConst`, `Instance`
     /// and `LuaMemberOwner::Element`.
     pub fn table_range(&self, range: &InFiled<TextRange>) -> Remap<InFiled<TextRange>> {
@@ -1041,6 +1114,44 @@ impl FileRemap {
                 }
             }),
         }
+    }
+
+    /// Where `id`, a reference made in `file_id`, stands after the edit, if all
+    /// it names does.
+    pub(crate) fn carry_var_ref(&self, file_id: FileId, id: &VarRefId) -> Option<VarRefId> {
+        let global_at = |position| self.pos(file_id, position).carry(position);
+        Some(match id {
+            VarRefId::VarRef(id) => VarRefId::VarRef(self.decl_id(*id).carry(*id)?),
+            VarRefId::SelfRef(id) => VarRefId::SelfRef(self.carry_self_ref(id)?),
+            VarRefId::IndexRef(root, path) => {
+                let root = match root {
+                    VarRefRootId::Decl(id) => VarRefRootId::Decl(self.decl_id(*id).carry(*id)?),
+                    VarRefRootId::Member(id) => {
+                        VarRefRootId::Member(self.member_site(*id).carry(*id)?)
+                    }
+                    VarRefRootId::SelfRef(id) => VarRefRootId::SelfRef(self.carry_self_ref(id)?),
+                    VarRefRootId::Global(name, position) => {
+                        VarRefRootId::Global(name.clone(), global_at(*position)?)
+                    }
+                };
+                VarRefId::IndexRef(root, path.clone())
+            }
+            VarRefId::GlobalName(name, position) => {
+                VarRefId::GlobalName(name.clone(), global_at(*position)?)
+            }
+        })
+    }
+
+    fn carry_self_ref(&self, id: &SelfRefId) -> Option<SelfRefId> {
+        Some(SelfRefId {
+            self_decl_id: self.decl_id(id.self_decl_id).carry(id.self_decl_id)?,
+            receiver: match id.receiver {
+                LuaDeclOrMemberId::Decl(id) => LuaDeclOrMemberId::Decl(self.decl_id(id).carry(id)?),
+                LuaDeclOrMemberId::Member(id) => {
+                    LuaDeclOrMemberId::Member(self.member_site(id).carry(id)?)
+                }
+            },
+        })
     }
 
     pub fn semantic_decl_id(&self, id: &LuaSemanticDeclId) -> Remap<LuaSemanticDeclId> {

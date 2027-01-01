@@ -328,11 +328,12 @@ pub(super) fn file_derivations(
 }
 
 /// The workspace derivations: each folds per-file facts into one result.
-pub(super) const WORKSPACE_DERIVATIONS: [DerivationKind; 5] = [
+pub(super) const WORKSPACE_DERIVATIONS: [DerivationKind; 6] = [
     DerivationKind::GmodCallRoles,
     DerivationKind::NetHelperNames,
     DerivationKind::GmodLoad,
     DerivationKind::ValidGuards,
+    DerivationKind::VguiForwardingParents,
     DerivationKind::VguiChains,
 ];
 
@@ -751,9 +752,7 @@ impl super::engine::Recipe for Recipes {
                 crate::db_index::compute_valid_guard_signatures(db, id.file_id),
             ),
             DerivationKind::GmodPre => Box::new(gmod::compute_pre(db, id.file_id, &self.scopes)),
-            DerivationKind::ReceiverAuthority | DerivationKind::CallbackParams => {
-                db.queries().compute(db, id)
-            }
+            kind if kind.is_query() => db.queries().compute(db, id),
             kind => unreachable!("{kind:?} does not split"),
         }
     }
@@ -801,9 +800,7 @@ impl super::engine::Recipe for Recipes {
                     gmod::apply_pre(db, context, metadata);
                 });
             }
-            DerivationKind::ReceiverAuthority | DerivationKind::CallbackParams => {
-                db.queries().publish(id, computed)
-            }
+            kind if kind.is_query() => db.queries().publish(id, computed),
             kind => unreachable!("{kind:?} does not split"),
         }
     }
@@ -978,10 +975,8 @@ impl super::engine::Recipe for Recipes {
             DerivationKind::NetHelperNames => gmod::evaluate_net_helper_names(db),
             DerivationKind::GmodLoad => gmod::evaluate_load(db),
             DerivationKind::ValidGuards => gmod::evaluate_valid_guards(db),
-            DerivationKind::VguiChains => {
-                let mut context = AnalyzeContext::for_files(db, Vec::new(), &self.scopes);
-                gmod::evaluate_vgui_chains(db, &mut context);
-            }
+            DerivationKind::VguiForwardingParents => gmod::evaluate_vgui_forwarding_parents(db),
+            DerivationKind::VguiChains => gmod::evaluate_vgui_chains(db),
             DerivationKind::Source | DerivationKind::Diagnostics | DerivationKind::LocalGuess => {
                 unreachable!("{:?} derivations are not evaluated by recipe", id.kind)
             }
@@ -1191,6 +1186,8 @@ impl Recipes {
             | DerivationKind::NetHelperNames
             | DerivationKind::GmodLoad
             | DerivationKind::ValidGuards
+            | DerivationKind::VguiForwardingParents
+            | DerivationKind::VguiForwarding
             | DerivationKind::VguiChains
             | DerivationKind::ReceiverAuthority
             | DerivationKind::CallbackParams

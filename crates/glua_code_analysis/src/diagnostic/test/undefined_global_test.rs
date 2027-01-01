@@ -2162,4 +2162,20 @@ mod test {
             );
         }
     }
+
+    #[test]
+    fn disabling_undefined_global_covers_its_assignment_form() {
+        let mut ws = VirtualWorkspace::new();
+        for code in [
+            "---@diagnostic disable: undefined-global\nlocal a = Foo",
+            "---@diagnostic disable-next-line: undefined-global\nlocal a = Foo",
+            "local a = Foo ---@diagnostic disable-line: undefined-global",
+        ] {
+            assert!(
+                ws.check_code_for(DiagnosticCode::UndefinedGlobalAssignment, code),
+                "{code}"
+            );
+        }
+        assert!(!ws.check_code_for(DiagnosticCode::UndefinedGlobalAssignment, "local a = Foo"));
+    }
 }

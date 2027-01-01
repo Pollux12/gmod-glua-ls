@@ -2899,6 +2899,7 @@ struct CallbackInvocation {
 pub(crate) struct CallbackParamsQuery;
 
 impl QueryFamily for CallbackParamsQuery {
+    type Key = LuaSignatureId;
     type Value = Vec<CallbackParam>;
     const KIND: DerivationKind = DerivationKind::CallbackParams;
 
@@ -3438,6 +3439,7 @@ fn exact_signature_closure(db: &DbIndex, signature_id: LuaSignatureId) -> Option
 pub(crate) struct ReceiverAuthorityQuery;
 
 impl QueryFamily for ReceiverAuthorityQuery {
+    type Key = LuaSignatureId;
     type Value = bool;
     const KIND: DerivationKind = DerivationKind::ReceiverAuthority;
 

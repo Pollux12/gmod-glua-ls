@@ -408,6 +408,35 @@ impl Queue {
             .any(|reason| self.runs.contains_key(&(rank, reason, file_key, file_id)))
     }
 
+    /// The rank and file of the first queued entry.
+    fn peek_first_rank_and_file(&self) -> Option<(u8, crate::FileId)> {
+        self.runs
+            .first_key_value()
+            .map(|(&(rank, _, _, file_id), _)| (rank, file_id))
+    }
+
+    /// Whether `rank` has a single real file with enough entries to shard
+    /// across worker tasks.
+    fn can_shard_single_file(&self, rank: u8, serial_files: &FxHashSet<crate::FileId>) -> bool {
+        let Some((threshold, _)) = shard_min_for_rank(rank) else {
+            return false;
+        };
+        let mut count_by_file: FxHashMap<crate::FileId, usize> = FxHashMap::default();
+        for reason in [Reason::Changed, Reason::Read] {
+            for ((.., file_id), ids) in self.runs_at(rank, reason) {
+                if *file_id == crate::FileId::VIRTUAL || serial_files.contains(file_id) {
+                    continue;
+                }
+                let total = count_by_file.entry(*file_id).or_default();
+                *total += ids.len();
+                if *total > threshold {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether the entries at `rank` belong to more than one file besides
     /// the workspace's.
     fn spans_files(&self, rank: u8) -> bool {
@@ -683,6 +712,8 @@ pub(crate) struct Engine {
     cleared_parked: FxHashSet<DerivationId>,
     /// The files whose derivations this run removed and builds again.
     rebuilt: FxHashSet<crate::FileId>,
+    /// The derivations of those files that kept what they stored instead.
+    standing_preserved: FxHashSet<DerivationId>,
     /// The derivations of the loops being cleared, which settle before any
     /// other work: a reader outside them waits, and runs only if what they
     /// settle to moved a fact it read.
@@ -775,6 +806,21 @@ pub(crate) struct Engine {
     /// The furthest stage and rank a whole run gave the heap back before.
     heap_given_back: Option<(AnalysisStage, u8)>,
     file_tiers: Option<Arc<[u8]>>,
+    /// Sequence numbers of fresh single-member serial evaluations in the
+    /// current stage/round, so newly widened co-producer groups that already
+    /// ran in canonical order from the source layer do not re-run.
+    serial_cold_seq: u64,
+    serial_cold_pos: FxHashMap<DerivationId, u64>,
+}
+
+/// What a run had left to settle of the derivations of files about to be
+/// rebuilt.
+#[derive(Default)]
+pub(super) struct InFlight {
+    /// Those to evaluate again, whatever they read now.
+    pub(super) unsettled: FxHashSet<DerivationId>,
+    /// Those to evaluate again only if a fact they read moved.
+    pub(super) unchecked: FxHashSet<DerivationId>,
 }
 
 /// The seconds a group of each file's superstep task took at each rank, by
@@ -930,9 +976,8 @@ struct SinceSearch {
 /// what it held, whatever it saw on the way.
 #[derive(Default)]
 struct ReadsBefore {
-    /// What the run's edits leave of the files about to be rebuilt. `None`
-    /// notes nothing.
-    files: Option<FxHashMap<crate::FileId, Standing>>,
+    /// Whether anything is noted.
+    notes: bool,
     /// Whether the run's edits only move code: the program is the one the index
     /// was built from, so what a loop held then is what it settles on.
     same_program: bool,
@@ -965,28 +1010,75 @@ fn rebuilt_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
         }
         Standing::Statements(statements) => statements,
     };
-    let start = id.syntax_id().get_range().start();
-    let at = statements.partition_point(|statement| statement.old.end() <= start);
-    let statement = statements.get(at)?;
+    let statement = standing_at(statements, id.syntax_id().get_range().start())?;
     id.moved_with(statement.old, statement.new)
 }
 
+/// [`rebuilt_as`] for a derivation whose stored facts stand with it: nothing it
+/// reads of its file's syntax changed.
+fn preserved_as(standing: &Standing, id: DerivationId) -> Option<DerivationId> {
+    let site = id.syntax_id().get_range();
+    let unchanged = match standing {
+        Standing::Text => false,
+        // A summary quotes the text of the body it describes.
+        Standing::Code { map, .. } => {
+            id.kind != DerivationKind::NetHelper || !map.changes_within(site)
+        }
+        Standing::Statements(statements) => {
+            let statement = standing_at(statements, site.start());
+            match id.kind {
+                DerivationKind::CallTarget | DerivationKind::CallSiteParam => true,
+                DerivationKind::DynamicFieldWrite
+                | DerivationKind::NetCall
+                | DerivationKind::NetHelper => statement.is_some_and(|it| it.isolated),
+                _ => statement.is_some_and(|it| it.uncalled),
+            }
+        }
+    };
+    unchanged.then(|| rebuilt_as(standing, id)).flatten()
+}
+
+/// The last of `statements` to start by `position`, or the first after it.
+fn standing_at(
+    statements: &[crate::vfs::StandingStatement],
+    position: rowan::TextSize,
+) -> Option<&crate::vfs::StandingStatement> {
+    let at = statements.partition_point(|statement| statement.old.end() <= position);
+    statements.get(at)
+}
+
+/// What a file's own derivations read of it without a record that an edit of
+/// some statements can change for the others, with its fingerprint. Only the
+/// file's source layer writes it.
+pub(super) fn unrecorded_reads(
+    db: &DbIndex,
+    file_id: crate::FileId,
+) -> [(HashedKey, derivation::Fingerprint); 2] {
+    [FactKey::TypeFile(file_id), FactKey::ModuleMeta(file_id)].map(|key| {
+        let key = HashedKey::new(key);
+        let held = db.fact_fingerprint(&key);
+        (key, held)
+    })
+}
+
 impl ReadsBefore {
-    /// Notes what those of `ids`, of files about to be rebuilt, read; the index
-    /// stands as `edits` of those taken in left it.
+    /// Notes what those of `ids`, of files about to be rebuilt of which the
+    /// edits leave `standing`, read; the index stands as `edits` of those taken
+    /// in left it.
     fn note_rebuilt(
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
+        standing: &FxHashMap<crate::FileId, Standing>,
         edits: u32,
     ) {
-        let Some(files) = self.files.replace(FxHashMap::default()) else {
+        if !self.notes {
             return;
-        };
+        }
         let mut own = FxHashMap::default();
         let settles = |id: &DerivationId| id.kind.closes_loops() || id.kind.settles_loops();
         for id in ids.into_iter().filter(settles) {
-            let Some(standing) = files.get(&id.file_id) else {
+            let Some(standing) = standing.get(&id.file_id) else {
                 continue;
             };
             let Some(moved) = rebuilt_as(standing, id) else {
@@ -998,17 +1090,11 @@ impl ReadsBefore {
                 if matches!(standing, Standing::Code { .. }) {
                     return Vec::new();
                 }
-                [
-                    FactKey::TypeFile(id.file_id),
-                    FactKey::ModuleMeta(id.file_id),
-                ]
-                .map(|key| {
-                    let key = HashedKey::new(key);
-                    let seen = derivation::seen_after(edits, db.fact_fingerprint(&key));
-                    self.facts.push((key, seen));
-                    self.facts.len() - 1
-                })
-                .to_vec()
+                let first = self.facts.len();
+                let reads = unrecorded_reads(db, id.file_id);
+                self.facts
+                    .extend(reads.map(|(key, held)| (key, derivation::seen_after(edits, held))));
+                (first..self.facts.len()).collect()
             });
             self.note(db, id, moved, own);
         }
@@ -1660,15 +1746,100 @@ impl Engine {
     /// Has the loop checks compare with what derivations read before the run,
     /// whose edits leave `standing` with the rules it had, under the config the
     /// index was built under.
-    pub(crate) fn compare_with_before(
-        &mut self,
-        standing: impl IntoIterator<Item = (crate::FileId, Standing)>,
-    ) {
-        let files = standing.into_iter().collect::<FxHashMap<_, _>>();
-        self.loops.before.same_program = files
+    pub(crate) fn compare_with_before(&mut self, standing: &FxHashMap<crate::FileId, Standing>) {
+        self.loops.before.same_program = standing
             .values()
             .all(|standing| !matches!(standing, Standing::Statements(_)));
-        self.loops.before.files = Some(files);
+        self.loops.before.notes = true;
+    }
+
+    /// The id the edits about to be followed give `id`, if they leave it and
+    /// what it stored `standing`.
+    pub(crate) fn standing_image(
+        &self,
+        standing: &FxHashMap<crate::FileId, Standing>,
+        id: DerivationId,
+    ) -> Option<DerivationId> {
+        if !self.edits_text_of(id.file_id) {
+            return None;
+        }
+        preserved_as(standing.get(&id.file_id)?, id)
+    }
+
+    /// Notes that `ids`, of rebuilt files, kept what they stored.
+    pub(crate) fn note_standing_preserved(&mut self, ids: impl IntoIterator<Item = DerivationId>) {
+        self.standing_preserved.extend(ids);
+    }
+
+    /// Notes that `ids`, of rebuilt files, by the ids the edits gave them, are
+    /// about to lose what they stored after all: what read it, and the loops
+    /// that hold them, settle again.
+    pub(crate) fn note_standing_lost(&mut self, db: &DbIndex, ids: &[DerivationId]) {
+        let graph = db.reader_graph();
+        for key in ids.iter().flat_map(|id| graph.outputs_of(*id)) {
+            self.loops
+                .removed_outputs
+                .insert(key.clone(), derivation::UNSEEN);
+        }
+        for (number, rebuilt, others) in graph.loops_holding(ids.iter().copied()) {
+            self.loops.split.push(SplitLoop {
+                number,
+                lost: true,
+                rebuilt,
+                others,
+            });
+        }
+    }
+
+    /// Whether `member` was removed and built again.
+    fn is_rebuilt(&self, member: &DerivationId) -> bool {
+        self.rebuilt.contains(&member.file_id) && !self.standing_preserved.contains(member)
+    }
+
+    /// Under `GLUALS_CHECK_STANDING`, panics if a derivation that kept what it
+    /// stored would store something else were it evaluated now.
+    fn check_standing(&self, db: &DbIndex, recipe: &dyn Recipe) {
+        let graph = db.reader_graph();
+        let mut kept = self
+            .standing_preserved
+            .iter()
+            .copied()
+            .filter(|id| graph.contains(*id))
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            return;
+        }
+        kept.sort_unstable();
+        let mut fork = db.fork_independent();
+        let mut checked = FxHashSet::default();
+        for id in kept {
+            if checked.contains(&id) {
+                continue;
+            }
+            let group = co_producers(db, id);
+            self.evaluate_group(&mut fork, &group, recipe);
+            for id in &group {
+                let fresh = fork.reader_graph();
+                // A primary fact it did not store and another does joins the
+                // two: the order they run in settles what both store.
+                let joins_others = fresh
+                    .outputs_of(*id)
+                    .filter(|key| key.is_primary())
+                    .flat_map(|key| graph.producers_of_fact(key))
+                    .any(|producer| {
+                        producer.kind != DerivationKind::Source && !group.contains(&producer)
+                    });
+                let added = fresh.outputs_of(*id).filter(|_| !joins_others);
+                for key in graph.outputs_of(*id).chain(added) {
+                    let (stands, fresh) = (db.fact_fingerprint(key), fork.fact_fingerprint(key));
+                    assert!(
+                        stands == fresh,
+                        "{id:?} kept {key:?} as {stands:x}, evaluates to {fresh:x}"
+                    );
+                }
+            }
+            checked.extend(group);
+        }
     }
 
     /// The run changes more than the text of files.
@@ -1682,9 +1853,10 @@ impl Engine {
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
+        standing: &FxHashMap<crate::FileId, Standing>,
     ) {
         let edits = self.edits_followed();
-        self.loops.before.note_rebuilt(db, ids, edits);
+        self.loops.before.note_rebuilt(db, ids, standing, edits);
     }
 
     /// Notes what `ids`, about to run, read before a run that only moves code,
@@ -1714,17 +1886,19 @@ impl Engine {
         self.edits.taken - u32::from(!self.to_follow.is_empty())
     }
 
-    /// Notes the loops that hold any of `ids`, before the run removes them.
+    /// Notes the loops that hold any of `ids`, of files of which the edits leave
+    /// `standing`, before the run removes them.
     pub(crate) fn note_split_loops(
         &mut self,
         db: &DbIndex,
         ids: impl IntoIterator<Item = DerivationId>,
+        standing: &FxHashMap<crate::FileId, Standing>,
     ) {
+        let standing = self.loops.before.notes.then_some(standing);
         for (number, removed, others) in db.reader_graph().loops_holding(ids) {
-            let files = self.loops.before.files.as_ref();
             let rebuilt = removed
                 .iter()
-                .filter_map(|id| rebuilt_as(files?.get(&id.file_id)?, *id))
+                .filter_map(|id| rebuilt_as(standing?.get(&id.file_id)?, *id))
                 .collect::<Vec<_>>();
             self.loops.split.push(SplitLoop {
                 number,
@@ -2495,8 +2669,8 @@ impl Engine {
     }
 
     /// Forgets the queued work of `file_ids`, whose derivations are about to
-    /// be replaced and queued again.
-    pub(crate) fn replacing(&mut self, file_ids: &[crate::FileId]) {
+    /// be replaced and queued again. Returns what was left to settle of them.
+    pub(crate) fn replacing(&mut self, db: &DbIndex, file_ids: &[crate::FileId]) -> InFlight {
         self.loops.since_search = None;
         self.found_loops = None;
         // An edit's focus hands the run back once it settles.
@@ -2504,13 +2678,28 @@ impl Engine {
         self.requeue_carried();
         let files = file_ids.iter().copied().collect::<FxHashSet<_>>();
         let replaced = |id: DerivationId| files.contains(&id.file_id);
-        self.worklist.take_files(|file_id| files.contains(&file_id));
-        self.next_round
-            .take_files(|file_id| files.contains(&file_id));
-        self.waiting.extract_if(|id| replaced(*id));
-        self.held.extract_if(|id| replaced(*id));
-        self.stale_sources
-            .retain(|file_id| !files.contains(file_id));
+        let queued = [&mut self.worklist, &mut self.next_round]
+            .into_iter()
+            .flat_map(|queue| queue.take_files(|file_id| files.contains(&file_id)));
+        let parked = [&mut self.waiting, &mut self.held]
+            .into_iter()
+            .flat_map(|parked| parked.extract_if(|id| replaced(*id)));
+        let mut in_flight = InFlight::default();
+        for (id, reason) in queued.chain(parked) {
+            match reason {
+                Reason::Changed => in_flight.unsettled.insert(id),
+                Reason::Read => in_flight.unchecked.insert(id),
+            };
+        }
+        let split = self.loops.split.iter().flat_map(SplitLoop::members);
+        in_flight.unsettled.extend(split.filter(|id| replaced(*id)));
+        for file_id in &files {
+            if self.stale_sources.remove(file_id) {
+                in_flight
+                    .unsettled
+                    .extend(db.reader_graph().derivations_of_file(*file_id));
+            }
+        }
         // A rebuilt file's derivations start over, even those whose id an
         // edit after them leaves as it was.
         for derivations in [
@@ -2519,6 +2708,7 @@ impl Engine {
             &mut self.loops.new_guesses,
             &mut self.loops.cleared,
             &mut self.cleared_parked,
+            &mut self.standing_preserved,
             &mut self.loops.settled_early,
         ] {
             derivations.retain(|id| !replaced(*id));
@@ -2530,6 +2720,13 @@ impl Engine {
         self.moved_from.forget_files(&files);
         self.loops.before.by_reader.retain(|id, _| !replaced(*id));
         self.loops.settled_on.retain(|id, _| !replaced(*id));
+        self.serial_cold_pos.retain(|id, _| !replaced(*id));
+        in_flight
+    }
+
+    /// Whether the value of `key` may have changed in the runs so far.
+    pub(crate) fn may_have_touched(&self, key: &HashedKey) -> bool {
+        !self.notes_touched || self.touched.contains(key)
     }
 
     /// Notes that `file_id`'s derivations are removed and built again.
@@ -2648,6 +2845,7 @@ impl Engine {
     /// Notes that `file_ids`' source layers were rebuilt.
     pub(crate) fn note_rebuilt(&mut self, file_ids: &[crate::FileId]) {
         self.evaluated.extend(file_ids.iter().copied());
+        self.payload_holders.extend(file_ids.iter().copied());
     }
 
     /// The files whose derivations were evaluated, sorted.
@@ -2707,7 +2905,11 @@ impl Engine {
             let superstep_due = on_workers
                 && (!self.carried.is_empty()
                     || self.worklist.first_rank().is_some_and(|rank| {
-                        !self.loop_focus.is_empty() || self.worklist.spans_files(rank)
+                        !self.loop_focus.is_empty()
+                            || self.worklist.spans_files(rank)
+                            || self
+                                .worklist
+                                .can_shard_single_file(rank, &self.serial_files)
                     }));
             if interrupted || slice.over(self.stats.total_evaluations() - started) {
                 self.flush_slot_notifications(db);
@@ -2806,6 +3008,7 @@ impl Engine {
                     std::mem::replace(&mut self.next_round, Queue::with_tiers(schedule, tiers));
                 self.cursor = None;
                 self.superstep_sweep = None;
+                self.serial_cold_pos.clear();
                 self.stats.rounds += 1;
                 self.stats.round_started(self.worklist.len());
                 continue;
@@ -2819,14 +3022,61 @@ impl Engine {
             } else {
                 "serial: one file"
             };
-            let _serial = crate::profile::PhaseGuard::new(name);
-            self.step(db, recipe, id, reason);
+            if id.file_id == crate::FileId::VIRTUAL || recipe.splits(id.kind) {
+                let _serial = crate::profile::PhaseGuard::new(name);
+                self.step(db, recipe, id, reason);
+            } else {
+                let file_id = id.file_id;
+                let mut current = Some((id, reason));
+                recipe.in_file_task(file_id, &mut || {
+                    while let Some((step_id, step_reason)) = current.take() {
+                        {
+                            let _serial = crate::profile::PhaseGuard::new(name);
+                            self.step(db, recipe, step_id, step_reason);
+                        }
+                        self.file_queries(db);
+                        self.rebase_kept_reads(db);
+                        if (slice.yields() && self.interrupted())
+                            || slice.over(self.stats.total_evaluations() - started)
+                        {
+                            break;
+                        }
+                        let Some((next_rank, next_file)) = self.worklist.peek_first_rank_and_file()
+                        else {
+                            break;
+                        };
+                        if next_file != file_id {
+                            break;
+                        }
+                        if on_workers
+                            && (!self.carried.is_empty()
+                                || !self.loop_focus.is_empty()
+                                || self.worklist.spans_files(next_rank)
+                                || self
+                                    .worklist
+                                    .can_shard_single_file(next_rank, &self.serial_files))
+                        {
+                            break;
+                        }
+                        if let Some((next_id, next_reason)) = self.worklist.pop_first() {
+                            if recipe.splits(next_id.kind) {
+                                self.worklist.insert(next_id, next_reason);
+                                break;
+                            }
+                            current = Some((next_id, next_reason));
+                        }
+                    }
+                });
+            }
         }
         self.cursor = None;
         self.superstep_sweep = None;
         crate::profile::phase("engine: rebase moved reads", || self.rebase_moved_reads(db));
         if check_settled() {
             self.report_unsettled(db);
+        }
+        if check_standing() {
+            self.check_standing(db, recipe);
         }
         self.finish_diagnostic_writes(db, before_diagnostic_writes.take());
         true
@@ -2888,6 +3138,7 @@ impl Engine {
     /// file that settles on the index since, and every carried group once the
     /// stage settles on the serial loop, is queued again instead.
     fn superstep_on_workers(&mut self, db: &mut DbIndex, recipe: &dyn Recipe, slice: Slice) {
+        self.serial_cold_pos.clear();
         self.give_heap_back(db, slice);
         let Some(mut superstep) = self.plan_superstep(db, slice) else {
             return;
@@ -3056,13 +3307,7 @@ impl Engine {
                 }
             }
             if !groups.is_empty() {
-                let shard_min = if rank == DerivationKind::DynamicFieldWrite.rank() {
-                    Some((32usize, 16usize))
-                } else if rank == DerivationKind::CallTarget.rank() {
-                    Some((192usize, 128usize))
-                } else {
-                    None
-                };
+                let shard_min = shard_min_for_rank(rank);
                 if let Some((threshold, min_chunk)) = shard_min
                     && !settles_loops
                     && groups.len() > threshold
@@ -3120,6 +3365,7 @@ impl Engine {
             stop,
             tasks,
         } = superstep;
+        self.serial_cold_pos.clear();
         let mut touched_files = Vec::with_capacity(plans.len() + on_root.len());
         for plan in &plans {
             touched_files.extend(plan.files());
@@ -3645,7 +3891,7 @@ impl Engine {
                 .iter()
                 .flat_map(|(_, groups, ..)| groups.iter().flat_map(|group| &group.members))
             {
-                if member.kind.settles_loops() && self.rebuilt.contains(&member.file_id) {
+                if member.kind.settles_loops() && self.is_rebuilt(member) {
                     self.settled_on_removed(db, *member);
                 }
             }
@@ -4041,7 +4287,7 @@ impl Engine {
         let rebuilt = group
             .iter()
             .copied()
-            .filter(|member| member.kind.settles_loops() && self.rebuilt.contains(&member.file_id))
+            .filter(|member| member.kind.settles_loops() && self.is_rebuilt(member))
             .collect::<Vec<_>>();
         let guesses = |db: &DbIndex| {
             group
@@ -4051,10 +4297,19 @@ impl Engine {
                 .collect::<Vec<_>>()
         };
         let guessed_before = guesses(db);
+        let all_fresh = group.len() == 1 && !db.reader_graph().contains(id);
         let started = self.stats.profiling().then(std::time::Instant::now);
         let touched = crate::profile::phase("engine: evaluate", || {
             self.evaluate_group(db, &group, recipe)
         });
+        if all_fresh {
+            self.serial_cold_seq += 1;
+            self.serial_cold_pos.insert(id, self.serial_cold_seq);
+        } else {
+            for member in &group {
+                self.serial_cold_pos.remove(member);
+            }
+        }
         let new_guesses = guesses(db)
             .into_iter()
             .filter(|guess| !guessed_before.contains(guess));
@@ -4080,14 +4335,17 @@ impl Engine {
                 }
             }
         }
+        self.queue_reruns();
         // A member that now shares a key with a derivation outside the
-        // group ran without it; the next evaluation takes both.
-        if widened(db, &group) {
+        // group ran without it; the next evaluation takes both, unless every
+        // member of the full group already ran fresh in canonical order.
+        if widened(db, &group)
+            && !(all_fresh && serial_cold_group_already_canonical(db, id, &self.serial_cold_pos))
+        {
             // Again in this round: nothing ran after it yet.
             self.stats.requeue_cause(id, "group widened");
             self.worklist.insert(id, Reason::Changed);
         }
-        self.queue_reruns();
         crate::profile::phase("engine: readers of", || self.readers_of(db, touched.iter()));
         for member in rebuilt {
             self.settled_on_removed(db, member);
@@ -4530,6 +4788,7 @@ impl Engine {
         self.next_round = Queue::new(Schedule::Canonical);
         self.cursor = None;
         self.superstep_sweep = None;
+        self.serial_cold_pos.clear();
         self.readers_of(db, touched.iter());
         for member in members {
             if looped.contains(&member) {
@@ -4588,6 +4847,7 @@ impl Engine {
     /// (see [`derivation::rerun_current`]).
     fn queue_reruns(&mut self) {
         for id in derivation::take_reruns() {
+            self.serial_cold_pos.remove(&id);
             self.stats
                 .requeue_cause(id, "wrote a type under a fallback it may have read");
             self.worklist.insert(id, Reason::Changed);
@@ -4766,6 +5026,7 @@ impl Engine {
         self.query_deferrals.clear();
         self.serial_stage = false;
         self.superstep_sweep = None;
+        self.serial_cold_pos.clear();
         let before = db.analysis_stage();
         db.set_analysis_stage(stage);
         let moved = StageRule::ALL
@@ -4913,6 +5174,7 @@ impl Engine {
         self.stats.focus_settled(queued);
         self.cursor = None;
         self.superstep_sweep = None;
+        self.serial_cold_pos.clear();
         queued > 0
     }
 
@@ -7932,6 +8194,30 @@ fn cold_group_already_canonical(
     true
 }
 
+/// Whether `id`'s full co-producer group already ran fresh from the source
+/// layer in canonical order on the serial loop.
+fn serial_cold_group_already_canonical(
+    db: &DbIndex,
+    id: DerivationId,
+    cold_pos: &FxHashMap<DerivationId, u64>,
+) -> bool {
+    if !cold_pos.contains_key(&id) {
+        return false;
+    }
+    let full_group = db.reader_graph().co_producers_of([id]);
+    let mut prev_seq = None;
+    for member in &full_group {
+        let Some(&seq) = cold_pos.get(member) else {
+            return false;
+        };
+        if prev_seq.is_some_and(|prev| seq <= prev) {
+            return false;
+        }
+        prev_seq = Some(seq);
+    }
+    true
+}
+
 /// The wave of the latest of the other `loops` each of the first `asked` reads
 /// from, through keys among `moved`, unless it is read from in turn.
 fn latest_upstream(
@@ -7998,6 +8284,20 @@ fn entry_weight(rank: u8) -> usize {
         32
     } else {
         1
+    }
+}
+
+/// Threshold and minimum chunk size for sharding one file's entries at `rank`
+/// across worker tasks.
+fn shard_min_for_rank(rank: u8) -> Option<(usize, usize)> {
+    if rank == DerivationKind::DynamicFieldWrite.rank() {
+        Some((32, 16))
+    } else if rank == DerivationKind::CallTarget.rank()
+        || rank == DerivationKind::CallSiteParam.rank()
+    {
+        Some((192, 128))
+    } else {
+        None
     }
 }
 
@@ -8194,6 +8494,11 @@ fn superstep_mode() -> SuperstepMode {
 fn check_settled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("GLUALS_CHECK_SETTLED").is_some())
+}
+
+fn check_standing() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GLUALS_CHECK_STANDING").is_some())
 }
 
 fn check_convergence() -> bool {
@@ -9117,7 +9422,7 @@ print(tuned{index})"
         let queued_and_waiting = [FILE, FILE + 1].map(|file| engine.has_work(FileId::new(file)));
 
         engine.worklist.pop_first();
-        engine.replacing(&[FileId::new(FILE + 1)]);
+        engine.replacing(&DbIndex::new(), &[FileId::new(FILE + 1)]);
         let emptied = [FILE, FILE + 1].map(|file| engine.has_work(FileId::new(file)));
 
         assert_eq!(
@@ -10067,7 +10372,9 @@ function holder.receiver:Use() end
             (
                 relay_run(Slice::Whole, false).digest,
                 relay_carried_then(|engine, files| engine.prioritise(&files[1..2])),
-                relay_carried_then(|engine, files| engine.replacing(&files[5..])),
+                relay_carried_then(|engine, files| {
+                    engine.replacing(&DbIndex::new(), &files[5..]);
+                }),
                 relay_carried_then(|engine, _| engine.serial_stage = true),
             )
         });

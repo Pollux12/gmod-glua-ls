@@ -211,7 +211,14 @@ fn check_decl_duplicate_field(
                     if context.is_cancelled() {
                         return Some(());
                     }
-                    if field_decl.member.get_file_id() == file_id {
+                    // Another file declaring the field with the same type is
+                    // a copy of the class, not a conflict.
+                    let conflicts = field_decls.iter().any(|other| {
+                        other.member.get_id() != field_decl.member.get_id()
+                            && (other.member.get_file_id() == file_id
+                                || other.typ != field_decl.typ)
+                    });
+                    if field_decl.member.get_file_id() == file_id && conflicts {
                         context.add_diagnostic(
                             DiagnosticCode::DuplicateDocField,
                             // TODO: narrow the range to the name instead of the whole ---@field

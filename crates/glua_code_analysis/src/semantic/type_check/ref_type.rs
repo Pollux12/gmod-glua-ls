@@ -16,9 +16,9 @@ use crate::{
 };
 
 use super::{
-    TypeCheckResult, check_general_type_compact, is_structural_method_member, is_sub_type_of,
-    member_is_required, sub_type::get_base_type_id, type_check_fail_reason::TypeCheckFailReason,
-    type_check_guard::TypeCheckGuard,
+    TypeCheckResult, check_general_type_compact, global_value_type, is_added_computed_member,
+    is_structural_method_member, is_sub_type_of, member_is_required, sub_type::get_base_type_id,
+    type_check_fail_reason::TypeCheckFailReason, type_check_guard::TypeCheckGuard,
 };
 
 const GMOD_NULL_TYPE_NAME: &str = "NULL";
@@ -75,17 +75,13 @@ pub fn check_ref_type_compact(
     {
         return Ok(());
     } else {
-        context
-            .db
-            .get_type_index()
-            .get_type_decl(source_id)
-            .ok_or(if context.detail {
-                TypeCheckFailReason::TypeNotMatchWithReason(
-                    format!("type `{name}` not found.", name = source_id.get_name()).to_string(),
-                )
-            } else {
-                TypeCheckFailReason::TypeNotMatch
-            })?
+        match context.db.get_type_index().get_type_decl(source_id) {
+            Some(type_decl) => type_decl,
+            // An undeclared expected type is reported at its annotation, so a
+            // diagnostic about a value treats it as unknown.
+            None if context.detail => return Ok(()),
+            None => return Err(TypeCheckFailReason::TypeNotMatch),
+        }
     };
 
     if type_decl.is_alias() {
@@ -102,7 +98,7 @@ pub fn check_ref_type_compact(
             // When alias origin is a union of integer constants (enum-like),
             // accept any integer value (may be a bitwise combination of flags)
             if result.is_err()
-                && is_all_integer_const_origin(&origin_type)
+                && is_integer_union(context, &origin_type)
                 && matches!(
                     compact_type,
                     LuaType::Integer | LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_)
@@ -349,6 +345,13 @@ fn check_ref_class(
                 if source_id == &base_type_id
                     || is_sub_type_of(context.db, &base_type_id, source_id)
                     || is_sub_type_of(context.db, source_id, &base_type_id)
+                    // An integer is a value of a class built on `number`.
+                    || (base_type_id == LuaTypeDeclId::global("integer")
+                        && is_sub_type_of(
+                            context.db,
+                            source_id,
+                            &LuaTypeDeclId::global("number"),
+                        ))
                 {
                     Ok(())
                 } else {
@@ -376,7 +379,8 @@ fn check_ref_type_compact_table_generic(
     };
     let mut checked_keys = HashSet::default();
     for source_member in source_members {
-        if !checked_keys.insert(source_member.key.clone())
+        if is_added_computed_member(context.db, &source_member)
+            || !checked_keys.insert(source_member.key.clone())
             || is_structural_method_member(source_member.feature)
         {
             continue;
@@ -433,13 +437,13 @@ fn check_ref_type_compact_table(
 
     let mut checked_keys = HashSet::default();
     for source_member in source_type_members {
+        if is_added_computed_member(context.db, &source_member)
+            || !checked_keys.insert(source_member.key.clone())
+            || is_structural_method_member(source_member.feature)
+        {
+            continue;
+        }
         let key = source_member.key;
-        if !checked_keys.insert(key.clone()) {
-            continue;
-        }
-        if is_structural_method_member(source_member.feature) {
-            continue;
-        }
 
         let mut source_member_type = source_member.typ;
         if let Some(LuaSemanticDeclId::Member(source_member_id)) =
@@ -540,13 +544,13 @@ fn check_ref_type_compact_object(
 
     let mut checked_keys = HashSet::default();
     for source_member in source_type_members {
+        if is_added_computed_member(context.db, &source_member)
+            || !checked_keys.insert(source_member.key.clone())
+            || is_structural_method_member(source_member.feature)
+        {
+            continue;
+        }
         let key = source_member.key;
-        if !checked_keys.insert(key.clone()) {
-            continue;
-        }
-        if is_structural_method_member(source_member.feature) {
-            continue;
-        }
         let property_owner_id = source_member.property_owner_id;
         let source_member_type = source_member.typ;
 
@@ -687,17 +691,18 @@ fn check_ref_type_compact_tuple(
 
 /// Checks if a type is a union consisting entirely of integer constants.
 /// Used for enum-like aliases where integer values may be bitwise combinations.
-fn is_all_integer_const_origin(origin_type: &LuaType) -> bool {
+fn is_integer_union(context: &TypeCheckContext, origin_type: &LuaType) -> bool {
+    let is_integer = |ty: &LuaType| {
+        let value = global_value_type(context, ty);
+        let ty = value.as_ref().unwrap_or(ty);
+        matches!(ty, LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_))
+            || is_integer_union(context, ty)
+    };
     match origin_type {
-        LuaType::Union(union_types) => union_types
-            .types()
-            .all(|t| matches!(t, LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_))),
+        LuaType::Union(union_types) => union_types.len() > 1 && union_types.types().all(is_integer),
         LuaType::MultiLineUnion(multi_union) => {
             let unions = multi_union.get_unions();
-            !unions.is_empty()
-                && unions.iter().all(|(t, _)| {
-                    matches!(t, LuaType::DocIntegerConst(_) | LuaType::IntegerConst(_))
-                })
+            unions.len() > 1 && unions.iter().all(|(t, _)| is_integer(t))
         }
         _ => false,
     }

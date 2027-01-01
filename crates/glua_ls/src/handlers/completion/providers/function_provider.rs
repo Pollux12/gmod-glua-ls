@@ -201,6 +201,14 @@ fn add_union_member_completion(
         let (name, description) = match union_sub_typ {
             LuaType::DocStringConst(s) => (to_enum_label(builder, s.as_str()), "string literal"),
             LuaType::DocIntegerConst(i) => (i.to_string(), "integer literal"),
+            LuaType::Call(ref call) if call.get_call_kind() == LuaAliasCallKind::GlobalValue => (
+                humanize_type(
+                    builder.semantic_model.get_db(),
+                    &union_sub_typ,
+                    RenderLevel::Simple,
+                ),
+                "global constant",
+            ),
             _ => {
                 dispatch_type(builder, union_sub_typ.clone(), &infer_guard.fork());
                 continue;
@@ -549,6 +557,14 @@ fn add_multi_line_union_member_completion(
         let (name, literal_description) = match union_sub_typ {
             LuaType::DocStringConst(s) => (to_enum_label(builder, s), "string literal"),
             LuaType::DocIntegerConst(i) => (i.to_string(), "integer literal"),
+            LuaType::Call(call) if call.get_call_kind() == LuaAliasCallKind::GlobalValue => (
+                humanize_type(
+                    builder.semantic_model.get_db(),
+                    union_sub_typ,
+                    RenderLevel::Simple,
+                ),
+                "global constant",
+            ),
             _ => {
                 dispatch_type(builder, union_sub_typ.clone(), &infer_guard.fork());
                 continue;

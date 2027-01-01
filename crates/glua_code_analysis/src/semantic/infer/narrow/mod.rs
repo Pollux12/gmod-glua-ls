@@ -22,10 +22,10 @@ pub(crate) use condition_flow::{
 };
 pub(crate) use get_type_at_cast_flow::apply_cast;
 pub use get_type_at_cast_flow::get_type_at_call_expr_inline_cast;
-pub(crate) use get_type_at_flow::type_returns_never;
 pub use get_type_at_flow::{
     explicit_param_string_default_reaches_flow, inferred_string_default_reaches_flow,
 };
+pub(crate) use get_type_at_flow::{realm_condition_never_holds, type_returns_never};
 use glua_parser::{
     LuaAstNode, LuaAstToken, LuaChunk, LuaClosureExpr, LuaExpr, LuaSyntaxId, LuaTokenKind,
 };
@@ -491,8 +491,13 @@ pub fn get_var_ref_type(
 
             if let Some(type_cache) = db.get_type_index().get_type_cache(&decl.get_id().into()) {
                 let typ = type_cache.as_type();
-                let should_fallback = typ.is_nil() || matches!(typ, LuaType::TableConst(_));
-                if should_fallback
+                if typ.is_nil()
+                    && let Some(stored) =
+                        get_type_at_flow::global_nil_placeholder_type(db, cache, var_ref_id)
+                {
+                    return Ok(stored);
+                }
+                if matches!(typ, LuaType::TableConst(_))
                     && let Ok(global_type) =
                         infer_global_type_cached(db, cache, None, decl.get_name())
                     && (global_type.is_custom_type()

@@ -82,7 +82,7 @@ impl LuaCallTarget {
             .chain(self.hook_callbacks.iter())
     }
 
-    fn signature_ids_mut(&mut self) -> impl Iterator<Item = &mut LuaSignatureId> {
+    pub(crate) fn signature_ids_mut(&mut self) -> impl Iterator<Item = &mut LuaSignatureId> {
         self.declared
             .iter_mut()
             .chain(self.inferred.iter_mut())

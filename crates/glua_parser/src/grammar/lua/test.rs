@@ -1416,4 +1416,17 @@ local y = 2
             .join()
             .expect("production-sized worker must not overflow when a retained red root drops");
     }
+
+    #[test]
+    fn goto_is_a_name_unless_a_label_follows() {
+        let tree = LuaParser::parse(
+            "local goto = {}\ngoto:help()\ngoto.x = 1\ngoto = 1\ngoto(1)\nt.goto = goto\n",
+            ParserConfig::default(),
+        );
+        assert!(tree.get_errors().is_empty(), "{:?}", tree.get_errors());
+
+        let tree = LuaParser::parse("goto done\n::done::\n", ParserConfig::default());
+        assert!(tree.get_errors().is_empty(), "{:?}", tree.get_errors());
+        assert!(format!("{:#?}", tree.get_red_root()).contains("GotoStat"));
+    }
 }

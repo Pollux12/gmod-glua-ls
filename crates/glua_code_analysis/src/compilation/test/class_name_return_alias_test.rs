@@ -407,3 +407,229 @@ mod conditional_class_name {
         ));
     }
 }
+
+#[cfg(test)]
+mod prefixed_class_name {
+    use crate::{DiagnosticCode, Emmyrc, VirtualWorkspace};
+
+    const BASE_PATH: &str = "lua/pace/panels.lua";
+    const BASE: &str = r#"
+        ---@class Panel
+        ---@class DTextEntry : Panel
+        function DTextEntry:GetValue() end
+
+        pace = {}
+        function pace.RegisterPanel(PANEL)
+            vgui.Register("pace_" .. PANEL.ClassName, PANEL, PANEL.Base)
+        end
+        function pace.CreatePanel(class_name, parent)
+            local pnl = vgui.Create("pace_" .. class_name, parent)
+            return pnl
+        end
+    "#;
+
+    const PROPERTIES_PATH: &str = "lua/pace/panels/properties.lua";
+    const PROPERTIES: &str = r#"
+        do
+            local PANEL = {}
+            PANEL.ClassName = "properties_number"
+            PANEL.Base = "DTextEntry"
+            pace.RegisterPanel(PANEL)
+        end
+        do
+            local PANEL = {}
+            PANEL.ClassName = "dialog_box"
+            PANEL.Base = "Panel"
+            function PANEL:Init() self.foreign = vgui.Create("DTextEntry", self) end
+            pace.RegisterPanel(PANEL)
+        end
+        local function VECTOR(ctor, type)
+            local PANEL = {}
+            PANEL.ClassName = "properties_" .. type
+            PANEL.Base = "Panel"
+            function PANEL:Init()
+                self.left = pace.CreatePanel("properties_number", self)
+            end
+            pace.RegisterPanel(PANEL)
+        end
+        VECTOR(Vector, "vector")
+        VECTOR(Angle, "angle")
+        VECTOR(Vector, GetHostName())
+    "#;
+
+    const PARTS_PATH: &str = "lua/pace/parts.lua";
+    const PARTS: &str = r#"
+        local start_value = pace.CreatePanel("properties_number")
+        local function swap_properties(property_type, success)
+            if success then
+                start_value = pace.CreatePanel("properties_" .. property_type)
+            end
+        end
+        local function setsingle(property_type)
+            if property_type == "vector" then
+                print(start_value.left:GetValue())
+            end
+        end
+        local function setmultiple(property_type)
+            setsingle(property_type)
+        end
+        local found_type = "number"
+        local function apply(value)
+            found_type = string.lower(type(value))
+            swap_properties(found_type, true)
+            setmultiple(found_type)
+        end
+        apply(Vector())
+    "#;
+
+    fn files() -> [(&'static str, &'static str); 3] {
+        [
+            (BASE_PATH, BASE),
+            (PROPERTIES_PATH, PROPERTIES),
+            (PARTS_PATH, PARTS),
+        ]
+    }
+
+    fn workspace() -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut emmyrc = Emmyrc::default();
+        emmyrc.gmod.enabled = true;
+        ws.update_emmyrc(emmyrc);
+        ws.def_gmod_call_arg_builtins();
+        ws.def_files(files().to_vec());
+        ws
+    }
+
+    fn reads_nil(ws: &mut VirtualWorkspace, code: &str) -> bool {
+        !ws.check_file_for(
+            DiagnosticCode::UncheckedNilAccess,
+            "lua/pace/probe.lua",
+            code,
+        )
+    }
+
+    #[test]
+    fn captured_panel_created_by_prefixed_name_has_the_fields_of_its_candidates() {
+        for code in [
+            DiagnosticCode::UncheckedNilAccess,
+            DiagnosticCode::UndefinedField,
+        ] {
+            assert!(
+                workspace().check_file_for(code, PARTS_PATH, PARTS),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_registers_one_panel_per_literal_call() {
+        let mut ws = workspace();
+        for name in ["vector", "angle"] {
+            let code = format!(
+                "local pnl = pace.CreatePanel(\"properties_{name}\") print(pnl.left:GetValue())"
+            );
+            assert!(!reads_nil(&mut ws, &code), "{name}");
+        }
+        let db = ws.analysis.compilation.get_db();
+        assert_eq!(
+            db.get_gmod_class_metadata_index()
+                .vgui_panel_names_with_prefix("pace_properties_"),
+            [
+                "pace_properties_angle",
+                "pace_properties_number",
+                "pace_properties_vector",
+            ]
+        );
+    }
+
+    #[test]
+    fn prefixed_name_offers_only_the_panels_it_can_name() {
+        let mut ws = workspace();
+        let read = |name: &str, field: &str| {
+            format!(
+                "local function make(kind) local pnl = pace.CreatePanel({name}) print(pnl.{field}:GetValue()) end make(GetHostName())"
+            )
+        };
+        assert!(!reads_nil(
+            &mut ws,
+            &read("\"properties_\" .. kind", "left")
+        ));
+        assert!(reads_nil(
+            &mut ws,
+            &read("\"properties_\" .. kind", "foreign")
+        ));
+        assert!(reads_nil(
+            &mut ws,
+            &read("\"properties_\" .. kind", "missing")
+        ));
+        assert!(reads_nil(&mut ws, &read("\"dialog_\" .. kind", "left")));
+        assert!(reads_nil(&mut ws, &read("\"properties_number\"", "left")));
+    }
+
+    #[test]
+    fn a_reassigned_helper_parameter_registers_nothing() {
+        let mut ws = workspace();
+        let reassigned = PROPERTIES.replace("local PANEL = {}\n            PANEL.ClassName = \"properties_\" .. type", "type = GetHostName()\n            local PANEL = {}\n            PANEL.ClassName = \"properties_\" .. type");
+        assert_ne!(reassigned, PROPERTIES);
+        ws.def_file(PROPERTIES_PATH, &reassigned);
+        let db = ws.analysis.compilation.get_db();
+        assert_eq!(
+            db.get_gmod_class_metadata_index()
+                .vgui_panel_names_with_prefix("pace_properties_"),
+            ["pace_properties_number"]
+        );
+    }
+
+    #[test]
+    fn candidates_follow_registrations_removed_and_restored() {
+        let mut ws = workspace();
+        let uri = ws.virtual_url_generator.new_uri(PROPERTIES_PATH);
+        let parts = ws
+            .analysis
+            .get_file_id(&ws.virtual_url_generator.new_uri(PARTS_PATH))
+            .expect("parts file");
+        let without_calls = PROPERTIES
+            .replace("VECTOR(Vector, \"vector\")", "")
+            .replace("VECTOR(Angle, \"angle\")", "");
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UncheckedNilAccess);
+        let mut reports = |text: Option<&str>| {
+            ws.analysis
+                .update_file_by_uri(&uri, text.map(str::to_string));
+            ws.analysis
+                .diagnose_file(parts, tokio_util::sync::CancellationToken::new())
+                .unwrap_or_default()
+                .len()
+        };
+        assert_eq!(reports(Some(PROPERTIES)), 0);
+        assert_eq!(reports(Some(&without_calls)), 1);
+        assert_eq!(reports(Some(PROPERTIES)), 0);
+        reports(None);
+        assert_eq!(reports(Some(PROPERTIES)), 0);
+    }
+
+    #[test]
+    fn candidates_settle_independent_of_schedule() {
+        const ANNOTATIONS: &str = r#"
+            ---@meta
+            vgui = {}
+            ---@generic T : Panel
+            ---@[call_arg("gmod.vgui_panel", "reference")]
+            ---@param classname `T`
+            ---@param parent? Panel
+            ---@return (instance) T?
+            function vgui.Create(classname, parent) end
+            ---@[call_arg("gmod.vgui_panel", "define")]
+            ---@param name string
+            ---@[call_arg("gmod.vgui_panel", "table")]
+            ---@param panel table
+            ---@[call_arg("gmod.vgui_panel", "base")]
+            ---@param base string
+            function vgui.Register(name, panel, base) end
+        "#;
+        let mut files = vec![("annotations/vgui.lua", ANNOTATIONS)];
+        files.extend(self::files());
+        crate::compilation::test::schedule_order_test::test::assert_schedule_independent(&files);
+    }
+}

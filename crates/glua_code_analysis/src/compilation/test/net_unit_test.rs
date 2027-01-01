@@ -120,9 +120,8 @@ end
 ";
     const SENDER_CALLS_TEXT: &str = "SendA()\nSendB()\nSendC()\n";
 
-    /// A change to one helper's payload re-runs the flows of the calls into
-    /// that helper alone: the edited file's seven calls run again, and of the
-    /// three calls into it one does.
+    /// A change to one helper's payload re-runs only that helper and the flows
+    /// of the calls into it.
     #[test]
     fn editing_one_helper_re_runs_only_the_flows_of_the_calls_into_it() {
         let wider = SENDERS_TEXT.replace(
@@ -144,7 +143,7 @@ end
         let mut cold = gmod_workspace();
         cold.def_files(vec![(SENDERS, &wider), (SENDER_CALLS, SENDER_CALLS_TEXT)]);
 
-        assert_eq!((net_flows, net_helpers), (1 + 1, 3));
+        assert_eq!((net_flows, net_helpers), (1 + 1, 1));
         assert_eq!(ws.settled_digest(), cold.settled_digest());
         assert!(ws.stale_derivations().is_empty());
     }

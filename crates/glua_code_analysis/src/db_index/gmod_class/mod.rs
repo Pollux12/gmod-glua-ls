@@ -46,6 +46,9 @@ impl GmodScriptedClassCallKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GmodClassCallLiteral {
     String(String),
+    /// The strings the calls of the enclosing local function give the value,
+    /// in source order.
+    Strings(Vec<String>),
     Integer(i64),
     Unsigned(u64),
     Float(f64),
@@ -59,6 +62,7 @@ impl std::hash::Hash for GmodClassCallLiteral {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::String(value) | Self::NameRef(value) => value.hash(state),
+            Self::Strings(values) => values.hash(state),
             Self::Integer(value) => value.hash(state),
             Self::Unsigned(value) => value.hash(state),
             Self::Float(value) => value.to_bits().hash(state),
@@ -405,6 +409,45 @@ pub struct GmodVguiFileRelations {
     pub calls: Vec<GmodVguiResolvedParentCall>,
 }
 
+/// The methods that parent the panel they are passed to one the files agree
+/// on, by owner and method name.
+#[derive(Debug, Clone, Default)]
+pub struct VguiForwardingParents {
+    parents: HashMap<(LuaTypeDeclId, String), Vec<LuaTypeDeclId>>,
+    /// The names of the methods, sorted.
+    method_names: Vec<String>,
+    fingerprint: Fingerprint,
+}
+
+impl VguiForwardingParents {
+    pub fn new(parents: HashMap<(LuaTypeDeclId, String), Vec<LuaTypeDeclId>>) -> Self {
+        let mut method_names = parents
+            .keys()
+            .map(|(_, method_name)| method_name.clone())
+            .collect::<Vec<_>>();
+        method_names.sort_unstable();
+        method_names.dedup();
+        let fingerprint = parents
+            .iter()
+            .map(|entry| derivation::fingerprint_of(&entry))
+            .fold(derivation::ABSENT, Fingerprint::wrapping_add);
+        Self {
+            parents,
+            method_names,
+            fingerprint,
+        }
+    }
+
+    pub fn get(&self, key: &(LuaTypeDeclId, String)) -> Option<&[LuaTypeDeclId]> {
+        self.parents.get(key).map(Vec::as_slice)
+    }
+
+    /// The names of the methods, sorted.
+    pub fn method_names(&self) -> &[String] {
+        &self.method_names
+    }
+}
+
 impl GmodScriptedClassFileMetadata {
     fn calls_by_kind_mut(
         &mut self,
@@ -436,6 +479,8 @@ pub struct GmodClassMetadataIndex {
     /// The set of files whose metadata has vgui parent calls.
     vgui_parent_call_files: derivation::SetFingerprint,
     vgui_panels: CowShards<String, Vec<VguiPanelDefinition>>,
+    /// The name of every definition in `vgui_panels`, once per definition.
+    vgui_panel_names: derivation::SetFingerprint,
     vgui_panel_parent_chains: CowCell<HashMap<LuaTypeDeclId, Vec<LuaTypeDeclId>>>,
     incomplete_vgui_panel_parent_chains: CowCell<HashSet<LuaTypeDeclId>>,
     /// Incremental multiset fingerprint, per panel/skin name, of the
@@ -443,6 +488,7 @@ pub struct GmodClassMetadataIndex {
     meta_fingerprints: CowShards<SmolStr, Fingerprint>,
     /// What each file's own vgui parent calls resolve to.
     vgui_file_relations: CowShards<FileId, std::sync::Arc<GmodVguiFileRelations>>,
+    vgui_forwarding_parents: CowCell<VguiForwardingParents>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -458,10 +504,12 @@ impl GmodClassMetadataIndex {
             file_metadata: Default::default(),
             vgui_parent_call_files: derivation::SetFingerprint::default(),
             vgui_panels: Default::default(),
+            vgui_panel_names: derivation::SetFingerprint::default(),
             vgui_panel_parent_chains: Default::default(),
             incomplete_vgui_panel_parent_chains: Default::default(),
             meta_fingerprints: Default::default(),
             vgui_file_relations: Default::default(),
+            vgui_forwarding_parents: Default::default(),
         }
     }
 
@@ -471,15 +519,17 @@ impl GmodClassMetadataIndex {
         kind: GmodScriptedClassCallKind,
         call: &GmodScriptedClassCallMetadata,
     ) -> Vec<SmolStr> {
-        let (define_arg_index, cached_name) = match kind {
+        let (define_arg_index, cached_names) = match kind {
             GmodScriptedClassCallKind::VguiRegister
             | GmodScriptedClassCallKind::DermaDefineControl => (
                 call.vgui_panel_define_arg_idx(),
-                Self::maybe_extract_vgui_panel(kind, call).map(|(name, _)| name),
+                Self::extract_vgui_panels(kind, call).0,
             ),
             GmodScriptedClassCallKind::DermaDefineSkin => (
                 call.derma_skin_define_arg_idx(),
-                Self::extract_non_empty_string_arg(call, call.derma_skin_define_arg_idx()),
+                Self::extract_non_empty_string_arg(call, call.derma_skin_define_arg_idx())
+                    .into_iter()
+                    .collect(),
             ),
             _ => return Vec::new(),
         };
@@ -489,10 +539,10 @@ impl GmodClassMetadataIndex {
         {
             names.push(SmolStr::new(name));
         }
-        if let Some(name) = cached_name
-            && !names.iter().any(|existing| existing.as_str() == name)
-        {
-            names.push(SmolStr::new(name));
+        for name in cached_names {
+            if !names.iter().any(|existing| existing.as_str() == name) {
+                names.push(SmolStr::new(name));
+            }
         }
         names
     }
@@ -587,9 +637,11 @@ impl GmodClassMetadataIndex {
                 derivation::fingerprint_of(&calls.collect::<Vec<_>>())
             }
             FactKey::VguiParentCallFiles => self.vgui_parent_call_files.get(),
+            FactKey::VguiPanelNames => self.vgui_panel_names.get(),
             FactKey::VguiRelations(file_id) => {
                 derivation::fingerprint_opt(self.vgui_file_relations.get(file_id))
             }
+            FactKey::VguiForwardingParents => self.vgui_forwarding_parents.fingerprint,
             FactKey::VguiChain(type_id) => {
                 let chain = self.vgui_panel_parent_chains.get(type_id);
                 let incomplete = self.incomplete_vgui_panel_parent_chains.contains(type_id);
@@ -633,45 +685,50 @@ impl GmodClassMetadataIndex {
             .and_then(Self::extract_non_empty_string_literal)
     }
 
-    fn maybe_extract_vgui_panel(
+    /// The panels a call registers and the base it gives them.
+    fn extract_vgui_panels(
         kind: GmodScriptedClassCallKind,
         call_metadata: &GmodScriptedClassCallMetadata,
-    ) -> Option<(String, Option<String>)> {
+    ) -> (Vec<String>, Option<String>) {
         let default_base_arg_index = match kind {
             GmodScriptedClassCallKind::VguiRegister => Some(2),
             GmodScriptedClassCallKind::DermaDefineControl => Some(3),
             _ => None,
         };
 
-        let define_arg_index = call_metadata.vgui_panel_define_arg_idx();
+        let define_source = call_metadata.vgui_panel_define_arg_source();
         let base_arg_source = call_metadata.vgui_panel_base_arg_source(default_base_arg_index);
 
-        let panel_name = Self::extract_non_empty_string_arg(call_metadata, define_arg_index)?;
+        let panel_names = match call_metadata.value_for_arg_source(&define_source) {
+            Some(GmodClassCallLiteral::String(name)) if !name.is_empty() => vec![name.clone()],
+            Some(GmodClassCallLiteral::Strings(names)) => names.clone(),
+            _ => Vec::new(),
+        };
         let base_name = base_arg_source
             .as_ref()
             .and_then(|source| Self::extract_non_empty_string_arg_source(call_metadata, source));
-        Some((panel_name, base_name))
+        (panel_names, base_name)
     }
 
     fn insert_vgui_panel_from_call(
-        vgui_panels: &mut CowShards<String, Vec<VguiPanelDefinition>>,
+        &mut self,
         file_id: FileId,
         kind: GmodScriptedClassCallKind,
         call_metadata: &GmodScriptedClassCallMetadata,
     ) {
-        let Some((panel_name, base_name)) = Self::maybe_extract_vgui_panel(kind, call_metadata)
-        else {
-            return;
-        };
-
-        vgui_panels
-            .entry(panel_name)
-            .or_default()
-            .push(VguiPanelDefinition {
-                file_id,
-                range_start: call_metadata.syntax_id.get_range().start(),
-                base_name,
-            });
+        let (panel_names, base_name) = Self::extract_vgui_panels(kind, call_metadata);
+        for panel_name in panel_names {
+            derivation::note_write(|| FactKey::VguiPanelNames);
+            self.vgui_panel_names.insert(panel_name.as_str());
+            self.vgui_panels
+                .entry(panel_name)
+                .or_default()
+                .push(VguiPanelDefinition {
+                    file_id,
+                    range_start: call_metadata.syntax_id.get_range().start(),
+                    base_name: base_name.clone(),
+                });
+        }
     }
 
     fn update_vgui_panels_from_call(
@@ -684,7 +741,7 @@ impl GmodClassMetadataIndex {
             kind,
             GmodScriptedClassCallKind::VguiRegister | GmodScriptedClassCallKind::DermaDefineControl
         ) {
-            Self::insert_vgui_panel_from_call(&mut self.vgui_panels, file_id, kind, call_metadata);
+            self.insert_vgui_panel_from_call(file_id, kind, call_metadata);
         }
     }
 
@@ -710,7 +767,15 @@ impl GmodClassMetadataIndex {
         kind: GmodScriptedClassCallKind,
         metadata: &GmodScriptedClassCallMetadata,
     ) {
-        if let Some((panel_name, _)) = Self::maybe_extract_vgui_panel(kind, metadata) {
+        if !matches!(
+            kind,
+            GmodScriptedClassCallKind::VguiRegister | GmodScriptedClassCallKind::DermaDefineControl
+        ) {
+            return;
+        }
+        for panel_name in Self::extract_vgui_panels(kind, metadata).0 {
+            derivation::note_write(|| FactKey::VguiPanelNames);
+            self.vgui_panel_names.remove(panel_name.as_str());
             Self::remove_cached_entry(
                 &mut self.vgui_panels,
                 &panel_name,
@@ -882,6 +947,18 @@ impl GmodClassMetadataIndex {
         if self.vgui_file_relations.remove(&file_id).is_some() {
             derivation::note_write(|| FactKey::VguiRelations(file_id));
         }
+    }
+
+    /// Stores the methods that parent what they are passed.
+    pub fn set_vgui_forwarding_parents(&mut self, parents: VguiForwardingParents) {
+        derivation::note_write(|| FactKey::VguiForwardingParents);
+        self.vgui_forwarding_parents = parents.into();
+    }
+
+    /// The methods that parent what they are passed.
+    pub fn vgui_forwarding_parents(&self) -> &VguiForwardingParents {
+        derivation::note_read(|| FactKey::VguiForwardingParents);
+        &self.vgui_forwarding_parents
     }
 
     /// Replaces the parent chains with those `relations` agree on. A child
@@ -1069,6 +1146,19 @@ impl GmodClassMetadataIndex {
         self.vgui_panels.contains_key(name)
     }
 
+    /// The registered panels whose name starts with `prefix`, sorted.
+    pub fn vgui_panel_names_with_prefix(&self, prefix: &str) -> Vec<SmolStr> {
+        derivation::note_read(|| FactKey::VguiPanelNames);
+        let mut names = self
+            .vgui_panels
+            .keys()
+            .filter(|name| name.starts_with(prefix))
+            .map(SmolStr::new)
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    }
+
     /// The base of `name`'s first registration in [`Vfs::file_order_key`]
     /// order: `None` when no file registers it, `Some(None)` when that
     /// registration names no base.
@@ -1105,6 +1195,8 @@ impl LuaIndex for GmodClassMetadataIndex {
             derivation::note_write(|| FactKey::VguiRelations(*file_id));
         }
         self.vgui_file_relations.clear();
+        derivation::note_write(|| FactKey::VguiForwardingParents);
+        self.vgui_forwarding_parents = Default::default();
         self.clear_metadata();
     }
 }
@@ -1155,6 +1247,7 @@ impl GmodClassMetadataIndex {
             derivation::note_write(|| FactKey::GmodClassFile(*file_id));
         }
         derivation::note_write(|| FactKey::VguiParentCallFiles);
+        derivation::note_write(|| FactKey::VguiPanelNames);
         for type_id in self
             .vgui_panel_parent_chains
             .keys()
@@ -1169,6 +1262,7 @@ impl GmodClassMetadataIndex {
         self.file_metadata.clear();
         self.vgui_parent_call_files = derivation::SetFingerprint::default();
         self.vgui_panels.clear();
+        self.vgui_panel_names = derivation::SetFingerprint::default();
         self.vgui_panel_parent_chains.clear();
         self.incomplete_vgui_panel_parent_chains.clear();
     }
@@ -1441,8 +1535,10 @@ crate::db_index::cow_shards::task_fork_fields!(GmodClassMetadataIndex {
     file_metadata,
     vgui_parent_call_files,
     vgui_panels => crate::db_index::cow_shards::merge_list,
+    vgui_panel_names,
     vgui_panel_parent_chains,
     incomplete_vgui_panel_parent_chains,
     meta_fingerprints => crate::db_index::cow_shards::merge_sum,
     vgui_file_relations,
+    vgui_forwarding_parents,
 } by_field);

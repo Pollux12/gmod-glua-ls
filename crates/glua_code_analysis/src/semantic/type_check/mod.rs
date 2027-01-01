@@ -23,7 +23,8 @@ pub use type_check_fail_reason::TypeCheckFailReason;
 use type_check_guard::TypeCheckGuard;
 
 use crate::{
-    FileId, LuaMemberFeature, LuaMemberId, LuaSemanticDeclId, LuaTypeFact, LuaUnionType,
+    FileId, LuaAliasCallKind, LuaMemberFeature, LuaMemberId, LuaSemanticDeclId, LuaTypeFact,
+    LuaUnionType,
     db_index::{DbIndex, LuaType},
     semantic::type_check::type_check_context::TypeCheckContext,
 };
@@ -47,6 +48,13 @@ fn is_assignment_added_member(db: &DbIndex, property_owner_id: Option<&LuaSemant
     db.get_member_index()
         .get_member(member_id)
         .is_some_and(crate::LuaMember::is_assignment_define)
+}
+
+/// A computed key some write adds to a class, as in `Meta[name] = fn`, names no
+/// member the class can require or type.
+fn is_added_computed_member(db: &DbIndex, member: &crate::LuaMemberInfo) -> bool {
+    matches!(member.key, crate::LuaMemberKey::ExprType(_))
+        && is_assignment_added_member(db, member.property_owner_id.as_ref())
 }
 
 /// Whether a literal that omits this member fails to satisfy the type.
@@ -148,6 +156,18 @@ fn check_general_type_compact(
     compact_type: &LuaType,
     check_guard: TypeCheckGuard,
 ) -> TypeCheckResult {
+    if let Some(value) = global_value_type(context, compact_type) {
+        return check_general_type_compact(context, source, &value, check_guard.next_level()?);
+    }
+    if let Some(value) = global_value_type(context, source) {
+        return check_general_type_compact(
+            context,
+            &value,
+            compact_type,
+            check_guard.next_level()?,
+        );
+    }
+
     if is_like_any(compact_type) {
         return Ok(());
     }
@@ -386,6 +406,53 @@ fn fast_eq_check(a: &LuaType, b: &LuaType) -> bool {
         }
         _ => false,
     }
+}
+
+/// The literal type of a [`LuaAliasCallKind::GlobalValue`] member, or `any` when
+/// the global is not a known literal.
+fn global_value_type(context: &TypeCheckContext, typ: &LuaType) -> Option<LuaType> {
+    let LuaType::Call(call) = typ else {
+        return None;
+    };
+    if call.get_call_kind() != LuaAliasCallKind::GlobalValue {
+        return None;
+    }
+    let Some(LuaType::DocStringConst(name)) = call.get_operands().first() else {
+        return None;
+    };
+
+    let mut values = Vec::new();
+    let db = context.db;
+    let modules = db.get_module_index();
+    let workspace = context
+        .file_id
+        .and_then(|id| modules.get_workspace_id(id))
+        .unwrap_or(crate::WorkspaceId::MAIN);
+    let Some(decl_ids) = db
+        .get_global_index()
+        .get_global_decl_ids_in_workspace(name, modules, workspace)
+    else {
+        return Some(LuaType::Any);
+    };
+    for decl_id in decl_ids {
+        let Some(type_cache) = db.get_type_index().get_type_cache(&decl_id.into()) else {
+            return Some(LuaType::Any);
+        };
+        values.push(match type_cache.as_type() {
+            LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
+                LuaType::DocIntegerConst(*value)
+            }
+            LuaType::StringConst(value) | LuaType::DocStringConst(value) => {
+                LuaType::DocStringConst(value.clone())
+            }
+            LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => {
+                LuaType::DocBooleanConst(*value)
+            }
+            _ => return Some(LuaType::Any),
+        });
+    }
+
+    Some(LuaType::from_vec(values))
 }
 
 fn escape_type(db: &DbIndex, typ: &LuaType) -> Option<LuaType> {

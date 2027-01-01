@@ -76,8 +76,12 @@ pub fn infer_setmetatable_call(
                 return infer_expr(db, cache, basic_table);
             }
 
-            if is_index && let Some(range) = resolve_table_backing_range(db, cache, &basic_table) {
-                return Ok(indexed_table(meta_type, range, LuaInstanceKind::Shared));
+            if let Some(range) = resolve_table_backing_range(db, cache, &basic_table) {
+                return Ok(if is_index {
+                    indexed_table(meta_type, range, LuaInstanceKind::Shared)
+                } else {
+                    LuaType::TableConst(range)
+                });
             }
 
             Ok(meta_type)

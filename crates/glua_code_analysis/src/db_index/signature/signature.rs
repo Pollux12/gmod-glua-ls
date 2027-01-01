@@ -271,7 +271,7 @@ pub enum IndexSourceRoot {
 }
 
 /// A call whose result the function returns and which is handed some of the
-/// function's parameters unchanged. Whether one of them reaches a `` `T` ``
+/// function's parameters, optionally prefixed by a literal. Whether one of them reaches a `` `T` ``
 /// parameter of the callee is decided at each call site, so a call passing a
 /// class name returns what the callee returns for it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -279,9 +279,8 @@ pub struct LuaClassNameReturnAlias {
     /// The call, relative to the function's start so a shift of its file
     /// leaves the fact unchanged.
     pub create_call: TextRange,
-    /// `(parameter, argument)` pairs: the call's argument `argument` is the
-    /// function's parameter `parameter`, never reassigned before the return.
-    pub forwarded: Vec<(usize, usize)>,
+    /// Parameter index, forwarded argument index and literal class name prefix.
+    pub forwarded: Vec<(usize, usize, SmolStr)>,
     /// A method call on the created value that is returned in its place; it
     /// keeps the created type only when the method returns its receiver.
     /// Relative to the function's start like `create_call`.
@@ -1135,6 +1134,95 @@ impl LuaSignature {
             lost: false,
             changed: true,
         }
+    }
+}
+
+impl LuaSignature {
+    /// The signature of `from`, which moved to `to`, with every identity and
+    /// place of `remap`'s file it names moved, if all of them stand.
+    pub(crate) fn carried(
+        mut self,
+        from: LuaSignatureId,
+        to: LuaSignatureId,
+        remap: &crate::FileRemap,
+    ) -> Option<Self> {
+        if self.remap_payload_types(remap).lost {
+            return None;
+        }
+        if from.get_file_id() == remap.file_id
+            && let Some(facts) = &mut self.facts
+        {
+            facts.carry_places(&PlacesIn { from, to, remap })?;
+        }
+        Some(self)
+    }
+}
+
+/// Moves the places a function's facts name relative to its start, which moved
+/// with it.
+struct PlacesIn<'a> {
+    from: LuaSignatureId,
+    to: LuaSignatureId,
+    remap: &'a crate::FileRemap,
+}
+
+impl PlacesIn<'_> {
+    /// The place in the old text `offset` names.
+    fn old_position(&self, offset: i64) -> Option<TextSize> {
+        let position = i64::from(u32::from(self.from.position)) + offset;
+        u32::try_from(position).ok().map(TextSize::new)
+    }
+
+    /// The offset that names `position` of the new text.
+    fn new_offset(&self, position: TextSize) -> i64 {
+        i64::from(u32::from(position)) - i64::from(u32::from(self.to.position))
+    }
+
+    fn range(&self, range: TextRange) -> Option<TextRange> {
+        let old = range + self.from.position;
+        let new = self.remap.range(self.from.file_id, old).moved()?;
+        new.checked_sub(self.to.position)
+    }
+}
+
+impl SignatureFacts {
+    fn carry_places(&mut self, places: &PlacesIn) -> Option<()> {
+        if let Some(alias) = &mut self.class_name_param_return_alias {
+            alias.create_call = places.range(alias.create_call)?;
+            if let Some(call) = &mut alias.receiver_call {
+                *call = places.range(*call)?;
+            }
+        }
+        if let Some(alias) = &mut self.instance_return_alias {
+            if let Some(table) = &mut alias.table {
+                *table = places.range(*table)?;
+            }
+            if let LuaInstanceMetatable::Upvalue {
+                table_offset,
+                table_len,
+            } = &mut alias.metatable
+            {
+                let start = places.old_position(*table_offset)?;
+                let old = TextRange::at(start, TextSize::new(*table_len));
+                let new = places.remap.range(places.from.file_id, old).moved()?;
+                *table_offset = places.new_offset(new.start());
+                *table_len = new.len().into();
+            }
+        }
+        if let Some(summary) = &mut self.index_function_summary {
+            let walks = summary.parent_walks.iter_mut().map(|walk| &mut walk.start);
+            for source in summary.sources.iter_mut().chain(walks) {
+                if let IndexSourceRoot::LocalDecl { offset } = &mut source.root {
+                    let old = places.old_position(*offset)?;
+                    let new = places.remap.pos(places.from.file_id, old).moved()?;
+                    *offset = places.new_offset(new);
+                }
+            }
+        }
+        for value in &mut self.fresh_returned_values {
+            *value = places.range(*value)?;
+        }
+        Some(())
     }
 }
 

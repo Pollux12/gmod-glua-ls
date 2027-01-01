@@ -439,6 +439,12 @@ fn humanize_call_type(db: &DbIndex, inner: &LuaAliasCallType, level: RenderLevel
         LuaAliasCallKind::RawGet => "rawget",
         LuaAliasCallKind::Merge => "Merge",
         LuaAliasCallKind::Split => "split",
+        LuaAliasCallKind::GlobalValue => {
+            return match inner.get_operands().first() {
+                Some(LuaType::DocStringConst(name)) => name.to_string(),
+                _ => String::new(),
+            };
+        }
     };
     let operands = inner
         .get_operands()

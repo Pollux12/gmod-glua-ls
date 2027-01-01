@@ -826,7 +826,9 @@ impl<'a> DiagnosticContext<'a> {
     fn should_report_diagnostic(&self, code: &DiagnosticCode, range: &TextRange) -> bool {
         let diagnostic_index = self.get_db().get_diagnostic_index();
 
-        !diagnostic_index.is_file_diagnostic_code_disabled(&self.get_file_id(), code, range)
+        let file_id = self.get_file_id();
+        !std::iter::successors(Some(*code), |code| code.broader_code())
+            .any(|code| diagnostic_index.is_file_diagnostic_code_disabled(&file_id, &code, range))
     }
 
     fn get_severity(&self, code: DiagnosticCode) -> Option<DiagnosticSeverity> {
@@ -908,8 +910,17 @@ impl<'a> DiagnosticContext<'a> {
             return false;
         }
 
+        let broader = code.broader_code();
+        if broader.is_some_and(|broader| diagnostic_index.is_file_disabled(&file_id, &broader)) {
+            return false;
+        }
+
         if self.config.workspace_enabled.contains(code) {
             return true;
+        }
+
+        if broader.is_some_and(|broader| self.config.workspace_disabled.contains(&broader)) {
+            return false;
         }
 
         is_code_default_enable(code, self.config.level)
@@ -1361,6 +1372,68 @@ fn reads_guessed_param(semantic_model: &SemanticModel, expr: &LuaExpr) -> bool {
         && inference_trust::param_read_rests_on_declaration(semantic_model, expr, decl)
 }
 
+/// Whether what `expr` holds of a type `expected` rejects comes from a guessed parameter: read
+/// directly, behind a fallback `expected` accepts, or out of a field holding nothing else.
+fn mismatch_rests_on_guessed_param(
+    semantic_model: &SemanticModel,
+    expected: &LuaType,
+    expr: &LuaExpr,
+) -> bool {
+    match expr {
+        LuaExpr::ParenExpr(paren) => paren
+            .get_expr()
+            .is_some_and(|inner| mismatch_rests_on_guessed_param(semantic_model, expected, &inner)),
+        LuaExpr::BinaryExpr(binary)
+            if binary
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == BinaryOperator::OpOr) =>
+        {
+            binary.get_exprs().is_some_and(|(value, fallback)| {
+                mismatch_rests_on_guessed_param(semantic_model, expected, &value)
+                    && semantic_model
+                        .infer_expr(fallback)
+                        .is_ok_and(|typ| semantic_model.type_check(expected, &typ).is_ok())
+            })
+        }
+        LuaExpr::IndexExpr(index) => field_holds_guessed_param(semantic_model, index),
+        _ => reads_guessed_param(semantic_model, expr),
+    }
+}
+
+/// Whether every value written to the field `index` reads, clearing it aside, is a guessed
+/// parameter of this file.
+fn field_holds_guessed_param(semantic_model: &SemanticModel, index: &LuaIndexExpr) -> bool {
+    let db = semantic_model.get_db();
+    let Some(LuaSemanticDeclId::Member(member_id)) = semantic_model.find_decl(
+        index.syntax().clone().into(),
+        crate::semantic::SemanticDeclLevel::NoTrace,
+    ) else {
+        return false;
+    };
+    let member_index = db.get_member_index();
+    let Some((owner, member)) = member_index
+        .get_current_owner(&member_id)
+        .zip(member_index.get_member(&member_id))
+    else {
+        return false;
+    };
+    let mut written = member_index
+        .get_members_for_owner_key(owner, member.get_key())
+        .into_iter()
+        .filter(|writer| {
+            !db.get_type_index()
+                .get_type_cache(&writer.get_id().into())
+                .is_some_and(|cache| cache.as_type().is_nil())
+        })
+        .peekable();
+    written.peek().is_some()
+        && written.all(|writer| {
+            writer.get_file_id() == semantic_model.get_file_id()
+                && crate::semantic::get_member_value_expr(db, writer.get_id())
+                    .is_some_and(|value| reads_guessed_param(semantic_model, &value))
+        })
+}
+
 pub fn should_suppress_inferred_value_mismatch(
     semantic_model: &SemanticModel,
     expected_type: &LuaType,
@@ -1370,7 +1443,7 @@ pub fn should_suppress_inferred_value_mismatch(
     if semantic_model.get_emmyrc().strict.inferred_type_mismatch {
         return false;
     }
-    if reads_guessed_param(semantic_model, actual_expr) {
+    if mismatch_rests_on_guessed_param(semantic_model, expected_type, actual_expr) {
         return true;
     }
     if !expr_has_inferred_type(semantic_model, actual_expr) {

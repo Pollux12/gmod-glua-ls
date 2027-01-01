@@ -2598,4 +2598,92 @@ end
             "#,
         ));
     }
+
+    #[test]
+    fn factory_keeps_its_own_fields_when_an_alternative_returns_another_table() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = r#"
+            local function copy() return { unrelated = true } end
+            local META = {}
+            META.__index = META
+            function META:Tick() print(self.parts, self.unrelated) end
+            function Template(base)
+                local builder
+                if base then builder = copy() else builder = { parts = {} } end
+                return setmetatable(builder, META), builder.parts
+            end
+        "#;
+        let file = ws.def_file("lua/autorun/template.lua", source);
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedField);
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap_or_default();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("unrelated"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_reassigned_factory_local_keeps_its_literals_fields_on_self() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = r#"
+            ---@param source table
+            ---@return table
+            function Duplicate(source) end
+            local META = {}
+            META.__index = META
+            function META:Tick() print(self.parts, self.missing) end
+            function Template(base)
+                local builder
+                if base then builder = Duplicate(base) else builder = { parts = {} } builder.parts.owner = builder end
+                return setmetatable(builder, META)
+            end
+            function Configured()
+                local conf = { parts = {} }
+                conf = setmetatable(conf, META)
+                return conf
+            end
+            "#;
+        let file = ws.def_file("lua/autorun/template.lua", source);
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedField);
+        let messages = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["Undefined field `missing`. "]);
+    }
+
+    #[test]
+    fn a_metatable_picked_by_a_computed_key_leaves_methods_open() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedMethod,
+            r#"
+            local registry = {}
+            registry.size = { StoreState = function() end }
+            local function mutate(owner, class)
+                local mutator = setmetatable({ Owner = owner }, registry[class])
+                mutator:StoreState()
+            end
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedMethod,
+            r#"
+            local meta = { __index = { Known = function() end } }
+            local object = setmetatable({ Owner = 1 }, meta)
+            object:StoreState()
+            "#,
+        ));
+    }
 }

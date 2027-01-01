@@ -56,6 +56,45 @@ mod test {
     }
 
     #[test]
+    fn compiled_directory_inherits_forwarded_fields_only_in_its_own_files() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_gmod_call_arg_builtins();
+        let loader = "addons/demo/lua/tools/loader.lua";
+        let source = r#"
+            local function run(name)
+                local env = {}
+                env.test = {}
+                env.yield = coroutine.yield
+                local chunk = CompileFile("tools/tests/" .. name .. ".lua")
+                setfenv(chunk, setmetatable({}, {
+                    __index = function(_, key)
+                        if env[key] then return env[key] end
+                        return rawget(_G, key)
+                    end
+                }))
+                chunk()
+            end
+        "#;
+        let path = "addons/demo/lua/tools/tests/check.lua";
+        let target = ws.def_file(path, "test.Run()\nyield()\nmissing()");
+        let other = ws.def_file("addons/demo/lua/tools/tests/nested/check.lua", "test.Run()");
+        ws.def_file(loader, source);
+        assert_eq!(
+            undefined_global_names(&mut ws, target),
+            BTreeSet::from(["missing".into()])
+        );
+        assert_eq!(
+            undefined_global_names(&mut ws, other),
+            BTreeSet::from(["test".into()])
+        );
+        ws.def_file(loader, &source.replace("env.yield", "env.pause"));
+        assert_eq!(
+            undefined_global_names(&mut ws, target),
+            BTreeSet::from(["missing".into(), "yield".into()])
+        );
+    }
+
+    #[test]
     fn compilefile_chunk_uses_environment_assigned_by_setfenv() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_gmod_call_arg_builtins();

@@ -309,10 +309,10 @@ end
             &format!("{SETTER_HELPERS}local unrelated = 1\n"),
         );
 
-        // The edited file's two write sites run again; the caller's call
-        // does not.
+        // Neither the edited file's standing write sites nor the caller's call
+        // run again.
         let stats = ws.analysis.compilation.last_stats();
-        assert_eq!(stats.evaluations(DerivationKind::DynamicFieldWrite), 2);
+        assert_eq!(stats.evaluations(DerivationKind::DynamicFieldWrite), 0);
         assert!(has_dynamic_field(&ws, "buoyancy"));
     }
 
@@ -362,6 +362,27 @@ end
         let reads = graph.reads_of(id).collect::<Vec<_>>();
         assert!(reads.contains(&&FactKey::FunctionSummaries(lib)));
         assert!(!reads.contains(&&FactKey::References(lib)));
+    }
+
+    /// Whether a derivation an edit rebuilds would read what it read is told
+    /// from its record.
+    #[test]
+    fn a_files_call_site_params_record_the_read_of_its_own_function_summaries() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def_file(
+            "lua/autorun/sh_lib.lua",
+            "Lib = {}\nfunction Lib.Get(self)\n    return self\nend\n\
+             local obj = {}\nobj.Get = Lib.Get\nlocal v = obj:Get()\n",
+        );
+
+        let graph = ws.analysis.compilation.get_db().reader_graph();
+        let id = graph
+            .derivations_of_file(file)
+            .find(|id| id.kind == DerivationKind::CallSiteParam)
+            .expect("call-site params");
+        let reads = graph.reads_of(id).collect::<Vec<_>>();
+        assert!(reads.contains(&&FactKey::FunctionSummaries(file)));
+        assert!(!reads.contains(&&FactKey::References(file)));
     }
 
     /// Twenty-four handlers stored in a shared table under constants a later

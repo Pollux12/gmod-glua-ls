@@ -737,6 +737,20 @@ fn remap_identities_in_parts(typ: &LuaType, remap: &crate::FileRemap) -> TypeRem
     }
 }
 
+/// `typ` with every identity of `remap`'s file it names moved, if all of them
+/// stand.
+pub(crate) fn carry_type(typ: LuaType, remap: &crate::FileRemap) -> Option<LuaType> {
+    let result = remap_identities_in_type(&typ, remap);
+    (!result.lost).then(|| result.typ.unwrap_or(typ))
+}
+
+/// [`carry_type`] for a fact, its provenance included.
+pub(crate) fn carry_type_fact(fact: LuaTypeFact, remap: &crate::FileRemap) -> Option<LuaTypeFact> {
+    let mut lost = false;
+    let remapped = remap_type_fact(&fact, remap, &mut lost);
+    (!lost).then(|| remapped.unwrap_or(fact))
+}
+
 /// `fact` with every identity of the edited file it names moved: its payload
 /// type and its provenance. `None` when it names none; `lost` is set when one
 /// did not survive.
@@ -1703,6 +1717,59 @@ pub struct LuaTypeIndex {
 pub(crate) struct StatementType {
     cache: Option<LuaTypeCache>,
     metadata: Option<LuaTypeFactMetadata>,
+}
+
+impl StatementType {
+    /// The type with every identity of `remap`'s file it names moved, if all of
+    /// them stand.
+    fn carried(self, remap: &crate::FileRemap) -> Option<Self> {
+        let cache = match self.cache {
+            Some(LuaTypeCache::DocType(typ)) => {
+                Some(LuaTypeCache::DocType(carry_type(typ, remap)?))
+            }
+            Some(LuaTypeCache::InferType(typ)) => {
+                Some(LuaTypeCache::InferType(carry_type(typ, remap)?))
+            }
+            None => None,
+        };
+        let metadata = match self.metadata {
+            Some(metadata) => {
+                let mut lost = false;
+                let provenance = remap_provenance(&metadata.provenance, remap, &mut lost);
+                if lost {
+                    return None;
+                }
+                Some(LuaTypeFactMetadata {
+                    provenance: provenance.unwrap_or(metadata.provenance),
+                    ..metadata
+                })
+            }
+            None => None,
+        };
+        Some(Self { cache, metadata })
+    }
+}
+
+/// The type `owner`'s statements left, and the one its source layer had left
+/// them to write over.
+#[derive(Debug, Clone)]
+pub(crate) struct LayeredType {
+    owner: LuaTypeOwner,
+    statement: StatementType,
+    source: StatementType,
+}
+
+impl LayeredType {
+    pub(crate) fn carried(self, remap: &crate::FileRemap) -> Option<Self> {
+        Some(Self {
+            owner: match self.owner {
+                LuaTypeOwner::Member(id) => remap.carry_written_member(id)?.into(),
+                owner => remap.type_owner(&owner).carry(owner)?,
+            },
+            statement: self.statement.carried(remap)?,
+            source: self.source.carried(remap)?,
+        })
+    }
 }
 
 /// A type a local fallback published over what the statements left.
@@ -3367,6 +3434,66 @@ impl LuaTypeIndex {
             cache: Some(self.types.get(&key)?.cache.clone()),
             metadata: self.fact_metadata.get(&key).cloned(),
         })
+    }
+
+    /// What each layer under a local fallback left for `owner`.
+    pub(crate) fn layered_type(&self, owner: LuaTypeOwner) -> LayeredType {
+        LayeredType {
+            statement: self
+                .held_type(&FactKey::type_cache(&owner))
+                .unwrap_or_default(),
+            source: self.source_layer_type(&owner),
+            owner,
+        }
+    }
+
+    fn source_layer_type(&self, owner: &LuaTypeOwner) -> StatementType {
+        self.source_type(&CompactTypeOwner::from_owner(owner))
+            .map(|(cache, metadata)| StatementType {
+                cache: Some(cache.clone()),
+                metadata: metadata.cloned(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the source layer leaves the owner of `layered` what it left it
+    /// there.
+    pub(crate) fn stands_on_source(&self, layered: &LayeredType) -> bool {
+        self.source_layer_type(&layered.owner) == layered.source
+    }
+
+    /// Stores what the statements left of `layered` over the source layer's
+    /// type, which it [`Self::stands_on_source`] with.
+    pub(crate) fn restore_layered_type(&mut self, layered: LayeredType) {
+        let LayeredType {
+            owner,
+            statement,
+            source,
+        } = layered;
+        if statement != source {
+            self.restore_type(
+                &owner,
+                statement.cache.map(|cache| (cache, statement.metadata)),
+            );
+        }
+    }
+
+    /// The claim on `decl_id`'s type, unrecorded.
+    pub(crate) fn stored_decl_claim(&self, decl_id: &LuaDeclId) -> Option<(TextSize, bool)> {
+        self.decl_write_claims.get(decl_id).copied()
+    }
+
+    /// `member_id`'s collection element base, unrecorded.
+    pub(crate) fn stored_collection_base(&self, member_id: &LuaMemberId) -> Option<&LuaType> {
+        self.member_collection_bases.get(member_id)
+    }
+
+    /// The fact of `definition`, unrecorded.
+    pub(crate) fn stored_definition_fact(
+        &self,
+        definition: &LuaDefinitionId,
+    ) -> Option<&LuaTypeFact> {
+        self.definition_facts.get(definition)
     }
 
     /// Has the inferred type `key` names, just written, hold what it held

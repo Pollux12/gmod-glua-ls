@@ -305,6 +305,63 @@ mod test {
     }
 
     #[test]
+    fn a_table_filled_by_index_stays_open_to_other_indexes() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            r#"
+            local memory = {}
+            memory[1] = 0
+            print(memory[65512])
+            local VM = {}
+            function VM:Alloc() self.Memory = {} self.Memory[1] = 0 end
+            function VM:Read() return self.Memory[65512] end
+            "#,
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            r#"
+            local memory = {}
+            memory[1] = 0
+            print(memory.missing)
+            "#,
+        ));
+    }
+
+    #[test]
+    fn a_failed_lookup_that_may_return_unknown_is_still_not_indexable() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let lookup = r#"
+            local function find(name)
+                if name == "" then return false, {} end
+                return MissingLookup
+            end
+            local found, more = find("a")
+        "#;
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            &format!("{lookup} if not found then print(found[1]) end"),
+        ));
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            &format!("{lookup} if found then print(found[1]) end"),
+        ));
+    }
+
+    #[test]
+    fn a_named_field_written_to_a_list_literal_is_defined() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            "local list = {1, 2} list.count = 2 print(list.count)",
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedField,
+            "local list = {1, 2} list.count = 2 print(list.missing)",
+        ));
+    }
+
+    #[test]
     fn returned_empty_table_accepts_numeric_access() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         enable_gmod(&mut ws);
@@ -920,6 +977,57 @@ mod test {
                 end
             "#
         ));
+    }
+
+    #[test]
+    fn registry_selected_prototypes_see_instance_writes() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::UndefinedField);
+        let factory = ws.def_file(
+            "addons/demo/lua/tools/factory.lua",
+            r#"
+            Registry = {}
+            local prototypes = {}
+            function Registry.Add(meta)
+                function meta:Reset()
+                    print(self.original_state)
+                end
+                meta.__index = meta
+                prototypes[meta.Name] = meta
+            end
+            function Registry.New(key, cache)
+                local item = cache[key]
+                if not item then
+                    item = setmetatable({key = key}, prototypes[key])
+                    item.original_state = {key}
+                    cache[key] = item
+                end
+                return item
+            end
+        "#,
+        );
+        let prototype = r#"
+            local kind = {}
+            kind.Name = "size"
+            function kind:Read()
+                return self.original_state, self.typo
+            end
+            Registry.Add(kind)
+        "#;
+        let size = ws.def_file("addons/demo/lua/tools/size.lua", prototype);
+        let color = ws.def_file(
+            "addons/demo/lua/tools/color.lua",
+            &prototype.replace("size", "color"),
+        );
+        let warnings = ws.run_diagnostics_with_shared_snapshots(&[factory, size, color]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.message.contains("`typo`"))
+        );
     }
 
     #[test]
@@ -8060,5 +8168,27 @@ mod presence_argument_target_tests {
         warm.analysis.remove_file_by_uri(&uri);
         let reopened = warm.def_file(PATH, SOURCE);
         assert_eq!(diagnostics(&mut warm, reopened), vec![]);
+    }
+
+    #[test]
+    fn a_union_key_reads_a_table_keyed_by_one_of_its_types() {
+        for (key, accepted) in [("number|string", true), ("string|boolean", false)] {
+            let mut ws = VirtualWorkspace::new();
+            assert_eq!(
+                ws.check_code_for(
+                    DiagnosticCode::UndefinedField,
+                    &format!(
+                        r#"
+                        ---@type table<number, string>
+                        local names = {{}}
+                        ---@param key {key}
+                        function Read(key) print(names[key]) end
+                        "#
+                    ),
+                ),
+                accepted,
+                "{key}"
+            );
+        }
     }
 }

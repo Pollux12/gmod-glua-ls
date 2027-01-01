@@ -21,10 +21,10 @@ use crate::{
     compilation::analyzer::AnalyzeContext,
     semantic::{
         LuaInferCache, VarRefId, VarRefRootId, dynamic_field_type_without, get_var_expr_var_ref_id,
-        get_var_ref_type, infer_expr, infer_expr_list_value_type_at,
+        get_var_ref_type, holds_base_class_table, infer_expr, infer_expr_list_value_type_at,
         infer_local_context_value_type, infer_true_condition_narrowing,
-        infer_var_type_at_closure_end, infer_var_type_at_node, resolve_dynamic_field_member,
-        stands_in_bind_context, type_name_test,
+        infer_var_type_at_closure_end, infer_var_type_at_node, is_base_class_local,
+        resolve_dynamic_field_member, stands_in_bind_context, type_name_test,
     },
 };
 
@@ -1438,12 +1438,7 @@ fn collect_unguarded_child_decl(
         }
     }
 
-    // A `DEFINE_BASECLASS` local holds the named class's own table, never a subtype of it.
-    let Some(base_type) = base_type.filter(|_| {
-        !db.get_decl_index()
-            .get_decl(&decl_id)
-            .is_some_and(|decl| decl.is_macro_local())
-    }) else {
+    let Some(base_type) = base_type.filter(|_| !is_base_class_local(db, &decl_id)) else {
         return;
     };
     let Some(base_id) = unguarded_child_base_id(&base_type) else {
@@ -1788,7 +1783,10 @@ fn collect_member_path_unguarded_child_evidence(
     index_expr: &LuaIndexExpr,
 ) {
     let file_id = evidence.file_id;
-    if is_assignment_target(index_expr) || is_condition_evidence(index_expr) {
+    if is_assignment_target(index_expr)
+        || is_condition_evidence(index_expr)
+        || holds_base_class_table(db, file_id, &LuaExpr::IndexExpr(receiver.clone()))
+    {
         return;
     }
     let Some(index_key) = index_expr.get_index_key() else {
@@ -2656,6 +2654,9 @@ pub(crate) fn unguarded_child_candidates(
     receiver_type: &LuaType,
     member_key: &LuaMemberKey,
 ) -> Option<Vec<LuaTypeDeclId>> {
+    if holds_base_class_table(db, file_id, &index_expr.get_prefix_expr()?) {
+        return None;
+    }
     let mut receiver_type = receiver_type;
     while let LuaType::Instance(instance) = receiver_type {
         receiver_type = instance.get_base();

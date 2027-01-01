@@ -76,6 +76,7 @@ pub enum VarRefCacheRootKey {
     Decl(LuaDeclId),
     Member(LuaMemberId),
     SelfRef(LuaDeclId),
+    Global(ArcIntern<SmolStr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +118,7 @@ impl From<&VarRefRootId> for VarRefCacheRootKey {
             VarRefRootId::Decl(decl_id) => Self::Decl(*decl_id),
             VarRefRootId::Member(member_id) => Self::Member(*member_id),
             VarRefRootId::SelfRef(self_ref_id) => Self::SelfRef(self_ref_id.self_decl_id),
+            VarRefRootId::Global(name, _) => Self::Global(name.clone()),
         }
     }
 }

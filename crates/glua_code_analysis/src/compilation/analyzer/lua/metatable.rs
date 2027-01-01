@@ -207,7 +207,10 @@ fn setmetatable_factory_binding(
         _ => return None,
     };
 
-    let table_range = resolve_metatable_backing_table(analyzer, table)?;
+    let (table_range, conditional) = match resolve_metatable_backing_table(analyzer, table) {
+        Some(range) => (range, false),
+        None => (factory_local_literal(analyzer, table)?, true),
+    };
     let function_scope = analyzer
         .db
         .get_member_index()
@@ -218,9 +221,37 @@ fn setmetatable_factory_binding(
         table_range,
         metatable_range,
         local_name,
+        conditional,
         call_position: call_expr.get_position(),
         function_scope,
     })
+}
+
+fn factory_local_literal(
+    analyzer: &mut LuaAnalyzer,
+    table: &LuaExpr,
+) -> Option<InFiled<rowan::TextRange>> {
+    let crate::LuaType::Union(union) = analyzer.infer_expr(table).ok()? else {
+        return None;
+    };
+    let refs = analyzer.db.get_reference_index();
+    let local = refs.get_var_reference_decl(&analyzer.file_id, table.get_range())?;
+    let mut literals = union.types().filter_map(|arm| {
+        let crate::LuaType::TableConst(range) = arm else {
+            return None;
+        };
+        let literal = table_expr_from_range(analyzer, range)?;
+        let assignment = literal.get_parent::<glua_parser::LuaAssignStat>()?;
+        let (vars, values) = assignment.get_var_and_expr_list();
+        let index = values
+            .iter()
+            .position(|value| value.get_range() == range.value)?;
+        let target =
+            refs.get_var_reference_decl(&analyzer.file_id, vars.get(index)?.get_range())?;
+        (target == local).then_some(range.clone())
+    });
+    let literal = literals.next()?;
+    literals.next().is_none().then_some(literal)
 }
 
 /// The range of the `include(...)` call whose result `table` is, directly or through a local
@@ -359,7 +390,8 @@ fn inferred_table_range(
     single_table_range(&analyzer.infer_expr(expr).ok()?)
 }
 
-/// The one table literal every arm of `typ` is, or is an instance of.
+/// The one table literal every arm of `typ` is, or is an instance of. An arm
+/// nothing is known about says nothing against it.
 fn single_table_range(typ: &crate::LuaType) -> Option<InFiled<rowan::TextRange>> {
     match typ {
         crate::LuaType::TableConst(range) => Some(range.clone()),
@@ -368,7 +400,10 @@ fn single_table_range(typ: &crate::LuaType) -> Option<InFiled<rowan::TextRange>>
             _ => Some(instance.get_range().clone()),
         },
         crate::LuaType::Union(union) => {
-            let mut ranges = union.types().map(single_table_range);
+            let mut ranges = union
+                .types()
+                .filter(|arm| !arm.is_unknown() && !arm.is_any())
+                .map(single_table_range);
             let first = ranges.next()??;
             ranges
                 .all(|range| range.as_ref() == Some(&first))

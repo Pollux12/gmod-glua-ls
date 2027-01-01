@@ -11,8 +11,8 @@ use super::{
     LuaAst, LuaBinaryOpToken, LuaLiteralToken, LuaNameToken, LuaNumberToken, LuaStringToken,
 };
 use crate::{
-    LuaAstChildren, LuaAstToken, LuaAstTokenChildren, LuaClosureExpr, LuaKind, LuaLiteralExpr,
-    LuaSyntaxNode,
+    LuaAssignStat, LuaAstChildren, LuaAstToken, LuaAstTokenChildren, LuaClosureExpr, LuaKind,
+    LuaLiteralExpr, LuaLocalStat, LuaSyntaxNode,
     kind::{LuaSyntaxKind, LuaTokenKind},
     syntax::traits::LuaAstNode,
 };
@@ -63,7 +63,9 @@ fn is_additive_doc_tag(kind: LuaSyntaxKind) -> bool {
 
 impl LuaComment {
     pub fn get_owner(&self) -> Option<LuaAst> {
-        if let Some(inline_node) = find_inline_node(&self.syntax) {
+        if let Some(opened_node) = self.find_opened_node() {
+            LuaAst::cast(opened_node)
+        } else if let Some(inline_node) = find_inline_node(&self.syntax) {
             LuaAst::cast(inline_node)
         } else if let Some(attached_node) = find_attached_node(&self.syntax) {
             LuaAst::cast(attached_node)
@@ -82,6 +84,65 @@ impl LuaComment {
 
     pub fn get_doc_tags(&self) -> LuaAstChildren<LuaDocTag> {
         self.children()
+    }
+
+    /// The function or table that a doc tag trailing its opening line describes:
+    /// `function f(a) ---@return X` and `local t = { ---@type X`.
+    fn find_opened_node(&self) -> Option<LuaSyntaxNode> {
+        if !self
+            .get_doc_tags()
+            .any(|tag| !matches!(tag, LuaDocTag::Diagnostic(_)))
+        {
+            return None;
+        }
+
+        let mut element = rowan::NodeOrToken::Node(self.syntax.clone());
+        let opener = loop {
+            match element.prev_sibling_or_token() {
+                Some(prev) if prev.kind() == LuaKind::Token(LuaTokenKind::TkWhitespace) => {
+                    element = prev;
+                }
+                Some(prev) => break prev,
+                None => {
+                    element = element
+                        .parent()
+                        .filter(|parent| parent.kind() == LuaSyntaxKind::Block.into())?
+                        .into();
+                }
+            }
+        };
+
+        if opener.kind() == LuaKind::Syntax(LuaSyntaxKind::ParamList) {
+            let closure = opener.parent()?;
+            let statement = closure.parent().filter(|parent| {
+                matches!(
+                    parent.kind().into(),
+                    LuaSyntaxKind::FuncStat | LuaSyntaxKind::LocalFuncStat
+                )
+            });
+            return Some(statement.unwrap_or(closure));
+        }
+
+        if opener.kind() != LuaKind::Token(LuaTokenKind::TkLeftBrace) {
+            return None;
+        }
+        let table = opener.parent()?;
+        let declaration = table.parent()?;
+        match declaration.kind().into() {
+            LuaSyntaxKind::TableFieldAssign => Some(declaration),
+            LuaSyntaxKind::LocalStat => LuaLocalStat::cast(declaration.clone())?
+                .get_value_exprs()
+                .next()
+                .filter(|value| value.syntax() == &table)
+                .map(|_| declaration),
+            LuaSyntaxKind::AssignStat => LuaAssignStat::cast(declaration.clone())?
+                .get_var_and_expr_list()
+                .1
+                .first()
+                .filter(|value| value.syntax() == &table)
+                .map(|_| declaration),
+            _ => None,
+        }
     }
 
     pub fn get_description(&self) -> Option<LuaDocDescription> {

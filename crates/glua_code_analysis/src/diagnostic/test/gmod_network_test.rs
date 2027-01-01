@@ -5044,4 +5044,49 @@ mod tests {
         let diagnostics = file_diagnostics(&mut ws, client_file_id);
         assert_that!(count_network_diagnostics(&diagnostics), eq(0usize));
     }
+
+    fn passed_receive_diagnostics(register: &str) -> usize {
+        let mut ws = new_gmod_workspace();
+        ws.analysis
+            .diagnostic
+            .enable_only(DiagnosticCode::GmodNetMissingNetworkCounterpart);
+        ws.def_file("lua/autorun/server/receive.lua", register);
+        let sender = ws.def_file(
+            "lua/autorun/client/send.lua",
+            r#"
+            net.Start("Submit")
+            net.WriteString("a")
+            net.SendToServer()
+            "#,
+        );
+        file_diagnostics(&mut ws, sender).len()
+    }
+
+    #[gtest]
+    fn a_call_passed_net_receive_registers_the_message_it_names() {
+        let helper = r#"
+            util.AddNetworkString("Submit")
+            local function guarded(receiver, name, fn)
+                receiver(name, function(...) pcall(fn, ...) end)
+            end
+        "#;
+        expect_that!(
+            passed_receive_diagnostics(&format!(
+                "{helper} guarded(net.Receive, 'Submit', function() end)"
+            )),
+            eq(0usize)
+        );
+        expect_that!(
+            passed_receive_diagnostics(&format!(
+                "{helper} guarded(net.Receive, 'Other', function() end)"
+            )),
+            eq(1usize)
+        );
+        expect_that!(
+            passed_receive_diagnostics(&format!(
+                "{helper} guarded(print, 'Submit', function() end)"
+            )),
+            eq(1usize)
+        );
+    }
 }

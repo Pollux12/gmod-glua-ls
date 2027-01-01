@@ -644,6 +644,26 @@ impl LuaPropertyIndex {
             .push(entry);
     }
 
+    /// Every inferred string default of `decl_id`, unrecorded.
+    pub(crate) fn stored_string_defaults(
+        &self,
+        decl_id: &LuaDeclId,
+    ) -> &[LuaInferredStringDefault] {
+        self.inferred_string_defaults
+            .get(decl_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces `decl_id`'s inferred string defaults with `defaults`.
+    pub(crate) fn restore_string_defaults(
+        &mut self,
+        decl_id: LuaDeclId,
+        defaults: Vec<LuaInferredStringDefault>,
+    ) {
+        derivation::note_write(|| FactKey::DeclDefault(decl_id));
+        self.inferred_string_defaults.insert(decl_id, defaults);
+    }
+
     /// Drops `decl_id`'s inferred string defaults before the derivations that
     /// inferred them run again.
     pub(crate) fn reset_inferred_string_defaults(&mut self, decl_id: &LuaDeclId) {

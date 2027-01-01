@@ -212,7 +212,10 @@ fn parse_stat(p: &mut LuaParser) -> ParseResult {
         LuaTokenKind::TkBreak => parse_break(p)?,
         LuaTokenKind::TkDo => parse_do(p)?,
         LuaTokenKind::TkRepeat => parse_repeat(p)?,
-        LuaTokenKind::TkGoto => parse_goto(p)?,
+        LuaTokenKind::TkName if at_goto_statement(p) => {
+            p.set_current_token_kind(LuaTokenKind::TkGoto);
+            parse_goto(p)?
+        }
         LuaTokenKind::TkDbColon => parse_label_stat(p)?,
         LuaTokenKind::TkSemicolon => parse_empty_stat(p)?,
         _ => parse_assign_or_expr_or_global_stat(p)?,
@@ -666,6 +669,13 @@ fn parse_repeat(p: &mut LuaParser) -> ParseResult {
     }
     if_token_bump(p, LuaTokenKind::TkSemicolon);
     Ok(m.complete(p))
+}
+
+/// `goto` starts a jump only when a label name follows it.
+fn at_goto_statement(p: &LuaParser) -> bool {
+    p.parse_config.lexer_config().support_goto()
+        && p.current_token_text() == "goto"
+        && p.peek_next_token() == LuaTokenKind::TkName
 }
 
 fn parse_goto(p: &mut LuaParser) -> ParseResult {

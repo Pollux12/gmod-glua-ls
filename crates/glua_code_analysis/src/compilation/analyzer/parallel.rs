@@ -393,6 +393,19 @@ where
     results
 }
 
+/// Runs `warm` for every item concurrently, to fill what the evaluation on
+/// this thread then reads one by one: `warm` records no read of it. Does
+/// nothing when filling on demand is as good: a superstep task runs or the
+/// batch is too small to pay the dispatch.
+pub(crate) fn warm_items<T: Send>(items: Vec<T>, warm: impl Fn(T) + Sync) {
+    if items.len() < MIN_PARALLEL_FILES || analysis_threads() <= 1 || task_running() {
+        return;
+    }
+    let _p = Profile::new("parallel warm_items");
+    init_pool();
+    crate::par::for_each(items, warm);
+}
+
 /// Indices into `file_ids`, the long poles first: most name and index
 /// expressions bound, where whole-file inference spends its time, then largest
 /// source, for files not bound yet. Ties break on the index, keeping the order

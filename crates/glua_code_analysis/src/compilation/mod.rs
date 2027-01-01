@@ -2,6 +2,7 @@ pub(crate) mod analyzer;
 mod reports;
 mod test;
 
+pub(crate) use analyzer::VguiForwardingQuery;
 pub use analyzer::gmod::get_scripted_class_info_for_file;
 pub(crate) use analyzer::gmod::get_scripted_class_type_decl_id;
 pub use analyzer::is_member_assignment_in_conditional_branch;
@@ -185,7 +186,7 @@ impl LuaCompilation {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match reanalysis {
-            Some(reanalysis) => reanalysis.take(&mut self.db, file_ids, edits),
+            Some(reanalysis) => reanalysis.take(&mut self.db, file_ids, edits, taken.standing),
             None => {
                 self.update_start_revision = Some(previous_revision);
                 let mut begun = analyzer::Reanalysis::begin(
@@ -727,6 +728,13 @@ impl LuaCompilation {
     /// again: a root's config decides them.
     pub fn reset_scopes(&mut self) {
         self.scopes = analyzer::ScopesCache::default();
+        if let Some(reanalysis) = self
+            .reanalysis
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            reanalysis.reset_scopes();
+        }
     }
 
     /// Applies `config`; `affects_index` says whether facts derived under the
@@ -744,7 +752,7 @@ impl LuaCompilation {
             self.update_start_revision = None;
             self.stale_diagnostics
                 .extend(self.db.reader_graph().diagnosed_files());
-            self.scopes = analyzer::ScopesCache::default();
+            self.reset_scopes();
         }
         self.emmyrc = config.clone();
         self.db.update_config(config);

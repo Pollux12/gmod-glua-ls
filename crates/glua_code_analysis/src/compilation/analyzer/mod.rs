@@ -13,6 +13,7 @@ mod infer_cache_manager;
 mod local_inference;
 mod lua;
 pub(crate) mod parallel;
+mod preserve;
 mod setmetatable_factory;
 pub(crate) mod unresolve;
 
@@ -33,6 +34,7 @@ pub(crate) use engine::StaleCheck;
 #[cfg(test)]
 pub(crate) use engine::serial_engine;
 pub use engine::{Schedule, Slice};
+pub(crate) use gmod::VguiForwardingQuery;
 pub(crate) use local_inference::{
     SubtypesWithMember, class_union_arms, class_union_arms_with_member, class_union_partial_arms,
     is_guarded_by_enclosing_condition, is_member_path_presence_guarded, unguarded_child_candidates,
@@ -360,6 +362,21 @@ impl std::fmt::Debug for ScopesCache {
 }
 
 impl ScopesCache {
+    /// What the edits of `file_ids` leave of each with the rules it had, all of
+    /// one not among `edited`. `None` once the scopes were dropped, as they are
+    /// with the config they were resolved under.
+    fn standing(
+        &self,
+        file_ids: &[FileId],
+        edited: Vec<(FileId, crate::vfs::Standing)>,
+    ) -> Option<HashMap<FileId, crate::vfs::Standing>> {
+        self.0.as_ref()?;
+        let whole = file_ids
+            .iter()
+            .map(|file_id| (*file_id, crate::vfs::Standing::Text));
+        Some(whole.chain(edited).collect())
+    }
+
     /// The scopes of the files as they stand, and the files they scope
     /// otherwise than the scopes held last did, sorted.
     fn get(&mut self, db: &DbIndex) -> (ScriptedScopes, Vec<FileId>) {
@@ -499,14 +516,12 @@ impl Reanalysis {
         if db.reader_graph().has_diagnostics() {
             engine.note_touched();
         }
-        // Scopes are dropped with the config they were resolved under.
-        if scopes.0.is_some() {
-            let whole = file_ids
-                .iter()
-                .map(|file_id| (*file_id, crate::vfs::Standing::Text));
-            engine.compare_with_before(whole.chain(standing));
+        let standing = scopes.standing(&file_ids, standing);
+        if let Some(standing) = &standing {
+            engine.compare_with_before(standing);
         }
-        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, pending);
+        let standing = standing.unwrap_or_default();
+        let pass = start_pass(db, &mut engine, file_ids, &mut scopes, pending, &standing);
         let mut reanalysis = Self {
             engine,
             pass,
@@ -522,13 +537,15 @@ impl Reanalysis {
     }
 
     /// Takes `file_ids`' new text in, `edits` saying where it moved their
-    /// positions since this re-analysis took them last: they settle before
-    /// the work still queued.
+    /// positions since this re-analysis took them last and `standing` what it
+    /// leaves of them with the rules it had: they settle before the work still
+    /// queued.
     pub(crate) fn take(
         &mut self,
         db: &mut DbIndex,
         file_ids: Vec<FileId>,
         edits: derivation::EditMaps,
+        standing: Vec<(FileId, crate::vfs::Standing)>,
     ) {
         // What a pending pass's rebuild moved follows these edits with what
         // this rebuild moves, as does what queries computed since moved.
@@ -541,7 +558,18 @@ impl Reanalysis {
         self.stale = None;
         refresh_payload_refs(db, self.engine.payload_holders());
         self.engine.take_edits(db, edits);
-        if let Some(pass) = start_pass(db, &mut self.engine, file_ids, &mut self.scopes, pending) {
+        let standing = self
+            .scopes
+            .standing(&file_ids, standing)
+            .unwrap_or_default();
+        if let Some(pass) = start_pass(
+            db,
+            &mut self.engine,
+            file_ids,
+            &mut self.scopes,
+            pending,
+            &standing,
+        ) {
             self.pass = Some(pass);
             self.access_paths = crate::semantic::AccessPaths::default();
         }
@@ -585,6 +613,7 @@ impl Reanalysis {
                 stale.into_iter().collect(),
                 &mut self.scopes,
                 HashSet::default(),
+                &HashMap::default(),
             );
             crate::semantic::keep_access_paths(crate::semantic::AccessPaths::default());
         };
@@ -659,6 +688,11 @@ impl Reanalysis {
         }
     }
 
+    /// Drops the scripted scopes held, so the next pass resolves them again.
+    pub(crate) fn reset_scopes(&mut self) {
+        self.scopes = ScopesCache::default();
+    }
+
     /// Settles `file_ids` before the other work still queued.
     pub(crate) fn prioritise(&mut self, file_ids: &[FileId]) {
         self.engine.prioritise(file_ids);
@@ -693,6 +727,7 @@ impl Reanalysis {
             refresh_payload_refs(db, self.engine.payload_holders())
         });
         call_target::check_settled_call_targets(db);
+        db.reader_graph_mut().note_settled();
         crate::profile::phase_report("reanalyze");
         self.engine
             .stats()
@@ -820,13 +855,15 @@ impl Drop for Unwinding {
 /// moved now is, and queues their derivations ahead of the work already
 /// queued, alongside any files still settling first; `None` when there is
 /// nothing to re-analyse. `pending` holds keys an earlier rebuild moved whose
-/// readers are not queued yet, positioned as before these edits.
+/// readers are not queued yet, positioned as before these edits; `standing`
+/// what these edits leave of the files with the rules it had.
 fn start_pass(
     db: &mut DbIndex,
     engine: &mut engine::Engine,
     mut file_ids: Vec<FileId>,
     scopes: &mut ScopesCache,
     pending: HashSet<derivation::HashedKey>,
+    standing: &HashMap<FileId, crate::vfs::Standing>,
 ) -> Option<Pass> {
     file_ids.sort();
     file_ids.dedup();
@@ -848,12 +885,24 @@ fn start_pass(
         .filter(|file_id| repathed.binary_search(file_id).is_err())
         .collect::<Vec<_>>();
     engine.note_unchecked_outputs(db, &replaced);
-    engine.replacing(&replaced);
+    let in_flight = engine.replacing(db, &replaced);
+    let candidates = preserve::Candidates {
+        standing,
+        in_flight,
+    };
     engine.note_rebuilt(&file_ids);
     engine.prioritise(&file_ids);
     crate::profile::memory::checkpoint("before the source layer");
     let touched = crate::profile::phase("reanalyze: replace files", || {
-        replace_files(db, engine, &replaced, &repathed, &scopes, pending)
+        replace_files(
+            db,
+            engine,
+            &replaced,
+            &repathed,
+            &scopes,
+            pending,
+            &candidates,
+        )
     });
     crate::profile::memory::checkpoint("after the source layer");
     db.reader_graph_mut().forget_fingerprints();
@@ -998,10 +1047,17 @@ fn replace_files(
     repathed: &[FileId],
     scopes: &ScriptedScopes,
     moved: HashSet<derivation::HashedKey>,
+    candidates: &preserve::Candidates,
 ) -> HashSet<derivation::HashedKey> {
     let before = engine::Engine::index_before_diagnostic_writes(db);
     let mut touched = moved;
     touched.insert(derivation::HashedKey::new(derivation::FactKey::FileSet));
+    let has_derivations = |db: &DbIndex, file_id: &FileId| {
+        db.reader_graph()
+            .derivations_of_file(*file_id)
+            .next()
+            .is_some()
+    };
     let forgetting = crate::profile::PhaseGuard::new("replace: forget derivations");
     let mut outputs = HashSet::default();
     let replaced = file_ids.iter().copied().collect::<HashSet<_>>();
@@ -1010,6 +1066,31 @@ fn replace_files(
         .copied()
         .filter(|file_id| db.get_vfs().has_file(file_id))
         .collect::<HashSet<_>>();
+    let kept_in_place = repathed.is_empty()
+        && live_files.len() == file_ids.len()
+        && file_ids.iter().all(|file_id| has_derivations(db, file_id));
+    // A file taken in at another path than its module was registered from
+    // moved: the sites that named it by its old path stay unresolved.
+    let moved = file_ids
+        .iter()
+        .copied()
+        .filter(|file_id| {
+            let registered = db.get_module_index().registered_path(*file_id);
+            let current = db
+                .get_vfs()
+                .get_file_path(file_id)
+                .map(|path| path.to_string_lossy().replace('\\', "/"));
+            registered.is_some() && registered != current.as_deref()
+        })
+        .collect::<HashSet<_>>();
+    let mut preserved = if kept_in_place && moved.is_empty() {
+        crate::profile::phase("replace: keep standing", || {
+            preserve::Preserved::take(db, engine, file_ids, candidates)
+        })
+    } else {
+        preserve::Preserved::default()
+    };
+    touched.extend(preserved.take_unchecked());
     let foreign = file_ids
         .iter()
         .map(|file_id| db.reader_graph().foreign_producers(*file_id))
@@ -1053,18 +1134,13 @@ fn replace_files(
                 _ => engine.changed(producer),
             }
         }
-        if live
-            && db
-                .reader_graph()
-                .derivations_of_file(*file_id)
-                .next()
-                .is_some()
-        {
+        if live && has_derivations(db, file_id) {
             engine.rebuilding(*file_id);
         }
         outputs.extend(
             db.reader_graph()
                 .derivations_of_file(*file_id)
+                .filter(|id| !preserved.contains(id))
                 .flat_map(|id| {
                     db.reader_graph()
                         .outputs_of(id)
@@ -1073,16 +1149,15 @@ fn replace_files(
                 }),
         );
     }
-    let any_existing = file_ids.iter().any(|file_id| {
-        db.reader_graph()
-            .derivations_of_file(*file_id)
-            .next()
-            .is_some()
-    });
-    if any_existing {
+    if file_ids.iter().any(|file_id| has_derivations(db, file_id)) {
         let owned_read = db.reader_graph_mut().file_owned_read_keys(&replaced);
         touched.extend(owned_read.iter().cloned());
-        outputs.extend(owned_read);
+        let graph = db.reader_graph();
+        outputs.extend(owned_read.into_iter().filter(|key| {
+            !graph
+                .producers(key)
+                .any(|producer| preserved.contains(&producer))
+        }));
     }
     // A key read out of a removed output held, before the removal, what its
     // base did: its readers count against that, as the base's do.
@@ -1095,26 +1170,21 @@ fn replace_files(
     let outputs = outputs.into_iter().collect::<Vec<_>>();
     let fingerprints = crate::par::map_ref(&outputs, 1, |key| db.fact_fingerprint(key));
     engine.note_removed_outputs(outputs.into_iter().zip(fingerprints));
-    let kept_in_place = repathed.is_empty()
-        && live_files.len() == file_ids.len()
-        && file_ids.iter().all(|file_id| {
-            db.reader_graph()
-                .derivations_of_file(*file_id)
-                .next()
-                .is_some()
-        });
     let removed = file_ids
         .iter()
         .flat_map(|file_id| db.reader_graph().derivations_of_file(*file_id))
+        .filter(|id| !preserved.contains(id))
         .collect::<Vec<_>>();
     if !kept_in_place {
         engine.forget_before();
     }
-    engine.note_split_loops(db, removed.iter().copied());
+    engine.note_split_loops(db, removed.iter().copied(), candidates.standing);
     if kept_in_place {
-        engine.note_reads_of_rebuilt(db, removed);
+        engine.note_reads_of_rebuilt(db, removed, candidates.standing);
     }
-    let removed = db.reader_graph_mut().remove_files(file_ids);
+    let removed = db
+        .reader_graph_mut()
+        .replace_file_derivations(file_ids, preserved.moved());
     for file_id in file_ids
         .iter()
         .filter(|file_id| live_files.contains(file_id))
@@ -1137,20 +1207,6 @@ fn replace_files(
     drop(forgetting);
     // What removal takes out, read off the indexes as they drop it: a
     // recorded output can name a slot the index has since re-homed.
-    // A file taken in at another path than its module was registered from
-    // moved: the sites that named it by its old path stay unresolved.
-    let moved = file_ids
-        .iter()
-        .copied()
-        .filter(|file_id| {
-            let registered = db.get_module_index().registered_path(*file_id);
-            let current = db
-                .get_vfs()
-                .get_file_path(file_id)
-                .map(|path| path.to_string_lossy().replace('\\', "/"));
-            registered.is_some() && registered != current.as_deref()
-        })
-        .collect::<HashSet<_>>();
     if !moved.is_empty() {
         engine.forget_before();
     }
@@ -1361,13 +1417,19 @@ fn replace_files(
     } else {
         touched.extend(db.reader_graph().live_source_outputs(&live_files));
     }
+    let images = preserved.images();
+    changed.retain(|id| !images.contains(id));
     engine.changed_all(changed);
     let edits = engine.edits_to_apply();
     if let Some(edits) = &edits {
         engine.follow_removed_outputs(edits);
-        touched = crate::profile::phase("reanalyze: follow edits", || {
+        let (followed, remaps) = crate::profile::phase("reanalyze: follow edits", || {
             follow_edits(db, engine, edits, touched, &rebuilt_source_types)
         });
+        touched = followed;
+        touched.extend(crate::profile::phase("replace: restore standing", || {
+            preserved.restore(db, engine, remaps)
+        }));
     }
     if let Some(before) = before {
         // The live files' own revisions moved as their derivations went.
@@ -1390,16 +1452,18 @@ fn replace_files(
 /// Carries every other file's reference to a position the edits moved to
 /// its new place: stored facts through the index remaps, recorded reads
 /// through the reader graph. Whatever names a position an edit destroyed is
-/// evaluated again. Returns `touched` with each key also at its new position.
+/// evaluated again. Returns `touched` with each key also at its new position,
+/// and each edited file's remap.
 fn follow_edits(
     db: &mut DbIndex,
     engine: &mut engine::Engine,
     edits: &derivation::EditMaps,
     touched: HashSet<derivation::HashedKey>,
     rebuilt_source_types: &HashMap<FileId, HashSet<crate::LuaTypeOwner>>,
-) -> HashSet<derivation::HashedKey> {
+) -> (HashSet<derivation::HashedKey>, Vec<crate::FileRemap>) {
     let mut files = edits.files().collect::<Vec<_>>();
     files.sort();
+    let mut remaps = Vec::with_capacity(files.len());
     let mut remapped = Vec::new();
     let mut lost_owners = std::collections::BTreeSet::new();
     for file_id in files {
@@ -1437,6 +1501,7 @@ fn follow_edits(
         for id in producers_of_lost(db, file_id, &lost) {
             rerun(engine, id);
         }
+        remaps.push(remap);
     }
     let applied = crate::profile::phase("follow edits: rename reads", || {
         db.reader_graph_mut().apply_edits(edits)
@@ -1456,7 +1521,7 @@ fn follow_edits(
     // A moved read holds what it saw only with the edits mapped back; as a
     // touched key the run checks it and re-records it as the value now. No
     // derivation writes some of them, such as a statement's syntax.
-    touched
+    let followed = touched
         .into_iter()
         .flat_map(|key| {
             let moved = edits
@@ -1467,7 +1532,8 @@ fn follow_edits(
         })
         .chain(applied.moved)
         .chain(remapped)
-        .collect()
+        .collect();
+    (followed, remaps)
 }
 
 /// The derivations that compute `lost` again, sorted: each fact's producers

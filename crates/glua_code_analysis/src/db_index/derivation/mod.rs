@@ -51,6 +51,12 @@ pub trait DerivedFact: std::any::Any + Send + Sync {
     fn remap(&self, _remap: &crate::FileRemap) -> crate::Remap<std::sync::Arc<dyn DerivedFact>> {
         crate::Remap::Unrelated
     }
+
+    /// [`Self::remap`] for a value filed in `remap`'s own file, whose positions
+    /// there it also holds without naming the file.
+    fn remap_own(&self, remap: &crate::FileRemap) -> crate::Remap<std::sync::Arc<dyn DerivedFact>> {
+        self.remap(remap)
+    }
 }
 
 /// Two stored facts are the same when they are one allocation.
@@ -682,8 +688,14 @@ pub enum FactKey {
     GmodVguiRegistrations(FileId),
     /// The set of files that have vgui parent calls.
     VguiParentCallFiles,
+    /// The names of every registered vgui panel.
+    VguiPanelNames,
     /// What one file's own vgui parent calls resolve to.
     VguiRelations(FileId),
+    /// The methods that parent what they are passed, and to what.
+    VguiForwardingParents,
+    /// What the calls of one file to those methods resolve to.
+    VguiForwarding(FileId),
     /// A vgui panel's parent chain.
     VguiChain(LuaTypeDeclId),
     /// A file's gmod realm, hook, system and scoped-class metadata.
@@ -1278,7 +1290,10 @@ impl FactKey {
     /// Whether the key is the output of a query derivation
     /// ([`DerivationKind::is_query`]).
     pub fn is_query_output(&self) -> bool {
-        matches!(self, Self::ReceiverAuthority(_) | Self::CallbackParams(_))
+        matches!(
+            self,
+            Self::ReceiverAuthority(_) | Self::CallbackParams(_) | Self::VguiForwarding(_)
+        )
     }
 
     /// Whether the key holds the type a local fallback published for `owner`.
@@ -1319,6 +1334,7 @@ impl FactKey {
                 | K::Metatable(_)
                 | K::VguiChain(_)
                 | K::VguiRelations(_)
+                | K::VguiForwardingParents
                 | K::GmodInferFile(_)
                 | K::GmodRealm(_)
                 | K::GmodLoadFile(_)
@@ -1350,9 +1366,11 @@ impl FactKey {
         )
     }
 
-    /// Whether only the owning file's source layer writes the key, so a read
-    /// of it by one of that file's own derivations needs no record: a change
-    /// replaces all of them.
+    /// Whether a read of the key by one of the owning file's own derivations
+    /// needs no record: only that file's source layer writes it, and a change
+    /// replaces all of them. [`FactKey::FunctionSummaries`] is recorded all the
+    /// same: whether a derivation that an edit rebuilds would read what it read
+    /// is told from its record.
     pub fn is_file_source(&self) -> bool {
         use FactKey as K;
         matches!(
@@ -1363,7 +1381,6 @@ impl FactKey {
                 | K::TypeFile(_)
                 | K::ModuleMeta(_)
                 | K::DiagnosticFile(_)
-                | K::FunctionSummaries(_)
         )
     }
 
@@ -1414,6 +1431,7 @@ impl FactKey {
                 | K::DynamicFieldFinite(_)
                 | K::InstalledField(..)
                 | K::Metatable(_)
+                | K::MetatableFactory(_)
                 | K::SpecialCall(..)
                 | K::Member(_)
                 | K::MemberObject(_)
@@ -1515,7 +1533,8 @@ impl FactKey {
     }
 
     /// The file whose positions the key names, which an edit of that file
-    /// renames: the owning file, or the file of a positional property owner.
+    /// renames: the owning file, or the file of a positional property owner or
+    /// of the derivation a contribution is filed under.
     pub fn positional_file(&self) -> Option<FileId> {
         match self {
             FactKey::PropertyMember(id) => Some(id.file_id()),
@@ -1525,6 +1544,13 @@ impl FactKey {
             }
             FactKey::PropertyTypeDecl(_) => None,
             FactKey::NetDefinitionUses(site) | FactKey::NetReadSite(site) => Some(site.file_id),
+            FactKey::TypeContrib(id)
+            | FactKey::PathClassContrib(id)
+            | FactKey::DeclContrib(id)
+            | FactKey::ReferenceContrib(id)
+            | FactKey::OperatorContrib(id) => {
+                Some(id.to_id().file_id).filter(|file_id| *file_id != FileId::VIRTUAL)
+            }
             _ => self.owning_file(),
         }
     }
@@ -1738,6 +1764,7 @@ impl FactKey {
             | K::GmodClassFile(file_id)
             | K::GmodVguiRegistrations(file_id)
             | K::VguiRelations(file_id)
+            | K::VguiForwarding(file_id)
             | K::GmodInferFile(file_id)
             | K::GmodLoaderBindings(file_id)
             | K::GmodRealm(file_id)
@@ -1805,7 +1832,9 @@ impl FactKey {
             | K::UnattributedField(_)
             | K::GmodMeta(_)
             | K::VguiParentCallFiles
+            | K::VguiPanelNames
             | K::VguiChain(_)
+            | K::VguiForwardingParents
             | K::GmodInferScan
             | K::GmodSystem(..)
             | K::GmodHookAdds(_)
@@ -1900,6 +1929,11 @@ pub enum DerivationKind {
     GmodPost,
     /// What a file's own vgui parent calls resolve to.
     VguiRelations,
+    /// The workspace's vgui forwarding methods, folded from every file's
+    /// parent calls.
+    VguiForwardingParents,
+    /// A query: what a file's calls to forwarding methods resolve to.
+    VguiForwarding,
     /// The workspace vgui parent chains.
     VguiChains,
     /// A file's `AccessorFunc` getters and setters.
@@ -1967,21 +2001,23 @@ impl DerivationKind {
             20 => Self::GmodClassCallSites,
             21 => Self::GmodPost,
             22 => Self::VguiRelations,
-            23 => Self::VguiChains,
-            24 => Self::AccessorFunc,
-            25 => Self::DynamicFieldWrite,
-            26 => Self::SetmetatableFactory,
-            27 => Self::CallTarget,
-            28 => Self::ReceiverAuthority,
-            29 => Self::CallbackParams,
-            30 => Self::CallSiteParam,
-            31 => Self::CallSiteParams,
-            32 => Self::NetCall,
-            33 => Self::NetHelper,
-            34 => Self::NetFlows,
-            35 => Self::LocalFallbacks,
-            36 => Self::LocalGuess,
-            37 => Self::Diagnostics,
+            23 => Self::VguiForwardingParents,
+            24 => Self::VguiForwarding,
+            25 => Self::VguiChains,
+            26 => Self::AccessorFunc,
+            27 => Self::DynamicFieldWrite,
+            28 => Self::SetmetatableFactory,
+            29 => Self::CallTarget,
+            30 => Self::ReceiverAuthority,
+            31 => Self::CallbackParams,
+            32 => Self::CallSiteParam,
+            33 => Self::CallSiteParams,
+            34 => Self::NetCall,
+            35 => Self::NetHelper,
+            36 => Self::NetFlows,
+            37 => Self::LocalFallbacks,
+            38 => Self::LocalGuess,
+            39 => Self::Diagnostics,
             other => unreachable!("invalid DerivationKind discriminant {other}"),
         }
     }
@@ -2057,7 +2093,10 @@ impl DerivationKind {
     /// Whether derivations of this kind are queries: computed when first
     /// read rather than scheduled, and re-computed when a read of theirs moves.
     pub fn is_query(self) -> bool {
-        matches!(self, Self::ReceiverAuthority | Self::CallbackParams)
+        matches!(
+            self,
+            Self::ReceiverAuthority | Self::CallbackParams | Self::VguiForwarding
+        )
     }
 }
 
@@ -2121,7 +2160,7 @@ impl DerivationId {
         .map(move |kind| Self { kind, ..self })
     }
 
-    fn of_file(kind: DerivationKind, file_id: FileId) -> Self {
+    pub(crate) fn of_file(kind: DerivationKind, file_id: FileId) -> Self {
         Self {
             kind,
             file_id,
@@ -3983,16 +4022,12 @@ pub enum FileFact {
 }
 
 impl FileFact {
-    /// Whether only the file's source layer writes the fact; see
+    /// Whether the file's own derivations read the fact without a record; see
     /// [`FactKey::is_file_source`].
     fn is_file_source(self) -> bool {
         matches!(
             self,
-            Self::ModuleMeta
-                | Self::References
-                | Self::FlowTree
-                | Self::DeclTree
-                | Self::FunctionSummaries
+            Self::ModuleMeta | Self::References | Self::FlowTree | Self::DeclTree
         )
     }
 }

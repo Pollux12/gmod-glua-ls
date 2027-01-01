@@ -1,6 +1,6 @@
 use glua_parser::{
     LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBlock, LuaClosureExpr,
-    LuaDocDescriptionOwner, LuaDocOpType, LuaDocTagAs, LuaDocTagCast, LuaDocTagModule,
+    LuaDocDescriptionOwner, LuaDocOpType, LuaDocTag, LuaDocTagAs, LuaDocTagCast, LuaDocTagModule,
     LuaDocTagOther, LuaDocTagOutparam, LuaDocTagOverload, LuaDocTagParam, LuaDocTagReturn,
     LuaDocTagReturnCast, LuaDocTagSchema, LuaDocTagSee, LuaDocTagType, LuaDocTypeFlag, LuaExpr,
     LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLocalName, LuaNameExpr, LuaTokenKind, LuaVarExpr,
@@ -11,10 +11,10 @@ use super::{
     DocAnalyzer, apply_nullable_doc_default, convert_doc_default_value,
     infer_type::infer_type,
     preprocess_description,
-    tags::{find_owner_closure, get_owner_id_or_report},
+    tags::{declared_value, documents_function_alias, find_owner_closure, get_owner_id_or_report},
 };
 use crate::{
-    AnalyzeError, DiagnosticCode, LuaAttributeUse,
+    AnalyzeError, AsyncState, DiagnosticCode, LuaAttributeUse, LuaFunctionType, VariadicType,
     compilation::analyzer::doc::{
         attribute_tags::{find_attach_attribute, infer_attribute_uses},
         tags::{find_owner_closure_or_report, get_owner_id, report_orphan_tag},
@@ -270,9 +270,82 @@ pub fn analyze_param(analyzer: &mut DocAnalyzer, tag: LuaDocTagParam) -> Option<
                 break;
             }
         }
-    } else {
+    } else if !documents_function_alias(analyzer) {
         report_orphan_tag(analyzer, &tag);
     }
+
+    Some(())
+}
+
+/// Types `name = other_function` from the `@param` and `@return` above it, as
+/// there is no signature here to hold them.
+pub fn analyze_function_alias(analyzer: &mut DocAnalyzer) -> Option<()> {
+    let tags: Vec<LuaDocTag> = analyzer.comment.get_doc_tags().collect();
+    if !tags
+        .iter()
+        .any(|tag| matches!(tag, LuaDocTag::Param(_) | LuaDocTag::Return(_)))
+        || !documents_function_alias(analyzer)
+        || find_owner_closure(analyzer).is_some()
+    {
+        return None;
+    }
+
+    let mut params = Vec::new();
+    let mut optional_params = Vec::new();
+    let mut returns = Vec::new();
+    let mut is_variadic = false;
+    for tag in tags {
+        match tag {
+            LuaDocTag::Param(param) => {
+                let name = match param.get_name_token() {
+                    Some(name) => name.get_name_text().to_string(),
+                    None if param.is_vararg() => "...".to_string(),
+                    None => continue,
+                };
+                let type_ref = infer_type(analyzer, param.get_type()?);
+                is_variadic |= name == "...";
+                optional_params.push(param.is_nullable() || param.get_default_value().is_some());
+                params.push((name, Some(type_ref)));
+            }
+            LuaDocTag::Return(return_tag) => {
+                for (doc_type, _, _) in return_tag.get_info_list_with_default() {
+                    returns.push(infer_type(analyzer, doc_type));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Undocumented parameters stay unchecked rather than becoming none.
+    if params.is_empty() {
+        params.push(("...".to_string(), Some(LuaType::Any)));
+        optional_params.push(true);
+        is_variadic = true;
+    }
+    let return_type = match returns.len() {
+        0 => LuaType::Unknown,
+        1 => returns.swap_remove(0),
+        _ => LuaType::Variadic(VariadicType::Multi(returns).into()),
+    };
+    let func = LuaFunctionType::new(AsyncState::None, false, is_variadic, params, return_type)
+        .with_optional_params(optional_params);
+
+    let type_cache = LuaTypeCache::DocType(LuaType::DocFunction(func.into()));
+    match get_owner_id(analyzer, None, false)? {
+        LuaSemanticDeclId::LuaDecl(decl_id) => write_type_cache(
+            analyzer.db,
+            decl_id.into(),
+            type_cache,
+            TypeCacheWriteMode::InsertOnly,
+        ),
+        LuaSemanticDeclId::Member(member_id) => write_type_cache(
+            analyzer.db,
+            member_id.into(),
+            type_cache,
+            TypeCacheWriteMode::InsertOnly,
+        ),
+        _ => return None,
+    };
 
     Some(())
 }
@@ -487,7 +560,9 @@ pub fn analyze_overload(analyzer: &mut DocAnalyzer, tag: LuaDocTagOverload) -> O
             );
             analyzer.db.add_operator(operator);
         }
-    } else if let Some(closure) = find_owner_closure_or_report(analyzer, &tag) {
+    } else if !matches!(declared_value(analyzer), Some(LuaExpr::TableExpr(_)))
+        && let Some(closure) = find_owner_closure_or_report(analyzer, &tag)
+    {
         let type_ref = infer_type(analyzer, tag.get_type()?);
         if let LuaType::DocFunction(func) = type_ref {
             let func = if let Some(call_arg_roles) = overload_call_arg_roles(analyzer, &tag)

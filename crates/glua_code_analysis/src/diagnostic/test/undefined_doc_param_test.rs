@@ -37,4 +37,17 @@ mod tests {
         "#
         ));
     }
+
+    #[test]
+    fn self_is_a_parameter_of_a_colon_method_only() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.check_code_for(
+            DiagnosticCode::UndefinedDocParam,
+            "local M = {}\n---@param self table\nfunction M:Foo() end",
+        ));
+        assert!(!ws.check_code_for(
+            DiagnosticCode::UndefinedDocParam,
+            "local M = {}\n---@param self table\nfunction M.Foo() end",
+        ));
+    }
 }

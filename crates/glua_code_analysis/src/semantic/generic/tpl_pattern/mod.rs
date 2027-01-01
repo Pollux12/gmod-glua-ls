@@ -178,6 +178,7 @@ fn infer_str_tpl_target_type(
                     LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                         inferred.push(infer_str_tpl_member_type(context, str_tpl, s.as_str()));
                     }
+                    LuaType::String => inferred.push(str_tpl.get_constraint().cloned()?),
                     _ => return None,
                 }
             }

@@ -325,6 +325,7 @@ pub(super) fn condition_reaches_var_ref<'a>(
                     decl_name().is_none_or(|name| places.name_str_can_be_narrowed(name))
                 }
                 crate::VarRefRootId::SelfRef(_) => places.name_str_can_be_narrowed("self"),
+                crate::VarRefRootId::Global(name, _) => places.name_can_be_narrowed(name),
                 crate::VarRefRootId::Member(_) => path
                     .split('.')
                     .next()

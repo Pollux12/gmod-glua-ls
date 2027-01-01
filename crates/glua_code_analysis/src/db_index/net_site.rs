@@ -12,13 +12,13 @@ use super::stored_fact_fingerprint;
 use crate::{FileId, InFiled};
 
 /// A stored fact with its fingerprint when stored.
-pub(super) type NetSite = (Arc<dyn DerivedFact>, Fingerprint);
+pub(crate) type NetSite = (Arc<dyn DerivedFact>, Fingerprint);
 
 /// Compact storage for a call's net fact. Most calls have no net role and are
 /// not net-helper candidates, carrying only a target function body — stored
 /// inline in 16 bytes with no heap allocation.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum StoredNetCall {
+pub(crate) enum StoredNetCall {
     TargetOnly(InFiled<TextRange>),
     Full(Box<NetSite>),
 }
@@ -63,6 +63,63 @@ impl StoredNetCall {
                 crate::Remap::Unrelated => crate::Remap::Unrelated,
             },
         }
+    }
+}
+
+/// `calls`, of a body in `own`, with every position of `remap`'s file they name
+/// and their own moved to their new place, if all of them have one.
+pub(super) fn carry_calls(
+    own: FileId,
+    calls: Vec<(TextRange, StoredNetCall)>,
+    remap: &crate::FileRemap,
+) -> Option<Vec<(TextRange, StoredNetCall)>> {
+    calls
+        .into_iter()
+        .map(|(range, call)| {
+            let call = match call {
+                StoredNetCall::Full(site) => {
+                    StoredNetCall::full(own, carry_fact(own, site.0, remap)?)
+                }
+                StoredNetCall::TargetOnly(_) => match call.remap(remap) {
+                    crate::Remap::Moved(call) => call,
+                    crate::Remap::Unrelated => call,
+                    crate::Remap::Lost => return None,
+                },
+            };
+            Some((carried_range(remap, own, range)?, call))
+        })
+        .collect()
+}
+
+/// `fact`, filed in `own`, with every position of `remap`'s file it holds moved
+/// to its new place, if all of them have one.
+pub(super) fn carry_fact(
+    own: FileId,
+    fact: Arc<dyn DerivedFact>,
+    remap: &crate::FileRemap,
+) -> Option<Arc<dyn DerivedFact>> {
+    let moved = if own == remap.file_id {
+        fact.remap_own(remap)
+    } else {
+        fact.remap(remap)
+    };
+    match moved {
+        crate::Remap::Moved(fact) => Some(fact),
+        crate::Remap::Unrelated => Some(fact),
+        crate::Remap::Lost => None,
+    }
+}
+
+/// Where `range` of `own` stands once `remap`'s file moved, if it still does.
+pub(super) fn carried_range(
+    remap: &crate::FileRemap,
+    own: FileId,
+    range: TextRange,
+) -> Option<TextRange> {
+    match remap.range(own, range) {
+        crate::Remap::Moved(range) => Some(range),
+        crate::Remap::Unrelated => Some(range),
+        crate::Remap::Lost => None,
     }
 }
 
@@ -176,6 +233,11 @@ impl FileNetSites {
     /// The fact of the call at `range`, directly in the body at `body`.
     pub(super) fn get_call(&self, body: TextRange, range: TextRange) -> Option<&StoredNetCall> {
         self.calls.get(&body)?.get(range)
+    }
+
+    /// The facts of the calls directly in the body at `body`.
+    pub(super) fn calls_of(&self, body: TextRange) -> Option<&[(TextRange, StoredNetCall)]> {
+        self.calls.get(&body).map(|calls| &*calls.calls)
     }
 
     pub(super) fn get_helper(&self, range: TextRange) -> Option<&NetSite> {

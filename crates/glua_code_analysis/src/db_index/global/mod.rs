@@ -10,7 +10,7 @@ pub(crate) use global_id::clear_global_id_intern_cache;
 use crate::FileId;
 use crate::db_index::derivation::{self, FactKey, Fingerprint};
 
-use super::{LuaDeclId, LuaIndex, LuaModuleIndex, WorkspaceId};
+use super::{LuaDeclId, LuaIndex, LuaModuleIndex, WorkspaceId, WorkspaceResolutionKey};
 
 #[derive(Debug, Clone)]
 pub struct LuaGlobalIndex {
@@ -228,6 +228,8 @@ impl LuaGlobalIndex {
             .map(|(_, decl_ids)| decl_ids)
     }
 
+    /// The declarations of `name` visible from a workspace, best tier first.
+    /// Each library is a tier of its own, in configured order.
     pub fn get_global_decl_id_priority_tiers(
         &self,
         name: &str,
@@ -235,14 +237,14 @@ impl LuaGlobalIndex {
         current_workspace_id: WorkspaceId,
     ) -> Option<Vec<(u8, Vec<LuaDeclId>)>> {
         let decl_ids = self.get_global_decl_ids(name)?;
-        let mut priority_tiers: BTreeMap<u8, Vec<LuaDeclId>> = BTreeMap::new();
+        let mut priority_tiers = BTreeMap::<WorkspaceResolutionKey, Vec<LuaDeclId>>::new();
 
         for decl_id in decl_ids {
             let candidate_workspace_id = module_index
                 .get_workspace_id(decl_id.file_id)
                 .unwrap_or(WorkspaceId::MAIN);
-            let Some(priority) = module_index
-                .workspace_resolution_priority(current_workspace_id, candidate_workspace_id)
+            let Some(priority) =
+                module_index.workspace_resolution_key(current_workspace_id, candidate_workspace_id)
             else {
                 continue;
             };
@@ -253,7 +255,12 @@ impl LuaGlobalIndex {
         if priority_tiers.is_empty() {
             None
         } else {
-            Some(priority_tiers.into_iter().collect())
+            Some(
+                priority_tiers
+                    .into_iter()
+                    .map(|(key, decl_ids)| (key.broad_tier(), decl_ids))
+                    .collect(),
+            )
         }
     }
 
@@ -576,6 +583,51 @@ mod tests {
             .unwrap();
         assert_eq!(visible_from_b.len(), 1);
         assert_eq!(visible_from_b[0], lib_decl);
+    }
+
+    #[test]
+    fn the_earlier_configured_library_owns_a_global_both_declare() {
+        for libraries in [["annotations", "stubs"], ["stubs", "annotations"]] {
+            let mut global_index = LuaGlobalIndex::new();
+            let mut module_index = create_module_index();
+            module_index.add_workspace_root_with_kind(
+                Path::new("C:/project").into(),
+                WorkspaceId::MAIN,
+                WorkspaceKind::Main,
+            );
+            for (id, library) in (3..).zip(libraries) {
+                module_index.add_workspace_root_with_kind(
+                    format!("C:/{library}").into(),
+                    WorkspaceId { id },
+                    WorkspaceKind::Library,
+                );
+            }
+            let decls = ["annotations", "stubs"].map(|library| {
+                let file_id = FileId {
+                    id: if library == "annotations" { 30 } else { 31 },
+                };
+                let path = format!("C:/{library}/global.lua");
+                module_index.add_module_by_path(file_id, &path);
+                let decl_id = LuaDeclId::new(file_id, TextSize::new(0));
+                global_index.add_global_decl("istable", decl_id, Arc::from(path));
+                (library, decl_id)
+            });
+            let owner = decls
+                .iter()
+                .find(|(library, _)| *library == libraries[0])
+                .map(|(_, decl_id)| *decl_id)
+                .unwrap();
+
+            assert_eq!(
+                global_index.get_global_decl_ids_in_workspace(
+                    "istable",
+                    &module_index,
+                    WorkspaceId::MAIN
+                ),
+                Some(vec![owner]),
+                "{libraries:?}"
+            );
+        }
     }
 
     #[test]

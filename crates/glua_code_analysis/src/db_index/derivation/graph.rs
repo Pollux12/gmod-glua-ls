@@ -3321,11 +3321,14 @@ pub struct ReaderGraph {
     kept_reads: FxHashMap<DerivIdx, KeptOnLoop>,
     /// Those of `kept_reads` that ran since [`Self::take_kept_reads`].
     kept_since: Vec<DerivIdx>,
-    /// Counts each time loops were cleared, an edit was taken in and every read
-    /// was found to follow the edits, which orders them among the runs.
+    /// Counts each time loops were cleared, an edit was taken in, every read
+    /// was found to follow the edits and a re-analysis settled, which orders
+    /// them among the runs.
     clears: u32,
     /// `clears` as each derivation last ran.
     ran_at: Paged<u32>,
+    /// `clears` once a re-analysis last settled.
+    settled_at: u32,
     /// `clears` as each edit a re-analysis has yet to settle was taken in.
     edits_at: Vec<u32>,
     /// `clears` as a derivation that did not run since was found to read what
@@ -3454,6 +3457,18 @@ impl ReaderGraph {
         self.edits_at.clear();
         self.followed_at.clear_and_free();
         self.all_followed_at = 0;
+    }
+
+    /// Notes that a re-analysis settled.
+    pub(crate) fn note_settled(&mut self) {
+        self.clears += 1;
+        self.settled_at = self.clears;
+    }
+
+    /// Whether `id` ran since a re-analysis last settled.
+    pub(crate) fn ran_since_settled(&self, id: &DerivationId) -> bool {
+        self.deriv_slot(id)
+            .is_some_and(|deriv| self.ran_at[deriv as usize] >= self.settled_at)
     }
 
     /// What a read made now of a value that fingerprints to `held` is told to
@@ -4545,7 +4560,7 @@ impl ReaderGraph {
                 .filter(|slot| table.live_key(*slot).is_some() && table.unreferenced(*slot))
                 .collect()
         };
-        self.release_slots(slots, &FxHashMap::default());
+        self.release_slots(slots);
     }
 
     /// [`Self::replace`] with the reads already interned at `now`. The slots
@@ -5059,23 +5074,79 @@ impl ReaderGraph {
 
     /// Forgets every derivation of `file_ids`, returning each with the facts
     /// it produced, in derivation order.
+    #[cfg(test)]
     pub fn remove_files(&mut self, file_ids: &[FileId]) -> Vec<(DerivationId, Box<[HashedKey]>)> {
+        self.replace_file_derivations(file_ids, &FxHashMap::default())
+    }
+
+    /// [`Self::remove_files`], but each derivation in `keep` stays, with its
+    /// record, under the id it maps to. What its record names moves with
+    /// [`Self::apply_edits`].
+    pub fn replace_file_derivations(
+        &mut self,
+        file_ids: &[FileId],
+        keep: &FxHashMap<DerivationId, DerivationId>,
+    ) -> Vec<(DerivationId, Box<[HashedKey]>)> {
+        let mut kept = Vec::with_capacity(keep.len());
+        let mut leaving = Vec::new();
+        for file_id in file_ids {
+            self.file_fact_revisions.remove(file_id);
+            self.diagnosed_parts.remove(file_id);
+            self.moved_own.remove(file_id);
+            self.moved_foreign.remove(file_id);
+            self.own_source_outputs.remove(file_id);
+            let derivs = self.by_file.remove(file_id).unwrap_or_default();
+            let mut staying = Vec::new();
+            for deriv in derivs {
+                let id = self.derivations[deriv as usize].id;
+                match keep.get(&id) {
+                    Some(moved) => {
+                        kept.push((deriv, id, *moved));
+                        staying.push(deriv);
+                    }
+                    None => leaving.push(deriv),
+                }
+            }
+            if !staying.is_empty() {
+                self.by_file.insert(*file_id, staying);
+            }
+        }
+        // One id's new place can be another's old one, so every id leaves the
+        // table before any takes its new place.
+        for (deriv, old, _) in &kept {
+            self.deriv_slots.remove(deriv_hash(old), *deriv);
+        }
+        for (deriv, _, moved) in &kept {
+            self.derivations[*deriv as usize].id = *moved;
+        }
+        let removed = self.remove_derivations(leaving);
+        let derivations = &self.derivations;
+        for (deriv, _, moved) in &kept {
+            self.deriv_slots.insert(deriv_hash(moved), *deriv, |deriv| {
+                deriv_hash(&derivations[deriv as usize].id)
+            });
+        }
+        removed
+    }
+
+    /// Forgets `ids`, returning each with the facts it produced, in derivation
+    /// order.
+    pub fn detach_derivations(
+        &mut self,
+        ids: &[DerivationId],
+    ) -> Vec<(DerivationId, Box<[HashedKey]>)> {
+        let derivs = ids.iter().filter_map(|id| self.deriv_slot(id)).collect();
+        self.remove_derivations(derivs)
+    }
+
+    fn remove_derivations(
+        &mut self,
+        derivs: Vec<DerivIdx>,
+    ) -> Vec<(DerivationId, Box<[HashedKey]>)> {
         use rayon::prelude::*;
-        let derivs = file_ids
-            .iter()
-            .filter_map(|file_id| {
-                self.file_fact_revisions.remove(file_id);
-                self.diagnosed_parts.remove(file_id);
-                self.moved_own.remove(file_id);
-                self.moved_foreign.remove(file_id);
-                self.own_source_outputs.remove(file_id);
-                self.by_file.remove(file_id)
-            })
-            .flatten()
-            .collect::<Vec<_>>();
-        // Each key's readers lose every derivation of the files at once. A key
-        // a derivation detached later still reads stays filed until then, as
-        // detaching them one at a time leaves it.
+        // Each key's readers lose every derivation at once. A key a derivation
+        // detached later still reads stays filed until then, as detaching them
+        // one at a time leaves it.
         let mut leaving = derivs
             .iter()
             .flat_map(|deriv| {
@@ -5087,33 +5158,50 @@ impl ReaderGraph {
             })
             .collect::<Vec<_>>();
         leaving.par_sort_unstable();
-        let mut still_read = leaving
+        let mut candidate_slots = leaving
             .chunk_by(|(left, _), (right, _)| left == right)
-            .map(|same_key| (same_key[0].0, same_key.len()))
-            .collect::<FxHashMap<_, _>>();
+            .map(|same_key| same_key[0].0)
+            .collect::<Vec<_>>();
         let ops = crate::par::map(leaving, |(slot, deriv)| (slot, ReaderOp::Remove(deriv)));
         apply_reader_ops(&mut self.table.keys, vec![ops], true);
-        let mut freed_from = FxHashMap::default();
-        let mut dirty_positional = FxHashSet::default();
         let mut removed: Vec<_> = derivs
             .into_iter()
             .map(|deriv| {
                 let id = self.derivations[deriv as usize].id;
-                (
-                    id,
-                    self.detach(
-                        deriv,
-                        &mut still_read,
-                        &mut freed_from,
-                        &mut dirty_positional,
-                    ),
-                )
+                (id, self.detach(deriv, &mut candidate_slots))
             })
             .collect();
-        self.table.drop_freed_derived(freed_from.into_keys());
-        self.table.flush_removed_positional(dirty_positional);
+        self.release_slots(candidate_slots);
         removed.sort_by_key(|entry| entry.0);
         removed
+    }
+
+    /// Has the record of `id` hold `reads` besides its own, each with the
+    /// fingerprint of the value it saw. A read it holds already keeps what it
+    /// saw.
+    pub(crate) fn add_reads(&mut self, id: DerivationId, reads: &[(HashedKey, Fingerprint)]) {
+        let Some(deriv) = self.deriv_slot(&id) else {
+            return;
+        };
+        let Some(record) = self.derivations[deriv as usize].record.as_ref() else {
+            return;
+        };
+        let mut slots = record.reads().collect::<Vec<_>>();
+        let held = slots.len();
+        let outputs = record.outputs().collect::<Vec<_>>();
+        let now = super::new_stamp();
+        for (key, seen) in reads {
+            let slot = self.intern_key(key.clone(), now);
+            if !slots[..held].contains(&slot) {
+                self.table.keys[slot as usize].readers.insert(deriv, *seen);
+                slots.push(slot);
+            }
+        }
+        if slots.len() > held {
+            slots.sort_unstable();
+            self.derivations[deriv as usize].record =
+                Some(Record::new(slots.into_iter(), &outputs));
+        }
     }
 
     /// The derivations of other files that produced a key owned by `file_id`.
@@ -6597,22 +6685,17 @@ impl ReaderGraph {
     /// written after every memo, so none replays it.
     #[cfg(test)]
     fn release_key(&mut self, slot: KeyIdx) {
-        self.release_slots([slot], &FxHashMap::default());
+        self.release_slots([slot]);
     }
 
     /// Frees each of `slots` that no record reads or produces and no key is
-    /// read out of, and the bases that leaves unreferenced, keeping a key
-    /// `still_read` counts readers of that have yet to leave it. A base's list
+    /// read out of, and the bases that leaves unreferenced. A base's list
     /// of derived keys drops its freed slots once, after the last is freed.
-    fn release_slots(
-        &mut self,
-        slots: impl IntoIterator<Item = KeyIdx>,
-        still_read: &FxHashMap<KeyIdx, usize>,
-    ) {
+    fn release_slots(&mut self, slots: impl IntoIterator<Item = KeyIdx>) {
         let mut freed_from = FxHashMap::default();
         let mut dirty_positional = FxHashSet::default();
         for slot in slots {
-            self.release_one(slot, still_read, &mut freed_from, &mut dirty_positional);
+            self.release_one(slot, &mut freed_from, &mut dirty_positional);
         }
         self.table.drop_freed_derived(freed_from.into_keys());
         self.table.flush_removed_positional(dirty_positional);
@@ -6623,13 +6706,9 @@ impl ReaderGraph {
     fn release_one(
         &mut self,
         slot: KeyIdx,
-        still_read: &FxHashMap<KeyIdx, usize>,
         freed_from: &mut FxHashMap<KeyIdx, usize>,
         dirty_positional: &mut FxHashSet<FileId>,
     ) {
-        if still_read.get(&slot).is_some_and(|readers| *readers > 0) {
-            return;
-        }
         if !self.table.unreferenced_after(slot, freed_from) {
             return;
         }
@@ -6659,7 +6738,7 @@ impl ReaderGraph {
         let freed = freed_from.entry(base).or_default();
         *freed += 1;
         if *freed == derived_keys {
-            self.release_one(base, still_read, freed_from, dirty_positional);
+            self.release_one(base, freed_from, dirty_positional);
         }
     }
 
@@ -6733,30 +6812,18 @@ impl ReaderGraph {
     /// Removes `deriv`'s record and edges and frees its slot, its reads'
     /// readers having left them, each counted out of `still_read`. Returns the
     /// facts it produced.
-    fn detach(
-        &mut self,
-        deriv: DerivIdx,
-        still_read: &mut FxHashMap<KeyIdx, usize>,
-        freed_from: &mut FxHashMap<KeyIdx, usize>,
-        dirty_positional: &mut FxHashSet<FileId>,
-    ) -> Box<[HashedKey]> {
+    fn detach(&mut self, deriv: DerivIdx, candidate_slots: &mut Vec<KeyIdx>) -> Box<[HashedKey]> {
         let id = self.derivations[deriv as usize].id;
         let record = self.derivations[deriv as usize]
             .record
             .take()
             .unwrap_or_default();
-        for key in record.reads() {
-            if let Some(readers) = still_read.get_mut(&key) {
-                *readers -= 1;
-            }
-            self.release_one(key, still_read, freed_from, dirty_positional);
-        }
         let outputs = record
             .outputs()
             .map(|key| {
                 let fact = HashedKey::new(self.key(key).clone());
                 self.unproduce(key, deriv, id.file_id);
-                self.release_one(key, still_read, freed_from, dirty_positional);
+                candidate_slots.push(key);
                 fact
             })
             .collect();
@@ -7940,6 +8007,34 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_derivation_takes_the_id_another_leaves() {
+        let mut graph = ReaderGraph::default();
+        for (at, output) in [(0, 1), (10, 2), (20, 3)] {
+            graph.replace(id(1, at), vec![(key(9), Some(5))], vec![key(output)], |_| 0);
+        }
+        let keep = [(id(1, 0), id(1, 10)), (id(1, 10), id(1, 20))];
+
+        let removed =
+            graph.replace_file_derivations(&[FileId::new(1)], &keep.into_iter().collect());
+
+        assert_eq!(removed, vec![(id(1, 20), Box::from([key(3)]))]);
+        assert!(!graph.contains(id(1, 0)));
+        assert_eq!(graph.producers(&key(1)).collect::<Vec<_>>(), [id(1, 10)]);
+        assert_eq!(graph.producers(&key(2)).collect::<Vec<_>>(), [id(1, 20)]);
+        assert_eq!(graph.stale_readers(&key(9), |_| false).count(), 2);
+
+        graph.detach_derivations(&[id(1, 10)]);
+
+        assert_eq!(
+            graph
+                .derivations_of_file(FileId::new(1))
+                .collect::<Vec<_>>(),
+            [id(1, 20)]
+        );
+        assert_eq!(graph.stale_readers(&key(9), |_| false).count(), 1);
+    }
+
+    #[test]
     fn a_key_nothing_refers_to_is_forgotten_and_its_slot_reused() {
         let mut graph = ReaderGraph::default();
         graph.replace(id(1, 0), vec![(key(9), Some(5))], vec![key(1)], |_| 0);
@@ -8245,6 +8340,45 @@ mod tests {
                 [vec![], vec![id(2, 0)], vec![id(2, 0)]]
             )
         );
+    }
+
+    /// What a derivation contributed is filed under its id, which an edit of
+    /// its file moves, but stays its writer's: the file does not own the key.
+    #[test]
+    fn a_contribution_moves_with_the_derivation_it_is_filed_under() {
+        use crate::PositionMap;
+        let contributions = |start: u32| {
+            [
+                FactKey::type_contrib,
+                FactKey::path_class_contrib,
+                FactKey::decl_contrib,
+                FactKey::reference_contrib,
+                FactKey::operator_contrib,
+            ]
+            .map(|key_of| HashedKey::new(key_of(id(1, start))))
+        };
+        let edited = FileId::new(1);
+        let mut graph = ReaderGraph::default();
+        let reads = contributions(20).map(|key| (key, Some(5)));
+        graph.replace(id(2, 0), reads.to_vec(), vec![], |_| 0);
+        graph.replace(id(3, 0), vec![], contributions(20).to_vec(), |_| 0);
+        let old_text = "a".repeat(40);
+        let new_text = format!("{}{old_text}", "b".repeat(10));
+
+        assert_eq!(
+            graph.file_owned_read_keys(&FxHashSet::from_iter([edited])),
+            []
+        );
+        graph.apply_edits(&EditMaps::new([(
+            edited,
+            PositionMap::new(&old_text, &new_text),
+        )]));
+
+        for (old, new) in contributions(20).iter().zip(&contributions(30)) {
+            assert!(!graph.is_read(old) && graph.is_read(new), "{new:?}");
+            assert_eq!(graph.producers(old).count(), 0, "{old:?}");
+            assert_eq!(graph.producers(new).collect::<Vec<_>>(), [id(3, 0)]);
+        }
     }
 
     #[test]

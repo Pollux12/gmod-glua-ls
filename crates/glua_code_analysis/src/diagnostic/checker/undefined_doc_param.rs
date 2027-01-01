@@ -32,7 +32,10 @@ fn check_doc_param(
         .for_each(|tag| {
             if let Some(name_token) = tag.get_name_token() {
                 let info = signature.get_param_info_by_name(name_token.get_name_text());
-                if info.is_none() {
+                // `:` declares `self`, so documenting it names a real parameter.
+                let is_implicit_self =
+                    signature.is_colon_define && name_token.get_name_text() == "self";
+                if info.is_none() && !is_implicit_self {
                     context.add_diagnostic(
                         DiagnosticCode::UndefinedDocParam,
                         name_token.get_range(),
