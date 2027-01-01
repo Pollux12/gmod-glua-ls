@@ -735,6 +735,34 @@ mod test {
     }
 
     #[test]
+    fn overload_uses_callers_workspace_for_backticked_constants() {
+        let mut ws = VirtualWorkspace::new();
+        ws.analysis
+            .add_library_workspace(ws.virtual_url_generator.base.join("library"));
+        ws.def_file("main.lua", "MODE = 'main'");
+        ws.def_file("library/constants.lua", "MODE = 'library'");
+        let file_id = ws.def_file(
+            "library/caller.lua",
+            r#"
+            ---@alias Mode
+            ---| `MODE`
+            ---| "other"
+
+            ---@param mode string
+            ---@return number
+            ---@overload fun(mode: Mode): boolean
+            local function pick(mode) end
+
+            local hit = pick("library")
+            local miss = pick("main")
+        "#,
+        );
+
+        assert_eq!(ws.humanize_type(ws.local_ty(file_id, "hit")), "boolean");
+        assert_eq!(ws.humanize_type(ws.local_ty(file_id, "miss")), "number");
+    }
+
+    #[test]
     fn test_doc_string_const_param_matches_only_equal_literal_arg() {
         let mut ws = VirtualWorkspace::new();
 
