@@ -67,30 +67,22 @@ jobs:
         run: cargo test
 
   macos-check:
-    name: Experimental macOS cargo check (${{ matrix.target }})
+    name: Experimental macOS cargo check (aarch64-apple-darwin)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v6
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
       - name: Check macOS language server
-        run: cargo check -p glua_ls --target ${{ matrix.target }}
+        run: cargo check -p glua_ls --target aarch64-apple-darwin
 
   check-schema:
     name: Check schema generation
